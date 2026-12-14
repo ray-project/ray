@@ -11,13 +11,14 @@ import dataclasses
 import json
 import logging
 import os
+import posixpath
 import shutil
 import subprocess
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from ray.experimental.sandbox.config import SandboxConfig
+from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
 )
@@ -34,6 +35,11 @@ def _copy_ownership(src: str, dst: str) -> None:
     """
     if os.geteuid() != 0:
         return
+    # An EROFS sandbox's rootfs holds only the gVisor filestore, which the
+    # copy leaves out, so dst is empty. Its owner doesn't matter, and setting
+    # it would fail on root-squashed storage.
+    if not os.listdir(dst):
+        return
     for dirpath, dirnames, filenames in os.walk(dst):
         rel = os.path.relpath(dirpath, dst)
         for name in [None, *dirnames, *filenames]:
@@ -43,9 +49,17 @@ def _copy_ownership(src: str, dst: str) -> None:
             )
             try:
                 st = os.lstat(src_path)
-                os.lchown(dst_path, st.st_uid, st.st_gid)
             except FileNotFoundError:
                 continue
+            try:
+                os.lchown(dst_path, st.st_uid, st.st_gid)
+            except PermissionError as err:
+                raise SandboxError(
+                    f"Can't give '{dst_path}' its owner {st.st_uid}:{st.st_gid} "
+                    f"({err}). Checkpoints keep the owners of the sandbox's files, "
+                    "so they need storage where root can set owners: an NFS "
+                    "export needs no_root_squash."
+                ) from err
 
 
 def copy_fs_tree(
@@ -103,12 +117,13 @@ class CheckpointPath(str):
 
     Subclasses ``str`` for 100% backward compatibility with filesystem path
     operations (``os.path``, ``open``, equality with ``str``), while carrying
-    ``node_id``, ``cpu``, and ``memory`` so ``sandbox.restore()`` can schedule
-    the restored actor onto the node that holds the checkpoint with the right
-    resources, even when the driver is on a different node.
+    ``node_id``, ``remote``, ``cpu``, and ``memory`` so ``sandbox.restore()``
+    can schedule the restored actor onto the right node with the right resources
+    even when the driver is on a different node than a node-local checkpoint.
     """
 
     node_id: Optional[str]
+    remote: bool
     cpu: Optional[float]
     memory: Optional[Any]
 
@@ -117,11 +132,13 @@ class CheckpointPath(str):
         path: str,
         *,
         node_id: Optional[str] = None,
+        remote: bool = False,
         cpu: Optional[float] = None,
         memory: Optional[Any] = None,
     ):
         obj = super().__new__(cls, path)
         obj.node_id = node_id
+        obj.remote = bool(remote)
         obj.cpu = cpu
         obj.memory = memory
         return obj
@@ -132,6 +149,7 @@ class CheckpointPath(str):
             (str(self),),
             {
                 "node_id": self.node_id,
+                "remote": self.remote,
                 "cpu": self.cpu,
                 "memory": self.memory,
             },
@@ -142,8 +160,8 @@ def create_manifest(
     sandbox_id: str,
     config: SandboxConfig,
     cwd: str,
-    workdir: Optional[str],
     leave_running: bool,
+    remote: bool = False,
     node_id: Optional[str] = None,
     compression: str = "none",
     cidr_allowlist: Optional[List[str]] = None,
@@ -155,8 +173,8 @@ def create_manifest(
         sandbox_id: The checkpointed sandbox's ID.
         config: The checkpointed sandbox's configuration.
         cwd: The sandbox's working directory.
-        workdir: The host directory mounted at the workdir, if any.
         leave_running: Whether the source kept running.
+        remote: Whether the checkpoint is on storage that every node shares.
         node_id: The node the checkpoint was taken on; the current one if
             None.
         compression: The memory image's compression.
@@ -176,6 +194,7 @@ def create_manifest(
         "created_at": time.time(),
         "sandbox_id": sandbox_id,
         "node_id": node_id or get_current_node_id(),
+        "remote": bool(remote),
         # How the memory image is compressed: restore can load memory in
         # the background only from an uncompressed one.
         "compression": compression,
@@ -187,13 +206,11 @@ def create_manifest(
         # can't be saved; a restore must pass the same one.
         "oci_spec_transform": config._oci_spec_transform_fn is not None,
         "cwd": cwd,
-        "workdir": workdir,
         "config": {
             "image": config.image,
             "cpu": config.cpu,
             "memory": config.memory,
             "network": config.network,
-            "readonly": config.readonly,
             "shell": config.shell,
             "rootless": config.rootless,
             "env": config.env,
@@ -240,22 +257,40 @@ def load_checkpoint_manifest(checkpoint_path: str) -> Tuple[Dict[str, Any], str]
 
 
 # Configuration that the checkpointed memory state depends on: the image
-# and the mounts, root filesystem mode and network stack that the guest
-# kernel was saved with, plus what runsc's restore spec validation (on by
-# default) compares: process.capabilities and the dev.gvisor.* annotations,
-# which carry ``disk`` as the rootfs overlay size. A restore can't change
-# them. ``workdir`` is one of them only on a readonly rootfs, where it is a
-# host-backed mount.
+# and the mounts and network stack that the guest kernel was saved with,
+# plus what runsc's restore spec validation (on by default) compares:
+# process.cwd, which is the ``workdir``, process.capabilities, and the
+# dev.gvisor.* annotations, which carry ``disk`` as the rootfs overlay size.
+# A restore can't change them.
 _RESTORE_IMMUTABLE_FIELDS = (
     "image",
     "network",
-    "readonly",
     "workdir",
     "rootless",
     "capabilities",
     "disk",
     "mounts",
 )
+
+
+def _same_saved_value(field: str, override: Any, recorded: Any) -> bool:
+    """Whether a restore override means the value the checkpoint recorded.
+
+    A size and a path have more than one spelling: ``disk=67108864`` is
+    ``disk="64Mi"``, and ``workdir="/workspace/"`` is ``workdir="/workspace"``.
+    """
+    if override == recorded:
+        return True
+    try:
+        if field == "disk":
+            return (parse_memory_bytes(override) or 0) == (
+                parse_memory_bytes(recorded) or 0
+            )
+        if field == "workdir" and isinstance(recorded, str):
+            return posixpath.normpath(override) == posixpath.normpath(recorded)
+    except (TypeError, ValueError):
+        pass
+    return False
 
 
 def build_restored_config(
@@ -284,10 +319,24 @@ def build_restored_config(
     Raises:
         SandboxError: If an override changes a field in
             ``_RESTORE_IMMUTABLE_FIELDS``, which the restored memory state
-            depends on, or if the source used an ``_oci_spec_transform_fn``
-            and the restore doesn't pass one.
+            depends on, if the source used an ``_oci_spec_transform_fn``
+            and the restore doesn't pass one, or if the checkpoint is of a
+            sandbox with a read-only root filesystem.
     """
     cfg_dict = dict(manifest.get("config", {}))
+    # Checkpoints from before the ``readonly`` option was removed record it.
+    # The memory state of a read-only sandbox was saved with a root
+    # filesystem that has no overlay, a host-backed workdir and a tmpfs on
+    # /tmp, none of which a sandbox gets now, and runsc restores only into
+    # the spec the checkpoint was taken with.
+    if cfg_dict.pop("readonly", False):
+        raise SandboxError(
+            "The checkpoint is of a sandbox created with readonly=True, an "
+            "option this Ray version no longer has: every sandbox now has a "
+            "writable root filesystem, and the checkpoint's saved state "
+            "depends on a read-only one. Restore it with the Ray version "
+            "that took it."
+        )
     if cpu is not None:
         cfg_dict["cpu"] = cpu
     if memory is not None:
@@ -306,15 +355,16 @@ def build_restored_config(
     for k, v in kwargs.items():
         if k not in valid_fields or v is None:
             continue
-        immutable = k in _RESTORE_IMMUTABLE_FIELDS and not (
-            k == "workdir" and not cfg_dict.get("readonly", True)
-        )
-        if immutable and k in cfg_dict and v != cfg_dict[k]:
-            raise SandboxError(
-                f"Cannot restore with {k}={v!r}: the checkpoint was taken with "
-                f"{k}={cfg_dict[k]!r}, and its saved memory state depends on it. "
-                f"Restore without overriding {k!r}."
-            )
+        if k in _RESTORE_IMMUTABLE_FIELDS and k in cfg_dict:
+            if not _same_saved_value(k, v, cfg_dict[k]):
+                raise SandboxError(
+                    f"Cannot restore with {k}={v!r}: the checkpoint was taken "
+                    f"with {k}={cfg_dict[k]!r}, and its saved memory state "
+                    f"depends on it. Restore without overriding {k!r}."
+                )
+            # Keep the recorded spelling: runsc compares the restored spec
+            # with the saved one as written.
+            continue
         cfg_dict[k] = v
 
     if cfg_dict.get("network") not in ("public", "host") and kwargs.get("dns") is None:
@@ -370,10 +420,9 @@ class StagedCheckpoint:
     def copy_bundle_filesystems(
         self,
         root_dir: str,
-        workdir: Optional[str],
         sandbox_id: str,
     ) -> None:
-        """Snapshot the container overlay filesystem and writable workdir into staging."""
+        """Snapshot the container overlay filesystem into staging."""
         saved_rootfs = os.path.join(root_dir, "rootfs")
         if os.path.isdir(saved_rootfs):
             dest_rootfs = os.path.join(self.fs_dir, "rootfs")
@@ -386,17 +435,6 @@ class StagedCheckpoint:
             except Exception as e:
                 raise SandboxError(
                     f"Failed to copy rootfs overlay for sandbox '{sandbox_id}': {e}"
-                ) from e
-
-        if workdir and os.path.isdir(workdir):
-            try:
-                copy_fs_tree(
-                    workdir,
-                    os.path.join(self.fs_dir, "workdir"),
-                )
-            except Exception as e:
-                raise SandboxError(
-                    f"Failed to copy workdir for sandbox '{sandbox_id}': {e}"
                 ) from e
 
         bundle_config_path = os.path.join(root_dir, "config.json")

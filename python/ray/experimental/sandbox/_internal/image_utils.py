@@ -22,9 +22,9 @@ import urllib.request
 import uuid
 from collections import deque
 from functools import lru_cache
-from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Tuple, Union
+from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Set, Tuple, Union
 
-from ray.experimental.sandbox._internal import docker_config
+from ray.experimental.sandbox._internal import docker_config, layer_cache
 from ray.experimental.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ ROOTFS_IMAGE = "rootfs.erofs"
 # Cache format recorded in each image's ``.extracted`` marker. A mismatch (an
 # extracted-directory cache left by an earlier Ray, say) re-pulls the image
 # once; sandboxes already running on the old cache keep it until they exit.
-_EXTRACT_FORMAT = 3
+_EXTRACT_FORMAT = 4
 # The erofs-utils release that added ``mkfs.erofs --tar``.
 _MKFS_EROFS_MIN_VERSION = "1.7"
 # How many of an image's layers download at once, as in Docker.
@@ -243,6 +243,8 @@ def get_registry_auth_headers(
     repo: str,
     reference: str = "latest",
     timeout: float = 30.0,
+    scopes: Optional[List[str]] = None,
+    action: str = "pull",
 ) -> Dict[str, str]:
     """Answer a registry's authentication challenge for pulling ``repo``.
 
@@ -260,6 +262,9 @@ def get_registry_auth_headers(
         repo: Repository path within the registry.
         reference: Tag or digest whose manifest is requested.
         timeout: Network and credential helper timeout in seconds.
+        scopes: Override the challenge's scopes, such as pull,push on the
+            target repository and pull on the source repository.
+        action: What the headers are for, "pull" or "push", named in errors.
 
     Returns:
         The ``Authorization`` header for the pull's registry requests, or no
@@ -288,7 +293,7 @@ def get_registry_auth_headers(
         if scheme == "basic":
             if creds is None or not creds.username:
                 raise SandboxCreationError(
-                    f"Registry '{registry}' requires credentials to pull "
+                    f"Registry '{registry}' requires credentials to {action} "
                     f"'{repo}', and the Docker config "
                     f"{docker_config.config_path()} provides none for it."
                 )
@@ -310,8 +315,7 @@ def get_registry_auth_headers(
         params = {}
         if service:
             params["service"] = service
-        if scope:
-            params["scope"] = scope
+        params["scope"] = scopes or [scope]
 
         if creds is not None and creds.identity_token:
             # The token spec's OAuth2 refresh-token grant.
@@ -324,13 +328,15 @@ def get_registry_auth_headers(
             )
             auth_req = urllib.request.Request(
                 auth_url,
-                data=urllib.parse.urlencode(form).encode("utf-8"),
+                data=urllib.parse.urlencode(form, doseq=True).encode("utf-8"),
                 headers={"User-Agent": _USER_AGENT},
             )
         else:
             sep = "&" if "?" in realm else "?"
             auth_url = (
-                f"{realm}{sep}{urllib.parse.urlencode(params)}" if params else realm
+                f"{realm}{sep}{urllib.parse.urlencode(params, doseq=True)}"
+                if params
+                else realm
             )
             basic = None
             if creds is not None and creds.username:
@@ -345,7 +351,7 @@ def get_registry_auth_headers(
         except Exception as auth_err:
             if creds is not None:
                 raise SandboxCreationError(
-                    f"Failed to get a pull token for '{registry}' from "
+                    f"Failed to get a {action} token for '{registry}' from "
                     f"'{realm}' with the credentials in "
                     f"{docker_config.config_path()}: "
                     f"{_describe_pull_error(auth_err)}"
@@ -428,15 +434,99 @@ def _resolve_in_root(root: str, rel: str) -> Tuple[str, str]:
     return os.path.join(root, *resolved), "/".join(resolved) or "."
 
 
-def _create_nofollow(path: str) -> None:
-    """Create ``path`` as an empty file if absent, never through a symlink at it."""
-    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644))
+def _create_nofollow(path: str) -> bool:
+    """Create ``path`` as an empty 0644 file if absent, never through a symlink
+    at it. Returns whether it created the file."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return False
+    try:
+        # The open mode is masked by the umask; the image must not be.
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _snapshot_mtime(mtimes: Dict[str, int], dir_path: str) -> None:
+    """Record ``dir_path``'s mtime in ``mtimes``, unless already recorded."""
+    if dir_path not in mtimes:
+        try:
+            mtimes[dir_path] = os.lstat(dir_path).st_mtime_ns
+        except OSError:
+            pass
+
+
+def _drop_mtimes(mtimes: Dict[str, int], dir_path: str, keep_self: bool) -> None:
+    """Forget recorded mtimes under ``dir_path`` (and its own unless
+    ``keep_self``): the layer removed those directories, and an entry that
+    replaces one keeps its own archived mtime."""
+    prefix = dir_path.rstrip("/") + "/"
+    for path in [p for p in mtimes if p.startswith(prefix)]:
+        del mtimes[path]
+    if not keep_self:
+        mtimes.pop(dir_path, None)
+
+
+def _restore_mtimes(mtimes: Dict[str, int]) -> None:
+    """Put back the directory mtimes ``_snapshot_mtime`` recorded."""
+    for dir_path, mtime_ns in mtimes.items():
+        try:
+            os.utime(dir_path, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def _makedirs_recorded(
+    root: str,
+    path: str,
+    created: Optional[Set[str]],
+    mtimes: Optional[Dict[str, int]],
+) -> None:
+    """``os.makedirs(path, exist_ok=True)`` for a path resolved inside ``root``,
+    recording what it creates.
+
+    Each directory it creates gets mode 0755 whatever the umask, and its
+    canonical path goes into ``created``: the image build zeroes the mtimes of
+    the entries Ray made, which would otherwise carry the build's wall-clock
+    time. The existing directory that gains the first new entry has its mtime
+    recorded in ``mtimes`` first, so the caller can restore it.
+    """
+    rel = os.path.relpath(path, root)
+    if rel == ".":
+        return
+    current = root
+    for part in rel.split("/"):
+        parent, current = current, os.path.join(current, part)
+        if os.path.isdir(current):
+            continue
+        if mtimes is not None:
+            _snapshot_mtime(mtimes, parent)
+        os.mkdir(current)
+        os.chmod(current, 0o755)
+        if created is not None:
+            created.add(os.path.relpath(current, root))
+
+
+def _drop_created(created: Optional[Set[str]], rel: str, keep_self: bool) -> None:
+    """Forget created paths under ``rel`` (and ``rel`` itself unless ``keep_self``)."""
+    if not created:
+        return
+    prefix = "" if rel == "." else rel + "/"
+    for path in [p for p in created if p.startswith(prefix)]:
+        created.discard(path)
+    if not keep_self:
+        created.discard(rel)
 
 
 def extract_tar_layer(
     tar_input: Union[bytes, io.IOBase, BinaryIO],
     dest_dir: str,
     ownership: Optional[Dict[str, Tuple[int, int]]] = None,
+    dir_attrs: Optional[Dict[str, Tuple[int, int]]] = None,
+    created: Optional[Set[str]] = None,
+    modes: Optional[Dict[str, int]] = None,
 ) -> None:
     """Extract a tar archive layer onto dest_dir with OCI whiteout handling.
 
@@ -451,13 +541,37 @@ def extract_tar_layer(
     entry at; whiteouts and root-owned replacements drop entries. The
     extracted files themselves stay owned by the extracting user; the EROFS
     image build restores the recorded owners.
+
+    ``dir_attrs``, likewise shared across an image's layers, collects each
+    directory's archived {canonical path: (mode, mtime)} instead of applying
+    it, and the caller runs ``apply_dir_attrs`` after the last layer: a
+    read-only directory (0555) locked after its own layer would stop an
+    unprivileged worker from extracting a later layer's files, or whiteouts,
+    inside it. Without it the attributes are applied when this layer ends.
+
+    ``created``, shared the same way, collects the canonical paths of the
+    parent directories the layers imply but don't ship (tools such as ko or
+    rules_oci emit ``app/main.py`` with no ``app/`` entry); a later entry for
+    the path removes it. Directories the layer adds to, or removes from,
+    without shipping an entry for them keep the mtimes they had.
+
+    ``modes``, shared the same way, collects the archived permission bits of
+    each file and directory, which the EROFS image build applies. On disk a
+    file always stays readable by its owner, whatever its archived mode
+    (``0000`` for ``/etc/shadow``, ``4111`` for ``sudo``) or the worker's
+    umask, so the build can read it.
     """
     if isinstance(tar_input, bytes):
         tar_fileobj = io.BytesIO(tar_input)
     else:
         tar_fileobj = tar_input
 
-    dir_mtimes = []
+    apply_now = dir_attrs is None
+    if dir_attrs is None:
+        dir_attrs = {}
+    # The mtime of every existing directory this layer changes, from before
+    # the change: adding or removing an entry sets a directory's mtime to now.
+    parent_mtimes: Dict[str, int] = {}
     # Iterating reads the layer once; getmembers() first would decompress it
     # twice, since extractfile() then rewinds a compressed stream. Not stream
     # mode (r|*): it doesn't check where a gzip stream ends, so a layer cut
@@ -481,11 +595,21 @@ def extract_tar_layer(
                 continue
             target_path = os.path.join(parent_dir, basename)
             rel = os.path.normpath(os.path.join(parent_rel, basename))
+            if os.path.isdir(parent_dir):
+                _snapshot_mtime(parent_mtimes, parent_dir)
 
             # Handle OCI opaque whiteout (.wh..wh..opq)
             if basename == ".wh..wh..opq":
                 if ownership is not None:
                     _drop_ownership_children(ownership, parent_rel)
+                if modes is not None:
+                    _drop_ownership_children(modes, parent_rel)
+                opaque_attrs = dir_attrs.get(parent_rel)
+                _drop_ownership_children(dir_attrs, parent_rel)
+                if opaque_attrs is not None:
+                    dir_attrs[parent_rel] = opaque_attrs
+                _drop_created(created, parent_rel, keep_self=True)
+                _drop_mtimes(parent_mtimes, parent_dir, keep_self=True)
                 if os.path.isdir(parent_dir):
                     for item in os.listdir(parent_dir):
                         item_path = os.path.join(parent_dir, item)
@@ -504,10 +628,14 @@ def extract_tar_layer(
                 if not del_name:
                     continue
                 del_path = os.path.join(parent_dir, del_name)
+                del_rel = os.path.normpath(os.path.join(parent_rel, del_name))
                 if ownership is not None:
-                    _drop_ownership_subtree(
-                        ownership, os.path.normpath(os.path.join(parent_rel, del_name))
-                    )
+                    _drop_ownership_subtree(ownership, del_rel)
+                if modes is not None:
+                    _drop_ownership_subtree(modes, del_rel)
+                _drop_ownership_subtree(dir_attrs, del_rel)
+                _drop_created(created, del_rel, keep_self=False)
+                _drop_mtimes(parent_mtimes, del_path, keep_self=False)
                 if os.path.isdir(del_path) and not os.path.islink(del_path):
                     shutil.rmtree(del_path, ignore_errors=True)
                 elif os.path.exists(del_path) or os.path.islink(del_path):
@@ -520,6 +648,9 @@ def extract_tar_layer(
             # Remove conflicting existing file/dir if member type differs
             if os.path.exists(target_path) or os.path.islink(target_path):
                 if not (os.path.isdir(target_path) and member.isdir()):
+                    _drop_ownership_subtree(dir_attrs, rel)
+                    if modes is not None:
+                        _drop_ownership_subtree(modes, rel)
                     try:
                         if os.path.isdir(target_path) and not os.path.islink(
                             target_path
@@ -529,6 +660,8 @@ def extract_tar_layer(
                             os.remove(target_path)
                     except OSError:
                         pass
+                    _drop_created(created, rel, keep_self=False)
+                    _drop_mtimes(parent_mtimes, target_path, keep_self=False)
                 else:
                     # If target_path is a directory or a symlink to an existing directory
                     # inside dest_dir, preserve it (e.g. UsrMerge /bin -> usr/bin).
@@ -537,7 +670,7 @@ def extract_tar_layer(
             # Use safe extraction
             member.name = name
             if member.isreg():
-                os.makedirs(parent_dir, exist_ok=True)
+                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
                 # The conflict pass above removed any symlink at target_path;
                 # O_NOFOLLOW turns a leftover one into an error, not a write
                 # through it.
@@ -550,8 +683,10 @@ def extract_tar_layer(
                     f_in = tar.extractfile(member)
                     if f_in:
                         shutil.copyfileobj(f_in, f_out)
-                if member.mode:
-                    os.chmod(target_path, member.mode)
+                # Always set: the open mode is masked by the worker's umask.
+                # The owner keeps read access so the image build can read
+                # the file; the image gets the archived mode (see modes).
+                os.chmod(target_path, stat.S_IMODE(member.mode) | stat.S_IRUSR)
                 # Preserve the archived mtime: tools inside the sandbox rely
                 # on it (apt revalidates its package lists with
                 # If-Modified-Since from the file mtime, and a reset-to-now
@@ -562,26 +697,40 @@ def extract_tar_layer(
                 except OSError:
                     pass
             elif member.isdir():
-                os.makedirs(target_path, exist_ok=True)
-                # Deferred to the post-loop pass: tar lists a directory
-                # before its contents, so a restrictive archived mode (0500)
-                # applied here would break extracting the children. Preserved
+                _makedirs_recorded(dest_dir, target_path, created, parent_mtimes)
+                # Deferred to apply_dir_attrs: tar lists a directory before
+                # its contents, so a restrictive archived mode (0500) applied
+                # here would break extracting the children. Preserved
                 # symlinks (UsrMerge) are skipped: chmod/utime follow them.
                 if not os.path.islink(target_path):
-                    dir_mtimes.append((target_path, member.mode, member.mtime))
+                    dir_attrs[rel] = (member.mode, member.mtime)
             elif member.issym():
-                os.makedirs(parent_dir, exist_ok=True)
+                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
                 try:
                     os.symlink(member.linkname, target_path)
+                    try:
+                        os.utime(
+                            target_path,
+                            (member.mtime, member.mtime),
+                            follow_symlinks=False,
+                        )
+                    except OSError:
+                        pass
                 except OSError:
                     pass
             elif member.islnk():
-                os.makedirs(parent_dir, exist_ok=True)
+                link_rel = None
+                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
                 link_name = member.linkname.lstrip("/")
                 if ".." not in link_name.split("/"):
                     link_dir, link_base = os.path.split(os.path.normpath(link_name))
                     try:
-                        link_parent, _ = _resolve_in_root(dest_dir, link_dir)
+                        link_parent, link_parent_rel = _resolve_in_root(
+                            dest_dir, link_dir
+                        )
+                        link_rel = os.path.normpath(
+                            os.path.join(link_parent_rel, link_base)
+                        )
                         # A hardlink names another member; if that is a
                         # symlink, link the symlink itself, not what it
                         # points at on the host.
@@ -594,18 +743,67 @@ def extract_tar_layer(
                         pass
 
             # Hardlinks are recorded under their own name too: the re-pack
-            # looks owners up by path, and whichever name of the inode it
-            # emits first decides the owner mkfs.erofs stores.
-            if ownership is not None and rel != ".":
-                if member.uid or member.gid:
-                    ownership[rel] = (member.uid, member.gid)
-                else:
-                    # A later layer re-shipping the path as root wins.
-                    ownership.pop(rel, None)
+            # looks owners and modes up by path, and whichever name of the
+            # inode it emits first (sorted order, not archive order) decides
+            # what mkfs.erofs stores. A hardlink shares its target's inode,
+            # so it takes the target's recorded owner and mode, not the ones
+            # in its own header (often 0: tar writers need not fill them).
+            if member.islnk():
+                for attrs in (ownership, modes):
+                    if attrs is None or rel == ".":
+                        continue
+                    if link_rel is not None and link_rel in attrs:
+                        attrs[rel] = attrs[link_rel]
+                    else:
+                        attrs.pop(rel, None)
+            else:
+                if ownership is not None and rel != ".":
+                    if member.uid or member.gid:
+                        ownership[rel] = (member.uid, member.gid)
+                    else:
+                        # A later layer re-shipping the path as root wins.
+                        ownership.pop(rel, None)
+                # A directory entry over a preserved symlink (UsrMerge's
+                # bin -> usr/bin) leaves the symlink's mode alone, as it
+                # does its dir_attrs.
+                if (
+                    modes is not None
+                    and rel != "."
+                    and (
+                        member.isreg()
+                        or (member.isdir() and not os.path.islink(target_path))
+                    )
+                ):
+                    modes[rel] = stat.S_IMODE(member.mode)
+            # The layer ships this path: it keeps the archived mtime.
+            if created is not None:
+                created.discard(rel)
 
+    # Before apply_dir_attrs (now or after the last layer), so the times that
+    # directory entries set win.
+    _restore_mtimes(parent_mtimes)
+    if apply_now:
+        apply_dir_attrs(dest_dir, dir_attrs)
+
+
+def apply_dir_attrs(dest_dir: str, dir_attrs: Dict[str, Tuple[int, int]]) -> None:
+    """Apply the directory modes and mtimes ``extract_tar_layer`` collected.
+
+    Args:
+        dest_dir: Directory the layers were extracted onto.
+        dir_attrs: {canonical path: (mode, mtime)} of the extracted directories.
+    """
     # Children first, so a parent's restrictive mode cannot block them.
-    for dir_path, mode, mtime in reversed(dir_mtimes):
+    for rel in sorted(
+        dir_attrs, key=lambda rel: -1 if rel == "." else rel.count("/"), reverse=True
+    ):
+        mode, mtime = dir_attrs[rel]
+        dir_path = os.path.join(dest_dir, rel)
         try:
+            # A path since replaced by a file or a symlink keeps its own
+            # attributes: chmod/utime would follow the symlink.
+            if not stat.S_ISDIR(os.lstat(dir_path).st_mode):
+                continue
             if mode:
                 os.chmod(dir_path, mode)
             os.utime(dir_path, (mtime, mtime))
@@ -624,15 +822,53 @@ def mkfs_erofs_path() -> Optional[str]:
     path = shutil.which("mkfs.erofs")
     if path is None:
         return None
+    if "--tar" not in _mkfs_erofs_help(path):
+        return None
+    return path
+
+
+@lru_cache(maxsize=4)
+def _mkfs_erofs_help(path: str) -> str:
+    """What ``mkfs.erofs --help`` prints, or "" if it can't run."""
     try:
         res = subprocess.run(
             [path, "--help"], capture_output=True, text=True, timeout=30
         )
     except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return res.stdout + res.stderr
+
+
+@lru_cache(maxsize=4)
+def _mkfs_erofs_version(path: str) -> Optional[str]:
+    """What ``mkfs.erofs -V`` prints (``mkfs.erofs 1.8.5``), or None if it
+    can't run."""
+    try:
+        res = subprocess.run(
+            [path, "-V"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    if "--tar" not in res.stdout + res.stderr:
+    lines = (res.stdout + res.stderr).strip().splitlines()
+    # erofs-utils 1.7 prints its version and then rejects -V, exiting 1.
+    if not lines or not lines[0].startswith("mkfs.erofs"):
         return None
-    return path
+    return lines[0].strip()
+
+
+def mkfs_erofs_pins_build_time() -> bool:
+    """Whether ``mkfs.erofs`` has ``--mkfs-time`` (erofs-utils 1.8+).
+
+    With it, ``-T0 --mkfs-time`` fixes only the superblock's build time and
+    leaves each file's mtime alone; without it, ``-T`` would also reset
+    every file's mtime.
+    """
+    path = mkfs_erofs_path()
+    return path is not None and "--mkfs-time" in _mkfs_erofs_help(path)
 
 
 # EROFS keeps its superblock at this offset, in this many bytes.
@@ -686,15 +922,44 @@ def require_mkfs_erofs() -> str:
 
 
 def expected_extract_marker() -> str:
-    """The ``.extracted`` content a cache entry of the current format carries."""
-    return json.dumps({"format": _EXTRACT_FORMAT}, sort_keys=True)
+    """The ``.extracted`` content a cache entry of the current format carries.
+
+    It names the ``mkfs.erofs`` version too: erofs-utils releases lay out
+    the same tree differently (1.8 numbers inodes from 0, 1.9 from 1), so an
+    upgrade rebuilds cached images rather than mixing builds that a
+    checkpoint can't restore across.
+    """
+    path = mkfs_erofs_path()
+    version = _mkfs_erofs_version(path) if path is not None else None
+    return json.dumps(
+        {"format": _EXTRACT_FORMAT, "mkfs_erofs": version}, sort_keys=True
+    )
 
 
-def _owner_filter(ownership: Dict[str, Tuple[int, int]]):
-    """``tar.add`` filter giving members the image's recorded owners."""
+def _owner_filter(
+    ownership: Dict[str, Tuple[int, int]],
+    created: Optional[Set[str]] = None,
+    modes: Optional[Dict[str, int]] = None,
+):
+    """``tar.add`` filter giving members the image's recorded owners.
+
+    The root and the entries Ray created (``created``: the seeded /tmp and
+    its keep file, parents a layer implied) get mtime 0, so separate nodes and
+    rebuilt image caches produce identical images. Entries the image ships
+    keep their archived mtimes, and their archived modes (``modes``) rather
+    than the ones on disk, which the worker's umask and the build's need to
+    read them can change.
+    """
+    created = created or set()
+    modes = modes or {}
 
     def _filter(ti: tarfile.TarInfo) -> tarfile.TarInfo:
-        ids = ownership.get(os.path.normpath(ti.name))
+        norm = os.path.normpath(ti.name)
+        if norm == "." or norm in created:
+            ti.mtime = 0
+        if norm in modes:
+            ti.mode = modes[norm]
+        ids = ownership.get(norm)
         ti.uid, ti.gid = ids if ids else (0, 0)
         ti.uname = ti.gname = ""
         return ti
@@ -702,51 +967,41 @@ def _owner_filter(ownership: Dict[str, Tuple[int, int]]):
     return _filter
 
 
-def _seed_tmp(rootfs_dir: str) -> None:
+def _seed_tmp(
+    rootfs_dir: str,
+    created: Optional[Set[str]] = None,
+    modes: Optional[Dict[str, int]] = None,
+) -> None:
     """Docker parity for /tmp: world-writable, sticky, and non-empty.
 
     runsc mounts a private tmpfs over an *empty* /tmp, which breaks
     rename(2) from /tmp with EXDEV; one dotfile keeps /tmp on the rootfs.
     A ``tmp`` symlink is followed inside the tree (``_resolve_in_root``):
     the directory it names in the image is what gets the mode and the file.
+    The canonical paths of the entries it creates go into ``created``, and
+    the directories it adds them to keep their mtimes. The directory's
+    archived mode leaves ``modes``, so the image gets 1777.
     """
+    mtimes: Dict[str, int] = {}
     try:
-        tmp_dir, _ = _resolve_in_root(rootfs_dir, "tmp")
-        os.makedirs(tmp_dir, exist_ok=True)
+        tmp_dir, tmp_rel = _resolve_in_root(rootfs_dir, "tmp")
+        _makedirs_recorded(rootfs_dir, tmp_dir, created, mtimes)
         os.chmod(tmp_dir, 0o1777)
-        _create_nofollow(os.path.join(tmp_dir, ".ray-sandbox-keep"))
+        # The keep file stops runsc from mounting a tmpfs over /tmp, so /tmp
+        # must be world-writable and sticky in the image too, whatever mode
+        # the image shipped it with: the build takes this one from disk.
+        if modes is not None:
+            modes.pop(os.path.normpath(tmp_rel), None)
+        _snapshot_mtime(mtimes, tmp_dir)
+        if _create_nofollow(os.path.join(tmp_dir, ".ray-sandbox-keep")):
+            if created is not None:
+                created.add(
+                    os.path.normpath(os.path.join(tmp_rel, ".ray-sandbox-keep"))
+                )
     except OSError:
         pass
-
-
-# Mount points runsc needs in the root filesystem: its mandatory mounts plus
-# the ones Ray's OCI spec adds. A read-only root gets no overlay (runsc drops
-# it for spec.root.readonly), so an immutable EROFS image must ship them.
-_MOUNTPOINT_DIRS = ("proc", "sys", "dev", "dev/pts", "dev/shm", "run", "tmp")
-_MOUNTPOINT_FILES = ("etc/resolv.conf", "etc/hosts", "etc/hostname")
-
-
-def _seed_mountpoints(rootfs_dir: str) -> None:
-    """Create the mount points runsc expects, where the image lacks them.
-
-    Each parent is resolved inside the tree (``_resolve_in_root``), so an
-    image whose ``etc`` or ``dev`` is a symlink to a host directory gets its
-    seeds where the sandbox will look for them, never on the host. A last
-    component that already exists, as a symlink included, is left alone.
-    """
-    for rel in _MOUNTPOINT_DIRS + _MOUNTPOINT_FILES:
-        try:
-            parent, _ = _resolve_in_root(rootfs_dir, os.path.dirname(rel))
-            path = os.path.join(parent, os.path.basename(rel))
-            if os.path.lexists(path):
-                continue
-            if rel in _MOUNTPOINT_DIRS:
-                os.makedirs(path, mode=0o755)
-            else:
-                os.makedirs(parent, exist_ok=True)
-                _create_nofollow(path)
-        except OSError:
-            pass
+    finally:
+        _restore_mtimes(mtimes)
 
 
 def _stream_tree(tar: tarfile.TarFile, path: str, arcname: str, owner_filter) -> None:
@@ -781,7 +1036,11 @@ def _stream_tree(tar: tarfile.TarFile, path: str, arcname: str, owner_filter) ->
 
 
 def build_erofs_image(
-    rootfs_dir: str, ownership: Dict[str, Tuple[int, int]], out_path: str
+    rootfs_dir: str,
+    ownership: Dict[str, Tuple[int, int]],
+    out_path: str,
+    created: Optional[Set[str]] = None,
+    modes: Optional[Dict[str, int]] = None,
 ) -> None:
     """Build an EROFS image of ``rootfs_dir`` carrying the image's real owners.
 
@@ -805,23 +1064,52 @@ def build_erofs_image(
             they're read; the caller removes what's left.
         ownership: {path: (uid, gid)} recorded during extraction.
         out_path: Destination image file.
+        created: Canonical paths of the entries Ray created rather than
+            the image shipped; they get mtime 0, like the root.
+        modes: {path: archived permission bits} recorded during
+            extraction, which replace the modes on disk.
     """
     mkfs = require_mkfs_erofs()
     # mkfs.erofs's output goes to a file: with a pipe, it could block on a
     # full pipe while this side blocks on a full stdin.
     with tempfile.TemporaryFile() as output:
         proc = subprocess.Popen(
-            [mkfs, "--tar=f", f"-b{mmap.PAGESIZE}", "-E^inline_data", out_path],
+            [
+                mkfs,
+                "--tar=f",
+                f"-b{mmap.PAGESIZE}",
+                "-E^inline_data",
+                # Build the same image byte for byte on every node and every
+                # time: a checkpointed sandbox restores only onto an
+                # identical image (gVisor rejects an EROFS root filesystem
+                # whose superblock differs at all), whether on another node
+                # or after the cached image was evicted and rebuilt.
+                # Extended inodes, which carry each file's own mtime, keep
+                # the layout independent of when mkfs runs, and a fixed UUID
+                # and build time keep the superblock the same. Files keep
+                # their mtimes.
+                "-Eforce-inode-extended",
+                "-U00000000-0000-0000-0000-000000000000",
+                *(["-T0", "--mkfs-time"] if mkfs_erofs_pins_build_time() else []),
+                out_path,
+            ],
             stdin=subprocess.PIPE,
             stdout=output,
             stderr=subprocess.STDOUT,
+            # mkfs.erofs reads SOURCE_DATE_EPOCH, which would override -T0
+            # and clamp file mtimes (or fail the build when malformed), so
+            # an ambient value from a worker image or runtime_env would make
+            # this node's build differ from every other.
+            env={k: v for k, v in os.environ.items() if k != "SOURCE_DATE_EPOCH"},
         )
         try:
             try:
                 with tarfile.open(
                     fileobj=proc.stdin, mode="w|", bufsize=1 << 20
                 ) as tar:
-                    _stream_tree(tar, rootfs_dir, ".", _owner_filter(ownership))
+                    _stream_tree(
+                        tar, rootfs_dir, ".", _owner_filter(ownership, created, modes)
+                    )
                 proc.stdin.close()
             except BrokenPipeError:
                 # mkfs.erofs stopped reading; its exit status and output say why.
@@ -849,7 +1137,7 @@ _USERS_SUBDIR = ".users"
 
 
 def image_cache_max_bytes(images_dir: str) -> int:
-    """Return the image cache size cap in bytes, or 0 for no cap.
+    """Return the combined image and layer cache size cap, or 0 for no cap.
 
     ``RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES`` sets the cap explicitly; ``0``
     disables eviction. Unset, the cap defaults to half of the filesystem
@@ -1009,17 +1297,16 @@ def evict_least_recently_used_images(
     keep: Optional[str] = None,
     min_free_bytes: int = 0,
 ) -> None:
-    """Evict least-recently-extracted images until the cache fits ``max_bytes``
+    """Evict cached layers, then images until the cache fits ``max_bytes``
     and its filesystem has ``min_free_bytes`` free.
 
-    Nodes cache every image they ever ran, so without a cap a long-lived
-    node eventually fills its disk, and the cache also gives way when
-    sandboxes' overlays or anything else fill it. Candidates are fully extracted images
-    (``.extracted`` marker present) and ``<name>.tar`` archives left behind
-    by earlier Ray versions, oldest first. An image is skipped when a live sandbox uses it, when its
-    per-image lock is held (a pull in progress), or when it is ``keep``. The
-    in-use check is repeated under the lock, which is also where pulls
-    register their users, so a marked image is never removed.
+    Entries are sorted by priority, then modification time: layers have priority
+    0 and go first in last-used order; fully extracted images (``.extracted``
+    marker present) and legacy tar archives have priority 1 and follow in
+    extraction order. Locked entries, pinned images and ``keep`` are skipped.
+    Image pins are rechecked under the same lock that pulls hold when registering
+    users.
+    Open layer files remain readable after eviction.
 
     Args:
         images_dir: Root image cache directory.
@@ -1031,7 +1318,11 @@ def evict_least_recently_used_images(
         names = os.listdir(images_dir)
     except OSError:
         return
-    entries = []  # (mtime, name, image_dir or None, tar_path, size)
+    # (priority, mtime, name, image_dir or None, file_path, size)
+    entries = [
+        (0, mtime, name, None, os.path.join(images_dir, name), size)
+        for mtime, name, size in layer_cache.cached_blobs(images_dir)
+    ]
     for name in names:
         path = os.path.join(images_dir, name)
         if name.endswith(".tar") and os.path.isfile(path):
@@ -1041,6 +1332,7 @@ def evict_least_recently_used_images(
                 try:
                     entries.append(
                         (
+                            1,
                             os.path.getmtime(path),
                             stem,
                             None,
@@ -1065,11 +1357,11 @@ def evict_least_recently_used_images(
             continue  # Concurrently deleted; keep going.
         tar_path = os.path.join(images_dir, f"{name}.tar")
         size = _dir_size_bytes(path) + _file_size_bytes(tar_path)
-        entries.append((mtime, name, path, tar_path, size))
+        entries.append((1, mtime, name, path, tar_path, size))
 
     total = sum(entry[-1] for entry in entries)
     free = _free_bytes(images_dir)
-    for _, name, img_dir, tar_path, size in sorted(entries):
+    for priority, mtime, name, img_dir, tar_path, size in sorted(entries):
         if (max_bytes is None or total <= max_bytes) and (
             free is None or free >= min_free_bytes
         ):
@@ -1083,6 +1375,14 @@ def evict_least_recently_used_images(
                 # A pull may have registered a user since the scan.
                 if img_dir is not None and _has_users(img_dir):
                     continue
+                if img_dir is None:
+                    try:
+                        # Recheck under the lock: a pull may have reused the
+                        # blob and updated its mtime since the initial scan.
+                        if os.path.getmtime(tar_path) != mtime:
+                            continue
+                    except FileNotFoundError:
+                        pass  # Count an entry another pull already evicted.
                 # Another pull may have evicted it since the scan.
                 if img_dir is not None and os.path.isdir(img_dir):
                     _rename_for_deletion(img_dir)
@@ -1094,10 +1394,44 @@ def evict_least_recently_used_images(
             continue  # Locked by an in-progress pull; try the next one.
         # Delete the image once its lock is free, so a pull of it doesn't wait
         # for the delete.
-        _remove_stale_deletions(images_dir)
+        if img_dir is not None:
+            _remove_stale_deletions(images_dir)
         total -= size
         free = _free_bytes(images_dir)
-        logger.info("Evicted cached sandbox image %s (%d bytes)", name, size)
+        logger.info(
+            "Evicted cached sandbox %s %s (%d bytes)",
+            "layer" if priority == 0 else "image",
+            name,
+            size,
+        )
+
+
+def reserve_image_cache_space(image_dir: str, needed_bytes: int) -> None:
+    """Evict other cached images until ``needed_bytes`` more fit in the cache.
+
+    Args:
+        image_dir: The cached image that is about to grow.
+        needed_bytes: How much it grows by.
+
+    Raises:
+        SandboxCreationError: If the cache's free-space floor can't be kept.
+    """
+    images_dir = os.path.dirname(image_dir)
+    max_cache = image_cache_max_bytes(images_dir)
+    min_free = image_cache_min_free_bytes(images_dir) + needed_bytes
+    evict_least_recently_used_images(
+        images_dir,
+        max(max_cache - needed_bytes, 0) if max_cache > 0 else None,
+        keep=os.path.basename(image_dir),
+        min_free_bytes=min_free,
+    )
+    free = _free_bytes(images_dir)
+    if free is not None and free < min_free:
+        raise SandboxCreationError(
+            f"Not enough disk space to extract the image rootfs: need {min_free} "
+            f"bytes free, including the image cache's free-space floor, "
+            f"but only {free} are."
+        )
 
 
 def pull_and_extract_container_image(
@@ -1167,6 +1501,12 @@ def pull_and_extract_container_image(
                     _drop_stale_rootfs_tree(target_dir)
                     return _finish()
 
+            if _has_users(target_dir):
+                raise SandboxCreationError(
+                    f"Cannot refresh cached image {image!r} while sandboxes are "
+                    "using it. Stop those sandboxes before retrying."
+                )
+
             # Checked before any download: without it the pull cannot finish.
             require_mkfs_erofs()
 
@@ -1176,16 +1516,31 @@ def pull_and_extract_container_image(
             os.makedirs(tmp_extract_dir, mode=0o755, exist_ok=True)
             tmp_rootfs_dir = os.path.join(tmp_extract_dir, "rootfs")
             os.makedirs(tmp_rootfs_dir, mode=0o755, exist_ok=True)
+            # The image's root directory: its mode must not depend on the
+            # worker's umask.
+            os.chmod(tmp_rootfs_dir, 0o755)
+            # Canonical paths of the entries Ray creates rather than the image
+            # ships, which the build gives a fixed mtime.
+            created: Set[str] = set()
+            # Archived modes of the files and directories the image ships.
+            modes: Dict[str, int] = {}
             try:
                 ownership = _extract_image_layers(
-                    image, tmp_rootfs_dir, tmp_extract_dir, timeout_seconds, images_dir
+                    image,
+                    tmp_rootfs_dir,
+                    tmp_extract_dir,
+                    timeout_seconds,
+                    images_dir,
+                    created,
+                    modes,
                 )
-                _seed_tmp(tmp_rootfs_dir)
-                _seed_mountpoints(tmp_rootfs_dir)
+                _seed_tmp(tmp_rootfs_dir, created, modes)
                 build_erofs_image(
                     tmp_rootfs_dir,
                     ownership,
                     os.path.join(tmp_extract_dir, ROOTFS_IMAGE),
+                    created,
+                    modes,
                 )
             except Exception:
                 shutil.rmtree(tmp_extract_dir, ignore_errors=True)
@@ -1230,69 +1585,29 @@ def pull_and_extract_container_image(
             _remove_stale_deletions(images_dir)
 
 
-def _download_blob(
-    url: str,
-    headers: Dict[str, str],
-    auth_header: Optional[str],
-    timeout_seconds: float,
-    blob_dir: str,
-    stop: threading.Event,
-) -> BinaryIO:
-    """Download a registry blob into an anonymous temporary file.
-
-    Args:
-        url: The blob's URL.
-        headers: Request headers.
-        auth_header: The registry's ``Authorization`` value, if any.
-        timeout_seconds: Network request timeout.
-        blob_dir: Directory for the temporary file.
-        stop: Set to end the download early.
-
-    Returns:
-        The file, rewound; a partial one if ``stop`` was set meanwhile.
-    """
-    blob = tempfile.TemporaryFile(dir=blob_dir)
-    if stop.is_set():
-        return blob
-    try:
-        req = _registry_request(url, headers, auth_header)
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            while not stop.is_set():
-                # read1 returns what has arrived, so a stop takes effect soon.
-                chunk = resp.read1(1 << 20)
-                if not chunk:
-                    break
-                blob.write(chunk)
-        blob.seek(0)
-    except BaseException:
-        blob.close()
-        raise
-    return blob
-
-
 def _download_blobs(
-    urls: List[str],
+    digests: List[str],
+    base_url: str,
     headers: Dict[str, str],
     auth_header: Optional[str],
     timeout_seconds: float,
     blob_dir: str,
 ) -> Iterator[BinaryIO]:
-    """Yield registry blobs in order, downloading a few of them at a time.
+    """Yield cached layers in manifest order while later layers download.
 
-    The caller extracts each layer while the ones after it download, and
-    closes each blob it gets. Closing the generator, as on an error, returns
-    at once: downloads still running stop at their next read, and the blobs
-    nobody took get closed.
+    The caller closes each blob. Closing the generator stops outstanding
+    downloads and closes the blobs nobody took.
 
     Args:
-        urls: Blob URLs, in the order to yield them.
-        headers: Request headers.
-        auth_header: The registry's ``Authorization`` value, if any.
+        digests: Layer digests in manifest order.
+        base_url: Registry blob URL prefix to which each digest is appended.
+        headers: Headers to include in registry requests.
+        auth_header: Optional Authorization header value for registry requests.
         timeout_seconds: Network request timeout.
-        blob_dir: Directory for the temporary files.
+        blob_dir: Image cache directory, whose layer cache keeps the blobs.
 
     Yields:
-        BinaryIO: Each blob, as a rewound temporary file.
+        BinaryIO: Cached layer blobs in manifest order; the caller closes each blob.
     """
     stop = threading.Event()
     pool = concurrent.futures.ThreadPoolExecutor(
@@ -1300,9 +1615,14 @@ def _download_blobs(
     )
     downloads = [
         pool.submit(
-            _download_blob, url, headers, auth_header, timeout_seconds, blob_dir, stop
+            layer_cache.fetch_blob,
+            blob_dir,
+            digest,
+            _registry_request(base_url + digest, headers, auth_header),
+            timeout_seconds,
+            stop,
         )
-        for url in urls
+        for digest in digests
     ]
     yielded = 0
     try:
@@ -1329,19 +1649,26 @@ def _extract_image_layers(
     image_dir: str,
     timeout_seconds: float,
     blob_dir: str,
+    created: Optional[Set[str]] = None,
+    modes: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Tuple[int, int]]:
     """Flatten ``image`` into ``rootfs_dir`` and return its recorded owners.
 
     ``image`` is a local tar archive or a registry reference. A registry
-    image's config is written to ``image_dir/.image_config.json`` and its
-    layer blobs are spooled through ``blob_dir``.
+    image's config and manifest are written to ``image_dir/.image_config.json``
+    and ``image_dir/.manifest.json``, respectively, and its
+    layer blobs come from the shared layer cache under ``blob_dir``.
 
     Args:
         image: Container image name or path to a local tar archive.
         rootfs_dir: Empty directory that receives the flattened tree.
         image_dir: Directory that receives the image config.
         timeout_seconds: Network request timeout.
-        blob_dir: Directory for temporary layer blobs.
+        blob_dir: Image cache directory, whose layer cache keeps the blobs.
+        created: Receives the canonical paths of the parent directories the
+            layers imply but don't ship (see ``extract_tar_layer``).
+        modes: Receives the archived permission bits of the files and
+            directories the layers ship (see ``extract_tar_layer``).
 
     Returns:
         {path: (uid, gid)} for every path shipped with a non-root owner.
@@ -1353,7 +1680,9 @@ def _extract_image_layers(
     if os.path.isfile(image):
         try:
             with open(image, "rb") as f:
-                extract_tar_layer(f, rootfs_dir, ownership=ownership)
+                extract_tar_layer(
+                    f, rootfs_dir, ownership=ownership, created=created, modes=modes
+                )
         except Exception as err:
             raise SandboxCreationError(
                 f"Failed to extract local image archive '{image}': {err}"
@@ -1413,6 +1742,8 @@ def _extract_image_layers(
             )
             with urllib.request.urlopen(sub_req, timeout=timeout_seconds) as resp:
                 manifest_data = json.loads(resp.read().decode("utf-8"))
+        with open(os.path.join(image_dir, ".manifest.json"), "w") as f:
+            json.dump(manifest_data, f)
 
         # extract image config so we can reference metadata bout the image later.
         config_desc = manifest_data.get("config")
@@ -1441,16 +1772,25 @@ def _extract_image_layers(
                 f"No layers found in manifest for image '{image}'"
             )
 
-        blob_urls = [
-            f"{registry_base_url(registry)}/v2/{repo}/blobs/{layer['digest']}"
-            for layer in layers
-        ]
+        digests = [layer["digest"] for layer in layers]
+        base_url = f"{registry_base_url(registry)}/v2/{repo}/blobs/"
         with contextlib.closing(
-            _download_blobs(blob_urls, headers, auth_header, timeout_seconds, blob_dir)
+            _download_blobs(
+                digests, base_url, headers, auth_header, timeout_seconds, blob_dir
+            )
         ) as blobs:
+            dir_attrs: Dict[str, Tuple[int, int]] = {}
             for blob in blobs:
                 with blob:
-                    extract_tar_layer(blob, rootfs_dir, ownership=ownership)
+                    extract_tar_layer(
+                        blob,
+                        rootfs_dir,
+                        ownership=ownership,
+                        dir_attrs=dir_attrs,
+                        created=created,
+                        modes=modes,
+                    )
+            apply_dir_attrs(rootfs_dir, dir_attrs)
 
     except Exception as err:
         if isinstance(err, SandboxCreationError):

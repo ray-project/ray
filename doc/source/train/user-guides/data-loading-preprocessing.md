@@ -505,7 +505,7 @@ This section covers tabular or structured data. To preprocess unstructured data,
 For tabular data, use Ray Data {ref}`preprocessors <preprocessor-ref>`, which implement common data preprocessing operations. To use them with Ray Train trainers, apply them to the dataset before you pass it to a trainer. The following example scales some columns, concatenates the results, and saves the fitted preprocessor with the training run:
 
 ```{testcode}
-import base64
+import os
 import numpy as np
 from tempfile import TemporaryDirectory
 
@@ -528,10 +528,7 @@ concatenator = Concatenator(columns=columns_to_concatenate, dtype=np.float32)
 dataset = scaler.fit_transform(dataset)
 dataset = concatenator.fit_transform(dataset)
 
-def train_loop_per_worker():
-    context = train.get_context()
-    print(context.get_metadata())  # prints {"preprocessor_pkl": ...}
-
+def train_loop_per_worker(config):
     # Get an iterator to the dataset we passed in below.
     it = train.get_dataset_shard("train")
     for _ in range(2):
@@ -539,33 +536,31 @@ def train_loop_per_worker():
         for batch in it.iter_batches(batch_size=128, prefetch_batches=10):
             print("Do some training on batch", batch)
 
-    # Save a checkpoint.
+    # Save a checkpoint from the rank 0 worker, including the fitted preprocessor.
     with TemporaryDirectory() as temp_dir:
-        train.report(
-            {"score": 2.0},
-            checkpoint=Checkpoint.from_directory(temp_dir),
-        )
-
-# Serialize the preprocessor. Since serialize() returns bytes,
-# convert to base64 string for JSON compatibility.
-serialized_preprocessor = base64.b64encode(scaler.serialize()).decode("ascii")
+        checkpoint = None
+        if train.get_context().get_world_rank() == 0:
+            with open(os.path.join(temp_dir, "preprocessor.bin"), "wb") as f:
+                f.write(config["serialized_preprocessor"])
+            checkpoint = Checkpoint.from_directory(temp_dir)
+        train.report({"score": 2.0}, checkpoint=checkpoint)
 
 my_trainer = TorchTrainer(
     train_loop_per_worker,
+    # Pass the serialized preprocessor to the training function.
+    train_loop_config={"serialized_preprocessor": scaler.serialize()},
     scaling_config=ScalingConfig(num_workers=2),
     datasets={"train": dataset},
-    metadata={"preprocessor_pkl": serialized_preprocessor},
 )
-
-# Get the fitted preprocessor back from the result metadata.
-metadata = my_trainer.fit().checkpoint.get_metadata()
-# Decode from base64 before deserializing
-serialized_data = base64.b64decode(metadata["preprocessor_pkl"])
-print(StandardScaler.deserialize(serialized_data))
+result = my_trainer.fit()
+# Get the fitted preprocessor back from the latest checkpoint.
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
+    with open(os.path.join(checkpoint_dir, "preprocessor.bin"), "rb") as f:
+        print(StandardScaler.deserialize(f.read()))
 ```
 
 
-This example persists the fitted preprocessor with the `Trainer(metadata={...})` constructor argument. This argument specifies a dict that's available from `TrainContext.get_metadata()`, and from `checkpoint.get_metadata()` for checkpoints that the trainer saves. With this metadata, you can recreate the fitted preprocessor for inference.
+This example passes the serialized preprocessor to the training function through `train_loop_config` and saves it in the checkpoint directory. With the checkpoint, you can recreate the fitted preprocessor for inference.
 
 (train-debugging-data-loading-bottlenecks)=
 
@@ -702,7 +697,7 @@ The following table maps each drill-down result to the performance tips that add
 * - A single rank straggles
   - {ref}`isolating-ray-data-worker-processes`
 * - Batching dominates and you use a large local shuffle buffer
-  - {ref}`map_batches_shuffle`
+  - {ref}`shuffle_batches_shuffle`
 ```
 
 For lower-level, per-operator timings that these panels don't cover, see the {ref}`Ray Data dashboard <ray-data-dashboard>` and {ref}`Ray Data stats <ray-data-stats>`.
@@ -850,7 +845,7 @@ trainer = TorchTrainer(
 ```
 
 :::{tip}
-Before you isolate Ray Data tasks from training nodes, try offloading the heavy work from training workers to the data pipeline. {ref}`Scale out expensive collation <scaling_collation_functions>`, and use {ref}`map_batches-based shuffling <map_batches_shuffle>` instead of large local shuffle buffers. These changes reduce CPU pressure on training workers and often eliminate the need for node isolation.
+Before you isolate Ray Data tasks from training nodes, try offloading the heavy work from training workers to the data pipeline. {ref}`Scale out expensive collation <scaling_collation_functions>`, and use {ref}`shuffle_batches <shuffle_batches_shuffle>` instead of large local shuffle buffers. These changes reduce CPU pressure on training workers and often eliminate the need for node isolation.
 :::
 
 For details on tuning Ray Data, see {ref}`data_performance_tips`.

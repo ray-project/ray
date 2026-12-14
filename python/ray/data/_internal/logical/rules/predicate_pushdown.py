@@ -1,7 +1,12 @@
 import copy
 from dataclasses import dataclass, is_dataclass, replace
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    append_unique_predicate,
+    derive_implied_predicate,
+    has_arithmetic,
+)
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
@@ -15,6 +20,7 @@ from ray.data._internal.logical.operators import (
     AbstractMap,
     Filter,
     Join,
+    JoinSide,
     Limit,
     Project,
     RandomShuffle,
@@ -23,8 +29,13 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
+    get_column_references,
 )
-from ray.data.expressions import BinaryExpr, Expr, Operation, col
+from ray.data.expressions import Expr, Operation, col
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_and_split_predicate_chain,
+)
 
 __all__ = [
     "PredicatePushdown",
@@ -59,8 +70,11 @@ class PredicatePushdown(Rule):
     - PASSTHROUGH: Filter passes through unchanged (Sort, Repartition, Shuffle)
     - PASSTHROUGH_WITH_SUBSTITUTION: Filter passes through with column rebinding (Project)
     - PUSH_INTO_BRANCHES: Filter is pushed into each branch (Union)
-    - CONDITIONAL: Filter may be pushed based on analysis (Join - analyzes which side
-      the predicate references and pushes to that side if safe for the join type)
+    - CONDITIONAL: Filter may be pushed based on analysis (Join - splits the
+      predicate's top level ``AND`` chain, pushes each conjunct to the side it
+      references if that is safe for the join type, and keeps the rest above;
+      a kept conjunct still pushes the weaker one-sided predicates it implies,
+      see ``_derive_one_sided_predicate``)
     """
 
     def apply(self, plan: LogicalPlan) -> LogicalPlan:
@@ -100,6 +114,8 @@ class PredicatePushdown(Rule):
         return Filter(
             predicate_expr=combined_predicate,
             input_dependencies=[input_op.input_dependencies[0]],
+            processed_join_conjuncts=op.processed_join_conjuncts
+            + input_op.processed_join_conjuncts,
         )
 
     @classmethod
@@ -216,40 +232,27 @@ class PredicatePushdown(Rule):
         return visitor.visit(predicate_expr)
 
     @classmethod
-    def _combine_with_and(
-        cls, left: Optional[Expr], right: Optional[Expr]
-    ) -> Optional[Expr]:
-        """Combine two optional predicates with ``AND``, ignoring ``None``."""
-        if left is not None and right is not None:
-            return left & right
-        return left if left is not None else right
+    def _split_by_convertibility(
+        cls, predicate: Expr, pushes_arithmetic: bool
+    ) -> _ConvertibilitySplit:
+        """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest.
 
-    @classmethod
-    def _split_by_convertibility(cls, predicate: Expr) -> _ConvertibilitySplit:
-        """Split a predicate into PyArrow convertible and residual parts.
-
-        Walks the top level ``AND`` chain and buckets each conjunct by whether
-        it can be lowered to PyArrow. The convertible part can be pushed into
-        the datasource while the residual part stays as a ``Filter`` above it.
-
-        Args:
-            predicate: The predicate expression to split.
-
-        Returns:
-            A ``_ConvertibilitySplit`` whose ``convertible`` and ``residual``
-            fields hold the two parts. Both are optional.
+        Arithmetic is pushed only into a V2 file read, which types it with the
+        read's schema; untyped, PyArrow computes it differently from Ray.
         """
-        if isinstance(predicate, BinaryExpr) and predicate.op == Operation.AND:
-            left = cls._split_by_convertibility(predicate.left)
-            right = cls._split_by_convertibility(predicate.right)
-            return _ConvertibilitySplit(
-                convertible=cls._combine_with_and(left.convertible, right.convertible),
-                residual=cls._combine_with_and(left.residual, right.residual),
-            )
-
-        if predicate._is_pyarrow_convertible():
-            return _ConvertibilitySplit(convertible=predicate, residual=None)
-        return _ConvertibilitySplit(convertible=None, residual=predicate)
+        convertible: List[Expr] = []
+        residual: List[Expr] = []
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
+            if conjunct._is_pyarrow_convertible() and (
+                pushes_arithmetic or not has_arithmetic(expr=conjunct)
+            ):
+                convertible.append(conjunct)
+            else:
+                residual.append(conjunct)
+        return _ConvertibilitySplit(
+            convertible=_combine_predicate_chain(convertible, Operation.AND),
+            residual=_combine_predicate_chain(residual, Operation.AND),
+        )
 
     @classmethod
     def _try_push_down_predicate(cls, op: LogicalOperator) -> LogicalOperator:
@@ -259,6 +262,13 @@ class PredicatePushdown(Rule):
         filter_op: Filter = op
         input_op = filter_op.input_dependencies[0]
         predicate_expr = filter_op.predicate_expr
+
+        # Do not relocate a filter whose predicate is non-idempotent
+        # (random/uuid/monotonically_increasing_id): pushing it or any of its
+        # conjuncts into a read, through a pass-through operator, into Union
+        # branches, or to a Join side changes the rows the expression sees.
+        if not predicate_expr.is_idempotent():
+            return filter_op
 
         # Case 1: Check if operator supports predicate pushdown (e.g., Read).
         # The read stage never renames columns (renaming is always carried
@@ -274,7 +284,10 @@ class PredicatePushdown(Rule):
             # stay as a Filter. Split the top level AND chain so the convertible
             # conjuncts can still be pushed while the residual ones are kept as
             # a Filter above the read.
-            split = cls._split_by_convertibility(predicate_expr)
+            split = cls._split_by_convertibility(
+                predicate=predicate_expr,
+                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
+            )
 
             if split.convertible is None:
                 return filter_op
@@ -291,14 +304,6 @@ class PredicatePushdown(Rule):
             if split.residual is None:
                 return result_op
             return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
-
-        # Datasource pushdown (Case 1) only lowers PyArrow-convertible (hence
-        # idempotent) conjuncts. Beyond that, do not relocate a filter whose predicate
-        # is non-idempotent (random/uuid/monotonically_increasing_id): pushing it
-        # through a pass-through operator, into Union branches, or to a Join side
-        # changes the row set / position the expression is evaluated over.
-        if not predicate_expr.is_idempotent():
-            return filter_op
 
         # Case 2: Check if operator allows predicates to pass through
         if isinstance(input_op, LogicalOperatorSupportsPredicatePassThrough):
@@ -365,38 +370,141 @@ class PredicatePushdown(Rule):
 
     @classmethod
     def _push_filter_through_conditionally(
-        cls, filter_op: Filter, conditional_op: LogicalOperator
+        cls,
+        filter_op: Filter,
+        conditional_op: LogicalOperator,
     ) -> LogicalOperator:
-        """Handle conditional pushdown for operators like Join.
-
-        For operators with multiple inputs, we can push predicates that reference
-        only one side down to that side, when semantically safe.
+        """Push each ``AND`` conjunct of ``filter_op`` to the join side that accepts it
+        (rebound to that input's column names); the rest stays as a residual Filter.
         """
-        # Check if operator supports conditional pushdown by having the required method
-        if not hasattr(conditional_op, "which_side_to_push_predicate"):
+        if not isinstance(conditional_op, Join):
+            return filter_op
+        # Step 1: Build the mapping from output to input column names.
+        output_to_input_by_side = conditional_op.output_to_input_columns()
+        if output_to_input_by_side is None:
             return filter_op
 
-        push_side = conditional_op.which_side_to_push_predicate(
-            filter_op.predicate_expr
-        )
+        inputs = conditional_op.input_dependencies
+        pushed: List[List[Expr]] = [[] for _ in inputs]
+        residual: List[Expr] = []
 
-        if push_side is None:
-            # Cannot push through
+        def push(side: JoinSide, predicate: Expr) -> None:
+            append_unique_predicate(
+                pushed[side.value],
+                cls._rename_to_input_columns(
+                    predicate, output_to_input_by_side[side.value]
+                ),
+            )
+
+        # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
+        # takes it and the rest stays above the join, but each side still gets the
+        # weaker predicate such a conjunct implies about that side alone.
+        for conjunct in _flatten_and_split_predicate_chain(
+            filter_op.predicate_expr, Operation.AND
+        ):
+            movable = any(
+                cls._can_push_to_side(
+                    conditional_op, output_to_input_by_side, side, conjunct
+                )
+                for side in JoinSide
+            )
+            if not movable:
+                residual.append(conjunct)
+                if any(
+                    conjunct.structurally_equals(done)
+                    for done in filter_op.processed_join_conjuncts
+                ):
+                    continue  # Its implications were pushed by an earlier pass.
+            for side in JoinSide:
+                # The conjunct itself if this side accepts it, else the weaker
+                # predicate it implies about that side alone, else nothing.
+                weaker_one_side_conjunct = cls._derive_one_sided_predicate(
+                    conjunct, conditional_op, output_to_input_by_side, side
+                )
+                if weaker_one_side_conjunct is not None:
+                    push(side, weaker_one_side_conjunct)
+
+        if not any(pushed):
             return filter_op
 
-        # Use the enum value directly as branch index
-        branch_idx = push_side.value
+        # Step 3: Push each side's conjuncts as one Filter into that input.
+        new_inputs = list(inputs)
+        for branch_idx, conjuncts in enumerate(pushed):
+            if not conjuncts:
+                continue
+            # `replace` copies every field of `filter_op`; reset the two that
+            # only make sense above the join(`per_block_limit` and `processed_join_conjuncts`).
+            branch_filter = replace(
+                filter_op,
+                predicate_expr=_combine_predicate_chain(conjuncts, Operation.AND),
+                input_dependencies=[new_inputs[branch_idx]],
+                per_block_limit=None,
+                processed_join_conjuncts=(),
+            )
+            branch_filter = cls._try_fuse_filters(branch_filter)
+            new_inputs[branch_idx] = cls._try_push_down_predicate(branch_filter)
 
-        # Push to the appropriate branch
-        new_inputs = list(conditional_op.input_dependencies)
-        branch_filter = Filter(
-            predicate_expr=filter_op.predicate_expr,
-            input_dependencies=[new_inputs[branch_idx]],
+        # Step 4: Rebuild the join; the residual stays above it, marked as
+        # processed so no later pass derives from it again.
+        new_op = cls._clone_op_with_new_inputs(conditional_op, new_inputs)
+        residual_predicate = _combine_predicate_chain(residual, Operation.AND)
+        if residual_predicate is None:
+            return new_op
+        return replace(
+            filter_op,
+            predicate_expr=residual_predicate,
+            input_dependencies=[new_op],
+            processed_join_conjuncts=tuple(residual),
         )
-        new_inputs[branch_idx] = cls._try_push_down_predicate(branch_filter)
 
-        # Return operator with updated input
-        return cls._clone_op_with_new_inputs(conditional_op, new_inputs)
+    @classmethod
+    def _can_push_to_side(
+        cls,
+        join: Join,
+        output_to_input_by_side: Tuple[Dict[str, str], Dict[str, str]],
+        side: JoinSide,
+        predicate: Expr,
+    ) -> bool:
+        """Whether predicate (over the join's output) can be evaluated on
+        side's input: the join type allows filtering that side early and the
+        input produces every column the predicate references.
+        """
+        if not join.allows_predicate_pushdown_to(side):
+            return False
+        side_columns = output_to_input_by_side[side.value]
+        return all(c in side_columns for c in get_column_references(predicate))
+
+    @classmethod
+    def _rename_to_input_columns(
+        cls, predicate: Expr, output_to_input: Dict[str, str]
+    ) -> Expr:
+        """Rewrite predicate from the join's output column names to the input's."""
+        substitutions = {
+            output_name: col(input_name)
+            for output_name, input_name in output_to_input.items()
+            if input_name != output_name
+        }
+        if not substitutions:
+            return predicate
+        return _ColumnSubstitutionVisitor(substitutions).visit(predicate)
+
+    @classmethod
+    def _derive_one_sided_predicate(
+        cls,
+        predicate: Expr,
+        join: Join,
+        output_to_input_by_side: Tuple[Dict[str, str], Dict[str, str]],
+        side: JoinSide,
+    ) -> Optional[Expr]:
+        """The weaker predicate ``predicate`` implies about ``side`` alone.
+
+        See ``derive_implied_predicate``; NOT, or a comparison across both
+        sides, derives nothing.
+        """
+        return derive_implied_predicate(
+            predicate,
+            lambda p: cls._can_push_to_side(join, output_to_input_by_side, side, p),
+        )
 
     @classmethod
     def _clone_op_with_new_inputs(
@@ -438,6 +546,9 @@ class PredicatePushdown(Rule):
                 right_columns_suffix=op.right_columns_suffix,
                 partition_size_hint=op.partition_size_hint,
                 aggregator_ray_remote_args=op.aggregator_ray_remote_args,
+                condition=op.condition,
+                left_condition_key_columns=op.left_condition_key_columns,
+                right_condition_key_columns=op.right_condition_key_columns,
             )
         if isinstance(op, Union) and is_dataclass(op):
             return Union(new_inputs)

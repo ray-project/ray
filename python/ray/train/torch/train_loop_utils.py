@@ -182,7 +182,7 @@ def prepare_data_loader(
     """Prepares :class:`~torch.utils.data.DataLoader` for distributed execution.
 
     This allows you to use the same exact code regardless of number of
-    workers or the device type being used (CPU, GPU).
+    workers or the device type being used (CPU, GPU, TPU).
 
     .. note::
 
@@ -222,12 +222,10 @@ def prepare_data_loader(
             the provided DataLoader.
         move_to_device: If set, automatically move the data
             returned by the data loader to the correct device.
-        auto_transfer: If set and device is GPU, another CUDA stream
-            is created to automatically copy data from host (CPU) memory
-            to device (GPU) memory (the default CUDA stream still runs the
-            training procedure). If device is CPU, it will be disabled
-            regardless of the setting. This configuration will be ignored
-            if ``move_to_device`` is False.
+        auto_transfer: If ``True`` and the device supports streams, such as on
+            GPU or TPU, copies batches to the device on a separate stream while
+            the current stream runs training. Ignored when ``move_to_device`` is
+            ``False`` or the device doesn't support streams.
 
     Returns:
         The prepared DataLoader.
@@ -651,14 +649,26 @@ class _WrappedDataLoader(DataLoader):
             return i
 
         with self.device_manager.get_stream_context(self._memcpy_stream):
-            if isinstance(item, collections.abc.Mapping):
+            if isinstance(item, torch.Tensor):
+                item_on_device = try_move_device(item)
+            elif isinstance(item, collections.abc.Mapping):
                 item_on_device = {k: self._move_to_device(v) for k, v in item.items()}
             elif isinstance(item, tuple):
-                item_on_device = tuple(self._move_to_device(i) for i in item)
+                if isinstance(item, torch.nn.utils.rnn.PackedSequence):
+                    # A namedtuple, but its constructor needs `batch_sizes` on CPU,
+                    # which its own `to()` takes care of.
+                    item_on_device = try_move_device(item)
+                else:
+                    moved = [self._move_to_device(i) for i in item]
+                    if hasattr(item, "_fields"):  # namedtuple, as default_collate does
+                        try:
+                            item_on_device = type(item)(*moved)
+                        except TypeError:  # subclass with a custom __new__
+                            item_on_device = tuple(moved)
+                    else:
+                        item_on_device = tuple(moved)
             elif isinstance(item, list):
                 item_on_device = [self._move_to_device(i) for i in item]
-            elif isinstance(item, torch.Tensor):
-                item_on_device = try_move_device(item)
             else:
                 logger.debug(
                     f"Data type {type(item)} doesn't support being moved to device."
