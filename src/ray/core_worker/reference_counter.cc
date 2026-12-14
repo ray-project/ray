@@ -1028,6 +1028,27 @@ std::optional<NodeID> ReferenceCounter::UpdateObjectPrimaryMoved(
   return node_to_free;
 }
 
+bool ReferenceCounter::MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                                  const NodeID &node_id) {
+  absl::MutexLock lock(&mutex_);
+  auto it = object_id_refs_.find(object_id);
+  if (it == object_id_refs_.end() || freed_objects_.contains(object_id) ||
+      !it->second.owned_by_us_ || it->second.OutOfScope(lineage_pinning_enabled_)) {
+    return false;
+  }
+  if (it->second.move_state_ != MoveState::MOVED) {
+    return false;
+  }
+  // With no primary (recovery is in flight), the reported copy becomes the primary.
+  // A copy on the primary's own node is the primary, so it must not be freed.
+  const std::optional<NodeID> &primary = it->second.pinned_at_node_id_;
+  if (!primary.has_value() || *primary == node_id || is_node_dead_(*primary)) {
+    return false;
+  }
+  it->second.locations_being_freed.insert(node_id);
+  return true;
+}
+
 bool ReferenceCounter::IsPlasmaObjectPinnedOrSpilled(const ObjectID &object_id,
                                                      bool *owned_by_us,
                                                      NodeID *pinned_at,

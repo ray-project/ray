@@ -3145,6 +3145,65 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMovedToDeadNode) {
   dead_consumer_rc.RemoveLocalReference(id, nullptr);
 }
 
+/// A retry of a streaming generator reports a moved object again from the
+/// producer's node. That copy is extra while the primary is on another node.
+TEST_F(ReferenceCountTest, TestMarkExtraCopyOfMovedObject) {
+  const NodeID producer = NodeID::FromRandom();
+  const NodeID consumer = NodeID::FromRandom();
+  auto add_object = [&](MoveState move_state) {
+    const ObjectID id = ObjectID::FromRandom();
+    rc->AddOwnedObject(id,
+                       {},
+                       rpc::Address(),
+                       "",
+                       0,
+                       LineageReconstructionEligibility::ELIGIBLE,
+                       /*add_local_ref=*/true,
+                       std::optional<NodeID>(producer),
+                       /*tensor_transport=*/std::nullopt,
+                       move_state);
+    rc->AddObjectLocation(id, producer);
+    return id;
+  };
+  auto add_moved_object = [&]() {
+    const ObjectID id = add_object(MoveState::MOVABLE);
+    EXPECT_TRUE(rc->TryCommitMoves({id}).ok());
+    rc->AddObjectLocation(id, consumer);
+    EXPECT_EQ(rc->UpdateObjectPrimaryMoved(id, consumer), producer);
+    // The producer's node deletes the moved copy.
+    rc->RemoveObjectLocation(id, producer);
+    return id;
+  };
+
+  // The retry's copy on the producer's node is extra, and recovery skips it.
+  const ObjectID moved = add_moved_object();
+  rc->AddObjectLocation(moved, producer);
+  EXPECT_TRUE(rc->MarkExtraCopyOfMovedObject(moved, producer));
+  EXPECT_EQ(PinnedAt(*rc, moved), consumer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(moved),
+            absl::flat_hash_set<NodeID>{consumer});
+
+  // A copy on the primary's own node is the primary.
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved, consumer));
+  EXPECT_EQ(PinnedAt(*rc, moved), consumer);
+
+  // Without a primary, the reported copy becomes the primary.
+  const ObjectID moved_then_lost = add_moved_object();
+  rc->ResetObjectsOnRemovedNode(consumer);
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved_then_lost, producer));
+
+  // An object that was not moved keeps today's behavior.
+  const ObjectID movable = add_object(MoveState::MOVABLE);
+  const ObjectID not_movable = add_object(MoveState::NOT_MOVABLE);
+  const NodeID other = NodeID::FromRandom();
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(movable, other));
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(not_movable, other));
+
+  for (const ObjectID &id : {moved, moved_then_lost, movable, not_movable}) {
+    rc->RemoveLocalReference(id, nullptr);
+  }
+}
+
 /// The copy being freed becomes usable for recovery again when its node dies
 /// or the object is freed.
 TEST_F(ReferenceCountTest, TestCopyBeingFreedClearedOnNodeDeathAndFree) {

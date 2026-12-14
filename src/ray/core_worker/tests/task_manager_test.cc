@@ -462,6 +462,65 @@ TEST_F(TaskManagerTest, TestConsumeOnceStreamingGeneratorYieldsAreMovable) {
   manager_.TryDelObjectRefStream(generator_id);
 }
 
+TEST_F(TaskManagerTest, TestRetryOfMovedStreamingGeneratorYieldFreesExtraCopy) {
+  auto spec = CreateActorStreamingGeneratorTaskHelper(
+      /*generator_backpressure_num_objects=*/-1,
+      /*actor_generator_backpressure_num_objects=*/1);
+  auto generator_id = spec.ReturnId(0);
+  rpc::Address caller_address;
+  manager_.AddPendingTask(
+      caller_address, spec, "", /*max_retries=*/1, /*consume_once=*/true);
+  const NodeID producer = NodeID::FromRandom();
+  const NodeID consumer = NodeID::FromRandom();
+  auto reported_id = ObjectID::FromIndex(spec.TaskId(), 2);
+  // Returns whether the report wrote a new object to the stream.
+  auto report_from = [&](const NodeID &node_id) {
+    auto req = GetIntermediateTaskReturn(/*idx*/ 0,
+                                         /*finished*/ false,
+                                         generator_id,
+                                         reported_id,
+                                         GenerateRandomBuffer(),
+                                         /*set_in_plasma*/ true,
+                                         node_id);
+    return manager_.HandleReportGeneratorItemReturns(
+        req,
+        /*execution_signal_callback*/ [](Status status) { ASSERT_TRUE(status.ok()); });
+  };
+  auto pinned_at = [&]() {
+    bool owned_by_us = false;
+    NodeID node_id;
+    bool spilled = false;
+    RAY_CHECK(reference_counter_->IsPlasmaObjectPinnedOrSpilled(
+        reported_id, &owned_by_us, &node_id, &spilled));
+    return node_id;
+  };
+
+  ASSERT_TRUE(report_from(producer));
+  ObjectID read_id;
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  ASSERT_EQ(read_id, reported_id);
+  ASSERT_TRUE(reference_counter_->TryCommitMoves({reported_id}).ok());
+  ASSERT_EQ(reference_counter_->UpdateObjectPrimaryMoved(reported_id, consumer),
+            producer);
+
+  // A retry yields the moved object again on the producer's node. The consumer's
+  // copy stays the primary, and the retry's copy is freed.
+  ASSERT_FALSE(report_from(producer));
+  ASSERT_EQ(pinned_at(), consumer);
+  ASSERT_EQ(freed_objects_.size(), 1);
+  ASSERT_EQ(freed_objects_[0].first, reported_id);
+  ASSERT_EQ(freed_objects_[0].second, absl::flat_hash_set<NodeID>{producer});
+
+  // A retry on the consumer's node reports the primary itself.
+  ASSERT_FALSE(report_from(consumer));
+  ASSERT_EQ(pinned_at(), consumer);
+  ASSERT_EQ(freed_objects_.size(), 1);
+
+  CompletePendingStreamingTask(
+      spec, caller_address, /*num_streaming_generator_returns=*/1);
+  manager_.TryDelObjectRefStream(generator_id);
+}
+
 TEST_F(TaskManagerTest, TestStreamingGeneratorYieldsAreNotMovableByDefault) {
   auto spec = CreateActorStreamingGeneratorTaskHelper(
       /*generator_backpressure_num_objects=*/-1,

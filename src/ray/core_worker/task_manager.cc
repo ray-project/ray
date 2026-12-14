@@ -1196,10 +1196,22 @@ bool TaskManager::HandleReportGeneratorItemReturns(
       }
       // When an object is reported, the object is ready to be fetched.
       reference_counter_.UpdateObjectPendingCreation(object_id, false);
+      const NodeID worker_node_id = NodeID::FromBinary(request.worker_addr().node_id());
+      if (returned_object.in_plasma() &&
+          reference_counter_.MarkExtraCopyOfMovedObject(object_id, worker_node_id)) {
+        // A retry of the generator recreated an object that was already moved. Keep the
+        // primary on the consumer's node and free the retry's copy.
+        RAY_LOG(DEBUG) << absl::StrFormat(
+            "Freeing the extra copy of moved object %s on node %s",
+            object_id.Hex(),
+            worker_node_id.Hex());
+        free_stale_unconsumed_generator_objects_async_(object_id, {worker_node_id});
+        continue;
+      }
       StatusOr<bool> put_res =
           HandleTaskReturn(object_id,
                            returned_object,
-                           NodeID::FromBinary(request.worker_addr().node_id()),
+                           worker_node_id,
                            /*store_in_plasma=*/store_in_plasma_ids.contains(object_id));
       if (!put_res.ok()) {
         RAY_LOG(WARNING).WithField(object_id)

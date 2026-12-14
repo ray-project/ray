@@ -4,12 +4,15 @@ The driver (the owner) runs on a head node without CPUs, so every object lives
 on one of the two worker nodes.
 """
 
+import os
+import signal
 import sys
 
 import numpy as np
 import pytest
 
 import ray
+from ray._common.test_utils import SignalActor
 from ray._private.test_utils import wait_for_condition
 
 MiB = 1024 * 1024
@@ -401,6 +404,62 @@ def test_cross_node_move_of_streaming_generator_yields(
     )
     # The owner can still read the objects after the move.
     assert _total(ray.get(refs)) == count * 20 * MiB
+
+
+@ray.remote
+class StreamProducer:
+    def pid(self):
+        return os.getpid()
+
+    def produce_stream(self, n, signal_actor):
+        yield np.ones(n, dtype=np.uint8)
+        ray.get(signal_actor.wait.remote())
+        yield np.ones(n, dtype=np.uint8)
+
+
+def _locations(ref):
+    return sorted(ray.experimental.get_object_locations([ref])[ref]["node_ids"])
+
+
+@pytest.mark.parametrize("wait_for_delete", [True, False])
+def test_retried_streaming_generator_keeps_moved_yield_on_consumer(
+    two_worker_nodes, wait_for_delete
+):
+    """A retry of a consume_once streaming generator yields the moved object
+    again. The owner keeps the consumer's copy as the primary and frees the
+    retry's copy. Without waiting for the delete, the retry can run while the
+    producer's node still holds the copy the move freed."""
+    _, node_a, node_b = two_worker_nodes
+    signal_actor = SignalActor.options(resources={"node_b": 1}).remote()
+    producer = StreamProducer.options(
+        resources={"node_a": 1}, max_restarts=1, max_task_retries=1
+    ).remote()
+    consumer = ArrayConsumer.options(resources={"node_b": 1}).remote()
+    pid = ray.get(producer.pid.remote())
+    copies_a = _num_primary_copies(node_a.node_id)
+    copies_b = _num_primary_copies(node_b.node_id)
+
+    gen = producer.produce_stream.options(_consume_once=True).remote(MiB, signal_actor)
+    ref = next(gen)
+    assert ray.get(consumer.consume.remote(ref)) == MiB
+    wait_for_condition(lambda: ray.get(signal_actor.cur_num_waiters.remote()) == 1)
+    if wait_for_delete:
+        wait_for_condition(lambda: _locations(ref) == [node_b.node_id])
+    created_a = _num_created_objects(node_a.node_id)
+
+    # The retry yields the first object again on node_a, then waits on the signal.
+    os.kill(pid, signal.SIGKILL)
+    wait_for_condition(lambda: ray.get(signal_actor.cur_num_waiters.remote()) == 2)
+    if wait_for_delete:
+        # The move deleted node_a's copy, so the retry created a new one.
+        assert _num_created_objects(node_a.node_id) > created_a
+    wait_for_condition(lambda: _num_primary_copies(node_a.node_id) == copies_a)
+    wait_for_condition(lambda: _locations(ref) == [node_b.node_id])
+    assert _num_primary_copies(node_b.node_id) == copies_b + 1
+
+    ray.get(signal_actor.send.remote())
+    assert _total(ray.get(list(gen))) == MiB
+    assert int(ray.get(ref).sum()) == MiB
 
 
 @pytest.mark.parametrize("max_task_retries", [0, -1])

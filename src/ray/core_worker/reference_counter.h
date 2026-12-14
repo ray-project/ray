@@ -205,6 +205,10 @@ class ReferenceCounter : public ReferenceCounterInterface,
                                                  const NodeID &node_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  bool MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                  const NodeID &node_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
   bool IsPlasmaObjectPinnedOrSpilled(const ObjectID &object_id,
                                      bool *owned_by_us,
                                      NodeID *pinned_at,

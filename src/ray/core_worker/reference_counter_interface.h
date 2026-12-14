@@ -577,6 +577,23 @@ class ReferenceCounterInterface {
                                                          const NodeID &node_id) = 0;
 
   /**
+   * @brief Check whether a reported copy of a moved object is an extra copy, and if
+   * so, record that the caller frees it.
+   *
+   * A retry of a streaming generator yields a moved object again, and creates a new
+   * copy on its node when the move already freed the copy there. The copy is extra
+   * when the object's primary copy is on another live node, and then the primary
+   * stays where it is. The node is left out of GetObjectLocationsForRecovery until
+   * it reports the copy removed or dies, or the object goes out of scope.
+   *
+   * @param[in] object_id The reported object.
+   * @param[in] node_id The node that holds the reported copy.
+   * @return Whether the copy is extra and the caller must free it.
+   */
+  virtual bool MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                          const NodeID &node_id) = 0;
+
+  /**
    * @brief Check whether the object is pinned at a remote plasma store node or
    * spilled to external storage.
    *
