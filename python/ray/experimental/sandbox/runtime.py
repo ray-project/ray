@@ -40,7 +40,7 @@ _WARM_BOOT_CONCURRENCY = 4
 # boots nothing for a while, and then a timer refills it: a second after the
 # first failure, so that a passing error costs little, then twice as long
 # after each failure that follows, up to this long.
-_WARM_RETRY_SECONDS = 30.0
+_WARM_MAX_RETRY_SECONDS = 30.0
 _WARM_FIRST_RETRY_SECONDS = 1.0
 
 
@@ -261,7 +261,7 @@ class _WarmPool:
     def _retry_delay(self, key: tuple) -> float:
         """How long a profile pauses after its latest failed boot."""
         doublings = min(self._failures.get(key, 1) - 1, 16)
-        return min(_WARM_RETRY_SECONDS, _WARM_FIRST_RETRY_SECONDS * 2**doublings)
+        return min(_WARM_MAX_RETRY_SECONDS, _WARM_FIRST_RETRY_SECONDS * 2**doublings)
 
     def _refill_later(self, key: tuple, delay: float) -> None:
         """Refill a profile after ``delay`` seconds, unless a timer already will.
