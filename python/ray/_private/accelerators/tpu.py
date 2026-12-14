@@ -1012,11 +1012,8 @@ class TPUAcceleratorManager(AcceleratorManager):
             return []
 
         resource_per_chip = get_tpu_resource_per_chip()
-        if resource_per_chip == 1:
-            return [str(chip) for chip in chips]
-
         # Ray allocates one ID per logical device, so expand each physical chip
-        # index into the device IDs it hosts.
+        # index into the device IDs it hosts (identity when resource_per_chip == 1).
         return [
             str(chip * resource_per_chip + device)
             for chip in chips

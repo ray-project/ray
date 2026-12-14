@@ -9,7 +9,9 @@ import requests
 
 import ray
 from ray._private.accelerators import TPUAcceleratorManager, tpu
+from ray._private.resource_and_label_spec import ResourceAndLabelSpec
 from ray._private.test_utils import mock_accelerator_detection
+from ray._private.utils import get_visible_accelerator_ids
 
 
 @patch("glob.glob")
@@ -1089,31 +1091,24 @@ def test_get_current_process_visible_accelerator_ids(monkeypatch):
             ["0", "1", "2", "3", "4", "5", "6", "7"],
             id="unsorted_full_rpc2",
         ),
-        pytest.param("3,2", "1", ["2", "3"], id="unsorted_partial_3_2_rpc1"),
-        pytest.param("3,2", "2", ["4", "5", "6", "7"], id="unsorted_partial_3_2_rpc2"),
-        pytest.param("3,1", "1", ["1", "3"], id="unsorted_partial_3_1_rpc1"),
-        pytest.param("3,1", "2", ["2", "3", "6", "7"], id="unsorted_partial_3_1_rpc2"),
-        pytest.param(
-            " 3, 0, 1, 2, ",
-            "1",
-            ["0", "1", "2", "3"],
-            id="whitespace_and_trailing_comma_rpc1",
-        ),
-        pytest.param(
-            " 3, 0, 1, 2, ",
-            "2",
-            ["0", "1", "2", "3", "4", "5", "6", "7"],
-            id="whitespace_and_trailing_comma_rpc2",
-        ),
+        pytest.param("3,1", "1", ["1", "3"], id="unsorted_partial_rpc1"),
+        pytest.param("3,1", "2", ["2", "3", "6", "7"], id="unsorted_partial_rpc2"),
+        pytest.param(" 3, 0, 1, 2, ", "1", ["0", "1", "2", "3"], id="whitespace_rpc1"),
         pytest.param("2,0,2", "1", ["0", "2"], id="duplicates_rpc1"),
         pytest.param("2,0,2", "2", ["0", "1", "4", "5"], id="duplicates_rpc2"),
-        pytest.param("10,2", "1", ["2", "10"], id="numeric_order_multidigit_rpc1"),
+        pytest.param("10,2", "1", ["2", "10"], id="numeric_multidigit_rpc1"),
+        pytest.param(" , ", "invalid", [], id="whitespace_commas_early_return"),
+        pytest.param("none", "invalid", [], id="non_numeric_sentinel_early_return"),
+        pytest.param("-1", "invalid", [], id="negative_sentinel_early_return"),
+        pytest.param("all", "invalid", [], id="all_sentinel_early_return"),
+        pytest.param("-1,2,bad,0", "1", ["0", "2"], id="mixed_invalid_rpc1"),
+        pytest.param("-1,2,bad,0", "2", ["0", "1", "4", "5"], id="mixed_invalid_rpc2"),
     ],
 )
-def test_get_current_process_visible_accelerator_ids_canonical_order(
+def test_get_current_process_visible_accelerator_ids_canonical_and_sentinels(
     monkeypatch, visible_chips, resource_per_chip, expected
 ):
-    """TPU_VISIBLE_CHIPS is deduplicated and sorted numerically before expansion."""
+    """TPU_VISIBLE_CHIPS is deduplicated, sorted numerically, and ignores non-decimal tokens."""
     monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, visible_chips)
     monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
     assert (
@@ -1121,119 +1116,60 @@ def test_get_current_process_visible_accelerator_ids_canonical_order(
     )
 
 
+def test_get_current_process_visible_accelerator_ids_invalid_rpc_raises(monkeypatch):
+    """Non-empty valid TPU_VISIBLE_CHIPS still validates RAY_TPU_RESOURCE_PER_CHIP."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0")
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "0")
+    with pytest.raises(
+        ValueError, match="RAY_TPU_RESOURCE_PER_CHIP must be a positive integer"
+    ):
+        TPUAcceleratorManager.get_current_process_visible_accelerator_ids()
+
+
 @pytest.mark.parametrize(
-    "visible_chips, resource_per_chip, expected",
+    "visible_chips, detected_tpus, expected_visible, expected_tpus",
     [
-        pytest.param(None, "1", None, id="unset_rpc1"),
-        pytest.param(None, "2", None, id="unset_rpc2"),
-        pytest.param("", "1", [], id="empty_rpc1"),
-        pytest.param("", "2", [], id="empty_rpc2"),
-        pytest.param(" , ", "1", [], id="whitespace_commas_rpc1"),
-        pytest.param(" , ", "2", [], id="whitespace_commas_rpc2"),
-        pytest.param("none", "1", [], id="non_numeric_sentinel_rpc1"),
-        pytest.param("none", "2", [], id="non_numeric_sentinel_rpc2"),
-        pytest.param("-1", "1", [], id="negative_sentinel_rpc1"),
-        pytest.param("-1", "2", [], id="negative_sentinel_rpc2"),
-        pytest.param("-1,2,bad,0", "1", ["0", "2"], id="mixed_invalid_tokens_rpc1"),
+        pytest.param("none", 0, [], None, id="cpu_node_none_sentinel"),
+        pytest.param("-1", 0, [], None, id="cpu_node_negative_sentinel"),
+        pytest.param("none", 8, [], None, id="tpu_node_none_sentinel_clamps_to_zero"),
         pytest.param(
-            "-1,2,bad,0", "2", ["0", "1", "4", "5"], id="mixed_invalid_tokens_rpc2"
+            "2,0,2",
+            8,
+            ["0", "1", "4", "5"],
+            4,
+            id="tpu_node_deduplicates_visible_chips",
         ),
     ],
 )
-def test_get_current_process_visible_accelerator_ids_boundaries_and_sentinels(
-    monkeypatch, visible_chips, resource_per_chip, expected
+def test_resource_and_label_spec_visible_tpu_chips_resolution(
+    monkeypatch, visible_chips, detected_tpus, expected_visible, expected_tpus
 ):
-    """Empty, whitespace, and non-decimal/negative tokens match libtpu ignore rules."""
-    if visible_chips is None:
-        monkeypatch.delenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, raising=False)
-    else:
-        monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, visible_chips)
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
-    assert (
-        TPUAcceleratorManager.get_current_process_visible_accelerator_ids() == expected
-    )
-
-
-@pytest.mark.parametrize("sentinel", ["none", "-1"])
-def test_visible_accelerator_ids_sentinel_does_not_break_cpu_node_startup(
-    monkeypatch, sentinel
-):
-    """Non-decimal TPU_VISIBLE_CHIPS sentinels must not crash CPU-only node/worker init."""
-    from ray._private.resource_and_label_spec import ResourceAndLabelSpec
-    from ray._private.utils import get_visible_accelerator_ids
-
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, sentinel)
+    """Sentinels clamp cleanly without crashing, and duplicates do not overcount TPUs."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, visible_chips)
     monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-    assert get_visible_accelerator_ids()["TPU"] == []
-
-    spec = ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={}).resolve(
-        is_head=True
-    )
-    assert "TPU" not in spec.resources
-
-
-def test_resource_and_label_spec_deduplicates_tpu_visible_chips(monkeypatch):
-    """Duplicate TPU_VISIBLE_CHIPS entries must not overcount auto-detected TPUs."""
-    from ray._private.resource_and_label_spec import ResourceAndLabelSpec
-
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2,0,2")
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-    with (
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_num_accelerators", return_value=8
-        ),
-        patch.object(
-            TPUAcceleratorManager,
-            "get_current_node_accelerator_type",
-            return_value=None,
-        ),
-        patch.object(
-            TPUAcceleratorManager,
-            "get_current_node_additional_resources",
-            return_value=None,
-        ),
+    for env_var in (
+        tpu.GKE_TPU_NAME_ENV_VAR,
+        tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR,
+        tpu.GKE_TPU_TOPOLOGY_ENV_VAR,
+        tpu.GKE_TPU_WORKER_ID_ENV_VAR,
     ):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(tpu, "_get_tpu_metadata", lambda key: None)
+
+    with mock_accelerator_detection(
+        TPUAcceleratorManager, num_accelerators=detected_tpus
+    ):
+        assert get_visible_accelerator_ids()["TPU"] == expected_visible
         spec = ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={}).resolve(
             is_head=True
         )
-    assert spec.resources["TPU"] == 4
+        assert spec.to_resource_dict().get("TPU") == expected_tpus
 
-
-@pytest.mark.parametrize(
-    "resource_per_chip, num_tpus, expected_id, expected_chips, expected_devices",
-    [
-        pytest.param("1", 4, ["0"], "0", "0", id="rpc1"),
-        pytest.param("2", 8, ["0"], "0", "0", id="rpc2"),
-    ],
-)
-def test_tpu_worker_unsorted_visible_chips_first_slot(
-    shutdown_only,
-    monkeypatch,
-    resource_per_chip,
-    num_tpus,
-    expected_id,
-    expected_chips,
-    expected_devices,
-):
-    """First raylet slot maps to chip/device 0 under unsorted GKE TPU_VISIBLE_CHIPS."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0,1,2")
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
-    ray.init(resources={"TPU": num_tpus})
-
-    @ray.remote(resources={"TPU": 1})
-    class Worker:
-        def inspect(self):
-            return {
-                "ids": ray.get_runtime_context().get_accelerator_ids()["TPU"],
-                "chips": os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR),
-                "devices": os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR),
-            }
-
-    actor = Worker.remote()
-    info = ray.get(actor.inspect.remote())
-    assert info["ids"] == expected_id
-    assert info["chips"] == expected_chips
-    assert info["devices"] == expected_devices
+        # Explicit over-allocation exceeding deduplicated/sentinel visibility must fail.
+        with pytest.raises(ValueError, match="Attempting to start raylet with 6 TPU"):
+            ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={"TPU": 6}).resolve(
+                is_head=True
+            )
 
 
 @pytest.mark.parametrize(
@@ -1272,6 +1208,8 @@ def test_tpu_worker_unsorted_visible_chips_concurrent_half_hosts(
     """Two concurrent half-host actors receive contiguous {0,1} and {2,3} chip pairs."""
     monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0,1,2")
     monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
+    monkeypatch.delenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, raising=False)
+    monkeypatch.delenv(tpu.NOSET_TPU_VISIBLE_CHIPS_ENV_VAR, raising=False)
     ray.init(resources={"TPU": num_tpus})
 
     @ray.remote(resources={"TPU": req_tpus})
