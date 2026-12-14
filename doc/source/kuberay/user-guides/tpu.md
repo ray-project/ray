@@ -120,16 +120,18 @@ trainer = TorchTrainer(
 trainer.fit()
 ```
 
+To shard model parameters, gradients, and optimizer states across TPU devices with TorchTitan's `simple_fsdp`, pass `parallel_strategy="simple_fsdp"` to {func}`ray.train.torch.prepare_model`. For a full example, see the **TPU** tab in {ref}`Use accelerators in the training function <tpu-pytorch-simple-fsdp>`.
+
 :::
 
 :::{tab-item} Ray Train with JaxTrainer
 
-When you set `use_tpu=True`, {class}`~ray.train.v2.jax.JaxTrainer` launches one worker per TPU host and initializes JAX's distributed runtime across the slice. As a result, `jax.devices()` returns every chip in the slice from each worker:
+When you set `use_tpu=True`, {class}`~ray.train.jax.JaxTrainer` launches one worker per TPU host and initializes JAX's distributed runtime across the slice. As a result, `jax.devices()` returns every chip in the slice from each worker:
 
 ```python
 import ray.train
 from ray.train import ScalingConfig
-from ray.train.v2.jax import JaxTrainer
+from ray.train.jax import JaxTrainer
 
 
 def train_func():

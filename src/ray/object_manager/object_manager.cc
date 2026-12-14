@@ -257,6 +257,50 @@ void ObjectManager::CancelPull(uint64_t request_id) {
     object_directory_->UnsubscribeObjectLocations(object_directory_pull_callback_id_,
                                                   object_id);
   }
+  if (!objects_to_cancel.empty()) {
+    absl::MutexLock lock(&move_pull_mutex_);
+    for (const auto &object_id : objects_to_cancel) {
+      move_pulls_.erase(object_id);
+    }
+  }
+}
+
+void ObjectManager::MarkMovePull(const ObjectID &object_id, const WorkerID &worker_id) {
+  absl::MutexLock lock(&move_pull_mutex_);
+  auto inserted = move_pulls_.emplace(object_id, worker_id);
+  if (!inserted.second && inserted.first->second != worker_id) {
+    // The worker that was to move the object died while another pull kept its
+    // record; a retry on this node takes the object over.
+    RAY_LOG(DEBUG).WithField(object_id)
+        << "Move record passes from worker " << inserted.first->second << " to worker "
+        << worker_id;
+    inserted.first->second = worker_id;
+  }
+}
+
+bool ObjectManager::IsMovePull(const ObjectID &object_id) const {
+  absl::ReaderMutexLock lock(&move_pull_mutex_);
+  return move_pulls_.contains(object_id);
+}
+
+std::optional<WorkerID> ObjectManager::GetMovePullRequester(
+    const ObjectID &object_id) const {
+  absl::ReaderMutexLock lock(&move_pull_mutex_);
+  auto it = move_pulls_.find(object_id);
+  return it == move_pulls_.end() ? std::nullopt : std::optional<WorkerID>(it->second);
+}
+
+void ObjectManager::EraseMovePullsRequestedBy(const WorkerID &worker_id) {
+  absl::MutexLock lock(&move_pull_mutex_);
+  for (auto it = move_pulls_.begin(); it != move_pulls_.end();) {
+    // A record that a pull still needs is left to that pull: CancelPull erases it
+    // when the pull ends, and until then the copy must still arrive as a move.
+    if (it->second == worker_id && !pull_manager_->HasObjectPullRequest(it->first)) {
+      move_pulls_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void ObjectManager::MarkObjectFailed(const ObjectID &object_id,
@@ -659,8 +703,25 @@ bool ObjectManager::ReceiveObjectChunk(const NodeID &node_id,
   }
 
   if (chunk_status.ok()) {
+    // Read before WriteChunk: once the object is sealed, the store's notification
+    // can reach the main service and drop the move record (CancelPull) at any time.
+    const bool is_move = IsMovePull(object_id);
     // Avoid handling this chunk if it's already being handled by another process.
-    buffer_pool_.WriteChunk(object_id, data_size, metadata_size, chunk_index, data);
+    const bool sealed = buffer_pool_.WriteChunk(object_id,
+                                                data_size,
+                                                metadata_size,
+                                                chunk_index,
+                                                data,
+                                                /*defer_release=*/is_move);
+    if (is_move && sealed) {
+      // WriteChunk kept the plasma store reference it took when it created the
+      // object. The seal already queued the store's "object added" notification on
+      // the main service, and the raylet pins the move while handling it; this
+      // release is queued behind that, so the store cannot evict the object before
+      // it is pinned.
+      main_service_->post([this, object_id]() { buffer_pool_.ReleaseObject(object_id); },
+                          "ObjectManager.ReleaseMovedObject");
+    }
     return true;
   } else {
     num_chunks_received_failed_due_to_plasma_++;
@@ -748,6 +809,10 @@ std::string ObjectManager::DebugString() const {
          << num_chunks_received_cancelled_;
   result << "\n- num chunks received failed / plasma error: "
          << num_chunks_received_failed_due_to_plasma_;
+  {
+    absl::ReaderMutexLock lock(&move_pull_mutex_);
+    result << "\n- num move pull records: " << move_pulls_.size();
+  }
   result << "\nEvent stats:" << rpc_service_.stats()->StatsString();
   result << "\n" << push_manager_->DebugString();
   result << "\n" << object_directory_->DebugString();
