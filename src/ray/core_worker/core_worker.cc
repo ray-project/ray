@@ -3593,7 +3593,15 @@ bool CoreWorker::PinExistingReturnObject(const ObjectID &return_id,
           }
           pin_success->set_value(success);
         });
-    const bool success = pin_success_future.get();
+    bool success = false;
+    try {
+      success = pin_success_future.get();
+    } catch (const std::future_error &e) {
+      // The promise is destroyed unanswered only if the RPC client dropped the request
+      // during shutdown. Treat it as a failed pin rather than crashing the worker.
+      RAY_LOG(WARNING).WithField(return_id)
+          << "Dropped the pin request while waiting for the reply: " << e.what();
+    }
     if (!success) {
       // The caller retries. Clear the fetched copy so the retry does not take it for a
       // freshly allocated buffer and write into a sealed object, and so this client's
