@@ -30,6 +30,8 @@ Design decisions:
   comparison, so its comparisons and ``is_in`` can also be ``False``, and a NaN
   literal leaves the leaf undecided.
 - An ``is_in`` over more than 1,000 values is undecided, to bound the cost.
+- Bounds are used only for types whose footer min/max convert to Python
+  exactly (``_bounds_convert_exactly``); other types' comparisons are undecided.
 - Anything else (arithmetic, two columns, nested fields, missing statistics)
   is undecided.
 """
@@ -48,6 +50,10 @@ from ray.data.expressions import (
     Operation,
     UnaryExpr,
 )
+
+# A row group's index in its file, and a number of rows.
+RowGroupId = int
+RowCount = int
 
 # The results an expression can take in a row group; ``None`` is a null result.
 _Results = FrozenSet[Optional[bool]]
@@ -129,6 +135,28 @@ def _leaves(expr: Expr) -> List[_Leaf]:
     return [] if leaf is None else [leaf]
 
 
+def _bounds_convert_exactly(arrow_type: pa.DataType) -> bool:
+    """Whether ``Statistics.min``/``max`` hold this type's footer bounds exactly.
+
+    ``time64[ns]`` bounds become ``datetime.time``, which drops nanoseconds, so a
+    max could fall below the values it bounds and drop matching rows.
+    """
+    t = arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
+    return (
+        pa.types.is_boolean(t)
+        or pa.types.is_integer(t)
+        or pa.types.is_float32(t)
+        or pa.types.is_float64(t)
+        or pa.types.is_string(t)
+        or pa.types.is_large_string(t)
+        or pa.types.is_binary(t)
+        or pa.types.is_large_binary(t)
+        or pa.types.is_date32(t)
+        or pa.types.is_timestamp(t)
+        or pa.types.is_decimal(t)
+    )
+
+
 class _Column:
     """One filter column's statistics in the row groups asked about.
 
@@ -147,6 +175,7 @@ class _Column:
         self.nulls: List[Optional[int]] = []
         self.non_nulls: List[Optional[int]] = []
         bounds: List[Any] = []
+        exact = _bounds_convert_exactly(arrow_type)
         for rg_id in row_group_ids:
             row_group = metadata.row_group(rg_id)
             stats = row_group.column(leaf_index).statistics
@@ -155,7 +184,13 @@ class _Column:
             self.non_nulls.append(
                 row_group.num_rows - stats.null_count if known else None
             )
-            has_min_max = stats is not None and stats.has_min_max
+            # Old writers could store NaN as a float bound, which bounds nothing.
+            has_min_max = (
+                exact
+                and stats is not None
+                and stats.has_min_max
+                and not (_is_nan(stats.min) or _is_nan(stats.max))
+            )
             bounds += [stats.min, stats.max] if has_min_max else [None, None]
         value_type = (
             arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
@@ -310,8 +345,8 @@ def count_matching_rows(
     predicate: Expr,
     metadata: FileMetaData,
     leaf_indices: Mapping[str, Sequence[int]],
-    row_group_ids: Sequence[int],
-) -> Dict[int, Optional[int]]:
+    row_group_ids: Sequence[RowGroupId],
+) -> Dict[RowGroupId, Optional[RowCount]]:
     """How many rows of each row group ``predicate`` keeps, from footer statistics.
 
     Args:
@@ -357,7 +392,7 @@ def count_matching_rows(
         if results is not None:
             leaves[id(leaf.expr)] = results
 
-    counts: Dict[int, Optional[int]] = {}
+    counts: Dict[RowGroupId, Optional[RowCount]] = {}
     for position, rg_id in enumerate(row_group_ids):
         num_rows = metadata.row_group(rg_id).num_rows
         possible = _results(expr=predicate, leaves=leaves, position=position)

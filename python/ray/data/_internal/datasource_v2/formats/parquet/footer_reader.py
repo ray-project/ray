@@ -65,6 +65,8 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.formats.parquet.row_group_match_counts import (
+    RowCount,
+    RowGroupId,
     count_matching_rows,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
@@ -935,7 +937,7 @@ class FooterReader:
         ]
         # Rows the predicate keeps in partly matched row groups the footer counted.
         # A count read answers these from the footer too.
-        partial_counts: dict[int, int] = {}
+        partial_counts: dict[RowGroupId, RowCount] = {}
         if len(unprocessed_rg_ids) < metadata.num_row_groups:
             # Some row groups of this file are already checkpointed. Narrow the
             # fragment to the rest now, so that (1) the predicate split below
