@@ -2589,10 +2589,13 @@ cdef execute_task_with_cancellation_handler(
         # part of the public API and may change or be removed.
         on_object_freed_hook = getattr(actor_class, "__on_object_freed__", None)
         if on_object_freed_hook is not None:
+            # Read the group the way `_ActorClassMethodMetadata` does, so it is one
+            # the driver checked is declared.
             hook_concurrency_group = getattr(
-                on_object_freed_hook, "__ray_concurrency_group__", None) or ""
+                inspect.unwrap(on_object_freed_hook),
+                "__ray_concurrency_group__", None) or ""
             CCoreWorkerProcess.GetCoreWorker().SetProducerFreedCallback(
-                True, hook_concurrency_group.encode("utf-8"))
+                True, hook_concurrency_group.encode("ascii"))
 
         # Record the actor class via :actor_name: magic token in the log.
         #
@@ -3575,7 +3578,7 @@ cdef class CoreWorker:
         return (
             CCoreWorkerProcess.GetCoreWorker().ProducerFreedCallbackEnabled(),
             CCoreWorkerProcess.GetCoreWorker()
-            .ProducerFreedCallbackConcurrencyGroup().decode("utf-8"))
+            .ProducerFreedCallbackConcurrencyGroup().decode("ascii"))
 
     def get_actor_name(self):
         return CCoreWorkerProcess.GetCoreWorker().GetActorName()
