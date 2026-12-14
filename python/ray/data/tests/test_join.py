@@ -1594,6 +1594,83 @@ def test_join_same_name_key_conjunct_pushes_to_every_side(
     assert rows_same(filtered_ds.to_pandas(), expected_pd)
 
 
+@pytest.mark.parametrize("collisions", [False, True])
+def test_join_infers_asymmetric_key_predicate(
+    ray_start_regular_shared_2_cpus, collisions
+):
+    import pyarrow as pa
+
+    left = {"account": [3, 3, 4, None], "a": [1, 2, 3, 4]}
+    right = {"tenant": [3, 3, 4, None], "b": [5, 6, 7, 8]}
+    if collisions:
+        left["tenant"] = [99, 99, 3, 3]
+        right["account"] = [88, 88, 3, 3]
+
+    def build_join():
+        return ray.data.from_arrow(pa.table(left)).join(
+            ray.data.from_arrow(pa.table(right)),
+            join_type="inner",
+            num_partitions=2,
+            on=("account",),
+            right_on=("tenant",),
+            right_suffix="_r",
+            aggregator_ray_remote_args={"num_cpus": 0.01},
+        )
+
+    predicate = col("account") == 3
+    filtered = build_join().filter(expr=predicate)
+    join = _optimized_plan(filtered).dag
+    assert isinstance(join, Join)
+    _assert_filter_with(join.input_dependencies[0], predicate)
+    _assert_filter_with(join.input_dependencies[1], col("tenant") == 3)
+
+    # Materialization keeps the reference filter above the join.
+    reference = build_join().materialize()
+    expected = reference.filter(expr=predicate).to_pandas()
+    assert len(expected) == 4
+    assert rows_same(filtered.to_pandas(), expected)
+
+    if collisions:
+        # Both payloads have the other input's key name. Neither is a key.
+        for name in ("tenant", "account_r"):
+            payload = col(name) == 3
+            expected = reference.filter(expr=payload).to_pandas()
+            assert len(expected) == 1
+            assert rows_same(build_join().filter(expr=payload).to_pandas(), expected)
+
+
+@pytest.mark.parametrize("prefiltered", [False, True])
+def test_join_inferred_key_reaches_parquet_scans(
+    ray_start_regular_shared_2_cpus, tmp_path, prefiltered
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data._internal.logical.operators import ReadFiles
+
+    DataContext.get_current().use_datasource_v2 = True
+    for name in ("account", "tenant"):
+        pq.write_table(pa.table({name: [1, 2, 3]}), tmp_path / f"{name}.parquet")
+    left = ray.data.read_parquet(str(tmp_path / "account.parquet"))
+    right = ray.data.read_parquet(str(tmp_path / "tenant.parquet"))
+    if prefiltered:
+        right = right.filter(expr=col("tenant") == 3)
+    joined = left.join(
+        right,
+        join_type="inner",
+        num_partitions=2,
+        on=("account",),
+        right_on=("tenant",),
+    )
+    predicate = col("account") == 3
+    plan = _optimized_plan(joined.filter(expr=predicate & predicate))
+    reads = [op for op in plan.dag.post_order_iter() if isinstance(op, ReadFiles)]
+    assert len(reads) == 2
+    assert reads[0].get_current_predicate().structurally_equals(predicate)
+    assert reads[1].get_current_predicate().structurally_equals(col("tenant") == 3)
+    _assert_num_filters(plan, 0)
+
+
 def test_chained_left_outer_join_with_empty_blocks(ray_start_regular_shared_2_cpus):
     """Regression test for https://github.com/ray-project/ray/issues/60013.
 
