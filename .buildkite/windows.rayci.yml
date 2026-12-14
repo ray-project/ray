@@ -123,7 +123,8 @@ steps:
     parallelism: 2
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --build-name windowsbuild
         --operating-system windows
         --except-tags no_windows,use_all_core_windows
@@ -143,7 +144,8 @@ steps:
     instance_type: windows-experimental
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --build-name windowsbuild
         --operating-system windows
         --only-tags use_all_core_windows
@@ -208,7 +210,8 @@ steps:
     instance_type: windows-experimental
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --except-tags no_windows
         --run-flaky-tests
         --build-name windowsbuild
