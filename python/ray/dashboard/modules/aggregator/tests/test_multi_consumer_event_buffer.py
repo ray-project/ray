@@ -324,6 +324,28 @@ class TestMultiConsumerEventBuffer:
             await buffer.wake_consumer("unknown_consumer")
 
     @pytest.mark.asyncio
+    async def test_wake_consumer_while_batch_is_filling(self):
+        """A wake-up during a batch's timeout doesn't also end the next wait."""
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        await buffer.register_consumer("test_consumer")
+        event = _create_test_event(b"event")
+        await buffer.add_event(event)
+
+        wait_task = asyncio.create_task(
+            buffer.wait_for_batch("test_consumer", timeout_seconds=0.2)
+        )
+        await asyncio.sleep(0.05)
+        await buffer.wake_consumer("test_consumer")
+        assert await asyncio.wait_for(wait_task, timeout=1) == [event]
+
+        wait_task = asyncio.create_task(
+            buffer.wait_for_batch("test_consumer", timeout_seconds=0)
+        )
+        await asyncio.sleep(0.05)
+        assert not wait_task.done()
+        wait_task.cancel()
+
+    @pytest.mark.asyncio
     async def test_add_event_leaves_queues_unchanged_if_a_filter_raises(self):
         buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
         await buffer.register_consumer("all")

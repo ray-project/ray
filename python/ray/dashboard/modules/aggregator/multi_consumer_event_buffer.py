@@ -198,6 +198,9 @@ class MultiConsumerEventBuffer:
                     # Timeout, return the current batch
                     break
 
+            # A wake-up that came while the batch was filling is served by this batch
+            consumer_state.wake_pending = False
+
         return batch
 
     async def register_consumer(
