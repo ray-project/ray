@@ -22,6 +22,8 @@ from ray.data._internal.iterator.push_split_iterator import (
     streaming_split_push_based,
 )
 from ray.data.tests.util import Counter
+from ray.exceptions import ObjectLostError
+from ray.job_config import JobConfig
 
 # ---------------------------------------------------------------------------
 # _PushReceiver unit tests (no Ray involved).
@@ -117,10 +119,19 @@ def test_receiver_reset_swaps_queue():
 
 @ray.remote(num_cpus=0)
 class _Consumer(PushSplitReceiverMixin):
-    def __init__(self, data_iterator):
+    def __init__(self, data_iterator, lose_first_block: bool = False):
         self._it = data_iterator
         self._thread: Optional[threading.Thread] = None
         self._result = None
+        # Fail the first block delivery with ObjectLostError, like a pushed
+        # block lost before the delivery task could read it.
+        self._lose_next_block = lose_first_block
+
+    def _push_split_deliver(self, key, epoch_id, seq, item, block=None) -> None:
+        if self._lose_next_block and isinstance(item, _BlockPush):
+            self._lose_next_block = False
+            raise ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test")
+        super()._push_split_deliver(key, epoch_id, seq, item, block)
 
     def start_epoch(
         self,
@@ -179,14 +190,18 @@ class _Consumer(PushSplitReceiverMixin):
         return len(push_split_iterator._RECEIVER_REGISTRY)
 
 
-def _make_consumers(iterators) -> List[Any]:
+def _make_consumers(iterators, **kwargs) -> List[Any]:
     # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.remote
-    return [_Consumer.remote(it) for it in iterators]
+    return [_Consumer.remote(it, **kwargs) for it in iterators]
 
 
 def _run_epochs(consumers, kwargs_list=None, timeout_s: float = 120.0):
     kwargs_list = kwargs_list or [{}] * len(consumers)
     ray.get([c.start_epoch.remote(**kw) for c, kw in zip(consumers, kwargs_list)])
+    return _wait_for_epoch_results(consumers, timeout_s)
+
+
+def _wait_for_epoch_results(consumers, timeout_s: float = 120.0):
     results = []
     for consumer in consumers:
         deadline = time.monotonic() + timeout_s
@@ -363,7 +378,7 @@ def test_push_split_flow_control_bounds_buffering(ray_start_regular_shared):
         time.sleep(0.5)
     assert sampled == 5, "producer never started pushing"
     assert held_refs_seen, "no refs held for in-flight blocks"
-    _run_epochs(consumers)
+    _wait_for_epoch_results(consumers)
 
 
 def test_push_split_materialize_not_supported(ray_start_regular_shared):
@@ -438,6 +453,147 @@ def test_push_split_rejects_actor_task_thread(ray_start_regular_shared):
     consumer = _TaskThreadConsumer.remote()  # pyrefly: ignore[missing-attribute]
     with pytest.raises(Exception, match="background thread"):
         ray.get(consumer.iterate.remote(iterators[0]), timeout=60)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_push_split_dead_consumer_does_not_block_other_splits(
+    ray_start_regular_shared,
+):
+    """With lineage reconstruction on, the executor stays alive until every
+    split finishes. A consumer that dies never finishes its split, so its
+    pusher finishes it, and the other split still gets its end of epoch."""
+    ds = ray.data.range(4000, override_num_blocks=40)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    coordinator = iterators[0]._coord_actor
+    healthy, dying = _make_consumers(iterators)
+    ray.get(healthy.start_epoch.remote())
+    # Slow enough that the dying consumer's window stays full.
+    ray.get(dying.start_epoch.remote(delay_s=60))
+
+    def dying_split_parked_with_rows_left() -> bool:
+        state: Any = ray.get(coordinator.debug_state.remote())
+        if not state:  # The consumer threads have not joined the epoch yet.
+            return False
+        target = state["target_rows"][1]
+        in_flight = state["rows_pushed"][1] - state["rows_consumed"][1]
+        return 0 < target <= in_flight and state["rows_pushed"][1] < 2000
+
+    # Its pusher is parked and its split still has output in the executor, so
+    # nothing but the consumer's death can finish the split.
+    wait_for_condition(dying_split_parked_with_rows_left, timeout=60)
+    ray.kill(dying)
+
+    (result,) = _wait_for_epoch_results([healthy], timeout_s=60)
+    assert result["rows"] == 2000
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_push_split_lost_block_fails_unsupported_plan(ray_start_regular_shared):
+    """With lineage reconstruction on, Ray Core can't recover a lost block, and
+    neither can Ray Data for a plan it doesn't support. Losing a pushed block
+    fails the epoch on every split instead of hanging."""
+    ds = ray.data.range(1000, override_num_blocks=20)
+    # Ray Data lineage reconstruction doesn't support ordered output. Only this
+    # dataset's own context copy changes.
+    ds.context.execution_options.preserve_order = True
+    iterators = streaming_split_push_based(ds, 2)
+    consumers = _make_consumers(iterators, lose_first_block=True)
+    ray.get([c.start_epoch.remote() for c in consumers])
+
+    for consumer in consumers:
+        with pytest.raises(ObjectLostError):
+            _wait_for_epoch_results([consumer], timeout_s=60)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_replicated_push_loss_fails_all_readers(ray_start_regular_shared):
+    ds = ray.data.range(1000, override_num_blocks=20)
+    # Even a nonzero error budget must not skip a block on only one rank.
+    ds.context.max_errored_blocks = 1
+    readers = streaming_split_push_based(ds, 1, consumers_per_split=2)
+    consumers = [
+        *_make_consumers(readers[:1], lose_first_block=True),
+        *_make_consumers(readers[1:]),
+    ]
+    ray.get([c.start_epoch.remote() for c in consumers])
+    for consumer in consumers:
+        with pytest.raises(ObjectLostError):
+            _wait_for_epoch_results([consumer], timeout_s=60)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_push_split_equal_reconstructs_lost_block_on_its_split(
+    ray_start_regular_shared,
+):
+    """An equal split loses a pushed block on one split. Lineage reconstruction
+    re-produces it on the split that lost it, so every row arrives exactly once
+    and the splits stay equal."""
+    # 50-row blocks that divide evenly, so no block is sliced.
+    ds = ray.data.range(1000, override_num_blocks=20)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    consumers = [
+        *_make_consumers(iterators[:1], lose_first_block=True),
+        *_make_consumers(iterators[1:]),
+    ]
+
+    results = _run_epochs(consumers)
+    assert [r["rows"] for r in results] == [500, 500]
+    assert sorted(i for r in results for batch in r["batches"] for i in batch) == list(
+        range(1000)
+    )
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_push_split_watcher_failure_fails_every_split(ray_start_regular_shared):
+    """If the thread that resolves pushes fails, the pushes it was waiting on
+    are never reported. Every split gets the error instead of waiting on them
+    forever."""
+    ds = ray.data.range(1000, override_num_blocks=20)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    coordinator = iterators[0]._coord_actor
+
+    def _fail_on_lost_block(self):
+        from ray.data._internal.iterator import push_split_coordinator
+
+        def _failing_record_loss(*args, **kwargs):
+            raise RuntimeError("record_loss failed by test")
+
+        # Patches the class in the coordinator's process only.
+        push_split_coordinator._SplitFlow.record_loss = _failing_record_loss
+
+    ray.get(coordinator.__ray_call__.remote(_fail_on_lost_block))
+    # The lost block sends the watcher down the path that now fails.
+    consumers = _make_consumers(iterators, lose_first_block=True)
+    ray.get([c.start_epoch.remote() for c in consumers])
+
+    for consumer in consumers:
+        with pytest.raises(Exception, match="record_loss failed by test"):
+            _wait_for_epoch_results([consumer], timeout_s=60)
 
 
 if __name__ == "__main__":

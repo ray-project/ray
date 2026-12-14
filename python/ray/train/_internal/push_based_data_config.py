@@ -29,6 +29,7 @@ class PushBasedDataConfig(DataConfig):
     """Shard Train datasets via the push-based streaming split."""
 
     _consumers_per_split: int = 1
+    _equal: bool = True
 
     def __init__(
         self,
@@ -40,6 +41,7 @@ class PushBasedDataConfig(DataConfig):
         dataset_checkpoint_configs: Optional[
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
+        equal: bool = True,
         *,
         consumers_per_split: int = 1,
     ):
@@ -51,9 +53,18 @@ class PushBasedDataConfig(DataConfig):
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
             dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
                 Requires ``consumers_per_split=1``.
+            equal: Whether every train worker gets the same number of rows.
+                An equal split slices a few blocks at the end of each epoch in
+                tasks Ray Data lineage reconstruction doesn't track, so losing
+                one of those fails the dataset. With
+                ``equal=False``, workers can get different numbers of batches,
+                so a training loop that runs collectives every step must stop
+                every worker at the same batch count.
             consumers_per_split: Number of consecutive worker ranks that read
                 the same shard. Must be a positive integer, including NumPy
-                integer scalars, and divide the number of workers.
+                integer scalars, and divide the number of workers. Replicated
+                shards require matching block order. With Ray Data reconstruction
+                enabled, a lost push fails the epoch for all readers.
         """
         from ray.data._internal.util import normalize_consumers_per_split
 
@@ -68,6 +79,7 @@ class PushBasedDataConfig(DataConfig):
             enable_shard_locality=enable_shard_locality,
             dataset_checkpoint_configs=dataset_checkpoint_configs,
         )
+        self._equal = equal
 
     def _streaming_split(
         self,
@@ -87,7 +99,7 @@ class PushBasedDataConfig(DataConfig):
             streaming_split_push_based(
                 ds,
                 world_size // k,
-                equal=True,
+                equal=self._equal,
                 consumers_per_split=k,
                 locality_hints=locality_hints[::k]
                 if locality_hints is not None

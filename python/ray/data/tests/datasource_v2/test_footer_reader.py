@@ -7,7 +7,9 @@ these drive it directly against local Parquet fixtures. No Ray cluster needed.
 import operator
 import tempfile
 import time
+from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import Mock, PropertyMock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -41,6 +43,39 @@ def four_row_groups(tmp_path):
 
 def _reader(**kwargs):
     return FooterReader(filesystem=LocalFileSystem(), io_concurrency=2, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "attempts, errors, expected_calls",
+    [
+        (1, ["custom footer error"], 1),
+        (3, ["custom footer error"], 3),
+        (3, [], 1),
+        (3, ["unrelated error"], 1),
+    ],
+)
+def test_footer_reader_uses_explicit_io_retry_config(
+    monkeypatch, attempts, errors, expected_calls
+):
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr("ray._common.retry.time.sleep", lambda _: None)
+    ctx = DataContext(io_retry_max_attempts=9)
+    ctx.retried_io_errors = ["custom footer error"]
+    reader = _reader(io_retry_max_attempts=attempts, retried_io_errors=errors)
+    errors.append("later error")
+    assert "later error" not in reader.retried_io_errors
+    fragment = Mock()
+    metadata = PropertyMock(side_effect=OSError("custom footer error"))
+    type(fragment).metadata = metadata
+    reader.file_format = Mock()
+    reader.file_format.make_fragment.return_value = fragment
+
+    with reader.pool, DataContext.current(ctx):
+        with pytest.raises(OSError, match="custom footer error"):
+            reader._read_and_chunk(FileInfo("ids.parquet", 123))
+
+    assert metadata.call_count == expected_calls
 
 
 def _filter_leaves(reader, metadata):
@@ -324,6 +359,19 @@ class TestReadAndChunk:
 
         assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
 
+    def test_midnight_datetime_prunes_date_row_groups(self, tmp_path):
+        # Two days per row group (Jan 1-2, 3-4, 5-6, 7-8): with one, PyArrow
+        # prunes even by a timestamp.
+        days = [date(1995, 1, 1 + 2 * (i // 25) + i % 2) for i in range(100)]
+        table = pa.table({"d": pa.array(days, pa.date32())})
+        path, size = _write(tmp_path / "data.parquet", table, row_group_size=25)
+
+        chunks = _reader(
+            filter_expr=col("d") >= datetime(1995, 1, 5), read_schema=table.schema
+        )._read_and_chunk(FileInfo(path, size))
+
+        assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+
     def test_fully_matched_marks_only_wholly_surviving_groups(self, four_row_groups):
         path, size = four_row_groups
 
@@ -336,6 +384,24 @@ class TestReadAndChunk:
         assert by_idx[1] is False, "partially matching group must not count as exact"
         assert by_idx[2] is True
         assert by_idx[3] is True
+
+    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+        path, size = four_row_groups
+
+        def runs(stub_fully_matched):
+            reader = _reader(
+                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
+            )
+            chunked = reader._read_and_chunk(FileInfo(path, size))
+            return {
+                rg.unit_ids[0]: (rg.size_bytes, rg.peak_decoded_memory_bytes)
+                for rg in chunked.row_groups
+            }
+
+        read, stubbed = runs(False), runs(True)
+        # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
+        assert (0, 0) not in read.values()
+        assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}
 
     def test_predicate_matching_nothing_yields_no_row_groups(self, four_row_groups):
         path, size = four_row_groups

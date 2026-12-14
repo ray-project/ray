@@ -399,6 +399,9 @@ and ranks 2 and 3 read the other. Each rank computes one column's contribution
 to a linear layer. The pair sums its contributions with PyTorch Gloo and
 checks the result against the full layer, including the final partial batch.
 Input checkpointing with push-based ingestion requires `consumers_per_split=1`.
+When Ray Data tracks lost blocks, a failed delivery to one replica fails the
+epoch for all readers. Retrying a single delivery could change the batch order
+on that rank. Restart the worker group together.
 
 From a Ray checkout with Ray Data, Ray Train, and PyTorch installed for this
 revision, run the example on a local machine:

@@ -495,6 +495,7 @@ def _derive_max_shuffle_aggregators(
     )
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class HashShufflingOperatorBase(PhysicalOperator, SubProgressBarMixin):
     """Physical operator base-class for any operators requiring hash-based
     shuffling.
@@ -1609,6 +1610,7 @@ class HashShufflingOperatorBase(PhysicalOperator, SubProgressBarMixin):
             self._reduce_bar = pg
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class HashShuffleOperator(HashShufflingOperatorBase):
     # Add 30% buffer to account for data skew
     SHUFFLE_AGGREGATOR_MEMORY_ESTIMATE_SKEW_FACTOR = 1.3

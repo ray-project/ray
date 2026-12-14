@@ -59,8 +59,8 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     PartitionFn,
     ReduceFn,
     TaskScopedPartitioner,
-    cap_polars_threads,
     resolve_partition_fn,
+    with_polars_thread_cap,
 )
 from ray.data._internal.output_buffer import (
     BlockOutputBuffer,
@@ -233,15 +233,13 @@ class DiskShuffleWriteFn:
         self._compression = compression
         self._block_transformer = block_transformer
 
+    @with_polars_thread_cap
     def __call__(
         self,
         blocks: Iterable[Block],
         ctx: "TaskContext",
         report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
     ) -> Iterator[Block]:
-        # Set in the task, not through a runtime env, which would make the
-        # writer unfusable with the upstream read or map.
-        cap_polars_threads()
         handle = _write_disk_shuffle_file(
             blocks,
             partition_fn=self._partition_fn,
@@ -347,14 +345,15 @@ def _write_disk_sort_run(
             else tables[0]
         )
         del tables
-        # The op's on_start check sees no schema when a read is fused into
-        # this writer, so check here too for the same error message.
+        # The only check of the sort key against the sorted rows: the op's
+        # first input isn't their schema once upstream ops fuse into it.
         sort_key.validate_schema(run.schema)
         run = cast(pa.Table, BlockAccessor.for_block(run).sort(sort_key))
         output_schema = run.schema
         keys = run.select(key_columns)
     else:
         run = None
+        sort_key.validate_schema(output_schema)
         # An empty input may have no columns at all (validate_schema allows it).
         keys = (
             _create_empty_table(output_schema).select(key_columns)
@@ -434,15 +433,13 @@ class DiskSortRunWriteFn:
         self._shuffle_id = shuffle_id
         self._compression = compression
 
+    @with_polars_thread_cap
     def __call__(
         self,
         blocks: Iterable[Block],
         ctx: "TaskContext",
         report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
     ) -> Iterator[Block]:
-        # Set in the task, not through a runtime env, which would make the
-        # writer unfusable with the upstream read or map.
-        cap_polars_threads()
         handle = _write_disk_sort_run(
             blocks,
             sort_key=self._sort_key,
@@ -465,6 +462,7 @@ class DiskSortRunWriteFn:
 
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
+@with_polars_thread_cap
 def _disk_shuffle_reduce_task(
     *tables_by_input: Union[_NodeTable, _RunTable],
     partition_id: int,

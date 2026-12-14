@@ -90,8 +90,12 @@ class OpSizingPolicy:
 
         Both the warm loop and the optimizer's signal observer read this, so
         they judge backpressure by the same number.
+
+        Outputs withheld by lineage reconstruction don't count: they wait for
+        the plan's other tasks, not for this op's consumers, so holding the
+        op's size doesn't free them. Task dispatch still counts them.
         """
-        blocked, running = op.output_backpressured_actors()
+        blocked, running = op.output_backpressured_actors(count_withheld=False)
         if running == 0:
             return False, blocked, running
         return (blocked / running) >= self.outqueue_full_fraction, blocked, running
