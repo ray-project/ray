@@ -1329,9 +1329,10 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// Pin the local copy of the return object, if one exists.
   ///
   /// \param[in] return_id ObjectID of the return value.
-  /// \param[out] return_object The object that was pinned.
-  /// \return success if the object still existed and was pinned. Note that
-  /// pinning is done asynchronously.
+  /// \param[out] return_object The object that was pinned. Cleared if the raylet
+  /// does not confirm the pin so the caller can retry.
+  /// \return True if the object still existed and the raylet confirmed the pin.
+  /// Blocks until the local raylet replies.
   /// \param[in] generator_id For dynamically created objects, this is the ID
   /// of the object that wraps the dynamically created ObjectRefs in a
   /// generator. We use this to notify the owner of the dynamically created
