@@ -377,13 +377,40 @@ class _DeadHandle:
         return _Method()
 
 
+def _watch_describe(monkeypatch, host: Any, on_call: Any = None) -> List[Tuple]:
+    """Record each ``describe`` that ``host`` answers: the wait it was asked
+    for and the status it answered with."""
+    answers: List[Tuple] = []
+    describe = host.describe
+
+    async def watched(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        if on_call is not None:
+            on_call()
+        info = await describe(*args, **kwargs)
+        answers.append((kwargs.get("wait_seconds", 0.0), info["status"]))
+        return info
+
+    monkeypatch.setattr(host, "describe", watched)
+    return answers
+
+
+async def _wait_for_start(runtime: FakeSandboxRuntime) -> None:
+    """Return once the sandbox on ``runtime`` is starting."""
+
+    async def poll() -> None:
+        while not runtime.create_calls:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout=5.0)
+
+
 def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
     """The SDK sleeps half a second after each empty answer, so the call is
     held while the sandbox boots and answers once it runs, rather than on
     each step of the boot."""
     port = next(_next_port)
 
-    async def scenario() -> Tuple[bool, str, str]:
+    async def scenario() -> Tuple[List[Tuple], List[Tuple], str, str]:
         resolver = FakeResolver()
         runtime = FakeSandboxRuntime()
         runtime.pull_gate = threading.Event()
@@ -393,49 +420,47 @@ def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
-                host = resolver.handles[sandbox_id].host
-                describe = host.describe
-
-                async def describe_during_pull(*args, **kwargs):
-                    # The host observes the completed pull on this event loop.
-                    # Start its long poll before yielding to that transition.
-                    runtime.pull_gate.set()
-                    return await describe(*args, **kwargs)
-
-                monkeypatch.setattr(host, "describe", describe_during_pull)
+                # The host observes the completed pull on this event loop, so
+                # its long poll starts before it yields to that transition.
+                answers = _watch_describe(
+                    monkeypatch,
+                    resolver.handles[sandbox_id].host,
+                    on_call=runtime.pull_gate.set,
+                )
                 call = asyncio.ensure_future(
                     control.SandboxGetTaskId(
                         api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
                     )
                 )
-
+                await _wait_for_start(runtime)
                 # Pulled, and now starting: the earlier facade answered here
-                # with an empty task id.
-                async def wait_for_start():
-                    while not runtime.create_calls:
-                        await asyncio.sleep(0.01)
-
-                await asyncio.wait_for(wait_for_start(), timeout=5.0)
-                done, _ = await asyncio.wait([call], timeout=0.2)
-                held = not done
+                # with an empty task id. The host runs on this loop, so a
+                # describe woken by that step has answered a few turns later.
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                while_starting = list(answers)
                 runtime.create_gate.set()
                 reply = await asyncio.wait_for(call, timeout=5.0)
-                return held, reply.task_id, sandbox_id
+                return while_starting, answers, reply.task_id, sandbox_id
             finally:
                 runtime.pull_gate.set()
                 runtime.create_gate.set()
                 await channel.close()
 
-    held, task_id, sandbox_id = asyncio.run(scenario())
-    assert held
+    while_starting, answers, task_id, sandbox_id = asyncio.run(scenario())
+    assert while_starting == []
+    assert answers == [(grpc_facade._TASK_ID_HOLD_SECONDS, "running")]
     assert task_id == sandbox_id
 
 
 def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) -> None:
     monkeypatch.setattr(grpc_facade, "_TASK_ID_HOLD_SECONDS", 0.1)
+    # Far past the bound on the call below, so the answer can only be the
+    # host's own at the end of its hold, not the facade giving up on the host.
+    monkeypatch.setattr(grpc_facade, "_TASK_ID_GRACE_SECONDS", 60.0)
     port = next(_next_port)
 
-    async def scenario() -> str:
+    async def scenario() -> Tuple[str, List[Tuple]]:
         resolver = FakeResolver()
         runtime = FakeSandboxRuntime()
         runtime.create_gate = threading.Event()
@@ -444,15 +469,24 @@ def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) 
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
-                reply = await control.SandboxGetTaskId(
-                    api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
                 )
-                runtime.create_gate.set()
-                return reply.task_id
+                await _wait_for_start(runtime)
+                reply = await asyncio.wait_for(
+                    control.SandboxGetTaskId(
+                        api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                    ),
+                    timeout=5.0,
+                )
+                return reply.task_id, answers
             finally:
+                runtime.create_gate.set()
                 await channel.close()
 
-    assert asyncio.run(scenario()) == ""
+    task_id, answers = asyncio.run(scenario())
+    assert task_id == ""
+    assert answers == [(0.1, "starting")]
 
 
 def test_named_create_replaces_dead_actor() -> None:
