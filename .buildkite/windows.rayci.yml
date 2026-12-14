@@ -22,9 +22,9 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
-  # TEMPORARY (triage): the two core shards with the tests that time out on
-  # Server 2022, run with 1.5x Windows time limits from .bazelrc.
-  - label: ":stopwatch: windows 1.5x time limits (core shard index {{matrix}})"
+  # TEMPORARY (triage): core shard index 4 with the task metrics test fix and
+  # the 1.5x Windows time limits, twice.
+  - label: ":mag: windows task metrics fix (core shard index 4, {{matrix}})"
     tags:
       - windows
     job_env: WINDOWS
@@ -38,8 +38,8 @@ steps:
         --test-env=CI="1"
         --test-env=RAY_CI_POST_WHEEL_TESTS="1"
         --test-env=USERPROFILE
-        --workers 5 --worker-id {{matrix}} --parallelism-per-worker 2
+        --workers 5 --worker-id 4 --parallelism-per-worker 2
     matrix:
-      - "2"
-      - "4"
+      - "run A"
+      - "run B"
     depends_on: windowsbuild
