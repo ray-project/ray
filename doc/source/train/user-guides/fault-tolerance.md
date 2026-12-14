@@ -9,7 +9,7 @@ myst:
 # Handle failures and node preemption
 
 :::{important}
-This guide covers fault tolerance for Ray Train V2, which is available starting in Ray 2.43 when you set the environment variable `RAY_TRAIN_V2_ENABLED=1`. This guide assumes that you've set this environment variable.
+This guide covers fault tolerance for Ray Train V2, which is the default starting in Ray 2.51. In Ray 2.43 through 2.50, enable Ray Train V2 by setting the environment variable `RAY_TRAIN_V2_ENABLED=1`.
 
 For information about the deprecation and migration, see {ref}`Fault tolerance API deprecations <train-fault-tolerance-deprecation-info>`.
 :::
@@ -36,6 +36,10 @@ You can configure Ray Train to recover automatically from worker process and wor
 To retain progress after recovery, implement logic in your training function for both {ref}`saving <train-dl-saving-checkpoints>` *and* {ref}`loading checkpoints <train-dl-loading-checkpoints>`. Otherwise, training starts from scratch.
 
 Each recovery from a worker process or node failure counts as a retry. To configure the number of retries, set the `max_failures` attribute of the {class}`~ray.train.FailureConfig` in the {class}`~ray.train.RunConfig` that you pass to the trainer. The default, `max_failures=0`, disables worker fault tolerance.
+
+:::{note}
+For data-parallel PyTorch training, Ray Train can also recover a failed worker without restarting the whole worker group or loading a checkpoint. See {ref}`train-torchft`.
+:::
 
 ```{literalinclude} ../doc_code/fault_tolerance.py
 :language: python
@@ -293,12 +297,12 @@ It also made configuration confusing. The old API loaded some configurations fro
 
 To migrate from the old `<Framework>Trainer.restore` API to the new pattern, do the following:
 
-1. Enable the environment variable `RAY_TRAIN_V2_ENABLED=1`.
+1. If you use Ray 2.50 or earlier, enable the environment variable `RAY_TRAIN_V2_ENABLED=1`.
 1. Replace `<Framework>Trainer.restore` with the regular `<Framework>Trainer` constructor, and pass the same `storage_path` and `name` as the previous run.
 
-### `<Framework>Trainer(restore_from_checkpoint)` API deprecation
+### `<Framework>Trainer(resume_from_checkpoint)` API deprecation
 
-The `<Framework>Trainer(restore_from_checkpoint)` API is deprecated as of Ray 2.43 and will be removed in a future release.
+The `<Framework>Trainer(resume_from_checkpoint)` API is deprecated as of Ray 2.43 and will be removed in a future release.
 
 #### Motivation
 

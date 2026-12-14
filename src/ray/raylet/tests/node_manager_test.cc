@@ -58,6 +58,19 @@ namespace {
 constexpr double kTestTotalCpuResource = 10.0;
 constexpr double kTestObjectStoreMemory = 1024 * 1024 * 1024;  // 1 GiB
 
+// Counts scheduling passes, including the one QueueAndScheduleLease runs internally.
+class CountingClusterLeaseManager : public ClusterLeaseManager {
+ public:
+  using ClusterLeaseManager::ClusterLeaseManager;
+
+  void ScheduleAndGrantLeases() override {
+    ++num_schedule_and_grant_leases;
+    ClusterLeaseManager::ScheduleAndGrantLeases();
+  }
+
+  int num_schedule_and_grant_leases = 0;
+};
+
 class FakeLocalObjectManager : public LocalObjectManagerInterface {
  public:
   FakeLocalObjectManager(
@@ -68,7 +81,10 @@ class FakeLocalObjectManager : public LocalObjectManagerInterface {
                                 std::vector<std::unique_ptr<RayObject>> &&objects,
                                 const rpc::Address &owner_address,
                                 const ObjectID &generator_id = ObjectID::Nil()) override {
+    pinned_objects.insert(pinned_objects.end(), object_ids.begin(), object_ids.end());
   }
+
+  std::vector<ObjectID> pinned_objects;
 
   // NOOP
   void SpillObjectUptoMaxThroughput() override {}
@@ -87,6 +103,13 @@ class FakeLocalObjectManager : public LocalObjectManagerInterface {
   bool ObjectPendingDeletion(const ObjectID &object_id) override {
     return objects_pending_deletion_->find(object_id) != objects_pending_deletion_->end();
   }
+
+  bool HoldsPrimaryCopy(const ObjectID &object_id) const override {
+    return primary_copies.contains(object_id);
+  }
+
+  // Settable by tests: objects whose primary copy this node holds.
+  absl::flat_hash_set<ObjectID> primary_copies;
 
   void ProcessSpilledObjectsDeleteQueue(uint32_t max_batch_size) override {}
 
@@ -404,7 +427,7 @@ class NodeManagerTest : public ::testing::Test {
         scheduler_metrics,
         clock_);
 
-    cluster_lease_manager_ = std::make_unique<ClusterLeaseManager>(
+    cluster_lease_manager_ = std::make_unique<CountingClusterLeaseManager>(
         raylet_node_id_,
         *cluster_resource_scheduler_,
         get_node_info_func,
@@ -454,6 +477,51 @@ class NodeManagerTest : public ::testing::Test {
     EXPECT_EQ(fake_worker_pool_.start_calls, 1);
   }
 
+  // Grant a lease that carries one plasma dependency of `arg_bytes` so the
+  // LocalLeaseManager pins it as a lease argument. Returns (lease_id, worker).
+  std::pair<LeaseID, std::shared_ptr<MockWorker>> GrantLeaseWithPinnedArg(
+      size_t arg_bytes) {
+    auto lease_spec = BuildLeaseSpec({});
+    ObjectID object_dep = ObjectID::FromRandom();
+    lease_spec.GetMutableMessage().add_dependencies()->set_object_id(object_dep.Binary());
+
+    rpc::Address owner_addr;
+    RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+        object_dep,
+        owner_addr,
+        arg_bytes,
+        nullptr,
+        arg_bytes,
+        nullptr,
+        plasma::flatbuf::ObjectSource::CreatedByWorker,
+        0));
+
+    LeaseID lease_id = LeaseID::FromRandom();
+    lease_spec.GetMutableMessage().set_lease_id(lease_id.Binary());
+    rpc::RequestWorkerLeaseRequest request;
+    rpc::RequestWorkerLeaseReply reply;
+    request.mutable_lease_spec()->CopyFrom(lease_spec.GetMessage());
+    request.set_backlog_size(1);
+    request.set_grant_or_reject(true);
+    request.set_is_selected_based_on_locality(true);
+
+    std::shared_ptr<MockWorker> worker =
+        std::make_shared<MockWorker>(WorkerID::FromRandom(), 10, clock_);
+    PopWorkerCallback pop_cb;
+    fake_worker_pool_.pop_worker_hook = [&](const LeaseSpecification &,
+                                            const PopWorkerCallback &cb) { pop_cb = cb; };
+    node_manager_->HandleRequestWorkerLease(
+        request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+          ASSERT_TRUE(s.ok());
+        });
+    std::vector<LeaseID> ready = lease_dependency_manager_->HandleObjectLocal(object_dep);
+    local_lease_manager_->LeasesUnblocked(ready);
+    RAY_CHECK(pop_cb);
+    pop_cb(worker, PopWorkerStatus::OK, "");
+    fake_worker_pool_.pop_worker_hook = nullptr;
+    return {lease_id, worker};
+  }
+
   instrumented_io_context io_service_;
   rpc::ClientCallManager client_call_manager_;
   rpc::CoreWorkerClientPool worker_rpc_pool_;
@@ -465,7 +533,7 @@ class NodeManagerTest : public ::testing::Test {
   ray::Clock clock_;
   std::unique_ptr<ClusterResourceScheduler> cluster_resource_scheduler_;
   std::unique_ptr<LocalLeaseManager> local_lease_manager_;
-  std::unique_ptr<ClusterLeaseManager> cluster_lease_manager_;
+  std::unique_ptr<CountingClusterLeaseManager> cluster_lease_manager_;
   std::unique_ptr<PlacementGroupResourceManager> placement_group_resource_manager_;
   std::shared_ptr<FakeLocalObjectManager> local_object_manager_;
   std::unique_ptr<LeaseDependencyManager> lease_dependency_manager_;
@@ -752,7 +820,268 @@ TEST_F(NodeManagerTest, TestPinningAnObjectPendingDeletionFails) {
   EXPECT_FALSE(failed_pin_reply.successes(0));
 }
 
-TEST_F(NodeManagerTest, TestConsumeSyncMessage) {
+TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
+  rpc::Address owner_addr;
+  owner_addr.set_worker_id(WorkerID::FromRandom().Binary());
+  owner_addr.set_node_id(NodeID::FromRandom().Binary());
+  plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
+  ObjectID id = ObjectID::FromRandom();
+
+  using PinResult = NodeManager::MovedObjectPinResult;
+
+  // This node already holds the primary copy: nothing to do.
+  local_object_manager_->primary_copies.insert(id);
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+  local_object_manager_->primary_copies.erase(id);
+
+  // The object is not in the store: nothing is pinned or reported.
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+            PinResult::kNotInStore);
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{id});
+  EXPECT_EQ(fake_object_directory_->primary_moved_objects, std::vector<ObjectID>{id});
+
+  // The object is pending deletion: the pin is refused.
+  objects_pending_deletion_->emplace(id);
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+            PinResult::kNotPinnable);
+  EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
+  EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
+
+  // The owner is dead: the pin is refused although the copy is in the store.
+  const ObjectID orphan = ObjectID::FromRandom();
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      orphan, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  node_manager_->failed_workers_cache_.insert(
+      WorkerID::FromBinary(owner_addr.worker_id()));
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(orphan, owner_addr),
+            PinResult::kNotPinnable);
+  EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
+  EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
+}
+
+namespace {
+
+ObjectInfo MakeObjectInfo(const ObjectID &object_id, const rpc::Address &owner_address) {
+  ObjectInfo info;
+  info.object_id = object_id;
+  info.owner_node_id = NodeID::FromBinary(owner_address.node_id());
+  info.owner_ip_address = owner_address.ip_address();
+  info.owner_port = owner_address.port();
+  info.owner_worker_id = WorkerID::FromBinary(owner_address.worker_id());
+  return info;
+}
+
+rpc::Address MakeOwnerAddress() {
+  rpc::Address owner_address;
+  owner_address.set_worker_id(WorkerID::FromRandom().Binary());
+  owner_address.set_node_id(NodeID::FromRandom().Binary());
+  owner_address.set_ip_address("127.0.0.1");
+  owner_address.set_port(1234);
+  return owner_address;
+}
+
+}  // namespace
+
+/// A moved object is pinned as the primary copy when it becomes local, with
+/// the owner from the object info. An object nobody moves is left alone.
+TEST_F(NodeManagerTest, TestHandleObjectLocalPinsMovedObject) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const ObjectID moved = ObjectID::FromRandom();
+  const ObjectID plain = ObjectID::FromRandom();
+  plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
+  for (const ObjectID &id : {moved, plain}) {
+    RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+        id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  }
+  fake_object_manager_->MarkMovePull(moved, WorkerID::FromRandom());
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(plain, owner_addr));
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(moved, owner_addr));
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{moved});
+  EXPECT_EQ(fake_object_directory_->primary_moved_objects, std::vector<ObjectID>{moved});
+}
+
+/// A failed move pull leaves an error object without an owner, which is not pinned.
+TEST_F(NodeManagerTest, TestHandleObjectLocalSkipsMovedObjectWithoutOwner) {
+  rpc::Address no_owner;
+  no_owner.set_worker_id(WorkerID::Nil().Binary());
+  no_owner.set_node_id(NodeID::Nil().Binary());
+  const ObjectID moved = ObjectID::FromRandom();
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      moved,
+      no_owner,
+      1024,
+      nullptr,
+      1024,
+      nullptr,
+      plasma::flatbuf::ObjectSource::ErrorStoredByRaylet,
+      0));
+  fake_object_manager_->MarkMovePull(moved, WorkerID::FromRandom());
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(moved, no_owner));
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+}
+
+/// When the copy left the store before it could be pinned, the record survives
+/// the cancel of the wait pull, so the fetch of the object by the worker that moves it
+/// pulls it as a move. A pinned copy, or one that must not be pinned because it
+/// is being freed, leaves no record behind, even if it already left the store.
+TEST_F(NodeManagerTest, TestHandleObjectLocalKeepsRecordAfterPinMiss) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  fake_worker_pool_.registered_worker_by_id =
+      std::make_shared<raylet::FakeWorker>(consumer, 0, io_service_);
+  const ObjectID evicted = ObjectID::FromRandom();
+  const ObjectID present = ObjectID::FromRandom();
+  const ObjectID freed = ObjectID::FromRandom();
+  const ObjectID freed_and_evicted = ObjectID::FromRandom();
+  plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
+  for (const ObjectID &id : {present, freed}) {
+    RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+        id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  }
+  objects_pending_deletion_->emplace(freed);
+  objects_pending_deletion_->emplace(freed_and_evicted);
+  std::vector<rpc::ObjectReference> refs;
+  for (const ObjectID &id : {evicted, present, freed, freed_and_evicted}) {
+    rpc::ObjectReference ref;
+    ref.set_object_id(id.Binary());
+    *ref.mutable_owner_address() = owner_addr;
+    refs.push_back(ref);
+  }
+  lease_dependency_manager_->StartOrUpdateWaitRequest(consumer, refs);
+  ASSERT_EQ(fake_object_manager_->pull_calls.size(), 4u);
+  for (const ObjectID &id : {evicted, present, freed, freed_and_evicted}) {
+    fake_object_manager_->MarkMovePull(id, consumer);
+  }
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(evicted, owner_addr));
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 1u);
+  EXPECT_EQ(fake_object_manager_->GetMovePullRequester(evicted), consumer);
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(present, owner_addr));
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
+  EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 2u);
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(present));
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(freed, owner_addr));
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
+  EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 3u);
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(freed));
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(freed_and_evicted, owner_addr));
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
+  EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 4u);
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(freed_and_evicted));
+}
+
+/// After a pin miss, no record is written back for a requester that has already
+/// disconnected: its sweep has run, so nothing would ever erase the record.
+TEST_F(NodeManagerTest, TestHandleObjectLocalDropsRecordOfDisconnectedRequester) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  const ObjectID evicted = ObjectID::FromRandom();
+  rpc::ObjectReference ref;
+  ref.set_object_id(evicted.Binary());
+  *ref.mutable_owner_address() = owner_addr;
+  lease_dependency_manager_->StartOrUpdateWaitRequest(consumer, {ref});
+  fake_object_manager_->MarkMovePull(evicted, consumer);
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(evicted, owner_addr));
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(evicted));
+}
+
+/// Each moved arg of an actor task is handled once, before the wait that
+/// fetches the args: skipped if this node holds its primary copy, pinned now if
+/// a copy is here, recorded as a move otherwise or if the copy is gone, and
+/// left alone if the copy here is being freed.
+TEST_F(NodeManagerTest, TestHandleMovedActorCallArgs) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  const ObjectID primary_here = ObjectID::FromRandom();
+  const ObjectID copy_here = ObjectID::FromRandom();
+  const ObjectID copy_gone = ObjectID::FromRandom();
+  const ObjectID copy_freed = ObjectID::FromRandom();
+  const ObjectID remote = ObjectID::FromRandom();
+  const ObjectID not_moved = ObjectID::FromRandom();
+  plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
+  for (const ObjectID &id : {copy_here, copy_freed}) {
+    RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+        id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
+  }
+  objects_pending_deletion_->emplace(copy_freed);
+  local_object_manager_->primary_copies.insert(primary_here);
+  // The raylet believes all three copies are local; copy_gone no longer is.
+  for (const ObjectID &id : {copy_here, copy_gone, copy_freed}) {
+    RAY_UNUSED(lease_dependency_manager_->HandleObjectLocal(id));
+  }
+
+  std::vector<rpc::ObjectReference> refs;
+  for (const ObjectID &id :
+       {primary_here, copy_here, copy_gone, copy_freed, remote, remote, not_moved}) {
+    rpc::ObjectReference ref;
+    ref.set_object_id(id.Binary());
+    *ref.mutable_owner_address() = owner_addr;
+    refs.push_back(ref);
+  }
+  node_manager_->HandleMovedActorCallArgs(
+      consumer, refs, {true, true, true, true, true, true, false});
+
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{copy_here});
+  EXPECT_EQ(fake_object_directory_->primary_moved_objects,
+            std::vector<ObjectID>{copy_here});
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(primary_here));
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(copy_here));
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(copy_freed));
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(not_moved));
+  EXPECT_EQ(fake_object_manager_->GetMovePullRequester(copy_gone), consumer);
+  EXPECT_EQ(fake_object_manager_->GetMovePullRequester(remote), consumer);
+}
+
+/// A local copy that holds an error, such as the one a timed-out fetch of a lost
+/// object leaves behind, is neither pinned nor recorded, even though the owner
+/// address from the task's arg is valid.
+TEST_F(NodeManagerTest, TestHandleMovedActorCallArgsSkipsErrorObject) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  const ObjectID lost = ObjectID::FromRandom();
+  const std::string meta = std::to_string(static_cast<int>(rpc::ErrorType::OBJECT_LOST));
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      lost,
+      rpc::Address(),
+      0,
+      reinterpret_cast<const uint8_t *>(meta.data()),
+      meta.size(),
+      nullptr,
+      plasma::flatbuf::ObjectSource::ErrorStoredByRaylet,
+      0));
+  RAY_UNUSED(lease_dependency_manager_->HandleObjectLocal(lost));
+
+  rpc::ObjectReference ref;
+  ref.set_object_id(lost.Binary());
+  *ref.mutable_owner_address() = owner_addr;
+  node_manager_->HandleMovedActorCallArgs(consumer, {ref}, {true});
+
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(lost));
+}
+
+TEST_F(NodeManagerTest, TestConsumeSyncMessages) {
   // Create and wrap a mock resource view sync message.
   syncer::ResourceViewSyncMessage payload;
   payload.mutable_resources_total()->insert({"CPU", kTestTotalCpuResource});
@@ -768,7 +1097,8 @@ TEST_F(NodeManagerTest, TestConsumeSyncMessage) {
   msg.set_message_type(syncer::MessageType::RESOURCE_VIEW);
   msg.set_sync_message(serialized);
 
-  node_manager_->ConsumeSyncMessage(std::make_shared<syncer::RaySyncMessage>(msg));
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {std::make_shared<syncer::RaySyncMessage>(msg)});
 
   // Verify node resources and labels were updated.
   const auto &node_resources =
@@ -780,6 +1110,116 @@ TEST_F(NodeManagerTest, TestConsumeSyncMessage) {
   EXPECT_EQ(node_resources.GetAvailableSum(scheduling::ResourceID("CPU")).Double(),
             kTestTotalCpuResource);
 }
+
+// Tests that a batch of resource views is applied in full with one scheduling pass.
+TEST_F(NodeManagerTest, TestConsumeSyncMessagesSchedulesOncePerBatch) {
+  auto make_resource_view = [](const NodeID &node_id) {
+    syncer::ResourceViewSyncMessage payload;
+    payload.mutable_resources_total()->insert({"CPU", kTestTotalCpuResource});
+    payload.mutable_resources_available()->insert({"CPU", kTestTotalCpuResource});
+    payload.mutable_labels()->insert({"label1", "value1"});
+    std::string serialized;
+    RAY_CHECK(payload.SerializeToString(&serialized));
+    auto msg = std::make_shared<syncer::RaySyncMessage>();
+    msg->set_node_id(node_id.Binary());
+    msg->set_message_type(syncer::MessageType::RESOURCE_VIEW);
+    msg->set_version(1);
+    msg->set_sync_message(serialized);
+    return msg;
+  };
+  const std::vector<NodeID> node_ids = {
+      NodeID::FromRandom(), NodeID::FromRandom(), NodeID::FromRandom()};
+
+  const int passes_before = cluster_lease_manager_->num_schedule_and_grant_leases;
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {make_resource_view(node_ids[0]),
+                                      make_resource_view(node_ids[1]),
+                                      make_resource_view(node_ids[2])});
+
+  for (const auto &node_id : node_ids) {
+    const auto &cluster_resource_manager =
+        cluster_resource_scheduler_->GetClusterResourceManager();
+    ASSERT_TRUE(cluster_resource_manager.HasNode(scheduling::NodeID(node_id.Binary())));
+    const auto &node_resources =
+        cluster_resource_manager.GetNodeResources(scheduling::NodeID(node_id.Binary()));
+    EXPECT_EQ(node_resources.total.Get(scheduling::ResourceID("CPU")).Double(),
+              kTestTotalCpuResource);
+    EXPECT_EQ(node_resources.GetAvailableSum(scheduling::ResourceID("CPU")).Double(),
+              kTestTotalCpuResource);
+    EXPECT_EQ(node_resources.labels.at("label1"), "value1");
+  }
+  EXPECT_EQ(passes_before + 1, cluster_lease_manager_->num_schedule_and_grant_leases);
+}
+
+class NodeManagerDeadResourceSyncTest : public NodeManagerTest,
+                                        public ::testing::WithParamInterface<bool> {};
+
+TEST_P(NodeManagerDeadResourceSyncTest, IgnoreResourceViewsAfterNodeDeath) {
+  node_manager_->RegisterGcs();
+  auto &on_node_change =
+      fake_gcs_client_->fake_node_accessor->node_address_and_liveness_subscribe;
+  ASSERT_TRUE(on_node_change);
+  EXPECT_EQ(fake_gcs_client_->fake_node_accessor
+                ->async_subscribe_to_node_address_and_liveness_change_call_count,
+            1);
+  EXPECT_EQ(fake_gcs_client_->fake_worker_accessor
+                ->async_subscribe_to_worker_failures_call_count,
+            1);
+  EXPECT_EQ(fake_gcs_client_->fake_job_accessor->async_subscribe_all_call_count, 1);
+
+  auto &resources = cluster_resource_scheduler_->GetClusterResourceManager();
+  const auto initial_node_count = resources.NumNodes();
+  const auto node_id = NodeID::FromRandom();
+  const scheduling::NodeID scheduling_id(node_id.Binary());
+  syncer::ResourceViewSyncMessage payload;
+  (*payload.mutable_resources_total())["CPU"] = kTestTotalCpuResource;
+  (*payload.mutable_resources_available())["CPU"] = kTestTotalCpuResource;
+  (*payload.mutable_resources_total())["GPU"] = 1;
+  (*payload.mutable_resources_available())["GPU"] = 1;
+  (*payload.mutable_labels())["ray.io/accelerator-type"] = "H20";
+  auto msg = std::make_shared<syncer::RaySyncMessage>();
+  msg->set_node_id(node_id.Binary());
+  msg->set_message_type(syncer::MessageType::RESOURCE_VIEW);
+  ASSERT_TRUE(payload.SerializeToString(msg->mutable_sync_message()));
+
+  // Cover both an existing resource view and DEAD arriving before the first view.
+  if (GetParam()) {
+    node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, {msg});
+    ASSERT_EQ(resources.NumNodes(), initial_node_count + 1);
+  }
+  rpc::GcsNodeAddressAndLiveness dead_node;
+  dead_node.set_node_id(node_id.Binary());
+  dead_node.set_state(GcsNodeInfo::DEAD);
+  on_node_change(node_id, dead_node);
+  ASSERT_EQ(fake_object_directory_->handle_node_removed_calls.size(), 1);
+  EXPECT_EQ(fake_object_directory_->handle_node_removed_calls.front(), node_id);
+  ASSERT_EQ(fake_object_manager_->handle_node_removed_calls.size(), 1);
+  EXPECT_EQ(fake_object_manager_->handle_node_removed_calls.front(), node_id);
+  ASSERT_EQ(resources.NumNodes(), initial_node_count);
+
+  for (int64_t version = 1; version <= 3; ++version) {
+    msg->set_version(version);
+    node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, {msg});
+    EXPECT_EQ(resources.NumNodes(), initial_node_count);
+    EXPECT_FALSE(resources.GetResourceView().contains(scheduling_id));
+  }
+
+  // A restarted/new node has a new NodeID. Even without an ALIVE notification,
+  // its resource view must still be accepted (unlike the old dead NodeID).
+  const auto new_node_id = NodeID::FromRandom();
+  msg->set_node_id(new_node_id.Binary());
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, {msg});
+  EXPECT_EQ(resources.NumNodes(), initial_node_count + 1);
+  const scheduling::NodeID new_scheduling_id(new_node_id.Binary());
+  ASSERT_TRUE(resources.GetResourceView().contains(new_scheduling_id));
+  const auto &node_resources = resources.GetNodeResources(new_scheduling_id);
+  EXPECT_EQ(node_resources.GetAvailableSum(scheduling::ResourceID("GPU")).Double(), 1);
+  EXPECT_EQ(node_resources.labels.at("ray.io/accelerator-type"), "H20");
+}
+
+INSTANTIATE_TEST_SUITE_P(ResourceViewOrdering,
+                         NodeManagerDeadResourceSyncTest,
+                         ::testing::Bool());
 
 TEST_F(NodeManagerTest, TestResizeLocalResourceInstancesSuccessful) {
   // Test 1: Up scaling (increasing resource capacity)
@@ -966,8 +1406,15 @@ TEST_P(NodeManagerReturnWorkerLeaseIdempotentTest, TestDifferentRequestArgs) {
   bool worker_exiting = std::get<1>(params);
 
   LeaseID lease_id = LeaseID::FromRandom();
-  leased_workers_[lease_id] =
+  std::shared_ptr<MockWorker> worker =
       std::make_shared<MockWorker>(WorkerID::FromRandom(), 10, clock_);
+  // A worker in leased_workers_ always carries its granted lease (see
+  // LocalLeaseManager::Grant), and HandleReturnWorkerLease checks for it.
+  rpc::LeaseSpec lease_spec_msg;
+  lease_spec_msg.set_lease_id(lease_id.Binary());
+  lease_spec_msg.set_type(rpc::TaskType::NORMAL_TASK);
+  worker->GrantLease(RayLease(std::move(lease_spec_msg)));
+  leased_workers_[lease_id] = worker;
   rpc::ReturnWorkerLeaseRequest request;
   rpc::ReturnWorkerLeaseReply reply1;
   rpc::ReturnWorkerLeaseReply reply2;
@@ -1625,5 +2072,26 @@ TEST_P(ReleaseUnusedBundlesRetriesTest, TestHandleReleaseUnusedBundlesRetries) {
 INSTANTIATE_TEST_SUITE_P(ReleaseUnusedBundlesRetriesVariations,
                          ReleaseUnusedBundlesRetriesTest,
                          ::testing::Bool());
+
+// Regression: HandleReturnWorkerLease with worker_exiting=true must release
+// pinned lease args without waiting on DisconnectClient.
+TEST_F(NodeManagerTest, TestExitingWorkerReleasesPinnedLeaseArgs) {
+  auto [lease_id, worker] = GrantLeaseWithPinnedArg(/*arg_bytes=*/1024);
+  ASSERT_GT(local_lease_manager_->GetPinnedLeaseArgumentsBytes(), 0);
+  ASSERT_EQ(leased_workers_.size(), 1u);
+
+  rpc::ReturnWorkerLeaseRequest request;
+  rpc::ReturnWorkerLeaseReply reply;
+  request.set_lease_id(lease_id.Binary());
+  request.set_worker_exiting(true);
+  request.set_disconnect_worker(false);
+  node_manager_->HandleReturnWorkerLease(
+      request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+        ASSERT_TRUE(s.ok());
+      });
+
+  EXPECT_EQ(leased_workers_.size(), 0u);
+  EXPECT_EQ(local_lease_manager_->GetPinnedLeaseArgumentsBytes(), 0);
+}
 
 }  // namespace ray::raylet

@@ -279,13 +279,15 @@ NodeManager::NodeManager(
       cluster_lease_manager_(cluster_lease_manager),
       record_metrics_period_ms_(config.record_metrics_period_ms),
       placement_group_resource_manager_(placement_group_resource_manager),
+      // cgroup_manager_ is declared before all members that reference it, so
+      // those members are destroyed first during teardown.
+      cgroup_manager_(std::move(cgroup_manager)),
       worker_killing_policy_(WorkerKillingPolicyFactory::Create(
-          config.enable_resource_isolation, *cgroup_manager)),
+          config.enable_resource_isolation, *cgroup_manager_)),
+      add_process_to_system_cgroup_hook_(std::move(add_process_to_system_cgroup_hook)),
       memory_monitors_(MemoryMonitorFactory::Create(CreateKillWorkersCallback(),
                                                     config.enable_resource_isolation,
-                                                    *cgroup_manager)),
-      add_process_to_system_cgroup_hook_(std::move(add_process_to_system_cgroup_hook)),
-      cgroup_manager_(std::move(cgroup_manager)),
+                                                    *cgroup_manager_)),
       shutting_down_(shutting_down),
       clock_(clock),
       acceptor_(std::move(acceptor)),
@@ -333,7 +335,6 @@ NodeManager::NodeManager(
         return execute_after(
             io_service_, std::move(task), std::chrono::milliseconds(delay_ms));
       },
-      shutdown_raylet_gracefully_,
       clock_);
 
   worker_pool_.SetRuntimeEnvAgentClient(std::move(runtime_env_agent_client));
@@ -392,7 +393,7 @@ void NodeManager::RegisterGcs() {
     // the local Raylet's usage to broadcast to others (via the GCS). The updates are
     // versioned inside of `LocalResourceManager` to avoid unnecessary broadcasts.
     //
-    // NodeManager::ConsumeSyncMessage will be called when a sync message containing
+    // NodeManager::ConsumeSyncMessages will be called when a sync message containing
     // other Raylets' resource usage is received.
     ray_syncer_.Register(
         /* message_type */ syncer::MessageType::RESOURCE_VIEW,
@@ -407,7 +408,7 @@ void NodeManager::RegisterGcs() {
     // Periodic collection is disabled, so this command is only broadcasted via
     // `BroadcastMessageIfNewVersion` (which will call NodeManager::CreateSyncMessage).
     //
-    // NodeManager::ConsumeSyncMessage is called to execute the GC command from other
+    // NodeManager::ConsumeSyncMessages is called to execute the GC command from other
     // Raylets.
     ray_syncer_.Register(
         /* message_type */ syncer::MessageType::COMMANDS,
@@ -949,9 +950,7 @@ void NodeManager::NodeAdded(const rpc::GcsNodeAddressAndLiveness &node_info) {
   // Update the resource view if a new message has been sent.
   if (auto sync_msg = ray_syncer_.GetSyncMessage(node_id.Binary(),
                                                  syncer::MessageType::RESOURCE_VIEW)) {
-    if (sync_msg) {
-      ConsumeSyncMessage(sync_msg);
-    }
+    ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, {sync_msg});
   }
 }
 
@@ -1494,6 +1493,14 @@ void NodeManager::DisconnectClient(const std::shared_ptr<ClientConnection> &clie
   // Clean up any open ray.get or ray.wait calls that the worker made.
   lease_dependency_manager_.CancelGetRequest(worker->WorkerId());
   lease_dependency_manager_.CancelWaitRequest(worker->WorkerId());
+  // A move record normally belongs to a pull, and that pull's cancel erases it.
+  // After a failed pin the record is written again with no pull owning it, to be
+  // picked up by this worker's own fetch of its args. If the worker dies before
+  // that fetch, no pull ever comes and nothing else erases the record. A stale
+  // record is harmful: the next plain pull of the object on this node, such as
+  // the owner's ray.get, would be treated as a move, pinned here and reported to
+  // the owner. So the dead worker's unowned records are erased here.
+  object_manager_.EraseMovePullsRequestedBy(worker->WorkerId());
 
   // Erase any lease metadata.
   if (leased_workers_.contains(worker->GetGrantedLeaseId())) {
@@ -1796,6 +1803,15 @@ void NodeManager::ProcessWaitForActorCallArgsRequestMessage(
   // Pull any missing objects to the local node.
   const auto refs =
       FlatbufferToObjectReferences(*message->object_ids(), *message->owner_addresses());
+  if (message->is_move() != nullptr) {
+    std::shared_ptr<WorkerInterface> worker = worker_pool_.GetRegisteredWorker(client);
+    if (worker != nullptr) {
+      HandleMovedActorCallArgs(
+          worker->WorkerId(),
+          refs,
+          std::vector<bool>(message->is_move()->begin(), message->is_move()->end()));
+    }
+  }
   AsyncWait(client, refs);
   // De-duplicate the object IDs.
   absl::flat_hash_set<ObjectID> object_id_set(object_ids.begin(), object_ids.end());
@@ -1834,7 +1850,6 @@ void NodeManager::HandleGetResourceLoad(rpc::GetResourceLoadRequest request,
                                         rpc::SendReplyCallback send_reply_callback) {
   auto resources_data = reply->mutable_resources();
   resources_data->set_node_id(self_node_id_.Binary());
-  resources_data->set_node_manager_address(initial_config_.node_manager_address);
   cluster_lease_manager_.FillResourceUsage(*resources_data);
   send_reply_callback(Status::OK(), nullptr, nullptr);
 }
@@ -2219,9 +2234,14 @@ void NodeManager::HandleReturnWorkerLease(rpc::ReturnWorkerLeaseRequest request,
       HandleNotifyWorkerUnblocked(worker);
     }
     local_lease_manager_.ReleaseWorkerResources(worker);
-    // If the worker is exiting, don't add it to our pool. The worker will cleanup
-    // and terminate itself.
-    if (!request.worker_exiting()) {
+    RAY_CHECK(!worker->GetGrantedLeaseId().IsNil());
+    if (request.worker_exiting()) {
+      // The worker will not return to the pool, and one that hangs in shutdown
+      // never triggers DisconnectClient, so release the lease (and its pinned
+      // args) here instead of deferring.
+      CleanupLease(worker);
+    } else {
+      // Cleans up the lease and returns the worker to the pool.
       HandleWorkerAvailable(worker);
     }
   }
@@ -2408,6 +2428,56 @@ void NodeManager::AsyncWait(const std::shared_ptr<ClientConnection> &client,
   lease_dependency_manager_.StartOrUpdateWaitRequest(worker->WorkerId(), object_refs);
 }
 
+void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
+                                           const std::vector<rpc::ObjectReference> &refs,
+                                           const std::vector<bool> &is_move) {
+  RAY_CHECK_EQ(is_move.size(), refs.size());
+  for (size_t i = 0; i < refs.size(); i++) {
+    if (!is_move[i]) {
+      continue;
+    }
+    const ObjectID object_id = ObjectRefToId(refs[i]);
+    if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
+      // This node already holds the primary copy, in memory or spilled; there is
+      // nothing to move. A plasma lookup alone would miss a spilled primary.
+      continue;
+    }
+    // The store is asked only when the raylet believes a copy is here, so the common
+    // cross-node case skips a plasma round trip on the main thread.
+    if (lease_dependency_manager_.CheckObjectLocal(object_id)) {
+      const MovedObjectPinResult result =
+          PinAndReportMovedObject(object_id, refs[i].owner_address());
+      if (result == MovedObjectPinResult::kPinned) {
+        // A plain copy was already here, for example from the owner's ray.get on
+        // this node, and is now the primary copy. No pull is needed.
+        continue;
+      }
+      if (result == MovedObjectPinResult::kNotPinnable) {
+        // The owner is dead or the object is being freed, so no copy of it may
+        // be pinned here, and a record would only linger until the worker exits.
+        continue;
+      }
+    }
+    // The object is not here, so the wait started by the caller pulls it, and
+    // the record makes the arriving copy a move.
+    //
+    // Or the copy was here but the pin missed: the store evicted it a moment
+    // ago and its "object deleted" notification is still queued behind us, so
+    // the lease dependency manager still believes it is local and starts no
+    // pull. The worker's own fetch of its args then finds the object missing
+    // and pulls it, and the record makes that pull a move. Until that pull
+    // starts the record belongs to no pull; DisconnectClient erases it if the
+    // worker dies first.
+    //
+    // TODO(CORE-4991): a record that no pull owns has two known gaps. If the task
+    // never fetches its args (cancelled or failed before it runs), the record stays
+    // until the worker exits, and a later plain pull of the object here is pinned
+    // as a move. If another pull of the object is cancelled before the object
+    // arrives, CancelPull erases the record and the move doesn't happen.
+    object_manager_.MarkMovePull(object_id, worker_id);
+  }
+}
+
 void NodeManager::CancelGetRequest(const std::shared_ptr<ClientConnection> &client,
                                    const uint8_t *message_data) {
   std::shared_ptr<WorkerInterface> worker = worker_pool_.GetRegisteredWorker(client);
@@ -2481,8 +2551,40 @@ void NodeManager::SpillIfOverPrimaryObjectsThreshold() {
 
 void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
   const ObjectID &object_id = object_info.object_id;
+  // A moved object is pinned as the new primary copy before the call to the
+  // lease dependency manager below. That call cancels the wait pull for the
+  // object, and when it is the last pull, the pull manager drops the plasma
+  // reference it took in PinNewObjectIfNeeded, so the store may evict the copy,
+  // and CancelPull erases the move record. Pinning first uses both while they
+  // still exist.
+  const std::optional<WorkerID> move_requester =
+      object_manager_.GetMovePullRequester(object_id);
+  bool pin_missed = false;
+  if (move_requester.has_value()) {
+    rpc::Address owner_address;
+    owner_address.set_node_id(object_info.owner_node_id.Binary());
+    owner_address.set_ip_address(object_info.owner_ip_address);
+    owner_address.set_port(object_info.owner_port);
+    owner_address.set_worker_id(object_info.owner_worker_id.Binary());
+    pin_missed = PinAndReportMovedObject(object_id, owner_address) ==
+                 MovedObjectPinResult::kNotInStore;
+  }
   // Notify the task dependency manager that this object is local.
   const auto ready_lease_ids = lease_dependency_manager_.HandleObjectLocal(object_id);
+  if (pin_missed && worker_pool_.GetRegisteredWorker(*move_requester) != nullptr) {
+    // The pin missed because the copy is no longer in the store. This happens
+    // when the copy was sealed as a plain copy, so nothing held it in the
+    // store, and it was evicted before the pull manager could pin it; the
+    // record was written in between, by a request that saw the pull in flight.
+    // The record is written back only here, after the call above: that call
+    // cancels the wait pull, and with the last pull CancelPull erases the
+    // record, so a record written earlier would be lost. The worker's own fetch
+    // of its args finds the object missing and pulls it again, and the record
+    // makes that pull a move. Until then the record belongs to no pull;
+    // DisconnectClient erases it if the worker dies first. No record is written
+    // for a worker that is already dead, since it will never pull the object.
+    object_manager_.MarkMovePull(object_id, *move_requester);
+  }
   RAY_LOG(DEBUG).WithField(object_id).WithField(self_node_id_)
       << "Object local on node, " << ready_lease_ids.size() << " tasks ready";
   local_lease_manager_.LeasesUnblocked(ready_lease_ids);
@@ -2615,6 +2717,8 @@ std::string NodeManager::DebugString() const {
     result << "\nnum async plasma notifications: "
            << async_plasma_objects_notification_.size();
   }
+  result << "\nnum moved objects pinned: " << num_moved_objects_pinned_;
+  result << "\nnum moved objects pin failed: " << num_moved_objects_pin_failed_;
 
   // Event stats.
   result << "\nEvent stats:" << io_service_.stats()->StatsString();
@@ -2712,6 +2816,60 @@ void NodeManager::HandlePinObjectIDs(rpc::PinObjectIDsRequest request,
   }
   RAY_CHECK_EQ(request.object_ids_size(), reply->successes_size());
   send_reply_callback(Status::OK(), nullptr, nullptr);
+}
+
+NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
+    const ObjectID &object_id, const rpc::Address &owner_address) {
+  if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
+    return MovedObjectPinResult::kPinned;
+  }
+  // The error object that MarkObjectFailed writes for a failed pull has no owner,
+  // so nothing would ever free its pin.
+  if (WorkerID::FromBinary(owner_address.worker_id()).IsNil()) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object without an owner";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
+  if (failed_workers_cache_.contains(WorkerID::FromBinary(owner_address.worker_id())) ||
+      failed_nodes_cache_.contains(NodeID::FromBinary(owner_address.node_id()))) {
+    RAY_LOG(DEBUG).WithField(object_id)
+        << "Not pinning moved object because its owner is dead";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
+  // The copy can be pending deletion when the owner died, or freed the object,
+  // while the move was in flight; the raylet is about to delete it, so it must
+  // not be pinned, whether or not it is still in the store.
+  if (local_object_manager_.ObjectPendingDeletion(object_id)) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object being freed";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
+  std::vector<ObjectID> object_ids{object_id};
+  std::vector<std::unique_ptr<RayObject>> results;
+  // The Get misses when the store evicted the copy before this ran. That is
+  // possible only for a copy that was sealed before its move was recorded, for
+  // example one pulled by the owner's ray.get on this node, with the move
+  // request arriving after the seal: a plain seal releases the store reference
+  // at once, whereas the sealing chunk of a recorded move keeps it until after
+  // the store's notification is handled. The object is pulled again as a move,
+  // so the miss isn't counted as a failure.
+  if (!GetObjectsFromPlasma(object_ids, &results) || results[0] == nullptr) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Moved object is not in the object store";
+    return MovedObjectPinResult::kNotInStore;
+  }
+  // An error value, such as the one a timed-out fetch of a lost object leaves here,
+  // has no data to move.
+  if (results[0]->IsException()) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object that holds an error";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
+  local_object_manager_.PinObjectsAndWaitForFree(
+      object_ids, std::move(results), owner_address, /*generator_id=*/ObjectID::Nil());
+  object_directory_.ReportObjectPrimaryMoved(object_id, self_node_id_, owner_address);
+  num_moved_objects_pinned_++;
+  return MovedObjectPinResult::kPinned;
 }
 
 void NodeManager::HandleGetSystemConfig(rpc::GetSystemConfigRequest request,
@@ -3061,31 +3219,50 @@ void NodeManager::RecordMetrics() {
   lease_dependency_manager_.RecordMetrics();
 }
 
-void NodeManager::ConsumeSyncMessage(
-    std::shared_ptr<const syncer::RaySyncMessage> message) {
-  if (message->message_type() == syncer::MessageType::RESOURCE_VIEW) {
-    syncer::ResourceViewSyncMessage resource_view_sync_message;
-    resource_view_sync_message.ParseFromString(message->sync_message());
-    NodeID node_id = NodeID::FromBinary(message->node_id());
-    // Set node labels when node added.
-    auto node_labels = MapFromProtobuf(resource_view_sync_message.labels());
-    cluster_resource_scheduler_.GetClusterResourceManager().SetNodeLabels(
-        scheduling::NodeID(node_id.Binary()), std::move(node_labels));
-    ResourceRequest resources;
-    for (auto &resource_entry : resource_view_sync_message.resources_total()) {
-      resources.Set(scheduling::ResourceID(resource_entry.first),
-                    FixedPoint(resource_entry.second));
+void NodeManager::ConsumeSyncMessages(
+    syncer::MessageType message_type,
+    std::vector<std::shared_ptr<const syncer::RaySyncMessage>> messages) {
+  if (message_type == syncer::MessageType::RESOURCE_VIEW) {
+    bool resource_view_updated = false;
+    for (const auto &message : messages) {
+      const NodeID node_id = NodeID::FromBinary(message->node_id());
+      // Resource sync and node liveness notifications can arrive out of order.
+      // SetNodeLabels/ResourceCreateUpdated below can recreate a removed node, so
+      // reject late resource views before mutating any resource-manager state.
+      // Do not require IsNodeAlive(): a new node's resource view may arrive before
+      // its ALIVE notification. Only an explicitly observed DEAD is terminal.
+      if (failed_nodes_cache_.contains(node_id)) {
+        RAY_LOG(DEBUG).WithField(node_id)
+            << "Ignoring resource view from a node already marked dead.";
+        continue;
+      }
+      syncer::ResourceViewSyncMessage resource_view_sync_message;
+      resource_view_sync_message.ParseFromString(message->sync_message());
+      // Set node labels when node added.
+      absl::flat_hash_map<std::string, std::string> node_labels =
+          MapFromProtobuf(resource_view_sync_message.labels());
+      cluster_resource_scheduler_.GetClusterResourceManager().SetNodeLabels(
+          scheduling::NodeID(node_id.Binary()), std::move(node_labels));
+      ResourceRequest resources;
+      for (auto &resource_entry : resource_view_sync_message.resources_total()) {
+        resources.Set(scheduling::ResourceID(resource_entry.first),
+                      FixedPoint(resource_entry.second));
+      }
+      const bool capacity_updated = ResourceCreateUpdated(node_id, resources);
+      const bool usage_update = UpdateResourceUsage(node_id, resource_view_sync_message);
+      resource_view_updated |= capacity_updated || usage_update;
     }
-    const bool capacity_updated = ResourceCreateUpdated(node_id, resources);
-    const bool usage_update = UpdateResourceUsage(node_id, resource_view_sync_message);
-    if (capacity_updated || usage_update) {
+    // One scheduling pass for the whole batch.
+    if (resource_view_updated) {
       cluster_lease_manager_.ScheduleAndGrantLeases();
     }
-  } else if (message->message_type() == syncer::MessageType::COMMANDS) {
-    syncer::CommandsSyncMessage commands_sync_message;
-    commands_sync_message.ParseFromString(message->sync_message());
-    if (commands_sync_message.should_global_gc()) {
-      local_gc_triggered_by_global_gc_ = true;
+  } else if (message_type == syncer::MessageType::COMMANDS) {
+    for (const auto &message : messages) {
+      syncer::CommandsSyncMessage commands_sync_message;
+      commands_sync_message.ParseFromString(message->sync_message());
+      if (commands_sync_message.should_global_gc()) {
+        local_gc_triggered_by_global_gc_ = true;
+      }
     }
   }
 }
@@ -3146,18 +3323,14 @@ KillWorkersCallback NodeManager::CreateKillWorkersCallback() {
           if (workers.empty()) {
             RAY_LOG_EVERY_MS(WARNING, 5000)
                 << "Memory usage above threshold but no workers are available for "
-                   "killing."
-                << "This could be due to worker memory leak and"
-                << "idle worker are occupying most of the memory.";
+                   "killing. This could be due to a worker memory leak, or idle "
+                   "workers occupying most of the memory.";
             ReleaseKillWorkerInProgress();
             return;
           }
           ProcessesMemorySnapshot process_memory_snapshot =
               MemoryMonitorUtils::TakePerProcessMemorySnapshot();
-          MemoryUsageSnapshot memory_usage_snapshot =
-              MemoryMonitorUtils::TakeSystemMemoryUsageSnapshot(
-                  MemoryMonitorInterface::kDefaultCgroupPath,
-                  /*include_swap=*/true);
+          MemoryUsageSnapshot memory_usage_snapshot;
           if (initial_config_.enable_resource_isolation) {
             StatusSetOr<std::pair<MemoryUsageSnapshot, MemoryUsageSnapshot>,
                         StatusT::NotFound>
@@ -3165,15 +3338,25 @@ KillWorkersCallback NodeManager::CreateKillWorkersCallback() {
                     MemoryMonitorUtils::TakeUserAndSystemSliceMemoryUsageSnapshot(
                         cgroup_manager_->GetUserCgroupPath(),
                         cgroup_manager_->GetSystemCgroupPath());
-            if (user_and_system_slice_memory_snapshot_or.has_value()) {
-              memory_usage_snapshot =
-                  user_and_system_slice_memory_snapshot_or.value().first;
-            } else {
-              RAY_LOG(ERROR) << absl::StrFormat(
-                  "Failed to take user and system slice memory snapshot due to: %s. "
-                  "Falling back to host system memory snapshot.",
-                  user_and_system_slice_memory_snapshot_or.message());
+            if (!user_and_system_slice_memory_snapshot_or.has_value()) {
+              RAY_LOG_EVERY_MS(ERROR, MemoryMonitorInterface::kErrorLogIntervalMs)
+                  << absl::StrFormat(
+                         "Failed to take user and system slice memory snapshot due to: "
+                         "%s. "
+                         "Skipping this resource-isolation worker killing decision.",
+                         user_and_system_slice_memory_snapshot_or.message());
+              ReleaseKillWorkerInProgress();
+              return;
             }
+            memory_usage_snapshot =
+                user_and_system_slice_memory_snapshot_or.value().first;
+          } else {
+            // Same snapshot ThresholdMemoryMonitor fires on (RAM + swap when
+            // count_swap_in_memory_monitor is on); the policy recomputes its
+            // threshold from it.
+            memory_usage_snapshot =
+                MemoryMonitorUtils::TakeMonitoredSystemMemoryUsageSnapshot(
+                    MemoryMonitorInterface::kDefaultCgroupPath);
           }
 
           std::vector<std::pair<std::shared_ptr<WorkerInterface>, bool>>

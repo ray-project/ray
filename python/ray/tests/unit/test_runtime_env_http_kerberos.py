@@ -143,9 +143,23 @@ def test_configured_httpfs_host(
     assert sent[0].headers["Authorization"] == f"Negotiate {host}:1"
 
 
-def test_embedded_credentials_rejected(tmp_path, kerberos, http_transport):
-    with pytest.raises(ValueError, match="without embedded credentials"):
-        download(tmp_path, PACKAGE_URI.replace("https://", "https://user:secret@"))
+def test_cross_host_redirect(tmp_path, kerberos, http_transport):
+    routes, sent = http_transport
+    target = "https://cdn.example.org/code.zip"
+    routes[PACKAGE_URI] = (302, {"Location": target}, b"")
+    routes[target] = (200, {}, b"package")
+
+    assert download(tmp_path) == b"package"
+    initial, redirected = sent
+    assert initial.headers["Authorization"] == "Negotiate files.example.org:1"
+    assert "Authorization" not in redirected.headers
+
+
+@pytest.mark.parametrize("userinfo", ["user", "user:secret", ":secret", ""])
+def test_embedded_credentials_rejected(tmp_path, kerberos, http_transport, userinfo):
+    with pytest.raises(ValueError, match="without embedded credentials") as exc:
+        download(tmp_path, PACKAGE_URI.replace("https://", f"https://{userinfo}@"))
+    assert "secret" not in str(exc.value)
     assert http_transport[1] == []
 
 
@@ -172,6 +186,11 @@ def test_missing_kerberos_dependency(tmp_path, monkeypatch, kerberos, scheme):
         "*.example.org",
         "files.example.org:443",
         "127.0.0.1",
+        "a..example.org",
+        "a.-example.org",
+        "a.example-.org",
+        "a" * 64 + ".example.org",
+        ".".join(["a" * 63] * 4),
     ],
 )
 def test_invalid_host_configuration(tmp_path, monkeypatch, http_transport, hosts):

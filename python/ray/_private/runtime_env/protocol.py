@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 from ipaddress import ip_address
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -225,26 +226,27 @@ class ProtocolsProvider:
 
         return headers
 
-    @classmethod
-    def _http_kerberos_hosts(cls, hostname):
-        hosts = {
-            host.strip().lower()
-            for host in os.environ.get(
-                RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS_ENV_VAR, ""
-            ).split(",")
-            if host.strip()
-        }
-        if hostname not in hosts:
-            return set()
-        if any(
-            not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host)
-            for host in hosts
-        ):
-            raise ValueError(
-                f"{RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS_ENV_VAR} must contain "
-                "comma-separated hostnames, without schemes, ports or wildcards."
-            )
+    @staticmethod
+    def _use_http_kerberos(uri: str) -> bool:
+        configured = os.environ.get(RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS_ENV_VAR)
+        if not configured:
+            return False
+
+        parsed = urlparse(uri)
+        hosts = {h.strip().lower() for h in configured.split(",") if h.strip()}
+        # A misconfigured gateway shouldn't break unrelated downloads.
+        if parsed.scheme not in ("http", "https") or parsed.hostname not in hosts:
+            return False
+
         for host in hosts:
+            if len(host) > 253 or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            ):
+                raise ValueError(
+                    f"{RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS_ENV_VAR} must contain "
+                    "comma-separated DNS names without schemes, ports or wildcards."
+                )
             try:
                 ip_address(host)
             except ValueError:
@@ -254,7 +256,11 @@ class ProtocolsProvider:
                 "hostnames, not IP addresses. Use the server's DNS name in "
                 "both the download URL and the host list."
             )
-        return hosts
+        if parsed.username is not None:
+            raise ValueError(
+                "Kerberos downloads require URLs without embedded credentials."
+            )
+        return True
 
     @classmethod
     def _handle_http_protocol(cls):
@@ -275,23 +281,13 @@ class ProtocolsProvider:
             }
             if transport_params:
                 params.update(transport_params)
-            parsed = urlparse(uri)
-            hosts = (
-                cls._http_kerberos_hosts(parsed.hostname)
-                if parsed.scheme in ("http", "https")
-                else set()
-            )
-            if hosts:
-                if os.environ.get(RAY_RUNTIME_ENV_BEARER_TOKEN_ENV_VAR):
+            if cls._use_http_kerberos(uri):
+                if "Authorization" in params["headers"]:
                     raise ValueError(
-                        "Kerberos and Bearer Token authentication cannot be used "
+                        "Kerberos and bearer token authentication cannot be used "
                         "together for the same download. Unset "
                         f"{RAY_RUNTIME_ENV_BEARER_TOKEN_ENV_VAR} or remove the host "
                         f"from {RAY_RUNTIME_ENV_HTTP_KERBEROS_HOSTS_ENV_VAR}."
-                    )
-                if parsed.username is not None or parsed.password is not None:
-                    raise ValueError(
-                        "Kerberos downloads require URLs without embedded credentials."
                     )
                 try:
                     import requests_kerberos  # noqa: F401
@@ -317,6 +313,7 @@ class ProtocolsProvider:
 
         Raises:
             ImportError: If required dependencies for the protocol are not installed.
+            ValueError: If the HTTP authentication settings are invalid or conflict.
         """
         assert protocol in cls.get_remote_protocols()
 
@@ -351,7 +348,7 @@ class ProtocolsProvider:
 
         with open_file(source_uri, "rb", transport_params=tp) as fin:
             with open(dest_file, "wb") as fout:
-                fout.write(fin.read())
+                shutil.copyfileobj(fin, fout)
 
 
 def _download_remote_uri(self, source_uri, dest_file):
