@@ -412,22 +412,13 @@ def _join_tables_iter(
             left_output.difference_update(left_on)
         else:
             right_output.difference_update(right_on)
-        collisions = left_output & right_output
-        occupied = left_output | (right_output - collisions)
-        hidden_left = set(deferred_l.column_names)
-        hidden_right = set(deferred_r.column_names)
-        polars_renames = {}
-        arrow_renames = {}
-        for name in sorted(collisions):
-            target = name + right_suffix
-            if target in occupied:
-                raise pl.exceptions.DuplicateError(
-                    f"duplicate join output column: {target}"
-                )
-            if name in hidden_right:
-                arrow_renames[name] = target
-            elif name in hidden_left:
-                polars_renames[name] = target
+        polars_renames, arrow_renames = _resolve_deferred_column_collisions(
+            left_output,
+            right_output,
+            set(deferred_l.column_names),
+            set(deferred_r.column_names),
+            right_suffix,
+        )
         if polars_renames:
             joined = joined.rename(polars_renames)
         if arrow_renames:
@@ -444,6 +435,44 @@ def _join_tables_iter(
     if not has_output:
         empty = pl.DataFrame(schema=joined.collect_schema()).to_arrow()
         yield _postprocess(empty, deferred_l, deferred_r)
+
+
+def _resolve_deferred_column_collisions(
+    left_output: Set[str],
+    right_output: Set[str],
+    deferred_left: Set[str],
+    deferred_right: Set[str],
+    right_suffix: str,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Resolve output overlaps hidden from Polars by deferred payload columns.
+
+    Args:
+        left_output: Left output names after suffixing and key coalescing.
+        right_output: Right output names after suffixing and key coalescing.
+        deferred_left: Left names set aside during preprocessing.
+        deferred_right: Right names set aside during preprocessing.
+        right_suffix: Suffix Polars applies to remaining right-side overlaps.
+
+    Returns:
+        Rename mappings for the Polars output and deferred right Arrow table,
+        respectively. Deferred left columns retain their names.
+    """
+    collisions = left_output & right_output
+    occupied = left_output | (right_output - collisions)
+    polars_renames = {}
+    arrow_renames = {}
+    for name in sorted(collisions):
+        target = name + right_suffix
+        if target in occupied:
+            pl = _require_polars()
+            raise pl.exceptions.DuplicateError(
+                f"duplicate join output column: {target}"
+            )
+        if name in deferred_right:
+            arrow_renames[name] = target
+        elif name in deferred_left:
+            polars_renames[name] = target
+    return polars_renames, arrow_renames
 
 
 def _suffix_join_columns(
