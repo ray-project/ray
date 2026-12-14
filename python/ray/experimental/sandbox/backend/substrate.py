@@ -88,6 +88,10 @@ SERVER_FORK_FEATURE = "fork_environment"
 SERVER_EGRESS_FEATURE = "egress_policy"
 # The server gives an environment created without egress_policy its default.
 SERVER_DEFAULT_EGRESS_FEATURE = "default_egress_policy"
+# Bounded TTL for cached GetServerInfo feature lists so rolling out
+# -default-egress-policy-file on a live ate-env-api is picked up by long-lived
+# workers without requiring a process restart.
+_SERVER_FEATURES_TTL_S = 60.0
 # Prefix of the environment ids (cleanup tooling matches it).
 _ID_PREFIX = "rsb"
 # Test hook, not a supported setting: ``package.module:attr``, a callable that
@@ -990,15 +994,16 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         return _shared_client(self.settings)
 
     def _features(self, client: Any) -> Tuple[str, ...]:
-        """The server's GetServerInfo features, asked once per client."""
+        """The server's GetServerInfo features, cached per client with a bounded TTL."""
+        now = time.monotonic()
         with _lock:
-            features = _server_features.get(client)
-        if features is not None:
-            return features
+            cached = _server_features.get(client)
+        if cached is not None and now - cached[0] < _SERVER_FEATURES_TTL_S:
+            return cached[1]
         info = self._run(client.server_info())
         features = tuple(getattr(info, "features", ()) or ())
         with _lock:
-            _server_features[client] = features
+            _server_features[client] = (time.monotonic(), features)
         return features
 
     def _egress_policy(self, client: Any) -> Dict[str, Any]:
@@ -1009,9 +1014,13 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         server's default egress policy). When ``default_egress_policy`` is
         absent, nothing is sent because Substrate's ``ActorTemplate`` has no
         egress policy and ``atenet-egress`` fails closed; skipping the redundant
-        empty policy avoids per-sandbox Postgres writes at scale. If the server
-        advertises ``default_egress_policy`` and the SDK can't send an
-        ``EgressPolicy``, creation is refused.
+        empty policy avoids per-sandbox Postgres writes at scale. ``_features()``
+        refreshes ``GetServerInfo`` every ``_SERVER_FEATURES_TTL_S`` seconds so
+        enabling ``-default-egress-policy-file`` on a live server is picked up
+        automatically (restart workers or call ``shutdown()`` first if a zero-
+        window rollout is required). If the server advertises
+        ``default_egress_policy`` and the SDK can't send an ``EgressPolicy``,
+        creation is refused.
         """
         try:
             features = self._features(client)

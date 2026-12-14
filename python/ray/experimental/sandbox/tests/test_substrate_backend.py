@@ -1441,6 +1441,30 @@ def test_create_denies_egress_when_the_server_can_be_told(fake, monkeypatch):
     assert len(fake.ops("create")) == 4
 
 
+def test_server_features_cache_refreshes_after_ttl(fake, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(sb.time, "monotonic", lambda: clock[0])
+
+    rt = SandboxRuntime()
+    rt.create(image=IMAGE)
+    assert fake.ops("create")[-1]["egress"] is None
+    assert len(fake.ops("server_info")) == 1
+
+    # Simulate a live ate-env-api rollout enabling -default-egress-policy-file.
+    monkeypatch.setenv("SUBSTRATE_FAKE_FEATURES", "egress_policy,default_egress_policy")
+    # Within TTL: uses cached features (no extra GetServerInfo RPC).
+    clock[0] += sb._SERVER_FEATURES_TTL_S - 1.0
+    rt.create(image=IMAGE)
+    assert len(fake.ops("server_info")) == 1
+
+    # Past TTL: refreshes GetServerInfo on the same shared client and sends
+    # explicit deny-all EgressPolicy() without needing shutdown().
+    clock[0] += 2.0
+    rt.create(image=IMAGE)
+    assert len(fake.ops("server_info")) == 2
+    assert fake.ops("create")[-1]["egress"] == []
+
+
 def test_auth_token_none_sends_no_token(monkeypatch):
     import asyncio
 
