@@ -85,7 +85,7 @@ from ray.data.tests.util import (
     emit_and_fire_done_callbacks,
     fetcher_has_pending_work,
 )
-from ray.exceptions import GetTimeoutError, ObjectLostError
+from ray.exceptions import GetTimeoutError, ObjectLostError, RayTaskError
 
 
 def mock_resource_manager(
@@ -1695,6 +1695,7 @@ def create_stub_streaming_gen(
     block_nbytes: List[int],
     raise_exception: Optional[Exception] = None,
     fail_before_metadata_at: Optional[int] = None,
+    metadata_error_type: type[Exception] = ValueError,
 ) -> ray.ObjectRefGenerator:
     """Creating a streaming generator for testing.
 
@@ -1708,6 +1709,7 @@ def create_stub_streaming_gen(
             generator.
         raise_exception: An exception that the streaming generator immediately raises.
         fail_before_metadata_at: If set, fail between the two yields for this block index.
+        metadata_error_type: Exception to raise at ``fail_before_metadata_at``.
 
     Returns:
         A streaming generator that you can pass to ``DataOpTask``.
@@ -1729,7 +1731,7 @@ def create_stub_streaming_gen(
             block = builder.build()
             yield block
             if index == fail_before_metadata_at:
-                raise ValueError("failed before yielding metadata")
+                raise metadata_error_type("failed before yielding metadata")
 
             block_accessor = BlockAccessor.for_block(block)
             block_metadata = block_accessor.get_metadata(
@@ -1772,10 +1774,26 @@ def ensure_block_metadata_stored_in_plasma(monkeypatch):
 
 class TestDataOpTask:
     @pytest.mark.parametrize(
+        "error_type",
+        [
+            pytest.param(ValueError, id="value-error"),
+            pytest.param(GetTimeoutError, id="producer-timeout"),
+        ],
+    )
+    @pytest.mark.parametrize(
         "make_fetcher",
         [
             pytest.param(InlineMetadataFetcher, id="inline"),
-            pytest.param(ThreadedMetadataFetcher, id="threaded"),
+            pytest.param(
+                partial(
+                    ThreadedMetadataFetcher,
+                    # Keep metadata reads on the fetch thread even if size is unknown.
+                    get_object_locations=lambda refs: {
+                        ref: {"object_size": 1} for ref in refs
+                    },
+                ),
+                id="threaded",
+            ),
             pytest.param(
                 partial(ThreadedMetadataFetcher, get_object_locations=lambda refs: {}),
                 id="threaded-size-fallback",
@@ -1783,9 +1801,11 @@ class TestDataOpTask:
         ],
     )
     def test_metadata_task_error_follows_valid_output(
-        self, ray_start_regular_shared, make_fetcher
+        self, ray_start_regular_shared, make_fetcher, error_type
     ):
-        gen = create_stub_streaming_gen([100, 200], fail_before_metadata_at=1)
+        gen = create_stub_streaming_gen(
+            [100, 200], fail_before_metadata_at=1, metadata_error_type=error_type
+        )
         events = []
         task = DataOpTask(
             0,
@@ -1803,7 +1823,7 @@ class TestDataOpTask:
                 task.on_data_ready(
                     max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
                 )
-            except ValueError as error:
+            except RayTaskError as error:
                 failures.append((task, error))
             fetcher.submit("op", [task])
             failures.extend(emit_and_fire_done_callbacks(fetcher))
@@ -1814,11 +1834,12 @@ class TestDataOpTask:
             wait_for_condition(poll, timeout=20, raise_exceptions=True)
             [(failed_task, error)] = failures
             assert failed_task is task
-            assert isinstance(error, ValueError)
+            assert isinstance(error, RayTaskError)
+            assert isinstance(error, error_type)
             assert "failed before yielding metadata" in str(error)
-            assert events == [108, error]
             assert task.has_finished
             poll()
+            assert events == [108, error]
             assert failures == [(task, error)]
         finally:
             fetcher.stop()
