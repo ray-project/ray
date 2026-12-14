@@ -1757,6 +1757,11 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param[out] dynamic_return_objects Result objects whose ObjectRefs were dynamically
   /// allocated during task execution by using a generator. The language-level ObjectRefs
   /// should be returned inside the statically allocated return_objects.
+  /// \param[out] streaming_generator_returns Stream returns reported by a streaming
+  /// generator, and whether each one is stored in plasma.
+  /// \param[out] streaming_generator_completion_error Serialized exception from a
+  /// failed streaming generator attempt with attempt_number > 0, or null. The owner
+  /// acts on it only for a lineage replay.
   /// \param[out] borrowed_refs Refs that this task (or a nested task) was or is still
   /// borrowing. This includes all objects whose IDs we passed to the task in its
   /// arguments and recursively, any object IDs that were contained in those objects.
@@ -1774,6 +1779,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>>
           *dynamic_return_objects,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       ReferenceCounterInterface::ReferenceTableProto *borrowed_refs,
       bool *is_retryable_error,
       std::string *actor_repr_name,
@@ -1852,9 +1858,20 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &key_id,
       const NodeID &subscriber_id);
 
+  /**
+   * Record that a raylet spilled a copy of an object this worker owns.
+   *
+   * \param[in] object_id The spilled object.
+   * \param[in] spilled_url The URL of the spilled copy.
+   * \param[in] spilled_node_id The node that holds the spilled copy, or Nil when
+   * it was spilled to external storage.
+   * \param[in] reporter_node_id The node whose raylet reported the spill.
+   * \param[in] generator_id The generator that returned the object, if any.
+   */
   void AddSpilledObjectLocationOwner(const ObjectID &object_id,
                                      const std::string &spilled_url,
                                      const NodeID &spilled_node_id,
+                                     const NodeID &reporter_node_id,
                                      const std::optional<ObjectID> &generator_id);
 
   void AddObjectLocationOwner(const ObjectID &object_id, const NodeID &node_id);

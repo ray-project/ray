@@ -1,3 +1,5 @@
+import os
+import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -16,6 +18,34 @@ class SandboxStatus(Enum):
     PAUSED = "PAUSED"
     TERMINATED = "TERMINATED"
     ERROR = "ERROR"
+
+
+def refuse_unsafe_checkpoint_dir(path: str) -> str:
+    """Return the real path of a directory to delete as a checkpoint, or raise.
+
+    ``/``, the home directory and the working directory are refused, whatever
+    they hold. Nothing else is checked.
+
+    Args:
+        path: The directory.
+
+    Returns:
+        The directory's real path.
+
+    Raises:
+        SandboxError: ``path`` is one of the refused directories.
+    """
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    real = os.path.realpath(path)
+    refused = {
+        os.path.realpath(os.sep),
+        os.path.realpath(os.path.expanduser("~")),
+        os.path.realpath(os.getcwd()),
+    }
+    if real in refused:
+        raise SandboxError(f"Refusing to delete '{path}' as a checkpoint")
+    return real
 
 
 @PublicAPI(stability="alpha")
@@ -50,6 +80,11 @@ ExecutionResult = ExecResult
 
 class BaseSandboxBackend(ABC):
     """Abstract Base Class defining the contract for Sandbox Backends."""
+
+    #: The ``backend`` that this backend's checkpoint manifests carry (a
+    #: manifest without the field is gVisor's), or None to skip the check.
+    #: ``SandboxRuntime.restore`` refuses a checkpoint of another backend.
+    checkpoint_format: Optional[str] = None
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
@@ -160,6 +195,19 @@ class BaseSandboxBackend(ABC):
         """
         pass
 
+    def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
+        """Report why a sandbox stopped unexpectedly.
+
+        The default reports nothing; a backend that can tell overrides it.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            Why the sandbox stopped unexpectedly, or None.
+        """
+        return None
+
     def set_egress_allowlist(self, sandbox_id: str, cidrs: List[str]) -> None:
         """Replace the egress allowlist of a running sandbox.
 
@@ -240,6 +288,45 @@ class BaseSandboxBackend(ABC):
             A unique string identifier for the restored sandbox instance.
         """
         pass
+
+    def check_resources(
+        self, cpu: float = 0.0, memory: Union[str, int, float] = 0
+    ) -> None:
+        """Reject resource limits this node can't enforce, before any pull.
+
+        The default checks that the node's cgroups can enforce them. A backend
+        that doesn't run sandboxes on this node overrides it.
+
+        Args:
+            cpu: CPU limit to enforce. Zero means no limit.
+            memory: Memory limit to enforce, such as "512Mi". Zero means none.
+        """
+        from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
+        from ray.experimental.sandbox.config import parse_memory_bytes
+
+        config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
+        memory_bytes = parse_memory_bytes(config.memory) or 0
+        if config.cpu > 0 or memory_bytes > 0:
+            SandboxCgroupManager().check(config.cpu, memory_bytes)
+
+    def delete_checkpoint(self, checkpoint_path: str) -> None:
+        """Delete a checkpoint directory; later restores of it fail.
+
+        Args:
+            checkpoint_path: Path of the checkpoint, as ``checkpoint`` returned.
+        """
+        from ray.experimental.sandbox.backend.checkpoint_utils import (
+            load_checkpoint_manifest,
+        )
+        from ray.experimental.sandbox.exceptions import SandboxError
+
+        path = refuse_unsafe_checkpoint_dir(str(checkpoint_path))
+        manifest, _ = load_checkpoint_manifest(path)
+        if not isinstance(manifest, dict) or not {"version", "sandbox_id"} <= set(
+            manifest
+        ):
+            raise SandboxError(f"'{checkpoint_path}' is not a checkpoint directory")
+        shutil.rmtree(path)
 
     @abstractmethod
     def pause_sandbox(
