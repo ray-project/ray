@@ -1,8 +1,13 @@
 """Shared remote tasks + helpers for ShuffleMapOp / ShuffleReduceOp."""
 
 import abc
+import contextlib
+import functools
+import inspect
 import logging
 import math
+import os
+import sys
 import time
 import typing
 from dataclasses import replace
@@ -11,6 +16,7 @@ from typing import (
     Dict,
     Generator,
     Iterable,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -128,7 +134,84 @@ def _encode_partition_ipc(
     return sink.getvalue()
 
 
+_POLARS_POOL_WARNED = False
+
+
+@contextlib.contextmanager
+def cap_polars_threads() -> Iterator[None]:
+    """Restrict the polars thread pool to the CPUs this task was given.
+
+    Polars reads ``POLARS_MAX_THREADS`` once at import, so the cap only
+    takes if it runs first in the worker. A user-set value is left alone. If
+    polars was already imported with a bigger pool, the task runs on that
+    pool and the mismatch is logged once per worker. On exit the variable is
+    removed again if this set it, since the worker is reused by other tasks.
+    """
+    set_here = "POLARS_MAX_THREADS" not in os.environ
+    if set_here:
+        os.environ["POLARS_MAX_THREADS"] = str(_task_cpu_reservation())
+    _warn_once_if_polars_pool_exceeds_cap()
+    try:
+        yield
+    finally:
+        if set_here:
+            os.environ.pop("POLARS_MAX_THREADS", None)
+
+
+def with_polars_thread_cap(fn):
+    """Run ``fn``, a plain or generator function, under ``cap_polars_threads``."""
+    if inspect.isgeneratorfunction(fn):
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with cap_polars_threads():
+                yield from fn(*args, **kwargs)
+
+    else:
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with cap_polars_threads():
+                return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _warn_once_if_polars_pool_exceeds_cap() -> None:
+    pl = sys.modules.get("polars")
+    if pl is None:
+        return
+    global _POLARS_POOL_WARNED
+    if _POLARS_POOL_WARNED:
+        return
+    try:
+        pool = int(pl.thread_pool_size())
+        cap = int(os.environ["POLARS_MAX_THREADS"])
+    except (AttributeError, ValueError):
+        return
+    if pool > cap:
+        _POLARS_POOL_WARNED = True
+        logger.warning(
+            f"polars was imported with a {pool}-thread pool before Ray Data "
+            f"could cap it at {cap}; shuffle tasks in this worker will run "
+            "polars with that pool."
+        )
+
+
+def _task_cpu_reservation() -> int:
+    """Return the CPUs reserved for the running task, at least 1.
+
+    Outside a worker (driver, unit tests) there is no reservation: returns 1.
+    """
+    try:
+        cpus = ray.get_runtime_context().get_assigned_resources().get("CPU", 1)
+    except Exception:
+        return 1
+    return max(1, int(cpus))
+
+
 @ray.remote  # pyrefly: ignore[no-matching-overload]
+@with_polars_thread_cap
 def _shuffle_map_task(
     *blocks: Block,
     partition_fn: PartitionFn,
@@ -298,6 +381,7 @@ def _gather_input_shards(
 
 
 @ray.remote
+@with_polars_thread_cap
 def _shuffle_reduce_task(
     shard_refs_by_input: List[List[ObjectRef]],
     partition_id: int,

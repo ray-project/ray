@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import os
 from typing import (
@@ -15,7 +16,7 @@ from typing import (
 
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import ray
 from ray import serve
@@ -73,6 +74,60 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 T = TypeVar("T")
+
+# Time a cancelled request has to unwind after the ASGI disconnect before it's cancelled.
+_DISCONNECT_UNWIND_TIMEOUT_S = 5.0
+
+
+class _DisconnectOnCancelMiddleware:
+    """Deliver a cancelled request to the native engine app as an ASGI disconnect.
+
+    Serve cancels the request task on client disconnect or request timeout. vLLM's
+    `with_cancellation` leaks its handler task when cancelled from outside, so the engine
+    keeps generating. vLLM aborts the engine request when it receives `http.disconnect`.
+    Remove once https://github.com/vllm-project/vllm/pull/55790 ships in the pinned vLLM.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        disconnected = asyncio.Event()
+
+        async def receive_or_disconnect() -> Message:
+            receive_task = asyncio.ensure_future(receive())
+            disconnect_task = asyncio.ensure_future(disconnected.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    [receive_task, disconnect_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                receive_task.cancel()
+                disconnect_task.cancel()
+            if receive_task in done:
+                return receive_task.result()
+            return {"type": "http.disconnect"}
+
+        async def send_until_disconnect(message: Message) -> None:
+            # Serve already responded to the client when it cancelled the request.
+            if not disconnected.is_set():
+                await send(message)
+
+        app_task = asyncio.create_task(
+            self.app(scope, receive_or_disconnect, send_until_disconnect)
+        )
+        try:
+            await asyncio.shield(app_task)
+        except asyncio.CancelledError:
+            disconnected.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(app_task, timeout=_DISCONNECT_UNWIND_TIMEOUT_S)
+            raise
 
 
 class _ResolveLoRAMiddleware:
@@ -261,6 +316,7 @@ class LLMServer(LLMServerProtocol):
         app = await self.engine.build_asgi_app()
         # Native vLLM ASGI handlers bypass LLMServer's LoRA-resolving methods.
         _add_middleware_to_built_app(app, _ResolveLoRAMiddleware, server=self)
+        _add_middleware_to_built_app(app, _DisconnectOnCancelMiddleware)
         _add_openai_models_retrieve_route(app, self._llm_config)
         return app
 

@@ -9,9 +9,9 @@ from typing import Dict, Iterable, List, Optional
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 from ray.rllib.core.distribution.distribution import Distribution
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, override
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.numpy import MAX_LOG_NN_OUTPUT, MIN_LOG_NN_OUTPUT, SMALL_NUMBER
