@@ -76,8 +76,13 @@ def test_add_boots_once_and_remove_releases_the_reservation():
             released.append(reservation)
 
         host._remove_group = remove_group
+        host._hold("sb-1", "pg-1")
+        host._reservations["sb-1"] = "pg-1"
         for _ in range(2):  # a repeated add (a lost reply) is a no-op
             assert await host.add("sb-1", {"image": "img"}, {}, "pg-1") == {"ok": True}
+        with pytest.raises(ValueError, match="different reservation"):
+            await host.add("sb-1", {"image": "img"}, {}, "pg-2")
+        assert host._reservations["sb-1"] == "pg-1"
         sandbox = host._sandboxes["sb-1"]
         await asyncio.sleep(0)
         await host.remove("sb-1")
@@ -102,6 +107,8 @@ def test_a_sandbox_that_exits_on_its_own_frees_its_reservation():
             released.append(reservation)
 
         host._remove_group = remove_group
+        host._hold("sb-1", "pg-1")
+        host._reservations["sb-1"] = "pg-1"
         await host.add("sb-1", {"image": "img"}, {}, "pg-1")
         host._sandboxes["sb-1"].on_exit()
         await asyncio.sleep(0)
@@ -128,9 +135,31 @@ def _node_resolver(monkeypatch, nodes, **settings):
     return resolver
 
 
+def test_unknown_prefix_polls_reuse_a_miss(monkeypatch):
+    import ray
+
+    nodes = ["a" * 56]
+    resolver = _node_resolver(monkeypatch, nodes)
+    listings = []
+    real_nodes = ray.nodes
+
+    def counted():
+        listings.append(True)
+        return real_nodes()
+
+    monkeypatch.setattr(ray, "nodes", counted)
+    prefix = "b" * 10
+    assert resolver._nodes_for_prefix(prefix) == ()
+    assert resolver._nodes_for_prefix(prefix) == ()
+    assert len(listings) == 1
+    nodes.append("b" * 56)
+    resolver._cpu_nodes(refresh=True)
+    assert resolver._nodes_for_prefix(prefix) == (nodes[1],)
+
+
 def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
     """A hosted sandbox id names its node by a prefix, which an index maps
-    to the node; a prefix two nodes share names neither."""
+    to the node; a prefix two nodes share is left to a lookup that asks."""
     nodes = ["aaaaaaaaaa" + "1" * 46, "bbbbbbbbbb" + "2" * 46, "bbbbbbbbbb" + "3" * 46]
     resolver = _node_resolver(monkeypatch, nodes)
     resolver._cpu_nodes(refresh=True)
@@ -139,8 +168,48 @@ def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
     handle = resolver.cached(sandbox_id)
     assert handle.host_name == "host-a" and handle.sandbox_id == sandbox_id
     assert resolver.cached(_hosted_sandbox_id(nodes[1])) is None
-    assert resolver._node_for_prefix("bbbbbbbbbb") is None
-    assert resolver._node_for_prefix("aaaaaaaaaa") == nodes[0]
+    assert resolver._nodes_for_prefix("bbbbbbbbbb") == tuple(nodes[1:])
+    assert resolver._nodes_for_prefix("aaaaaaaaaa") == (nodes[0],)
+
+
+def test_a_sandbox_on_a_node_that_shares_its_id_prefix_is_still_found(monkeypatch):
+    """A sandbox id holds only the start of its node's id. When two alive
+    nodes share it, the sandbox is on the one whose host lists it, and a
+    sandbox that neither holds reads as it does on any host."""
+    import ray
+
+    nodes = ["bbbbbbbbbb" + "2" * 46, "bbbbbbbbbb" + "3" * 46]
+    resolver = _node_resolver(monkeypatch, nodes)
+    resolver._cpu_nodes(refresh=True)
+    on_second = _hosted_sandbox_id(nodes[1])
+    held = {"host-2": ["sb-other"], "host-3": [on_second]}
+    for node_id, host_name in zip(nodes, held):
+        resolver._node_hosts[node_id] = (
+            host_name,
+            SimpleNamespace(sandbox_ids=SimpleNamespace(remote=lambda h=host_name: h)),
+        )
+    asked = []
+    monkeypatch.setattr(
+        ray, "get", lambda ref, timeout=None: asked.append(ref) or held[ref]
+    )
+    handle = resolver.get(on_second)
+    assert handle.host_name == "host-3" and handle.sandbox_id == on_second
+    assert asked == ["host-2", "host-3"]
+    # Found once, the handle is cached: no host is asked again.
+    assert resolver.get(on_second) is handle and len(asked) == 2
+    # A sandbox that neither host holds gets the first host's answer.
+    gone = _hosted_sandbox_id(nodes[0])
+    assert resolver.get(gone).host_name == "host-2"
+    # A host that doesn't answer is passed over.
+    resolver.forget(on_second)
+
+    def flaky(ref, timeout=None):
+        if ref == "host-2":
+            raise TimeoutError("the host is stuck")
+        return held[ref]
+
+    monkeypatch.setattr(ray, "get", flaky)
+    assert resolver.get(on_second).host_name == "host-3"
 
 
 def test_prestart_starts_every_host_before_waiting_for_any(monkeypatch):
@@ -213,6 +282,72 @@ def test_list_names_skips_a_failing_host(monkeypatch):
 
     monkeypatch.setattr(ray, "get", get)
     assert sorted(resolver.list_names()) == ["sb-named", "sb-on-a"]
+
+
+def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
+    from ray.experimental.sandbox.http import node_host
+
+    async def scenario():
+        host = _host()
+        released = asyncio.Event()
+
+        async def reserve(shape, timeout):
+            return "pg"
+
+        async def remove(group, what):
+            assert group == "pg"
+            released.set()
+
+        monkeypatch.setattr(host, "_reserve_here", reserve)
+        monkeypatch.setattr(host, "_remove_group", remove)
+        monkeypatch.setattr(node_host, "_CLAIM_SECONDS", 0.01)
+        assert await host.reserve("sb", "a", {"CPU": 1}, 1)
+        with pytest.raises(ValueError, match="different reservation"):
+            await host.reserve("sb", "b", {"CPU": 1}, 1)
+        await asyncio.wait_for(released.wait(), timeout=2)
+        with pytest.raises(asyncio.TimeoutError):
+            await host.add("sb", {}, {}, "a")
+        assert not host._sandboxes and not host._reservations and not host._tickets
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
+    async def scenario():
+        host = _host()
+        node = "a" * 56
+        resolver = _node_resolver(monkeypatch, [node], scheduling_grace_seconds=0.2)
+        started = asyncio.Event()
+        aborted = asyncio.Event()
+        args = []
+
+        async def add(*request):
+            args.extend(request)
+            if registered:
+                await host.add(*request)
+            started.set()
+            await asyncio.Event().wait()
+
+        async def abort(name, ticket):
+            await host.abort(name, ticket)
+            aborted.set()
+
+        actor = SimpleNamespace(
+            reserve=SimpleNamespace(remote=host.reserve),
+            add=SimpleNamespace(remote=add),
+            abort=SimpleNamespace(remote=lambda *a: asyncio.create_task(abort(*a))),
+        )
+        monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
+        with pytest.raises(asyncio.TimeoutError):
+            await resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
+        assert started.is_set()
+        await asyncio.wait_for(aborted.wait(), timeout=2)
+        with pytest.raises(asyncio.TimeoutError):
+            await host.add(*args)
+        assert not host._sandboxes and not host._tickets and not resolver._handles
+
+    asyncio.run(scenario())
 
 
 if __name__ == "__main__":

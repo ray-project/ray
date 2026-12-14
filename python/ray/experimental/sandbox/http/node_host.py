@@ -11,8 +11,8 @@ placement group, which Ray schedules (and the autoscaler sees) like the
 actor's own request, without starting a process; the host releases it when
 the sandbox goes.
 
-The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) creates
-the reservation, picks the host on the node Ray chose, and hands the API
+The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
+the host on the node Ray chose and hands the API
 layers a proxy with the ``SandboxHost`` method surface, so they don't change.
 """
 
@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 # Threads for the blocking parts of every hosted sandbox (image pulls,
 # `runsc run` until running, `runsc exec`), shared by the whole node.
 _EXECUTOR_THREADS = 512
+# A facade that dies or times out before confirming a reservation never
+# starts a sandbox. Return the unclaimed capacity even if no caller retries.
+_CLAIM_SECONDS = 10.0
 
 
 def _gone(sandbox_id: str, *_: Any) -> Dict[str, Any]:
@@ -102,8 +105,10 @@ class SandboxNodeHost:
     def __init__(self, host_class: type = SandboxHost) -> None:
         self._host_class = host_class
         self._sandboxes: Dict[str, SandboxHost] = {}
-        # Sandbox id -> its placement group's id (hex).
-        self._reservations: Dict[str, str] = {}
+        self._reservations: Dict[str, Any] = {}
+        self._tickets: Dict[str, str] = {}
+        self._pending: Dict[str, asyncio.TimerHandle] = {}
+        self._node_id: Optional[str] = None
         self._executor_set = False
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
@@ -124,16 +129,86 @@ class SandboxNodeHost:
             )
             self._executor_set = True
 
+    def _local_node(self) -> str:
+        if self._node_id is None:
+            import ray
+
+            self._node_id = ray.get_runtime_context().get_node_id()
+        return self._node_id
+
+    def _has_ticket(self, sandbox_id: str, ticket: str) -> bool:
+        current = self._tickets.get(sandbox_id)
+        if current is None:
+            return False
+        if current != ticket:
+            raise ValueError("sandbox ID already has a different reservation")
+        return True
+
+    def _hold(self, sandbox_id: str, ticket: str) -> None:
+        self._tickets[sandbox_id] = ticket
+        self._pending[sandbox_id] = asyncio.get_running_loop().call_later(
+            _CLAIM_SECONDS, self._release, sandbox_id
+        )
+
+    async def reserve(
+        self, sandbox_id: str, ticket: str, bundle: Dict[str, float], timeout: float
+    ) -> bool:
+        """Hold resources without booting until the facade confirms with add."""
+        if self._has_ticket(sandbox_id, ticket):
+            return True
+        if bundle:
+            group = await self._reserve_here(bundle, timeout)
+            if group is None:
+                return False
+            # Racing requests can have acquired separate groups while waiting.
+            if sandbox_id in self._tickets:
+                await self._remove_group(group, "a repeated reservation")
+                return self._has_ticket(sandbox_id, ticket)
+            self._reservations[sandbox_id] = group
+        self._hold(sandbox_id, ticket)
+        return True
+
+    async def _reserve_here(self, shape: Dict[str, float], timeout: float) -> Any:
+        """Reserve on this node. Ray removes the group when its owning actor dies."""
+        from ray.util.placement_group import placement_group, placement_group_table
+
+        node_id = self._local_node()
+        group = await asyncio.to_thread(
+            placement_group,
+            [shape],
+            strategy="STRICT_PACK",
+            _soft_target_node_id=node_id,
+        )
+        keep = False
+        try:
+            if await asyncio.to_thread(group.wait, timeout):
+                table = await asyncio.to_thread(placement_group_table, group)
+                keep = table["bundles_to_node_id"].get(0) == node_id
+            return group if keep else None
+        finally:
+            if not keep:
+                await self._remove_group(group, "a misplaced or timed-out reservation")
+
+    async def abort(self, sandbox_id: str, ticket: str) -> None:
+        """Cancel only the caller's reservation, including a late add."""
+        if self._tickets.get(sandbox_id) == ticket:
+            await self.remove(sandbox_id)
+
     async def add(
         self,
         sandbox_id: str,
         spec: SandboxSpec,
         settings: HostSettings,
-        reservation: Optional[str] = None,
+        ticket: str,
     ) -> Dict[str, Any]:
         """Register a sandbox and start booting it. Idempotent."""
-        self._use_executor()
-        if sandbox_id not in self._sandboxes:
+        if not self._has_ticket(sandbox_id, ticket):
+            raise asyncio.TimeoutError("sandbox reservation expired")
+        if sandbox_id in self._sandboxes:
+            return {"ok": True}
+        self._pending.pop(sandbox_id).cancel()
+        try:
+            self._use_executor()
             self._sandboxes[sandbox_id] = self._host_class(
                 sandbox_id,
                 spec,
@@ -141,25 +216,26 @@ class SandboxNodeHost:
                 on_exit=lambda: self._release(sandbox_id),
             )
             self._spawn(self._sandboxes[sandbox_id].boot())
-            if reservation:
-                self._reservations[sandbox_id] = reservation
+        except BaseException:
+            self._release(sandbox_id)
+            raise
         return {"ok": True}
 
     async def _remove_group(self, reservation: Any, what: str) -> None:
-        """Remove a placement group (or the one a hex id names) from a worker
-        thread: it's a GCS call."""
-        from ray._raylet import PlacementGroupID
-        from ray.util.placement_group import PlacementGroup, remove_placement_group
+        """Release the reservation off the actor event loop."""
+        from ray.util.placement_group import remove_placement_group
 
         try:
-            if isinstance(reservation, str):
-                reservation = PlacementGroup(PlacementGroupID.from_hex(reservation))
             await asyncio.to_thread(remove_placement_group, reservation)
         except Exception as exc:
             logger.warning("Failed to release %s: %s", what, exc)
 
     def _release(self, sandbox_id: str) -> None:
         """Forget a sandbox whose container is gone and free its reservation."""
+        self._tickets.pop(sandbox_id, None)
+        timer = self._pending.pop(sandbox_id, None)
+        if timer is not None:
+            timer.cancel()
         self._sandboxes.pop(sandbox_id, None)
         reservation = self._reservations.pop(sandbox_id, None)
         if reservation:

@@ -17,11 +17,11 @@ from torch.utils.data import (
 
 import ray.train.torch
 from ray._common.usage.usage_lib import TagKey, record_extra_usage_tag
+from ray.train.constants import V2_MIGRATION_GUIDE_LINK_MESSAGE
 from ray.train.torch.train_loop_utils import (
     _WrappedDataLoader,
     get_devices as get_devices_distributed,
 )
-from ray.train.v2._internal.execution.train_fn_utils import get_train_fn_utils
 from ray.train.v2._internal.util import requires_train_worker
 from ray.util.annotations import Deprecated, PublicAPI
 
@@ -30,12 +30,11 @@ logger = logging.getLogger(__name__)
 
 _TORCH_AMP_DEPRECATION_MESSAGE = (
     "The `accelerate`, `backward`, and `prepare_optimizer` utility methods "
-    "in the `ray.train.torch` module are deprecated and will be removed in a "
-    "future release. "
+    "in the `ray.train.torch` module are deprecated, are not supported in "
+    "Ray Train V2, and will be removed in Ray 3.0. "
     "Please use the native PyTorch mixed precision API directly, or "
     "a library such as Lightning or HuggingFace Transformers/Accelerate. "
-    "See this issue for more context: "
-    "https://github.com/ray-project/ray/issues/49454"
+    f"{V2_MIGRATION_GUIDE_LINK_MESSAGE}"
 )
 
 
@@ -125,15 +124,7 @@ def get_devices() -> List[torch.device]:
         >>> torch.cuda.is_available() == True
         >>> get_devices() == [torch.device("cuda:2"), torch.device("cuda:3")]
     """
-    if get_train_fn_utils().is_distributed():
-        return get_devices_distributed()
-    else:
-        # Local mode, we defer to torch.cuda
-        # TODO(xgui): Use `ScalingConfig.use_gpu` instead
-        if torch.cuda.is_available():
-            return [torch.device(f"cuda:{torch.cuda.current_device()}")]
-        else:
-            return [torch.device("cpu")]
+    return get_devices_distributed()
 
 
 def prepare_model(
