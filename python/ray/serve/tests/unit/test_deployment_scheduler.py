@@ -4921,6 +4921,34 @@ class TestRequiredWaitTimeout:
             assert scheduler._probes[d_id] is probe
             assert probe.label_selector == {ZONE: ["exists()", "!in(a)"]}
 
+    def test_probe_drops_a_rule_the_held_replica_waited_out(self):
+        a1 = _hex(1)
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id = _rules_scheduler(
+                {a1: (4, {ZONE: "a"})},
+                [
+                    MinTopologyDomainsConstraint(
+                        ZONE, 2, required=True, wait_timeout_s=10
+                    ),
+                    MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2, required=True),
+                ],
+            )
+            scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+            request = _request(ReplicaID("r1", d_id))
+            scheduler.schedule(upscales={d_id: [request]}, downscales={})
+            assert scheduler._probes[d_id].label_selector == {
+                ZONE: ["exists()", "!in(a)"],
+                RAY_NODE_ID_LABEL: f"!in({a1})",
+            }
+
+            timer.advance(10)
+            scheduler.schedule(upscales={}, downscales={})
+            assert not request.on_scheduled.called
+            assert scheduler._probes[d_id].label_selector == {
+                RAY_NODE_ID_LABEL: f"!in({a1})"
+            }
+
     def test_a_newer_replica_doesnt_take_the_hold(self):
         a1 = _hex(1)
         timer = MockTimer(0)

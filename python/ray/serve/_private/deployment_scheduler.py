@@ -1879,6 +1879,11 @@ class DeploymentScheduler:
                 logger.info(f"The probe of {deployment_id} died, so a new one starts.")
                 self._stop_probe(deployment_id)
                 probe = None
+            held = self._held_replicas.get(deployment_id)
+            if held:
+                oldest = min(held, key=lambda r: (self._held_since.get(r, 0.0), str(r)))
+                waited_out = self._waited_out_rules(oldest, unmet)
+                unmet = [rule for rule in unmet if rule not in waited_out] or unmet
 
             if not self._needs_probe(info, placement_candidates, unmet, ctx, view):
                 self._stop_probe(deployment_id)
@@ -1958,7 +1963,7 @@ class DeploymentScheduler:
             and not rule.is_met(ctx)
         )
 
-    def _timed_out_rules(
+    def _waited_out_rules(
         self, replica_id: ReplicaID, unmet: Sequence[MinTopologyDomainsConstraint]
     ) -> Tuple[MinTopologyDomainsConstraint, ...]:
         """The unmet rules whose `wait_timeout_s` the replica has waited out."""
@@ -1966,13 +1971,20 @@ class DeploymentScheduler:
         if held_since is None:
             return ()
         waited_s = time.time() - held_since
-        timed_out = tuple(
+        return tuple(
             rule
             for rule in unmet
             if rule.wait_timeout_s is not None and waited_s >= rule.wait_timeout_s
         )
+
+    def _timed_out_rules(
+        self, replica_id: ReplicaID, unmet: Sequence[MinTopologyDomainsConstraint]
+    ) -> Tuple[MinTopologyDomainsConstraint, ...]:
+        """The waited out rules, each logged once per replica."""
+        timed_out = self._waited_out_rules(replica_id, unmet)
         described = {rule.describe() for rule in timed_out}
         if not described <= self._logged_timeouts.get(replica_id, set()):
+            waited_s = time.time() - self._held_since[replica_id]
             logger.info(
                 f"{replica_id} waited {waited_s:.0f}s, so "
                 f"{[rule.describe() for rule in timed_out]} gave way for it."
