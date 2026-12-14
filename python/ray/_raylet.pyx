@@ -4937,8 +4937,8 @@ cdef class CoreWorker:
             return True
         else:
             with nogil:
-                # Pins the object, succeeds if the object exists in plasma and is
-                # sealed.
+                # Pins the object, succeeds only if the object exists in plasma
+                # and the raylet confirms the pin.
                 success = (
                     CCoreWorkerProcess.GetCoreWorker().PinExistingReturnObject(
                         return_id, return_ptr, generator_id, caller_address))
@@ -5067,6 +5067,8 @@ cdef class CoreWorker:
             #    another worker. We'll keep looping until it's sealed.
             # 2. it existed during the allocation attempt but was evicted before
             #    the pin attempt. We'll allocate and write the second time.
+            # 3. its copy is already being freed, so the raylet refuses the pin.
+            #    We'll allocate and write the second time, once the free is done.
             base_backoff_s = 1
             attempt = 1
             max_attempts = 6 # 6 attempts =~ 60 seconds of total backoff time

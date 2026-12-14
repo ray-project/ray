@@ -17,8 +17,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <deque>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -27,11 +30,13 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "ray/asio/fake_periodical_runner.h"
 #include "ray/common/buffer.h"
 #include "ray/common/ray_config.h"
 #include "ray/common/ray_object.h"
+#include "ray/common/test_utils.h"
 #include "ray/core_worker/actor_management/actor_creator.h"
 #include "ray/core_worker/actor_management/actor_manager.h"
 #include "ray/core_worker/context.h"
@@ -87,6 +92,69 @@ class TestRayletClient : public rpc::FakeRayletClient {
   }
 
   std::vector<rpc::ClientCallback<rpc::PinObjectIDsReply>> pin_callbacks_;
+};
+
+/// Local raylet client whose PinObjectIDs replies the test controls. By default it
+/// never replies, like FakeRayletClient. Thread-safe, since a pin can be requested
+/// from a thread other than the test's.
+class LocalPinRayletClient : public rpc::FakeRayletClient {
+ public:
+  void PinObjectIDs(
+      const rpc::Address &caller_address,
+      const std::vector<ObjectID> &object_ids,
+      const ObjectID &generator_id,
+      const WorkerID &producer_worker_id,
+      const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) override {
+    std::optional<std::pair<Status, bool>> auto_reply;
+    {
+      absl::MutexLock lock(&mu_);
+      rpc::FakeRayletClient::PinObjectIDs(
+          caller_address, object_ids, generator_id, producer_worker_id, callback);
+      if (!auto_reply_.has_value()) {
+        pending_callbacks_.push_back(callback);
+        return;
+      }
+      auto_reply = auto_reply_;
+    }
+    // Reply outside the lock, so the callback may call back into this client.
+    rpc::PinObjectIDsReply reply;
+    reply.add_successes(auto_reply->second);
+    callback(auto_reply->first, std::move(reply));
+  }
+
+  /// Reply to every later pin right away with the given status and result.
+  void AutoReply(const Status &status, bool success) {
+    absl::MutexLock lock(&mu_);
+    auto_reply_.emplace(status, success);
+  }
+
+  size_t NumPendingPins() {
+    absl::MutexLock lock(&mu_);
+    return pending_callbacks_.size();
+  }
+
+  /// Reply to the oldest pending pin. Returns false if there is none.
+  bool ReplyPin(bool success) {
+    rpc::ClientCallback<rpc::PinObjectIDsReply> callback;
+    {
+      absl::MutexLock lock(&mu_);
+      if (pending_callbacks_.empty()) {
+        return false;
+      }
+      callback = std::move(pending_callbacks_.front());
+      pending_callbacks_.pop_front();
+    }
+    rpc::PinObjectIDsReply reply;
+    reply.add_successes(success);
+    callback(Status::OK(), std::move(reply));
+    return true;
+  }
+
+ private:
+  absl::Mutex mu_;
+  std::optional<std::pair<Status, bool>> auto_reply_ ABSL_GUARDED_BY(mu_);
+  std::deque<rpc::ClientCallback<rpc::PinObjectIDsReply>> pending_callbacks_
+      ABSL_GUARDED_BY(mu_);
 };
 
 /// One UpdateGeneratorBackpressureConsumed request: executor, generator, consumed count.
@@ -170,11 +238,12 @@ class CoreWorkerTest : public ::testing::Test {
 
     fake_gcs_client_ = std::make_shared<gcs::FakeGcsClient>();
 
-    auto fake_local_raylet_rpc_client = std::make_shared<rpc::FakeRayletClient>();
+    local_pin_raylet_client_ = std::make_shared<LocalPinRayletClient>();
+    std::shared_ptr<rpc::FakeRayletClient> fake_local_raylet_rpc_client =
+        local_pin_raylet_client_;
     local_raylet_client_ = fake_local_raylet_rpc_client;
 
     auto fake_raylet_ipc_client = std::make_shared<ipc::FakeRayletIpcClient>();
-
     fake_plasma_client_ = std::make_shared<plasma::FakePlasmaClient>();
     auto plasma_store_provider = std::make_shared<CoreWorkerPlasmaStoreProvider>(
         /*store_socket=*/"",
@@ -406,6 +475,7 @@ class CoreWorkerTest : public ::testing::Test {
   std::shared_ptr<CoreWorkerMemoryStore> memory_store_;
   ActorTaskSubmitter *actor_task_submitter_;
   std::shared_ptr<rpc::FakeRayletClient> local_raylet_client_;
+  std::shared_ptr<LocalPinRayletClient> local_pin_raylet_client_;
   std::shared_ptr<plasma::FakePlasmaClient> fake_plasma_client_;
   pubsub::Publisher *object_info_publisher_;
   std::shared_ptr<TaskManager> task_manager_;
@@ -475,6 +545,77 @@ TaskSpecification CreateStreamingGeneratorTaskSpec(
   task.GetMutableMessage().set_generator_backpressure_num_objects(
       generator_backpressure_num_objects);
   return task;
+}
+
+/// Seals an object in the fake plasma store, as an earlier attempt of a task would
+/// have stored its return.
+ObjectID SealExistingReturn(plasma::FakePlasmaClient &plasma_client,
+                            const rpc::Address &owner_address) {
+  const ObjectID object_id = ObjectID::FromRandom();
+  RAY_CHECK_OK(
+      plasma_client.TryCreateImmediately(object_id,
+                                         owner_address,
+                                         /*data_size=*/8,
+                                         /*metadata=*/nullptr,
+                                         /*metadata_size=*/0,
+                                         /*data=*/nullptr,
+                                         plasma::flatbuf::ObjectSource::CreatedByWorker,
+                                         /*device_num=*/0));
+  RAY_CHECK_OK(plasma_client.Seal(object_id));
+  return object_id;
+}
+
+// The raylet refuses the pin when the copy is being freed (#68241). The executor
+// must report the failure so the caller stores the return again, and must clear
+// the fetched copy: a non-null return_object on the next attempt would be taken for
+// a freshly allocated buffer and written into the sealed object.
+TEST_F(CoreWorkerTest, PinExistingReturnObjectFailsWhenRayletRefusesPin) {
+  const ObjectID object_id = SealExistingReturn(*fake_plasma_client_, rpc_address_);
+  local_pin_raylet_client_->AutoReply(Status::OK(), /*success=*/false);
+
+  std::shared_ptr<RayObject> return_object;
+  EXPECT_FALSE(core_worker_->PinExistingReturnObject(
+      object_id, &return_object, ObjectID::Nil(), rpc_address_));
+  EXPECT_EQ(return_object, nullptr);
+}
+
+TEST_F(CoreWorkerTest, PinExistingReturnObjectFailsWhenPinRpcFails) {
+  const ObjectID object_id = SealExistingReturn(*fake_plasma_client_, rpc_address_);
+  local_pin_raylet_client_->AutoReply(Status::IOError("raylet gone"),
+                                      /*success=*/false);
+
+  std::shared_ptr<RayObject> return_object;
+  EXPECT_FALSE(core_worker_->PinExistingReturnObject(
+      object_id, &return_object, ObjectID::Nil(), rpc_address_));
+  EXPECT_EQ(return_object, nullptr);
+}
+
+TEST_F(CoreWorkerTest, PinExistingReturnObjectSucceedsWhenRayletConfirmsPin) {
+  const ObjectID object_id = SealExistingReturn(*fake_plasma_client_, rpc_address_);
+  local_pin_raylet_client_->AutoReply(Status::OK(), /*success=*/true);
+
+  std::shared_ptr<RayObject> return_object;
+  EXPECT_TRUE(core_worker_->PinExistingReturnObject(
+      object_id, &return_object, ObjectID::Nil(), rpc_address_));
+  EXPECT_NE(return_object, nullptr);
+}
+
+// The executor reports success only once the raylet replies, not when the pin is
+// sent.
+TEST_F(CoreWorkerTest, PinExistingReturnObjectWaitsForPinReply) {
+  const ObjectID object_id = SealExistingReturn(*fake_plasma_client_, rpc_address_);
+  std::shared_ptr<RayObject> return_object;
+  std::future<bool> pinned = std::async(std::launch::async, [&] {
+    return core_worker_->PinExistingReturnObject(
+        object_id, &return_object, ObjectID::Nil(), rpc_address_);
+  });
+  ASSERT_TRUE(WaitForCondition(
+      [&] { return local_pin_raylet_client_->NumPendingPins() == 1; }, 10000));
+  EXPECT_EQ(pinned.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+
+  ASSERT_TRUE(local_pin_raylet_client_->ReplyPin(/*success=*/true));
+  EXPECT_TRUE(pinned.get());
+  EXPECT_NE(return_object, nullptr);
 }
 
 TEST_F(CoreWorkerTest, PeekObjectRefStreamNReturnsExpectedRefs) {
@@ -2721,6 +2862,7 @@ TEST_F(CoreWorkerProducerIdTest, HookActorRecordsNoProducerOnObjectsItDidNotCrea
   // A task return that an earlier execution already stored.
   const ObjectID existing_return_id = ObjectID::FromRandom();
   fake_plasma_client_->MarkLocal({existing_return_id});
+  local_pin_raylet_client_->AutoReply(Status::OK(), true);
   std::shared_ptr<RayObject> return_object;
   ASSERT_TRUE(core_worker_->PinExistingReturnObject(existing_return_id,
                                                     &return_object,
