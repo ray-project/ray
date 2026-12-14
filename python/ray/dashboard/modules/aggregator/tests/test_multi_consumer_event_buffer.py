@@ -5,6 +5,7 @@ import sys
 import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from ray._common.test_utils import async_wait_for_condition
 from ray.core.generated.events_base_event_pb2 import RayEvent
 from ray.core.generated.events_event_aggregator_service_pb2 import (
     AddEventsRequest,
@@ -325,25 +326,30 @@ class TestMultiConsumerEventBuffer:
 
     @pytest.mark.asyncio
     async def test_wake_consumer_while_batch_is_filling(self):
-        """A wake-up during a batch's timeout doesn't also end the next wait."""
-        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        """A wake-up while a batch is filling doesn't also end the next wait."""
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=2)
         await buffer.register_consumer("test_consumer")
-        event = _create_test_event(b"event")
-        await buffer.add_event(event)
+        events = [_create_test_event(f"event{i}".encode()) for i in range(3)]
 
+        await buffer.add_event(events[0])
         wait_task = asyncio.create_task(
-            buffer.wait_for_batch("test_consumer", timeout_seconds=0.2)
+            buffer.wait_for_batch("test_consumer", timeout_seconds=60)
         )
-        await asyncio.sleep(0.05)
+        # The waiter has taken the first event and waits for the batch to fill.
+        await async_wait_for_condition(
+            lambda: len(buffer._consumers["test_consumer"].events) == 0
+        )
         await buffer.wake_consumer("test_consumer")
-        assert await asyncio.wait_for(wait_task, timeout=1) == [event]
+        await buffer.add_event(events[1])
+        assert await asyncio.wait_for(wait_task, timeout=5) == events[:2]
 
         wait_task = asyncio.create_task(
             buffer.wait_for_batch("test_consumer", timeout_seconds=0)
         )
         await asyncio.sleep(0.05)
         assert not wait_task.done()
-        wait_task.cancel()
+        await buffer.add_event(events[2])
+        assert await asyncio.wait_for(wait_task, timeout=5) == [events[2]]
 
     @pytest.mark.asyncio
     async def test_add_event_leaves_queues_unchanged_if_a_filter_raises(self):
