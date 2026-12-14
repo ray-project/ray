@@ -68,7 +68,10 @@ def main() -> None:
         # MemoryError and KeyboardInterrupt, among others, have no message.
         message = str(err) or type(err).__name__
         print(CHILD_ERROR + json.dumps(message), flush=True)
-        sys.exit(1)
+        sys.stderr.flush()
+        # Not sys.exit, which waits for the layer downloads that still run: a
+        # stalled one would hold this error back until its request times out.
+        os._exit(1)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ import json
 import mmap
 import os
 import re
-import runpy
 import shutil
 import signal
 import subprocess
@@ -15,7 +14,6 @@ import sys
 import tarfile
 import threading
 import time
-import types
 import urllib.error
 import urllib.parse
 import zlib
@@ -881,25 +879,50 @@ def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
     assert calls == [("here", ("a",)), ("child", ("b",)), ("here", ("c",))]
 
 
-def test_a_child_reports_an_error_that_has_no_message(monkeypatch, capsys):
+def _run_child_build(tmp_path, build_body):
+    """Run the child entrypoint on a stand-in image_utils whose
+    ``_build_rootfs_image`` has the body ``build_body``."""
+    (tmp_path / "image_utils.py").write_text(
+        "import threading, time\n\n\n"
+        "def _build_rootfs_image(*args):\n"
+        f"    {build_body}\n"
+    )
+    packages = {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES}
+    return subprocess.run(
+        [
+            sys.executable,
+            image_utils._CHILD_ENTRYPOINT,
+            json.dumps(packages),
+            "[]",
+            str(os.getpid()),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_a_child_reports_an_error_that_has_no_message(tmp_path):
     """An error whose text is empty, such as MemoryError, comes back as its
     type's name."""
-    child = runpy.run_path(image_utils._CHILD_ENTRYPOINT)["main"]
+    result = _run_child_build(tmp_path, "raise MemoryError()")
+    assert result.returncode == 1
+    assert "Traceback (most recent call last)" in result.stderr
+    assert "MemoryError" in result.stderr
+    assert result.stdout == image_utils._CHILD_ERROR + '"MemoryError"\n'
 
-    def build(*args):
-        raise MemoryError()
 
-    stub = types.SimpleNamespace(_build_rootfs_image=build)
-    monkeypatch.setitem(child.__globals__, "_load_image_utils", lambda packages: stub)
-    # This process isn't a child: it mustn't ask to die with its parent.
-    monkeypatch.setitem(child.__globals__, "_die_with_parent", lambda parent: None)
-    monkeypatch.setattr(sys, "argv", ["child", "{}", "[]", "0"])
-    with pytest.raises(SystemExit):
-        child()
-    output = capsys.readouterr()
-    assert "Traceback (most recent call last)" in output.err
-    assert "MemoryError" in output.err
-    assert output.out == image_utils._CHILD_ERROR + '"MemoryError"\n'
+def test_a_failed_child_build_exits_without_waiting_for_its_downloads(tmp_path):
+    """When one layer fails while another's download has stalled, the child
+    reports the error and exits at once, as a build in the parent raises at
+    once. The pull holds the image's lock and a build slot until it does."""
+    result = _run_child_build(
+        tmp_path,
+        "threading.Thread(target=time.sleep, args=(120,)).start()\n"
+        "    raise RuntimeError('layer failed')",
+    )
+    assert result.returncode == 1
+    assert result.stdout == image_utils._CHILD_ERROR + '"layer failed"\n'
 
 
 def test_an_empty_child_error_keeps_the_exit_status(monkeypatch, tmp_path):
