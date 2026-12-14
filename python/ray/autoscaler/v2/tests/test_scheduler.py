@@ -1237,6 +1237,23 @@ def test_multi_node_types_score_with_gpu(monkeypatch):
     to_launch, _ = _launch_and_terminate(reply)
     assert sorted(to_launch) == sorted({"type_multi": 1})
 
+    # Explicit zero GPU demand should also avoid launching GPU nodes.
+    for zero_gpu_request in [
+        sched_request(
+            node_type_configs=node_type_configs,
+            resource_requests=[ResourceRequestUtil.make({"CPU": 1, "GPU": 0})],
+        ),
+        sched_request(
+            node_type_configs=node_type_configs,
+            cluster_resource_constraints=[
+                ResourceRequestUtil.make({"CPU": 1, "GPU": 0})
+            ],
+        ),
+    ]:
+        reply = scheduler.schedule(zero_gpu_request)
+        to_launch, _ = _launch_and_terminate(reply)
+        assert sorted(to_launch) == sorted({"type_multi": 1})
+
     with monkeypatch.context() as m:
         m.setattr(ray.autoscaler.v2.scheduler, "AUTOSCALER_CONSERVE_GPU_NODES", 0)
         # type_multi should now be preferred over type_gpu.
@@ -6161,9 +6178,8 @@ class TestScheduleIdenticalRequestsTogether:
         # Only one copy fits, the anti-affinity label rejects the rest.
         assert len(remaining) == 4
 
-    def test_anti_affinity_failure_is_cached_after_label_change(self):
-        """A run that adds a label and then fails leaves its failure in the cache,
-        so an equal request that follows is not tried again."""
+    def test_failed_anti_affinity_retry_skips_later_runs_in_same_pass(self):
+        """After reclassification, a failed retry makes the shape ineligible for this pass."""
         anti_affinity = ResourceRequestUtil.PlacementConstraintType.ANTI_AFFINITY
         first = ResourceRequestUtil.make({"CPU": 1}, [(anti_affinity, "pg", "pg")])
         # Equal by value but a different object, so it forms a separate run.
@@ -6184,8 +6200,8 @@ class TestScheduleIdenticalRequestsTogether:
         ) as mock_try_schedule:
             self._make_node({"CPU": 4}).try_schedule(requests, source)
 
-        # The first copy fits and adds the label, the second fails and is cached.
-        # The rest, including the whole second run, hit the cache.
+        # The first copy adds a label. After reclassification the retry fails,
+        # removing the shape from the eligible set for the rest of this pass.
         assert mock_try_schedule.call_count == 2
 
     @pytest.mark.parametrize("node_zone", ["us-west-1a", "us-west-1b"])

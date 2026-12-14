@@ -308,6 +308,9 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         # backpressure reads; tests set the actor pair when it matters.
         self.out_backpressure = (0, 0)
         self.out_backpressure_actors = None
+        # The actor pair with outputs withheld by lineage reconstruction left
+        # out; None means the same as with them.
+        self.out_backpressure_actors_without_withheld = None
         self.actor_counts: Dict[str, Counter] = {}
         self.waited_for_min_actors = False
         self._input_dependencies = list(inputs)
@@ -391,11 +394,13 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def productive_task_slots(self):
         return max(0, self._pool.num_tasks_in_flight() - self.out_backpressure[0])
 
-    def output_backpressured_actors(self):
+    def output_backpressured_actors(self, count_withheld=True):
         # Mirror the real contract: a pool with no running actors or with
         # pending (mid-resize) actors reports (0, 0).
         if self._pool.num_running_actors() == 0 or self._pool.num_pending_actors() > 0:
             return 0, 0
+        if not count_withheld and self.out_backpressure_actors_without_withheld:
+            return self.out_backpressure_actors_without_withheld
         if self.out_backpressure_actors is not None:
             return self.out_backpressure_actors
         return self.out_backpressure
@@ -1443,6 +1448,18 @@ def test_warm_grow_hold_arms(pool_kwargs, enqueued, out_backpressure, expected_d
         assert op not in result.request
     else:
         assert result.request[op].delta == expected_delta
+
+
+def test_warm_grows_an_op_blocked_only_by_withheld_outputs():
+    """Outputs withheld by lineage reconstruction wait for the plan's other
+    tasks, not for the op's consumers, so an op they block still grows."""
+    op = _FakeOp("A", _FakePool(min_size=1, max_size=500, cpu=1, running=10))
+    sizer, topo = _bootstrapped(op, enqueued=40, warm=True, cpu=1000.0, gpu=8.0)
+    op.out_backpressure_actors = (10, 10)
+    op.out_backpressure_actors_without_withheld = (0, 10)
+    policy = OpSizingPolicy(OpProfiles(topo))
+    assert policy.is_output_backpressured(op) == (False, 0, 10)
+    assert _tick(sizer, topo).request[op].delta == 5
 
 
 def test_warm_demand_target_formula():
