@@ -321,41 +321,6 @@ def train_loop(config: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
-def materialize_loop(config: Dict[str, Any]) -> Dict[str, float]:
-    """Materialize the worker's whole shard, without training.
-
-    The push-based split copies each pushed block back into the object store.
-    This loop measures the time and the object store memory that the copy
-    costs. It returns the same keys as ``train_loop``, with one "batch" per
-    shard.
-    """
-    start = time.perf_counter()
-    materialized = ray.train.get_dataset_shard("train").materialize()
-    total_time = time.perf_counter() - start
-    num_rows = materialized.count()
-    throughput = num_rows / total_time if total_time > 0 else 0.0
-    # Hold the shard so the driver's 1 s memory sampler sees the settled state.
-    time.sleep(5)
-    print(
-        f"[rank {ray.train.get_context().get_world_rank()}] materialized "
-        f"{num_rows} rows, {materialized.size_bytes() / 1024**3:.2f} GiB, "
-        f"in {total_time:.2f} s"
-    )
-    return {
-        "total_time_s": total_time,
-        "first_batch_s": 0.0,
-        "throughput_rows_s": throughput,
-        "steady_throughput_rows_s": throughput,
-        "next_batch_avg_ms": 0.0,
-        "next_batch_p99_ms": 0.0,
-        "steady_next_batch_avg_ms": 0.0,
-        "steady_next_batch_p99_ms": 0.0,
-        "step_avg_ms": 0.0,
-        "step_p99_ms": 0.0,
-        "num_batches": 1,
-    }
-
-
 # --- Driver ----------------------------------------------------------------
 
 
@@ -378,14 +343,12 @@ def run_once(args: argparse.Namespace) -> Dict[str, float]:
 
     datasets = None
     if not args.mock:
-        # No `ds.limit()` when training: the train loop stops after `num_batches` via
+        # No `ds.limit()`: the train loop stops after `num_batches` via
         # `break`. `ds.limit()` would dampen upstream production and cap
         # the steady-state object-store pressure we want to measure.
-        ds = ray.data.read_parquet(DATA_URL, columns=["image", "label"])
-        if args.materialize_rows_per_worker is not None:
-            # The whole shard must fit in the object store.
-            ds = ds.limit(args.materialize_rows_per_worker * args.num_workers)
-        ds = ds.map(_make_preprocess_fn())
+        ds = ray.data.read_parquet(DATA_URL, columns=["image", "label"]).map(
+            _make_preprocess_fn()
+        )
         datasets = {"train": ds}
 
     dataset_config = None
@@ -400,9 +363,7 @@ def run_once(args: argparse.Namespace) -> Dict[str, float]:
         )
 
     trainer = TorchTrainer(
-        train_loop_per_worker=(
-            train_loop if args.materialize_rows_per_worker is None else materialize_loop
-        ),
+        train_loop_per_worker=train_loop,
         train_loop_config=train_loop_config,
         scaling_config=ScalingConfig(num_workers=args.num_workers, use_gpu=True),
         datasets=datasets,
@@ -551,16 +512,6 @@ def main() -> None:
         ),
     )
     p.add_argument(
-        "--materialize-rows-per-worker",
-        type=int,
-        default=None,
-        help=(
-            "Don't train. Each worker calls materialize() on a shard of this "
-            "many rows. Use with --compare-pull-push to measure the block copy "
-            "that materialize() makes on the push-based split."
-        ),
-    )
-    p.add_argument(
         "--compare-pull-push",
         action="store_true",
         help=(
@@ -588,8 +539,6 @@ def main() -> None:
         args.push_based_split or args.compare_pull_push
     ):
         p.error("--ray-data-lineage-reconstruction only tracks the push-based split.")
-    if args.materialize_rows_per_worker is not None and args.mock:
-        p.error("--materialize-rows-per-worker needs a dataset, not --mock.")
     if args.ray_data_lineage_reconstruction and args.mock:
         p.error("--ray-data-lineage-reconstruction needs a dataset, not --mock.")
 
