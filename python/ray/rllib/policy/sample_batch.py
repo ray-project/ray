@@ -6,10 +6,10 @@ from numbers import Number
 from typing import Any, Dict, Iterator, List, Optional, Set, Union
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray._common.deprecation import Deprecated, deprecation_warning
 from ray.rllib.core.columns import Columns
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, ExperimentalAPI, PublicAPI
 from ray.rllib.utils.compression import is_compressed, pack, unpack
 from ray.rllib.utils.framework import try_import_tf, try_import_torch
@@ -1351,6 +1351,10 @@ class SampleBatch(dict):
                 ]
 
         return SampleBatch(input_dict, seq_lens=np.array([1], dtype=np.int32))
+
+
+# dm_tree treated every dict subclass as a container; optree needs to be told.
+tree.register_mapping_class(SampleBatch)
 
 
 @PublicAPI

@@ -30,25 +30,28 @@ EXTRA_SSH = [
 
 
 def iptables_cmd(self_ip: str, seconds: int) -> str:
+    # Run every rule in one root shell started before the node is cut off. A
+    # sudo per rule also ran while the node was cut off, where it is slow, and
+    # stretched each outage from `seconds` to about 45 seconds.
     return f"""\
-nohup setsid bash -lc '
-  sudo iptables -w -A INPUT  -p tcp --dport 22 -j ACCEPT
-  sudo iptables -w -A OUTPUT -p tcp --sport 22 -j ACCEPT
-  sudo iptables -w -A INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -A OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -A INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -A OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -A INPUT  -j DROP
-  sudo iptables -w -A OUTPUT -j DROP
+nohup setsid sudo -n bash -c '
+  iptables -w -A INPUT  -p tcp --dport 22 -j ACCEPT
+  iptables -w -A OUTPUT -p tcp --sport 22 -j ACCEPT
+  iptables -w -A INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -A OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -A INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -A OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -A INPUT  -j DROP
+  iptables -w -A OUTPUT -j DROP
   sleep {seconds}
-  sudo iptables -w -D OUTPUT -j DROP
-  sudo iptables -w -D INPUT  -j DROP
-  sudo iptables -w -D OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -D INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -D OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -D INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -D OUTPUT -p tcp --sport 22 -j ACCEPT
-  sudo iptables -w -D INPUT  -p tcp --dport 22 -j ACCEPT
+  iptables -w -D OUTPUT -j DROP
+  iptables -w -D INPUT  -j DROP
+  iptables -w -D OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -D INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -D OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -D INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -D OUTPUT -p tcp --sport 22 -j ACCEPT
+  iptables -w -D INPUT  -p tcp --dport 22 -j ACCEPT
 ' &>/dev/null &
 """
 
