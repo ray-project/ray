@@ -35,6 +35,11 @@ from ray.autoscaler._private.util import fillout_defaults
 RAY_INSTALL_COMMAND_PREFIX = "which ray ||"
 # Where this job's Ray wheel goes on each node, relative to the home directory.
 REMOTE_WHEEL_DIR = "release_test_ray_wheel"
+# The uv release that creates a node's Python environment, and where it goes
+# on the node. The directory is the test's own, so the installer changes no
+# shell profile.
+NODE_UV_VERSION = "0.13.4"
+NODE_UV_DIR = "$HOME/ray_release_test_uv"
 
 
 def check_arguments():
@@ -182,6 +187,33 @@ def find_local_ray_wheel() -> str:
     return wheels[0]
 
 
+def node_python_setup_command() -> str:
+    """Return a setup command that gives a node this job's Python version.
+
+    The Ray wheel under test is built for this job's Python, and a node
+    image's own Python can be another version: the AWS default AMI's newest
+    and the pinned GCP image's are 3.10. The command does nothing when
+    `python` on the node, or in its container, already is this job's version.
+    Otherwise it installs uv, which downloads a Python of that version into a
+    virtual environment, and puts the environment first on the PATH of the
+    later commands, which each run in a new shell that sources `~/.bashrc`.
+    The environment has pip, which the later commands install with.
+
+    Returns:
+        The shell command.
+    """
+    major, minor = sys.version_info.major, sys.version_info.minor
+    env_dir = f"$HOME/ray_release_test_py{major}{minor}"
+    return (
+        f"python -c 'import sys; "
+        f"sys.exit(sys.version_info[:2] != ({major}, {minor}))' 2>/dev/null || "
+        f"(curl -LsSf https://astral.sh/uv/{NODE_UV_VERSION}/install.sh | "
+        f'env UV_UNMANAGED_INSTALL="{NODE_UV_DIR}" sh && '
+        f'"{NODE_UV_DIR}/uv" venv --seed --python {major}.{minor} "{env_dir}" && '
+        f"echo 'export PATH=\"{env_dir}/bin:$PATH\"' >> ~/.bashrc)"
+    )
+
+
 def override_wheel_with_local(
     config_yaml: dict, wheel_path: str, files_dir: str
 ) -> None:
@@ -189,8 +221,9 @@ def override_wheel_with_local(
 
     The provider's default setup commands install Ray from PyPI or the
     nightly wheel when a node has no Ray, so this fills in the defaults and
-    replaces that step with installing the given wheel. The node's Python
-    must be this job's version, which the wheel is built for.
+    replaces that step with installing the given wheel. The wheel is built
+    for this job's Python, so a node with another Python first gets an
+    environment of this job's version.
 
     Args:
         config_yaml: The cluster config, changed in place.
@@ -208,7 +241,8 @@ def override_wheel_with_local(
         for cmd in filled_config.get("setup_commands", [])
         if not cmd.startswith(RAY_INSTALL_COMMAND_PREFIX)
     ]
-    # Append the wheel installation instead
+    # Append the wheel installation instead, on a Python it installs on
+    setup_commands.append(node_python_setup_command())
     setup_commands.append(
         f"pip uninstall -y ray; "
         f'pip install -U "$HOME/{REMOTE_WHEEL_DIR}/{wheel_name}[default]"'
