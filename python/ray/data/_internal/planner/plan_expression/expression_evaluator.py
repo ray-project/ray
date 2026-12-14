@@ -803,9 +803,9 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         kwargs = {k: self.visit(v) for k, v in expr.kwargs.items()}
 
         result = expr.fn(*args, **kwargs)
+        function_name = getattr(expr.fn, "__name__", type(expr.fn).__name__)
 
         if not isinstance(result, (pd.Series, np.ndarray, pa.Array, pa.ChunkedArray)):
-            function_name = expr.fn.__name__
             raise TypeError(
                 f"UDF '{function_name}' returned invalid type {type(result).__name__}. "
                 f"Expected type (pandas.Series, numpy.ndarray, pyarrow.Array, "
@@ -815,7 +815,7 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         block_type = self.block_accessor.block_type()
         if block_type == BlockType.ARROW:
             if isinstance(result, np.ndarray):
-                result = convert_to_pyarrow_array(result, expr.fn.__name__)
+                result = convert_to_pyarrow_array(result, function_name)
             elif isinstance(result, pd.Series):
                 result = pa.Array.from_pandas(result)
         elif block_type == BlockType.PANDAS and isinstance(
