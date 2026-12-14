@@ -48,7 +48,7 @@ from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnit,
     ReadUnitFragment,
 )
-from ray.data._internal.util import RetryingPyFileSystem
+from ray.data._internal.util import KiB, MiB, RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     HIVE_DEFAULT_PARTITION,
@@ -279,6 +279,32 @@ def test_header_after_empty_lines(prefix, first_name):
         header = _read_header_for_first_chunk(file, 16, ignore_empty_lines=True)
     assert header is not None
     assert pcsv.read_csv(pa.BufferReader(header)).column_names == [first_name, "x"]
+
+
+@pytest.mark.parametrize(
+    "prefix_size,chunk_size,expected,max_reads",
+    [
+        pytest.param(1, 8 * MiB, b"id,x\n", 1, id="short_prefix"),
+        pytest.param(4 * MiB, 8 * MiB, b"id,x\n", 12, id="long_prefix"),
+        pytest.param(4 * MiB, 4 * MiB, None, 12, id="header_past_first_chunk"),
+    ],
+)
+def test_header_scan_uses_larger_reads_for_long_blank_prefixes(
+    prefix_size, chunk_size, expected, max_reads
+):
+    read_sizes = []
+
+    class RecordingBuffer(io.BytesIO):
+        def readinto(self, buffer):
+            read_sizes.append(len(buffer))
+            return super().readinto(buffer)
+
+    raw = RecordingBuffer(b"\n" * prefix_size + b"id,x\n" + b"1,2\n" * (MiB // 4))
+    with io.BufferedReader(raw, buffer_size=64 * KiB) as file:
+        assert _read_header_for_first_chunk(file, chunk_size, True) == expected
+
+    assert len(read_sizes) <= max_reads
+    assert max(read_sizes) <= MiB
 
 
 @pytest.mark.parametrize(

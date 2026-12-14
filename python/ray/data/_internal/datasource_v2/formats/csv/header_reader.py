@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.dataset as pds
 
 import ray
-from ray.data._internal.util import KiB
+from ray.data._internal.util import KiB, MiB
 
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_INITIAL_HEADER_PROBE_BYTES = 64 * KiB
+_MAX_HEADER_PROBE_BYTES = 1 * MiB
 
 
 def _read_header_for_first_chunk(
@@ -36,27 +39,36 @@ def _read_header_for_first_chunk(
         # An empty first record can name a single column.
         return file.readline()
 
-    # Leave a BOM on a nonempty header for Arrow. It belongs to the skipped
-    # prefix only if it is immediately followed by a line ending.
-    prefix = file.read(len(BOM_UTF8) + 1)
-    offset = len(prefix) if prefix in (BOM_UTF8 + b"\r", BOM_UTF8 + b"\n") else 0
-    file.seek(offset)
+    probe_size = _INITIAL_HEADER_PROBE_BYTES
+    bom_prefix_size = len(BOM_UTF8) + 1
+    block = file.read(min(probe_size, max(chunk_size, bom_prefix_size)))
+    offset = 0
+    # Skip a file BOM when it belongs to an empty first record.
+    if block.startswith((BOM_UTF8 + b"\r", BOM_UTF8 + b"\n")):
+        offset = bom_prefix_size
+        block = block[offset:]
 
-    while offset < chunk_size:
-        block = file.peek(1)[: chunk_size - offset]
-        if not block:
-            break
-        # Skip runs of blank lines without a read per line. Spaces and tabs
-        # can be column names and must reach Arrow.
+    while block:
+        # Spaces and tabs can be column names and must reach Arrow.
         skipped = len(block) - len(block.lstrip(b"\r\n"))
-        file.read(skipped)
-        offset += skipped
+        header_start = offset + skipped
+        if header_start >= chunk_size:
+            break
         if skipped < len(block):
-            header = file.readline()
+            newline = block.find(b"\n", skipped)
+            if newline == -1:
+                header = block[skipped:] + file.readline()
+            else:
+                header = block[skipped : newline + 1]
             # Keep a BOM in a later column name when Arrow inspects it in isolation.
-            if offset and header.startswith(BOM_UTF8):
+            if header_start and header.startswith(BOM_UTF8):
                 return b"\n" + header
             return header
+
+        # Long runs of blank lines would otherwise need many small remote reads.
+        offset = header_start
+        probe_size = min(probe_size * 2, _MAX_HEADER_PROBE_BYTES)
+        block = file.read(min(probe_size, chunk_size - offset))
     return None
 
 
@@ -107,7 +119,8 @@ class HeaderReader:
     def read_header(self, file_info: "FileInfo") -> Optional[List[str]]:
         """Return the header's names, or ``None`` to read this file whole."""
         with io.BufferedReader(
-            self._filesystem.open_input_file(file_info.path), buffer_size=64 * KiB
+            self._filesystem.open_input_file(file_info.path),
+            buffer_size=_INITIAL_HEADER_PROBE_BYTES,
         ) as file:
             header = _read_header_for_first_chunk(
                 file,
