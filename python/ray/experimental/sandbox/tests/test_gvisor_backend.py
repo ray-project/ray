@@ -3604,6 +3604,8 @@ def test_restore_in_place_rejects_bad_node_runsc_flags_before_it_runs_runsc(
         ("--ignore-cgroups=false", "Ray sets --ignore-cgroups itself"),
         ("-rootless", "Ray sets --rootless itself"),
         ("--platform=kvm --root=/elsewhere", "Ray sets --root itself"),
+        ("--network=host", "Ray sets --network itself"),
+        ("--overlay2=none", "Ray sets --overlay2 itself"),
     ],
 )
 def test_runsc_flags_that_ray_cant_pass_on_fail_creates(monkeypatch, value, reason):
@@ -3616,6 +3618,46 @@ def test_runsc_flags_that_ray_cant_pass_on_fail_creates(monkeypatch, value, reas
     with pytest.raises(SandboxCreationError, match="RAY_SANDBOX_RUNSC_FLAGS") as err:
         backend.create_sandbox(GVisorSandboxConfig(image="busybox:latest"))
     assert reason in str(err.value)
+
+
+def test_runsc_flags_cant_set_any_flag_of_rays_own_boot_commands():
+    """RAY_SANDBOX_RUNSC_FLAGS can't set a flag that Ray gives the boot
+    command, where one of the two values would replace the other without
+    notice. So the flags it rejects are every global flag of Ray's own boot
+    commands, including one added to them later."""
+    backend = GVisorSandboxBackend()
+    with patch(
+        "ray.experimental.sandbox._internal.cdi.get_spec",
+        return_value=cdi_lib.CDISpec("nvidia.com/gpu", {"devices": []}),
+    ), patch.object(backend, "_check_runsc_runs_cdi_hooks"), patch.object(
+        backend, "_check_nvidia_driver_supported"
+    ):
+        gpu_run_args = backend._resolve_gpu_run_args(
+            {"NVIDIA_DRIVER_CAPABILITIES": "all"}
+        )
+    commands = [
+        # In the worker's own namespaces, which keeps --rootless.
+        _run_argv("none"),
+        # In a user namespace, with a GPU, a network and a kernel overlay.
+        backend._build_run_command(
+            _public_config(),
+            "/tmp/rd",
+            "sb-1",
+            gpu_run_args=gpu_run_args,
+            rootfs_overlay=_rootfs_overlay_for(in_userns=True),
+        ),
+    ]
+    flags = set()
+    for cmd in commands:
+        # With network="public", runsc's argv is inside a bash script.
+        words = " ".join(cmd).split()
+        start = words.index("runsc")
+        flags.update(
+            word.lstrip("-").partition("=")[0]
+            for word in words[start : words.index("run", start)]
+            if word.startswith("-")
+        )
+    assert flags == set(gvisor._RUNSC_RESERVED_FLAGS)
 
 
 @pytest.mark.parametrize("oom_score_adj", [None, 0])

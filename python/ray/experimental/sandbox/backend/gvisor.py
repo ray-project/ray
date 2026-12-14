@@ -241,11 +241,27 @@ class _RestoreImage(NamedTuple):
 # Extra global runsc flags for the command that boots a sandbox on this node
 # (`runsc run`, or `runsc restore`), such as "--platform=kvm" on bare-metal
 # hosts with /dev/kvm, where gVisor's KVM platform makes system calls several
-# times cheaper than the default systrap platform.
+# times cheaper than the default systrap platform. Ray reads the value from
+# the environment of the worker process that boots the sandbox.
+#
+# The value is trusted node configuration: Ray passes on every flag that it
+# doesn't set itself, without checking what the flag does, and some runsc
+# flags weaken a sandbox's isolation, such as --net-raw and --host-uds.
 _RUNSC_FLAGS_ENV = "RAY_SANDBOX_RUNSC_FLAGS"
-# Flags that Ray sets itself and relies on: where runsc keeps sandbox state,
-# and whether runsc or Ray puts the sandbox in a cgroup.
-_RUNSC_RESERVED_FLAGS = ("root", "rootless", "ignore-cgroups")
+# The global flags that Ray gives the boot command (see _build_run_command
+# and _resolve_gpu_run_args). The node's value can't set them: runsc keeps
+# the last value of a flag, so one of the two would replace the other without
+# notice.
+_RUNSC_RESERVED_FLAGS = (
+    "root",
+    "rootless",
+    "ignore-cgroups",
+    "nvproxy",
+    "nvproxy-allowed-driver-capabilities",
+    "gofer-network-namespace",
+    "network",
+    "overlay2",
+)
 
 
 @functools.lru_cache(maxsize=None)
