@@ -72,7 +72,8 @@ class LazyClient:
 
 @serve.deployment
 class UpstreamWithLazyClient:
-    def __init__(self, client: LazyClient):
+    def __init__(self, handle_a: DeploymentHandle, client: LazyClient):
+        self.handle_a = handle_a
         self.client = client
 
     async def __call__(self, x: int) -> int:
@@ -220,11 +221,13 @@ class TestListOutboundDeployments:
 
         A new controller calls list_outbound_deployments on live replicas when it
         recovers them. By then the init args can hold objects that cannot be
-        pickled. The call must return and keep the replica alive.
+        pickled. The call must return the handles found before the failure and
+        keep the replica alive.
         """
         app_name = "test_unpicklable_init_arg"
 
-        handle = serve.run(UpstreamWithLazyClient.bind(LazyClient()), name=app_name)
+        app = UpstreamWithLazyClient.bind(DownstreamA.bind(), LazyClient())
+        handle = serve.run(app, name=app_name)
 
         # The first request makes the init arg hold a lock, which cannot be pickled.
         assert await handle.remote(1) == 1
@@ -234,7 +237,9 @@ class TestListOutboundDeployments:
         outbound_deployments: List[DeploymentID] = ray.get(
             replica_actor.list_outbound_deployments.remote()
         )
-        assert outbound_deployments == []
+        # The handle comes before the client in the init args, so the scan finds
+        # it before it fails on the lock.
+        assert [dep_id.name for dep_id in outbound_deployments] == ["DownstreamA"]
 
         # The replica is still healthy.
         assert await handle.remote(2) == 2

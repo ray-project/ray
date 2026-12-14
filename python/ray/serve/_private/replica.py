@@ -1337,10 +1337,6 @@ class Replica:
         scanner: _PyObjScanner = _PyObjScanner(source_type=DeploymentHandle)
         try:
             handles = scanner.find_nodes((init_args, init_kwargs))
-
-            for handle in handles:
-                deployment_id = handle.deployment_id
-                seen_deployment_ids.add(deployment_id)
         except Exception:
             # The list is best-effort metadata. A new controller calls this again on
             # live replicas when it recovers them. By then the init args can hold
@@ -1351,8 +1347,14 @@ class Replica:
                 "deployments may be incomplete.",
                 exc_info=True,
             )
+            # Keep the handles that the scan found before it failed.
+            handles = scanner._found or []
         finally:
             scanner.clear()
+
+        for handle in handles:
+            deployment_id = handle.deployment_id
+            seen_deployment_ids.add(deployment_id)
 
         return list(seen_deployment_ids)
 
