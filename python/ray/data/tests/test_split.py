@@ -19,6 +19,7 @@ from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
 from ray.data._internal.execution.interfaces.ref_bundle import (
     _ref_bundles_iterator_to_block_refs_list,
 )
+from ray.data._internal.execution.streaming_executor import _ClosingIterator
 from ray.data._internal.execution.streaming_executor_state import OpState
 from ray.data._internal.iterator.stream_split_iterator import SplitCoordinator
 from ray.data._internal.logical.interfaces import LogicalPlan
@@ -34,7 +35,7 @@ from ray.data._internal.split import (
 from ray.data._internal.stats import DatasetStats
 from ray.data.block import Block, BlockAccessor, BlockMetadata
 from ray.data.context import DataContext
-from ray.data.dataset import Dataset
+from ray.data.dataset import Dataset, _CacheMetadataIterator
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.util import extract_values
 from ray.tests.conftest import *  # noqa
@@ -1150,6 +1151,76 @@ def test_inflight_get_cannot_restore_finished_split_buffers(advance_epoch, empty
     if advance_epoch:
         bundle = coordinator_type.get(state, 1, 0)
         assert list(bundle.block_refs) == [entries[0].ref]
+
+
+def test_closed_split_read_does_not_cache_partial_metadata():
+    op = SimpleNamespace(num_output_splits=lambda: 2, input_dependencies=[])
+    state = OpState(op, [], 0)
+    state._schema = pa.schema([pa.field("score", pa.int32())])
+    executor = SimpleNamespace(
+        _output_node=(op, state),
+        _scheduler_wakeup=threading.Event(),
+        shutdown=Mock(),
+    )
+    dag = object()
+    dataset = SimpleNamespace(
+        _logical_plan=SimpleNamespace(
+            dag=dag, context=SimpleNamespace(checkpoint_config=None)
+        ),
+        _cache=Mock(),
+    )
+    iterator = _CacheMetadataIterator(_ClosingIterator(executor), {dag: state}, dataset)
+
+    state.close_output_split(0)
+    with pytest.raises(StopIteration):
+        iterator.get_next(0)
+
+    assert not dataset._cache.mock_calls
+    executor.shutdown.assert_not_called()
+
+    final_schema = pa.schema([pa.field("score", pa.int64())])
+    state._schema = final_schema
+    state.mark_finished()
+    with pytest.raises(StopIteration):
+        iterator.get_next(1)
+
+    dataset._cache.set_num_rows.assert_not_called()
+    dataset._cache.set_size_bytes.assert_not_called()
+    dataset._cache.set_schema.assert_called_once_with(dag, final_schema, generated_id=None)
+
+
+def test_concurrent_split_metadata_totals():
+    barrier = threading.Barrier(2, timeout=10)
+
+    def synchronized(value):
+        barrier.wait()
+        return value
+
+    def bundle(rows):
+        return SimpleNamespace(
+            num_rows=lambda: synchronized(rows),
+            size_bytes=lambda: synchronized(10 * rows),
+        )
+
+    sources = [iter([bundle(1)]), iter([bundle(2)])]
+    base = SimpleNamespace(get_next=lambda idx: next(sources[idx]))
+    op = SimpleNamespace(num_output_splits=lambda: 2, input_dependencies=[])
+    state = OpState(op, [], 0)
+    dag = object()
+    dataset = SimpleNamespace(_logical_plan=SimpleNamespace(dag=dag), _cache=Mock())
+    iterator = _CacheMetadataIterator(base, {dag: state}, dataset)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(iterator.get_next, (0, 1)))
+
+    with pytest.raises(StopIteration):
+        iterator.get_next(0)
+    dataset._cache.set_num_rows.assert_not_called()
+    dataset._cache.set_size_bytes.assert_not_called()
+    with pytest.raises(StopIteration):
+        iterator.get_next(1)
+    dataset._cache.set_num_rows.assert_called_once_with(dag, 3)
+    dataset._cache.set_size_bytes.assert_called_once_with(dag, 30)
 
 
 def test_closed_split_output_progress_and_actor_metric_lock(monkeypatch):
