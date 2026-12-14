@@ -111,8 +111,10 @@ def validate_decode_resources(
     ray_remote_args: Optional[Dict[str, Any]],
 ) -> None:
     """Raise if ``decode_device`` is ``"cuda"`` but read tasks reserve no GPU."""
-    reserved = num_gpus or (ray_remote_args or {}).get("num_gpus")
-    if decode_device == "cuda" and not reserved:
+    # A named `num_gpus` overrides the one in `ray_remote_args`, even when 0.
+    if num_gpus is None:
+        num_gpus = (ray_remote_args or {}).get("num_gpus")
+    if decode_device == "cuda" and not num_gpus:
         raise ValueError(
             "`decode_device='cuda'` needs a GPU for each read task. Pass "
             "`num_gpus`, for example `num_gpus=0.25` to run four decoding "
