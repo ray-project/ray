@@ -312,7 +312,7 @@ release/benchmarks/config.yaml: tools
 # === Release ===
 
 release/requirements.txt: release_tests
-release/requirements_py310.txt: tools
+release/requirements_py311.txt: tools
 release/release_tests.yaml: tools
 
 # === CI Scripts ===
