@@ -6,6 +6,10 @@ import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from ray.core.generated.events_base_event_pb2 import RayEvent
+from ray.core.generated.events_event_aggregator_service_pb2 import (
+    AddEventsRequest,
+    RayEventsData,
+)
 from ray.dashboard.modules.aggregator.multi_consumer_event_buffer import (
     MultiConsumerEventBuffer,
 )
@@ -235,35 +239,135 @@ class TestMultiConsumerEventBuffer:
         assert consumed_events == produced_events
 
     @pytest.mark.asyncio
-    async def test_events_are_evicted_once_consumed_by_all_consumers(self):
-        """Test events are evicted from the buffer once they are consumed by all consumers"""
-        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=2)
-        consumer_name_1 = "test_consumer_1"
-        consumer_name_2 = "test_consumer_2"
-        await buffer.register_consumer(consumer_name_1)
-        await buffer.register_consumer(consumer_name_2)
+    async def test_rejected_events_do_not_evict_accepted_events(self):
+        """Events a consumer rejects don't take space in its queue, and a consumer
+        that isn't consuming doesn't affect another consumer."""
+        buffer = MultiConsumerEventBuffer(max_size=2, max_batch_size=10)
+        await buffer.register_consumer(
+            "definitions",
+            accepts=lambda e: e.event_type == RayEvent.EventType.TASK_DEFINITION_EVENT,
+        )
+        await buffer.register_consumer("all")
 
-        # Add events
-        events = []
-        for i in range(10):
-            event = _create_test_event(f"event{i}".encode())
-            events.append(event)
+        definition_1 = _create_test_event(b"definition1")
+        profiles = [
+            _create_test_event(
+                f"profile{i}".encode(), RayEvent.EventType.TASK_PROFILE_EVENT
+            )
+            for i in range(5)
+        ]
+        definition_2 = _create_test_event(b"definition2")
+        for event in [definition_1, *profiles, definition_2]:
             await buffer.add_event(event)
 
-        assert await buffer.size() == 10
-        # Consumer 1 reads first batch
-        batch1 = await buffer.wait_for_batch(consumer_name_1, timeout_seconds=0.1)
-        assert batch1 == events[:2]
+        batch = await buffer.wait_for_batch("definitions", timeout_seconds=0.1)
+        assert batch == [definition_1, definition_2]
+        batch = await buffer.wait_for_batch("all", timeout_seconds=0.1)
+        assert batch == [profiles[4], definition_2]
 
-        # buffer size does not change as consumer 2 is yet to consume these events
-        assert await buffer.size() == 10
+    @pytest.mark.asyncio
+    async def test_consumers_share_a_copy_of_the_added_event(self):
+        """The buffer keeps a copy so that a queued event doesn't keep the request it
+        was parsed from alive."""
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        await buffer.register_consumer("consumer1")
+        await buffer.register_consumer("consumer2")
+        request = AddEventsRequest.FromString(
+            AddEventsRequest(
+                events_data=RayEventsData(events=[_create_test_event(b"event")])
+            ).SerializeToString()
+        )
+        event = request.events_data.events[0]
+        await buffer.add_event(event)
 
-        # Consumer 2 reads from beginning
-        batch2 = await buffer.wait_for_batch(consumer_name_2, timeout_seconds=0.1)
-        assert batch2 == events[:2]
+        batch1 = await buffer.wait_for_batch("consumer1", timeout_seconds=0)
+        batch2 = await buffer.wait_for_batch("consumer2", timeout_seconds=0)
+        assert batch1[0] == event
+        assert batch1[0] is not event
+        assert batch1[0] is batch2[0]
 
-        # size reduces by 2 as both consumers have consumed 2 events
-        assert await buffer.size() == 8
+    @pytest.mark.asyncio
+    async def test_consumer_only_gets_events_added_after_registration(self):
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        await buffer.add_event(_create_test_event(b"before"))
+        await buffer.register_consumer("test_consumer")
+        after = _create_test_event(b"after")
+        await buffer.add_event(after)
+
+        batch = await buffer.wait_for_batch("test_consumer", timeout_seconds=0)
+        assert batch == [after]
+
+    @pytest.mark.asyncio
+    async def test_wake_consumer_returns_empty_batch(self):
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        await buffer.register_consumer("test_consumer")
+
+        wait_task = asyncio.create_task(
+            buffer.wait_for_batch("test_consumer", timeout_seconds=0)
+        )
+        await asyncio.sleep(0.05)
+        assert not wait_task.done()
+
+        await buffer.wake_consumer("test_consumer")
+        assert await asyncio.wait_for(wait_task, timeout=1) == []
+
+        # The wake-up is consumed: the next call waits for an event again.
+        wait_task = asyncio.create_task(
+            buffer.wait_for_batch("test_consumer", timeout_seconds=0)
+        )
+        await asyncio.sleep(0.05)
+        assert not wait_task.done()
+        event = _create_test_event(b"event")
+        await buffer.add_event(event)
+        assert await asyncio.wait_for(wait_task, timeout=1) == [event]
+
+        # Waking an unknown consumer is a no-op.
+        await buffer.wake_consumer("unknown_consumer")
+
+    @pytest.mark.asyncio
+    async def test_add_event_leaves_queues_unchanged_if_a_filter_raises(self):
+        buffer = MultiConsumerEventBuffer(max_size=10, max_batch_size=10)
+        await buffer.register_consumer("all")
+
+        def raise_error(event):
+            raise RuntimeError("filter failed")
+
+        await buffer.register_consumer("broken", accepts=raise_error)
+
+        with pytest.raises(RuntimeError, match="filter failed"):
+            await buffer.add_event(_create_test_event(b"event"))
+        assert await buffer.size() == 0
+
+    @pytest.mark.asyncio
+    async def test_evicting_unknown_event_types(self):
+        """Events whose type this version doesn't know can be evicted, and they
+        share one metric label."""
+        buffer = MultiConsumerEventBuffer(max_size=1, max_batch_size=10)
+        await buffer.register_consumer("all")
+        await buffer.register_consumer(
+            "tasks",
+            accepts=lambda e: e.event_type == RayEvent.EventType.TASK_DEFINITION_EVENT,
+        )
+        recorded_tags = []
+        buffer._metric_recorder.set_metric_value = (
+            lambda name, tags, value: recorded_tags.append(tags)
+        )
+
+        unknown_events = []
+        for i, event_type in enumerate([9999, 9998, 9997]):
+            event = _create_test_event(f"unknown{i}".encode())
+            event.event_type = event_type
+            unknown_events.append(event)
+            await buffer.add_event(event)
+
+        assert [tags["event_type"] for tags in recorded_tags] == ["UNKNOWN", "UNKNOWN"]
+        assert await buffer.wait_for_batch("all", timeout_seconds=0) == [
+            unknown_events[2]
+        ]
+
+    def test_max_size_must_be_positive(self):
+        with pytest.raises(ValueError, match="max_size must be at least 1"):
+            MultiConsumerEventBuffer(max_size=0, max_batch_size=10)
 
 
 if __name__ == "__main__":

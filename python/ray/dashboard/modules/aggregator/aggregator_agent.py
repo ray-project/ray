@@ -41,7 +41,7 @@ THREAD_POOL_EXECUTOR_MAX_WORKERS = ray_constants.env_integer(
 CHECK_MAIN_THREAD_LIVENESS_INTERVAL_SECONDS = ray_constants.env_float(
     "RAY_DASHBOARD_AGGREGATOR_AGENT_CHECK_MAIN_THREAD_LIVENESS_INTERVAL_SECONDS", 0.1
 )
-# Maximum size of the event buffer in the aggregator agent
+# Maximum number of events the aggregator agent buffers for each publisher
 # The default value was 1,000,000 but was reduced to 100,000 now to avoid being OOM Killed.
 # We observed that the previous 1,000,000 could take up to 20 GB of memory.
 # TODO (rueian): Find a better way for the event buffer to store events while avoiding being OOM Killed. For example:
@@ -190,11 +190,11 @@ class AggregatorAgent(
             logger.info("Publishing events to the dashboard head is disabled")
             self._dashboard_head_publisher = NoopPublisher()
 
-        # The GCS and dashboard head publishers send pending task metadata with their
-        # next batch, so every event has to reach the buffer while one is enabled.
-        self._filter_events_on_receipt = not (
-            PUBLISH_EVENTS_TO_GCS or PUBLISH_TASK_EVENTS_TO_DASHBOARD_HEAD
-        )
+        self._publishers = [
+            self._http_endpoint_publisher,
+            self._gcs_publisher,
+            self._dashboard_head_publisher,
+        ]
 
         # Metrics
         self._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
@@ -225,7 +225,6 @@ class AggregatorAgent(
 
         received_count = len(request.events_data.events)
         failed_count = 0
-        filtered_count = 0
         events_data = request.events_data
 
         if PUBLISH_EVENTS_TO_GCS:
@@ -237,14 +236,6 @@ class AggregatorAgent(
 
         for event in events_data.events:
             try:
-                # An event that isn't published would only take buffer space away
-                # from the events that are waiting to be published.
-                if (
-                    self._filter_events_on_receipt
-                    and not self._http_endpoint_publisher.can_expose_event(event)
-                ):
-                    filtered_count += 1
-                    continue
                 await self._event_buffer.add_event(event)
             except Exception as e:
                 failed_count += 1
@@ -254,8 +245,16 @@ class AggregatorAgent(
                     e,
                 )
 
-        if filtered_count > 0:
-            self._http_endpoint_publisher.record_filtered_events(filtered_count)
+        # The task publishers only wake up for the events they publish, so wake them up
+        # to send dropped task attempts that came without such events.
+        if events_data.task_events_metadata.dropped_task_attempts:
+            if PUBLISH_EVENTS_TO_GCS:
+                await self._event_buffer.wake_consumer("ray_gcs")
+            if PUBLISH_TASK_EVENTS_TO_DASHBOARD_HEAD:
+                await self._event_buffer.wake_consumer("dashboard_head")
+
+        for publisher in self._publishers:
+            publisher.record_filtered_events()
         if received_count > 0:
             self._open_telemetry_metric_recorder.set_metric_value(
                 self._events_received_metric_name, self._common_tags, received_count
@@ -268,15 +267,17 @@ class AggregatorAgent(
         return events_event_aggregator_service_pb2.AddEventsReply()
 
     async def run(self, server) -> None:
+        # Register before AddEvents can be called so that no event is added before a
+        # publisher has a queue for it.
+        for publisher in self._publishers:
+            await publisher.register()
         if server:
             events_event_aggregator_service_pb2_grpc.add_EventAggregatorServiceServicer_to_server(
                 self, server
             )
         try:
             await asyncio.gather(
-                self._http_endpoint_publisher.run_forever(),
-                self._gcs_publisher.run_forever(),
-                self._dashboard_head_publisher.run_forever(),
+                *(publisher.run_forever() for publisher in self._publishers)
             )
         finally:
             self._executor.shutdown()

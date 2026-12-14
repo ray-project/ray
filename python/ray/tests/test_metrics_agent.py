@@ -676,10 +676,11 @@ def test_metrics_export_event_aggregator_agent(
 
     wait_for_condition(test_case_value_correct, timeout=30, retry_interval_ms=1000)
 
+    # The profile event doesn't take space in the HTTP publisher's queue, so both task
+    # definition events fit and neither is dropped.
     expected_http_publisher_metrics_values = {
-        "ray_aggregator_agent_published_events_total": 1.0,
+        "ray_aggregator_agent_published_events_total": 2.0,
         "ray_aggregator_agent_filtered_events_total": 1.0,
-        "ray_aggregator_agent_queue_dropped_events_total": 1.0,
     }
     wait_for_condition(
         lambda: test_case_publisher_specific_metrics_value_correct(
@@ -700,6 +701,16 @@ def test_metrics_export_event_aggregator_agent(
         timeout=30,
         retry_interval_ms=1000,
     )
+
+    fetch_prometheus_timeseries(prom_addresses, timeseries)
+    dropped_samples = [
+        m
+        for m in timeseries.metric_samples.values()
+        if m.name == "ray_aggregator_agent_queue_dropped_events_total"
+    ]
+    assert [
+        (m.labels[CONSUMER_TAG_KEY], m.labels["event_type"]) for m in dropped_samples
+    ] == [("ray_gcs", "TASK_DEFINITION_EVENT")]
 
 
 def test_operation_stats(monkeypatch, shutdown_only):

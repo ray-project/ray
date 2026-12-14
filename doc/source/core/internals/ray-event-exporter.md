@@ -178,28 +178,29 @@ The [AddEvents()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7
 1. Checks whether event processing is enabled.
 1. Iterates through the events in the request.
 1. Records metrics for each received event.
-1. When only the HTTP publisher is enabled, skips each event that it doesn't expose, so that the event doesn't take buffer space from events that are waiting to be published. See [Event filtering](#event-filtering).
-1. Adds each remaining event to the `MultiConsumerEventBuffer` through [add_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py#L62).
+1. Adds each event to the `MultiConsumerEventBuffer` through [add_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py#L62).
 1. Handles errors if adding events fails.
+1. Wakes the GCS and dashboard head publishers when the request carries dropped task attempts, so that they send the attempts even if the request has no task events.
 
 ### MultiConsumerEventBuffer
 
 The [MultiConsumerEventBuffer](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py) is an asyncio-friendly buffer with the following properties:
 
-- **Supports multiple consumers**: Each consumer has an independent cursor index. `RayEventPublisher` and other consumers share this buffer.
-- **Tracks evictions**: When the buffer is full, it drops the oldest events and tracks the evictions per consumer.
-- **Bounded buffer**: Uses `deque` with `maxlen` to limit the buffer size.
+- **Supports multiple consumers**: Each consumer has its own queue that holds only the events it accepts. A consumer that stops consuming, for example a publisher retrying against a destination that's down, can't make another consumer lose events, and the events it doesn't publish can't push out the ones it does.
+- **Tracks evictions**: When a consumer's queue is full, it drops that queue's oldest event and tracks the evictions per consumer.
+- **Bounded buffer**: Each queue holds at most `max_size` events, set by `RAY_DASHBOARD_AGGREGATOR_AGENT_MAX_EVENT_BUFFER_SIZE`. With several publishers enabled, the agent can hold up to that many events for each one. Queues share one copy of an event that more than one publisher accepts.
 - **Safe for asyncio**: Uses `asyncio.Lock` and `asyncio.Condition` for synchronization.
 
 The buffer provides the following key operations:
 
-- **add_event()**: Adds an event to the buffer, dropping the oldest event if the buffer is full.
-- **wait_for_batch()**: Waits for a batch of events up to `max_batch_size`, with a timeout. The timeout applies only when the buffer holds at least one event. If the buffer is empty, `wait_for_batch()` can block indefinitely.
-- **register_consumer()**: Registers a new consumer with a unique name.
+- **add_event()**: Adds an event to the queue of every consumer that accepts it, dropping a queue's oldest event if that queue is full.
+- **wait_for_batch()**: Waits for a batch of events up to `max_batch_size`. It first waits, with no time limit, for the consumer's first event or a `wake_consumer()` call. If the queue is still empty at that point, it returns an empty batch. Otherwise it keeps adding events until the batch is full or the timeout, counted from the first event, expires.
+- **register_consumer()**: Registers a new consumer with a unique name and the function that decides which events it accepts. The consumer gets only events added after it registers.
+- **wake_consumer()**: Makes a consumer's `wait_for_batch()` stop waiting for its first event.
 
 ### Event filtering
 
-Each publisher client decides whether to publish an event through `can_expose_event()`. The HTTP client publishes only the event types listed in `RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES`. When neither the GCS publisher nor the dashboard head publisher is enabled, the agent doesn't buffer an event that the HTTP client doesn't expose. It counts that event as filtered when it receives the event. Those two publishers send pending task metadata with their next batch, so the agent buffers every event while one of them is enabled.
+Each publisher client decides whether to publish an event through `can_expose_event()`. The HTTP client publishes only the event types listed in `RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES`, and the GCS and dashboard head clients publish only task events. The buffer applies this check when the agent adds an event, so a publisher's queue never holds an event it would drop. The publisher counts such an event in the `filtered_events` metric. An event type unknown to this Ray version is only published by an HTTP client configured with `ALL`.
 
 ## Event publishing to HTTP
 
@@ -209,7 +210,7 @@ The `RayEventPublisher` publishes events to external HTTP services. It reads fro
 
 The [RayEventPublisher](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/publisher/ray_event_publisher.py) runs a worker loop that does the following:
 
-1. Registers as a consumer of the `MultiConsumerEventBuffer`.
+1. Registers as a consumer of the `MultiConsumerEventBuffer` that accepts the events its client publishes. The agent registers every publisher before it starts serving `AddEvents()`.
 1. Continuously waits for batches of events through `wait_for_batch()`.
 1. Publishes batches using the configured `PublisherClientInterface`.
 1. Handles retries with exponential backoff on failures.

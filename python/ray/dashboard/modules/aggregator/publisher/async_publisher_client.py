@@ -95,9 +95,13 @@ class PublisherClientInterface(ABC):
         if not self._exposable_event_types_list:
             return False
 
-        event_type_name = events_base_event_pb2.RayEvent.EventType.Name(
-            event.event_type
-        )
+        try:
+            event_type_name = events_base_event_pb2.RayEvent.EventType.Name(
+                event.event_type
+            )
+        except ValueError:
+            # An event type this version doesn't know can't be in the list.
+            return False
         return event_type_name in self._exposable_event_types_list
 
     @abstractmethod

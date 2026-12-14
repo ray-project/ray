@@ -1,8 +1,8 @@
 import asyncio
 import time
 from collections import deque
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
 
 from ray._private.telemetry.open_telemetry_metric_recorder import (
     OpenTelemetryMetricRecorder,
@@ -19,18 +19,24 @@ from ray.dashboard.modules.aggregator.constants import (
 
 @dataclass
 class _ConsumerState:
-    # Index of the next event to be consumed by this consumer
-    cursor_index: int
+    # Returns whether this consumer wants the event. None means every event.
+    accepts: Optional[Callable[[RayEvent], bool]]
+    # Events waiting to be consumed by this consumer, oldest first
+    events: deque = field(default_factory=deque)
+    # Set by wake_consumer() to make wait_for_batch() return even without events
+    wake_pending: bool = False
 
 
 class MultiConsumerEventBuffer:
     """A buffer which allows adding one event at a time and consuming events in batches.
-    Supports multiple consumers, each with their own cursor index. Tracks the number of events evicted for each consumer.
+    Supports multiple consumers. Each consumer has its own queue that only holds the
+    events it accepts, so a consumer that stops consuming can't make another consumer
+    lose events. Tracks the number of events evicted for each consumer.
 
     Buffer is not thread-safe but is asyncio-friendly. All operations must be called from within the same event loop.
 
     Arguments:
-        max_size: Maximum number of events to store in the buffer.
+        max_size: Maximum number of events to store for each consumer.
         max_batch_size: Maximum number of events to return in a batch when calling wait_for_batch.
         common_metric_tags: Tags to add to all metrics.
     """
@@ -41,7 +47,8 @@ class MultiConsumerEventBuffer:
         max_batch_size: int,
         common_metric_tags: Optional[Dict[str, str]] = None,
     ):
-        self._buffer = deque(maxlen=max_size)
+        if max_size < 1:
+            raise ValueError(f"max_size must be at least 1, got {max_size}")
         self._max_size = max_size
         self._lock = asyncio.Lock()
         self._has_new_events_to_consume = asyncio.Condition(self._lock)
@@ -60,56 +67,53 @@ class MultiConsumerEventBuffer:
         )
 
     async def add_event(self, event: events_base_event_pb2.RayEvent) -> None:
-        """Add an event to the buffer.
+        """Add an event to the queue of every consumer that accepts it.
 
-        If the buffer is full, the oldest event is dropped.
+        If a consumer's queue is full, its oldest event is dropped.
         """
         async with self._lock:
-            dropped_event = None
-            if len(self._buffer) >= self._max_size:
-                dropped_event = self._buffer.popleft()
-            self._buffer.append(event)
+            targets = [
+                (consumer_name, consumer_state)
+                for consumer_name, consumer_state in self._consumers.items()
+                if consumer_state.accepts is None or consumer_state.accepts(event)
+            ]
+            if not targets:
+                return
 
-            if dropped_event is not None:
-                for consumer_name, consumer_state in self._consumers.items():
-                    # Update consumer cursor index and evicted events metric if an event was dropped
-                    if consumer_state.cursor_index == 0:
-                        # The dropped event was the next event this consumer would have consumed, publish eviction metric
-                        self._metric_recorder.set_metric_value(
-                            self.evicted_events_metric_name,
-                            {
-                                **self._common_metrics_tags,
-                                CONSUMER_TAG_KEY: consumer_name,
-                                "event_type": RayEvent.EventType.Name(
-                                    dropped_event.event_type
-                                ),
-                            },
-                            1,
-                        )
-                    else:
-                        # The dropped event was already consumed by the consumer, so we need to adjust the cursor
-                        consumer_state.cursor_index -= 1
+            # The event may come from a parsed request that holds other events. Keeping
+            # a copy lets that request be freed while the event waits in a queue.
+            event_copy = RayEvent()
+            event_copy.CopyFrom(event)
+
+            for consumer_name, consumer_state in targets:
+                if len(consumer_state.events) >= self._max_size:
+                    dropped_event = consumer_state.events.popleft()
+                    self._metric_recorder.set_metric_value(
+                        self.evicted_events_metric_name,
+                        {
+                            **self._common_metrics_tags,
+                            CONSUMER_TAG_KEY: consumer_name,
+                            "event_type": _event_type_name(dropped_event),
+                        },
+                        1,
+                    )
+                consumer_state.events.append(event_copy)
 
             # Signal the consumers that there are new events to consume
             self._has_new_events_to_consume.notify_all()
 
-    def _evict_old_events(self) -> None:
-        """Clean the buffer by removing events from the buffer who have index lower than
-        all the cursor indexes of all consumers and updating the cursor index of all
-        consumers.
+    async def wake_consumer(self, consumer_name: str) -> None:
+        """Make the consumer's pending or next wait_for_batch call stop waiting for
+        its first event. If the consumer has no events, the call returns an empty
+        batch. A call that already has events keeps its timeout. Does nothing for an
+        unknown consumer.
         """
-        if not self._consumers:
-            return
-
-        min_cursor_index = min(
-            consumer_state.cursor_index for consumer_state in self._consumers.values()
-        )
-        for _ in range(min_cursor_index):
-            self._buffer.popleft()
-
-        # update the cursor index of all consumers
-        for consumer_state in self._consumers.values():
-            consumer_state.cursor_index -= min_cursor_index
+        async with self._lock:
+            consumer_state = self._consumers.get(consumer_name)
+            if consumer_state is None:
+                return
+            consumer_state.wake_pending = True
+            self._has_new_events_to_consume.notify_all()
 
     async def wait_for_batch(
         self, consumer_name: str, timeout_seconds: float = 1.0
@@ -120,8 +124,9 @@ class MultiConsumerEventBuffer:
         timeout_seconds after receiving the first event that will be in
         the next batch. After the timeout, returns as many items as are ready.
 
-        Always returns a batch with at least one item - will block
-        indefinitely until an item comes in.
+        Blocks until an item comes in, so the batch has at least one item, unless
+        the consumer was woken by wake_consumer while it had no events. Then the
+        batch is empty.
 
         Arguments:
             consumer_name: name of the consumer consuming the batch
@@ -129,7 +134,6 @@ class MultiConsumerEventBuffer:
 
         Returns:
             A list of up to max_batch_size events ready for consumption.
-            The list always contains at least one event.
         """
         max_batch = self._max_batch_size
         batch = []
@@ -137,15 +141,17 @@ class MultiConsumerEventBuffer:
             consumer_state = self._consumers.get(consumer_name)
             if consumer_state is None:
                 raise KeyError(f"unknown consumer '{consumer_name}'")
+            events = consumer_state.events
 
-            # Phase 1: read the first event, wait indefinitely until there is at least one event to consume
-            while consumer_state.cursor_index >= len(self._buffer):
+            # Phase 1: wait until there is at least one event to consume or the consumer is woken up
+            while not events and not consumer_state.wake_pending:
                 await self._has_new_events_to_consume.wait()
+            consumer_state.wake_pending = False
+            if not events:
+                return batch
 
             # Add the first event to the batch
-            event = self._buffer[consumer_state.cursor_index]
-            consumer_state.cursor_index += 1
-            batch.append(event)
+            batch.append(events.popleft())
 
             # Phase 2: add items to the batch up to timeout or until full
             deadline = time.monotonic() + max(0.0, float(timeout_seconds))
@@ -155,11 +161,8 @@ class MultiConsumerEventBuffer:
                     break
 
                 # Drain whatever is available
-                while len(batch) < max_batch and consumer_state.cursor_index < len(
-                    self._buffer
-                ):
-                    batch.append(self._buffer[consumer_state.cursor_index])
-                    consumer_state.cursor_index += 1
+                while len(batch) < max_batch and events:
+                    batch.append(events.popleft())
 
                 if len(batch) >= max_batch:
                     break
@@ -173,22 +176,39 @@ class MultiConsumerEventBuffer:
                     # Timeout, return the current batch
                     break
 
-            self._evict_old_events()
         return batch
 
-    async def register_consumer(self, consumer_name: str) -> None:
+    async def register_consumer(
+        self,
+        consumer_name: str,
+        accepts: Optional[Callable[[RayEvent], bool]] = None,
+    ) -> None:
         """Register a new consumer with a name.
+
+        The consumer only gets events added after it registers.
 
         Arguments:
             consumer_name: A unique name for the consumer.
-
+            accepts: Returns whether the consumer wants an event. Events it rejects
+                aren't stored for it. None means every event.
         """
         async with self._lock:
             if self._consumers.get(consumer_name) is not None:
                 raise ValueError(f"consumer '{consumer_name}' already registered")
 
-            self._consumers[consumer_name] = _ConsumerState(cursor_index=0)
+            self._consumers[consumer_name] = _ConsumerState(accepts=accepts)
 
     async def size(self) -> int:
-        """Get total number of events in the buffer. Does not take consumer cursors into account."""
-        return len(self._buffer)
+        """Get the number of events in the largest consumer queue."""
+        return max(
+            (len(consumer_state.events) for consumer_state in self._consumers.values()),
+            default=0,
+        )
+
+
+def _event_type_name(event: events_base_event_pb2.RayEvent) -> str:
+    # An event from a newer sender can carry an event type this version doesn't know.
+    try:
+        return RayEvent.EventType.Name(event.event_type)
+    except ValueError:
+        return "UNKNOWN"
