@@ -131,6 +131,43 @@ def _shared_affinity(
     return sorted(sorted(load, key=lambda c: (load[c], c))[:count])
 
 
+def wrap_command(
+    command: List[str],
+    cgroup: Optional["SandboxCgroup"] = None,
+    oom_score_adj: Optional[int] = None,
+    cpus: Optional[Iterable[int]] = None,
+) -> List[str]:
+    """Apply sandbox placement and OOM priority in a child launcher.
+
+    Args:
+        command: The workload to execute.
+        cgroup: The sandbox's cgroup, or None to leave placement unchanged.
+        oom_score_adj: OOM score adjustment, or None to inherit it.
+        cpus: The CPUs to run a sandbox on whose cgroup, if it has one,
+            chose none, or None for every CPU. A cgroup's own CPUs take
+            precedence.
+
+    Returns:
+        The wrapped command, or the original when no changes are requested.
+    """
+    if cgroup is not None and cgroup.affinity:
+        cpus = cgroup.affinity
+    if cgroup is None and oom_score_adj is None and not cpus:
+        return command
+    launcher = Path(__file__).with_name("cgroup_launcher.py")
+    args = [
+        sys.executable,
+        "-S",
+        str(launcher),
+        str(cgroup.path) if cgroup is not None else "",
+    ]
+    if cpus:
+        args.extend(["--cpus", _cpu_list(set(cpus))])
+    if oom_score_adj is not None:
+        args.extend(["--oom-score-adj", str(oom_score_adj)])
+    return [*args, *command]
+
+
 # How many of the node's CPUs a sandbox without a CPU limit sees and runs on.
 _CPU_WINDOW_ENV = "RAY_SANDBOX_CPU_WINDOW"
 _window_lock = threading.Lock()
@@ -209,43 +246,6 @@ def unlimited_cpu_window(
         start = _window_next
         _window_next = (start + size) % len(cpus)
     return [cpus[(start + i) % len(cpus)] for i in range(size)]
-
-
-def wrap_command(
-    command: List[str],
-    cgroup: Optional["SandboxCgroup"] = None,
-    oom_score_adj: Optional[int] = None,
-    cpus: Optional[Iterable[int]] = None,
-) -> List[str]:
-    """Apply sandbox placement and OOM priority in a child launcher.
-
-    Args:
-        command: The workload to execute.
-        cgroup: The sandbox's cgroup, or None to leave placement unchanged.
-        oom_score_adj: OOM score adjustment, or None to inherit it.
-        cpus: The CPUs to run a sandbox on whose cgroup, if it has one,
-            chose none, or None for every CPU. A cgroup's own CPUs take
-            precedence.
-
-    Returns:
-        The wrapped command, or the original when no changes are requested.
-    """
-    if cgroup is not None and cgroup.affinity:
-        cpus = cgroup.affinity
-    if cgroup is None and oom_score_adj is None and not cpus:
-        return command
-    launcher = Path(__file__).with_name("cgroup_launcher.py")
-    args = [
-        sys.executable,
-        "-S",
-        str(launcher),
-        str(cgroup.path) if cgroup is not None else "",
-    ]
-    if cpus:
-        args.extend(["--cpus", _cpu_list(set(cpus))])
-    if oom_score_adj is not None:
-        args.extend(["--oom-score-adj", str(oom_score_adj)])
-    return [*args, *command]
 
 
 class SandboxCgroup:
