@@ -1413,17 +1413,14 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
                          << " has " << spec.NumStreamingGeneratorReturns()
                          << " return objects.";
           for (const auto &return_id_info : reply.streaming_generator_return_ids()) {
-            if (return_id_info.is_plasma_object()) {
-              // TODO(swang): It is possible that the dynamically returned refs
-              // have already been consumed by the caller and deleted. This can
-              // cause a memory leak of the task metadata, because we will
-              // never receive a callback from the ReferenceCounter to erase
-              // the task.
-              it->second.reconstructable_return_ids_.insert(
-                  ObjectID::FromBinary(return_id_info.object_id()));
+            const auto return_id = ObjectID::FromBinary(return_id_info.object_id());
+            if (return_id_info.is_plasma_object() &&
+                !it->second.released_streaming_generator_returns_.contains(return_id)) {
+              it->second.reconstructable_return_ids_.insert(return_id);
             }
           }
         }
+        it->second.released_streaming_generator_returns_.clear();
       }
     }
 
@@ -1864,6 +1861,10 @@ int64_t TaskManager::RemoveLineageReference(const ObjectID &object_id,
     RAY_LOG(DEBUG) << "Task " << task_id << " has " << plasma_id << " in scope";
   }
   it->second.reconstructable_return_ids_.erase(object_id);
+  if (it->second.num_successful_executions_ == 0 &&
+      it->second.spec_.IsStreamingGenerator()) {
+    it->second.released_streaming_generator_returns_.insert(object_id);
+  }
   RAY_LOG(DEBUG) << "Task " << task_id << " now has "
                  << it->second.reconstructable_return_ids_.size()
                  << " plasma returns in scope";

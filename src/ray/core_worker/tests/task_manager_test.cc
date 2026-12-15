@@ -5498,6 +5498,50 @@ TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReconstructableWhileLineage
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
 }
 
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReturnReleasedBeforeCompletion) {
+  // A plasma return the caller frees while a retryable generator still runs
+  // must not pin the generator's lineage, and its arguments, once it finishes.
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+  TaskSpecification spec = CreateTaskHelper(1,
+                                            {dep},
+                                            /*dynamic_returns=*/true,
+                                            /*is_streaming_generator=*/true,
+                                            /*generator_backpressure_num_objects=*/1);
+  ObjectID generator_id = spec.ReturnId(0);
+  manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+  ObjectID return_id = spec.ReturnId(1);
+  rpc::ReportGeneratorItemReturnsRequest req = GetIntermediateTaskReturn(
+      /*idx*/ 0,
+      /*finished*/ false,
+      generator_id,
+      /*dynamic_return_id*/ return_id,
+      /*data*/ GenerateRandomBuffer(),
+      /*set_in_plasma*/ true);
+  ASSERT_TRUE(manager_.HandleReportGeneratorItemReturns(
+      req, /*execution_signal_callback*/ [](Status) {}));
+  ObjectID read_id;
+  ASSERT_TRUE(manager_.TryReadObjectRefStream(generator_id, &read_id).ok());
+  ASSERT_EQ(read_id, return_id);
+  reference_counter_->RemoveLocalReference(return_id, nullptr);
+  ASSERT_TRUE(manager_.IsTaskPending(spec.TaskId()));
+
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/1,
+                               /*set_in_plasma=*/true);
+  reference_counter_->RemoveLocalReference(generator_id, nullptr);
+
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  ASSERT_FALSE(reference_counter_->HasReference(dep));
+  ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+  ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
 TEST_F(TaskManagerTest, TestGPUObjectTaskSuccess) {
   rpc::Address caller_address;
   auto spec = CreateTaskHelper(/*num_returns*/ 1,
