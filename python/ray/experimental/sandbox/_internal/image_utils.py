@@ -1591,7 +1591,8 @@ def _build_rootfs_image_here_or_in_a_child(
 def _build_rootfs_image_in_a_child(
     image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
 ) -> None:
-    """``_build_rootfs_image`` in a new interpreter. Its logs go to this
+    """``_build_rootfs_image`` in a new interpreter. Its logs, and the
+    traceback of an error that isn't a ``SandboxCreationError``, go to this
     process's stderr; its error, if any, comes back as the message of a
     ``SandboxCreationError``."""
     request = {
@@ -1605,6 +1606,8 @@ def _build_rootfs_image_in_a_child(
         },
         # The child stops if this process dies.
         "parent": os.getpid(),
+        # The child logs what a build in this process would.
+        "log_level": logger.getEffectiveLevel(),
     }
     proc = subprocess.run(
         [sys.executable, _CHILD_ENTRYPOINT, json.dumps(request)],

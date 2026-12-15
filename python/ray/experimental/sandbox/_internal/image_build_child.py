@@ -14,12 +14,17 @@ parent loaded them from.
 """
 
 import json
+import logging
 import os
 import signal
 import sys
 import traceback
 import types
-from typing import Dict, List
+from typing import Dict, List, Tuple
+
+# The format of a Ray worker's log records, which this process's stand
+# among: its stderr is the parent's.
+_LOG_FORMAT = "%(asctime)s\t%(levelname)s %(filename)s:%(lineno)s -- %(message)s"
 
 
 def _load_image_utils(packages: Dict[str, List[str]]) -> types.ModuleType:
@@ -54,14 +59,26 @@ def _die_with_parent(parent: int) -> None:
 
 
 def main() -> None:
+    # A Ctrl-C in a driver's terminal, or a Jupyter kernel interrupt, signals
+    # this process too, like a sandbox's launch process (see
+    # gvisor._IGNORE_INTERRUPTS). Whether it ends the pull is up to the
+    # parent, which kills this process if the interrupt reaches the thread
+    # that waits for it.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     request = json.loads(sys.argv[1])
     _die_with_parent(request["parent"])
+    logging.basicConfig(level=request["log_level"], format=_LOG_FORMAT)
+    expected: Tuple[type, ...] = ()
     try:
         # Inside, so that a failed import comes back as an error too.
         image_utils = _load_image_utils(request["packages"])
+        expected = (image_utils.SandboxCreationError,)
         image_utils._build_rootfs_image(**request["build"])
     except BaseException as err:
-        traceback.print_exc()
+        # A SandboxCreationError's message says what went wrong. Anything
+        # else is unexpected, and its traceback says where.
+        if not isinstance(err, expected):
+            traceback.print_exc()
         # MemoryError and KeyboardInterrupt, among others, have no message.
         message = str(err) or type(err).__name__
         # The parent takes the last line that this process prints for the

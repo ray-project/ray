@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import io
 import json
+import logging
 import mmap
 import os
 import re
@@ -868,7 +869,9 @@ def _run_child_build(tmp_path, build_body=None):
     ``_build_rootfs_image`` has the body ``build_body``, or on none at all."""
     if build_body is not None:
         (tmp_path / "image_utils.py").write_text(
-            "import threading, time\n\n\n"
+            "import logging, os, signal, threading, time\n\n\n"
+            "class SandboxCreationError(Exception):\n"
+            "    pass\n\n\n"
             "def _build_rootfs_image():\n"
             f"    {build_body}\n"
         )
@@ -876,9 +879,12 @@ def _run_child_build(tmp_path, build_body=None):
         "packages": {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES},
         "build": {},
         "parent": os.getpid(),
+        "log_level": logging.INFO,
     }
     return subprocess.run(
-        [sys.executable, image_utils._CHILD_ENTRYPOINT, json.dumps(request)],
+        # -S: a site hook of the environment the tests run in may import Ray,
+        # which sets up logging.
+        [sys.executable, "-S", image_utils._CHILD_ENTRYPOINT, json.dumps(request)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -893,6 +899,40 @@ def test_a_child_reports_an_error_that_has_no_message(tmp_path):
     assert "Traceback (most recent call last)" in result.stderr
     assert "MemoryError" in result.stderr
     assert json.loads(result.stdout) == {"error": "MemoryError"}
+
+
+def test_a_child_prints_no_traceback_for_a_sandbox_creation_error(tmp_path):
+    """A SandboxCreationError's message is the whole error, as for an image
+    that doesn't exist: the worker's stderr gets no traceback for it."""
+    result = _run_child_build(tmp_path, "raise SandboxCreationError('no such image')")
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert json.loads(result.stdout) == {"error": "no such image"}
+
+
+def test_a_child_logs_what_the_parent_would(tmp_path):
+    """A child's log records reach stderr, the parent's, down to the level
+    the parent logs at and in the format of a worker's."""
+    result = _run_child_build(
+        tmp_path,
+        "log = logging.getLogger('ray.experimental.sandbox')\n"
+        "    log.debug('quiet')\n"
+        "    log.info('cached a layer')\n"
+        "    log.warning('no image config')",
+    )
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"INFO image_utils\.py:\d+ -- cached a layer", result.stderr)
+    assert re.search(r"WARNING image_utils\.py:\d+ -- no image config", result.stderr)
+    assert "quiet" not in result.stderr
+
+
+def test_an_interrupt_does_not_stop_a_child_build(tmp_path):
+    """A Ctrl-C in a driver's terminal signals a child build too. The build
+    goes on: stopping a pull is up to the parent."""
+    result = _run_child_build(
+        tmp_path, "os.kill(os.getpid(), signal.SIGINT)\n    time.sleep(0.2)"
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_failed_child_build_exits_without_waiting_for_its_downloads(tmp_path):
