@@ -1,7 +1,7 @@
 """Ranker component for operator selection in streaming executor."""
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Generic, List, Protocol, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, List, Protocol, Tuple, TypeVar
 
 from ray.data._internal.execution.interfaces import PhysicalOperator
 
@@ -11,21 +11,26 @@ if TYPE_CHECKING:
 
 # Protocol for comparable ranking values
 class Comparable(Protocol):
-    """Protocol for types that can be compared for ranking."""
+    """Protocol for types that can be compared for ranking, such as an int, a
+    float or a tuple of them.
 
-    def __lt__(self, other: "Comparable") -> bool:
+    ``other`` is ``Any`` so built-ins match: ``int.__lt__`` accepts only an
+    ``int``, and a parameter must accept at least what the protocol's does.
+    """
+
+    def __lt__(self, other: Any, /) -> bool:
         ...
 
-    def __le__(self, other: "Comparable") -> bool:
+    def __le__(self, other: Any, /) -> bool:
         ...
 
-    def __gt__(self, other: "Comparable") -> bool:
+    def __gt__(self, other: Any, /) -> bool:
         ...
 
-    def __ge__(self, other: "Comparable") -> bool:
+    def __ge__(self, other: Any, /) -> bool:
         ...
 
-    def __eq__(self, other: "Comparable") -> bool:
+    def __eq__(self, other: object, /) -> bool:
         ...
 
 
