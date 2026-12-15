@@ -52,7 +52,11 @@ from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     normalize_cidr_allowlist,
 )
-from ray.experimental.sandbox.exceptions import SandboxError, SandboxTimeoutError
+from ray.experimental.sandbox.exceptions import (
+    SandboxError,
+    SandboxFileTooLargeError,
+    SandboxTimeoutError,
+)
 from ray.experimental.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
 from ray.util.annotations import DeveloperAPI
 
@@ -209,7 +213,8 @@ class SandboxHost:
     Args:
         sandbox_id: The API-level sandbox id; also the detached actor's name.
         spec: Sandbox creation spec (validated request data).
-        settings: Server limits (``max_output_bytes``, ``max_exec_history``).
+        settings: Server limits (``max_output_bytes``, ``max_exec_history``,
+            ``max_file_bytes``).
         runtime_factory: Test seam; defaults to ``SandboxRuntime``.
     """
 
@@ -611,6 +616,7 @@ class SandboxHost:
                 env=env or None,
                 shell=shell,
                 user=user,
+                max_output_bytes=self._max_output_bytes,
             )
         except asyncio.CancelledError:
             # _shutdown already marked the job; just stop.
@@ -843,8 +849,17 @@ class SandboxHost:
             return error
         try:
             content = await asyncio.to_thread(
-                self._runtime.read_file, self._instance_id, path
+                self._runtime.read_file,
+                self._instance_id,
+                path,
+                max_bytes=self._max_file_bytes,
             )
+        except SandboxFileTooLargeError:
+            limit = self._max_file_bytes
+            return {
+                "error_code": "too_large",
+                "message": f"file exceeds the {limit}-byte max_file_bytes",
+            }
         except SandboxError as exc:
             # Upstream read_file shells out to `cat`; a missing file is the
             # overwhelmingly common failure, so report it as such.

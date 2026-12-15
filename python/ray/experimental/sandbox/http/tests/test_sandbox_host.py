@@ -385,6 +385,8 @@ def test_exec_output_truncated_with_marker() -> None:
         return await host.get_exec(started["exec_id"], wait_seconds=10.0)
 
     info = asyncio.run(scenario())
+    # The runtime gets the cap too, so it never buffers more than that.
+    assert runtime.exec_calls[-1]["max_output_bytes"] == 10
     assert info["stdout_truncated"] is True
     assert info["stdout"].startswith("x" * 10)
     assert "[truncated by ray-sandbox" in info["stdout"]
@@ -459,6 +461,24 @@ def test_file_roundtrip_and_not_found() -> None:
     assert read["ok"] is True
     assert read["content"] == b"hello"
     assert missing["error_code"] == "file_not_found"
+
+
+def test_read_file_is_capped_by_max_file_bytes() -> None:
+    """The runtime refuses a file over max_file_bytes before reading all of
+    it, and the host reports that as too_large."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/data/fits"] = b"1234"
+    runtime.readable_files["/data/big"] = b"12345"
+    host = _make_host(runtime, settings_overrides={"max_file_bytes": 4})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        return await host.read_file("/data/fits"), await host.read_file("/data/big")
+
+    fits, big = asyncio.run(scenario())
+    assert fits == {"ok": True, "content": b"1234"}
+    assert big["error_code"] == "too_large"
+    assert "4-byte max_file_bytes" in big["message"]
 
 
 def test_file_ops_conflict_before_running() -> None:

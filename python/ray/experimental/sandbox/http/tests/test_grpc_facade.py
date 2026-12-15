@@ -818,14 +818,22 @@ def test_set_network_access_refusals() -> None:
     assert calls == [0, 0]
 
 
-def test_read_missing_file_is_typed() -> None:
-    """A missing file surfaces as a NotFound fs error on the exec's stderr."""
+@pytest.mark.parametrize(
+    "path, error_kind", [("/missing", "NotFound"), ("/big", "FileTooLarge")]
+)
+def test_read_failures_are_typed(path: str, error_kind: str) -> None:
+    """A missing file, or one over max_file_bytes, surfaces as the client
+    SDK's typed fs error on the exec's stderr."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
     port = next(_next_port)
 
     async def scenario() -> Tuple[int, bytes]:
         resolver = FakeResolver()
         resolver.next_runtime = FakeSandboxRuntime()
-        async with _Facade(resolver, port):
+        resolver.next_runtime.readable_files["/big"] = b"12345"
+        settings = SandboxAPISettings(max_file_bytes=4)
+        async with _Facade(resolver, port, settings):
             channel, control, router = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
@@ -836,7 +844,7 @@ def test_read_missing_file_is_typed() -> None:
                         exec_id="ex-miss",
                         command_args=[
                             _FS_TOOLS_PATH,
-                            json.dumps({"ReadFile": {"path": "/missing"}}),
+                            json.dumps({"ReadFile": {"path": path}}),
                         ],
                     )
                 )
@@ -862,7 +870,7 @@ def test_read_missing_file_is_typed() -> None:
 
     code, stderr = asyncio.run(scenario())
     assert code == 1
-    assert json.loads(stderr)["error_kind"] == "NotFound"
+    assert json.loads(stderr)["error_kind"] == error_kind
 
 
 def test_build_step_images_are_rejected() -> None:

@@ -521,6 +521,22 @@ def test_file_put_too_large_413(fake_resolver: FakeResolver) -> None:
         assert response.json()["error"]["code"] == "payload_too_large"
 
 
+def test_file_get_too_large_413(fake_resolver: FakeResolver) -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/big"] = b"123456789"
+    fake_resolver.next_runtime = runtime
+    settings = SandboxAPISettings(max_file_bytes=8)
+    with _client(fake_resolver, settings) as client:
+        info = _create_sandbox(client)
+        sandbox_id = info["sandbox_id"]
+        _wait_running(client, sandbox_id)
+        response = client.get(
+            f"{BASE}/sandboxes/{sandbox_id}/files", params={"path": "/big"}
+        )
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "file_too_large"
+
+
 def test_file_relative_path_400(fake_resolver: FakeResolver) -> None:
     with _client(fake_resolver) as client:
         info = _create_sandbox(client)

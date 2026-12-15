@@ -411,6 +411,9 @@ def _job_stream(info: Dict[str, Any], want_stdout: bool) -> bytes:
         return b""
     if info.get("failure_code") == "file_not_found":
         return _fs_error("NotFound", "path does not exist")
+    if info.get("failure_code") == "too_large":
+        # The kind the client SDK raises its file-too-large error for.
+        return _fs_error("FileTooLarge", info["error"])
     return _fs_error("Other", info.get("error") or "file operation failed")
 
 

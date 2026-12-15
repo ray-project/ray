@@ -382,12 +382,18 @@ class SandboxAPISettings(BaseModel):
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
         gt=0,
-        description="Per-stream cap on retained exec stdout/stderr.",
+        description=(
+            "Per-stream cap on retained exec stdout/stderr. The sandbox's "
+            "host reads the rest and drops it rather than buffering it."
+        ),
     )
     max_file_bytes: int = Field(
         default=256 * 1024 * 1024,
         gt=0,
-        description="Cap on file upload body size (HTTP 413 above it).",
+        description=(
+            "Cap on the size of a file written or read through the API "
+            "(HTTP 413 above it). A read stops once the file passes it."
+        ),
     )
     max_ttl_seconds: int = Field(default=7 * 24 * 3600, gt=0)
     max_exec_timeout_seconds: float = Field(default=6 * 3600.0, gt=0)
