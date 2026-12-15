@@ -4,6 +4,7 @@ import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field as dataclass_field
+from enum import Enum, auto
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -288,6 +289,38 @@ def _read_schema_matches_physical_schema(
     )
 
 
+def _cast_keeps_values(file_type: pa.DataType, read_type: pa.DataType) -> bool:
+    """Whether the read's cast to ``read_type`` keeps every value or raises."""
+    if pa.types.is_integer(file_type) and pa.types.is_integer(read_type):
+        return True
+    if pa.types.is_floating(file_type) and pa.types.is_floating(read_type):
+        return read_type.bit_width >= file_type.bit_width
+    return file_type == read_type
+
+
+def _columns_changed_by_cast(
+    names: Iterable[str], physical_schema: pa.Schema, read_schema: pa.Schema | None
+) -> set[str]:
+    """Columns whose file statistics may not bound the values the read sees.
+
+    The read casts each file to ``read_schema``, and some casts change values
+    without raising: float64 2.50000001 becomes float32 2.5.
+    """
+    if read_schema is None:
+        return set()
+    return {
+        name
+        for name in names
+        if physical_schema.get_field_index(name) != -1
+        and (
+            read_schema.get_field_index(name) == -1
+            or not _cast_keeps_values(
+                physical_schema.field(name).type, read_schema.field(name).type
+            )
+        )
+    }
+
+
 def _is_float_leaf(column: ColumnSchema) -> bool:
     """Whether a Parquet leaf holds floating-point values, and so maybe NaN."""
     if column.physical_type in _FLOAT_PHYSICAL_TYPES:
@@ -296,13 +329,26 @@ def _is_float_leaf(column: ColumnSchema) -> bool:
     return logical_type is not None and logical_type.type == _FLOAT16_LOGICAL_TYPE
 
 
-def _has_known_nulls(row_group: RowGroupMetaData, indices: list[int]) -> bool:
+class _FilterNullState(Enum):
+    """What a row group's footer says about nulls in the filter columns."""
+
+    HAS_NULLS = auto()
+    NULL_FREE = auto()
+    UNKNOWN = auto()
+
+
+def _filter_null_state(
+    row_group: RowGroupMetaData, indices: list[int]
+) -> _FilterNullState:
     """Whether the footer records a null in any of these leaves of the row group."""
+    unknown = False
     for j in indices:
         stats = row_group.column(j).statistics
-        if stats is not None and stats.has_null_count and stats.null_count > 0:
-            return True
-    return False
+        if stats is None or not stats.has_null_count:
+            unknown = True
+        elif stats.null_count > 0:
+            return _FilterNullState.HAS_NULLS
+    return _FilterNullState.UNKNOWN if unknown else _FilterNullState.NULL_FREE
 
 
 def _bind_partition_values(
@@ -750,7 +796,7 @@ class FooterReader:
     def _filter_for_file(
         self,
         path: str,
-        schema: ParquetSchema,
+        physical_schema: pa.Schema,
         partition_values: Mapping[str, Any] | None = None,
     ) -> tuple[pc.Expression | None, Expr | None, bool]:
         """Select safe physical conditions and whether they cover the full filter.
@@ -763,6 +809,9 @@ class FooterReader:
             and self.logical_schema is None
             and partition_values is None
             and self.filter is not None
+            and not _columns_changed_by_cast(
+                self.filter_columns, physical_schema, self.read_schema
+            )
         ):
             return self.filter, self._predicate, True
         values = (
@@ -787,7 +836,6 @@ class FooterReader:
                     is True
                 )
         logical_schema = self.logical_schema
-        physical_schema = schema.to_arrow_schema()
         # The read types partition values and arithmetic with this schema.
         reader_schema = (
             logical_schema if logical_schema is not None else self.read_schema
@@ -821,17 +869,10 @@ class FooterReader:
             ]
             complete = complete and len(typed) == len(conjuncts)
             physical = _combine_predicate_chain(typed, Operation.AND)
-        if physical is not None and logical_schema is not None:
-            unsafe = {
-                name
-                for name in get_column_references(physical)
-                if physical_schema.get_field_index(name) != -1
-                and (
-                    logical_schema.get_field_index(name) == -1
-                    or physical_schema.field(name).type
-                    != logical_schema.field(name).type
-                )
-            }
+        if physical is not None:
+            unsafe = _columns_changed_by_cast(
+                get_column_references(physical), physical_schema, reader_schema
+            )
             if unsafe:
                 safe = _split_predicate_by_columns(physical, unsafe)
                 physical = safe.data_predicate
@@ -844,25 +885,6 @@ class FooterReader:
             else physical.to_pyarrow(schema=physical_schema)
         )
         return expression, physical, complete
-
-    def _has_filter_nulls(
-        self, row_group: RowGroupMetaData, indices: list[int]
-    ) -> bool:
-        """Whether any predicate column may have a null in this row group.
-
-        Parquet min/max statistics are computed over non-null values only, so
-        bounds alone can never rule out nulls. A null in a predicate column
-        means that row satisfies neither the filter nor its negation, so the
-        group's ``num_rows`` is not an exact survivor count.
-
-        Missing or null-count-less statistics are treated as "may contain
-        nulls", i.e. not fully matched -- the safe direction.
-        """
-        for j in indices:
-            stats = row_group.column(j).statistics
-            if stats is None or not stats.has_null_count or stats.null_count > 0:
-                return True
-        return False
 
     def _rg_can_fully_match(
         self, row_group: RowGroupMetaData, filter_leaves: _FilterLeaves
@@ -884,7 +906,12 @@ class FooterReader:
         """
         if not filter_leaves.all_filter_columns_found or filter_leaves.has_float_leaf:
             return False
-        return not self._has_filter_nulls(row_group, filter_leaves.indices)
+        # A null satisfies neither the filter nor its negation, and min/max skip
+        # nulls; a missing null count may hide one.
+        return (
+            _filter_null_state(row_group, filter_leaves.indices)
+            == _FilterNullState.NULL_FREE
+        )
 
     def _try_split_by_row_group(
         self, fragment, expr: "pc.Expression", path: str
@@ -956,7 +983,7 @@ class FooterReader:
         # single schema, so resolve them once rather than rescanning every leaf
         # for each group.
         file_filter, physical_filter, complete_filter = self._filter_for_file(
-            path, metadata.schema, partition_values
+            path, fragment.physical_schema, partition_values
         )
         filter_leaves = self._locate_filter_columns(
             metadata.schema,
@@ -1025,14 +1052,16 @@ class FooterReader:
             with_nulls = [
                 i
                 for i in rg_indices
-                if _has_known_nulls(
+                if _filter_null_state(
                     row_group=metadata.row_group(i), indices=filter_leaves.indices
                 )
+                == _FilterNullState.HAS_NULLS
             ]
             counts = (
                 count_matching_rows(
                     predicate=physical_filter,
                     metadata=metadata,
+                    physical_schema=fragment.physical_schema,
                     leaf_indices=filter_leaves.by_name,
                     row_group_ids=with_nulls,
                 )

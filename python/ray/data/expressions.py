@@ -203,16 +203,16 @@ _ARITHMETIC_OPERATIONS = frozenset(
     }
 )
 
-_COMPARISON_OPERATIONS = frozenset(
+_ORDERING_OPERATIONS = frozenset(
     {
         Operation.GT,
         Operation.LT,
         Operation.GE,
         Operation.LE,
-        Operation.EQ,
-        Operation.NE,
     }
 )
+
+_COMPARISON_OPERATIONS = _ORDERING_OPERATIONS | {Operation.EQ, Operation.NE}
 
 
 def _typed_literal(value: Any) -> "pyarrow.compute.Expression":

@@ -42,7 +42,12 @@ import pyarrow as pa
 import pyarrow.dataset as pds
 from pyarrow.parquet import FileMetaData
 
+from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    _bounds_convert_exactly,
+)
 from ray.data.expressions import (
+    _COMPARISON_OPERATIONS,
+    _ORDERING_OPERATIONS,
     BinaryExpr,
     ColumnExpr,
     Expr,
@@ -61,8 +66,6 @@ _ANY: _Results = frozenset({True, False, None})
 _TRUE_OR_FALSE: _Results = frozenset({True, False})
 _EMPTY: _Results = frozenset()
 
-_MONOTONE = (Operation.GT, Operation.GE, Operation.LT, Operation.LE)
-_COMPARISONS = (*_MONOTONE, Operation.EQ, Operation.NE)
 # ``is_in`` costs two comparisons per value; 1,000 values take ~45 ms per file
 # of 50 row groups, so longer lists are left undecided.
 _MAX_LISTED_VALUES = 1_000
@@ -97,6 +100,8 @@ def _is_nan(value: Any) -> bool:
 
 class _Leaf(NamedTuple):
     column: str
+    # Picks how the leaf is decided, not its direction: ``5 < x`` keeps ``LT``,
+    # since PyArrow evaluates ``expr`` itself.
     op: Operation
     # The literal, or the list of values for ``is_in``/``not_in``.
     value: Any
@@ -105,25 +110,26 @@ class _Leaf(NamedTuple):
 
 def _as_leaf(expr: Expr) -> Optional[_Leaf]:
     """``expr`` as one column against literals, or ``None`` if it isn't one."""
-    if isinstance(expr, UnaryExpr) and isinstance(expr.operand, ColumnExpr):
-        if expr.op in (Operation.IS_NULL, Operation.IS_NOT_NULL):
+    if isinstance(expr, UnaryExpr):
+        if expr.op in (Operation.IS_NULL, Operation.IS_NOT_NULL) and isinstance(
+            expr.operand, ColumnExpr
+        ):
             return _Leaf(expr.operand.name, expr.op, None, expr)
         return None
     if not isinstance(expr, BinaryExpr):
         return None
-    left, right = expr.left, expr.right
+    column, literal = expr.left, expr.right
+    if expr.op in _COMPARISON_OPERATIONS and isinstance(column, LiteralExpr):
+        column, literal = literal, column
+    if not (isinstance(column, ColumnExpr) and isinstance(literal, LiteralExpr)):
+        return None
     if expr.op in (Operation.IN, Operation.NOT_IN):
-        if isinstance(left, ColumnExpr) and isinstance(right, LiteralExpr):
-            values = right.value if isinstance(right.value, list) else [right.value]
-            return _Leaf(left.name, expr.op, values, expr)
+        value = literal.value if isinstance(literal.value, list) else [literal.value]
+    elif expr.op in _COMPARISON_OPERATIONS:
+        value = literal.value
+    else:
         return None
-    if expr.op not in _COMPARISONS:
-        return None
-    if isinstance(left, ColumnExpr) and isinstance(right, LiteralExpr):
-        return _Leaf(left.name, expr.op, right.value, expr)
-    if isinstance(left, LiteralExpr) and isinstance(right, ColumnExpr):
-        return _Leaf(right.name, expr.op, left.value, expr)
-    return None
+    return _Leaf(column.name, expr.op, value, expr)
 
 
 def _leaves(expr: Expr) -> List[_Leaf]:
@@ -133,28 +139,6 @@ def _leaves(expr: Expr) -> List[_Leaf]:
         return _leaves(expr.operand)
     leaf = _as_leaf(expr)
     return [] if leaf is None else [leaf]
-
-
-def _bounds_convert_exactly(arrow_type: pa.DataType) -> bool:
-    """Whether ``Statistics.min``/``max`` hold this type's footer bounds exactly.
-
-    ``time64[ns]`` bounds become ``datetime.time``, which drops nanoseconds, so a
-    max could fall below the values it bounds and drop matching rows.
-    """
-    t = arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
-    return (
-        pa.types.is_boolean(t)
-        or pa.types.is_integer(t)
-        or pa.types.is_float32(t)
-        or pa.types.is_float64(t)
-        or pa.types.is_string(t)
-        or pa.types.is_large_string(t)
-        or pa.types.is_binary(t)
-        or pa.types.is_large_binary(t)
-        or pa.types.is_date32(t)
-        or pa.types.is_timestamp(t)
-        or pa.types.is_decimal(t)
-    )
 
 
 class _Column:
@@ -172,6 +156,10 @@ class _Column:
         metadata: FileMetaData,
         row_group_ids: Sequence[int],
     ):
+        self.value_type = (
+            arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
+        )
+        self.may_hold_nan = pa.types.is_floating(self.value_type)
         self.nulls: List[Optional[int]] = []
         self.non_nulls: List[Optional[int]] = []
         bounds: List[Any] = []
@@ -184,18 +172,13 @@ class _Column:
             self.non_nulls.append(
                 row_group.num_rows - stats.null_count if known else None
             )
-            # Old writers could store NaN as a float bound, which bounds nothing.
-            has_min_max = (
-                exact
-                and stats is not None
-                and stats.has_min_max
-                and not (_is_nan(stats.min) or _is_nan(stats.max))
-            )
-            bounds += [stats.min, stats.max] if has_min_max else [None, None]
-        value_type = (
-            arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
-        )
-        self.may_hold_nan = pa.types.is_floating(value_type)
+            low = high = None
+            if exact and stats is not None and stats.has_min_max:
+                low, high = stats.min, stats.max
+                # Old writers could store NaN as a float bound, which bounds nothing.
+                if self.may_hold_nan and (_is_nan(low) or _is_nan(high)):
+                    low = high = None
+            bounds += [low, high]
         self.table = pa.table({name: pa.array(bounds + [None], type=arrow_type)})
 
     def evaluate(self, *exprs: Expr) -> List[List[Optional[bool]]]:
@@ -249,16 +232,23 @@ def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
         on_null = frozenset({leaf.op == Operation.IS_NULL})
         non_null = [frozenset({leaf.op == Operation.IS_NOT_NULL})] * num_row_groups
     else:
-        listed = leaf.op in (Operation.IN, Operation.NOT_IN)
-        # A null literal makes a comparison null, never ``False``.
-        if not listed and leaf.value is None:
+        if leaf.op in (Operation.IN, Operation.NOT_IN):
+            if len(leaf.value) > _MAX_LISTED_VALUES:
+                return None
+            # ``is_in`` matches ``pa.array(values)`` cast to the column's type, so
+            # check those values, and only if the cast keeps them.
+            array = pa.array([v for v in leaf.value if v is not None])
+            if not array.cast(column.value_type).cast(array.type).equals(array):
+                return None
+            values = array.to_pylist()
+        elif leaf.value is None:
+            # A null literal makes a comparison null, never ``False``.
             return None
-        values = [v for v in (leaf.value if listed else [leaf.value]) if v is not None]
-        if len(values) > _MAX_LISTED_VALUES:
-            return None
+        else:
+            values = [leaf.value]
         if column.may_hold_nan and any(_is_nan(v) for v in values):
             return None
-        if leaf.op in _MONOTONE:
+        if leaf.op in _ORDERING_OPERATIONS:
             at_bounds = column.evaluate(leaf.expr)[0]
             non_null = [
                 _endpoints(at_bounds=at_bounds, position=i)
@@ -311,39 +301,27 @@ def _results(
 ) -> _Results:
     """``expr``'s results in a row group; with ``column``, over only that
     column's null rows (``nulls``) or non-null rows."""
-    if isinstance(expr, BinaryExpr) and expr.op in (Operation.AND, Operation.OR):
-        left = _results(
-            expr=expr.left, leaves=leaves, position=position, column=column, nulls=nulls
-        )
-        right = _results(
-            expr=expr.right,
-            leaves=leaves,
-            position=position,
-            column=column,
-            nulls=nulls,
-        )
-        return _and(left, right) if expr.op == Operation.AND else _or(left, right)
-    if isinstance(expr, UnaryExpr) and expr.op == Operation.NOT:
-        return _not(
-            _results(
-                expr=expr.operand,
-                leaves=leaves,
-                position=position,
-                column=column,
-                nulls=nulls,
-            )
-        )
-    leaf = leaves.get(id(expr))
-    if leaf is None:
-        return _ANY
-    if leaf.column == column:
-        return leaf.null[position] if nulls else leaf.non_null[position]
-    return leaf.non_null[position] | leaf.null[position]
+
+    def walk(e: Expr) -> _Results:
+        if isinstance(e, BinaryExpr) and e.op in (Operation.AND, Operation.OR):
+            combine = _and if e.op == Operation.AND else _or
+            return combine(walk(e.left), walk(e.right))
+        if isinstance(e, UnaryExpr) and e.op == Operation.NOT:
+            return _not(walk(e.operand))
+        leaf = leaves.get(id(e))
+        if leaf is None:
+            return _ANY
+        if leaf.column == column:
+            return leaf.null[position] if nulls else leaf.non_null[position]
+        return leaf.non_null[position] | leaf.null[position]
+
+    return walk(expr)
 
 
 def count_matching_rows(
     predicate: Expr,
     metadata: FileMetaData,
+    physical_schema: pa.Schema,
     leaf_indices: Mapping[str, Sequence[int]],
     row_group_ids: Sequence[RowGroupId],
 ) -> Dict[RowGroupId, Optional[RowCount]]:
@@ -352,6 +330,7 @@ def count_matching_rows(
     Args:
         predicate: The filter the read applies to this file's columns.
         metadata: The file's footer.
+        physical_schema: The file's Arrow schema.
         leaf_indices: Each predicate column the file has, as its leaf indices.
         row_group_ids: The row groups to count.
 
@@ -359,30 +338,25 @@ def count_matching_rows(
         The count per row group id, or ``None`` where the statistics can't tell.
     """
     predicate_leaves = _leaves(predicate)
-    physical_schema = metadata.schema.to_arrow_schema()
-    columns: Dict[str, Optional[_Column]] = {}
+    columns: Dict[str, _Column] = {}
     for name in dict.fromkeys(leaf.column for leaf in predicate_leaves):
         # Only a flat column, one leaf with statistics, is decided.
         try:
             indices = leaf_indices[name]
             arrow_type = physical_schema.field(name).type
-            flat = len(indices) == 1 and not pa.types.is_nested(arrow_type)
-            columns[name] = (
-                _Column(
+            if len(indices) == 1 and not pa.types.is_nested(arrow_type):
+                columns[name] = _Column(
                     name=name,
                     leaf_index=indices[0],
                     arrow_type=arrow_type,
                     metadata=metadata,
                     row_group_ids=row_group_ids,
                 )
-                if flat
-                else None
-            )
         except Exception:
-            columns[name] = None
+            pass
     leaves: Dict[int, _LeafResults] = {}
     for leaf in predicate_leaves:
-        column = columns[leaf.column]
+        column = columns.get(leaf.column)
         if column is None:
             continue
         try:
@@ -391,6 +365,8 @@ def count_matching_rows(
             continue
         if results is not None:
             leaves[id(leaf.expr)] = results
+    if not leaves:
+        return dict.fromkeys(row_group_ids)
 
     counts: Dict[RowGroupId, Optional[RowCount]] = {}
     for position, rg_id in enumerate(row_group_ids):
@@ -414,7 +390,7 @@ def count_matching_rows(
 def _count_by_null_column(
     predicate: Expr,
     leaves: Dict[int, _LeafResults],
-    columns: Dict[str, Optional[_Column]],
+    columns: Dict[str, _Column],
     position: int,
     num_rows: int,
 ) -> Optional[int]:
@@ -424,7 +400,7 @@ def _count_by_null_column(
     part's decision holds whatever those columns hold.
     """
     for name, column in columns.items():
-        nulls = None if column is None else column.nulls[position]
+        nulls = column.nulls[position]
         if not nulls:
             continue
         total = 0
