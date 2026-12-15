@@ -22,7 +22,7 @@ import pytest
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
 from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
+from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.util.annotations import RayDeprecationWarning
 
@@ -445,6 +445,31 @@ def test_no_ttl_by_default():
     assert config.shell == "/bin/bash"
 
 
+def test_a_failed_pull_fails_the_create_as_raised(tmp_path, monkeypatch):
+    """With the pull left to the backend, a pull's error still reaches the
+    caller as raised, and the failed create leaves no sandbox directory."""
+    from ray.experimental.sandbox.backend import gvisor
+
+    class _NoSuchImage:
+        def pull_image(self, image, timeout_seconds=120.0, instance_id=None):
+            raise SandboxCreationError(f"no such image: {image}")
+
+        def release_image(self, image, instance_id):
+            pass
+
+    monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(gvisor, "_RAY_SANDBOX_DIR", str(tmp_path))
+    # Start no background reclaim pass, which could outlive this test.
+    monkeypatch.setattr(
+        gvisor.GVisorSandboxBackend, "_maybe_reclaim_unowned_bundles", lambda self: None
+    )
+    runtime = SandboxRuntime(backend=gvisor.GVisorSandboxBackend(_NoSuchImage()))
+    with pytest.raises(SandboxCreationError) as err:
+        runtime.create(image="nope:latest")
+    assert str(err.value) == "no such image: nope:latest"
+    assert not list(tmp_path.glob("ray-sandbox-*"))
+
+
 class _CountingBackend(_FakeBackend):
     """Unique ids, the env of each exec, and each assigned config."""
 
@@ -555,8 +580,6 @@ def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
     """A pooled sandbox handed to a create stores the create's config and
     runs every command with its env: the backend's own exec_command and
     get_config both see it."""
-    import subprocess
-
     from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
     from ray.experimental.sandbox.config import SandboxConfig
 
@@ -576,17 +599,14 @@ def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
     assert backend.get_config("sb-1") == create
 
     launched = []
+    popen = subprocess.Popen
 
-    class _Done:
-        returncode = 0
+    def launch(args, **kwargs):
+        # Record runsc's arguments but give the backend real output pipes.
+        launched.append(args)
+        return popen(["true"], **kwargs)
 
-        def __init__(self, args, **kwargs):
-            launched.append(args)
-
-        def communicate(self, timeout=None):
-            return b"", b""
-
-    monkeypatch.setattr(subprocess, "Popen", _Done)
+    monkeypatch.setattr(subprocess, "Popen", launch)
     backend.exec_command("sb-1", ["env"], env={"C": "exec"})
     backend.exec_command("sb-1", ["env"], env={"A": "exec"})
     envs = [
