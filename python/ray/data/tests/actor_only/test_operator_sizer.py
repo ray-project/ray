@@ -318,6 +318,9 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         # backpressure reads; tests set the actor pair when it matters.
         self.out_backpressure = (0, 0)
         self.out_backpressure_actors = None
+        # The actor pair with outputs withheld by lineage reconstruction left
+        # out; None means the same as with them.
+        self.out_backpressure_actors_without_withheld = None
         self.actor_counts: Dict[str, Counter] = {}
         self.waited_for_min_actors = False
         self._input_dependencies = list(inputs)
@@ -404,11 +407,13 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def productive_task_slots(self):
         return max(0, self._pool.num_tasks_in_flight() - self.out_backpressure[0])
 
-    def output_backpressured_actors(self):
+    def output_backpressured_actors(self, count_withheld=True):
         # Mirror the real contract: a pool with no running actors or with
         # pending (mid-resize) actors reports (0, 0).
         if self._pool.num_running_actors() == 0 or self._pool.num_pending_actors() > 0:
             return 0, 0
+        if not count_withheld and self.out_backpressure_actors_without_withheld:
+            return self.out_backpressure_actors_without_withheld
         if self.out_backpressure_actors is not None:
             return self.out_backpressure_actors
         return self.out_backpressure
@@ -528,7 +533,7 @@ def _topology(*ops: PhysicalOperator, enqueued: int = 0) -> Any:
 
 def _single_node(cpu=100.0, gpu=4.0) -> DatasetAllocationView:
     return DatasetAllocationView(
-        reserved_by_node={"node0": ExecutionResources(cpu=cpu, gpu=gpu)},
+        non_pg_reserved_by_node={"node0": ExecutionResources(cpu=cpu, gpu=gpu)},
         labels_by_node={"node0": {}},
     )
 
@@ -672,7 +677,7 @@ def test_hold_leaves_room_for_untargeted_pending_actors():
         node=None,
     )
     view = DatasetAllocationView(
-        reserved_by_node={
+        non_pg_reserved_by_node={
             "cpu_node": ExecutionResources(cpu=2),
             "gpu_node": ExecutionResources(cpu=4, gpu=4),
         },
@@ -717,7 +722,7 @@ def test_op_awaiting_first_input_has_its_share_held_until_it_arrives(
         awaiting_first_input=True,
     )
     view = DatasetAllocationView(
-        reserved_by_node={"node0": ExecutionResources(cpu=8, memory=memory)},
+        non_pg_reserved_by_node={"node0": ExecutionResources(cpu=8, memory=memory)},
         labels_by_node={"node0": {}},
     )
     sizer, _ = _bootstrapped(read, write, view=view)
@@ -1013,7 +1018,7 @@ def _label_view():
         "g2": {_NODE_ID_KEY: "g2", "accelerator-type": "A100"},
         "g3": {_NODE_ID_KEY: "g3", "accelerator-type": "L4"},
     }
-    return DatasetAllocationView(reserved_by_node=alloc, labels_by_node=labels)
+    return DatasetAllocationView(non_pg_reserved_by_node=alloc, labels_by_node=labels)
 
 
 # n1 is CPU-only and g1/g2/g3 are GPU-only. Nodes must satisfy the label
@@ -1095,7 +1100,7 @@ def test_pg_bundles_are_per_bundle_slots(caplog, propagate_logs):
     unresolved PG is left out (its capacity is unknown)."""
     pg = _FakePG("pg1")
     view = DatasetAllocationView(
-        reserved_by_node={},
+        non_pg_reserved_by_node={},
         pg_bundles={"pg1": [ExecutionResources(gpu=2)] * 4},
     )
     anywhere = _pg_op("anywhere", pg, gpu=1, running=3)
@@ -1134,18 +1139,17 @@ def test_pg_bundles_are_per_bundle_slots(caplog, propagate_logs):
 
 
 def test_placement_group_bundles_are_not_free_for_non_pg_ops():
-    """The slice includes the placement group's bundles on the nodes Ray placed
-    them, but only PG actors can use them: non-PG ops see that node's capacity
-    without them, read from each tick's view, so a group Ray places after the
-    sizer is built is taken out on the next tick. The group is registered with
-    the coordinator."""
+    """Only PG actors can use a placement group's bundles: non-PG ops see only
+    the non-PG part of each node, read from each tick's view, so a group Ray
+    places after the sizer is built is left out on the next tick. The group is
+    registered with the coordinator."""
     pg = _FakePG("pg1")
-    reserved_by_node = {
+    non_pg_reserved_by_node = {
         "g1": ExecutionResources(cpu=8, gpu=4),
         "c1": ExecutionResources(cpu=8),
     }
     view = DatasetAllocationView(
-        reserved_by_node=reserved_by_node,
+        non_pg_reserved_by_node=non_pg_reserved_by_node,
         labels_by_node={"g1": {}, "c1": {}},
         pg_bundles={"pg1": [ExecutionResources(cpu=1, gpu=1)] * 2},
     )
@@ -1160,10 +1164,17 @@ def test_placement_group_bundles_are_not_free_for_non_pg_ops():
     assert sizer.reporter.registered_placement_groups == [pg]
 
     # Pending group: it holds nothing yet.
-    assert _snapshot_of(sizer).reserved_by_node["g1"] == reserved_by_node["g1"]
+    assert _snapshot_of(sizer).reserved_by_node["g1"] == non_pg_reserved_by_node["g1"]
 
+    # Ray places the group on g1: the coordinator moves its bundles out of the
+    # non-PG part and into the PG part.
     sizer.reporter.view = replace(
-        view, pg_reserved_by_node={"g1": ExecutionResources(cpu=2, gpu=2)}
+        view,
+        non_pg_reserved_by_node={
+            "g1": ExecutionResources(cpu=6, gpu=2),
+            "c1": ExecutionResources(cpu=8),
+        },
+        pg_reserved_by_node={"g1": ExecutionResources(cpu=2, gpu=2)},
     )
     capacity = _snapshot_of(sizer)
     assert capacity.reserved_by_node["g1"] == ExecutionResources(cpu=6, gpu=2)
@@ -1216,7 +1227,7 @@ def test_fn_placement_groups_are_registered():
 )
 def test_sizer_measures_core_placed_caps(pg, uses_fn, pool_kwargs, expected_cap):
     view = DatasetAllocationView(
-        reserved_by_node={"g1": ExecutionResources(gpu=4)},
+        non_pg_reserved_by_node={"g1": ExecutionResources(gpu=4)},
         pg_bundles={"pg1": [ExecutionResources(gpu=4)]},
     )
     op = _FakeOp(
@@ -1299,7 +1310,7 @@ def test_warmup_pg_ops_share_their_placement_group():
     GPU op gets the whole slice."""
     pg = _FakePG("pg1")
     view = DatasetAllocationView(
-        reserved_by_node={"node0": ExecutionResources(cpu=8, gpu=8)},
+        non_pg_reserved_by_node={"node0": ExecutionResources(cpu=8, gpu=8)},
         labels_by_node={"node0": {}},
         pg_bundles={"pg1": [ExecutionResources(gpu=10)]},
     )
@@ -1569,7 +1580,7 @@ def test_below_min_constrained_op_granted_full_min():
         "n3": ExecutionResources(cpu=8),
     }
     labels = {"picked": {_NODE_ID_KEY: "picked"}, "n2": {}, "n3": {}}
-    view = DatasetAllocationView(reserved_by_node=alloc, labels_by_node=labels)
+    view = DatasetAllocationView(non_pg_reserved_by_node=alloc, labels_by_node=labels)
 
     # Pinned op: min 4 x 2 CPUs = exactly the picked node.
     peer1 = _FakeOp("peer1", _FakePool(min_size=1, max_size=10, cpu=1), node=None)
@@ -1691,6 +1702,18 @@ def test_warm_grow_hold_arms(pool_kwargs, enqueued, out_backpressure, expected_d
         assert op not in result.request
     else:
         assert result.request[op].delta == expected_delta
+
+
+def test_warm_grows_an_op_blocked_only_by_withheld_outputs():
+    """Outputs withheld by lineage reconstruction wait for the plan's other
+    tasks, not for the op's consumers, so an op they block still grows."""
+    op = _FakeOp("A", _FakePool(min_size=1, max_size=500, cpu=1, running=10))
+    sizer, topo = _bootstrapped(op, enqueued=40, warm=True, cpu=1000.0, gpu=8.0)
+    op.out_backpressure_actors = (10, 10)
+    op.out_backpressure_actors_without_withheld = (0, 10)
+    policy = OpSizingPolicy(OpProfiles(topo))
+    assert policy.is_output_backpressured(op) == (False, 0, 10)
+    assert _tick(sizer, topo).request[op].delta == 5
 
 
 def test_warm_demand_target_formula():
@@ -1968,7 +1991,7 @@ def test_label_aware_caps_constrained_op_to_its_eligible_nodes():
         "g2": {"accelerator-type": "A100"},
         "g3": {"accelerator-type": "L4"},
     }
-    view = DatasetAllocationView(reserved_by_node=alloc, labels_by_node=labels)
+    view = DatasetAllocationView(non_pg_reserved_by_node=alloc, labels_by_node=labels)
 
     read = _FakeOp(
         "read", _FakePool(min_size=1, max_size=500, cpu=1, running=1), node=None
@@ -2001,7 +2024,8 @@ def test_reclaimable_actors_do_not_debit_free_capacity_for_later_ops():
     # ledger: only genuinely-new actors consume free capacity, so a later op
     # contending for the same node still gets its full grant.
     view = DatasetAllocationView(
-        reserved_by_node={"n1": ExecutionResources(cpu=10)}, labels_by_node={"n1": {}}
+        non_pg_reserved_by_node={"n1": ExecutionResources(cpu=10)},
+        labels_by_node={"n1": {}},
     )
     up = _FakeOp(
         "up",
@@ -2343,7 +2367,7 @@ def test_ordered_ops_use_snapshot_eligibility_for_specificity():
         "a1": {_NODE_ID_KEY: "a1", "ray-pool": "pool_a"},
         "a2": {_NODE_ID_KEY: "a2", "ray-pool": "pool_a"},
     }
-    view = DatasetAllocationView(reserved_by_node=alloc, labels_by_node=labels)
+    view = DatasetAllocationView(non_pg_reserved_by_node=alloc, labels_by_node=labels)
 
     # pinned is UPSTREAM of pool: sink-most within the tier would put pool first.
     pinned = _FakeOp(
@@ -2374,7 +2398,7 @@ def test_gpu_nodes_are_scarce_in_node_pressure():
     # A GPU op with NO label_selector still marks GPU nodes as scarce, so a
     # plain CPU op deprioritizes them; a CPU-only node stays unpressured.
     view = DatasetAllocationView(
-        reserved_by_node={
+        non_pg_reserved_by_node={
             "n1": ExecutionResources(cpu=16),
             "g1": ExecutionResources(cpu=8, gpu=4),
         },
@@ -2404,7 +2428,9 @@ def test_contention_weighs_ops_by_how_few_nodes_they_can_use():
     reserved.update({g: ExecutionResources(cpu=4, gpu=4) for g in ("g1", "g2")})
     labels = {n: {"node-pool": "cpu"} for n in cpu_nodes}
     labels.update({"g1": {}, "g2": {}})
-    view = DatasetAllocationView(reserved_by_node=reserved, labels_by_node=labels)
+    view = DatasetAllocationView(
+        non_pg_reserved_by_node=reserved, labels_by_node=labels
+    )
     cpu_only = {"label_selector": {"node-pool": "cpu"}}
     gen = _FakeOp(
         "gen_data",
@@ -2461,7 +2487,7 @@ def test_committed_and_free_by_node_exclude_pg_managed_ops():
     )
     labels = {"n1": {}, "n2": {}}
     view = DatasetAllocationView(
-        reserved_by_node={
+        non_pg_reserved_by_node={
             "n1": ExecutionResources(cpu=4),
             "n2": ExecutionResources(cpu=4),
         },
@@ -2478,7 +2504,7 @@ def test_committed_and_free_by_node_exclude_pg_managed_ops():
 
     # Over-commit clamps free at 0, never negative.
     tight = DatasetAllocationView(
-        reserved_by_node={
+        non_pg_reserved_by_node={
             "n1": ExecutionResources(cpu=1),
             "n2": ExecutionResources(cpu=4),
         },
@@ -2568,7 +2594,7 @@ def test_empty_allocation_reclaim_skepticism():
     topo = _topology(op)
     sizer = _make_sizer(topo, cpu=100.0)
     grant = sizer.reporter.view
-    empty = replace(grant, reserved_by_node={})
+    empty = replace(grant, non_pg_reserved_by_node={})
 
     def nodes_to_reclaim(view):
         sizer.reporter.view = view

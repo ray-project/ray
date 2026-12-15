@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Tuple
 
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
@@ -24,6 +25,7 @@ from ray.data._internal.execution.interfaces.common import (
     NodeIdStr,
     PlacementGroupIdStr,
 )
+from ray.data._internal.execution.interfaces.execution_options import sum_by_node
 from ray.data._internal.execution.resource_bank import ResourceBankBase
 from ray.data._internal.utils.cached_ray_internals import (
     get_alive_node_labels,
@@ -42,9 +44,9 @@ class DatasetAllocationView:
     """Snapshot of the cluster as visible to one dataset, taken once per sizing
     tick so every sizing phase plans against the same numbers."""
 
-    # This dataset's coordinator allocation, per node, including
-    # ``pg_reserved_by_node``.
-    reserved_by_node: Dict[NodeIdStr, ExecutionResources]
+    # This dataset's coordinator allocation outside its placement groups, per
+    # node. Any actor can use it.
+    non_pg_reserved_by_node: Dict[NodeIdStr, ExecutionResources]
     # Node labels (``ray.nodes()[...]["Labels"]``) per alive node; resolves
     # label_selector eligibility. Empty when constraint-aware placement is off.
     labels_by_node: Dict[NodeIdStr, Dict[str, str]] = field(default_factory=dict)
@@ -53,14 +55,19 @@ class DatasetAllocationView:
     pg_bundles: Dict[PlacementGroupIdStr, List[ExecutionResources]] = field(
         default_factory=dict
     )
-    # The part of ``reserved_by_node`` this dataset's registered placement
-    # groups hold, on the nodes Ray placed them. Only PG actors can use it.
+    # The allocation this dataset's registered placement groups hold, on the
+    # nodes Ray placed them. Only PG actors can use it.
     pg_reserved_by_node: Dict[NodeIdStr, ExecutionResources] = field(
         default_factory=dict
     )
     # Nodes Ray core is draining. Their allocation is still reported, but
     # nothing new should be placed there.
     draining_nodes: FrozenSet[NodeIdStr] = frozenset()
+
+    @cached_property
+    def reserved_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
+        """The whole allocation per node: the non-PG and PG parts summed."""
+        return sum_by_node(self.non_pg_reserved_by_node, self.pg_reserved_by_node)
 
 
 class ActorOnlyResourceReporter:
@@ -132,8 +139,11 @@ class ActorOnlyResourceReporter:
     def get_reserved_resources_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
         """This dataset's coordinator allocation keyed by node id -- the view
         actors are placed against. Sums to ``get_global_limits``."""
-        reserved_by_node, _ = self._get_split_reserved_by_node()
-        return reserved_by_node
+        (
+            non_pg_reserved_by_node,
+            pg_reserved_by_node,
+        ) = self._get_split_reserved_by_node()
+        return sum_by_node(non_pg_reserved_by_node, pg_reserved_by_node)
 
     def _get_split_reserved_by_node(
         self,
@@ -143,12 +153,13 @@ class ActorOnlyResourceReporter:
         """Read the coordinator allocation once.
 
         Returns:
-            The whole allocation per node, and the placement-group part of it.
+            The allocation per node outside placement groups, and the
+            allocation per node inside them.
         """
         split = self._autoscaling_coordinator.get_reserved_resources()
-        alloc = {
+        non_pg_alloc = {
             node_id: ExecutionResources.from_resource_dict(resources)
-            for node_id, resources in split.per_node_total().items()
+            for node_id, resources in split.non_placement_group.items()
         }
         pg_alloc = {
             node_id: ExecutionResources.from_resource_dict(resources)
@@ -157,11 +168,12 @@ class ActorOnlyResourceReporter:
         # Object store is left out on purpose: it is shared from each node's
         # leftover capacity and moves whenever other requesters come and go,
         # while this timer gates actor placement, which uses CPU/GPU/memory.
+        alloc = sum_by_node(non_pg_alloc, pg_alloc)
         signature = tuple(sorted((n, r.cpu, r.gpu, r.memory) for n, r in alloc.items()))
         if signature != self._alloc_signature:
             self._alloc_signature = signature
             self._alloc_changed_at = time.monotonic()
-        return alloc, pg_alloc
+        return non_pg_alloc, pg_alloc
 
     def seconds_since_allocation_change(self) -> float:
         """How long the per-node allocation has been unchanged, as of the last
@@ -205,9 +217,12 @@ class ActorOnlyResourceReporter:
         include_draining_nodes: bool = False,
     ) -> DatasetAllocationView:
         """Snapshot of the cluster as visible to this dataset right now."""
-        reserved_by_node, pg_reserved_by_node = self._get_split_reserved_by_node()
+        (
+            non_pg_reserved_by_node,
+            pg_reserved_by_node,
+        ) = self._get_split_reserved_by_node()
         return DatasetAllocationView(
-            reserved_by_node=reserved_by_node,
+            non_pg_reserved_by_node=non_pg_reserved_by_node,
             labels_by_node=get_alive_node_labels() if include_labels else {},
             pg_bundles=dict(self._pg_bundles_by_id) if include_pg_bundles else {},
             pg_reserved_by_node=pg_reserved_by_node,
