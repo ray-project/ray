@@ -1209,6 +1209,30 @@ def test_a_child_build_loads_image_utils_without_ray():
     }, modules
 
 
+def test_a_child_build_keeps_a_package_that_a_site_hook_imported():
+    """A site hook may import Ray itself. The child entrypoint leaves that
+    package in place, for the hook's own use and Ray's exit handlers, and
+    stands in only for the packages that aren't loaded."""
+    load = (
+        f"runpy.run_path({image_utils._CHILD_ENTRYPOINT!r})['_load_image_utils']"
+        f"({image_utils._child_packages()!r})\n"
+    )
+    script = (
+        "import runpy, sys, types\n"
+        "ray = sys.modules['ray'] = types.ModuleType('ray')\n"
+        + load
+        + "print(sys.modules['ray'] is ray)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert result.stdout.strip() == "True"
+
+
 def test_pull_nonexistent_local_tar(tmp_path):
     images_dir = tmp_path / "images"
     with pytest.raises(SandboxCreationError, match="not found"):

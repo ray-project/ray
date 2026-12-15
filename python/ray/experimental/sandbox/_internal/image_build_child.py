@@ -31,9 +31,12 @@ def _load_image_utils(packages: Dict[str, List[str]]) -> types.ModuleType:
     """Import image_utils with an empty stand-in for each of ``packages``,
     whose paths are the directories the parent loaded them from."""
     for name, path in packages.items():
-        package = types.ModuleType(name)
-        package.__path__ = path
-        sys.modules[name] = package
+        # A site hook may have imported the package itself, and goes on
+        # using it.
+        if name not in sys.modules:
+            package = types.ModuleType(name)
+            package.__path__ = path
+            sys.modules[name] = package
     from ray.experimental.sandbox._internal import image_utils
 
     return image_utils
