@@ -1458,6 +1458,8 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a process inside the running gVisor sandbox instance via runsc exec."""
+        if max_output_bytes is not None and max_output_bytes < 0:
+            raise ValueError("max_output_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
@@ -1657,6 +1659,8 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
     ) -> bytes:
         """Read binary content from a file inside the local gVisor sandbox directory."""
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         meta = self._get_metadata_or_raise(sandbox_id)
         config: SandboxConfig = meta["config"]
 
