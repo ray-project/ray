@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import shlex
+import threading
 import uuid
 from typing import (
     Any,
@@ -71,10 +72,12 @@ from ray.experimental.sandbox.http._proto.sandbox_exec_pb2_grpc import (
 from ray.experimental.sandbox.http.host import HostSettings, SandboxSpec
 from ray.experimental.sandbox.http.resolver import (
     SANDBOX_ID_PREFIX,
+    HostedSandboxHandle,
     RayActorHandleResolver,
     _is_actor_gone,
     _is_actor_unavailable,
     _is_unschedulable,
+    _NoRoomError,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -424,6 +427,17 @@ def _job_stream(info: Dict[str, Any], want_stdout: bool) -> bytes:
     return _fs_error("Other", info.get("error") or "file operation failed")
 
 
+def _check_found(result: Dict[str, Any]) -> None:
+    """Raise NOT_FOUND for a sandbox its node host doesn't have.
+
+    A hosted sandbox's id resolves while its node's host lives, so an id
+    never created, or one already released, reaches the host; the status
+    matches a sandbox actor that no longer exists.
+    """
+    if result.get("error_code") == "sandbox_not_found":
+        raise _RpcError(StatusCode.NOT_FOUND, result["message"])
+
+
 def _check_stdin(
     result: Dict[str, Any], settings: SandboxAPISettings
 ) -> Dict[str, Any]:
@@ -700,16 +714,37 @@ class _ControlServicer(ModalClientServicer):
             "max_exec_history_bytes": settings.max_exec_history_bytes,
             "max_file_bytes": settings.max_file_bytes,
         }
-        handle = await asyncio.to_thread(
-            state.resolver.create,
-            sandbox_id,
-            actor_options,
-            {"sandbox_id": sandbox_id, "spec": spec, "settings": host_settings},
-            # Named sandboxes are get-or-create so retries converge; a fresh
-            # random id needs no lookup.
-            get_if_exists=bool(definition.name),
-        )
-        handle.boot.remote()
+        ctor_kwargs = {
+            "sandbox_id": sandbox_id,
+            "spec": spec,
+            "settings": host_settings,
+        }
+        try:
+            # A node host's failure maps as any SandboxHost call's does.
+            handle = await _unbounded(
+                state.resolver.acreate(
+                    sandbox_id,
+                    actor_options,
+                    ctor_kwargs,
+                    # Named sandboxes are get-or-create so retries converge; a
+                    # fresh random id needs no lookup.
+                    get_if_exists=bool(definition.name),
+                )
+            )
+        except _NoRoomError:
+            # UNAVAILABLE, which the client SDK retries a few times: each try
+            # reserves the sandbox's resources again, so a cluster that is
+            # adding nodes keeps seeing the demand (see host_mode).
+            raise _RpcError(
+                StatusCode.UNAVAILABLE,
+                "no node has room for the sandbox's resources yet",
+            )
+        if isinstance(handle, HostedSandboxHandle):
+            # A hosted sandbox's id names its node, so the resolver picks it,
+            # and its node host starts the boot when it adds the sandbox.
+            sandbox_id = handle.sandbox_id
+        else:
+            handle.boot.remote()
         logger.info(
             "Created sandbox %s (image=%s, network=%s, cidr_allowlist=%s)",
             sandbox_id,
@@ -747,6 +782,7 @@ class _ControlServicer(ModalClientServicer):
             # An unscheduled actor looks like a booting one to the client:
             # an empty task id keeps the SDK polling.
             return api_pb2.SandboxGetTaskIdResponse(task_id="")
+        _check_found(info)
         status = info["status"]
         if status in ("error", "terminated"):
             raise _RpcError(
@@ -893,6 +929,7 @@ class _RouterServicer(TaskCommandRouterServicer):
                 StatusCode.UNAVAILABLE,
                 "sandbox actor is not reachable; the cluster may still be scaling",
             )
+        _check_found(started)
         if started.get("error_code"):
             raise _RpcError(
                 StatusCode.FAILED_PRECONDITION,
@@ -1094,6 +1131,7 @@ class _RouterServicer(TaskCommandRouterServicer):
         result = await _bounded(
             handle.set_network_access.remote(cidrs), extra_wait=10.0
         )
+        _check_found(result)
         error_code = result.get("error_code")
         if error_code == "invalid":
             raise _RpcError(
@@ -1114,6 +1152,13 @@ class _RouterServicer(TaskCommandRouterServicer):
                 result.get("message", "failed to update the network policy"),
             )
         return sr_pb2.TaskSetNetworkAccessResponse()
+
+
+def _prestart(resolver: Any) -> None:
+    try:
+        logger.info("Started %d sandbox node hosts", resolver.prestart())
+    except Exception as exc:
+        logger.warning("Failed to prestart sandbox node hosts: %s", exc)
 
 
 @DeveloperAPI
@@ -1143,6 +1188,10 @@ class RaySandboxFacade(_ControlServicer, _RouterServicer):
     ) -> None:
         settings = settings or SandboxAPISettings()
         resolver = handle_resolver or RayActorHandleResolver(settings)
+        if settings.host_mode == "node":
+            # Node hosts start in the background, so the first sandbox on
+            # each node doesn't wait for one.
+            threading.Thread(target=_prestart, args=(resolver,), daemon=True).start()
         token = os.environ.get(settings.token_env_var) or None
         self._state = _FacadeState(resolver, settings, advertise_url, token)
         # Exec starts that outlive their call (see TaskExecStart); the loop
