@@ -22,6 +22,7 @@ from ray.data._internal.datasource.snowflake_datasink import (
 )
 from ray.data._internal.datasource.snowflake_datasource import SnowflakeDatasource
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.tests.conftest import *  # noqa
 
 CONNECTION_PARAMETERS = {"user": "user", "account": "account"}
@@ -229,7 +230,7 @@ def test_read_rejects_pickle_object_columns(mock_cursor, tmp_path, poisoned_inde
 
     with pytest.raises(ValueError, match="arrow_pickled_object"):
         for read_task in datasource.get_read_tasks(2):
-            list(read_task())
+            list(guard_iterator(read_task))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
