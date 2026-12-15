@@ -275,6 +275,15 @@ ray start --head  # or ray start --address=<head-ip>:6379 on workers
 
 ::::
 
+#### Skip the automatic multiplexed ingress router
+
+With HAProxy enabled, Serve automatically attaches a router to applications whose ingress uses `@serve.multiplexed` unless you attach one explicitly.
+Set `RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER=0` to skip the automatic router. Without an ingress router, HAProxy uses its normal load-balancing policy for HTTP requests. Direct handle calls and explicitly attached routers keep their existing behavior.
+
+For `serve.run`, set the variable before importing Serve in the driver. Rebuild with a fresh driver to change the setting for its applications.
+For config deployments, set the variable to `"0"` in the application's `runtime_env.env_vars`. Changing the application runtime environment triggers a rebuild.
+Restarting the controller or resubmitting the same config keeps the existing router.
+
 #### Installing HAProxy manually (example)
 
 Some platforms have no `ray-haproxy` wheel, such as non-glibc Linux, macOS, and Windows. On those platforms, install HAProxy 2.8 from source on every node. These steps are provided as an example only.

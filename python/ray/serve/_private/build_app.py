@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Generic, List, Optional, TypeVar, Union
 from ray.dag.py_obj_scanner import _PyObjScanner
 from ray.serve._private.constants import (
     RAY_SERVE_ENABLE_HA_PROXY,
+    RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER,
     SERVE_LOGGER_NAME,
 )
 from ray.serve._private.http_util import ASGIAppReplicaWrapper
@@ -204,6 +205,7 @@ def build_app(
     if (
         ingress_request_router is None
         and RAY_SERVE_ENABLE_HA_PROXY
+        and RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER
         and _callable_uses_multiplexing(app._bound_deployment.func_or_class)
     ):
         from ray.serve._private.multiplex_ingress_router import (
