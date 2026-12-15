@@ -58,8 +58,9 @@ status (``OpStatus``)
 
 rule (``OpRule``)
     What sized an op this tick (``SizingPolicy.decide_op``): RELEASE_POOL,
-    UPSCALE_TO_MIN, UPSCALE_TO_WARMUP_SHARE, UPSCALE_BOTTLENECK,
-    UPSCALE_BUSY, DOWNSCALE_BLOCKED, DOWNSCALE_IDLE, or NONE.
+    UPSCALE_TO_MIN, UPSCALE_TO_WARMUP_SHARE, UPSCALE_RELEASED_HOLD,
+    UPSCALE_BOTTLENECK, UPSCALE_BUSY, DOWNSCALE_BLOCKED, DOWNSCALE_IDLE, or
+    NONE.
 
 upscale / downscale
     Adding or removing actors. Every rule does one or the other, or nothing.
@@ -77,7 +78,8 @@ how_many
 
 ledger
     The free capacity left during one tick (``ConstraintAwareCapacityLedger``).
-    Every upscale in the how-many step checks and spends it.
+    Every upscale in the how-many step spends it; then every blocked
+    downscale makes room in it for the upscales that did not fit.
 
 
 Bottleneck snapshot (``bottleneck_observer``)

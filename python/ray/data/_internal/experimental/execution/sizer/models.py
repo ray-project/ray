@@ -108,13 +108,9 @@ class ClusterStateSnapshot:
     # ``capacity.contention_by_node``). Used in granting order, held-room
     # packing and placement tie-break.
     contention_by_node: ContentionByNode = field(default_factory=dict)
-    # The bundles each static-PG op may use.
-    schedulable_bundles_by_op: Dict[
-        "ExperimentalActorPoolMapOperator", Tuple[BundleKey, ...]
-    ] = field(default_factory=dict)
 
-    # The order every step walks operators in (scarcest first), so grants in
-    # the how-many pass line up with placements in scale_where.
+    # Scarcest first (``ScarcityFirstOrdering``). Callers that group ops, by
+    # rule rank or by reservation step, use it within each group.
     ordered_ops: Tuple["ExperimentalActorPoolMapOperator", ...] = ()
     # How long the coordinator's per-node slice has been unchanged.
     seconds_since_allocation_change: float = float("inf")
@@ -196,7 +192,6 @@ class ClusterStateSnapshot:
             contention_by_node=contention_by_node(profiles, schedulable_nodes_by_op),
             pg_slots=pg_slots,
             pg_free_by_bundle=pg_free_by_bundle(pg_slots),
-            schedulable_bundles_by_op=dict(pg_slots.static_bundles_by_op),
             unknown_pg_headroom_by_op=unknown_pg_headroom(pg_slots),
             ordered_ops=tuple(
                 ordered_actor_pool_ops(

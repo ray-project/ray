@@ -10,8 +10,8 @@ Constructed from `read_api.read_parquet` when
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 import pyarrow as pa
@@ -22,7 +22,10 @@ from ray.data._internal.datasource_v2.common.partitioning_utils import (
     resolve_partitioning,
 )
 from ray.data._internal.datasource_v2.common.schema_inference import (
+    FullSchemaInferenceResult,
+    _metadata_cache_enabled,
     infer_full_schema_from_files,
+    infer_full_schema_with_metadata_from_files,
     infer_schema_from_files,
 )
 from ray.data._internal.datasource_v2.common.synthesized_columns import (
@@ -45,13 +48,14 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.util import (
+    MiB,
     RetryingPyFileSystem,
     _is_local_scheme,
     _normalize_paths_to_strings,
     call_with_retry,
     filesystem_for_sized_opens,
 )
-from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     Partitioning,
     PartitionStyle,
@@ -74,7 +78,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _read_parquet_metadata(path: str, filesystem: "FileSystem", size: Optional[int]):
+def _read_parquet_metadata(
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    *,
+    context: Optional[DataContext] = None,
+):
     import pyarrow.dataset as pds
     import pyarrow.parquet as pq
 
@@ -84,10 +94,13 @@ def _read_parquet_metadata(path: str, filesystem: "FileSystem", size: Optional[i
     fragment = pds.ParquetFileFormat().make_fragment(
         path, filesystem=filesystem, file_size=size
     )
+    if context is None:
+        context = DataContext.get_current()
     return call_with_retry(
         lambda: fragment.metadata,
         description=f"read Parquet footer for {path}",
-        match=DataContext.get_current().retried_io_errors,
+        match=context.retried_io_errors,
+        max_attempts=context.io_retry_max_attempts,
     )
 
 
@@ -248,17 +261,18 @@ class ParquetDatasourceV2(FileDataSourceV2):
             FooterFileIndexer,
         )
 
+        ctx = DataContext.get_current()
         return FooterFileIndexer(
             ignore_missing_paths=self._ignore_missing_paths,
             skip_paths=self._skip_paths,
             coalesce_bytes=env_integer("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", 0),
-            small_shuffle_chunk_size=(
-                DataContext.get_current().small_shuffle_chunk_size
-            ),
+            small_shuffle_chunk_size=ctx.small_shuffle_chunk_size,
             partitioning=self._partitioning,
             logical_schema=self._user_schema,
             format_kwargs=self._parquet_format_kwargs,
             synthesized_columns=[c.name for c in self._synthesized_columns],
+            retried_io_errors=ctx.retried_io_errors,
+            io_retry_max_attempts=ctx.io_retry_max_attempts,
         )
 
     @override
@@ -267,7 +281,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
     ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(shuffle=self._shuffle, hints=hints)
+        return make_row_group_bin_packer(shuffle=self._shuffle)
 
     @override
     def resolve_partitioning(
@@ -369,6 +383,67 @@ class ParquetDatasourceV2(FileDataSourceV2):
             return self.infer_schema(sample)
         return self._augment_schema(schema, sample)
 
+    @property
+    def _retain_planning_metadata(self) -> bool:
+        return (
+            type(self).infer_full_schema is ParquetDatasourceV2.infer_full_schema
+            and type(self).infer_schema is ParquetDatasourceV2.infer_schema
+            and self._user_schema is None
+            and _metadata_cache_enabled()
+        )
+
+    def _infer_schema_and_row_count(
+        self, sample: FileManifest
+    ) -> FullSchemaInferenceResult:
+        """Read each driver-side footer once for schema and row count."""
+        paths = sample.paths.tolist()
+        sizes = dict(zip(paths, sample.known_file_sizes))
+        context = DataContext.get_current()
+        total_rows: Optional[int] = 0
+        lock = Lock()
+
+        def read_schema(path: str) -> pa.Schema:
+            nonlocal total_rows
+            metadata = _read_parquet_metadata(
+                path, self._filesystem, sizes[path], context=context
+            )
+            with lock:
+                if total_rows is not None:
+                    total_rows = (
+                        total_rows + metadata.num_rows
+                        if metadata.num_rows is not None
+                        else None
+                    )
+            return metadata.schema.to_arrow_schema()
+
+        schema = infer_schema_from_files(paths, read_schema, format_name="Parquet")
+        return FullSchemaInferenceResult(
+            self._augment_schema(schema, sample), total_rows
+        )
+
+    @override
+    def infer_full_schema_with_metadata(
+        self, sample: FileManifest, *, ray_remote_args: Dict[str, Any]
+    ) -> FullSchemaInferenceResult:
+        # Cache settings must not bypass a subclass's schema hook.
+        if not self._retain_planning_metadata or not len(sample):
+            return super().infer_full_schema_with_metadata(
+                sample, ray_remote_args=ray_remote_args
+            )
+        result = infer_full_schema_with_metadata_from_files(
+            sample,
+            self._filesystem,
+            format_name="Parquet",
+            read_metadata=_read_parquet_metadata,
+            ray_remote_args=ray_remote_args,
+            supports_distributed_reads=self.supports_distributed_reads,
+        )
+        if result is None:
+            return self._infer_schema_and_row_count(sample)
+        return FullSchemaInferenceResult(
+            self._augment_schema(result.schema, sample), result.num_rows
+        )
+
     def _augment_schema(self, schema: pa.Schema, sample: FileManifest) -> pa.Schema:
         resolved_partitioning = self.resolve_partitioning(sample)
         if resolved_partitioning is not None:
@@ -419,9 +494,13 @@ class ParquetDatasourceV2(FileDataSourceV2):
         )
 
 
+# Estimated decoded bytes one read task is packed to. It is set apart from the
+# block size: tasks of one block were so short that their startup cost slowed reads.
+DEFAULT_BIN_PACKING_BYTES = 512 * MiB
+
+
 def make_row_group_bin_packer(
     shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]],
-    hints: Optional["PartitionHints"] = None,
 ) -> "OnlineBinPacker":
     """Bin packer for the per-row-group listing rows ``FooterFileIndexer`` emits.
 
@@ -429,7 +508,6 @@ def make_row_group_bin_packer(
 
     Args:
         shuffle: The read's shuffle setting.
-        hints: The read's sizing hints; ``max_bucket_size`` is the bin budget.
 
     Returns:
         The ``OnlineBinPacker``, configured from the environment.
@@ -439,14 +517,10 @@ def make_row_group_bin_packer(
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
-    # Bins are budgeted on the estimated decoded size, so a read task's output
-    # stays near ``target_max_block_size``. Without a block target ``read_api``
-    # passes ``sys.maxsize``, one bin for every file, so that takes the default.
-    # ``RAY_DATA_PARQUET_BIN_PACKING_BYTES`` overrides the budget, in decoded bytes.
-    budget = hints.max_bucket_size if hints is not None else None
-    if not budget or budget >= sys.maxsize:
-        budget = DEFAULT_TARGET_MAX_BLOCK_SIZE
-    max_bin_bytes = env_integer("RAY_DATA_PARQUET_BIN_PACKING_BYTES", budget)
+    # Bins are budgeted on the estimated decoded size, whatever the block size.
+    max_bin_bytes = env_integer(
+        "RAY_DATA_PARQUET_BIN_PACKING_BYTES", DEFAULT_BIN_PACKING_BYTES
+    )
     max_shared_open_bins = env_integer(
         "RAY_DATA_PARQUET_BIN_PACKING_MAX_SHARED_OPEN_BINS", 16
     )
