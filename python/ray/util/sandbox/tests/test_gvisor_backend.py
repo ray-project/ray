@@ -20,24 +20,25 @@ import pytest
 
 import ray
 from ray.actor import ActorHandle
-from ray.experimental.sandbox import create
-from ray.experimental.sandbox._internal import (
+from ray.util.annotations import RayDeprecationWarning
+from ray.util.sandbox import create
+from ray.util.sandbox._internal import (
     cdi_lib,
     image_push,
     image_utils,
     overlayfs,
 )
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal.image_utils import (
     DEFAULT_IMAGES_DIR,
     image_cache_name,
 )
-from ray.experimental.sandbox._internal.overlayfs import (
+from ray.util.sandbox._internal.overlayfs import (
     ImageMountMode,
     UserNamespaceType,
 )
-from ray.experimental.sandbox.backend import gvisor
-from ray.experimental.sandbox.backend.base import SandboxStatus
-from ray.experimental.sandbox.backend.gvisor import (
+from ray.util.sandbox.backend import gvisor
+from ray.util.sandbox.backend.base import SandboxStatus
+from ray.util.sandbox.backend.gvisor import (
     _RESOLVER_PROBE,
     _RESOLVER_UNREACHABLE,
     GVisorSandboxBackend,
@@ -48,21 +49,20 @@ from ray.experimental.sandbox.backend.gvisor import (
     _write_egress_ruleset,
     runsc_env,
 )
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_DNS,
     INTERNET_EXCLUDED_IPV4,
     GVisorSandboxConfig,
 )
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.runtime import SandboxRuntime
-from ray.util.annotations import RayDeprecationWarning
+from ray.util.sandbox.runtime import SandboxRuntime
 
 _BUSYBOX_CACHE = os.path.join(DEFAULT_IMAGES_DIR, image_cache_name("busybox:latest"))
 
@@ -137,7 +137,7 @@ def test_create_threads_num_gpus_into_actor_options():
         captured_options.update(kwargs)
         return _FakeSandboxHandle()
 
-    with patch("ray.experimental.sandbox.Sandbox.options", side_effect=fake_options):
+    with patch("ray.util.sandbox.Sandbox.options", side_effect=fake_options):
         create("busybox:latest", num_gpus=2)
 
     assert captured_options.get("num_gpus") == 2
@@ -155,7 +155,7 @@ def test_create_handles_the_removed_readonly_option_in_the_caller():
             return "sandbox-actor-handle"
 
     with patch(
-        "ray.experimental.sandbox.Sandbox.options",
+        "ray.util.sandbox.Sandbox.options",
         side_effect=lambda **kwargs: _FakeSandboxHandle(),
     ):
         with pytest.raises(ValueError, match="readonly=True is no longer supported"):
@@ -257,7 +257,7 @@ def test_create_times_out_when_runsc_state_hangs(monkeypatch):
             raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
         return real_run(args, *rest, **kwargs)
 
-    monkeypatch.setattr("ray.experimental.sandbox.backend.gvisor.subprocess.run", run)
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.run", run)
     backend = GVisorSandboxBackend()
     config = GVisorSandboxConfig(
         image="busybox:latest", shell="/bin/sh", timeout_seconds=2
@@ -486,7 +486,7 @@ def test_gvisor_backend_rejects_unsupported_gpu_cdi_kind():
     passthrough."""
     backend = GVisorSandboxBackend()
     with patch("ray.get_gpu_ids", return_value=["0"]), patch(
-        "ray.experimental.sandbox._internal.cdi.get_spec",
+        "ray.util.sandbox._internal.cdi.get_spec",
         return_value=cdi_lib.CDISpec("amd.com/gpu", {"devices": []}),
     ):
         with pytest.raises(SandboxCreationError, match="amd.com/gpu"):
@@ -500,7 +500,7 @@ def test_gvisor_backend_gpu_ids_without_cdi_spec_raises():
     if a CI image ships nvidia-ctk for unrelated reasons."""
     backend = GVisorSandboxBackend()
     with patch("ray.get_gpu_ids", return_value=["0"]), patch(
-        "ray.experimental.sandbox._internal.cdi.get_spec", return_value=None
+        "ray.util.sandbox._internal.cdi.get_spec", return_value=None
     ):
         with pytest.raises(SandboxCreationError, match="CDI"):
             backend.create_sandbox(_gpu_sandbox_config())
@@ -831,7 +831,7 @@ def _owned_busybox_tar(tar_path: str) -> None:
     import tarfile
     import tempfile
 
-    from ray.experimental.sandbox._internal.image_utils import _extract_image_layers
+    from ray.util.sandbox._internal.image_utils import _extract_image_layers
 
     # Flatten busybox into a plain directory to re-pack it.
     work = tempfile.mkdtemp(prefix="owned-busybox-")
@@ -880,7 +880,7 @@ def test_erofs_baked_ownership_and_chown(tmp_path):
     """The image's owners survive without any host id mapping, root traverses
     another user's 0700 directory, a named user reads only its own files,
     setuid works, and chown to arbitrary uids succeeds."""
-    from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
+    from ray.util.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
 
     tar_path = str(tmp_path / "owned-busybox.tar")
     _owned_busybox_tar(tar_path)
@@ -937,7 +937,7 @@ def _bare_busybox_tar(tar_path: str) -> None:
     import tarfile
     import tempfile
 
-    from ray.experimental.sandbox._internal.image_utils import _extract_image_layers
+    from ray.util.sandbox._internal.image_utils import _extract_image_layers
 
     work = tempfile.mkdtemp(prefix="bare-busybox-")
     try:
@@ -1709,7 +1709,7 @@ def test_create_sandbox_requires_netns_binaries(monkeypatch, binary):
             raise AssertionError(f"image pull must not run when {binary} is missing")
 
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.shutil.which",
+        "ray.util.sandbox.backend.gvisor.shutil.which",
         lambda name: None if name == binary else f"/usr/bin/{name}",
     )
     backend = GVisorSandboxBackend(image_manager=_NoPullImageManager())
@@ -1722,9 +1722,7 @@ def test_terminate_tree_kills_only_a_launch_process_that_hangs(monkeypatch):
     """The launch process shares its owner's process group, so teardown never
     signals a group. It reaps a launch process that exits on its own, and
     SIGKILLs only one that hangs."""
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor._TREE_EXIT_GRACE_SECONDS", 0.2
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor._TREE_EXIT_GRACE_SECONDS", 0.2)
     exits = subprocess.Popen(["true"])
     hangs = subprocess.Popen(["sleep", "60"])
     signaled_groups = []
@@ -1876,7 +1874,7 @@ def test_create_sandbox_requires_nft_for_public(monkeypatch):
             raise AssertionError("image pull must not run when nft is missing")
 
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.shutil.which",
+        "ray.util.sandbox.backend.gvisor.shutil.which",
         lambda name: None if name == "nft" else f"/usr/bin/{name}",
     )
     backend = GVisorSandboxBackend(image_manager=_NoPullImageManager())
@@ -1911,10 +1909,10 @@ def test_create_public_sandbox_installs_the_default_allowlist(tmp_path, monkeypa
     the public internet behind the guard; if the guard can't be read, the
     sandbox doesn't start."""
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor._RAY_SANDBOX_DIR", str(tmp_path)
+        "ray.util.sandbox.backend.gvisor._RAY_SANDBOX_DIR", str(tmp_path)
     )
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.shutil.which",
+        "ray.util.sandbox.backend.gvisor.shutil.which",
         lambda name: f"/usr/bin/{name}",
     )
 
@@ -1929,9 +1927,7 @@ def test_create_public_sandbox_installs_the_default_allowlist(tmp_path, monkeypa
         rulesets.append((root_dir / "egress.nft").read_text())
         raise _Started(args)
 
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.Popen", fake_popen
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.Popen", fake_popen)
     backend = GVisorSandboxBackend(image_manager=_StubImageManager())
     with pytest.raises(SandboxCreationError) as err:
         backend.create_sandbox(_public_config())
@@ -2026,9 +2022,7 @@ def test_set_egress_allowlist_reinstalls_ruleset_in_the_namespace(
         calls.append((args, list(pass_fds), _fd_namespace_ids(pass_fds)))
         return _Completed(0)
 
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run", fake_run
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.run", fake_run)
     backend.set_egress_allowlist("sb-1", ["52.0.0.1"])
     ((args, (user_fd, net_fd), passed_ns),) = calls
     assert args == [
@@ -2055,7 +2049,7 @@ def test_set_egress_allowlist_reinstalls_ruleset_in_the_namespace(
     assert backend._sandbox_metadata["sb-1"]["egress_allowlist"] == ["52.0.0.1/32"]
 
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run",
+        "ray.util.sandbox.backend.gvisor.subprocess.run",
         lambda args, **kwargs: _Completed(1, b"Error: Protocol not supported"),
     )
     with pytest.raises(SandboxError, match="Protocol not supported"):
@@ -2079,7 +2073,7 @@ def test_set_egress_allowlist_refuses_a_reused_holder_pid(tmp_path, monkeypatch)
     rules = Path(_write_egress_ruleset(str(tmp_path), cfg.cidr_allowlist, cfg.dns))
     before = rules.read_text()
     monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run",
+        "ray.util.sandbox.backend.gvisor.subprocess.run",
         lambda *args, **kwargs: pytest.fail("nft ran outside the sandbox"),
     )
     backend = GVisorSandboxBackend(image_manager=object())
@@ -2156,9 +2150,7 @@ def test_set_egress_allowlist_skips_the_workers_own_user_namespace(
         calls.append(args)
         return _Completed()
 
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run", fake_run
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.run", fake_run)
     backend.set_egress_allowlist("sb-1", ["52.0.0.1"])
     ((args),) = calls
     assert not any(a.startswith("--user=") for a in args)
@@ -2203,9 +2195,7 @@ def test_set_egress_allowlist_serializes_concurrent_updates(tmp_path, monkeypatc
             inside[0] -= 1
         return _Completed()
 
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run", slow_nft
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.run", slow_nft)
     threads = [
         threading.Thread(target=backend.set_egress_allowlist, args=("sb-1", [cidr]))
         for cidr in ("52.0.0.1", "52.0.0.2", "52.0.0.3")
@@ -2277,9 +2267,7 @@ def test_unreachable_resolver_probes_inside_the_sandbox(tmp_path, monkeypatch):
             raise result
         return result
 
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.backend.gvisor.subprocess.run", fake_run
-    )
+    monkeypatch.setattr("ray.util.sandbox.backend.gvisor.subprocess.run", fake_run)
     results.append(
         subprocess.CompletedProcess(
             [], _RESOLVER_UNREACHABLE, "10.16.0.10\tOperation not permitted\n", ""
@@ -3079,8 +3067,8 @@ def test_reclaim_runs_in_the_background(monkeypatch):
 # Creates a sandbox, prints what the test needs to find it, and waits.
 _OWNER = r"""
 import json, signal, sys, time
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.config import GVisorSandboxConfig
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.config import GVisorSandboxConfig
 
 backend = GVisorSandboxBackend()
 sandbox_id = backend.create_sandbox(

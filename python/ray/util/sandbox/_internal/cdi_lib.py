@@ -26,7 +26,7 @@ implementation. None exists, so it hand-rolls the subset it needs
 instead.
 
 Callers shouldn't call into this module directly. Instead, they make
-calls to `ray.experimental.sandbox._internal.cdi.get_spec`, passing it
+calls to `ray.util.sandbox._internal.cdi.get_spec`, passing it
 a resource type (e.g. "GPU"). This resource type then gets resolved by
 Ray to the right accelerator manager (e.g. `NvidiaGPUAcceleratorManager`),
 whose `generate_cdi_spec` gets passed in as the callback this module
@@ -78,7 +78,7 @@ class CDISpec:
     ) -> Optional["CDISpec"]:
         """Generate a CDI spec of the given kind via `generate_fn`. The
         full policy any vendor-specific "get my CDI spec" function (e.g.
-        `ray.experimental.sandbox._internal.cdi.get_spec`) needs,
+        `ray.util.sandbox._internal.cdi.get_spec`) needs,
         parameterized so it doesn't have to be reimplemented per vendor.
 
         Never caches: calls `generate_fn` fresh every time, and never

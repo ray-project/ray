@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
-from ray.experimental.sandbox.config import SandboxConfig
 from ray.util.annotations import PublicAPI
+from ray.util.sandbox.config import SandboxConfig
 
 
 @PublicAPI(stability="alpha")
@@ -35,7 +35,7 @@ def refuse_unsafe_checkpoint_dir(path: str) -> str:
     Raises:
         SandboxError: ``path`` is one of the refused directories.
     """
-    from ray.experimental.sandbox.exceptions import SandboxError
+    from ray.util.sandbox.exceptions import SandboxError
 
     real = os.path.realpath(path)
     refused = {
@@ -88,7 +88,7 @@ class BaseSandboxBackend(ABC):
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
-            from ray.experimental.sandbox.image_manager import ImageManager
+            from ray.util.sandbox.image_manager import ImageManager
 
             image_manager = ImageManager()
         self._image_manager = image_manager
@@ -301,8 +301,8 @@ class BaseSandboxBackend(ABC):
             cpu: CPU limit to enforce. Zero means no limit.
             memory: Memory limit to enforce, such as "512Mi". Zero means none.
         """
-        from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
-        from ray.experimental.sandbox.config import parse_memory_bytes
+        from ray.util.sandbox._internal.cgroup import SandboxCgroupManager
+        from ray.util.sandbox.config import parse_memory_bytes
 
         config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
         memory_bytes = parse_memory_bytes(config.memory) or 0
@@ -315,10 +315,10 @@ class BaseSandboxBackend(ABC):
         Args:
             checkpoint_path: Path of the checkpoint, as ``checkpoint`` returned.
         """
-        from ray.experimental.sandbox.backend.checkpoint_utils import (
+        from ray.util.sandbox.backend.checkpoint_utils import (
             load_checkpoint_manifest,
         )
-        from ray.experimental.sandbox.exceptions import SandboxError
+        from ray.util.sandbox.exceptions import SandboxError
 
         path = refuse_unsafe_checkpoint_dir(str(checkpoint_path))
         manifest, _ = load_checkpoint_manifest(path)

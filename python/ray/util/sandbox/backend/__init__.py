@@ -1,9 +1,9 @@
-from ray.experimental.sandbox.backend.base import (
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
 
 __all__ = [
     "BaseSandboxBackend",

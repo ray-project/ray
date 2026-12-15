@@ -7,20 +7,20 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ray.experimental.sandbox._internal import cdi_lib, overlayfs
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal import cdi_lib, overlayfs
+from ray.util.sandbox._internal.image_utils import (
     DEFAULT_IMAGES_DIR,
     ROOTFS_IMAGE,
 )
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxCreationError
-from ray.experimental.sandbox.image_manager import (
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.config import SandboxConfig
+from ray.util.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.image_manager import (
     BaseImageManager,
     ImageManager,
     get_default_oci_spec,
 )
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.runtime import SandboxRuntime
 
 
 @pytest.fixture(autouse=True)
@@ -77,7 +77,7 @@ def test_image_manager_pull_and_paths(tmp_path):
 def test_release_finds_the_pin_after_its_archive_is_deleted(tmp_path, monkeypatch):
     """A relative archive path names the same cache entry once the archive is
     gone, so the sandbox's release still drops its pin."""
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         evict_least_recently_used_images,
     )
 
@@ -213,7 +213,7 @@ def _prepare_gpu_bundle(tmp_path, cdi_spec, **kwargs):
         tar.addfile(ti, io.BytesIO(b"data"))
 
     with patch(
-        "ray.experimental.sandbox._internal.cdi.get_spec",
+        "ray.util.sandbox._internal.cdi.get_spec",
         return_value=cdi_spec,
     ):
         return mgr.prepare_oci_bundle(
@@ -685,7 +685,7 @@ def test_registry_mirror_rewrites_docker_hub_only(monkeypatch):
     """RAY_SANDBOX_REGISTRY_MIRROR reroutes Docker Hub pulls (with an
     optional repository prefix, as ECR pull-through caches require) and
     leaves every other registry untouched."""
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         apply_registry_mirror,
     )
 
@@ -714,7 +714,7 @@ def test_registry_mirror_rewrites_docker_hub_only(monkeypatch):
 
     # An explicit scheme is honored (plain-HTTP in-cluster proxies) and
     # flows through URL construction; https is stripped to the default.
-    from ray.experimental.sandbox._internal.image_utils import registry_base_url
+    from ray.util.sandbox._internal.image_utils import registry_base_url
 
     monkeypatch.setenv("RAY_SANDBOX_REGISTRY_MIRROR", "http://mirror.local:5000")
     registry, _ = apply_registry_mirror("registry-1.docker.io", "library/python")
@@ -736,7 +736,7 @@ def test_extract_tar_layer_preserves_mtimes(tmp_path):
     import os
     import tarfile
 
-    from ray.experimental.sandbox._internal.image_utils import extract_tar_layer
+    from ray.util.sandbox._internal.image_utils import extract_tar_layer
 
     archived_mtime = 1_600_000_000  # 2020-09-13, clearly not "now"
     buf = io.BytesIO()
@@ -765,7 +765,7 @@ def test_image_cache_eviction(tmp_path):
     import os
     import time
 
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         _mark_image_in_use,
         evict_least_recently_used_images,
     )
@@ -812,7 +812,7 @@ def test_image_cache_eviction_keeps_a_free_space_floor(tmp_path, monkeypatch):
     oldest first, and never takes an image in use."""
     import time
 
-    from ray.experimental.sandbox._internal import image_utils
+    from ray.util.sandbox._internal import image_utils
 
     images = []
     for i, age in enumerate((5000, 4000, 3000, 2000, 1000)):
@@ -972,7 +972,7 @@ def test_oci_spec_docker_parity_hosts_and_tmp(tmp_path):
 
 
 def test_prepare_oci_bundle_writes_hosts_file(tmp_path, monkeypatch):
-    import ray.experimental.sandbox.image_manager as image_manager_mod
+    import ray.util.sandbox.image_manager as image_manager_mod
 
     # The default spec shells out to runsc; substitute a static one so this
     # runs on hosts without gVisor.
@@ -1002,7 +1002,7 @@ def test_extract_tar_layer_applies_directory_modes(tmp_path):
     import stat
     import tarfile
 
-    from ray.experimental.sandbox._internal.image_utils import extract_tar_layer
+    from ray.util.sandbox._internal.image_utils import extract_tar_layer
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -1027,7 +1027,7 @@ def test_extract_tar_layer_defers_restrictive_directory_modes(tmp_path):
     import stat
     import tarfile
 
-    from ray.experimental.sandbox._internal.image_utils import extract_tar_layer
+    from ray.util.sandbox._internal.image_utils import extract_tar_layer
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -1060,7 +1060,7 @@ def test_read_only_directory_stays_writable_until_the_last_layer(tmp_path):
     import stat
     import tarfile
 
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         apply_dir_attrs,
         extract_tar_layer,
     )

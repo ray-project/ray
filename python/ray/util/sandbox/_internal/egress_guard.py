@@ -15,7 +15,7 @@ import os
 import socket
 from typing import Iterable, List, Tuple
 
-from ray.experimental.sandbox.config import EGRESS_ALWAYS_DENIED, EGRESS_DENY_ENV_VAR
+from ray.util.sandbox.config import EGRESS_ALWAYS_DENIED, EGRESS_DENY_ENV_VAR
 
 
 def _host_networks(host: str) -> List[str]:

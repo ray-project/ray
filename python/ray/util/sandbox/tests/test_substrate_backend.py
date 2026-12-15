@@ -14,22 +14,22 @@ from types import SimpleNamespace
 
 import pytest
 
-from ray.experimental.sandbox.backend import registry, substrate as sb
-from ray.experimental.sandbox.backend.base import SandboxStatus
-from ray.experimental.sandbox.backend.checkpoint_utils import (
+from ray.util.sandbox.backend import registry, substrate as sb
+from ray.util.sandbox.backend.base import SandboxStatus
+from ray.util.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     load_checkpoint_manifest,
 )
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.runtime import SandboxRuntime
-from ray.experimental.sandbox.tests import substrate_fake as fake_mod
+from ray.util.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.tests import substrate_fake as fake_mod
 
-FACTORY = "ray.experimental.sandbox.tests.substrate_fake:fake_client_factory"
+FACTORY = "ray.util.sandbox.tests.substrate_fake:fake_client_factory"
 IMAGE = "example.com/repo/img@sha256:" + "ab" * 32
 READ_ONE_CMD = 'n=$(wc -c < /etc/passwd) && test "$n" -gt 0 && echo "$n"'
 # Options that create and restore can't honor.
@@ -186,12 +186,12 @@ def test_gvisor_default_does_not_import_the_sdk_or_backend():
     code = (
         "import sys, os\n"
         "os.environ.pop('RAY_SANDBOX_BACKEND', None)\n"
-        "import ray.experimental.sandbox\n"
-        "from ray.experimental.sandbox.runtime import SandboxRuntime\n"
-        "from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend\n"
+        "import ray.util.sandbox\n"
+        "from ray.util.sandbox.runtime import SandboxRuntime\n"
+        "from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend\n"
         "assert isinstance(SandboxRuntime().backend, GVisorSandboxBackend)\n"
         "bad = [m for m in sys.modules if m.startswith('ate_env_rl')\n"
-        "       or m == 'ray.experimental.sandbox.backend.substrate']\n"
+        "       or m == 'ray.util.sandbox.backend.substrate']\n"
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
@@ -237,7 +237,7 @@ def test_unsupported_options_fail_closed(fake, option):
 
 
 def test_docker_default_capabilities_count_as_unset(fake):
-    from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
+    from ray.util.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
 
     rt = SandboxRuntime()
     caps = list(reversed(DOCKER_DEFAULT_CAPABILITIES))
@@ -249,7 +249,7 @@ def test_docker_default_capabilities_count_as_unset(fake):
 def test_sandbox_host_creates_on_substrate(fake):
     import asyncio
 
-    host_mod = pytest.importorskip("ray.experimental.sandbox.http.host")
+    host_mod = pytest.importorskip("ray.util.sandbox.http.host")
     host = host_mod.SandboxHost(
         sandbox_id="sb-substrate0001",
         spec={
@@ -556,7 +556,7 @@ def test_aborted_until_the_deadline_is_a_clear_error(fake, tmp_path, monkeypatch
 
 _CHILD = """
 import os, sys, time
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.runtime import SandboxRuntime
 rt = SandboxRuntime()
 ready, go = sys.argv[2], sys.argv[3]
 open(ready, "w").close()
@@ -878,7 +878,7 @@ def test_checkpoint_after_delete_tolerates_the_lock_file(fake, tmp_path):
 
 def test_sandbox_actor_checkpoint_and_top_level_restore(fake, tmp_path):
     import ray
-    import ray.experimental.sandbox as sandbox
+    import ray.util.sandbox as sandbox
 
     ray.init(num_cpus=4, include_dashboard=False)
     try:
@@ -1052,7 +1052,7 @@ def test_unwoken_checkpoint_without_a_golden_snapshot(
 
 
 def test_top_level_restore_accepts_a_handle_string(fake, monkeypatch):
-    import ray.experimental.sandbox as sandbox
+    import ray.util.sandbox as sandbox
 
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE, cpu=2.0, memory="1Gi")
@@ -1091,7 +1091,7 @@ def test_missing_file_is_not_a_missing_sandbox(fake):
 
 
 def test_workdir_parity(fake):
-    from ray.experimental.sandbox.exceptions import SandboxExecError
+    from ray.util.sandbox.exceptions import SandboxExecError
 
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE, workdir="/tmp/wd")  # missing: made on first use
@@ -1117,7 +1117,7 @@ def test_workdir_parity(fake):
 
 
 def test_restore_validates_like_create(fake, tmp_path):
-    from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
+    from ray.util.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
 
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path, leave_running=True)
@@ -1165,7 +1165,7 @@ def test_failed_checkpoint_write_rolls_back(fake, tmp_path, monkeypatch, leave_r
 
 
 def test_exec_streams_raw_bytes_and_runs_lists_verbatim(fake):
-    from ray.experimental.sandbox.exceptions import SandboxExecError
+    from ray.util.sandbox.exceptions import SandboxExecError
 
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE)
@@ -1210,7 +1210,7 @@ SERVER = textwrap.dedent('''
 server = subprocess.Popen([sys.executable, "-c", SERVER], stdout=subprocess.PIPE)
 try:
     port = int(server.stdout.readline())
-    from ray.experimental.sandbox.backend import substrate as sb
+    from ray.util.sandbox.backend import substrate as sb
     settings = sb.SubstrateSettings(endpoint=f"127.0.0.1:{port}")
     backend = sb.SubstrateSandboxBackend(settings=settings)
     info = lambda: backend._run(backend.client.server_info())  # noqa: E731

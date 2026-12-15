@@ -18,8 +18,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.config import SandboxConfig, parse_memory_bytes
+from ray.util.sandbox.exceptions import (
     SandboxError,
 )
 

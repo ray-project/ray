@@ -30,22 +30,22 @@ from typing import (
 )
 
 import ray
-from ray.experimental.sandbox._internal import cdi, egress_guard, overlayfs
-from ray.experimental.sandbox._internal.cgroup import (
+from ray.util.sandbox._internal import cdi, egress_guard, overlayfs
+from ray.util.sandbox._internal.cgroup import (
     SandboxCgroup,
     SandboxCgroupManager,
     wrap_command,
 )
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal.image_utils import (
     ROOTFS_IMAGE,
     erofs_superblock_fingerprint,
 )
-from ray.experimental.sandbox.backend.base import (
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.checkpoint_utils import (
+from ray.util.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     StagedCheckpoint,
     build_restored_config,
@@ -54,7 +54,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     get_current_node_id,
     load_checkpoint_manifest,
 )
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     DEFAULT_PUBLIC_DNS,
     INTERNET,
@@ -67,14 +67,14 @@ from ray.experimental.sandbox.config import (
     parse_memory_bytes,
     pop_removed_readonly,
 )
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.image_manager import BaseImageManager
+from ray.util.sandbox.image_manager import BaseImageManager
 
 logger = logging.getLogger(__name__)
 

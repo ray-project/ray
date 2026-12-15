@@ -12,14 +12,14 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 
-from ray.experimental.sandbox.exceptions import SandboxExecError
-from ray.experimental.sandbox.http.app import (
+from ray.util.sandbox.exceptions import SandboxExecError
+from ray.util.sandbox.http.app import (
     RayActorHandleResolver,
     build_app,
     create_app,
 )
-from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-from ray.experimental.sandbox.http.tests.conftest import (
+from ray.util.sandbox.http.schemas import SandboxAPISettings
+from ray.util.sandbox.http.tests.conftest import (
     FakeExecResult,
     FakeResolver,
     FakeSandboxRuntime,
@@ -1035,8 +1035,8 @@ def test_package_and_resolver_import_without_fastapi() -> None:
     import subprocess
 
     code = (
-        "import sys; import ray.experimental.sandbox.http; "
-        "import ray.experimental.sandbox.http.resolver; "
+        "import sys; import ray.util.sandbox.http; "
+        "import ray.util.sandbox.http.resolver; "
         "assert 'fastapi' not in sys.modules, 'fastapi was imported'"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True)

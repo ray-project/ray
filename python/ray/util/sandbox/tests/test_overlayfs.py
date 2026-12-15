@@ -9,12 +9,12 @@ from unittest import mock
 
 import pytest
 
-from ray.experimental.sandbox._internal import overlayfs
-from ray.experimental.sandbox._internal.overlayfs import (
+from ray.util.sandbox._internal import overlayfs
+from ray.util.sandbox._internal.overlayfs import (
     ImageMountMode,
     UserNamespaceType,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 # A worker's subordinate uid and gid ranges, and the maps they give it as
 # uid 1000 and gid 1000.
@@ -553,7 +553,7 @@ def test_is_host_userns_in_a_new_user_namespace(tmp_path):
     to the worker, or every id mapped to itself for a worker running as
     root."""
     check = (
-        "from ray.experimental.sandbox._internal import overlayfs; "
+        "from ray.util.sandbox._internal import overlayfs; "
         "print(overlayfs._is_host_userns())"
     )
     overlay = overlayfs.RootfsOverlay(

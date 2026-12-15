@@ -18,17 +18,18 @@ from pydantic import (
     model_validator,
 )
 
+from ray.util.annotations import PublicAPI
+
 # Re-exported so the wire contract documents its default in one place; the
 # canonical definition (and rationale) lives in the core sandbox config.
 # The API defaults to Docker's set so images behave the way they do under
 # Docker; the sets are written exactly, so ``capabilities: []`` runs the
 # sandbox with no capabilities at all.
-from ray.experimental.sandbox.config import (  # noqa: E402
+from ray.util.sandbox.config import (  # noqa: E402
     DOCKER_DEFAULT_CAPABILITIES,
     VALID_NETWORK_MODES,
     normalize_cidr_allowlist,
 )
-from ray.util.annotations import PublicAPI
 
 SandboxStatusName = Literal[
     "pending", "pulling", "starting", "running", "error", "terminated"

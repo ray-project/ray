@@ -4,8 +4,8 @@ any vendor whose accelerator manager supports CDI.
 
 from typing import Optional
 
-from ray.experimental.sandbox._internal import cdi_lib
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox._internal import cdi_lib
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 
 def get_spec(resource_name: str) -> Optional[cdi_lib.CDISpec]:

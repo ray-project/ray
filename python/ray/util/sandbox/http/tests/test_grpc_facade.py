@@ -20,22 +20,22 @@ import pytest
 from google.protobuf import empty_pb2
 from grpc import StatusCode
 
-from ray.experimental.sandbox.http import grpc_facade
-from ray.experimental.sandbox.http._proto import (
+from ray.util.sandbox.http import grpc_facade
+from ray.util.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
     sandbox_exec_pb2 as sr_pb2,
 )
-from ray.experimental.sandbox.http._proto.sandbox_control_pb2_grpc import (
+from ray.util.sandbox.http._proto.sandbox_control_pb2_grpc import (
     ModalClientStub,
 )
-from ray.experimental.sandbox.http._proto.sandbox_exec_pb2_grpc import (
+from ray.util.sandbox.http._proto.sandbox_exec_pb2_grpc import (
     TaskCommandRouterStub,
 )
-from ray.experimental.sandbox.http.grpc_facade import (
+from ray.util.sandbox.http.grpc_facade import (
     _FS_TOOLS_PATH,
     RaySandboxFacade,
 )
-from ray.experimental.sandbox.http.tests.conftest import (
+from ray.util.sandbox.http.tests.conftest import (
     FakeExecResult,
     FakeResolver,
     FakeSandboxRuntime,
@@ -988,7 +988,7 @@ def test_facade_imports_without_fastapi() -> None:
     import subprocess
 
     code = (
-        "import sys; import ray.experimental.sandbox.http.grpc_facade; "
+        "import sys; import ray.util.sandbox.http.grpc_facade; "
         "assert 'fastapi' not in sys.modules, 'fastapi was imported'"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True)
@@ -997,7 +997,7 @@ def test_facade_imports_without_fastapi() -> None:
 
 def test_write_file_stdin_is_capped() -> None:
     """A WriteFile larger than max_file_bytes is refused, not buffered."""
-    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+    from ray.util.sandbox.http.schemas import SandboxAPISettings
 
     port = next(_next_port)
 

@@ -20,8 +20,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ray.experimental.sandbox._internal import image_utils, layer_cache
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal import image_utils, layer_cache
+from ray.util.sandbox._internal.image_utils import (
     ROOTFS_IMAGE,
     _owner_filter,
     expected_extract_marker,
@@ -33,7 +33,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     pull_and_extract_container_image,
     sanitize_image_name,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -351,7 +351,7 @@ def _write_sample_tar(path):
 
 def test_pull_pins_image_until_release(tmp_path, monkeypatch):
     """A pull with an instance id survives eviction until the id is released."""
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         _release_image_use,
         evict_least_recently_used_images,
     )
@@ -383,7 +383,7 @@ def test_pull_pins_image_until_release(tmp_path, monkeypatch):
 def test_image_cache_min_free_bytes_default_and_env(tmp_path, monkeypatch):
     import shutil
 
-    from ray.experimental.sandbox._internal.image_utils import (
+    from ray.util.sandbox._internal.image_utils import (
         image_cache_min_free_bytes,
     )
 
@@ -398,9 +398,7 @@ def test_image_cache_min_free_bytes_default_and_env(tmp_path, monkeypatch):
     assert image_cache_min_free_bytes(str(tmp_path)) == 0
 
     monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "5G")
-    with patch(
-        "ray.experimental.sandbox._internal.image_utils.logger.warning"
-    ) as warning:
+    with patch("ray.util.sandbox._internal.image_utils.logger.warning") as warning:
         assert image_cache_min_free_bytes(str(tmp_path)) == tenth
     warning.assert_called_once_with(
         "Ignoring %s=%r: expected an integer number of bytes.",
@@ -551,7 +549,7 @@ def test_repull_crash_keeps_the_new_image(tmp_path, monkeypatch):
 def test_image_cache_max_bytes_default_and_env(tmp_path, monkeypatch):
     import shutil
 
-    from ray.experimental.sandbox._internal.image_utils import image_cache_max_bytes
+    from ray.util.sandbox._internal.image_utils import image_cache_max_bytes
 
     monkeypatch.delenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", raising=False)
     half_disk = shutil.disk_usage(str(tmp_path)).total // 2
@@ -564,9 +562,7 @@ def test_image_cache_max_bytes_default_and_env(tmp_path, monkeypatch):
     assert image_cache_max_bytes(str(tmp_path)) == 0
 
     monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", "10G")
-    with patch(
-        "ray.experimental.sandbox._internal.image_utils.logger.warning"
-    ) as warning:
+    with patch("ray.util.sandbox._internal.image_utils.logger.warning") as warning:
         assert image_cache_max_bytes(str(tmp_path)) == half_disk
     warning.assert_called_once_with(
         "Ignoring %s=%r: expected an integer number of bytes.",
@@ -1732,7 +1728,7 @@ def test_old_format_cache_repulls_once(tmp_path):
 
 @pytest.mark.parametrize("old_format", [False, True])
 def test_repull_rejects_images_in_use(tmp_path, monkeypatch, old_format: bool) -> None:
-    from ray.experimental.sandbox._internal.image_utils import _release_image_use
+    from ray.util.sandbox._internal.image_utils import _release_image_use
 
     local_tar = tmp_path / "sample.tar"
     _write_sample_tar(local_tar)

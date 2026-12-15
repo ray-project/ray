@@ -27,8 +27,8 @@ from typing import BinaryIO, Dict, Iterable, List, Optional, Tuple, Union
 import requests
 import requests.adapters
 
-from ray.experimental.sandbox._internal.docker_config import registry_credentials
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal.docker_config import registry_credentials
+from ray.util.sandbox._internal.image_utils import (
     _USER_AGENT,
     _download_blobs,
     apply_registry_mirror,
@@ -37,7 +37,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     parse_image_ref,
     registry_base_url,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
+from ray.util.sandbox.exceptions import SandboxCreationError, SandboxError
 
 logger = logging.getLogger(__name__)
 

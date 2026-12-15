@@ -2,7 +2,7 @@
 
 Deploy on a Ray cluster whose worker nodes have gVisor's ``runsc`` on PATH:
 
-    serve run ray.experimental.sandbox.http.app:build_app
+    serve run ray.util.sandbox.http.app:build_app
 
 or as an Anyscale service (see ``doc/source/core/sandboxes.md``). Bearer
 auth is enforced when the environment variable named by
@@ -28,9 +28,10 @@ from typing import Any, Awaitable, Dict, List, Optional
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from ray.experimental.sandbox.config import DEFAULT_PUBLIC_ALLOWLIST
-from ray.experimental.sandbox.http.host import HostSettings, SandboxSpec
-from ray.experimental.sandbox.http.resolver import (
+from ray.util.annotations import PublicAPI
+from ray.util.sandbox.config import DEFAULT_PUBLIC_ALLOWLIST
+from ray.util.sandbox.http.host import HostSettings, SandboxSpec
+from ray.util.sandbox.http.resolver import (
     RayActorHandleResolver,
     _is_actor_gone,
     _is_actor_unavailable,
@@ -38,7 +39,7 @@ from ray.experimental.sandbox.http.resolver import (
     _new_random_sandbox_id,
     _sandbox_name_for_token,
 )
-from ray.experimental.sandbox.http.schemas import (
+from ray.util.sandbox.http.schemas import (
     CreateSandboxRequest,
     ExecInfo,
     ExecStarted,
@@ -48,7 +49,6 @@ from ray.experimental.sandbox.http.schemas import (
     StartExecRequest,
     _require_token_env,
 )
-from ray.util.annotations import PublicAPI
 
 logger = logging.getLogger(__name__)
 
@@ -581,7 +581,7 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     Usable directly with ``serve run`` (builder args become
     :class:`SandboxAPISettings` fields)::
 
-        serve run ray.experimental.sandbox.http.app:build_app
+        serve run ray.util.sandbox.http.app:build_app
 
     or from an Anyscale service config via ``import_path``. Set the API token
     (``token_env_var``, default ``RAY_SANDBOX_API_TOKEN``) where the

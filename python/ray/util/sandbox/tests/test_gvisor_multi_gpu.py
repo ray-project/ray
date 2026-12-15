@@ -3,8 +3,8 @@ import sys
 import pytest
 
 import ray
-from ray.experimental.sandbox import Sandbox, create
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox import Sandbox, create
+from ray.util.sandbox.runtime import SandboxRuntime
 
 # Real-multi-GPU-hardware sandbox tests, needing 4 GPUs and nvidia-ctk on
 # PATH. Tagged "multi_gpu" and built as their own bazel target (see

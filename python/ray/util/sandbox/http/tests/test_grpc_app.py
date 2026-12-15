@@ -26,13 +26,13 @@ from unittest import mock
 import grpc
 import pytest
 
-from ray.experimental.sandbox.http import grpc_app, grpc_facade
-from ray.experimental.sandbox.http._proto import (
+from ray.util.sandbox.http import grpc_app, grpc_facade
+from ray.util.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
     sandbox_exec_pb2 as sr_pb2,
 )
-from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-from ray.experimental.sandbox.http.tests.conftest import (
+from ray.util.sandbox.http.schemas import SandboxAPISettings
+from ray.util.sandbox.http.tests.conftest import (
     FakeResolver,
     LoopbackResolver,
 )
@@ -230,7 +230,7 @@ def serve_facade() -> Iterator[Tuple[str, int]]:
             grpc_options=gRPCOptions(
                 port=grpc_port,
                 grpc_servicer_functions=[
-                    "ray.experimental.sandbox.http.grpc_facade.add_servicers_to_server"
+                    "ray.util.sandbox.http.grpc_facade.add_servicers_to_server"
                 ],
             ),
             http_options={"host": "127.0.0.1", "port": http_port},

@@ -46,8 +46,8 @@ import tempfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from ray.experimental.sandbox._internal import image_utils
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox._internal import image_utils
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
 

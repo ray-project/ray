@@ -1,12 +1,12 @@
 from typing import Dict, List, Optional, Union
 
 import ray
-from ray.experimental.sandbox.backend.base import (
+from ray.util.sandbox.backend.base import (
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.config import SandboxConfig, pop_removed_readonly
+from ray.util.sandbox.runtime import SandboxRuntime
 
 
 @ray.remote
@@ -30,7 +30,7 @@ class Sandbox:
         rootless: If True, run gVisor in rootless mode. None (default) means
             True on create, and on restore keeps the checkpoint's.
         network: Network mode ("none", "public", "host", "sandbox"); see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`. "public"
+            :class:`~ray.util.sandbox.config.SandboxConfig`. "public"
             is the recommended internet-access mode.
         dns: Optional nameserver IPs for the generated /etc/resolv.conf
             (public resolvers by default for "public").
@@ -40,14 +40,14 @@ class Sandbox:
             addresses left out as a best effort, and a denylist keeps
             instance metadata and the Kubernetes API service closed whatever
             the list says; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            :class:`~ray.util.sandbox.config.SandboxConfig`.
         capabilities: Linux capabilities, written exactly (None keeps the
             runtime default; ``[]`` means none); see
             ``DOCKER_DEFAULT_CAPABILITIES``.
         disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
             past it fail with ENOSPC. None (default) or zero means no cap, and
             on restore None keeps the checkpoint's; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            :class:`~ray.util.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
         remote: If True, allow restore from a remote/shared checkpoint path across VM nodes.
         **kwargs: Additional parameters passed to runtime. The removed

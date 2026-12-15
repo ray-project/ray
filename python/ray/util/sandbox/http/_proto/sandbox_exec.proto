@@ -6,7 +6,7 @@
 
 syntax = "proto3";
 
-import "ray/experimental/sandbox/http/_proto/sandbox_control.proto";
+import "ray/util/sandbox/http/_proto/sandbox_control.proto";
 
 package ray_sandbox_facade.modal.task_command_router;
 

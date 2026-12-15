@@ -22,7 +22,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 # The key the Docker CLI files Docker Hub's credentials under.
 _DOCKER_HUB_KEY = "https://index.docker.io/v1/"

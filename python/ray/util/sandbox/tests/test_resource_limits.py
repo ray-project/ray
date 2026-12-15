@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.runtime import SandboxRuntime
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux" or not os.environ.get("RAY_SANDBOX_CGROUP_PATH"),
@@ -158,7 +158,7 @@ def test_fractional_cpu_quota_is_exact():
 _OWNER = """
 import os, signal, sys
 from pathlib import Path
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.runtime import SandboxRuntime
 runtime = SandboxRuntime()
 sid = runtime.create(os.environ.get('RAY_SANDBOX_TEST_IMAGE', 'python:3.12-slim'),
                      cpu=1, memory='512Mi', timeout_seconds=300,

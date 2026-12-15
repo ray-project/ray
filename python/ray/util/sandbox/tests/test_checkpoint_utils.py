@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ray.experimental.sandbox.backend.checkpoint_utils import (
+from ray.util.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     StagedCheckpoint,
     build_restored_config,
@@ -15,8 +15,8 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     create_manifest,
     load_checkpoint_manifest,
 )
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
+from ray.util.sandbox.config import SandboxConfig
+from ray.util.sandbox.exceptions import SandboxError
 
 
 class TestCheckpointUtils(unittest.TestCase):

@@ -21,12 +21,12 @@ Requires ``ray[serve]``.
 
 from typing import Any, Callable, Dict, Optional
 
-from ray.experimental.sandbox.http.grpc_facade import RaySandboxFacade
-from ray.experimental.sandbox.http.schemas import (
+from ray.util.annotations import PublicAPI
+from ray.util.sandbox.http.grpc_facade import RaySandboxFacade
+from ray.util.sandbox.http.schemas import (
     SandboxAPISettings,
     _require_token_env,
 )
-from ray.util.annotations import PublicAPI
 
 _DEPLOYMENT_NAME = "RaySandboxGrpcFacade"
 # Long polls (SandboxWait, TaskExecWait) and output streams each hold a slot
@@ -82,7 +82,7 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     """Ray Serve application builder for the gRPC facade.
 
     Use it as the ``import_path`` of an application whose Serve config also
-    lists ``ray.experimental.sandbox.http.grpc_facade.add_servicers_to_server``
+    lists ``ray.util.sandbox.http.grpc_facade.add_servicers_to_server``
     in ``grpc_options.grpc_servicer_functions``.
 
     The facade requires the API token from the environment variable named

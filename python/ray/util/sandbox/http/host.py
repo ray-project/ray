@@ -6,8 +6,8 @@ API's registry: any Serve replica resolves a sandbox with ``ray.get_actor``
 and the service keeps no state of its own, so replicas can restart or scale
 without losing sandboxes.
 
-``SandboxHost`` composes :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`
-rather than the ``ray.experimental.sandbox.Sandbox`` actor because the API
+``SandboxHost`` composes :class:`~ray.util.sandbox.runtime.SandboxRuntime`
+rather than the ``ray.util.sandbox.Sandbox`` actor because the API
 needs behavior the upstream actor does not provide:
 
 * **Boot in the background** — the upstream actor pulls the image and boots
@@ -48,16 +48,16 @@ from typing import (
     Union,
 )
 
-from ray.experimental.sandbox.config import (
+from ray.util.annotations import DeveloperAPI
+from ray.util.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     normalize_cidr_allowlist,
 )
-from ray.experimental.sandbox.exceptions import SandboxError, SandboxTimeoutError
-from ray.experimental.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
-from ray.util.annotations import DeveloperAPI
+from ray.util.sandbox.exceptions import SandboxError, SandboxTimeoutError
+from ray.util.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
 
 if TYPE_CHECKING:
-    from ray.experimental.sandbox.runtime import SandboxRuntime
+    from ray.util.sandbox.runtime import SandboxRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -280,7 +280,7 @@ class SandboxHost:
         try:
             factory = self._runtime_factory
             if factory is None:
-                from ray.experimental.sandbox.runtime import SandboxRuntime
+                from ray.util.sandbox.runtime import SandboxRuntime
 
                 factory = SandboxRuntime
             self._runtime = factory()

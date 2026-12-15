@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from ray.experimental.sandbox._internal import image_push
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal import image_push
+from ray.util.sandbox._internal.image_utils import (
     extract_tar_layer,
     image_cache_name,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
+from ray.util.sandbox.exceptions import SandboxCreationError, SandboxError
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -122,7 +122,7 @@ def test_build_layers_leaves_out_the_sandbox_mount_points(tmp_path):
 def test_push_image_mounts_or_uploads_base_and_preserves_config(
     tmp_path, monkeypatch, mount, cached, media_type
 ):
-    from ray.experimental.sandbox._internal import layer_cache
+    from ray.util.sandbox._internal import layer_cache
 
     base_data = b"base layer"
     base_digest = _digest(base_data)

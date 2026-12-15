@@ -3,8 +3,8 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox._internal import egress_guard
-from ray.experimental.sandbox.config import EGRESS_ALWAYS_DENIED
+from ray.util.sandbox._internal import egress_guard
+from ray.util.sandbox.config import EGRESS_ALWAYS_DENIED
 
 
 def test_always_denied_adds_the_kubernetes_api_and_operator_networks(monkeypatch):

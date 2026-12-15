@@ -47,7 +47,7 @@ def api_base_url():
     os.environ["RAY_SANDBOX_API_TOKEN"] = _TOKEN
 
     import ray
-    from ray.experimental.sandbox.http.app import build_app
+    from ray.util.sandbox.http.app import build_app
 
     ray.init()
     serve.run(build_app({}), name="sandbox-api-integration")

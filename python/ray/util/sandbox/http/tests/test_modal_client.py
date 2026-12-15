@@ -18,8 +18,8 @@ from typing import Any, Iterator, Tuple
 import grpc
 import pytest
 
-from ray.experimental.sandbox.http import grpc_facade
-from ray.experimental.sandbox.http.tests.conftest import (
+from ray.util.sandbox.http import grpc_facade
+from ray.util.sandbox.http.tests.conftest import (
     FakeExecResult,
     FakeResolver,
     FakeSandboxRuntime,

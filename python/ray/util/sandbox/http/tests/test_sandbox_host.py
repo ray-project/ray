@@ -7,15 +7,15 @@ import time
 
 import pytest
 
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
-from ray.experimental.sandbox.http.tests.conftest import (
+from ray.util.sandbox.http.host import SandboxHost
+from ray.util.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
+from ray.util.sandbox.http.tests.conftest import (
     FakeExecResult,
     FakeSandboxRuntime,
 )

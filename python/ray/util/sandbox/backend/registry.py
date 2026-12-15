@@ -15,8 +15,8 @@ RAY_SANDBOX_BACKEND_ENV = "RAY_SANDBOX_BACKEND"
 DEFAULT_BACKEND = "gvisor"
 # Imported only when selected: substrate needs the optional ate-env-rl SDK.
 BUILTIN_BACKENDS = {
-    "gvisor": "ray.experimental.sandbox.backend.gvisor:GVisorSandboxBackend",
-    "substrate": "ray.experimental.sandbox.backend.substrate:SubstrateSandboxBackend",
+    "gvisor": "ray.util.sandbox.backend.gvisor:GVisorSandboxBackend",
+    "substrate": "ray.util.sandbox.backend.substrate:SubstrateSandboxBackend",
 }
 
 
@@ -69,6 +69,6 @@ def checkpoint_handle_info(checkpoint: str) -> Optional[Dict[str, Any]]:
     if not sep or scheme.lower() != "substrate":
         return None
     # The module imports without the SDK.
-    from ray.experimental.sandbox.backend.substrate import handle_info
+    from ray.util.sandbox.backend.substrate import handle_info
 
     return handle_info(str(checkpoint))

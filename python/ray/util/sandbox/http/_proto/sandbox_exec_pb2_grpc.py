@@ -2,7 +2,7 @@
 """Client and server classes corresponding to protobuf-defined services."""
 import grpc
 
-from ray.experimental.sandbox.http._proto import sandbox_exec_pb2 as ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2
+from ray.util.sandbox.http._proto import sandbox_exec_pb2 as ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2
 
 
 class TaskCommandRouterStub(object):
@@ -16,43 +16,43 @@ class TaskCommandRouterStub(object):
         """
         self.TaskExecStart = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecStart',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.FromString,
                 )
         self.TaskExecStdioRead = channel.unary_stream(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecStdioRead',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.FromString,
                 )
         self.TaskExecStdinWrite = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.FromString,
                 )
         self.TaskExecStdinWriteStream = channel.stream_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecStdinWriteStream',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.FromString,
                 )
         self.TaskExecStdinStatus = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.FromString,
                 )
         self.TaskExecPoll = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecPoll',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.FromString,
                 )
         self.TaskExecWait = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskExecWait',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.FromString,
                 )
         self.TaskSetNetworkAccess = channel.unary_unary(
                 '/modal.task_command_router.TaskCommandRouter/TaskSetNetworkAccess',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.FromString,
                 )
 
 
@@ -112,43 +112,43 @@ def add_TaskCommandRouterServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'TaskExecStart': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskExecStart,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.SerializeToString,
             ),
             'TaskExecStdioRead': grpc.unary_stream_rpc_method_handler(
                     servicer.TaskExecStdioRead,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.SerializeToString,
             ),
             'TaskExecStdinWrite': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskExecStdinWrite,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.SerializeToString,
             ),
             'TaskExecStdinWriteStream': grpc.stream_unary_rpc_method_handler(
                     servicer.TaskExecStdinWriteStream,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.SerializeToString,
             ),
             'TaskExecStdinStatus': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskExecStdinStatus,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.SerializeToString,
             ),
             'TaskExecPoll': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskExecPoll,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.SerializeToString,
             ),
             'TaskExecWait': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskExecWait,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.SerializeToString,
             ),
             'TaskSetNetworkAccess': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskSetNetworkAccess,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -172,8 +172,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecStart',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStartResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -189,8 +189,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_stream(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecStdioRead',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdioReadResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -206,8 +206,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecStdinWrite',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -223,8 +223,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.stream_unary(request_iterator, target, '/modal.task_command_router.TaskCommandRouter/TaskExecStdinWriteStream',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinWriteStreamResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -240,8 +240,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecStdinStatus',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecStdinStatusResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -257,8 +257,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecPoll',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecPollResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -274,8 +274,8 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskExecWait',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskExecWaitResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -291,7 +291,7 @@ class TaskCommandRouter(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.task_command_router.TaskCommandRouter/TaskSetNetworkAccess',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__exec__pb2.TaskSetNetworkAccessResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)

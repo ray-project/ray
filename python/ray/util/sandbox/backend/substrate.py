@@ -8,7 +8,7 @@ It needs the ``ate-env-rl`` Python package, which Ray does not install::
     pip install ate-env-rl
 
 The SDK is imported only when the backend first talks to ate-env-api, so
-importing ``ray.experimental.sandbox`` and the default gVisor backend never
+importing ``ray.util.sandbox`` and the default gVisor backend never
 import it. Configuration, supported options, and the checkpoint and restore
 semantics are documented in ``doc/source/core/sandboxes.md``, section "Agent
 Substrate backend".
@@ -44,22 +44,22 @@ import weakref
 from types import SimpleNamespace
 from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, Tuple, Union
 
-from ray.experimental.sandbox.backend.base import (
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
     refuse_unsafe_checkpoint_dir,
 )
-from ray.experimental.sandbox.backend.checkpoint_utils import (
+from ray.util.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     create_manifest,
 )
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.config import (
     DOCKER_DEFAULT_CAPABILITIES,
     SandboxConfig,
     parse_memory_bytes,
 )
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
@@ -423,7 +423,7 @@ async def _pause(seconds: float) -> None:
 
 async def _make_client(settings: SubstrateSettings) -> Any:
     if settings.client_factory:
-        from ray.experimental.sandbox.backend.registry import load_import_path
+        from ray.util.sandbox.backend.registry import load_import_path
 
         return load_import_path(settings.client_factory)(settings)
     try:

@@ -18,12 +18,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from ray.experimental.sandbox._internal.image_utils import image_cache_name
-from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
-from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.util.annotations import RayDeprecationWarning
+from ray.util.sandbox._internal.image_utils import image_cache_name
+from ray.util.sandbox.backend.base import ExecResult, SandboxStatus
+from ray.util.sandbox.config import SandboxConfig
+from ray.util.sandbox.exceptions import SandboxError
+from ray.util.sandbox.runtime import SandboxRuntime
 
 
 class _FakeImageManager:
@@ -203,8 +203,8 @@ def test_restore_handles_the_removed_readonly_option():
 
 
 def _fake_running_backend(tmp_path):
-    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-    from ray.experimental.sandbox.config import SandboxConfig
+    from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.util.sandbox.config import SandboxConfig
 
     backend = GVisorSandboxBackend(image_manager=_FakeImageManager())
     backend._sandbox_metadata["sandbox"] = {
@@ -301,8 +301,8 @@ def test_gvisor_write_file_fallback_and_append(
 
 
 def _fake_running_backend(tmp_path):
-    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-    from ray.experimental.sandbox.config import SandboxConfig
+    from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.util.sandbox.config import SandboxConfig
 
     backend = GVisorSandboxBackend(image_manager=_FakeImageManager())
     backend._sandbox_metadata["sandbox"] = {
@@ -475,9 +475,9 @@ def test_checkpoint_and_restore_forward_to_backend():
 
 def test_gvisor_backend_pause_resume_lifecycle(tmp_path, monkeypatch):
     """Test GVisorSandboxBackend pause/resume handling, state transitions, and error paths."""
-    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-    from ray.experimental.sandbox.config import SandboxConfig
-    from ray.experimental.sandbox.exceptions import SandboxError
+    from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.util.sandbox.config import SandboxConfig
+    from ray.util.sandbox.exceptions import SandboxError
 
     backend = GVisorSandboxBackend(image_manager=_FakeImageManager())
     config = SandboxConfig(image="fake:latest")

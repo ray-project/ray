@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox._internal import cdi, cdi_lib
+from ray.util.sandbox._internal import cdi, cdi_lib
 
 
 class _FakeManager:

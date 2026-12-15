@@ -5,9 +5,9 @@ import sys
 import pytest
 
 import ray
-from ray.experimental.sandbox import Sandbox, create
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.config import GVisorSandboxConfig
+from ray.util.sandbox import Sandbox, create
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.config import GVisorSandboxConfig
 
 # Real-GPU-hardware sandbox tests, needing a GPU and nvidia-ctk on PATH.
 # Tagged "gpu" and built as their own bazel target (see BUILD.bazel). Only

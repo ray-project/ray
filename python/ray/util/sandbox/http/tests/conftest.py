@@ -18,11 +18,11 @@ from typing import Any, Dict, List, Optional, Union
 
 import pytest
 
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxExecError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.http.host import SandboxHost
+from ray.util.sandbox.http.host import SandboxHost
 
 
 def _sandbox_test_enabled() -> bool:
@@ -48,7 +48,7 @@ class FakeExecResult:
 
 
 class FakeSandboxRuntime:
-    """Scriptable stand-in for ``ray.experimental.sandbox.SandboxRuntime``."""
+    """Scriptable stand-in for ``ray.util.sandbox.SandboxRuntime``."""
 
     def __init__(self) -> None:
         self.instance_id = "ray-sandbox-fake0001"

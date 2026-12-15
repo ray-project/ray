@@ -252,7 +252,7 @@ class NvidiaGPUAcceleratorManager(AcceleratorManager):
         rather than getting stuck failing for the rest of the process.
 
         Consumers (e.g. Ray Sandboxes, via
-        `ray.experimental.sandbox._internal.cdi`) merge the spec's
+        `ray.util.sandbox._internal.cdi`) merge the spec's
         per-device containerEdits into a container's OCI runtime spec
         themselves; this only produces the parsed spec.
 

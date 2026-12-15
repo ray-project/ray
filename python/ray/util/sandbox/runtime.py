@@ -5,23 +5,23 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, Optional, Union
 
-from ray.experimental.sandbox._internal import image_push
-from ray.experimental.sandbox.backend.base import (
+from ray.util.annotations import PublicAPI
+from ray.util.sandbox._internal import image_push
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.registry import (
+from ray.util.sandbox.backend.registry import (
     BUILTIN_BACKENDS,
     resolve_backend_factory,
 )
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.config import (
     SandboxConfig,
     pop_removed_readonly,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
-from ray.experimental.sandbox.image_manager import ImageManager
-from ray.util.annotations import PublicAPI
+from ray.util.sandbox.exceptions import SandboxCreationError, SandboxError
+from ray.util.sandbox.image_manager import ImageManager
 
 
 def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
@@ -51,7 +51,7 @@ class SandboxRuntime:
 
         Args:
             backend: A backend instance, or the name of one (see
-                ``ray.experimental.sandbox.backend.registry``). None reads
+                ``ray.util.sandbox.backend.registry``). None reads
                 the ``RAY_SANDBOX_BACKEND`` environment variable and
                 defaults to gVisor.
         """
@@ -158,7 +158,7 @@ class SandboxRuntime:
             timeout_seconds: Timeout in seconds for sandbox creation.
             rootless: If True, run gVisor in rootless mode.
             network: Network mode ("none", "public", "host", "sandbox");
-                see :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+                see :class:`~ray.util.sandbox.config.SandboxConfig`.
                 "public" is the recommended internet-access mode.
             dns: Optional nameserver IPs for the generated /etc/resolv.conf
                 (public resolvers by default for "public").
@@ -168,20 +168,20 @@ class SandboxRuntime:
                 with internal addresses left out as a best effort, and a
                 denylist keeps instance metadata and the Kubernetes API
                 service closed whatever the list says; see
-                :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+                :class:`~ray.util.sandbox.config.SandboxConfig`.
                 Change it later with :meth:`set_egress_allowlist`.
             capabilities: Linux capabilities, written exactly (None keeps
                 the runtime default; ``[]`` means none). Use
                 ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
             gpu_ids: GPU device ids/UUIDs to expose via CDI; see
-                :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+                :class:`~ray.util.sandbox.config.SandboxConfig`.
             _oci_spec_transform_fn: PRIVATE — development/testing only. Called with the fully-built OCI
                 spec dict before it is written; may mutate in place or return a new dict. Must be
                 cloudpickle-serializable. No stability guarantees. Accepts a transform function.
             _ignore_cgroups: PRIVATE — testing only. If True, passes --ignore-cgroups to runsc.
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
-                :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+                :class:`~ray.util.sandbox.config.SandboxConfig`.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a

@@ -22,7 +22,7 @@ facade on a network address would also serve the code running inside them.
 
 ``RaySandboxFacade`` is a standard ``grpc`` servicer of both services, so
 it runs on the facade's own ``grpc.aio`` server (``python -m
-ray.experimental.sandbox.http.grpc_facade``, which needs only
+ray.util.sandbox.http.grpc_facade``, which needs only
 ``ray[default]``) or as a Ray Serve gRPC deployment (``grpc_app``).
 """
 
@@ -55,29 +55,29 @@ from typing import (
 import grpc
 from grpc import StatusCode
 
-from ray.experimental.sandbox.config import INTERNET, normalize_cidr_allowlist
-from ray.experimental.sandbox.http._proto import (
+from ray.util.annotations import DeveloperAPI, PublicAPI
+from ray.util.sandbox.config import INTERNET, normalize_cidr_allowlist
+from ray.util.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
     sandbox_exec_pb2 as sr_pb2,
 )
-from ray.experimental.sandbox.http._proto.sandbox_control_pb2_grpc import (
+from ray.util.sandbox.http._proto.sandbox_control_pb2_grpc import (
     ModalClientServicer,
     add_ModalClientServicer_to_server,
 )
-from ray.experimental.sandbox.http._proto.sandbox_exec_pb2_grpc import (
+from ray.util.sandbox.http._proto.sandbox_exec_pb2_grpc import (
     TaskCommandRouterServicer,
     add_TaskCommandRouterServicer_to_server,
 )
-from ray.experimental.sandbox.http.host import HostSettings, SandboxSpec
-from ray.experimental.sandbox.http.resolver import (
+from ray.util.sandbox.http.host import HostSettings, SandboxSpec
+from ray.util.sandbox.http.resolver import (
     SANDBOX_ID_PREFIX,
     RayActorHandleResolver,
     _is_actor_gone,
     _is_actor_unavailable,
     _is_unschedulable,
 )
-from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-from ray.util.annotations import DeveloperAPI, PublicAPI
+from ray.util.sandbox.http.schemas import SandboxAPISettings
 
 logger = logging.getLogger(__name__)
 

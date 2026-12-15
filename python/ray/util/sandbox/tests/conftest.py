@@ -47,7 +47,7 @@ def fake_mkfs_erofs(tmp_path, monkeypatch):
     ``mkfs.args`` next to the script; ``-V`` only prints a version. Yields
     the directory holding both.
     """
-    from ray.experimental.sandbox._internal.image_utils import mkfs_erofs_path
+    from ray.util.sandbox._internal.image_utils import mkfs_erofs_path
 
     bin_dir = tmp_path / "fake-mkfs-bin"
     bin_dir.mkdir()
@@ -118,9 +118,9 @@ def _public_netns_supported() -> bool:
     real path exercises that nested open. runsc and slirp4netns must already be
     on PATH.
     """
-    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-    from ray.experimental.sandbox.config import GVisorSandboxConfig
-    from ray.experimental.sandbox.exceptions import SandboxError
+    from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.util.sandbox.config import GVisorSandboxConfig
+    from ray.util.sandbox.exceptions import SandboxError
 
     backend = GVisorSandboxBackend()
     try:
@@ -168,7 +168,7 @@ def sandbox_log(caplog):
     on the root logger, which the ``ray`` logger doesn't propagate to, unless
     something already added caplog's handler to a logger the records pass
     through."""
-    logger = logging.getLogger("ray.experimental.sandbox")
+    logger = logging.getLogger("ray.util.sandbox")
     node = logger
     while node is not None:
         if caplog.handler in node.handlers:
@@ -188,7 +188,7 @@ def sandbox_log(caplog):
 def _clear_overlayfs_detect_caches():
     """Each test decides an overlayfs sandbox's user namespace, image mount
     mode and subordinate ids afresh, so its stubs take effect."""
-    from ray.experimental.sandbox._internal import overlayfs
+    from ray.util.sandbox._internal import overlayfs
 
     caches = (
         overlayfs.UserNamespaceType.detect,
@@ -208,8 +208,8 @@ def ensure_overlayfs_mount(ensure_runsc):
     ``overlayfs.UserNamespaceType.detect`` and
     ``overlayfs.ImageMountMode.detect``). Requested rather than autouse, so
     only the overlayfs tests skip when the host can't."""
-    from ray.experimental.sandbox._internal import overlayfs
-    from ray.experimental.sandbox.exceptions import SandboxCreationError
+    from ray.util.sandbox._internal import overlayfs
+    from ray.util.sandbox.exceptions import SandboxCreationError
 
     try:
         overlayfs.ImageMountMode.detect(overlayfs.UserNamespaceType.detect())
@@ -223,7 +223,7 @@ def _skip_unless_runsc_runs_in_private_userns(tmp_path):
     namespace only maps the worker's own ids, so a runsc the worker reaches
     only through a group, or through a directory owned by an unmapped user,
     can't start inside it."""
-    from ray.experimental.sandbox._internal import overlayfs
+    from ray.util.sandbox._internal import overlayfs
 
     runsc = shutil.which("runsc") or "runsc"
     id_maps = overlayfs.IdMaps.detect()
@@ -261,7 +261,7 @@ def _skip_unless_runsc_runs_in_private_userns(tmp_path):
 def overlay_mount(request, monkeypatch, tmp_path, ensure_overlayfs_mount):
     """Runs a test through each way of mounting an overlayfs sandbox's rootfs
     this worker supports, as a (user namespace, image mount) pair."""
-    from ray.experimental.sandbox._internal import overlayfs
+    from ray.util.sandbox._internal import overlayfs
 
     userns = overlayfs.UserNamespaceType[request.param[0]]
     image_mount_mode = overlayfs.ImageMountMode[request.param[1]]

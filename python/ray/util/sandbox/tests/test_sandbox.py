@@ -5,9 +5,9 @@ from unittest.mock import patch
 import pytest
 
 import ray
-from ray.experimental.sandbox import Sandbox
-from ray.experimental.sandbox.backend.base import SandboxStatus
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox import Sandbox
+from ray.util.sandbox.backend.base import SandboxStatus
+from ray.util.sandbox.runtime import SandboxRuntime
 
 _CGROUP_PROVISIONED = bool(os.environ.get("RAY_SANDBOX_CGROUP_PATH"))
 

@@ -1,20 +1,21 @@
 from typing import Dict, List, Optional, Union
 
 from ray.actor import ActorHandle
-from ray.experimental.sandbox.backend.base import (
+from ray.util.annotations import PublicAPI
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     ExecutionResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.checkpoint_utils import (
+from ray.util.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     get_current_node_id,
     load_checkpoint_manifest,
 )
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.backend.registry import checkpoint_handle_info
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.backend.registry import checkpoint_handle_info
+from ray.util.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_ALLOWLIST,
     DEFAULT_PUBLIC_DNS,
@@ -22,21 +23,20 @@ from ray.experimental.sandbox.config import (
     parse_memory_bytes,
     pop_removed_readonly,
 )
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.image_manager import (
+from ray.util.sandbox.image_manager import (
     BaseImageManager,
     ImageManager,
     get_default_oci_spec,
 )
-from ray.experimental.sandbox.runtime import SandboxRuntime
-from ray.experimental.sandbox.sandbox import Sandbox
-from ray.util.annotations import PublicAPI
+from ray.util.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.sandbox import Sandbox
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
@@ -61,10 +61,10 @@ def create(
 ) -> ActorHandle:
     """Create a remote sandbox environment managed by a Ray actor.
 
-    Spawns a :class:`~ray.experimental.sandbox.Sandbox` actor on the Ray cluster to manage
+    Spawns a :class:`~ray.util.sandbox.Sandbox` actor on the Ray cluster to manage
     the sandbox lifecycle and returns an :class:`~ray.actor.ActorHandle`. For low-level local
     sandbox management on the current node (e.g., inside custom worker actors), use
-    :class:`~ray.experimental.sandbox.runtime.SandboxRuntime` instead.
+    :class:`~ray.util.sandbox.runtime.SandboxRuntime` instead.
 
     The sandbox writes to a private copy-on-write overlay over its image.
     Sandboxes that share an image don't see each other's writes, the cached
@@ -82,7 +82,7 @@ def create(
         timeout_seconds: Timeout in seconds for sandbox creation.
         rootless: If True, run gVisor in rootless mode.
         network: Network mode ("none", "public", "host", "sandbox"); see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`. "public"
+            :class:`~ray.util.sandbox.config.SandboxConfig`. "public"
             is the recommended internet-access mode.
         dns: Optional nameserver IPs for the generated /etc/resolv.conf
             (public resolvers by default for "public").
@@ -92,14 +92,14 @@ def create(
             addresses left out as a best effort, and a denylist keeps
             instance metadata and the Kubernetes API service closed whatever
             the list says; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            :class:`~ray.util.sandbox.config.SandboxConfig`.
         capabilities: Linux capabilities, written exactly (None keeps the
             runtime default; ``[]`` means none). Use
             ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
         resources: Custom logical resource requirements.
         disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
             past it fail with ENOSPC. Zero (default) means no cap; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            :class:`~ray.util.sandbox.config.SandboxConfig`.
         num_gpus: Number of GPUs to schedule the sandbox actor with. The
             sandbox gets every GPU Ray assigns the actor, exposed through CDI.
             This is the only way to give a sandbox created here GPUs.
@@ -193,7 +193,7 @@ def restore(
 
     Args:
         checkpoint_path: Path to the checkpoint bundle directory, or a
-            :class:`~ray.experimental.sandbox.backend.checkpoint_utils.CheckpointPath`
+            :class:`~ray.util.sandbox.backend.checkpoint_utils.CheckpointPath`
             instance returned by ``Sandbox.checkpoint()`` or
             ``SandboxRuntime.checkpoint()``. When this process can't read
             the manifest, the actor reserves the CheckpointPath's cpu and

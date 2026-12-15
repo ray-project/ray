@@ -11,9 +11,9 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
-from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.util.annotations import PublicAPI
+from ray.util.sandbox.http.host import SandboxHost
+from ray.util.sandbox.http.schemas import SandboxAPISettings
 
 logger = logging.getLogger(__name__)
 

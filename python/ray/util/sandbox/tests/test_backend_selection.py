@@ -5,15 +5,15 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox.backend import registry
-from ray.experimental.sandbox.backend.base import (
+from ray.util.sandbox.backend import registry
+from ray.util.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.exceptions import SandboxCreationError, SandboxError
+from ray.util.sandbox.runtime import SandboxRuntime
 
 
 class FakeBackend(BaseSandboxBackend):

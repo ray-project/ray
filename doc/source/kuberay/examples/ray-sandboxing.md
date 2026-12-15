@@ -13,7 +13,7 @@ This guide covers how to deploy and orchestrate Ray Sandboxes using Ray and Kube
 Ray Sandboxes run untrusted, model-generated code safely inside lightweight, kernel-isolated environments, for reinforcement learning (RL) rollout workers and autonomous large language model (LLM) agents. Ray runs [gVisor](https://gvisor.dev/docs/) (`runsc`) directly inside Ray worker Pods, which delivers sub-100 ms startup latencies and dense bin packing of hundreds of concurrent sandboxes per node without the multi-second overhead of provisioning separate Kubernetes Pods.
 
 :::{warning}
-Ray Sandboxes (`ray.experimental.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change or disappear in any release before it graduates to stable.
+Ray Sandboxes (`ray.util.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change or disappear in any release before it graduates to stable.
 :::
 
 ---
@@ -23,7 +23,7 @@ Ray Sandboxes (`ray.experimental.sandbox`) is an {ref}`alpha <api-stability-alph
 * `kubectl` installed and configured with access to your Kubernetes cluster.
 * `gcloud` CLI installed and authenticated to your Google Cloud project.
 * [Helm](https://helm.sh/) v3 installed.
-* Ray 2.58.0 or newer with the `ray.experimental.sandbox` package.
+* Ray 2.58.0 or newer with the `ray.util.sandbox` package.
 
 ---
 
@@ -63,7 +63,7 @@ Below is the script used for the RayJob:
 
 ```python
 import ray
-from ray.experimental import sandbox
+from ray.util import sandbox
 
 ray.init()
 

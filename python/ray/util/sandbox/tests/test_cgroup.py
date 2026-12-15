@@ -13,11 +13,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from ray.experimental.sandbox._internal import cgroup, cgroup_launcher
-from ray.experimental.sandbox.backend import gvisor
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox._internal import cgroup, cgroup_launcher
+from ray.util.sandbox.backend import gvisor
+from ray.util.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.util.sandbox.config import SandboxConfig
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxTimeoutError,
 )
@@ -542,8 +542,8 @@ def test_actor_honors_explicit_zero_cpu_limit(monkeypatch):
     from types import SimpleNamespace
 
     import ray
-    from ray.experimental.sandbox.sandbox import Sandbox
-    from ray.experimental.sandbox.tests.test_sandbox_runtime import _fake_runtime
+    from ray.util.sandbox.sandbox import Sandbox
+    from ray.util.sandbox.tests.test_sandbox_runtime import _fake_runtime
 
     runtime = _fake_runtime()
     monkeypatch.setattr(
@@ -551,9 +551,7 @@ def test_actor_honors_explicit_zero_cpu_limit(monkeypatch):
         "get_runtime_context",
         lambda: SimpleNamespace(get_assigned_resources=lambda: {"CPU": 2}),
     )
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.sandbox.SandboxRuntime", lambda: runtime
-    )
+    monkeypatch.setattr("ray.util.sandbox.sandbox.SandboxRuntime", lambda: runtime)
     actor = Sandbox.__ray_metadata__.modified_class(image="fake:latest", cpu=0)
     assert runtime._backend.configs[0].cpu == 0
     actor.delete()

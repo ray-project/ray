@@ -1,1 +1,1 @@
-# Tests for ray.experimental.sandbox
+# Tests for ray.util.sandbox

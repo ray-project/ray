@@ -1,7 +1,7 @@
 # Vendored gRPC wire contract
 
 This directory holds the wire contract the Ray Sandbox gRPC facade
-(`ray/experimental/sandbox/http/grpc_facade.py`) implements, so the facade
+(`ray/util/sandbox/http/grpc_facade.py`) implements, so the facade
 builds and tests without any third-party client SDK installed.
 
 - `sandbox_control.proto`, `sandbox_exec.proto`: hand-authored, minimal
@@ -35,11 +35,11 @@ stubs without a minimum `grpcio` version check.
 pip install "grpcio-tools==1.62.3"
 cd python
 python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. \
-  ray/experimental/sandbox/http/_proto/sandbox_control.proto \
-  ray/experimental/sandbox/http/_proto/sandbox_exec.proto
+  ray/util/sandbox/http/_proto/sandbox_control.proto \
+  ray/util/sandbox/http/_proto/sandbox_exec.proto
 # Use the external service names and method paths: strip the package
 # prefix from them.
 sed -i.bak "s#'\(/*\)ray_sandbox_facade\.#'\1#g" \
-  ray/experimental/sandbox/http/_proto/*_pb2_grpc.py
-rm ray/experimental/sandbox/http/_proto/*_pb2_grpc.py.bak
+  ray/util/sandbox/http/_proto/*_pb2_grpc.py
+rm ray/util/sandbox/http/_proto/*_pb2_grpc.py.bak
 ```

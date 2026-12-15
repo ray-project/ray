@@ -22,17 +22,17 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from ray.experimental.sandbox._internal.docker_config import (
+from ray.util.sandbox._internal.docker_config import (
     RegistryCredentials,
     registry_credentials,
 )
-from ray.experimental.sandbox._internal.image_utils import (
+from ray.util.sandbox._internal.image_utils import (
     ROOTFS_IMAGE,
     _describe_pull_error,
     get_registry_auth_headers,
     pull_and_extract_container_image,
 )
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 _USER = "AWS"
 _PASSWORD = "registry-s3cret"

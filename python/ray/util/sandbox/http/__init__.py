@@ -1,6 +1,6 @@
 """HTTP API service for Ray Sandbox.
 
-This subpackage exposes ``ray.experimental.sandbox`` over a versioned REST
+This subpackage exposes ``ray.util.sandbox`` over a versioned REST
 API (``/api/v1``) served by Ray Serve, so sandboxes can be managed from
 outside the Ray cluster with nothing but an HTTP client and a bearer token.
 
@@ -8,7 +8,7 @@ The REST app (``build_app``, ``create_app``) requires the Serve extra
 (``pip install "ray[serve]"``). The package itself imports without FastAPI,
 so its other submodules need only ``ray[default]``: the gRPC facade
 (``grpc_facade``) runs with that alone, and serving it with Ray Serve
-(``grpc_app``) needs the Serve extra. The base ``ray.experimental.sandbox``
+(``grpc_app``) needs the Serve extra. The base ``ray.util.sandbox``
 package never imports this one.
 """
 

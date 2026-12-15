@@ -24,8 +24,8 @@ from collections import deque
 from functools import lru_cache
 from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Set, Tuple, Union
 
-from ray.experimental.sandbox._internal import docker_config, layer_cache
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox._internal import docker_config, layer_cache
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
 

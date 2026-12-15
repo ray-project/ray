@@ -297,12 +297,12 @@ python/ray/runtime_env/
 @ core_python runtime_env_container
 ;
 
-python/ray/experimental/sandbox/
+python/ray/util/sandbox/
 @ core_python sandbox_tests
 ;
 
-# NVIDIA CDI spec generation backing ray.experimental.sandbox's GPU
-# support. These files live outside python/ray/experimental/sandbox/, so
+# NVIDIA CDI spec generation backing ray.util.sandbox's GPU
+# support. These files live outside python/ray/util/sandbox/, so
 # the sandbox rule above doesn't reach them, and the broad python/ rule
 # below doesn't emit sandbox_tests. A change to the NVIDIA spec
 # generator would otherwise get no sandbox coverage.

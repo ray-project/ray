@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox._internal import cdi_lib
+from ray.util.sandbox._internal import cdi_lib
 
 _KIND = "nvidia.com/gpu"
 
@@ -64,7 +64,7 @@ def sample_cdi_spec(tmp_path):
 def test_cdi_spec_generate_is_vendor_agnostic():
     """CDISpec.generate isn't NVIDIA-specific. A hypothetical non-NVIDIA
     vendor module calls it the same way
-    ray.experimental.sandbox._internal.cdi.get_spec does, with its own
+    ray.util.sandbox._internal.cdi.get_spec does, with its own
     kind and generate_fn. It never touches disk."""
 
     def fake_generate():

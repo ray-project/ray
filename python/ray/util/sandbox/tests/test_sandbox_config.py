@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox.config import (
+from ray.util.sandbox.config import (
     GVisorSandboxConfig,
     SandboxConfig,
     normalize_cidr_allowlist,
@@ -285,7 +285,7 @@ def test_parse_memory_bytes():
 
 
 def test_default_public_dns_reads_the_node_override(monkeypatch):
-    from ray.experimental.sandbox.config import DEFAULT_PUBLIC_DNS, default_public_dns
+    from ray.util.sandbox.config import DEFAULT_PUBLIC_DNS, default_public_dns
 
     monkeypatch.delenv("RAY_SANDBOX_DEFAULT_DNS", raising=False)
     assert default_public_dns() == DEFAULT_PUBLIC_DNS

@@ -12,7 +12,7 @@ import time
 import urllib.request
 from typing import BinaryIO, Iterator, Tuple
 
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.util.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
 

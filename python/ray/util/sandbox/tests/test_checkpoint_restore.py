@@ -11,21 +11,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import ray.experimental.sandbox as sandbox_api
-from ray.experimental.sandbox.backend.base import SandboxStatus
-from ray.experimental.sandbox.backend.checkpoint_utils import copy_fs_tree
-from ray.experimental.sandbox.backend.gvisor import (
+import ray.util.sandbox as sandbox_api
+from ray.util.annotations import RayDeprecationWarning
+from ray.util.sandbox.backend.base import SandboxStatus
+from ray.util.sandbox.backend.checkpoint_utils import copy_fs_tree
+from ray.util.sandbox.backend.gvisor import (
     GVisorSandboxBackend,
     _RestoreImage,
 )
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import (
+from ray.util.sandbox.config import SandboxConfig
+from ray.util.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxTimeoutError,
 )
-from ray.experimental.sandbox.runtime import SandboxRuntime
-from ray.util.annotations import RayDeprecationWarning
+from ray.util.sandbox.runtime import SandboxRuntime
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
@@ -443,7 +443,7 @@ class TestCheckpointRestore(unittest.TestCase):
         with (
             stack,
             patch(
-                "ray.experimental.sandbox._internal.overlayfs.needs_rootfs_overlay",
+                "ray.util.sandbox._internal.overlayfs.needs_rootfs_overlay",
                 return_value=True,
             ),
             patch.object(
@@ -617,7 +617,7 @@ class TestCheckpointRestore(unittest.TestCase):
         with (
             stack,
             patch(
-                "ray.experimental.sandbox.backend.checkpoint_utils.copy_fs_tree",
+                "ray.util.sandbox.backend.checkpoint_utils.copy_fs_tree",
                 side_effect=PermissionError("Permission denied"),
             ),
             patch.object(self.backend, "delete_sandbox") as mock_delete,
@@ -1008,9 +1008,9 @@ class TestCheckpointRestore(unittest.TestCase):
         stack, _, mock_popen = self._fake_runsc()
         with (
             stack,
-            patch("ray.experimental.sandbox.backend.gvisor._write_egress_ruleset"),
+            patch("ray.util.sandbox.backend.gvisor._write_egress_ruleset"),
             patch(
-                "ray.experimental.sandbox.backend.gvisor._holder_namespace_ids",
+                "ray.util.sandbox.backend.gvisor._holder_namespace_ids",
                 return_value=None,
             ),
             patch.object(self.backend, "_unreachable_resolver", return_value=None),
@@ -1146,7 +1146,7 @@ class TestCheckpointRestore(unittest.TestCase):
             # Verify root_dir was cleaned up
             called_args = mock_release.call_args[0]
             instance_id = called_args[1]
-            from ray.experimental.sandbox.backend.gvisor import _RAY_SANDBOX_DIR
+            from ray.util.sandbox.backend.gvisor import _RAY_SANDBOX_DIR
 
             root_dir = os.path.join(_RAY_SANDBOX_DIR, instance_id)
             assert not os.path.exists(root_dir)
@@ -1232,7 +1232,7 @@ class TestCheckpointRestore(unittest.TestCase):
 
         # Node mismatch with remote=False should raise SandboxError
         with patch(
-            "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
+            "ray.util.sandbox.backend.gvisor.get_current_node_id",
             return_value="node_B",
         ):
             with pytest.raises(
@@ -1284,7 +1284,7 @@ class TestCheckpointRestore(unittest.TestCase):
             assert "scheduling_strategy" not in call_kwargs
 
     def test_sandbox_actor_forwards_config_on_restore(self):
-        with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
+        with patch("ray.util.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
             mock_rt = mock_rt_cls.return_value
             mock_rt.restore.return_value = "sb-restored-id"
 
@@ -1706,7 +1706,7 @@ class TestCheckpointRestore(unittest.TestCase):
         actor_class = getattr(
             sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
         )
-        with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
+        with patch("ray.util.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
             mock_rt = mock_rt_cls.return_value
             mock_rt.restore.return_value = "sb-restored-id"
             actor_class(restore_from="/test/ckpt", image="other:tag", disk=0)
@@ -1727,7 +1727,7 @@ class TestCheckpointRestore(unittest.TestCase):
             sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
         )
         with (
-            patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls,
+            patch("ray.util.sandbox.sandbox.SandboxRuntime") as mock_rt_cls,
             patch("ray.get_gpu_ids", return_value=[]),
         ):
             mock_rt = mock_rt_cls.return_value

@@ -10,9 +10,9 @@ import sys
 
 import pytest
 
-from ray.experimental.sandbox.http.app import create_app
-from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-from ray.experimental.sandbox.http.tests.conftest import FakeResolver
+from ray.util.sandbox.http.app import create_app
+from ray.util.sandbox.http.schemas import SandboxAPISettings
+from ray.util.sandbox.http.tests.conftest import FakeResolver
 
 EXPECTED_OPERATIONS = {
     ("/api/v1/health", "get"),
@@ -133,7 +133,7 @@ def test_sandbox_status_enum_is_stable() -> None:
 
 
 def test_cidr_allowlist_is_normalized_and_public_only() -> None:
-    from ray.experimental.sandbox.http.schemas import CreateSandboxRequest
+    from ray.util.sandbox.http.schemas import CreateSandboxRequest
 
     request = CreateSandboxRequest(
         image="python:3.12",
@@ -156,8 +156,8 @@ def test_cidr_allowlist_is_normalized_and_public_only() -> None:
 def test_network_modes_track_the_core_config() -> None:
     """Mode validation is delegated to the core config's list, so a new Ray
     mode is accepted here without an API change."""
-    from ray.experimental.sandbox.config import VALID_NETWORK_MODES
-    from ray.experimental.sandbox.http.schemas import CreateSandboxRequest
+    from ray.util.sandbox.config import VALID_NETWORK_MODES
+    from ray.util.sandbox.http.schemas import CreateSandboxRequest
 
     for mode in VALID_NETWORK_MODES:
         request = CreateSandboxRequest(image="python:3.12", network=mode)

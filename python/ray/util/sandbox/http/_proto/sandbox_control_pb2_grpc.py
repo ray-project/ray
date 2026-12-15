@@ -3,7 +3,7 @@
 import grpc
 
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
-from ray.experimental.sandbox.http._proto import sandbox_control_pb2 as ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2
+from ray.util.sandbox.http._proto import sandbox_control_pb2 as ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2
 
 
 class ModalClientStub(object):
@@ -18,72 +18,72 @@ class ModalClientStub(object):
         self.ClientHello = channel.unary_unary(
                 '/modal.client.ModalClient/ClientHello',
                 request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.FromString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.FromString,
                 )
         self.AppGetOrCreate = channel.unary_unary(
                 '/modal.client.ModalClient/AppGetOrCreate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.FromString,
                 )
         self.EnvironmentGetOrCreate = channel.unary_unary(
                 '/modal.client.ModalClient/EnvironmentGetOrCreate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.FromString,
                 )
         self.SecretGetOrCreate = channel.unary_unary(
                 '/modal.client.ModalClient/SecretGetOrCreate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.FromString,
                 )
         self.ImageGetOrCreate = channel.unary_unary(
                 '/modal.client.ModalClient/ImageGetOrCreate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.FromString,
                 )
         self.ImageJoinStreaming = channel.unary_stream(
                 '/modal.client.ModalClient/ImageJoinStreaming',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.FromString,
                 )
         self.SandboxCreate = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxCreate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
                 )
         self.SandboxCreateV2 = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxCreateV2',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
                 )
         self.SandboxGetTaskId = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxGetTaskId',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
                 )
         self.SandboxGetTaskIdV2 = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxGetTaskIdV2',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
                 )
         self.SandboxWait = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxWait',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.FromString,
                 )
         self.SandboxTerminate = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxTerminate',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
                 )
         self.SandboxTerminateV2 = channel.unary_unary(
                 '/modal.client.ModalClient/SandboxTerminateV2',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
                 )
         self.TaskGetCommandRouterAccess = channel.unary_unary(
                 '/modal.client.ModalClient/TaskGetCommandRouterAccess',
-                request_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.SerializeToString,
-                response_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.FromString,
+                request_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.SerializeToString,
+                response_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.FromString,
                 )
 
 
@@ -180,72 +180,72 @@ def add_ModalClientServicer_to_server(servicer, server):
             'ClientHello': grpc.unary_unary_rpc_method_handler(
                     servicer.ClientHello,
                     request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.SerializeToString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.SerializeToString,
             ),
             'AppGetOrCreate': grpc.unary_unary_rpc_method_handler(
                     servicer.AppGetOrCreate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.SerializeToString,
             ),
             'EnvironmentGetOrCreate': grpc.unary_unary_rpc_method_handler(
                     servicer.EnvironmentGetOrCreate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.SerializeToString,
             ),
             'SecretGetOrCreate': grpc.unary_unary_rpc_method_handler(
                     servicer.SecretGetOrCreate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.SerializeToString,
             ),
             'ImageGetOrCreate': grpc.unary_unary_rpc_method_handler(
                     servicer.ImageGetOrCreate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.SerializeToString,
             ),
             'ImageJoinStreaming': grpc.unary_stream_rpc_method_handler(
                     servicer.ImageJoinStreaming,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.SerializeToString,
             ),
             'SandboxCreate': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxCreate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.SerializeToString,
             ),
             'SandboxCreateV2': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxCreateV2,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.SerializeToString,
             ),
             'SandboxGetTaskId': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxGetTaskId,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.SerializeToString,
             ),
             'SandboxGetTaskIdV2': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxGetTaskIdV2,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.SerializeToString,
             ),
             'SandboxWait': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxWait,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.SerializeToString,
             ),
             'SandboxTerminate': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxTerminate,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.SerializeToString,
             ),
             'SandboxTerminateV2': grpc.unary_unary_rpc_method_handler(
                     servicer.SandboxTerminateV2,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.SerializeToString,
             ),
             'TaskGetCommandRouterAccess': grpc.unary_unary_rpc_method_handler(
                     servicer.TaskGetCommandRouterAccess,
-                    request_deserializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.FromString,
-                    response_serializer=ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.SerializeToString,
+                    request_deserializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.FromString,
+                    response_serializer=ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -270,7 +270,7 @@ class ModalClient(object):
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/ClientHello',
             google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ClientHelloResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -286,8 +286,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/AppGetOrCreate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.AppGetOrCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -303,8 +303,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/EnvironmentGetOrCreate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.EnvironmentGetOrCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -320,8 +320,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SecretGetOrCreate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SecretGetOrCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -337,8 +337,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/ImageGetOrCreate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageGetOrCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -354,8 +354,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_stream(request, target, '/modal.client.ModalClient/ImageJoinStreaming',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.ImageJoinStreamingResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -371,8 +371,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxCreate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -388,8 +388,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxCreateV2',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxCreateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -405,8 +405,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxGetTaskId',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -422,8 +422,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxGetTaskIdV2',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxGetTaskIdResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -439,8 +439,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxWait',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxWaitResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -456,8 +456,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxTerminate',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -473,8 +473,8 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/SandboxTerminateV2',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.SandboxTerminateResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
@@ -490,7 +490,7 @@ class ModalClient(object):
             timeout=None,
             metadata=None):
         return grpc.experimental.unary_unary(request, target, '/modal.client.ModalClient/TaskGetCommandRouterAccess',
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.SerializeToString,
-            ray_dot_experimental_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.FromString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessRequest.SerializeToString,
+            ray_dot_util_dot_sandbox_dot_http_dot___proto_dot_sandbox__control__pb2.TaskGetCommandRouterAccessResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
