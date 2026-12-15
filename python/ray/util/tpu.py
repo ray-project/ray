@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import ray
@@ -320,6 +321,102 @@ def _get_pg_bundle_node_ips(
         if node.get("Alive", False)
     }
     return [node_id_to_ip.get(bundles_to_node_id.get(idx)) for idx in bundle_indices]
+
+
+@PublicAPI(stability="alpha")
+@dataclass(frozen=True)
+class TPUHostInfo:
+    """Metadata for a single host in a TPU slice or subslice placement group.
+
+    Hosts returned by :meth:`SlicePlacementGroup.get_hosts` and
+    :meth:`SubslicePlacementGroup.get_hosts` preserve the exact bundle host
+    order of :meth:`SlicePlacementGroup.get_worker_addrs` and
+    :meth:`SubslicePlacementGroup.get_worker_addrs`:
+
+    - Across multiple slices, hosts are ordered slice-major
+      (``slice_index``, then ``rank`` in ``0..hosts_per_slice - 1``).
+    - Within each slice or subslice, hosts preserve placement-group bundle host
+      order (``SubslicePlacementGroup`` bundles are constructed in ascending
+      physical worker order; ``SlicePlacementGroup`` bundles follow
+      ``ray.io/tpu-worker-id`` host slots).
+
+    Args:
+        rank: 0-based host rank within its slice or subslice, matching the
+            ``worker_id`` argument to ``get_jax_env_vars`` and
+            ``get_torchtpu_env_vars`` and the index order of
+            ``get_worker_addrs``.
+        node_id: Ray NodeID where this host's bundle is placed, or None if
+            unplaced or the node is not alive.
+        ip: IP address (``NodeManagerAddress``) of the Ray node, or None if
+            unplaced or the node is not alive.
+        tpu_worker_id: Integer value of the node's ``ray.io/tpu-worker-id``
+            label within the physical parent slice, or None if unavailable.
+            For subslices this can differ from ``rank``; pass ``rank`` (not
+            ``tpu_worker_id``) as ``worker_id``.
+        slice_name: Value of the node's ``ray.io/tpu-slice-name`` label
+            (falling back to the subslice's slice name), or None.
+        bundle_index: First placement group bundle index for this host within
+            its placement group.
+        slice_index: 0-based TPU slice index within a ``SlicePlacementGroup``
+            (always 0 for ``SubslicePlacementGroup``).
+    """
+
+    rank: int
+    node_id: Optional[str]
+    ip: Optional[str]
+    tpu_worker_id: Optional[int]
+    slice_name: Optional[str]
+    bundle_index: int
+    slice_index: int = 0
+
+
+def _resolve_hosts_from_pg(
+    pg: PlacementGroup,
+    bundle_indices: Sequence[int],
+    slice_index: int = 0,
+    fallback_slice_name: Optional[str] = None,
+    nodes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    bundles_to_node_id: Optional[Dict[int, str]] = None,
+) -> List[TPUHostInfo]:
+    """Build TPUHostInfo entries in bundle host order matching get_worker_addrs()."""
+    if bundles_to_node_id is None:
+        bundles_to_node_id = placement_group_table(pg).get("bundles_to_node_id", {})
+    if nodes_by_id is None:
+        nodes_by_id = {
+            node["NodeID"]: node for node in ray.nodes() if node.get("Alive", False)
+        }
+
+    hosts: List[TPUHostInfo] = []
+    for local_idx, bundle_idx in enumerate(bundle_indices):
+        raw_node_id = bundles_to_node_id.get(bundle_idx) or None
+        node = nodes_by_id.get(raw_node_id) if raw_node_id is not None else None
+        node_id = raw_node_id if node is not None else None
+        labels = (node.get("Labels") or {}) if node is not None else {}
+        ip = node.get("NodeManagerAddress") if node is not None else None
+        slice_name = (
+            labels.get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY) or fallback_slice_name
+        )
+        wid_raw = labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
+        tpu_worker_id: Optional[int] = None
+        if wid_raw is not None:
+            try:
+                tpu_worker_id = int(wid_raw)
+            except (TypeError, ValueError):
+                tpu_worker_id = None
+
+        hosts.append(
+            TPUHostInfo(
+                rank=local_idx,
+                node_id=node_id,
+                ip=ip,
+                tpu_worker_id=tpu_worker_id,
+                slice_name=slice_name,
+                bundle_index=bundle_idx,
+                slice_index=slice_index,
+            )
+        )
+
+    return hosts
 
 
 @PublicAPI(stability="alpha")
@@ -1190,6 +1287,75 @@ class SlicePlacementGroup:
             pg,
             [start + h * bundles_per_host for h in range(self.hosts_per_slice)],
         )
+
+    def get_hosts(self, slice_index: Optional[int] = None) -> List[TPUHostInfo]:
+        """Returns host metadata in slice-major bundle host order.
+
+        Within each slice, hosts are ordered by bundle host slot matching
+        :meth:`get_worker_addrs`, with ``rank`` in ``0..hosts_per_slice - 1``
+        and ``slice_index`` identifying the slice.
+
+        Args:
+            slice_index: Optional 0-based TPU slice index. When omitted
+                (``None``), returns hosts across all slices in slice-major
+                order.
+
+        Returns:
+            A list of :class:`TPUHostInfo` entries.
+
+        Raises:
+            TypeError: If ``slice_index`` is not an integer or None.
+            ValueError: If ``slice_index`` is out of range.
+            RuntimeError: If this SlicePlacementGroup has been shut down.
+        """
+        if slice_index is not None:
+            if isinstance(slice_index, bool) or not isinstance(slice_index, int):
+                raise TypeError(
+                    f"slice_index must be an int, got {type(slice_index).__name__}."
+                )
+            if not (0 <= slice_index < self.num_slices):
+                raise ValueError(
+                    f"slice_index {slice_index} is out of range for "
+                    f"{self.num_slices} slice(s)."
+                )
+        if not self._managed_pgs:
+            raise RuntimeError("This SlicePlacementGroup has been shut down.")
+        slice_indices = (
+            [slice_index] if slice_index is not None else list(range(self.num_slices))
+        )
+        nodes_by_id = {
+            node["NodeID"]: node for node in ray.nodes() if node.get("Alive", False)
+        }
+        # Multiple managed PGs iff pg_per_slice=True with num_slices > 1;
+        # for a single slice both layouts share _managed_pgs[0] at offset 0.
+        pg_per_slice = len(self._managed_pgs) > 1
+        shared_bundles_to_node_id = (
+            None
+            if pg_per_slice
+            else placement_group_table(self._managed_pgs[0]).get(
+                "bundles_to_node_id", {}
+            )
+        )
+        bundles_per_host = self.bundles_per_slice // self.hosts_per_slice
+        all_hosts: List[TPUHostInfo] = []
+        for s_idx in slice_indices:
+            if pg_per_slice:
+                pg, start = self._managed_pgs[s_idx], 0
+            else:
+                pg, start = self._managed_pgs[0], s_idx * self.bundles_per_slice
+            all_hosts.extend(
+                _resolve_hosts_from_pg(
+                    pg=pg,
+                    bundle_indices=[
+                        start + h * bundles_per_host
+                        for h in range(self.hosts_per_slice)
+                    ],
+                    slice_index=s_idx,
+                    nodes_by_id=nodes_by_id,
+                    bundles_to_node_id=shared_bundles_to_node_id,
+                )
+            )
+        return all_hosts
 
     def _resolve_placed_worker_addrs(self, slice_index: int) -> List[str]:
         """Returns get_worker_addrs(slice_index), raising if any bundle is unplaced."""
@@ -2521,6 +2687,30 @@ class SubslicePlacementGroup:
         bundles_per_host = pg.bundle_count // self._num_hosts
         return _get_pg_bundle_node_ips(
             pg, [h * bundles_per_host for h in range(self._num_hosts)]
+        )
+
+    def get_hosts(self) -> List[TPUHostInfo]:
+        """Returns host metadata in bundle host order matching :meth:`get_worker_addrs`.
+
+        Subslice bundles are constructed in ascending physical worker order (x
+        varying fastest) within the parent slice, with ``rank`` in
+        ``0..num_hosts - 1`` and ``slice_index == 0``.
+
+        Returns:
+            A list of :class:`TPUHostInfo` entries.
+
+        Raises:
+            RuntimeError: If this SubslicePlacementGroup has been shut down.
+        """
+        pg = self._placement_group
+        if pg is None:
+            raise RuntimeError("This SubslicePlacementGroup has been shut down.")
+        bundles_per_host = pg.bundle_count // self._num_hosts
+        return _resolve_hosts_from_pg(
+            pg=pg,
+            bundle_indices=[h * bundles_per_host for h in range(self._num_hosts)],
+            slice_index=0,
+            fallback_slice_name=self._slice_name,
         )
 
     def _resolve_placed_worker_addrs(self) -> List[str]:
