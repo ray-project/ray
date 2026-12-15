@@ -10,9 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from ray.experimental.sandbox.http import node_host, resolver as resolver_module
-from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.node_host import SandboxNodeHost
+from ray.experimental.sandbox.exceptions import SandboxError
+from ray.experimental.sandbox.http import (
+    host as host_module,
+    node_host,
+    resolver as resolver_module,
+)
+from ray.experimental.sandbox.http.host import SandboxHost, SandboxSpec
+from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
 from ray.experimental.sandbox.http.resolver import (
     _HOSTED_ID,
     NODE_HOST_PREFIX,
@@ -29,18 +34,49 @@ from ray.experimental.sandbox.http.tests.conftest import (
 
 
 class _Sandbox:
-    """A hosted sandbox that boots at once."""
+    """A hosted sandbox; counts how many boots run at once."""
+
+    active = 0
+    peak = 0
 
     def __init__(self, *args, on_exit=None, **kwargs) -> None:
         self.on_exit = on_exit
+        self._status = "running"
+        self._error = None
+        self._terminating = False
         self.booted = False
         self.shut_down = False
+        # What the status check answers, or the error it raises.
+        self.alive = True
+        self.checked_on = None
+        self.adopted_as = None
+
+    def _container_running(self) -> bool:
+        self.checked_on = threading.get_ident()
+        if isinstance(self.alive, Exception):
+            raise self.alive
+        return self.alive
+
+    def _adopt(self, sandbox_id, spec, settings, on_exit=None) -> None:
+        self.adopted_as = sandbox_id
+        self.on_exit = on_exit
 
     async def boot(self) -> None:
         self.booted = True
+        _Sandbox.active += 1
+        _Sandbox.peak = max(_Sandbox.peak, _Sandbox.active)
+        await asyncio.sleep(0.02)
+        _Sandbox.active -= 1
 
     async def _shutdown(self) -> None:
         self.shut_down = True
+
+
+class _RuntimeHost(SandboxHost):
+    """A real ``SandboxHost`` whose sandbox runs on a fake runtime."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, runtime_factory=FakeSandboxRuntime, **kwargs)
 
 
 def _host() -> SandboxNodeHost:
@@ -48,6 +84,44 @@ def _host() -> SandboxNodeHost:
     host._executor_set = True
     host._node_id = "node"
     return host
+
+
+_SPEC = {"image": "img"}
+_KEY = node_host.warm_key(_SPEC)
+
+
+def _pool_host(size, slab=None, reserve=None, host_class=_Sandbox) -> SandboxNodeHost:
+    """A host that keeps ``size`` sandboxes of ``_SPEC`` booted, once filled."""
+    host = SandboxNodeHost(
+        host_class, slab, [{"spec": _SPEC, "size": size, "reserve": reserve}]
+    )
+    host._executor_set = True
+    host._node_id = "node"
+    return host
+
+
+async def _settled(host: SandboxNodeHost) -> None:
+    """Wait for the host's background tasks, and for the ones they start."""
+    while host._background:
+        await asyncio.gather(*host._background)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    "busy,expected_peak", [(False, node_host._WARM_FILL_CONCURRENCY), (True, 1)]
+)
+def test_refill_boots_a_few_at_a_time_and_one_while_execs_are_busy(busy, expected_peak):
+    async def scenario():
+        host = _pool_host(8)
+        # Stubbed rather than fed exec starts, which count for a second
+        # only: the boots must not have to finish within it.
+        host._busy = lambda: busy
+        _Sandbox.peak = 0
+        host._refill()
+        await _settled(host)
+        return _Sandbox.peak, len(host._warm[_KEY]), host._warm_booting[_KEY]
+
+    assert asyncio.run(scenario()) == (expected_peak, 8, 0)
 
 
 def test_network_access_updates_reach_the_sandbox():
@@ -79,6 +153,656 @@ def test_the_node_host_has_every_method_the_api_calls_on_a_sandbox():
         if not name.startswith("_")
     } - own
     assert sorted(n for n in called if not hasattr(SandboxNodeHost, n)) == []
+
+
+class _FailingSandbox(_Sandbox):
+    """A warm sandbox whose boot fails, as with an image that can't be pulled."""
+
+    boots = 0
+
+    async def boot(self) -> None:
+        _FailingSandbox.boots += 1
+        await asyncio.sleep(0)  # Let the concurrent boots start before failure.
+        self._status = "error"
+        self._error = "image pull failed"
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_queued_boot_rechecks_the_pool_after_waiting_for_a_slot(target):
+    class CountingSandbox(_Sandbox):
+        boots = 0
+
+        async def boot(self):
+            CountingSandbox.boots += 1
+            await super().boot()
+
+    async def scenario():
+        host = _pool_host(16, host_class=CountingSandbox)
+        host._busy = lambda: True
+        async with host._busy_slot:
+            host._refill()
+            await asyncio.sleep(0)
+            assert host._warm_booting[_KEY] == node_host._WARM_FILL_CONCURRENCY
+            await host.configure(None, [{"spec": _SPEC, "size": target}], {})
+        await _settled(host)
+        assert CountingSandbox.boots == target
+        assert len(host._warm.get(_KEY, ())) == target
+        assert not any(host._warm_booting.values())
+        assert _KEY not in host._warm_failed_at
+
+    asyncio.run(scenario())
+
+
+def test_queued_boot_respects_backoff_after_a_failed_boot():
+    async def scenario():
+        host = _pool_host(16, host_class=_FailingSandbox)
+        host._busy = lambda: True
+        _FailingSandbox.boots = 0
+        host._refill()
+        await _settled(host)
+        assert _FailingSandbox.boots == 1
+        assert _KEY in host._warm_failed_at
+        assert not any(host._warm_booting.values())
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_warm_boot_backs_off():
+    """After a warm boot fails, its template boots nothing until the retry
+    interval has passed, then one sandbox, and the rest of its pool only
+    once that one runs: a pool of any size costs one failing boot per
+    interval, not a batch."""
+
+    async def scenario():
+        host = _pool_host(8, host_class=_FailingSandbox)
+        _FailingSandbox.boots = 0
+        boots = []
+
+        async def refilled():
+            host._refill()
+            await _settled(host)
+            boots.append(_FailingSandbox.boots)
+
+        await refilled()  # the boots that had started when the first failed
+        await refilled()  # backing off
+        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
+        await refilled()  # one boot tries again, and fails
+        await refilled()  # backing off again
+        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
+        host._host_class = _Sandbox
+        await refilled()  # one boot runs, and the rest follow
+        return boots, len(host._warm[_KEY]), _KEY in host._warm_failed_at
+
+    concurrency = node_host._WARM_FILL_CONCURRENCY
+    assert asyncio.run(scenario()) == (
+        [concurrency, concurrency, concurrency + 1, concurrency + 1, concurrency + 1],
+        8,
+        False,
+    )
+
+
+def test_a_template_whose_boots_hang_holds_up_only_its_own_pool():
+    """Each template refills with boots of its own, so one whose image pull
+    hangs leaves the other pools filling."""
+
+    class _ImageSandbox(_Sandbox):
+        async def boot(self) -> None:
+            if self.image == "hangs":
+                await asyncio.Event().wait()
+
+    def host_class(sandbox_id, spec, *args, **kwargs):
+        sandbox = _ImageSandbox(**kwargs)
+        sandbox.image = spec["image"]
+        return sandbox
+
+    async def scenario():
+        host = SandboxNodeHost(
+            host_class,
+            None,
+            [{"spec": {"image": "hangs"}, "size": 8}, {"spec": _SPEC, "size": 8}],
+        )
+        host._executor_set = True
+        host._refill()
+        for _ in range(100):
+            if len(host._warm[_KEY]) == 8:
+                break
+            await asyncio.sleep(0.01)
+        return len(host._warm[_KEY])
+
+    assert asyncio.run(scenario()) == 8
+
+
+def test_exec_starts_older_than_a_second_do_not_count(monkeypatch):
+    host = _host()
+    now = time.monotonic()
+    monkeypatch.setattr(node_host, "time", SimpleNamespace(monotonic=lambda: now))
+    host._exec_starts.extend([now - 5] * 500 + [now] * 3)
+    assert host._recent_exec_starts(now) == 3
+    assert len(host._exec_starts) == 3
+    assert not host._busy()
+    host._exec_starts.extend([now] * node_host._BUSY_EXECS_PER_SECOND)
+    assert host._busy()
+
+
+@pytest.mark.parametrize("slab,reserved", [(None, False), ({"CPU": 4.0}, True)])
+def test_warm_pool_reserve_needs_slabs(monkeypatch, slab, reserved):
+    """Only creates placed in slabs use a pool's reserve: a host without slabs
+    must not hold one beside each create's own placement group."""
+    import ray
+
+    monkeypatch.setattr(
+        ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n")
+    )
+    spec = {"image": "python:3.12-slim", "network": "none"}
+    host = SandboxNodeHost(
+        _Sandbox, slab, [{"spec": spec, "size": 4, "reserve": {"CPU": 1.0}}]
+    )
+    assert bool(host._warm_reserve) is reserved
+    assert host._reserve_total == ({"CPU": 1.0} if reserved else {})
+
+
+def test_a_cold_create_starts_filling_the_warm_pool():
+    """A host whose pool is empty (its node joined after prestart, or its fill
+    failed) starts filling it on the next create, though that create can't
+    use the pool. A listing boots nothing."""
+
+    async def scenario():
+        host = _pool_host(2)
+        await host.sandbox_ids()
+        booting_after_listing = host._warm_booting[_KEY]
+        await host.reserve("sb-cold", "ticket", {}, 1)
+        await host.add("sb-cold", {"image": "img", "workdir": "/w"}, {}, "ticket")
+        await _settled(host)
+        return booting_after_listing, len(host._warm[_KEY])
+
+    assert asyncio.run(scenario()) == (0, 2)
+
+
+def test_slabs_reserved_for_a_pool_are_released_once_idle(monkeypatch):
+    """A pool's reserve grows when the host takes the setting, into slabs
+    like any others: one that no sandbox uses goes once idle, rather than
+    stay reserved for a burst that may never come."""
+    monkeypatch.setattr(node_host, "_SLAB_IDLE_SECONDS", 0.02)
+
+    async def scenario():
+        host = _pool_host(4, slab={"CPU": 4.0}, reserve={"CPU": 4.0})
+        removed = _recording_releases(host)
+        grown = []
+
+        async def grow(demand):
+            grown.append(host._add_slab("reserved", {"CPU": 4.0}).reservation)
+
+        host._grow = grow
+        host._refill()
+        await _settled(host)
+        await asyncio.sleep(0.1)  # several idle periods
+        return grown, removed, host._slabs
+
+    assert asyncio.run(scenario()) == (["reserved"], ["reserved"], [])
+
+
+def test_pregrow_skips_what_admits_reserved_for_the_pool():
+    """The pool's total waits beside the admits, so an admit that grows first
+    reserves it too, and the pool then grows nothing more."""
+
+    async def scenario():
+        host = _pool_host(4)
+        host._reserve_total = {"CPU": 4.0}
+        grown = []
+
+        async def grow(demand):
+            need = sum(waiting.get("CPU", 0.0) for waiting in host._waiting.values())
+            grown.append(need)
+            host._slabs.append(_Slab(f"pg{len(grown)}", {"CPU": need}))
+            return host._slabs[-1]
+
+        host._grow = grow
+        async with host._grow_lock:  # an admit holds the lock...
+            pregrow = asyncio.ensure_future(host._pregrow({_KEY: {"CPU": 4.0}}))
+            await asyncio.sleep(0)  # ...while the pool's total starts waiting,
+            host._waiting["admit"] = {"CPU": 1.0}
+            await host._grow({"CPU": 1.0})  # and grows for both
+            del host._waiting["admit"]
+        await pregrow
+        return grown
+
+    assert asyncio.run(scenario()) == [5.0]
+
+
+def test_pregrow_reserves_what_running_sandboxes_leave_short():
+    """A host that gets a pool while its slabs are in use reserves the pool's
+    whole reserve: held capacity that sandboxes use isn't free for it."""
+
+    async def scenario():
+        host = _pool_host(4)
+        host._reserve_total = {"CPU": 4.0}
+        used = host._add_slab("used", {"CPU": 4.0})
+        used.take("sb-1", {"CPU": 3.0})
+        grown = []
+
+        async def grow(demand):
+            grown.append(sum(waiting["CPU"] for waiting in host._waiting.values()))
+
+        host._grow = grow
+        await host._pregrow({_KEY: {"CPU": 4.0}})
+        return grown
+
+    assert asyncio.run(scenario()) == [3.0]
+
+
+def test_configure_applies_a_later_deployments_pools(monkeypatch):
+    """A host an earlier deployment started takes the calling facade's
+    settings: a pool no longer listed shuts down and a new one fills."""
+    import ray
+
+    monkeypatch.setattr(
+        ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n")
+    )
+    old = {"image": "old:1", "network": "none"}
+    new = {"image": "new:1", "network": "none"}
+
+    async def scenario():
+        host = SandboxNodeHost(_Sandbox, None, [{"spec": old, "size": 1}])
+        stale = _Sandbox()
+        host._warm[node_host.warm_key(old)].append(stale)
+        await host.configure(None, [{"spec": new, "size": 2}], {})
+        for _ in range(100):
+            if len(host._warm[node_host.warm_key(new)]) == 2:
+                break
+            await asyncio.sleep(0.01)
+        return (
+            list(host._warm_templates),
+            stale.shut_down,
+            len(host._warm[node_host.warm_key(new)]),
+        )
+
+    templates, stale_shut_down, filled = asyncio.run(scenario())
+    assert templates == [node_host.warm_key(new)]
+    assert stale_shut_down
+    assert filled == 2
+
+
+def test_shrinking_a_pool_shuts_its_surplus_down():
+    """A host that keeps its slabs takes a smaller pool: the surplus
+    sandboxes shut down, and the pre-grow aims at the smaller reserve."""
+
+    async def scenario():
+        slab = {"CPU": 1.0}
+        host = _pool_host(3, slab=slab, reserve={"CPU": 3.0})
+        grown = []
+
+        async def grow(demand):
+            grown.append(sum(waiting["CPU"] for waiting in host._waiting.values()))
+
+        host._grow = grow
+        ready = [_Sandbox() for _ in range(3)]
+        host._warm[_KEY].extend(ready)
+        smaller = {"spec": _SPEC, "size": 1, "reserve": {"CPU": 1.0}}
+        await host.configure(slab, [smaller], {})
+        await _settled(host)
+        return len(host._warm[_KEY]), sum(s.shut_down for s in ready), grown
+
+    assert asyncio.run(scenario()) == (1, 2, [1.0])
+
+
+@pytest.mark.parametrize("emptied", ["filled", "booting"])
+def test_a_host_keeps_its_pool_and_exits_an_idle_period_after_losing_it(
+    monkeypatch, emptied
+):
+    """A pool is opt-in capacity held for the next creates, so a host with
+    pooled sandboxes, booted or booting, doesn't exit. Once a facade's
+    configure takes the pool away, the host exits a whole idle period after
+    its last pooled sandbox is gone, booted or not."""
+    monkeypatch.setattr(node_host, "_IDLE_EXIT_SECONDS", 0.05)
+    ended = []
+
+    class _SlowBoot(_Sandbox):
+        async def boot(self) -> None:
+            await asyncio.sleep(0.125)
+            ended.append(asyncio.get_running_loop().time())
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        host = _pool_host(2, host_class=_SlowBoot)
+        fires, exited = _watched(host)
+        exits = []
+        host._exit = lambda: exits.append(loop.time()) or exited.set()
+        await host.configure(None, [{"spec": _SPEC, "size": 2}], {})
+        if emptied == "filled":
+            await _settled(host)
+            assert len(host._warm[_KEY]) == 2
+            await asyncio.sleep(0.15)
+        else:
+            await asyncio.sleep(0.06)
+            assert host._warm_booting[_KEY] == 2
+        held = exited.is_set()
+        await host.configure(None, [], {})
+        emptied_at = loop.time()
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        return fires, held, exits[0] - max([emptied_at, *ended])
+
+    fires, held, idle_for = asyncio.run(scenario())
+    assert len(fires) >= 2 and not any(fires[:-1]) and fires[-1] is True
+    assert not held and idle_for >= 0.05
+
+
+def test_shrinking_a_pool_during_refill_discards_surplus_boots():
+    async def scenario():
+        host = _pool_host(3)
+        host._refill()
+        assert host._warm_booting[_KEY] == 3
+        await host.configure(None, [{"spec": _SPEC, "size": 1}], {})
+        await _settled(host)
+        assert len(host._warm[_KEY]) == 1
+        assert host._warm_booting[_KEY] == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_matching_create_adopts_a_pre_booted_sandbox(monkeypatch):
+    """A create whose spec matches a template takes a pooled sandbox as it
+    runs, without a boot, and applies its own id, env, TTL and labels; when
+    the sandbox goes, its share of the slab is released like a booted one's.
+    A create that matches no template boots."""
+    monkeypatch.setattr(host_module, "_TERMINATE_EXIT_DELAY_SECONDS", 0.0)
+
+    async def scenario():
+        host = _pool_host(1, slab={"CPU": 1.0}, host_class=_RuntimeHost)
+        host._refill()
+        await _settled(host)
+        (pooled,) = host._warm[_KEY]
+        slab = host._add_slab("pg", {"CPU": 1.0})
+        specs = {
+            "sb-warm": {
+                "image": "docker.io/library/img:latest",
+                "env": {"K": "v"},
+                "ttl_seconds": 60,
+                "labels": {"owner": "test"},
+            },
+            "sb-cold": {**_SPEC, "workdir": "/w"},
+        }
+        for sandbox_id, spec in specs.items():
+            assert await host.admit(sandbox_id, "ticket", {"CPU": 0.25}, 5) == {
+                "ok": True
+            }
+            assert await host.add(sandbox_id, spec, {}, "ticket") == {"ok": True}
+        warm, cold = host._sandboxes["sb-warm"], host._sandboxes["sb-cold"]
+        # Running at once: the create never sees it boot.
+        info = await host.describe("sb-warm")
+        await _settled(host)
+        assert warm is pooled and cold is not pooled
+        assert (info["sandbox_id"], info["status"]) == ("sb-warm", "running")
+        assert (info["ttl_seconds"], info["labels"]) == (60, {"owner": "test"})
+        assert [call.get("workdir") for call in warm._runtime.create_calls] == [None]
+        assert [call.get("workdir") for call in cold._runtime.create_calls] == ["/w"]
+        await host.start_exec("sb-warm", ["env"], exec_key="k")
+        await host.get_exec_by_key("sb-warm", "k", wait_seconds=5)
+        assert warm._runtime.exec_calls[-1]["env"] == {"K": "v"}
+        # The pool has its replacement, and each sandbox its share.
+        assert len(host._warm[_KEY]) == 1 and warm not in host._warm[_KEY]
+        assert slab.used == {"CPU": 0.5}
+        await host.terminate("sb-warm")
+        await asyncio.sleep(0.01)
+        assert list(host._sandboxes) == ["sb-cold"]
+        assert slab.used == {"CPU": 0.25}
+
+    asyncio.run(scenario())
+
+
+def test_a_pooled_sandbox_that_died_or_cannot_be_checked_is_not_adopted():
+    """A pooled sandbox's status is checked when a create takes it, off the
+    event loop that every sandbox on the node shares. One that died, or
+    whose check fails, is shut down and the next one tried."""
+
+    async def scenario():
+        host = _pool_host(3)
+        dead, unknown, live = _Sandbox(), _Sandbox(), _Sandbox()
+        dead.alive = False
+        unknown.alive = SandboxError("the status service is unreachable")
+        host._warm[_KEY].extend([dead, unknown, live])
+        host._hold("sb", "ticket")
+        await host.add("sb", _SPEC, {}, "ticket")
+        await asyncio.sleep(0)
+        return (
+            host._sandboxes["sb"] is live,
+            live.adopted_as,
+            dead.shut_down,
+            unknown.shut_down,
+            live.checked_on != threading.get_ident(),
+        )
+
+    assert asyncio.run(scenario()) == (True, "sb", True, True, True)
+
+
+def test_a_create_boots_when_no_pooled_sandbox_can_be_taken():
+    async def scenario():
+        host = _pool_host(1)
+        unknown = _Sandbox()
+        unknown.alive = SandboxError("the status service is unreachable")
+        host._warm[_KEY].append(unknown)
+        host._hold("sb", "ticket")
+        await host.add("sb", _SPEC, {}, "ticket")
+        booted = host._sandboxes["sb"]
+        await _settled(host)
+        return (
+            booted is not unknown,
+            booted.booted,
+            booted.adopted_as,
+            unknown.shut_down,
+        )
+
+    assert asyncio.run(scenario()) == (True, True, None, True)
+
+
+def _recording_releases(host: SandboxNodeHost) -> list:
+    removed = []
+
+    async def remove_group(reservation, what):
+        removed.append(reservation)
+
+    host._remove_group = remove_group
+    return removed
+
+
+def test_a_failed_add_shuts_down_the_sandbox_it_took():
+    class _Unadoptable(_Sandbox):
+        def _adopt(self, *args, **kwargs) -> None:
+            raise RuntimeError("adoption failed")
+
+    async def scenario():
+        host = _pool_host(1)
+        released = _recording_releases(host)
+        pooled = _Unadoptable()
+        host._warm[_KEY].append(pooled)
+        host._hold("sb", "ticket")
+        host._reservations["sb"] = "pg"
+        with pytest.raises(RuntimeError, match="adoption failed"):
+            await host.add("sb", _SPEC, {}, "ticket")
+        await asyncio.sleep(0)
+        return pooled.shut_down, released, host._sandboxes, host._tickets
+
+    assert asyncio.run(scenario()) == (True, ["pg"], {}, {})
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_repeated_add_waits_for_registration_even_if_another_retry_is_cancelled(fail):
+    async def scenario():
+        host = _pool_host(1)
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+        pooled = _Sandbox()
+
+        async def take(spec):
+            assert not started.is_set()
+            started.set()
+            await proceed.wait()
+            if fail:
+                raise RuntimeError("status check failed")
+            return pooled
+
+        host._take_warm = take
+        host._hold("sb", "ticket")
+        first = asyncio.create_task(host.add("sb", _SPEC, {}, "ticket"))
+        await started.wait()
+        repeat = asyncio.create_task(host.add("sb", _SPEC, {}, "ticket"))
+        cancelled = asyncio.create_task(host.add("sb", _SPEC, {}, "ticket"))
+        await asyncio.sleep(0)
+        assert not repeat.done()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        proceed.set()
+        if fail:
+            with pytest.raises(RuntimeError, match="status check failed"):
+                await first
+            assert (await repeat)["error_code"] == "reservation_expired"
+            assert not host._sandboxes
+        else:
+            assert await repeat == {"ok": True}
+            assert host._sandboxes["sb"] is pooled
+            assert await first == {"ok": True}
+        assert not host._adding
+
+    asyncio.run(scenario())
+
+
+def test_an_aborted_add_cannot_steal_a_retried_reservation():
+    async def scenario():
+        host = _pool_host(1)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        old, new = _Sandbox(), _Sandbox()
+
+        async def take(spec):
+            if started.is_set():
+                return new
+            started.set()
+            await finish.wait()
+            return old
+
+        host._take_warm = take
+        host._hold("sb", "ticket")
+        first = asyncio.create_task(host.add("sb", _SPEC, {}, "ticket"))
+        await started.wait()
+        await host.abort("sb", "ticket")
+        # A delayed reserve can repeat even the same ticket after abort.
+        host._hold("sb", "ticket")
+        assert await host.add("sb", _SPEC, {}, "ticket") == {"ok": True}
+        finish.set()
+        assert (await first)["error_code"] == "reservation_expired"
+        await asyncio.sleep(0)
+        assert old.shut_down and host._sandboxes["sb"] is new
+        assert not host._adding
+
+    asyncio.run(scenario())
+
+
+def test_an_add_aborted_during_the_status_check_adopts_nothing():
+    """The status check leaves the event loop, so an abort (or a repeat of
+    the add) can run before it answers. The aborted add must not register
+    the sandbox it was about to take, nor release what it no longer holds."""
+
+    async def scenario():
+        host = _pool_host(1)
+        answer = threading.Event()
+
+        class _Slow(_Sandbox):
+            def _container_running(self) -> bool:
+                return answer.wait(timeout=30)
+
+        pooled = _Slow()
+        host._warm[_KEY].append(pooled)
+        host._hold("sb", "ticket")
+        adding = asyncio.ensure_future(host.add("sb", _SPEC, {}, "ticket"))
+        await asyncio.sleep(0)
+        repeat = asyncio.create_task(host.add("sb", _SPEC, {}, "ticket"))
+        await asyncio.sleep(0)
+        await host.abort("sb", "ticket")
+        host._hold("sb", "later")  # the id is reserved again meanwhile
+        answer.set()
+        assert (await adding)["error_code"] == "reservation_expired"
+        await asyncio.sleep(0)
+        host._pending["sb"].cancel()
+        return (
+            (await repeat)["error_code"],
+            pooled.adopted_as,
+            pooled.shut_down,
+            host._sandboxes,
+            host._tickets,
+        )
+
+    assert asyncio.run(scenario()) == (
+        "reservation_expired",
+        None,
+        True,
+        {},
+        {"sb": "later"},
+    )
+
+
+def test_a_pooled_sandbox_that_ends_on_its_own_only_leaves_its_pool():
+    """A pooled sandbox shares the node host's actor, so its own exit (its
+    template's TTL) must not be the actor's: it leaves its pool."""
+
+    async def scenario():
+        host = _pool_host(2)
+        host._refill()
+        await _settled(host)
+        first, second = host._warm[_KEY]
+        first.on_exit()
+        left = list(host._warm[_KEY])
+        await host.configure(None, [], {})
+        second.on_exit()  # its pool is gone already
+        return left == [second], host._warm
+
+    assert asyncio.run(scenario()) == (True, {})
+
+
+def test_every_spec_field_must_match_or_is_applied_at_adoption():
+    """A pre-booted sandbox stands in for a create only if it booted from
+    the same spec, but for the fields the create applies when it adopts the
+    sandbox. A field added to ``SandboxSpec`` belongs in one of the two sets
+    below; until it is in ``_ADOPTED_FIELDS`` it has to match."""
+    fixed_at_boot = {
+        "image": "other",
+        "workdir": "/w",
+        "network": "public",
+        "dns": ["1.1.1.1"],
+        "cidr_allowlist": ["10.0.0.0/8"],
+        "shell": "/bin/sh",
+        "rootless": False,
+        "capabilities": ["CAP_CHOWN"],
+        "cpu_limit": 1.0,
+        "memory_limit_mb": 512,
+        "disk_limit_mb": 1024,
+    }
+    applied_at_adoption = {
+        "env": {"K": "v"},
+        "ttl_seconds": 60,
+        "labels": {"a": "b"},
+        "image_pull_timeout_seconds": 1.0,
+        "start_timeout_seconds": 1.0,
+    }
+    assert set(applied_at_adoption) == node_host._ADOPTED_FIELDS
+    assert set(SandboxSpec.__annotations__) == {*fixed_at_boot, *applied_at_adoption}
+    for field, value in fixed_at_boot.items():
+        assert node_host.warm_key({**_SPEC, field: value}) != _KEY, field
+    assert node_host.warm_key({**_SPEC, **applied_at_adoption}) == _KEY
+    # A key the spec's type doesn't know yet has to match as well.
+    assert node_host.warm_key({**_SPEC, "gpus": 1}) != _KEY
+    # A field left out boots like one set to None.
+    assert node_host.warm_key({**_SPEC, "workdir": None, "network": "none"}) == _KEY
+
+
+def test_every_spelling_of_an_image_shares_its_pool():
+    spellings = ["python:3.12", "library/python:3.12", "docker.io/library/python:3.12"]
+    assert len({node_host.warm_key({"image": image}) for image in spellings}) == 1
+    assert node_host.warm_key({"image": "ubuntu"}) == node_host.warm_key(
+        {"image": "ubuntu:latest"}
+    )
+    assert node_host.warm_key({"image": "python:3.12"}) != node_host.warm_key(
+        {"image": "python:3.13"}
+    )
 
 
 def test_add_boots_once_and_remove_releases_the_reservation():
