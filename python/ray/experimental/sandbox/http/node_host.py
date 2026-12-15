@@ -405,47 +405,68 @@ class SandboxNodeHost:
         """
         if not self._has_ticket(sandbox_id, ticket):
             raise asyncio.TimeoutError("sandbox reservation expired")
-        if sandbox_id in self._sandboxes:
+        timer = self._pending.pop(sandbox_id, None)
+        if timer is None:
+            # Added already, or being added by the call this one repeats.
             return {"ok": True}
-        self._pending.pop(sandbox_id).cancel()
+        timer.cancel()
+        host = None
         try:
             self._use_executor()
-            warm = self._take_warm(spec)
-            if warm is not None:
-                warm._adopt(
+            host = await self._take_warm(spec)
+            if self._tickets.get(sandbox_id) != ticket:
+                # Aborted while a pooled sandbox's status was being checked.
+                raise asyncio.TimeoutError("sandbox reservation expired")
+            if host is not None:
+                host._adopt(
                     sandbox_id,
                     spec,
                     settings,
                     on_exit=lambda: self._release(sandbox_id),
                 )
-                self._sandboxes[sandbox_id] = warm
             else:
-                self._sandboxes[sandbox_id] = self._host_class(
+                host = self._host_class(
                     sandbox_id,
                     spec,
                     settings,
                     on_exit=lambda: self._release(sandbox_id),
                 )
-                self._spawn(self._sandboxes[sandbox_id].boot())
-            # Every create tops the pools up, which also fills them on a host
-            # that prestart never reached (its node joined later) and after
-            # a fill whose boots failed.
-            self._refill()
+                self._spawn(host.boot())
+            self._sandboxes[sandbox_id] = host
         except BaseException:
-            self._release(sandbox_id)
+            if host is not None:
+                self._spawn(host._shutdown())
+            # An abort during the status check released the reservation.
+            if self._tickets.get(sandbox_id) == ticket:
+                self._release(sandbox_id)
             raise
+        # Every create tops the pools up, which also fills them on a host
+        # that prestart never reached (its node joined later) and after
+        # a fill whose boots failed.
+        self._refill()
         return {"ok": True}
 
-    def _take_warm(self, spec: SandboxSpec) -> Optional[SandboxHost]:
+    async def _take_warm(self, spec: SandboxSpec) -> Optional[SandboxHost]:
+        """A running pre-booted sandbox that can stand in for ``spec``, if any."""
+        if not self._warm:
+            return None
         key = warm_key(spec)
-        pool = self._warm.get(key) if key is not None else None
-        while pool:
-            host = pool.popleft()
-            if host._status == "running" and not host._terminating:
-                if host._container_running():
-                    return host
-                # Died while pooled: free what it holds, try the next one.
-                self._spawn(host._shutdown())
+        # The pool is looked up again after each check: configure may have
+        # shut it down meanwhile.
+        while self._warm.get(key):
+            host = self._warm[key].popleft()
+            try:
+                # Off the event loop, as in describe: a backend may ask a
+                # service for the status.
+                running = await asyncio.to_thread(host._container_running)
+            except Exception as exc:
+                logger.warning("Could not check a pre-booted sandbox: %s", exc)
+                running = False
+            if running and not host._terminating:
+                return host
+            # Died while pooled, or nobody can tell: free what it holds and
+            # try the next one.
+            self._spawn(host._shutdown())
         return None
 
     def _discard_warm(self, key: tuple, host: SandboxHost) -> None:

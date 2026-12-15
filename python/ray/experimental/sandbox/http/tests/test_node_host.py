@@ -1,11 +1,13 @@
 import asyncio
 import inspect
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from ray.experimental.sandbox.exceptions import SandboxError
 from ray.experimental.sandbox.http import node_host, resolver as resolver_module
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
@@ -30,10 +32,20 @@ class _Sandbox:
         self._terminating = False
         self.booted = False
         self.shut_down = False
+        # What the status check answers, or the error it raises.
         self.alive = True
+        self.checked_on = None
+        self.adopted_as = None
 
     def _container_running(self) -> bool:
+        self.checked_on = threading.get_ident()
+        if isinstance(self.alive, Exception):
+            raise self.alive
         return self.alive
+
+    def _adopt(self, sandbox_id, spec, settings, on_exit=None) -> None:
+        self.adopted_as = sandbox_id
+        self.on_exit = on_exit
 
     async def boot(self) -> None:
         self.booted = True
@@ -323,17 +335,116 @@ def test_shrinking_a_pool_during_refill_discards_surplus_boots():
     asyncio.run(scenario())
 
 
-def test_a_pooled_sandbox_whose_container_died_is_not_adopted():
-    async def scenario():
-        host = _pool_host(2)
-        dead, live = _Sandbox(), _Sandbox()
-        dead.alive = False
-        host._warm[_KEY].extend([dead, live])
-        taken = host._take_warm(_SPEC)
-        await asyncio.sleep(0)
-        return taken is live, dead.shut_down
+def test_a_pooled_sandbox_that_died_or_cannot_be_checked_is_not_adopted():
+    """A pooled sandbox's status is checked when a create takes it, off the
+    event loop that every sandbox on the node shares. One that died, or
+    whose check fails, is shut down and the next one tried."""
 
-    assert asyncio.run(scenario()) == (True, True)
+    async def scenario():
+        host = _pool_host(3)
+        dead, unknown, live = _Sandbox(), _Sandbox(), _Sandbox()
+        dead.alive = False
+        unknown.alive = SandboxError("the status service is unreachable")
+        host._warm[_KEY].extend([dead, unknown, live])
+        host._hold("sb", "ticket")
+        await host.add("sb", _SPEC, {}, "ticket")
+        await asyncio.sleep(0)
+        return (
+            host._sandboxes["sb"] is live,
+            live.adopted_as,
+            dead.shut_down,
+            unknown.shut_down,
+            live.checked_on != threading.get_ident(),
+        )
+
+    assert asyncio.run(scenario()) == (True, "sb", True, True, True)
+
+
+def test_a_create_boots_when_no_pooled_sandbox_can_be_taken():
+    async def scenario():
+        host = _pool_host(1)
+        unknown = _Sandbox()
+        unknown.alive = SandboxError("the status service is unreachable")
+        host._warm[_KEY].append(unknown)
+        host._hold("sb", "ticket")
+        await host.add("sb", _SPEC, {}, "ticket")
+        booted = host._sandboxes["sb"]
+        await _settled(host)
+        return (
+            booted is not unknown,
+            booted.booted,
+            booted.adopted_as,
+            unknown.shut_down,
+        )
+
+    assert asyncio.run(scenario()) == (True, True, None, True)
+
+
+def _recording_releases(host: SandboxNodeHost) -> list:
+    removed = []
+
+    async def remove_group(reservation, what):
+        removed.append(reservation)
+
+    host._remove_group = remove_group
+    return removed
+
+
+def test_a_failed_add_shuts_down_the_sandbox_it_took():
+    class _Unadoptable(_Sandbox):
+        def _adopt(self, *args, **kwargs) -> None:
+            raise RuntimeError("adoption failed")
+
+    async def scenario():
+        host = _pool_host(1)
+        released = _recording_releases(host)
+        pooled = _Unadoptable()
+        host._warm[_KEY].append(pooled)
+        host._hold("sb", "ticket")
+        host._reservations["sb"] = "pg"
+        with pytest.raises(RuntimeError, match="adoption failed"):
+            await host.add("sb", _SPEC, {}, "ticket")
+        await asyncio.sleep(0)
+        return pooled.shut_down, released, host._sandboxes, host._tickets
+
+    assert asyncio.run(scenario()) == (True, ["pg"], {}, {})
+
+
+def test_an_add_aborted_during_the_status_check_adopts_nothing():
+    """The status check leaves the event loop, so an abort (or a repeat of
+    the add) can run before it answers. The aborted add must not register
+    the sandbox it was about to take, nor release what it no longer holds."""
+
+    async def scenario():
+        host = _pool_host(1)
+        answer = threading.Event()
+
+        class _Slow(_Sandbox):
+            def _container_running(self) -> bool:
+                return answer.wait(timeout=30)
+
+        pooled = _Slow()
+        host._warm[_KEY].append(pooled)
+        host._hold("sb", "ticket")
+        adding = asyncio.ensure_future(host.add("sb", _SPEC, {}, "ticket"))
+        await asyncio.sleep(0)
+        repeat = await host.add("sb", _SPEC, {}, "ticket")
+        await host.abort("sb", "ticket")
+        host._hold("sb", "later")  # the id is reserved again meanwhile
+        answer.set()
+        with pytest.raises(asyncio.TimeoutError):
+            await adding
+        await asyncio.sleep(0)
+        host._pending["sb"].cancel()
+        return (
+            repeat,
+            pooled.adopted_as,
+            pooled.shut_down,
+            host._sandboxes,
+            host._tickets,
+        )
+
+    assert asyncio.run(scenario()) == ({"ok": True}, None, True, {}, {"sb": "later"})
 
 
 def test_a_pooled_sandbox_that_ends_on_its_own_only_leaves_its_pool():
