@@ -2723,6 +2723,10 @@ cdef void on_object_freed_callback(const CObjectID &c_object_id) nogil:
     # Runs on the executor of the hook's concurrency group (see
     # TaskReceiver::RunOnActorExecutor).
     with gil:
+        # On an asyncio actor this is a fresh fiber, so re-anchor CPython's stack
+        # protection to it before any Python call, as task_execution_handler does.
+        if CCoreWorkerProcess.GetCoreWorker().GetWorkerContext().CurrentActorIsAsync():
+            RayReanchorStackProtectionToCurrentFiberStack(32 * 1024)
         run_on_object_freed_hook(c_object_id.Hex().decode())
 
 
