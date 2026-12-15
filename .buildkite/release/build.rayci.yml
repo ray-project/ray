@@ -90,7 +90,6 @@ steps:
       python:
         # This list should be kept in sync with the list of supported Python in
         # release test suite
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -116,7 +115,6 @@ steps:
       python:
         # This list should be kept in sync with the list of supported Python in
         # release test suite
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -148,7 +146,6 @@ steps:
       - ray-anyscale-cpu-build($)
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -175,7 +172,6 @@ steps:
         - cu13.0.0-cudnn
         - cu13.3.1-cudnn
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"

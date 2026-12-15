@@ -5,12 +5,28 @@
       "gpu_platform": "cu12.1.1-cudnn8",
       "architecture": "x86_64"
     },
-    "python": ["3.11", "3.12", "3.13", "3.14"],
+    "python": ["3.11", "3.12", "3.13", "3.14", "3.15"],
     "architectures": ["x86_64", "aarch64"],
     "exceptions": [
       {
         "architectures": ["aarch64"],
         "platforms": ["tpu"]
+      },
+      {
+        "python": ["3.15"],
+        "platforms": [
+          "tpu",
+          "cu11.8.0-cudnn8",
+          "cu12.1.1-cudnn8",
+          "cu12.3.2-cudnn9",
+          "cu12.4.1-cudnn",
+          "cu12.5.1-cudnn",
+          "cu12.6.3-cudnn",
+          "cu12.8.1-cudnn",
+          "cu12.9.1-cudnn",
+          "cu13.0.0-cudnn",
+          "cu13.3.1-cudnn"
+        ]
       }
     ],
     "platforms": [
