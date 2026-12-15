@@ -10,15 +10,15 @@ myst:
 
 This guide shows how to deploy the Modal-compatible Ray Sandbox gRPC API on Google Kubernetes Engine (GKE) using KubeRay and Ray Serve, and how to create and manage isolated sandboxes with the Modal Python SDK.
 
-Ray Sandboxes run untrusted code inside lightweight [gVisor](https://gvisor.dev/docs/) `runsc` containers directly on worker Pods. The `ray.util.sandbox.http.grpc_app` gRPC facade runs behind Ray Serve's gRPC proxy and implements the `ModalClient` control-plane and `TaskCommandRouter` command-router services that the Modal client SDK uses for its Sandbox API. You can point an unmodified Modal Python client at a KubeRay RayService to create sandboxes, execute commands, and read or write files on your own Ray cluster.
+Ray Sandboxes run untrusted code inside lightweight [gVisor](https://gvisor.dev/docs/) `runsc` containers directly on worker Pods. The `ray.sandbox.http.grpc_app` gRPC facade runs behind Ray Serve's gRPC proxy and implements the `ModalClient` control-plane and `TaskCommandRouter` command-router services that the Modal client SDK uses for its Sandbox API. You can point an unmodified Modal Python client at a KubeRay RayService to create sandboxes, execute commands, and read or write files on your own Ray cluster.
 
 :::{warning}
-Ray Sandboxes is an {ref}`alpha <api-stability-alpha>` library in the `ray.util.sandbox` package. The API can change or disappear in any release before it graduates to stable.
+Ray Sandboxes is an {ref}`alpha <api-stability-alpha>` library in the `ray.sandbox` package. The API can change or disappear in any release before it graduates to stable.
 :::
 
 ## How the service works
 
-When you deploy the gRPC facade with a KubeRay RayService, the `modal` Python client connects to Ray Serve's gRPC proxy over HTTP/2 on port 9000 and authenticates each request with a shared bearer token. The proxy routes incoming `ModalClient` and `TaskCommandRouter` RPCs to `RaySandboxGrpcFacade`, a single-replica Ray Serve deployment built by `ray.util.sandbox.http.grpc_app:build_app`.
+When you deploy the gRPC facade with a KubeRay RayService, the `modal` Python client connects to Ray Serve's gRPC proxy over HTTP/2 on port 9000 and authenticates each request with a shared bearer token. The proxy routes incoming `ModalClient` and `TaskCommandRouter` RPCs to `RaySandboxGrpcFacade`, a single-replica Ray Serve deployment built by `ray.sandbox.http.grpc_app:build_app`.
 
 The facade translates Modal SDK calls into Ray Sandbox operations and tracks active command executions in memory. For each sandbox, the facade schedules a named, detached `SandboxHost` actor on a worker Pod, and that actor manages one gVisor container through `SandboxRuntime`.
 
@@ -174,11 +174,11 @@ spec:
     grpc_options:
       port: 9000
       grpc_servicer_functions:
-        - ray.util.sandbox.http.grpc_facade.add_servicers_to_server
+        - ray.sandbox.http.grpc_facade.add_servicers_to_server
     applications:
       - name: sandbox-facade
         route_prefix: /
-        import_path: ray.util.sandbox.http.grpc_app:build_app
+        import_path: ray.sandbox.http.grpc_app:build_app
         args:
           advertise_url: http://127.0.0.1:9000
           max_ttl_seconds: 86400
@@ -266,8 +266,8 @@ spec:
 
 Key parts of this configuration include the following:
 
-* `grpc_options`: Starts Ray Serve's gRPC proxy on port 9000 and registers `ray.util.sandbox.http.grpc_facade.add_servicers_to_server`, which exposes the `modal.client.ModalClient` and `modal.task_command_router.TaskCommandRouter` gRPC services.
-* `import_path` and `args`: Deploys `ray.util.sandbox.http.grpc_app:build_app` at `/` as the sole application on the Serve instance. Setting `advertise_url` to `http://127.0.0.1:9000` tells the facade to return that local URL as the command-router endpoint when you connect through `kubectl port-forward`.
+* `grpc_options`: Starts Ray Serve's gRPC proxy on port 9000 and registers `ray.sandbox.http.grpc_facade.add_servicers_to_server`, which exposes the `modal.client.ModalClient` and `modal.task_command_router.TaskCommandRouter` gRPC services.
+* `import_path` and `args`: Deploys `ray.sandbox.http.grpc_app:build_app` at `/` as the sole application on the Serve instance. Setting `advertise_url` to `http://127.0.0.1:9000` tells the facade to return that local URL as the command-router endpoint when you connect through `kubectl port-forward`.
 * `serve` and `serve-grpc` container ports: KubeRay uses the `serve` port 8000 to check the health of Ray Serve's proxy and exposes any port named `serve` or prefixed with `serve-` on the `rayservice-modal-sandbox-serve-svc` Kubernetes Service.
 * `num-cpus: "0"` on the head Pod: Prevents Ray from scheduling `SandboxHost` actors onto the head Pod, keeping untrusted sandboxes on worker Pods.
 * `securityContext` and `/dev/net/tun` on worker Pods: Sets `seccompProfile` and `appArmorProfile` to `Unconfined` so rootless `runsc` and `slirp4netns` can create user and network namespaces inside the worker container, and mounts `/dev/net/tun` from the node so `slirp4netns` can attach network interfaces for `network="public"` sandboxes.
@@ -457,11 +457,11 @@ The Modal Python SDK accepts plaintext `http://` URLs only when connecting to `l
     grpc_options:
       port: 9000
       grpc_servicer_functions:
-        - ray.util.sandbox.http.grpc_facade.add_servicers_to_server
+        - ray.sandbox.http.grpc_facade.add_servicers_to_server
     applications:
       - name: sandbox-facade
         route_prefix: /
-        import_path: ray.util.sandbox.http.grpc_app:build_app
+        import_path: ray.sandbox.http.grpc_app:build_app
         args:
           max_ttl_seconds: 86400
 ```

@@ -9,9 +9,9 @@ myst:
 # Sandbox API
 
 :::{note}
-Ray Sandboxes (`ray.util.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change before it graduates to stable.
-
-The package moved from `ray.experimental.sandbox` to `ray.util.sandbox`, which keeps the old path as a deprecated alias. See {ref}`ray-sandbox-migrate-from-experimental`.
+Ray Sandbox uses the {ref}`alpha <api-stability-alpha>` API. Import it with `from ray import sandbox`.
+Existing `ray.experimental.sandbox` imports still work and emit a deprecation warning.
+See {ref}`ray-sandbox-migrate-from-experimental`.
 :::
 
 For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
@@ -23,10 +23,10 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :nosignatures:
     :toctree: doc/
 
-    ray.util.sandbox.create
-    ray.util.sandbox.restore
-    ray.util.sandbox.Sandbox
-    ray.util.sandbox.SandboxRuntime
+    ray.sandbox.create
+    ray.sandbox.restore
+    ray.sandbox.Sandbox
+    ray.sandbox.SandboxRuntime
 ```
 
 ## Data structures and status
@@ -37,8 +37,8 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :toctree: doc/
     :template: autosummary/class_without_autosummary.rst
 
-    ray.util.sandbox.ExecResult
-    ray.util.sandbox.SandboxStatus
+    ray.sandbox.ExecResult
+    ray.sandbox.SandboxStatus
 ```
 
 ## Exceptions
@@ -48,9 +48,10 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :nosignatures:
     :toctree: doc/
 
-    ray.util.sandbox.SandboxError
-    ray.util.sandbox.SandboxCreationError
-    ray.util.sandbox.SandboxTimeoutError
-    ray.util.sandbox.SandboxExecError
-    ray.util.sandbox.SandboxNotFoundError
+    ray.sandbox.SandboxError
+    ray.sandbox.SandboxCreationError
+    ray.sandbox.SandboxTimeoutError
+    ray.sandbox.SandboxExecError
+    ray.sandbox.SandboxNotFoundError
+    ray.sandbox.SandboxFileTooLargeError
 ```

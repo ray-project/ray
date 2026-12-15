@@ -11,7 +11,7 @@ myst:
 Ray Sandboxes use [gVisor](https://gvisor.dev/docs/) to provide lightweight, kernel-isolated execution environments for running untrusted code and agent tool calls safely on Ray clusters.
 
 :::{warning}
-Ray Sandboxes (`ray.util.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change or disappear in any release before it graduates to stable.
+Ray Sandboxes (`ray.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change or disappear in any release before it graduates to stable.
 :::
 
 ## Background
@@ -38,7 +38,7 @@ Ray Sandboxes need the following on every Ray node that runs a sandbox:
 
 * **Linux**: x86_64 or arm64.
 * **gVisor (`runsc`)**: Install the `runsc` binary on worker nodes and make it reachable from the system `$PATH`.
-* **Ray**: version 2.58.0 or later. Releases that predate `ray.util.sandbox` provide the package as `ray.experimental.sandbox`. See {ref}`ray-sandbox-migrate-from-experimental`.
+* **Ray** version 2.58.0 or later. Releases before the move to `ray.sandbox` provide `ray.experimental.sandbox`. See {ref}`ray-sandbox-migrate-from-experimental`.
 * **erofs-utils**: `mkfs.erofs` 1.7 or later on the `$PATH`. Ray caches each image as an EROFS file that gVisor mounts inside its own kernel, so files in the sandbox keep the image's real owners and `chown` works for any uid, with no privileges or id mappings on the node. Sandbox creation fails without it.
 * **Overlayfs root filesystems**: Ray boots some sandboxes from a kernel overlayfs over their cached EROFS image, based on each sandbox's final OCI spec. Every worker needs `unshare`, `mount`, `mountpoint`, `flock`, and `setpriv` from util-linux for this. Workers without mount privileges also need `erofsfuse`, and so do workers with them whose kernel lacks the `erofs` driver or free loop devices. Workers without mount privileges that run as a user other than root need the `uidmap` package too. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
 * **slirp4netns (`network="public"` only)**: The [slirp4netns](https://github.com/rootless-containers/slirp4netns) binary on the `$PATH`, plus `/dev/net/tun` in the worker's environment. slirp4netns bridges each sandbox's private network namespace to the node. The `nsenter` and `setpriv` commands from util-linux 2.33 or later, which Ubuntu 20.04 and later include, must also be on the `$PATH`.
@@ -243,11 +243,19 @@ On a worker that can't mount an overlayfs root filesystem, a sandbox with such h
 
 (ray-sandbox-migrate-from-experimental)=
 
-## Moving from `ray.experimental.sandbox` to `ray.util.sandbox`
+## Moving from `ray.experimental.sandbox` to `ray.sandbox`
 
-Ray Sandboxes moved from `ray.experimental.sandbox` to `ray.util.sandbox`. Only the import path changed: the API, the `RAY_SANDBOX_*` environment variables, actor names and namespaces, cached images, checkpoints, and the HTTP and gRPC APIs stay the same. Replace `ray.experimental.sandbox` with `ray.util.sandbox` in imports and in import paths such as Serve's `ray.util.sandbox.http.app:build_app`. Loggers follow the module names, such as `ray.util.sandbox.runtime`, so update logging configuration that names `ray.experimental.sandbox` loggers.
+Upgrade the driver and workers before switching imports. Older Ray versions can read only the old path.
 
-The old path `ray.experimental.sandbox` keeps working as an alias of `ray.util.sandbox`. It gives you the same modules and classes, and its first import in a process emits a deprecation warning. A later Ray release removes the alias. Releases that predate `ray.util.sandbox` provide only `ray.experimental.sandbox`.
+| Where | Old path | New path |
+| --- | --- | --- |
+| Python | `from ray.experimental import sandbox` | `from ray import sandbox` |
+| Serve REST app | `ray.experimental.sandbox.http.app:build_app` | `ray.sandbox.http.app:build_app` |
+| Serve gRPC app | `ray.experimental.sandbox.http.grpc_app:build_app` | `ray.sandbox.http.grpc_app:build_app` |
+| Logger | `ray.experimental.sandbox.runtime` | `ray.sandbox.runtime` |
+
+The old import path is a deprecated alias. Both paths return the same modules and classes, so existing pickles and Serve configurations still load. The first import through the old path in a process emits a deprecation warning.
+The move leaves `RAY_SANDBOX_*` settings, actor names, namespaces, cached images, checkpoints, and the HTTP and gRPC wire formats unchanged.
 
 ## Usage patterns and examples
 
@@ -257,7 +265,7 @@ Use `sandbox.create()` to start an isolated environment from any container image
 
 ```python
 import ray
-from ray.util import sandbox
+from ray import sandbox
 
 ray.init()
 
@@ -294,7 +302,7 @@ Earlier Ray versions had a `readonly` option, which defaulted to a read-only roo
 ```python
 import textwrap
 import ray
-from ray.util import sandbox
+from ray import sandbox
 
 ray.init()
 
@@ -355,7 +363,7 @@ Registry credentials come from `$DOCKER_CONFIG/config.json` on the node that run
 
 ```python
 import ray
-from ray.util import sandbox
+from ray import sandbox
 
 sb = sandbox.create(image="python:3.12-slim")
 ray.get(sb.exec.remote("pip install httpx"))
@@ -374,7 +382,7 @@ A sandbox actor runs one call at a time, so calls such as `exec()` wait until a 
 `SandboxRuntime.commit()` does the same for a sandbox that you manage without an actor:
 
 ```python
-from ray.util.sandbox.runtime import SandboxRuntime
+from ray.sandbox.runtime import SandboxRuntime
 
 runtime = SandboxRuntime()
 instance = runtime.create("python:3.12-slim")
@@ -389,7 +397,7 @@ Because `Sandbox` is a standard Ray actor, you can instantiate it directly with 
 
 ```python
 import ray
-from ray.util.sandbox import Sandbox
+from ray.sandbox import Sandbox
 
 ray.init()
 
@@ -425,7 +433,7 @@ Sandbox GPU ids number GPUs in NVML's order, which is PCI bus order. CUDA number
 
 ```python
 import ray
-from ray.util.sandbox import Sandbox
+from ray.sandbox import Sandbox
 
 ray.init()
 
@@ -443,7 +451,7 @@ You can also create a GPU enabled sandbox inside a pre-existing actor using `San
 
 ```python
 import ray
-from ray.util.sandbox.runtime import SandboxRuntime
+from ray.sandbox.runtime import SandboxRuntime
 
 @ray.remote(num_gpus=2)
 class GpuSandboxPool:
@@ -481,7 +489,7 @@ If you're building custom RL environment actors or specialized rollout workers, 
 
 ```python
 import ray
-from ray.util.sandbox.runtime import SandboxRuntime
+from ray.sandbox.runtime import SandboxRuntime
 
 @ray.remote
 class SandboxPool:
@@ -523,7 +531,7 @@ The following example demonstrates checkpointing a warmed environment and branch
 
 ```python
 import ray
-from ray.util import sandbox
+from ray import sandbox
 
 ray.init()
 
@@ -611,7 +619,7 @@ Internet access, DNS, and Linux capabilities each have a first-class option: `ne
 
 ```python
 import ray
-from ray.util import sandbox
+from ray import sandbox
 
 ray.init()
 
@@ -746,8 +754,8 @@ A `public` sandbox can reach the whole internet, so code inside it can send data
 To give a sandbox internet access, use `network="public"`. Pair it with `DOCKER_DEFAULT_CAPABILITIES` so standard images behave the way they do under Docker, because `apt-get`, `tar` ownership restore, and similar operations all need those capabilities:
 
 ```python
-from ray.util import sandbox
-from ray.util.sandbox import DOCKER_DEFAULT_CAPABILITIES
+from ray import sandbox
+from ray.sandbox import DOCKER_DEFAULT_CAPABILITIES
 
 sb = sandbox.create(
     image="python:3.10-slim",
@@ -785,8 +793,8 @@ Leaving out internal addresses is a best effort, not a boundary you can rely on 
 Pass `cidr_allowlist` to replace the default `["internet"]` with the destinations a `public` sandbox needs. Ray drops everything else for every protocol. The denylist and DNS work the same way with any allowlist. The following sandbox reaches HTTPS servers on the internet and port 8000 on `10.0.0.84`, and nothing else:
 
 ```python
-from ray.util import sandbox
-from ray.util.sandbox import DOCKER_DEFAULT_CAPABILITIES
+from ray import sandbox
+from ray.sandbox import DOCKER_DEFAULT_CAPABILITIES
 
 sb = sandbox.create(
     image="python:3.10-slim",
@@ -837,7 +845,7 @@ ray.get(sb.set_egress_allowlist.remote(["internet:443"]))
 With `SandboxRuntime`, pass the sandbox's instance ID. The following example installs a package over HTTPS, then cuts the sandbox off from everything but DNS:
 
 ```python
-from ray.util.sandbox import SandboxRuntime
+from ray.sandbox import SandboxRuntime
 
 runtime = SandboxRuntime()
 instance_id = runtime.create(
@@ -900,7 +908,7 @@ If the sandbox can't reach any resolver, `network="host"` uses the node's own `/
 
 `SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
 
-A backend subclasses `ray.util.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
+A backend subclasses `ray.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
 
 Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
 
@@ -921,6 +929,8 @@ pip install ate-env-rl
 ```
 
 The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
+
+Substrate reads with a byte limit, including reads through the HTTP API, require a regular file and a guest image with `/bin/sh` and `head -c`. The guest reads at most one byte beyond the limit to detect oversized files. Reads without a limit use the SDK directly.
 
 Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
 
@@ -976,8 +986,8 @@ A Substrate checkpoint is a suspended environment that belongs to the checkpoint
 | --- | --- |
 | `checkpoint(sid, leave_running=False)` | Suspends the sandbox, which becomes the checkpoint. In this process, `exec(sid)` then raises an error and `delete(sid)` does nothing. |
 | `checkpoint(sid, leave_running=True)` | Copies the sandbox into a new suspended environment, which becomes the checkpoint. The sandbox keeps its state, and its later changes don't reach the checkpoint. The fork pauses the sandbox for the length of the call, and its next command wakes it. |
-| `checkpoint(sid)` without `checkpoint_path` | Returns a `substrate://` handle that restores on any node. Each checkpoint has its own handle. `ray.util.sandbox.restore()` also accepts the handle as a string. |
-| `checkpoint(sid, checkpoint_path, remote=...)` | Writes a manifest that `ray.util.sandbox.restore()` reads, in files that only the user can read, as on gVisor. `remote` says whether every node mounts the path, which must then be absolute. Like gVisor, it refuses a non-empty directory that holds no checkpoint. |
+| `checkpoint(sid)` without `checkpoint_path` | Returns a `substrate://` handle that restores on any node. Each checkpoint has its own handle. `ray.sandbox.restore()` also accepts the handle as a string. |
+| `checkpoint(sid, checkpoint_path, remote=...)` | Writes a manifest that `ray.sandbox.restore()` reads, in files that only the user can read, as on gVisor. `remote` says whether every node mounts the path, which must then be absolute. Like gVisor, it refuses a non-empty directory that holds no checkpoint. |
 | `restore(checkpoint)` | Returns a new sandbox copied from the checkpoint with one fork call, and leaves the checkpoint in place. If a new checkpoint replaced the one it copied during the fork, the backend deletes the copy and copies the new checkpoint instead, while `timeout_seconds` lasts. |
 | `restore(checkpoint, resume_in_place=True)` | Returns the checkpointed environment itself, without a remote call. Substrate wakes it on its next command. The checkpoint is used up, and another restore of it raises `SandboxError`. |
 | `delete(copy)` | Deletes that sandbox only. |
@@ -1013,19 +1023,19 @@ The Ray Sandboxes subsystem has the following layers:
                                   |
                                   v
 +-------------------------------------------------------------------+
-|                      ray.util.sandbox                     |
+|                            ray.sandbox                            |
 |           (High-level create() API & Sandbox Ray Actor)           |
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-|                  ray.util.sandbox.runtime                 |
+|                  ray.sandbox.runtime                 |
 |                      SandboxRuntime Interface                     |
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-|                 ray.util.sandbox.backend                  |
+|                 ray.sandbox.backend                  |
 |               GVisorSandboxBackend (runsc OCI)                    |
 +-------------------------------------------------------------------+
                                   |
@@ -1042,11 +1052,11 @@ The Ray Sandboxes subsystem has the following layers:
 
 ### Core components
 
-* **High-level helpers ({func}`~ray.util.sandbox.create`, {func}`~ray.util.sandbox.restore`)**: Spawns a Ray actor that encapsulates the sandbox lifecycle (or restores a snapshot) and returns an `ActorHandle`.
-* **Sandbox actor ({class}`~ray.util.sandbox.Sandbox`)**: A Ray actor that serves as a proxy to forward command execution, file I/O, and snapshot checkpointing to the isolated sandbox instance while managing the scheduling and lifecycle of the sandbox.
-* **Sandbox runtime ({class}`~ray.util.sandbox.SandboxRuntime`)**: A low-level abstraction that manages the lifecycle, checkpointing, and restoration of local sandboxes, image pulling and caching, and interactions with the execution backend.
-* **gVisor backend (`ray.util.sandbox.backend.GVisorSandboxBackend`)**: Executes commands, manages snapshots (`runsc checkpoint` / `runsc restore`), and isolates processes through gVisor's OCI runtime (`runsc`).
-* **Image manager (`ray.util.sandbox.image_manager.ImageManager`)**: Automatically pulls container images from sources such as Docker Hub, GHCR, or local tar archives, extracts root filesystems into `/tmp/ray/sandbox/images`, and builds OCI `config.json` runtime specifications.
+* **High-level helpers ({func}`~ray.sandbox.create`, {func}`~ray.sandbox.restore`)**: Spawns a Ray actor that encapsulates the sandbox lifecycle (or restores a snapshot) and returns an `ActorHandle`.
+* **Sandbox actor ({class}`~ray.sandbox.Sandbox`)**: A Ray actor that serves as a proxy to forward command execution, file I/O, and snapshot checkpointing to the isolated sandbox instance while managing the scheduling and lifecycle of the sandbox.
+* **Sandbox runtime ({class}`~ray.sandbox.SandboxRuntime`)**: A low-level abstraction that manages the lifecycle, checkpointing, and restoration of local sandboxes, image pulling and caching, and interactions with the execution backend.
+* **gVisor backend (`ray.sandbox.backend.GVisorSandboxBackend`)**: Executes commands, manages snapshots (`runsc checkpoint` / `runsc restore`), and isolates processes through gVisor's OCI runtime (`runsc`).
+* **Image manager (`ray.sandbox.image_manager.ImageManager`)**: Automatically pulls container images from sources such as Docker Hub, GHCR, or local tar archives, extracts root filesystems into `/tmp/ray/sandbox/images`, and builds OCI `config.json` runtime specifications.
 
 ## Security and isolation model
 
@@ -1095,7 +1105,7 @@ A CPU limit caps what a sandbox uses but doesn't reserve CPU time for it. Other 
 
 ## HTTP API service
 
-Ray Sandbox ships an experimental REST API service so you can manage sandboxes from outside the Ray cluster with nothing but an HTTP client and a bearer token. The service is a FastAPI app on Ray Serve (`ray.util.sandbox.http`). Each sandbox is held by a named, detached actor, so the service itself is stateless and its replicas can scale or restart without losing sandboxes.
+Ray Sandbox ships an experimental REST API service so you can manage sandboxes from outside the Ray cluster with nothing but an HTTP client and a bearer token. The service is a FastAPI app on Ray Serve (`ray.sandbox.http`). Each sandbox is held by a named, detached actor, so the service itself is stateless and its replicas can scale or restart without losing sandboxes.
 
 Image pulls and commands can far outlive an HTTP request and the load balancer in front of a deployed service, so creation and execution are asynchronous. `POST` returns immediately and clients poll, optionally long-polling with `wait_seconds` for up to 30 seconds per request.
 
@@ -1111,11 +1121,11 @@ All endpoints sit under `/api/v1`. Except for `GET /health`, they require `Autho
 | `GET /sandboxes/{id}?wait_seconds=N` | Sandbox status. Long-polls while it boots. |
 | `DELETE /sandboxes/{id}` | Terminate the sandbox and its actor. Idempotent from any state. Answers `terminating` instead of `terminated` when the actor is still being scheduled or busy tearing down. It finishes and exits on its own. |
 | `POST /sandboxes/{id}/execs` | Start a command. Returns `202` with an `exec_id`, or `409` while the sandbox isn't running. A string command runs under the sandbox's shell, `/bin/bash` by default and configurable per sandbox and per exec via `shell`. A list runs argv-style. |
-| `GET /sandboxes/{id}/execs/{exec_id}?wait_seconds=N` | Exec status and result: `running`, `completed` with `exit_code`, `stdout`, and `stderr`, `timeout`, or `error`. Output is capped per stream by `max_output_bytes` with a loud truncation marker. |
+| `GET /sandboxes/{id}/execs/{exec_id}?wait_seconds=N` | Exec status and result: `running`, `completed` with `exit_code`, `stdout`, and `stderr`, `timeout`, or `error`. Output is capped per stream by `max_output_bytes` with a loud truncation marker. The server reads output past the cap and drops it, so a command's output never takes more memory than the cap. A sandbox keeps its last `max_exec_history` results, and drops the oldest sooner once they hold more than `max_exec_history_bytes`, by default room for four full-size results; a dropped result returns `404 exec_not_found`. |
 | `PUT /sandboxes/{id}/files?path=/abs/path` | Write the raw request body to a file in the sandbox. Returns `413` above `max_file_bytes`, and `409 write_failed` when the sandbox can't write the path, such as a directory or a read-only mount. Pass `append=true` to extend the file, which lets clients chunk large uploads under proxy body-size limits. |
-| `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. |
+| `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. Returns `413 file_too_large` for a file larger than `max_file_bytes`, and the server stops reading it at that size. |
 
-Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
+Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `413 file_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
 
 Keep this server behavior in mind:
 
@@ -1133,7 +1143,7 @@ On a Linux machine or cluster with `runsc` on `PATH`:
 ```bash
 pip install "ray[serve]"
 export RAY_SANDBOX_API_TOKEN=dev-token   # Required: build_app refuses to build without it.
-serve run ray.util.sandbox.http.app:build_app
+serve run ray.sandbox.http.app:build_app
 ```
 
 ```bash
@@ -1152,10 +1162,10 @@ curl -s -H "Authorization: Bearer dev-token" \
   http://localhost:8000/api/v1/sandboxes
 ```
 
-Builder arguments configure the server. See `ray.util.sandbox.http.schemas.SandboxAPISettings` for the full list. For example:
+Builder arguments configure the server. See `ray.sandbox.http.schemas.SandboxAPISettings` for the full list. For example:
 
 ```bash
-serve run ray.util.sandbox.http.app:build_app max_ttl_seconds=86400 num_replicas=2
+serve run ray.sandbox.http.app:build_app max_ttl_seconds=86400 num_replicas=2
 ```
 
 `serve run` passes each command-line argument as a string, so set list settings such as `allowed_network_modes` in a Serve config file instead. For example, the following config also accepts `host` sandboxes:
@@ -1164,7 +1174,7 @@ serve run ray.util.sandbox.http.app:build_app max_ttl_seconds=86400 num_replicas
 # serve_config.yaml
 applications:
   - name: sandbox-api
-    import_path: ray.util.sandbox.http.app:build_app
+    import_path: ray.sandbox.http.app:build_app
     args:
       allowed_network_modes: ["none", "public", "host"]
 ```
@@ -1175,7 +1185,7 @@ serve run serve_config.yaml
 
 ### Deploying as an Anyscale service
 
-Build a cluster image whose nodes have every tool in [Requirements](#requirements). Start from one of the Dockerfiles there, and change the base image of its last stage to an Anyscale image, such as `anyscale/ray:2.58.0-py312`. On a Ray release that predates `ray.util.sandbox`, write `ray.experimental.sandbox` in the service's `import_path` instead.
+Build a cluster image whose nodes have every tool in [Requirements](#requirements). Start from one of the Dockerfiles there, and change the base image of its last stage to an Anyscale image, such as `anyscale/ray:2.58.0-py312`.
 
 Then deploy the builder as the service's application:
 
@@ -1186,7 +1196,7 @@ image_uri: <your-registry>/ray-sandbox-api:latest
 query_auth_token_enabled: false
 applications:
   - name: sandbox-api
-    import_path: ray.util.sandbox.http.app:build_app
+    import_path: ray.sandbox.http.app:build_app
     args:
       max_ttl_seconds: 86400
 ```
@@ -1206,27 +1216,27 @@ Hand clients the service's base URL and the API token. Consumers such as the [Ha
 
 ```bash
 docker run --privileged -p 8000:8000 \
-  -v ~/path/to/ray/python/ray/util/sandbox:/overlay:ro \
+  -v ~/path/to/ray/python/ray/sandbox:/overlay:ro \
   rayproject/ray:nightly-py312 bash -lc '
     pip install "ray[serve]" &&
     SITE=$(python -c "import ray, os; print(os.path.dirname(ray.__file__))") &&
-    cp -r /overlay/* "$SITE/util/sandbox/" &&
+    cp -r /overlay/* "$SITE/sandbox/" &&
     ARCH=$(uname -m | sed "s/arm64/aarch64/") &&
     curl -fsSL -o /usr/local/bin/runsc "https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}/runsc" &&
     chmod +x /usr/local/bin/runsc &&
-    RAY_SANDBOX_API_TOKEN=dev-token serve run --host 0.0.0.0 ray.util.sandbox.http.app:build_app'
+    RAY_SANDBOX_API_TOKEN=dev-token serve run --host 0.0.0.0 ray.sandbox.http.app:build_app'
 ```
 
 ### gRPC facade for third-party sandbox clients
 
-`ray.util.sandbox.http.grpc_facade` serves the same detached sandbox actors over gRPC. It implements the subset of a third-party sandbox SDK's control-plane and command-router services that the SDK's Sandbox API uses, so you can point an unmodified client at a Ray cluster to create sandboxes, run commands, and use the client's filesystem API.
+`ray.sandbox.http.grpc_facade` serves Ray sandboxes over gRPC. It implements the subset of a third-party sandbox SDK's control-plane and command-router services that the SDK's Sandbox API uses, so you can point an unmodified client at a Ray cluster to create sandboxes, run commands, and use the client's filesystem API.
 
 The facade requires `ray[default]`, not the Serve extra. Run it on a node that can reach the cluster, with a token that clients must present:
 
 ```bash
 pip install "ray[default]"
 export RAY_SANDBOX_API_TOKEN=$(openssl rand -hex 32)
-python -m ray.util.sandbox.http.grpc_facade \
+python -m ray.sandbox.http.grpc_facade \
   --host 0.0.0.0 --port 50051 --advertise-url https://<facade-endpoint>
 ```
 
@@ -1262,16 +1272,16 @@ The facade handles each of the client SDK's network settings as follows:
 
 #### Serve the facade with Ray Serve
 
-`ray.util.sandbox.http.grpc_app` serves the facade through Ray Serve's gRPC proxy instead of the facade's own server, so you can deploy it as a Serve application, such as an Anyscale service. Name two functions in the Serve config: the facade's `add_servicers_to_server` registers its gRPC services with the proxy, and `grpc_app.build_app` builds the application.
+`ray.sandbox.http.grpc_app` serves the facade through Ray Serve's gRPC proxy instead of the facade's own server, so you can deploy it as a Serve application, such as an Anyscale service. Name two functions in the Serve config: the facade's `add_servicers_to_server` registers its gRPC services with the proxy, and `grpc_app.build_app` builds the application.
 
 ```yaml
 grpc_options:
   grpc_servicer_functions:
-    - ray.util.sandbox.http.grpc_facade.add_servicers_to_server
+    - ray.sandbox.http.grpc_facade.add_servicers_to_server
 applications:
   - name: sandbox-facade
     route_prefix: /
-    import_path: ray.util.sandbox.http.grpc_app:build_app
+    import_path: ray.sandbox.http.grpc_app:build_app
 ```
 
 The application needs `ray[serve]`. Set `RAY_SANDBOX_API_TOKEN` both where the application is built and where its replica runs: `build_app` and the replica each refuse to start without a token, because Serve's proxies listen on every node's address, where other Pods and processes on the cluster's network can reach them. To run more than one replica, set `num_replicas` in the application's `args`. Keep it the only application on its Serve instance, because clients don't send the `application` metadata that Serve uses to choose among several.
@@ -1287,11 +1297,11 @@ grpc_options:
     - modal.client.ModalClient
     - modal.task_command_router.TaskCommandRouter
   grpc_servicer_functions:
-    - ray.util.sandbox.http.grpc_facade.add_servicers_to_server
+    - ray.sandbox.http.grpc_facade.add_servicers_to_server
 applications:
   - name: sandbox-facade
     route_prefix: /
-    import_path: ray.util.sandbox.http.grpc_app:build_app
+    import_path: ray.sandbox.http.grpc_app:build_app
 ```
 
 The TLS endpoint in front of the facade must accept HTTP/2 from a client that doesn't negotiate it. The client SDK's command-router connection, which carries commands and file operations, offers no ALPN in its TLS handshake (releases through 1.6.1) and then speaks HTTP/2 anyway. Envoy accepts that connection, because it detects HTTP/2 from the client's connection preface. ingress-nginx doesn't: behind it, creating and terminating sandboxes works, but running commands and file operations fail. On Anyscale, deploy the service to a Kubernetes cloud whose operator routes services through an Envoy Gateway (`networking.gateway` in the operator's Helm values) rather than ingress-nginx.
@@ -1317,6 +1327,82 @@ spec:
 ```
 
 ingress-nginx defaults to 1 MiB per request and 60 seconds without data from the backend, which cap file writes at about 7.5 MiB and output reads on a running command at about 11 minutes, once the SDK's retries run out. The annotations `nginx.ingress.kubernetes.io/proxy-body-size: "0"`, `nginx.ingress.kubernetes.io/proxy-read-timeout`, and `nginx.ingress.kubernetes.io/proxy-send-timeout` on the facade's Ingress raise those limits, but no ingress-nginx setting lets it serve the client SDK's command-router connection.
+
+#### Node hosting
+
+By default, the facade runs each unnamed sandbox on a node host: one detached actor per node, named `sandbox-node-host-` followed by the node ID, in the facade's Ray namespace. A node host runs the facade's unnamed sandboxes on its node in one Ray worker process, so a create doesn't wait for Ray to start a worker process and register an actor for the sandbox. A placement group on the node reserves the resources that the sandbox's own actor would have requested, and the autoscaler sees it as it sees an actor's request. When no node has room, a create waits up to `scheduling_grace_seconds`, 60 seconds by default, and then fails with `UNAVAILABLE`, which the client SDK retries.
+
+Named sandboxes always get an actor of their own. The REST API ignores `host_mode` and always creates one actor per sandbox.
+
+Sharing a process changes what a failure costs and what a node runs at once:
+
+* One host process runs all of a node's sandboxes, so if it crashes or runs out of memory, every sandbox on its node ends. A sandbox with its own actor ends only with that actor. To go back to one actor per sandbox, set `host_mode: actor`, as described below.
+* A host reads a command's whole output, and a whole file that a client reads, into its memory, and keeps the last `max_exec_history` of these per sandbox, with command output cut to `max_output_bytes` per stream, so one sandbox that prints or reads a lot of data can run the host out of memory and end every sandbox on its node.
+* The sandboxes on a node share their host's 512 threads for image pulls, boots, file transfers, status checks of running sandboxes, and running commands. A command holds its thread until it exits. Beyond 512 of these at once on a node, new ones wait for a thread, and so do status checks. A sandbox with its own actor has threads of its own.
+
+To give every sandbox its own detached actor, set `host_mode: actor` in the application's `args`, or pass `--host-mode actor` to `python -m ray.sandbox.http.grpc_facade`. Each sandbox then costs a Ray worker process, and a create waits for Ray to start one. `reservation_slab_cpus`, `warm_pool`, and `host_channel` configure node hosts, so with `host_mode: actor` they have no effect.
+
+#### Upgrade from one actor per sandbox
+
+Earlier versions of the facade created one actor per sandbox. After an upgrade, expect these changes:
+
+* When a facade replica starts, it starts a node host on every alive node with CPUs, including nodes that never run a sandbox, and waits up to 5 minutes for them in the background. A host that doesn't start is logged as a warning. The first sandbox placed on a node without a host starts one, as on a node that joins later. Each host is a zero-CPU actor and one Ray worker process.
+* While a node host runs, Ray counts its node as busy, so the autoscaler doesn't remove the node. A host that has held no sandbox, slab, or warm pool for 10 minutes exits, so its node can scale down, and the next sandbox placed on that node starts a new host. A host with a warm pool never exits on its own, so its node stays until you retire the host as described in [Retire node hosts](#retire-node-hosts).
+* Node hosts are detached, so they outlive the facade's replicas and its Serve application. Replicas in the same namespace share them, and each replica sends them its settings when it starts. Deploy facades with different settings in different namespaces.
+* Sandboxes created before the upgrade keep their own actors, and the facade keeps serving them.
+* A create that finds no room fails with `UNAVAILABLE` after `scheduling_grace_seconds`, instead of returning a sandbox that waits for its actor to be scheduled.
+
+#### Roll back to one actor per sandbox
+
+Redeploy the facade with `host_mode: actor` in the same namespace. New sandboxes get their own actors, and the facade keeps serving the sandboxes on node hosts until they end. A facade with `host_mode: actor` never configures node hosts. A host without a warm pool exits 10 minutes after its last sandbox and slab are gone, and a host with one keeps its pool running until you retire it.
+
+#### Tune node hosting
+
+The following settings tune node hosts. Slabs and warm pools hold cluster capacity even while no client uses them, so enable one setting at a time and measure create latency, failed creates, reserved CPUs, and memory.
+
+* `reservation_slab_cpus` lets sandboxes that request only CPUs share placement groups. With `reservation_slab_cpus: 4`, a host reserves CPUs four at a time, one placement group per slab, and fits up to eight 0.5-CPU sandboxes into each slab, so a burst of creates costs Ray one placement group per slab rather than one per sandbox. A slab holds all of its CPUs while any sandbox uses it and for 60 seconds after the last one ends, so a single 0.5-CPU sandbox on a node keeps 4 CPUs reserved. A host never reserves more than its node has free. A sandbox with a memory request or a custom resource gets a placement group of its own. The default, `0`, gives every sandbox its own placement group.
+* `warm_pool` keeps sandboxes booted on every node host. A create with a pool's image and network mode, and no working directory, resource limits, or egress allowlist, takes a ready sandbox at once, and the host boots a replacement. A client SDK create that doesn't block its network has the `public` mode. For example, `[{"image": "python:3.12-slim", "network": "public", "size": 2, "cpu": 0.5}]` keeps two `python:3.12-slim` sandboxes running on every node, 200 sandboxes on 100 nodes, each using the memory and processes of a running sandbox. Ready sandboxes reserve no Ray resources, so Ray's scheduler doesn't see the memory they use, and a host with a pool never exits on its own. With `cpu` set and a positive `reservation_slab_cpus`, each time a facade replica configures a host, the host also tops its free slab capacity up to `size` times `cpu` CPUs, 1 CPU in this example, so a burst of creates soon after finds its reservations ready: with `reservation_slab_cpus: 4`, that's a 4-CPU slab on every node, 400 CPUs on 100 nodes. These are ordinary slabs, released once no sandbox has used them for 60 seconds.
+* `host_channel: true` sends the facade's reads of sandbox status and of command output, which includes the contents of files that clients read, over a direct TCP connection from each replica to each node host instead of Ray calls. Every other call, and any read that the connection can't answer, goes through Ray. Each host listens on its node's IP address at a port that the operating system picks, so the facade's replicas must be able to reach every node on any TCP port. The connection authenticates with a token, but the token and the data cross the network in plaintext, so enable the channel only on a trusted, isolated network. The facade refuses to start with `host_channel: true` on a cluster that uses TLS (`RAY_USE_TLS=1`). A facade deployed with `host_channel: false` closes the listeners of the hosts it configures.
+
+#### Retire node hosts
+
+A node host without a warm pool exits on its own 10 minutes after its last sandbox and slab are gone, but a host with a warm pool stays alive after the deployment that started it is deleted or rolled back. To retire the hosts of a namespace at once, first stop every facade that places sandboxes on them: delete its application, or redeploy it with `host_mode: actor`. Then run the following script in a Ray driver connected to the cluster. It configures each host with no warm pool, no slabs, and no host channel, which shuts down the host's ready sandboxes, waits until the host runs no sandboxes, and then kills it. Ray removes the placement groups of a host when the host dies.
+
+```python
+import time
+
+import ray
+from ray.util import list_named_actors
+
+NAMESPACE = "ray_sandbox_api"  # The facade's `namespace` setting.
+
+ray.init(address="auto")
+hosts = [
+    ray.get_actor(actor["name"], namespace=NAMESPACE)
+    for actor in list_named_actors(all_namespaces=True)
+    if actor["namespace"] == NAMESPACE
+    and actor["name"].startswith("sandbox-node-host-")
+]
+ray.get(
+    [
+        host.configure.remote(slab=None, warm_pool=[], warm_settings=None)
+        for host in hosts
+    ]
+)
+while hosts:
+    busy = []
+    for host in hosts:
+        if ray.get(host.sandbox_ids.remote()):
+            busy.append(host)
+        else:
+            ray.kill(host)
+    hosts = busy
+    if hosts:
+        print(f"{len(hosts)} node hosts still run sandboxes")
+        time.sleep(30)
+```
+
+A sandbox runs until it's terminated or its timeout ends, which can take up to `max_ttl_seconds`. To end the remaining sandboxes sooner, kill their hosts with `ray.kill`, which ends every sandbox on the host.
 
 ## API reference
 

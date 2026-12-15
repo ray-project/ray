@@ -1,4 +1,4 @@
-"""Deprecated alias of :mod:`ray.util.sandbox`, where Ray Sandbox moved.
+"""Deprecated alias of :mod:`ray.sandbox`, where Ray Sandbox moved.
 
 Importing ``ray.experimental.sandbox`` or any module under it returns the
 module object of the new path, not a copy, so classes, actor definitions,
@@ -13,11 +13,11 @@ import importlib.util
 import sys
 import warnings
 
-import ray.util.sandbox
+import ray.sandbox
 from ray.util.annotations import RayDeprecationWarning
 
 _OLD = "ray.experimental.sandbox"
-_NEW = "ray.util.sandbox"
+_NEW = "ray.sandbox"
 
 
 class _AliasLoader(importlib.abc.Loader):
@@ -36,7 +36,9 @@ class _AliasLoader(importlib.abc.Loader):
 
     def get_code(self, fullname):
         # Lets `python -m ray.experimental.sandbox.<module>` run the new module.
-        return importlib.util.find_spec(self._target).loader.get_code(self._target)
+        spec = importlib.util.find_spec(self._target)
+        get_code = getattr(spec.loader, "get_code", None) if spec is not None else None
+        return get_code(self._target) if get_code is not None else None
 
 
 class _AliasFinder(importlib.abc.MetaPathFinder):
@@ -60,4 +62,4 @@ warnings.warn(
     stacklevel=2,
 )
 sys.meta_path.insert(0, _AliasFinder())
-sys.modules[_OLD] = ray.util.sandbox
+sys.modules[_OLD] = ray.sandbox
