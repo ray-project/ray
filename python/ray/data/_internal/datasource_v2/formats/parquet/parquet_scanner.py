@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
 
 import pyarrow as pa
 from typing_extensions import override
@@ -8,7 +8,11 @@ from ray.data._internal.datasource_v2.common.arrow_file_scanner import ArrowFile
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
-from ray.data._internal.datasource_v2.common.pushdown_utils import combine_predicates
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    combine_predicates,
+    float_column_names,
+    is_statistics_safe,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (
     ParquetFileReader,
 )
@@ -16,23 +20,47 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     check_for_legacy_tensor_type,
 )
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
+from ray.data._internal.datasource_v2.interfaces.pushdown import (
+    SupportsMinMaxPushdown,
+)
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
-from ray.data.expressions import Expr
+from ray.data.expressions import Expr, Operation
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_and_split_predicate_chain,
+)
 from ray.util.annotations import DeveloperAPI
+
+
+def _has_exact_statistics(dtype: pa.DataType) -> bool:
+    """Whether Parquet statistics give a column of this type its exact min and max.
+
+    Decimals and strings are left out: writers may round or truncate them.
+    """
+    return (
+        pa.types.is_boolean(dtype)
+        or pa.types.is_integer(dtype)
+        or pa.types.is_float32(dtype)
+        or pa.types.is_float64(dtype)
+        or pa.types.is_date(dtype)
+        or pa.types.is_timestamp(dtype)
+        or pa.types.is_time(dtype)
+    )
 
 
 @DeveloperAPI
 @dataclass(frozen=True)
-class ParquetScanner(ArrowFileScanner):
+class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     """Parquet-specific scanner implementation.
 
     Inherits filter pushdown, column pruning, limit pushdown, and file
     shuffle from ArrowFileScanner. Partition pruning retains files whose
     path cannot determine the predicate. Reader creation keeps that predicate
     for row filtering, alongside adaptive batch sizing and the Parquet-only
-    legacy-tensor-type schema check.
+    legacy-tensor-type schema check. Min/max pushdown answers a global
+    ``min()`` or ``max()`` from row group statistics.
     """
 
     target_block_size: Optional[int] = None
@@ -45,6 +73,51 @@ class ParquetScanner(ArrowFileScanner):
     # ``pre_buffer``, ``dictionary_columns``). Carries the deprecated
     # ``dataset_kwargs`` payload from ``read_parquet`` to the worker.
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
+    # Columns whose min and max the reader may answer from row group statistics.
+    min_max_columns: Tuple[str, ...] = ()
+    # The reader ``create_reader`` builds; a format whose files are Parquet
+    # can substitute a subclass.
+    reader_class: ClassVar[Type[ParquetFileReader]] = ParquetFileReader
+    # ``ParquetFileReader`` adds each file's partition values before filtering.
+    reader_filters_partition_columns: ClassVar[bool] = True
+
+    @override
+    def push_min_max(self, columns: List[str]) -> Optional["ParquetScanner"]:
+        if self.min_max_columns == tuple(columns):
+            return self
+        # Statistics cover every row only when no filter or limit drops rows.
+        if not self.metadata_row_count_is_exact():
+            return None
+        schema = self.read_schema()
+        not_stored = self.partition_columns | self._synthesized_column_names()
+        for column in columns:
+            if (
+                column in not_stored
+                or column not in schema.names
+                or not _has_exact_statistics(dtype=schema.field(column).type)
+            ):
+                return None
+        return replace(
+            self.prune_columns(columns=columns), min_max_columns=tuple(columns)
+        )
+
+    @override
+    def push_filters(self, predicate: Expr) -> Tuple[ArrowFileScanner, Optional[Expr]]:
+        # Filters PyArrow would evaluate differently from Ray run after the read.
+        safe: List[Expr] = []
+        unsafe: List[Expr] = []
+        float_columns = float_column_names(self.schema)
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
+            if is_statistics_safe(predicate=conjunct, float_columns=float_columns):
+                safe.append(conjunct)
+            else:
+                unsafe.append(conjunct)
+        safe_predicate = _combine_predicate_chain(safe, Operation.AND)
+        unsafe_predicate = _combine_predicate_chain(unsafe, Operation.AND)
+        if safe_predicate is None:
+            return self, unsafe_predicate
+        scanner, residual = super().push_filters(predicate=safe_predicate)
+        return scanner, combine_predicates(residual, unsafe_predicate)
 
     @override
     def prune_partitions(self, predicate: Expr) -> "ParquetScanner":
@@ -91,7 +164,7 @@ class ParquetScanner(ArrowFileScanner):
         Returns:
             ParquetFileReader with all pushdowns and adaptive batch sizing.
         """
-        return ParquetFileReader(
+        return self.reader_class(
             batch_size=self.batch_size,
             columns=list(self.columns) if self.columns is not None else None,
             predicate=combine_predicates(self.predicate, self.partition_predicate),
@@ -103,4 +176,9 @@ class ParquetScanner(ArrowFileScanner):
             synthesized_columns=self.synthesized_columns,
             schema=self.schema,
             parquet_format_kwargs=dict(self.parquet_format_kwargs),
+            # A filter or limit pushed after the min/max would leave rows the
+            # statistics still count.
+            min_max_columns=(
+                self.min_max_columns if self.metadata_row_count_is_exact() else ()
+            ),
         )

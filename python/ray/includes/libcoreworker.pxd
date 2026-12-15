@@ -250,6 +250,9 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
         c_bool GetCurrentTaskRetryExceptions()
         CPlacementGroupID GetCurrentPlacementGroupId() const
         CWorkerID GetWorkerID()
+        void SetProducerFreedCallback(c_bool enabled, c_string concurrency_group)
+        c_bool ProducerFreedCallbackEnabled() const
+        const c_string &ProducerFreedCallbackConcurrencyGroup() const
         c_bool ShouldCaptureChildTasksInPlacementGroup()
         CActorID GetActorId() const
         const c_string GetActorName()
@@ -456,6 +459,7 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
             c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
             c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+            shared_ptr[CRayObject] *streaming_generator_completion_error,
             shared_ptr[LocalMemoryBuffer]
             &creation_task_exception_pb_bytes,
             c_bool *is_retryable_error,

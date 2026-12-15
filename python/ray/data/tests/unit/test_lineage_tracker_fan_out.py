@@ -15,10 +15,6 @@ from ray.data._internal.execution.lineage_tracker import (
 )
 from ray.data.tests.unit.lineage_tracker_util import release_inputs_and_submit
 
-#: The single seed output block that every child consumes in
-#: :attr:`FanOutMode.SHARED` fan-outs.
-_SHARED_OUTPUT_INDEX: OutputIndex = 0
-
 
 def _child_output_indices(
     child_position: int, num_inputs_per_child: int
@@ -59,33 +55,6 @@ def _register_fan_out(
                 )
                 for output_index in _child_output_indices(
                     child_position, num_inputs_per_child
-                )
-            ],
-        )
-
-
-def _register_shared_output_fan_out(
-    tracker: LineageTracker,
-    seed_task_id: LineageTaskId,
-    child_task_ids: List[LineageTaskId],
-    shared_output_index: OutputIndex = _SHARED_OUTPUT_INDEX,
-) -> None:
-    """Register and complete a seed task, then fan out children over one output.
-
-    Unlike :func:`_register_fan_out`, every child consumes the *same* seed output
-    block ``shared_output_index``, so the seed produces a single output shared by
-    the whole fan-out instead of one block per child. The children are left
-    submitted-but-not-complete; each test decides which ones finish.
-    """
-    tracker.register_task_submission(seed_task_id, dependencies=[])
-    tracker.register_task_complete(seed_task_id, num_outputs=shared_output_index + 1)
-    for child_task_id in child_task_ids:
-        tracker.register_task_submission(
-            child_task_id,
-            dependencies=[
-                ParentBlockOutput(
-                    parent_lineage_task_id=seed_task_id,
-                    output_index=shared_output_index,
                 )
             ],
         )
@@ -161,18 +130,6 @@ def _assert_reuse_statuses(
         )
 
 
-class FanOutMode(Enum):
-    """How the seed's output blocks are distributed across the fan-out's children."""
-
-    #: Each child consumes its own contiguous, non-overlapping slice of the
-    #: seed's outputs, so the seed produces one block (or
-    #: ``num_inputs_per_child`` blocks) per child.
-    PARTITIONED = "partitioned"
-    #: Every child consumes the *same* seed output block, so the seed produces a
-    #: single output shared by the whole fan-out.
-    SHARED = "shared"
-
-
 class SiblingState(Enum):
     """What the children that never fail are doing when a failure lands."""
 
@@ -208,11 +165,9 @@ class FanOutCase:
     #: Positions (within ``child_task_ids``) of the children that fail, in the
     #: order they fail.
     failed_child_positions: Tuple[int, ...]
-    fan_out_mode: FanOutMode = FanOutMode.PARTITIONED
     sibling_state: SiblingState = SiblingState.COMPLETED
     failure_mode: FailureMode = FailureMode.TOGETHER
-    #: How many seed outputs each child consumes. ``FanOutMode.SHARED`` ignores
-    #: this: there every child consumes the one shared block.
+    #: How many seed outputs each child consumes.
     num_inputs_per_child: int = 1
 
     @property
@@ -222,14 +177,10 @@ class FanOutCase:
     @property
     def seed_output_indices(self) -> List[OutputIndex]:
         """Every output block the seed produces for this fan-out."""
-        if self.fan_out_mode is FanOutMode.SHARED:
-            return [_SHARED_OUTPUT_INDEX]
         return list(range(self.num_children * self.num_inputs_per_child))
 
     def output_indices_for(self, child_position: int) -> List[OutputIndex]:
         """The seed outputs consumed by the child at ``child_position``."""
-        if self.fan_out_mode is FanOutMode.SHARED:
-            return [_SHARED_OUTPUT_INDEX]
         return _child_output_indices(child_position, self.num_inputs_per_child)
 
 
@@ -408,52 +359,6 @@ _FAN_OUT_RECOVERY_CASES = [
         ),
         id="two_of_five_fail_sequentially",
     ),
-    # The same seed output fans out to every child, and the failures land
-    # together: sibling plans claim the very same block at once.
-    pytest.param(
-        FanOutCase(
-            num_children=2,
-            failed_child_positions=(0,),
-            fan_out_mode=FanOutMode.SHARED,
-        ),
-        id="shared_output_one_of_two_fails_together",
-    ),
-    pytest.param(
-        FanOutCase(
-            num_children=2,
-            failed_child_positions=(0, 1),
-            fan_out_mode=FanOutMode.SHARED,
-        ),
-        id="shared_output_two_of_two_fail_together",
-    ),
-    pytest.param(
-        FanOutCase(
-            num_children=5,
-            failed_child_positions=(2, 4),
-            fan_out_mode=FanOutMode.SHARED,
-        ),
-        id="shared_output_two_of_five_fail_together",
-    ),
-    # The same seed output fans out to every child, and the failures land in
-    # separate rounds.
-    pytest.param(
-        FanOutCase(
-            num_children=2,
-            failed_child_positions=(0, 1),
-            fan_out_mode=FanOutMode.SHARED,
-            failure_mode=FailureMode.SEQUENTIAL_RECOVERED,
-        ),
-        id="shared_output_two_of_two_fail_sequentially",
-    ),
-    pytest.param(
-        FanOutCase(
-            num_children=5,
-            failed_child_positions=(2, 4),
-            fan_out_mode=FanOutMode.SHARED,
-            failure_mode=FailureMode.SEQUENTIAL_RECOVERED,
-        ),
-        id="shared_output_two_of_five_fail_sequentially",
-    ),
     # The surviving siblings never complete: they are still in flight when the
     # failures land, which must not change what the plans claim.
     pytest.param(
@@ -522,7 +427,7 @@ _FAN_OUT_RECOVERY_CASES = [
 def test_fan_out_child_failure_recovery(case: FanOutCase):
     """Fail children of a fan-out and check only the failed branches recover.
 
-    Graph (``FanOutMode.PARTITIONED``, one output block per edge)::
+    Graph (one output block per edge)::
 
         seed_task --output 0--> child_0
                   --output 1--> child_1
@@ -530,10 +435,8 @@ def test_fan_out_child_failure_recovery(case: FanOutCase):
 
     Every case here is the same shape -- one completed seed with ``n`` children
     hanging off its outputs, some subset of which fail -- varied along four axes
-    (see :class:`FanOutCase`): how the seed's outputs are spread over the
-    children (``fan_out_mode``, including the shared-block variant where all the
-    edges above carry ``output 0`` and ``num_inputs_per_child`` for edges
-    carrying several blocks), whether the children that never fail completed or
+    (see :class:`FanOutCase`): how many seed outputs each child consumes
+    (``num_inputs_per_child``), whether the children that never fail completed or
     are still in flight (``sibling_state``), which children fail
     (``failed_child_positions``), and how the failures interleave with the
     recoveries they trigger (``failure_mode``).
@@ -551,12 +454,11 @@ def test_fan_out_child_failure_recovery(case: FanOutCase):
         later plan.
       - Reuse status is scoped to a plan: only the outputs the plan's own child
         needs are OBJECT_REUSED. Every other output is OBJECT_PRUNED, whatever
-        its consumer is doing. A block shared by several children is
-        independently OBJECT_REUSED for each plan that needs it re-produced.
+        its consumer is doing.
       - Resubmitting a child for one plan discharges only that plan: the seed
         stops being claimed by it and has no pending children
         for it, while every other live plan keeps its pending child and reused
-        outputs untouched -- including a plan claiming the very same block.
+        outputs untouched.
       - Each failed child is the leaf target of its own plan, so it has no
         pending children and reports OBJECT_NEW -- nothing consumes its outputs.
     """
@@ -566,12 +468,7 @@ def test_fan_out_child_failure_recovery(case: FanOutCase):
     seed_output_indices = case.seed_output_indices
 
     # Complete the seed task, then fan out the children over its outputs.
-    if case.fan_out_mode is FanOutMode.SHARED:
-        _register_shared_output_fan_out(tracker, seed_task_id, child_task_ids)
-    else:
-        _register_fan_out(
-            tracker, seed_task_id, child_task_ids, case.num_inputs_per_child
-        )
+    _register_fan_out(tracker, seed_task_id, child_task_ids, case.num_inputs_per_child)
 
     # Settle the children that never fail. When they are left in flight instead,
     # their branches must still stay out of every reconstruction plan.
@@ -748,6 +645,37 @@ def test_fan_out_child_failure_recovery(case: FanOutCase):
                 num_outputs=1,
                 reconstruction_plan_id=reconstruction_plan_id,
             )
+
+
+def test_second_consumer_of_an_output_is_rejected():
+    """Each block has exactly one consumer, so a second child of an output raises.
+
+    The executor hands each block to one task, so the tracker never sees two
+    consumers of an output. Registering one anyway is a bug and must not
+    change the graph.
+    """
+    tracker = LineageTracker()
+    seed_task_id = "seed_task"
+    _register_fan_out(tracker, seed_task_id, ["child_0"])
+
+    with pytest.raises(ValueError, match="consumed by both"):
+        tracker.register_task_submission(
+            "child_1",
+            dependencies=[
+                ParentBlockOutput(parent_lineage_task_id=seed_task_id, output_index=0)
+            ],
+        )
+
+    # The rejected child was never added to the graph, so a failure of the
+    # original consumer still claims the output for it alone.
+    _, reconstruction_plan_id = tracker.register_task_failed("child_0")
+    assert tracker.get_pending_children(
+        seed_task_id, reconstruction_plan_id=reconstruction_plan_id
+    ) == {
+        "child_0": [
+            ParentBlockOutput(parent_lineage_task_id=seed_task_id, output_index=0)
+        ]
+    }
 
 
 def test_seed_fail_mid_fan_out_prunes_consumed_output_and_marks_new_output_new():

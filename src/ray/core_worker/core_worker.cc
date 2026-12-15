@@ -507,13 +507,15 @@ CoreWorker::CoreWorker(
                                   std::placeholders::_6,
                                   std::placeholders::_7,
                                   std::placeholders::_8,
-                                  std::placeholders::_9);
+                                  std::placeholders::_9,
+                                  std::placeholders::_10);
     actor_task_execution_arg_waiter_ = std::make_unique<ActorTaskExecutionArgWaiter>(
         [this](const std::vector<rpc::ObjectReference> &args,
+               const std::vector<bool> &is_move,
                const TaskID &task_id,
                int32_t attempt_number) {
-          RAY_CHECK_OK(
-              raylet_ipc_client_->WaitForActorCallArgs(args, task_id, attempt_number))
+          RAY_CHECK_OK(raylet_ipc_client_->WaitForActorCallArgs(
+              args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
     task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
@@ -848,6 +850,10 @@ void CoreWorker::ForceExit(const rpc::WorkerExitType exit_type,
 }
 
 const WorkerID &CoreWorker::GetWorkerID() const { return worker_context_->GetWorkerID(); }
+
+void CoreWorker::SetProducerFreedCallback(bool enabled, std::string concurrency_group) {
+  producer_freed_callback_ = {enabled, std::move(concurrency_group)};
+}
 
 void CoreWorker::SetCurrentTaskId(const TaskID &task_id,
                                   uint64_t attempt_number,
@@ -3142,6 +3148,7 @@ Status CoreWorker::ExecuteTask(
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *return_objects,
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_return_objects,
     std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+    std::shared_ptr<RayObject> *streaming_generator_completion_error,
     ReferenceCounterInterface::ReferenceTableProto *borrowed_refs,
     bool *is_retryable_error,
     std::string *actor_repr_name,
@@ -3317,6 +3324,7 @@ Status CoreWorker::ExecuteTask(
       return_objects,
       dynamic_return_objects,
       streaming_generator_returns,
+      streaming_generator_completion_error,
       creation_task_exception_pb_bytes,
       is_retryable_error,
       actor_repr_name,
@@ -3807,38 +3815,73 @@ void CoreWorker::HandleReportGeneratorItemReturns(
         send_reply_callback(status, nullptr, nullptr);
       },
       /*consumption_update_callback=*/
-      [this, worker_addr, generator_id = consumption_generator_id](
+      [this, worker_id, worker_addr, generator_id = consumption_generator_id](
           const Status &status, int64_t total_num_object_consumed) {
         // This callback runs on every read from the stream, usually on the
         // consumer's Python thread. Post the RPC to io_service_ so the gRPC send
         // cost stays off that thread.
+        if (!status.ok()) {
+          // The stream was deleted. This teardown signal is never merged
+          // with consumed counts.
+          io_service_.post(
+              [this, worker_addr, generator_id]() {
+                SendGeneratorBackpressureConsumed(
+                    worker_addr, generator_id, /*total_num_object_consumed=*/-1);
+              },
+              "CoreWorker.UpdateGeneratorBackpressureConsumed");
+          return;
+        }
+        // While a send to this executor is still queued, a later read only raises
+        // the count that send will carry. The executor keeps the max consumed
+        // count, so it never needs the intermediate values. The key includes the
+        // worker because a retried task reports from a new worker, and its updates
+        // must not be merged into a send queued for the previous one.
+        const auto key = std::make_pair(generator_id, worker_id);
+        {
+          absl::MutexLock lock(&pending_consumed_updates_mu_);
+          auto [it, inserted] =
+              pending_consumed_updates_.try_emplace(key, total_num_object_consumed);
+          if (!inserted) {
+            it->second = std::max(it->second, total_num_object_consumed);
+            return;
+          }
+        }
         io_service_.post(
-            [this,
-             worker_addr,
-             generator_id,
-             total_num_object_consumed =
-                 status.ok() ? total_num_object_consumed : int64_t{-1}]() {
-              rpc::UpdateGeneratorBackpressureConsumedRequest update_request;
-              update_request.set_generator_id(generator_id.Binary());
-              update_request.set_total_num_object_consumed(total_num_object_consumed);
-              auto client = core_worker_client_pool_->GetOrConnect(worker_addr);
-              client->UpdateGeneratorBackpressureConsumed(
-                  std::move(update_request),
-                  [generator_id](const Status &update_status,
-                                 const rpc::UpdateGeneratorBackpressureConsumedReply &) {
-                    if (!update_status.ok()) {
-                      // The retryable RPC layer retries transient failures; a
-                      // permanent failure usually means the executor is gone, in
-                      // which case no one is blocked on the corresponding
-                      // WaitUntilObjectConsumed. Still WARN so unexpected
-                      // executor-side stalls (if any) are visible.
-                      RAY_LOG(WARNING).WithField(generator_id)
-                          << "Failed to update generator consumed progress: "
-                          << update_status;
-                    }
-                  });
+            [this, key, worker_addr]() {
+              int64_t latest_consumed;
+              {
+                absl::MutexLock lock(&pending_consumed_updates_mu_);
+                auto it = pending_consumed_updates_.find(key);
+                RAY_CHECK(it != pending_consumed_updates_.end());
+                latest_consumed = it->second;
+                pending_consumed_updates_.erase(it);
+              }
+              SendGeneratorBackpressureConsumed(worker_addr, key.first, latest_consumed);
             },
             "CoreWorker.UpdateGeneratorBackpressureConsumed");
+      });
+}
+
+void CoreWorker::SendGeneratorBackpressureConsumed(const rpc::Address &worker_addr,
+                                                   const ObjectID &generator_id,
+                                                   int64_t total_num_object_consumed) {
+  rpc::UpdateGeneratorBackpressureConsumedRequest update_request;
+  update_request.set_generator_id(generator_id.Binary());
+  update_request.set_total_num_object_consumed(total_num_object_consumed);
+  auto client = core_worker_client_pool_->GetOrConnect(worker_addr);
+  client->UpdateGeneratorBackpressureConsumed(
+      std::move(update_request),
+      [generator_id](const Status &update_status,
+                     const rpc::UpdateGeneratorBackpressureConsumedReply &) {
+        if (!update_status.ok()) {
+          // The retryable RPC layer retries transient failures; a
+          // permanent failure usually means the executor is gone, in
+          // which case no one is blocked on the corresponding
+          // WaitUntilObjectConsumed. Still WARN so unexpected
+          // executor-side stalls (if any) are visible.
+          RAY_LOG(WARNING).WithField(generator_id)
+              << "Failed to update generator consumed progress: " << update_status;
+        }
       });
 }
 
@@ -4314,6 +4357,24 @@ void CoreWorker::HandleUpdateObjectLocationBatch(
   for (const auto &object_location_update : object_location_updates) {
     const auto &object_id = ObjectID::FromBinary(object_location_update.object_id());
 
+    // Handle the primary moved update before the spill update if they are in the same
+    // message, since the owner records a spill only from the node that holds its primary
+    // copy. If promotion to primary and spilling both happen and are reported in the same
+    // message, we need to honor both.
+    if (object_location_update.has_primary_moved_to_node_id()) {
+      // The object was moved: the consumer's node now pins the primary copy,
+      // so the copy on the previous primary's node is freed.
+      const std::optional<NodeID> node_to_free =
+          reference_counter_->UpdateObjectPrimaryMoved(
+              object_id,
+              NodeID::FromBinary(object_location_update.primary_moved_to_node_id()));
+      if (node_to_free.has_value()) {
+        // TODO(CORE-4992): reconstruction on the previous primary's node while this
+        // free is pending there can lose the new copy.
+        FreeObjectOnNodesAsync(object_id, {*node_to_free});
+      }
+    }
+
     if (object_location_update.has_spilled_location_update()) {
       AddSpilledObjectLocationOwner(
           object_id,
@@ -4321,6 +4382,7 @@ void CoreWorker::HandleUpdateObjectLocationBatch(
           object_location_update.spilled_location_update().spilled_to_local_storage()
               ? node_id
               : NodeID::Nil(),
+          node_id,
           object_location_update.has_generator_id()
               ? std::optional<ObjectID>(
                     ObjectID::FromBinary(object_location_update.generator_id()))
@@ -4351,6 +4413,7 @@ void CoreWorker::AddSpilledObjectLocationOwner(
     const ObjectID &object_id,
     const std::string &spilled_url,
     const NodeID &spilled_node_id,
+    const NodeID &reporter_node_id,
     const std::optional<ObjectID> &generator_id) {
   RAY_LOG(DEBUG).WithField(object_id).WithField(spilled_node_id)
       << "Received object spilled location update for object, which has been spilled "
@@ -4371,8 +4434,8 @@ void CoreWorker::AddSpilledObjectLocationOwner(
     }
   }
 
-  auto reference_exists =
-      reference_counter_->HandleObjectSpilled(object_id, spilled_url, spilled_node_id);
+  auto reference_exists = reference_counter_->HandleObjectSpilled(
+      object_id, spilled_url, spilled_node_id, reporter_node_id);
   if (!reference_exists) {
     RAY_LOG(DEBUG).WithField(object_id) << "Object not found";
   }

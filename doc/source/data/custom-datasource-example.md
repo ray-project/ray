@@ -18,6 +18,16 @@ Ray Data already supports images with the {func}`~ray.data.read_images` and {met
 If you're not contributing to Ray Data, you don't need to create a {class}`~ray.data.Datasource`. Instead, call {func}`~ray.data.read_binary_files` and decode files with {meth}`~ray.data.Dataset.map`.
 :::
 
+:::{note}
+Ray Data runs datasource code with `pickle.loads` blocked, because the bytes it reads aren't under Ray's control. The guard applies inside read tasks and on the driver, when the datasource is constructed and when Ray Data calls `get_read_tasks` and `estimate_inmemory_data_size`.
+
+A library that calls `pickle.loads` on file bytes raises `UntrustedUnpicklingError` instead of running arbitrary code. Ray also refuses any file or stream whose schema has a column stored as `ray.data.arrow_pickled_object`, even when the read doesn't select that column.
+
+If your format needs pickle and you trust the source, wrap only that call in `ray.data._internal.untrusted_unpickling.allow_unsafe_unpickling()` behind an explicit option. Call `ray.get` on your own `ray.put` objects inside that same context manager.
+
+To turn the guard off for a whole job, set `RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1` on the driver. Also set it on the workers through `runtime_env={"env_vars": ...}`.
+:::
+
 The core abstraction for reading files is {class}`~ray.data.datasource.FileBasedDatasource`. It provides file-specific behavior on top of the {class}`~ray.data.Datasource` interface.
 
 To subclass {class}`~ray.data.datasource.FileBasedDatasource`, implement the constructor and `_read_stream`.
