@@ -246,6 +246,25 @@ def test_growth_reserves_for_every_waiting_admit(
     assert asked == [1]
 
 
+def test_admit_fills_the_fullest_slab_that_fits(monkeypatch):
+    """Lightly used slabs drain and are released when new sandboxes go to
+    the fullest one with room."""
+
+    async def scenario():
+        host = _slab_host(monkeypatch, free=0)
+        light = host._add_slab("light", {"CPU": 4.0})
+        light.take("sb-light", {"CPU": 0.5})
+        packed = host._add_slab("packed", {"CPU": 4.0})
+        packed.take("sb-packed", {"CPU": 3.0})
+        assert await host.admit("sb-small", "t", {"CPU": 1.0}, 5) == {"ok": True}
+        assert await host.admit("sb-large", "t", {"CPU": 2.0}, 5) == {"ok": True}
+        return list(light.sandboxes), list(packed.sandboxes)
+
+    light, packed = asyncio.run(scenario())
+    assert packed == ["sb-packed", "sb-small"]  # full now, so the next ...
+    assert light == ["sb-light", "sb-large"]  # ... goes to the one with room
+
+
 def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
     async def scenario():
         host = _slab_host(monkeypatch, free=1.0)

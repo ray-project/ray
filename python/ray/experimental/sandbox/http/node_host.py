@@ -388,10 +388,18 @@ class SandboxNodeHost:
         )
 
     def _fitting_slab(self, demand: Dict[str, float]) -> Optional[_Slab]:
-        for slab in self._slabs:
-            if slab.fits(demand):
-                return slab
-        return None
+        """The fullest slab with room for ``demand``.
+
+        Filling the fullest first lets lightly used slabs drain, and an
+        empty slab is released.
+        """
+        return min(
+            (slab for slab in self._slabs if slab.fits(demand)),
+            key=lambda slab: sum(
+                slab.capacity.get(k, 0.0) - slab.used.get(k, 0.0) for k in demand
+            ),
+            default=None,
+        )
 
     async def _grow(self, demand: Dict[str, float]) -> Optional[_Slab]:
         """Reserve slabs for every waiting admit; the one that fits ``demand``.
