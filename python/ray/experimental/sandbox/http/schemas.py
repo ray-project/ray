@@ -439,11 +439,16 @@ class SandboxAPISettings(BaseModel):
     host_channel: bool = Field(
         default=False,
         description=(
-            "With host_mode='node': send read-only calls over a direct TCP "
-            "connection to each node host. Mutations always use Ray. Reads "
-            "fall back to Ray when the connection fails. The token and "
-            "payload travel in plaintext. Use only on a trusted, isolated "
-            "network or set host_channel=False."
+            "With host_mode='node': the gRPC facade reads sandbox status, "
+            "command output and the contents of files clients read over a "
+            "direct TCP connection to each node host. Every other call uses "
+            "Ray, and so does a read the connection can't answer. Each host "
+            "listens on its node's IP at a port the OS picks, which every "
+            "replica must be able to reach. The token and payload travel in "
+            "plaintext, so use it only on a trusted, isolated network. It is "
+            "refused when Ray uses TLS (RAY_USE_TLS=1). A facade deployed "
+            "with host_channel=False closes the listeners of the hosts it "
+            "configures."
         ),
     )
     reservation_slab_cpus: float = Field(

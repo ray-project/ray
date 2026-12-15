@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import itertools
 import logging
+import os
 import re
 import threading
 import time
@@ -77,6 +78,24 @@ def _hosted_sandbox_id(node_id: str) -> str:
         f"{SANDBOX_ID_PREFIX}{node_id[:_NODE_PREFIX_CHARS]}{_HOSTED_MARKER}"
         f"{uuid.uuid4().hex[:11]}"
     )
+
+
+def _check_host_channel(settings: SandboxAPISettings) -> None:
+    """Refuse ``host_channel`` on a TLS cluster; warn where it does nothing."""
+    if not settings.host_channel:
+        return
+    if os.environ.get("RAY_USE_TLS", "0").lower() in ("1", "true"):
+        raise ValueError(
+            "host_channel=True can't be combined with RAY_USE_TLS=1: the "
+            "channel would send in plaintext the command output and file "
+            "contents that Ray sends over TLS. Set host_channel=False."
+        )
+    if settings.host_mode != "node":
+        logger.warning(
+            "host_channel=True has no effect with host_mode=%r: only node "
+            "hosts serve the channel",
+            settings.host_mode,
+        )
 
 
 class _ChannelSlot:
@@ -305,6 +324,10 @@ class RayActorHandleResolver:
         settings: The sandbox API settings. The resolver uses their
             ``namespace`` for the sandbox actors, and ``host_mode`` chooses
             per-sandbox or per-node hosting.
+
+    Raises:
+        ValueError: If ``settings.host_channel`` is set while Ray uses TLS
+            (``RAY_USE_TLS=1``).
     """
 
     # Bounds the handle cache, far above the sandboxes one process serves.
@@ -314,6 +337,7 @@ class RayActorHandleResolver:
     _node_host_class: type = SandboxNodeHost
 
     def __init__(self, settings: SandboxAPISettings) -> None:
+        _check_host_channel(settings)
         self._settings = settings
         self._lock = threading.Lock()
         self._host_class: Any = None
@@ -554,11 +578,12 @@ class RayActorHandleResolver:
     def _channel_for(self, host: Any, name: str) -> Optional[HostChannel]:
         """A connected channel to ``host`` for calls on this event loop, or None.
 
-        With ``host_channel`` set, a call that finds no usable channel to its
-        host starts connecting one in the background, at most once per
-        _CHANNEL_RETRY_SECONDS. Calls go through Ray until it is up.
+        With ``host_channel`` set in node mode, a call that finds no usable
+        channel to its host starts connecting one in the background, at most
+        once per _CHANNEL_RETRY_SECONDS. Calls go through Ray until it is up.
         """
-        if not self._settings.host_channel:
+        settings = self._settings
+        if not settings.host_channel or settings.host_mode != "node":
             return None
         try:
             loop = asyncio.get_running_loop()

@@ -877,5 +877,36 @@ def test_the_facade_reads_over_the_channel_and_writes_over_ray(
     assert "the host's channel is turned off" in channel_log.text
 
 
+def test_actor_mode_warns_about_the_channel_and_never_connects(channel_log):
+    async def scenario(resolver):
+        target = _Host()
+        host = _HostHandle(target, HostChannelServer(target, CHANNEL_METHODS))
+        handle = HostedSandboxHandle(host, "host-a", "sb-1", resolver)
+        await handle.describe.remote()
+        return host.ray_calls, dict(resolver._channels)
+
+    resolver = RayActorHandleResolver(
+        SandboxAPISettings(host_mode="actor", host_channel=True)
+    )
+    assert "host_channel=True has no effect" in channel_log.text
+    assert asyncio.run(scenario(resolver)) == (["describe"], {})
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE"])
+def test_the_channel_is_refused_on_a_cluster_that_uses_tls(monkeypatch, value):
+    """Ray's TLS would otherwise stop covering command output and files."""
+    monkeypatch.setenv("RAY_USE_TLS", value)
+    settings = SandboxAPISettings(host_mode="node", host_channel=True)
+    with pytest.raises(ValueError, match="host_channel=True.*RAY_USE_TLS=1"):
+        RayActorHandleResolver(settings)
+    # The facade builds its resolver first, so it fails to start.
+    with pytest.raises(ValueError, match="host_channel=True.*RAY_USE_TLS=1"):
+        grpc_facade.RaySandboxFacade(settings, advertise_url="http://facade")
+    # Without the channel the same cluster is served as before.
+    RayActorHandleResolver(SandboxAPISettings(host_mode="node"))
+    monkeypatch.setenv("RAY_USE_TLS", "0")
+    RayActorHandleResolver(settings)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
