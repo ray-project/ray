@@ -1,7 +1,7 @@
 import glob
 import logging
 import os
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ray._private.accelerators.accelerator import AcceleratorManager
 from ray._private.ray_constants import env_bool
@@ -12,6 +12,11 @@ ASCEND_RT_VISIBLE_DEVICES_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
 NOSET_ASCEND_RT_VISIBLE_DEVICES_ENV_VAR = (
     "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"
 )
+# Kubernetes extended resources that KubeRay maps to the `NPU` Ray resource.
+ASCEND_K8S_RESOURCE_PREFIX = "huawei.com/ascend"
+ASCEND_NPU_K8S_RESOURCE = "huawei.com/npu"
+# Keys such as huawei.com/Ascend910B-memory describe capacity, not NPUs.
+ASCEND_K8S_METADATA_SUFFIXES = ("-memory", "-core")
 
 
 class NPUAcceleratorManager(AcceleratorManager):
@@ -20,6 +25,27 @@ class NPUAcceleratorManager(AcceleratorManager):
     @staticmethod
     def get_resource_name() -> str:
         return "NPU"
+
+    @staticmethod
+    def get_node_group_resources_from_container_limits(
+        container_limits: Dict[str, int],
+    ) -> Optional[Dict[str, int]]:
+        """Derive `NPU` from Ascend container limits, mirroring KubeRay.
+
+        Keys are visited in sorted order and the first non-zero match wins.
+        """
+        for key in sorted(container_limits):
+            lower_key = key.lower()
+            if lower_key.startswith(ASCEND_K8S_RESOURCE_PREFIX):
+                if lower_key.endswith(ASCEND_K8S_METADATA_SUFFIXES):
+                    continue
+            elif lower_key != ASCEND_NPU_K8S_RESOURCE:
+                continue
+            if container_limits[key] > 0:
+                return {
+                    NPUAcceleratorManager.get_resource_name(): container_limits[key]
+                }
+        return None
 
     @staticmethod
     def get_visible_accelerator_ids_env_var() -> str:

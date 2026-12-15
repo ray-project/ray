@@ -93,5 +93,24 @@ def test_get_neuron_core_count_failure_with_empty_results(mock_isdir, mock_subpr
     assert NeuronAcceleratorManager.get_current_node_num_accelerators() == 0
 
 
+@pytest.mark.parametrize(
+    "container_limits,expected",
+    [
+        ({"aws.amazon.com/neuroncore": 2}, {"neuron_cores": 2}),
+        ({"aws.amazon.com/neuroncore": 0}, None),
+        ({"aws.amazon.com/neuron": 1}, None),
+        ({"cpu": 8, "google.com/tpu": 4}, None),
+        ({}, None),
+    ],
+)
+def test_get_node_group_resources_from_container_limits(container_limits, expected):
+    assert (
+        NeuronAcceleratorManager.get_node_group_resources_from_container_limits(
+            container_limits
+        )
+        == expected
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
