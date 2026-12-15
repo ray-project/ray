@@ -180,6 +180,9 @@ class DatasetReservationView:
     labels_by_node: Dict[NodeIdStr, Dict[str, str]] = field(default_factory=dict)
     draining_nodes: FrozenSet[NodeIdStr] = frozenset()
     pg_slots: PlacementGroupSlots = field(default_factory=PlacementGroupSlots)
+    # A requested recompute hasn't arrived, so this view may still list a node
+    # that is gone. Don't place actors against it.
+    recompute_inflight: bool = False
 
     @cached_property
     def non_pg_reserved_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
@@ -286,28 +289,28 @@ class ActorOnlyResourceReporter:
     def get_reserved_resources_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
         """This dataset's coordinator allocation keyed by node id -- the view
         actors are placed against. Sums to ``get_global_limits``."""
-        reserved_by_node, _ = self._get_split_reserved_by_node()
+        reserved_by_node, _, _ = self._get_split_reserved_by_node()
         return reserved_by_node
 
     def _get_split_reserved_by_node(
-        self,
-        *,
-        recompute: bool = False,
+        self, *, recompute: bool = False
     ) -> Tuple[
-        Dict[NodeIdStr, ExecutionResources], Dict[NodeIdStr, ExecutionResources]
+        Dict[NodeIdStr, ExecutionResources],
+        Dict[NodeIdStr, ExecutionResources],
+        bool,
     ]:
         """Read the coordinator reservation once.
 
         Args:
-            recompute: Wait for a fresh coordinator allocation instead of its cache.
+            recompute: Also ask the coordinator for a recomputed reservation,
+                without waiting for it.
 
         Returns:
-            The whole reservation per node, and the placement-group part of it.
+            The whole reservation per node, the placement-group part of it, and
+            whether a requested recompute is still on its way.
         """
-        split = (
-            self._autoscaling_coordinator.get_reserved_resources(recompute=True)
-            if recompute
-            else self._autoscaling_coordinator.get_reserved_resources()
+        split = self._autoscaling_coordinator.get_reserved_resources(
+            recompute=recompute
         )
         reservation = {
             node_id: ExecutionResources.from_resource_dict(resources)
@@ -328,7 +331,7 @@ class ActorOnlyResourceReporter:
         if signature != self._reservation_signature:
             self._reservation_signature = signature
             self._reservation_changed_at = time.monotonic()
-        return reservation, pg_reservation
+        return reservation, pg_reservation, split.recompute_inflight
 
     def seconds_since_allocation_change(self) -> float:
         return time.monotonic() - self._reservation_changed_at
@@ -369,17 +372,21 @@ class ActorOnlyResourceReporter:
         """Snapshot of the cluster as visible to this dataset right now.
 
         Args:
-            recompute: Wait for a fresh coordinator reservation instead of its
-                cache, e.g. after an actor placement was rejected.
+            recompute: Also ask for a reservation recomputed against current
+                cluster state, e.g. after an actor placement was rejected.
+                Doesn't wait for it: until a later view carries it, views have
+                ``recompute_inflight`` set.
 
         Returns:
             The dataset's reservation per node, with its placement-group part,
             node labels, draining nodes and placement-group slots.
         """
         self._set_placement_groups()
-        reserved_by_node, pg_reserved_by_node = self._get_split_reserved_by_node(
-            recompute=recompute
-        )
+        (
+            reserved_by_node,
+            pg_reserved_by_node,
+            recompute_inflight,
+        ) = self._get_split_reserved_by_node(recompute=recompute)
         if self._pg_slots is None:
             self._pg_slots = PlacementGroupSlots.measure(
                 (
@@ -395,4 +402,5 @@ class ActorOnlyResourceReporter:
             pg_reserved_by_node=pg_reserved_by_node,
             draining_nodes=frozenset(self._get_draining_node_ids()),
             pg_slots=self._pg_slots,
+            recompute_inflight=recompute_inflight,
         )

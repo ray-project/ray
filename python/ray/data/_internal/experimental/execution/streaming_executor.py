@@ -52,7 +52,6 @@ from ray.data._internal.experimental.execution.actor_only_metrics import (
 )
 from ray.data._internal.experimental.execution.actor_only_resource_reporter import (
     ActorOnlyResourceReporter,
-    DatasetReservationView,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
@@ -157,7 +156,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
         # 1. Get the cluster snapshot view. This holds current, pending
         # pg, and other node resource usage. A rejected actor placement (step 3)
-        # forces a refresh of it.
+        # asks for a recomputed one, which a later step's view picks up.
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
@@ -173,26 +172,29 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
-        # 3. If an actor placement was rejected, refresh the reservation view the
-        # bank and the sizer use before making new decisions.
-        fresh_view = self._handle_failed_placements(topology=topology)
-        if fresh_view is not None:
-            cluster_view = fresh_view
+        # 3. If an actor placement was rejected, ask for a recomputed
+        # reservation. The step doesn't wait for it.
+        if self._any_placement_rejected(topology):
+            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
 
         # 4. If there are any operators that are IDLE, execute escape hatch
         self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
-        # 5. Build a cluster snapshot if ready for sizing decision.
-        cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
-            cluster_view=cluster_view,
-            seconds_since_allocation_change=(
-                self._resource_reporter.seconds_since_allocation_change()
-            ),
-        )
-        if cluster_state_snapshot is not None:
-            self._sizer.perform_sizing_decision(
-                cluster_state_snapshot=cluster_state_snapshot
+        # 5. Build a cluster snapshot if ready for sizing decision. Sizing
+        # waits while a recomputed reservation is on its way: this step's view
+        # may still list the node a placement was just rejected from. Tasks
+        # keep launching meanwhile.
+        if not cluster_view.recompute_inflight:
+            cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
+                cluster_view=cluster_view,
+                seconds_since_allocation_change=(
+                    self._resource_reporter.seconds_since_allocation_change()
+                ),
             )
+            if cluster_state_snapshot is not None:
+                self._sizer.perform_sizing_decision(
+                    cluster_state_snapshot=cluster_state_snapshot
+                )
 
         # TODO(Justin): This is only here until the old backend is gone, but otherwise,
         # this can be shunted inside op.refresh_state() in the base class.
@@ -216,33 +218,26 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
 
-    def _handle_failed_placements(
-        self, topology: Topology
-    ) -> Optional[DatasetReservationView]:
-        """Refresh the reservation after a rejected actor placement.
+    @staticmethod
+    def _any_placement_rejected(topology: Topology) -> bool:
+        """Whether any op had an actor placement rejected since the last step.
+        Clears every op's flag.
 
         Args:
-            topology: The operators to check for a rejected placement.
+            topology: The operators to check.
 
         Returns:
-            A freshly recomputed view, already handed to the resource bank, or
-            ``None`` if no placement was rejected since the last step.
+            True if at least one op's placement was rejected.
         """
         # A list, not ``any()``: every op's flag must be taken (and so
-        # cleared), or one left set would force another refresh next step.
+        # cleared), or one left set would ask for another recompute later.
         rejected = [
             op
             for op in topology
             if isinstance(op, ExperimentalActorPoolMapOperator)
             and op.take_placement_rejected()
         ]
-        if not rejected:
-            return None
-        assert self._resource_reporter is not None
-        cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
-        assert self._resource_bank is not None
-        self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
-        return cluster_view
+        return bool(rejected)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:

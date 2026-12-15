@@ -259,7 +259,9 @@ def test_bottleneck_observer_samples_after_tasks_launch():
     executor = _executor_with(
         resource_reporter=_Recorder(
             others,
-            get_cluster_view=SimpleNamespace(reserved_by_node={}),
+            get_cluster_view=SimpleNamespace(
+                reserved_by_node={}, recompute_inflight=False
+            ),
             seconds_since_allocation_change=0.0,
         ),
         resource_bank=_Recorder(others, set_node_view=None, drain_consumed_blocks=None),
@@ -295,16 +297,22 @@ class _PlacementFailedOp(ExperimentalActorPoolMapOperator):
         self._placement_rejected = placement_failed
 
 
-class _TwoViewReporter:
-    """Serves a stale cluster view, and a fresh one when asked to
-    recompute."""
+class _RecomputingReporter:
+    """Serves cluster views and records recompute requests. A requested
+    recompute stays pending until the test says otherwise, and each view
+    carries whether one is."""
 
-    def __init__(self):
-        self.stale = SimpleNamespace(reserved_by_node={"stale": None})
-        self.fresh = SimpleNamespace(reserved_by_node={"fresh": None})
+    def __init__(self, recompute_inflight: bool):
+        self.recompute_inflight = recompute_inflight
+        self.num_recompute_requests = 0
 
-    def get_cluster_view(self, recompute: bool = False) -> Any:
-        return self.fresh if recompute else self.stale
+    def get_cluster_view(self, *, recompute: bool = False) -> Any:
+        if recompute:
+            self.num_recompute_requests += 1
+            self.recompute_inflight = True
+        return SimpleNamespace(
+            reserved_by_node={"n1": None}, recompute_inflight=self.recompute_inflight
+        )
 
     def seconds_since_allocation_change(self) -> float:
         return 0.0
@@ -333,18 +341,20 @@ class _ViewSink:
 
 
 @pytest.mark.parametrize(
-    "placement_failed, expected_view",
+    "placement_failed, recompute_inflight, num_requests, num_snapshots",
     [
-        pytest.param(False, "stale", id="placed"),
-        pytest.param(True, "fresh", id="placement-rejected"),
+        pytest.param(False, False, 0, 1, id="placed"),
+        pytest.param(True, False, 1, 0, id="placement-rejected"),
+        pytest.param(False, True, 0, 0, id="recompute-in-flight"),
     ],
 )
-def test_rejected_placement_refreshes_the_cluster_view(
-    monkeypatch, placement_failed, expected_view
+def test_rejected_placement_asks_for_recompute_and_holds_sizing(
+    monkeypatch, placement_failed, recompute_inflight, num_requests, num_snapshots
 ):
-    """When the coordinator rejects an actor placement while completed tasks
-    are processed, the step re-reads the reservation before the bank and the
-    sizer use it, and clears the op's flag."""
+    """A placement rejected while completed tasks are processed asks for a
+    recomputed reservation without waiting for it. Until it arrives the step
+    skips sizing, since its view may still list the lost node, but launches
+    tasks as usual. The op's flag is cleared either way."""
     from ray.data._internal.experimental.execution import (
         streaming_executor as executor_mod,
     )
@@ -355,8 +365,9 @@ def test_rejected_placement_refreshes_the_cluster_view(
         lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=False),
     )
     op = _PlacementFailedOp(placement_failed)
-    reporter = _TwoViewReporter()
+    reporter = _RecomputingReporter(recompute_inflight)
     sink = _ViewSink()
+    launches: List[str] = []
     others: List[str] = []
     executor = _executor_with(
         resource_reporter=reporter,
@@ -376,7 +387,7 @@ def test_rejected_placement_refreshes_the_cluster_view(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
-        launch_tasks=lambda: 0,
+        launch_tasks=lambda: launches.append("launch") or 0,
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=_finalize_step,
         scheduler_wakeup=threading.Event(),
@@ -385,12 +396,12 @@ def test_rejected_placement_refreshes_the_cluster_view(
 
     executor._scheduling_loop_step(topology)
 
-    view = getattr(reporter, expected_view)
     assert (
-        sink.cluster_views,
-        sink.node_views[-1],
+        reporter.num_recompute_requests,
+        len(sink.cluster_views),
+        launches,
         op.take_placement_rejected(),
-    ) == ([view], view.reserved_by_node, False)
+    ) == (num_requests, num_snapshots, ["launch"], False)
 
 
 def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
