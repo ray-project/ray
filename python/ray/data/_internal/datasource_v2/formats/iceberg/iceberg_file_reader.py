@@ -12,10 +12,11 @@ reached. Filter parts PyArrow's statistics could get wrong (see
 ``iceberg_filter_pushdown``) are applied after ``ArrowScan``, with Ray's own
 evaluator, and the columns read only for them are then dropped.
 
-Files are read one at a time, streaming each file's batches, and each
-position delete file is decoded once: the listing decoded those shared by
-several data files (``iceberg_delete_files``), and the read task decodes the
-rest once, dropping each after the last file that needs it.
+Files are read one at a time, streaming each file's batches, and each delete
+file is read once: the listing decoded the position delete files shared by
+several data files (``iceberg_delete_files``) and read every deletion vector,
+and the read task decodes the rest once, dropping each after the last file that
+needs it.
 ``IcebergConfig.read_file_tasks_sequentially = False`` passes the whole unit
 to ``ArrowScan`` in one call instead, as V1 does: files read in parallel, but
 every file's batches are held.

@@ -27,11 +27,13 @@ PyIceberg version.
 The pickle is zlib-compressed, since a partition's data files often share the
 same delete files and each row carries its own copy.
 
-Each row also carries the delete files the listing decoded for its data file
-and the positions they delete from it (``iceberg_delete_files``), as Arrow
-lists, so the reader skips decoding them. Its memory request adds 8 bytes per
-position the read task can hold for the file: those, plus up to the file's row
-count from its other delete files.
+Each row also carries the delete files the listing read for its data file,
+the positions they delete from it, as Arrow lists, and its deletion vector's
+bitmap, or null (``iceberg_delete_files``), so the reader skips reading them.
+Its memory request adds 8 bytes per position the read task can hold for the
+file (those, its deletion vector's, plus up to the file's row count from its
+other delete files), and the peak of decoding those other delete files, each
+split among the data files naming it.
 """
 
 from __future__ import annotations
@@ -74,13 +76,18 @@ if TYPE_CHECKING:
 
 # The planned ``FileScanTask``, pickled.
 SCAN_TASK_COLUMN_NAME = "__ib_scan_task"
-# The delete files the listing decoded for the row's data file.
+# The delete files the listing read for the row's data file.
 LISTED_DELETE_FILES_COLUMN_NAME = "__ib_listed_delete_files"
 # The positions those delete files remove from the row's data file.
 LISTED_POSITIONS_COLUMN_NAME = "__ib_listed_positions"
+# The row's data file's deletion vector bitmap, or null.
+LISTED_DELETION_VECTOR_COLUMN_NAME = "__ib_listed_deletion_vector"
 
 # A read task's memory request per decoded byte it reads.
 _MEMORY_PER_DECODED_BYTE = 3
+# Peak bytes per delete-file row while ``decode_delete_file`` decodes it,
+# measured at 20-28.
+_DECODE_BYTES_PER_DELETE_ROW = 24
 
 
 def manifest_from_scan_tasks(
@@ -91,6 +98,7 @@ def manifest_from_scan_tasks(
     fully_matched: Optional[Sequence[bool]] = None,
     reads_no_columns: bool = False,
     listed_deletes: Optional[Mapping[str, ListedDeletes]] = None,
+    data_files_naming: Optional[Mapping[str, int]] = None,
 ) -> FileManifest:
     """Encode PyIceberg scan tasks as one manifest block, one row per task.
 
@@ -108,8 +116,10 @@ def manifest_from_scan_tasks(
         reads_no_columns: Whether the read decodes no column (``count()``).
             The reader then opens no ``fully_matched`` file, so such a row is
             sized by its own bytes.
-        listed_deletes: Per data file path, the delete files the listing
-            decoded and their positions (``decode_shared_delete_files``).
+        listed_deletes: Per data file path, the delete files the listing read,
+            their positions and its deletion vector (``decode_listed_deletes``).
+        data_files_naming: Per delete file path, how many of the read's data
+            files name it. ``None`` charges each its whole decode.
 
     Returns:
         A manifest with one row per task, in order.
@@ -143,7 +153,11 @@ def manifest_from_scan_tasks(
                 num_rows=task.file.record_count,
                 size_bytes=size_bytes,
                 peak_decoded_memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE
-                + BYTES_PER_POSITION * _held_positions(task=task, listed=listed),
+                + _delete_memory_bytes(
+                    task=task,
+                    listed=listed,
+                    data_files_naming=data_files_naming or {},
+                ),
                 fully_matched=matched,
             ).to_metadata()
         )
@@ -163,6 +177,10 @@ def manifest_from_scan_tasks(
                 LISTED_POSITIONS_COLUMN_NAME: _list_array(
                     arrays=[listed.positions for listed in listed_per_task]
                 ),
+                LISTED_DELETION_VECTOR_COLUMN_NAME: pa.array(
+                    [listed.deletion_vector for listed in listed_per_task],
+                    type=pa.large_binary(),
+                ),
             }
         ),
     )
@@ -179,27 +197,45 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
 
 
 def listed_deletes_from_manifest(manifest: FileManifest) -> Iterator[ListedDeletes]:
-    """Each manifest row's listed delete files and positions, in row order."""
+    """Each manifest row's listed deletes, in row order."""
     block = manifest.as_block()
     assert isinstance(block, pa.Table)
     for record_batch in block.to_batches():
         delete_files = record_batch.column(LISTED_DELETE_FILES_COLUMN_NAME)
         positions = record_batch.column(LISTED_POSITIONS_COLUMN_NAME)
+        vectors = record_batch.column(LISTED_DELETION_VECTOR_COLUMN_NAME)
         for index in range(record_batch.num_rows):
             yield ListedDeletes(
                 delete_files=frozenset(delete_files[index].as_py()),
                 positions=pa.chunked_array([positions[index].values]),
+                deletion_vector=vectors[index].as_py(),
             )
 
 
-def _held_positions(*, task: "FileScanTask", listed: ListedDeletes) -> int:
-    """The most positions a read task holds for ``task``'s data file."""
-    not_listed = sum(
-        delete_file.record_count
-        for delete_file in task.delete_files
-        if delete_file.file_path not in listed.delete_files
+def _delete_memory_bytes(
+    *,
+    task: "FileScanTask",
+    listed: ListedDeletes,
+    data_files_naming: Mapping[str, int],
+) -> int:
+    """Memory a read task needs for ``task``'s deletes: the positions it holds,
+    plus decoding the delete files the listing didn't."""
+    from pyiceberg.manifest import FileFormat
+
+    own = [d for d in task.delete_files if d.file_path not in listed.delete_files]
+    # A deletion vector's row count is its exact number of positions.
+    vector_rows = sum(
+        d.record_count
+        for d in task.delete_files
+        if d.file_format == FileFormat.PUFFIN and d.file_path in listed.delete_files
     )
-    return len(listed.positions) + min(task.file.record_count, not_listed)
+    held = (
+        len(listed.positions)
+        + vector_rows
+        + min(task.file.record_count, sum(d.record_count for d in own))
+    )
+    decoding = sum(d.record_count // data_files_naming.get(d.file_path, 1) for d in own)
+    return BYTES_PER_POSITION * held + _DECODE_BYTES_PER_DELETE_ROW * decoding
 
 
 def _list_array(*, arrays: List[pa.ChunkedArray]) -> pa.ListArray:

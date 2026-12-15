@@ -27,9 +27,10 @@ footer indexer does. The sampled footers are read once planning is done.
 Then the listing decodes, once each, the position delete files that two or more
 listed data files name (``iceberg_delete_files``), and each row carries only its
 own file's positions, so read tasks sharing a delete file don't each decode it.
-Read tasks decode the other delete files themselves. With
+It also reads each Puffin file once, and each row carries its own file's
+deletion vector. Read tasks decode the other delete files themselves. With
 ``read_file_tasks_sequentially`` off, the reader ignores what the listing
-decoded, so the listing decodes nothing.
+read, so the listing reads nothing.
 
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
@@ -41,6 +42,7 @@ the file's partition values, as local planning does.
 
 from __future__ import annotations
 
+import collections
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -58,7 +60,7 @@ from typing import (
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (
-    decode_shared_delete_files,
+    decode_listed_deletes,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (
     split_predicate,
@@ -271,9 +273,12 @@ class IcebergFileIndexer(FileIndexer):
                 break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         listed_deletes = (
-            decode_shared_delete_files(io=self._io, tasks=tasks)
+            decode_listed_deletes(io=self._io, tasks=tasks)
             if DataContext.get_current().iceberg_config.read_file_tasks_sequentially
             else {}
+        )
+        data_files_naming = collections.Counter(
+            delete_file.file_path for task in tasks for delete_file in task.delete_files
         )
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
@@ -284,6 +289,7 @@ class IcebergFileIndexer(FileIndexer):
                 fully_matched=matched[start:end],
                 reads_no_columns=reads_no_columns,
                 listed_deletes=listed_deletes,
+                data_files_naming=data_files_naming,
             )
 
     def _decoded_projection(

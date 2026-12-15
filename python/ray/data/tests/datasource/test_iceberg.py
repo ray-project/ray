@@ -4473,9 +4473,7 @@ class TestIcebergDatasourceV2:
         if not listing_decodes:
             monkeypatch.setattr(iceberg_delete_files, "_MAX_LISTING_DECODE_BYTES", 0)
 
-        listed = iceberg_delete_files.decode_shared_delete_files(
-            io=table.io, tasks=tasks
-        )
+        listed = iceberg_delete_files.decode_listed_deletes(io=table.io, tasks=tasks)
         assert decoded == ([shared.file_path] if listing_decodes else [])
         reader = IcebergFileReader(
             table_metadata=table.metadata,
@@ -4535,6 +4533,118 @@ class TestIcebergDatasourceV2:
             == [1, 2, 7]
         )
 
+    @staticmethod
+    def _deletion_vectors(path, positions) -> Dict[str, DataFile]:
+        """Write one Puffin file holding a deletion vector per data file path."""
+        import zlib
+
+        from pyiceberg.manifest import DataFileContent
+        from pyroaring import BitMap
+
+        puffin = b"PFA1"
+        blobs = []
+        for data_path, rows in positions.items():
+            # Magic, then one bitmap, for the positions under 2**32.
+            vector = (
+                b"\xd1\xd3\x39\x64"
+                + (1).to_bytes(8, "little")
+                + bytes(4)
+                + BitMap(rows).serialize()
+            )
+            blob = (
+                len(vector).to_bytes(4, "big")
+                + vector
+                + zlib.crc32(vector).to_bytes(4, "big")
+            )
+            blobs.append(
+                {
+                    "type": "deletion-vector-v1",
+                    "fields": [2147483645],
+                    "snapshot-id": -1,
+                    "sequence-number": -1,
+                    "offset": len(puffin),
+                    "length": len(blob),
+                    "properties": {
+                        "referenced-data-file": data_path,
+                        "cardinality": str(len(rows)),
+                    },
+                }
+            )
+            puffin += blob
+        footer = json.dumps({"blobs": blobs}).encode()
+        puffin += b"PFA1" + footer + len(footer).to_bytes(4, "little")
+        puffin += bytes(4) + b"PFA1"
+        path.write_bytes(puffin)
+        return {
+            data_path: DataFile.from_args(
+                content=DataFileContent.POSITION_DELETES,
+                file_path=f"file://{path}",
+                file_format=FileFormat.PUFFIN,
+                record_count=len(rows),
+                file_size_in_bytes=len(puffin),
+            )
+            for data_path, rows in positions.items()
+        }
+
+    def test_each_data_file_gets_its_own_deletion_vector(self, tmp_path, monkeypatch):
+        """The listing reads the Puffin file, and each row carries its own bitmap.
+
+        Two data files' deletion vectors share one Puffin file. The read task
+        decodes no delete file, and each data file loses only its own rows.
+        """
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_delete_files,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        table = self._load_table()
+        first, second, untouched = sorted(
+            table.scan().plan_files(), key=lambda task: -task.file.record_count
+        )[:3]
+        vectors = self._deletion_vectors(
+            path=tmp_path / "deletes.puffin",
+            positions={first.file.file_path: [0, 2], second.file.file_path: [1]},
+        )
+        tasks = [
+            FileScanTask(first.file, delete_files={vectors[first.file.file_path]}),
+            untouched,
+            FileScanTask(second.file, delete_files={vectors[second.file.file_path]}),
+        ]
+
+        def no_decode(**kwargs):
+            raise AssertionError(f"Decoded {kwargs['delete_file'].file_path}")
+
+        monkeypatch.setattr(iceberg_delete_files, "decode_delete_file", no_decode)
+
+        listed = iceberg_delete_files.decode_listed_deletes(io=table.io, tasks=tasks)
+        assert set(listed) == {first.file.file_path, second.file.file_path}
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+        manifest = manifest_from_scan_tasks(tasks=tasks, listed_deletes=listed)
+        result = pa.concat_tables(reader.read(manifest))
+
+        expected = ArrowScan(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        ).to_table(tasks=tasks)
+        assert expected.num_rows == sum(task.file.record_count for task in tasks) - 3
+        assert sorted(result["col_a"].to_pylist()) == sorted(
+            expected["col_a"].to_pylist()
+        )
+
     def test_manifest_carries_listed_deletes(self):
         """The listing's decoded positions survive the manifest round trip."""
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501
@@ -4550,6 +4660,7 @@ class TestIcebergDatasourceV2:
         listed = ListedDeletes(
             delete_files=frozenset({"s3://t/deletes.parquet"}),
             positions=pa.chunked_array([[0, 2], [5]], pa.int64()),
+            deletion_vector=b"bitmap",
         )
         manifest = manifest_from_scan_tasks(
             tasks=[first, second], listed_deletes={first.file.file_path: listed}
@@ -4558,8 +4669,10 @@ class TestIcebergDatasourceV2:
         first_listed, second_listed = listed_deletes_from_manifest(manifest=manifest)
         assert first_listed.delete_files == listed.delete_files
         assert first_listed.positions.to_pylist() == [0, 2, 5]
+        assert first_listed.deletion_vector == b"bitmap"
         assert second_listed.delete_files == frozenset()
         assert second_listed.positions.to_pylist() == []
+        assert second_listed.deletion_vector is None
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
