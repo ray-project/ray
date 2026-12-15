@@ -1589,7 +1589,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         if not append:
             # Make a filename of "-" unambiguous across tee versions.
             destination = "./-" if path == "-" else path
-            returncode, _ = self._write_with(
+            returncode, stderr = self._write_with(
                 sandbox_id,
                 meta,
                 ["tee", "--", destination],
@@ -1597,6 +1597,13 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             )
             if returncode == 0:
                 return
+            # Retrying the whole upload cannot help a sandbox killed by OOM.
+            note = self._oom_note(meta, "write")
+            if note:
+                err = stderr.decode("utf-8", errors="replace")
+                raise SandboxError(
+                    f"Failed to write file '{path}': " + _with_note(err, note)
+                )
         returncode, stderr = self._write_with(
             sandbox_id,
             meta,
