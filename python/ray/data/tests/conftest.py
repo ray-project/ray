@@ -375,7 +375,7 @@ _SHUFFLE_METHOD_PARAMS = [
 ]
 if os.environ.get("RAY_PYTEST_USE_GPU") == "1":
     _SHUFFLE_METHOD_PARAMS.append(
-        pytest.param((ShuffleStrategy.GPU_SHUFFLE, False), id="gpu_shuffle")
+        pytest.param((ShuffleStrategy.GPU_SHUFFLE, True), id="gpu_shuffle")
     )
 
 

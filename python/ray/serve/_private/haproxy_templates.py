@@ -433,6 +433,11 @@ frontend grpc_frontend
     bind {{ config.grpc_frontend_host }}:{{ config.grpc_frontend_port }} proto h2
     mode http
     log global
+    {%- if config.grpc_timeout_client_fin_ms %}
+    # Close idle connections a soft-stopping worker has sent GOAWAY on, so
+    # clients reconnect to the new worker instead of waiting on them.
+    timeout client-fin {{ config.grpc_timeout_client_fin_ms }}ms
+    {%- endif %}
     # No per-request ingress-metrics log line here (unlike http_frontend): a
     # gRPC call's real status is `grpc-status`, sent in HTTP/2 trailers on
     # success, and HAProxy cannot read trailers in log-format (haproxy/haproxy#112).

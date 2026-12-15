@@ -11,18 +11,20 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     is_actor_death,
     is_data_lineage_recoverable_error,
+    is_task_resubmittable_error,
 )
-from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    ReconstructionStamp,
+    RerunStamp,
+)
 from ray.data._internal.execution.lineage_tracker import (
     LineageTracker,
     make_lineage_task_id,
     parse_lineage_task_id,
 )
-from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
-    LineageReconstructionMixin,
-)
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
+    recover_or_count_lost_output,
 )
 from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import (
@@ -163,9 +165,16 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
 
     reconstructed = []
 
-    def reconstruct(topology, lineage_tracker, state, lost_task, lost_error):
-        reconstructed.append(lost_task)
-        lost_task.mark_aborted(lost_error)
+    def reconstruct(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task,
+    ):
+        reconstructed.append(lineage_task_id)
+        abort_failed_task()
 
     monkeypatch.setattr(
         "ray.data._internal.execution.streaming_executor_state."
@@ -194,7 +203,7 @@ def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=True, num_lost=1
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     # Fired once, by the abort; never by a `mark_done` with no error.
     assert calls == [error]
 
@@ -205,7 +214,7 @@ def test_several_failed_fetches_of_one_task_reconstruct_it_once(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=False, num_lost=2
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     assert calls == [error]
 
 
@@ -215,13 +224,23 @@ def test_started_reconstruction_aborts_for_reconstruction():
     done_calls = []
     task = _abortable_task(_recording_done_callback(done_calls))
     tracker = MagicMock()
+    tracker.num_object_reconstruction_attempts = 0
     # A plan with no seeds to resubmit. The test only checks how the lost task is
     # aborted.
-    tracker.register_task_failed.return_value = ({}, "plan_a")
+    tracker.register_task_failed.return_value = ([], "plan_a")
     lost_error = _lost_error()
 
-    _reconstruct_lost_object({}, tracker, MagicMock(), task, lost_error)
+    _, started = recover_or_count_lost_output(
+        topology={},
+        lineage_tracker=tracker,
+        state=MagicMock(),
+        task=task,
+        error=lost_error,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
 
+    assert started
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
 
@@ -260,9 +279,11 @@ def _wrapped(cause: Exception) -> Exception:
     [
         pytest.param(_actor_died(), True, True, id="actor_died"),
         pytest.param(_wrapped(_actor_died()), True, True, id="wrapped_actor_died"),
-        pytest.param(OutOfMemoryError("oom"), True, True, id="oom_killed"),
+        # An OOM kill is an actor death, but resubmitted or counted, not
+        # reconstructed.
+        pytest.param(OutOfMemoryError("oom"), False, True, id="oom_killed"),
         pytest.param(
-            _wrapped(OutOfMemoryError("oom")), True, True, id="wrapped_oom_killed"
+            _wrapped(OutOfMemoryError("oom")), False, True, id="wrapped_oom_killed"
         ),
         pytest.param(_lost_error(), True, False, id="object_lost"),
         pytest.param(_wrapped(_lost_error()), True, False, id="wrapped_object_lost"),
@@ -282,8 +303,8 @@ def _wrapped(cause: Exception) -> Exception:
     ],
 )
 def test_error_classification(error, recoverable, actor_death):
-    """Any actor death is recoverable and counts as an actor death, wrapped in
-    ``RayTaskError`` or not."""
+    """Any actor death counts as an actor death, wrapped in ``RayTaskError`` or
+    not, and all but an OOM kill are recoverable."""
     assert (is_data_lineage_recoverable_error(error), is_actor_death(error)) == (
         recoverable,
         actor_death,
@@ -336,60 +357,18 @@ def test_is_actor_death_of_task_actor(error, task_actor_id, own_death):
 
 
 @pytest.mark.parametrize(
-    "error, task_actor_id, reuses_own_input",
+    "error, resubmittable",
     [
-        pytest.param(_actor_died(_OWN_ACTOR), _OWN_ACTOR, True, id="own_actor_died"),
+        pytest.param(OutOfMemoryError("oom"), True, id="own_worker_oom_killed"),
         pytest.param(
-            _wrapped(_actor_died(_OTHER_ACTOR)),
-            _OWN_ACTOR,
-            False,
-            id="input_producer_died",
+            _wrapped(OutOfMemoryError("oom")), False, id="input_producer_oom_killed"
         ),
-        # A task not run on an actor died itself only when OOM-killed.
-        pytest.param(
-            _wrapped(_actor_died(_OTHER_ACTOR)),
-            None,
-            False,
-            id="task_op_input_producer_died",
-        ),
-        pytest.param(OutOfMemoryError("oom"), None, True, id="task_op_oom_killed"),
-        pytest.param(
-            _wrapped(OutOfMemoryError("oom")),
-            None,
-            False,
-            id="task_op_input_producer_oom_killed",
-        ),
+        pytest.param(_actor_died(_OWN_ACTOR), False, id="own_actor_died"),
+        pytest.param(_lost_error(), False, id="object_lost"),
     ],
 )
-def test_reconstruction_reuses_own_input_only_when_own_actor_died(
-    error, task_actor_id, reuses_own_input
-):
-    """Regression test: a task whose input holds an upstream actor's
-    ``ActorDiedError`` must not be re-run on that input, which fails the same
-    way forever. Its input is reported unavailable, so the trace walks up to
-    the input's producer."""
-    task = DataOpTask(
-        0,
-        MagicMock(),  # streaming_gen
-        MagicMock(),  # block_ref_counter
-        "test_op",
-        task_done_callback=lambda exc, worker_stats, driver_stats, aborted: None,
-        lineage_task_id="seed:0",
-        cancel_callback=lambda: None,
-        actor_id=task_actor_id,
-    )
-    own_input = MagicMock()
-    op = MagicMock(spec=LineageReconstructionMixin)
-    op.owns_data_task.return_value = True
-    op.available_task_inputs.return_value = own_input
-    tracker = MagicMock()
-    tracker.register_task_failed.return_value = ({}, "plan_a")
-
-    _reconstruct_lost_object({op: MagicMock()}, tracker, MagicMock(), task, error)
-
-    available_input = tracker.register_task_failed.call_args.kwargs["available_input"]
-    expected = own_input if reuses_own_input else None
-    assert available_input(task.lineage_task_id) is expected
+def test_is_task_resubmittable_error(error, resubmittable):
+    assert is_task_resubmittable_error(error) is resubmittable
 
 
 # ---------------------------------------------------------------------------
@@ -406,16 +385,14 @@ def test_reconstruction_error_wraps_object_lost_error():
     object_lost_error = ObjectLostError(
         ray.ObjectRef.nil().hex(), b"owner", "injected by test"
     )
-    lost_output_task = _abortable_task(
-        lambda exc, worker_stats, driver_stats, aborted: None
-    )
-    op_state = MagicMock()
-    op_state.op.name = "test_op"
-
     # A fresh tracker has never seen the task, so reconstruction cannot start.
     with pytest.raises(LineageReconstructionError) as raised:
         _reconstruct_lost_object(
-            {}, LineageTracker(), op_state, lost_output_task, object_lost_error
+            {},
+            LineageTracker(),
+            "seed:0",
+            frozenset(),
+            object_lost_error,
         )
     reconstruction_error = raised.value
 
@@ -437,9 +414,9 @@ def test_reconstruction_error_wraps_object_lost_error():
 # ---------------------------------------------------------------------------
 
 
-def test_reconstruction_stamp_survives_schema_divergence():
+def test_stamps_survive_schema_divergence():
     """``OpState.add_output`` rebuilds a bundle whose schema diverges from the
-    operator's, field by field. The stamp must survive the rebuild, or the
+    operator's, field by field. The stamps must survive the rebuild, or the
     re-execution is bundled and submitted as a fresh task.
     """
     import pyarrow as pa
@@ -455,6 +432,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
         lineage_task_id="child:0",
         reconstruction_plan_ids=frozenset({"plan_a"}),
     )
+    rerun_stamp = RerunStamp(task_index=0, num_outputs_to_skip=1)
     meta = BlockMetadata(num_rows=2, size_bytes=16, exec_stats=None, input_files=None)
     # The same column comes back all nulls on the re-run, so it is inferred as null.
     bundle = RefBundle(
@@ -467,6 +445,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
         schema=pa.schema([("x", pa.null())]),
         owns_blocks=True,
         reconstruction_stamp=stamp,
+        rerun_stamp=rerun_stamp,
     )
 
     rebuilt, diverged = dedupe_schemas_with_validation(
@@ -474,7 +453,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
     )
 
     assert diverged and rebuilt is not bundle
-    assert rebuilt.reconstruction_stamp == stamp
+    assert (rebuilt.reconstruction_stamp, rebuilt.rerun_stamp) == (stamp, rerun_stamp)
 
 
 def _map_operator():
@@ -524,9 +503,9 @@ def test_operator_only_reads_task_indices_from_its_own_lineage_task_ids():
 
 def test_reconstruction_task_context_reuses_the_original_task_index():
     """Output file names, seeds and ``monotonically_increasing_id`` derive from
-    ``TaskContext.task_idx``. A reconstruction task must see the index of the task
-    it re-runs, or it writes a second file or draws different values. The operator
-    keeps its own counter for bookkeeping."""
+    ``TaskContext.task_idx``. A reconstruction task or rerun must see the index of
+    the task it re-runs, or it writes a second file or draws different values. The
+    operator keeps its own counter for bookkeeping."""
     from dataclasses import replace
 
     from ray.data._internal.execution.interfaces import RefBundle
@@ -553,10 +532,14 @@ def test_reconstruction_task_context_reuses_the_original_task_index():
             reconstruction_plan_ids=frozenset({"plan_a"}),
         ),
     )
+    resubmission_of_task_3 = replace(
+        fresh, rerun_stamp=RerunStamp(task_index=3, num_outputs_to_skip=1)
+    )
 
     assert op._context_task_idx(fresh) == 7
     assert op._context_task_idx(None) == 7
     assert op._context_task_idx(rerun_of_task_2) == 2
+    assert op._context_task_idx(resubmission_of_task_3) == 3
     assert op._next_data_task_idx == 7
 
 

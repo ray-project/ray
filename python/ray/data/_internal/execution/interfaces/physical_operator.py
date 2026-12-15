@@ -228,12 +228,15 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
     Recoverable, wrapped in ``RayTaskError`` or not:
 
     - ``ObjectLostError``: an object the task read or produced is lost.
-    - Any actor death (see ``is_actor_death``): the actor that ran the task,
-      or the producer of one of its inputs. ``is_actor_death`` with the task's
-      actor ID tells the two apart, which decides where the reconstruction
-      restarts.
+    - Any actor death (see ``is_actor_death``) other than an OOM kill: the actor
+      that ran the task, or the producer of one of its inputs.
 
     Not recoverable:
+
+    - An ``OutOfMemoryError``, plain or wrapped. The actor-only backend
+      resubmits a task whose own worker was OOM-killed (see
+      ``is_task_resubmittable_error``); any other OOM counts against
+      ``max_errored_blocks``.
 
     - A plain ``ActorUnavailableError``: the task's actor is only temporarily
       unreachable. With ``max_task_retries=-1`` (the actor-only default) core
@@ -242,7 +245,29 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
       input producer's death (see ``is_actor_death``).
     - Anything else, such as a ``RayTaskError`` wrapping a user exception.
     """
-    return isinstance(error, ObjectLostError) or is_actor_death(error)
+    return isinstance(error, ObjectLostError) or (
+        is_actor_death(error) and not isinstance(error, OutOfMemoryError)
+    )
+
+
+def is_task_resubmittable_error(error: BaseException) -> bool:
+    """Whether a task that failed with ``error`` can be resubmitted on its own
+    input.
+
+    True only when the task's own worker was OOM-killed: the memory monitor
+    fails the task with a plain ``OutOfMemoryError``, and its input is intact.
+    An ``OutOfMemoryError`` wrapped in ``RayTaskError`` came through an input
+    whose producer was OOM-killed, so the input itself is lost. It counts against
+    ``max_errored_blocks``, like any error that isn't resubmittable or lineage
+    recoverable (see ``is_data_lineage_recoverable_error``).
+
+    Args:
+        error: The error the task failed with.
+
+    Returns:
+        Whether the task can be resubmitted on its own input.
+    """
+    return isinstance(error, OutOfMemoryError) and not isinstance(error, RayTaskError)
 
 
 def is_actor_death(error: BaseException, actor_id: Optional[str] = None) -> bool:
@@ -273,11 +298,8 @@ def is_actor_death(error: BaseException, actor_id: Optional[str] = None) -> bool
        death of the task's own actor plainly and wraps one that came through
        an input.
 
-    The caller then releases the dead actor, and reconstruction may re-run the
-    task on its own input. When an input's producer died instead, the task's
-    actor is healthy and its input holds the error, so re-running the task on
-    that input fails the same way forever: reconstruction must restart from the
-    producer.
+    The caller then releases the dead actor. When an input's producer died
+    instead, the task's actor is healthy and must not be released.
 
     False for a plain ``ActorUnavailableError``: the task's actor is only
     unreachable, and with ``max_task_retries=-1`` core fails the task with
@@ -334,7 +356,6 @@ class DataOpTask(OpTask):
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
         cancel_callback: Optional[Callable[[], None]] = None,
-        actor_id: Optional[str] = None,
     ):
         """Create a DataOpTask
         Args:
@@ -365,9 +386,6 @@ class DataOpTask(OpTask):
                 callbacks need them after submission.
             cancel_callback: Stops the Ray task when it is aborted. Defaults to
                 cancelling ``streaming_gen``. This is exposed as a seam for testing.
-            actor_id: The hex ID of the actor the task runs on, or None for a task
-                not run on an actor. Tells whether a failure was this actor's
-                death or an input producer's (see ``is_actor_death``).
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
@@ -390,7 +408,6 @@ class DataOpTask(OpTask):
         # finished tasks (and the input block refs their callbacks capture)
         # alive until the cyclic GC runs.
         self._cancel_callback: Optional[Callable[[], None]] = cancel_callback
-        self._actor_id: Optional[str] = actor_id
         # Whether this task's Ray task has been cancelled (e.g. by an
         # operator's shutdown), so ``mark_aborted`` doesn't cancel it again.
         self._cancelled = False
@@ -635,11 +652,6 @@ class DataOpTask(OpTask):
         return self._lineage_task_id is not None
 
     @property
-    def actor_id(self) -> Optional[str]:
-        """The hex ID of the actor the task runs on; None if not on an actor."""
-        return self._actor_id
-
-    @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:
         """The reconstruction plans this attempt serves; empty if fresh."""
         return self._reconstruction_plan_ids
@@ -731,7 +743,10 @@ class DataOpTask(OpTask):
         self._state = TaskGeneratorState.FINISHED
 
     def mark_aborted(
-        self, exception: Exception, aborted_for_reconstruction: bool = False
+        self,
+        exception: Exception,
+        aborted_for_reconstruction: bool = False,
+        aborted_for_resubmission: bool = False,
     ) -> None:
         """Tear down a task whose output was lost, without reading its stream.
 
@@ -739,7 +754,9 @@ class DataOpTask(OpTask):
         ``aborted_for_reconstruction``, lineage reconstruction is re-running the
         task to rebuild its lost output, so the done-callback gets
         ``aborted=True`` and the operator doesn't count the task as finished or
-        failed: the re-run task is counted instead.
+        failed: the re-run task is counted instead. ``aborted_for_resubmission``
+        does the same for a task resubmitted on its own input after its worker was
+        OOM-killed, which needs no lineage tracking.
 
         Cancels the Ray task, which may still be running: Ray core retries a
         task whose node died, and nothing reads the retry's stream once it is
@@ -772,7 +789,7 @@ class DataOpTask(OpTask):
             exception,
             None,  # TaskExecStats
             None,  # TaskExecDriverStats
-            aborted_for_reconstruction,  # aborted
+            aborted_for_reconstruction or aborted_for_resubmission,  # aborted
         )
         self._state = TaskGeneratorState.FINISHED
 
@@ -1434,7 +1451,11 @@ class PhysicalOperator(Operator):
         - Maximum: upper bound (max) of how many resources this operator could
         utilize.
         """
-        return ExecutionResources.zero(), ExecutionResources.inf()
+        min_resources = self.min_scheduling_resources()
+        max_resource_usage = ExecutionResources.for_limits(
+            gpu=0 if min_resources.gpu == 0 else None
+        )
+        return ExecutionResources.zero(), max_resource_usage
 
     def incremental_resource_usage(self) -> ExecutionResources:
         """Returns the incremental resources required for processing another input.
