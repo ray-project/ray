@@ -64,11 +64,9 @@ _WARM_RETRY_SECONDS = 30.0
 # refill boots one sandbox at a time: right after a burst drained the pool,
 # full-speed refills cost the new sandboxes' execs ~30 % of their throughput.
 _BUSY_EXECS_PER_SECOND = 50
-# Include only reads that are safe to repeat after a lost response.
-# A command key can be evicted, so even keyed commands stay on Ray.
-CHANNEL_METHODS = frozenset(
-    {"describe", "get_exec", "get_exec_by_key", "stdin_status", "read_file"}
-)
+# The reads the gRPC facade makes, which are safe to repeat after a lost
+# response. A command key can be evicted, so even keyed commands stay on Ray.
+CHANNEL_METHODS = frozenset({"describe", "get_exec_by_key", "stdin_status"})
 
 
 def warm_key(spec: SandboxSpec) -> Optional[tuple]:
@@ -248,7 +246,10 @@ class SandboxNodeHost:
         self._fill_slots = asyncio.Semaphore(_WARM_FILL_CONCURRENCY)
         self._busy_slot = asyncio.Semaphore(1)
         self._exec_starts: collections.deque = collections.deque()
-        self._channel: Optional[HostChannelServer] = None
+        # Listens only while the facade that configured this host last has
+        # host_channel set (see configure and channel_endpoint).
+        self._channel = HostChannelServer(self, CHANNEL_METHODS)
+        self._channel_on = False
 
     def _set_warm_pool(self, warm_pool: Optional[List[Dict[str, Any]]]) -> None:
         """Set the warm pools; a pool no longer listed shuts its sandboxes down."""
@@ -296,6 +297,7 @@ class SandboxNodeHost:
         warm_pool: Optional[List[Dict[str, Any]]],
         warm_settings: Optional[HostSettings],
         node_resources: Optional[Dict[str, float]] = None,
+        host_channel: bool = False,
     ) -> None:
         """Take the settings of the facade that calls this host.
 
@@ -309,8 +311,15 @@ class SandboxNodeHost:
             warm_pool: As in the constructor.
             warm_settings: As in the constructor.
             node_resources: As in the constructor.
+            host_channel: Whether to serve the host channel. False closes
+                its listener and connections and forgets its token.
         """
         self._use_executor()
+        # Before the other settings, so that none of them can fail and leave
+        # a listener the facade turned off.
+        self._channel_on = host_channel
+        if not host_channel:
+            await self._channel.close()
         self._slab_shape = dict(slab or {})
         if node_resources:
             self._node_total = dict(node_resources)
@@ -750,12 +759,16 @@ class SandboxNodeHost:
             await host._shutdown()
         self._release(sandbox_id)
 
-    async def channel_endpoint(self) -> Dict[str, Any]:
-        """Where and how to connect a host channel; serves one from the first call."""
+    async def channel_endpoint(self) -> Optional[Dict[str, Any]]:
+        """Where and how to connect a host channel, or None while it is off.
+
+        The listener starts with the first call after ``configure`` turned
+        the channel on.
+        """
+        if not self._channel_on:
+            return None
         import ray
 
-        if self._channel is None:
-            self._channel = HostChannelServer(self, CHANNEL_METHODS)
         return await self._channel.start(ray.util.get_node_ip_address())
 
     async def sandbox_ids(self) -> list:
