@@ -1123,6 +1123,22 @@ def test_with_column_udf_returns_arrow_on_pandas_blocks(ray_start_regular_shared
     assert rows_same(result_df, expected_df)
 
 
+def test_with_column_udf_numpy_length_mismatch_raises(ray_start_regular_shared):
+    """Verify mismatched-length NumPy UDF outputs raise instead of broadcasting."""
+
+    @udf(return_dtype=DataType.int64())
+    def wrong_length_numpy(x: pa.Array) -> np.ndarray:
+        return np.array([10, 20], dtype=np.int64)
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    with pytest.raises((RayTaskError, UserCodeException)):
+        ds.with_column("y", wrong_length_numpy(col("x"))).take_all()
+
+    empty_ds = ray.data.from_arrow(pa.table({"x": pa.array([], type=pa.int64())}))
+    with pytest.raises((RayTaskError, UserCodeException)):
+        empty_ds.with_column("y", wrong_length_numpy(col("x"))).take_all()
+
+
 if __name__ == "__main__":
     import sys
 
