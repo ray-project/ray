@@ -462,9 +462,7 @@ def test_a_failed_pull_fails_the_create_as_raised(tmp_path, monkeypatch):
     monkeypatch.setattr(
         gvisor.GVisorSandboxBackend, "_maybe_reclaim_unowned_bundles", lambda self: None
     )
-    runtime = SandboxRuntime()
-    runtime._image_manager = _NoSuchImage()
-    runtime._backend = gvisor.GVisorSandboxBackend(runtime._image_manager)
+    runtime = SandboxRuntime(backend=gvisor.GVisorSandboxBackend(_NoSuchImage()))
     with pytest.raises(SandboxCreationError) as err:
         runtime.create(image="nope:latest")
     assert str(err.value) == "no such image: nope:latest"
