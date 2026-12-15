@@ -254,7 +254,8 @@ void GcsJobManager::TrackFinishedJob(const JobID &job_id, int64_t end_time_ms) {
   finished_jobs_.emplace(end_time_ms, job_id.Binary());
 }
 
-void GcsJobManager::EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use) {
+void GcsJobManager::EvictFinishedJobs(
+    std::function<absl::flat_hash_set<JobID>()> get_jobs_in_use) {
   RAY_CHECK(thread_checker_.IsOnSameThread());
   const size_t limit = RayConfig::instance().maximum_gcs_finished_job_cached_count();
   if (eviction_in_flight_ || finished_jobs_.size() <= limit) {
@@ -264,6 +265,7 @@ void GcsJobManager::EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use) {
       std::min<size_t>(finished_jobs_.size() - limit,
                        RayConfig::instance().maximum_gcs_deletion_batch_size());
 
+  const auto jobs_in_use = get_jobs_in_use();
   std::vector<JobID> batch;
   for (const auto &entry : finished_jobs_) {
     if (batch.size() == batch_size) {
@@ -279,10 +281,12 @@ void GcsJobManager::EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use) {
   }
 
   eviction_in_flight_ = true;
-  auto on_done = [this, batch, jobs_in_use = std::move(jobs_in_use)](
+  jobs_being_evicted_.insert(batch.begin(), batch.end());
+  auto on_done = [this, batch, get_jobs_in_use = std::move(get_jobs_in_use)](
                      const Status &status) mutable {
     RAY_CHECK(thread_checker_.IsOnSameThread());
     eviction_in_flight_ = false;
+    jobs_being_evicted_.clear();
     if (!status.ok()) {
       RAY_LOG(WARNING) << "Failed to delete " << batch.size()
                        << " finished jobs from the job table: " << status;
@@ -300,7 +304,7 @@ void GcsJobManager::EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use) {
     }
     RAY_LOG(INFO) << "Deleted " << batch.size() << " finished jobs from the job table, "
                   << finished_jobs_.size() << " finished jobs remain.";
-    EvictFinishedJobs(std::move(jobs_in_use));
+    EvictFinishedJobs(std::move(get_jobs_in_use));
   };
   gcs_table_storage_.JobTable().BatchDelete(batch, {std::move(on_done), io_context_});
 }
@@ -536,6 +540,9 @@ void GcsJobManager::HandleGetNextJobID(rpc::GetNextJobIDRequest request,
 }
 
 std::shared_ptr<rpc::JobConfig> GcsJobManager::GetJobConfig(const JobID &job_id) const {
+  if (jobs_being_evicted_.contains(job_id)) {
+    return nullptr;
+  }
   auto it = cached_job_configs_.find(job_id);
   return it == cached_job_configs_.end() ? nullptr : it->second;
 }

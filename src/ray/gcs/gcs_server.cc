@@ -580,10 +580,12 @@ void GcsServer::StartMetricsReporting() {
 void GcsServer::StartFinishedJobEviction() {
   periodical_runner_->RunFnPeriodically(
       [this] {
-        auto jobs_in_use = gcs_actor_manager_->GetJobsWithLiveActors();
-        auto pg_jobs = gcs_placement_group_manager_->GetJobsWithLivePlacementGroups();
-        jobs_in_use.insert(pg_jobs.begin(), pg_jobs.end());
-        gcs_job_manager_->EvictFinishedJobs(std::move(jobs_in_use));
+        gcs_job_manager_->EvictFinishedJobs([this] {
+          auto jobs_in_use = gcs_actor_manager_->GetJobsWithLiveActors();
+          auto pg_jobs = gcs_placement_group_manager_->GetJobsWithLivePlacementGroups();
+          jobs_in_use.insert(pg_jobs.begin(), pg_jobs.end());
+          return jobs_in_use;
+        });
       },
       RayConfig::instance().gcs_finished_job_eviction_interval_ms(),
       "GCSServer.deadline_timer.evict_finished_jobs");

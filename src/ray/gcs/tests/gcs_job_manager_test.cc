@@ -147,8 +147,8 @@ class GcsJobManagerTest : public ::testing::Test {
 
   void Evict(gcs::GcsJobManager &job_manager, absl::flat_hash_set<JobID> jobs_in_use) {
     io_service_.post(
-        [&job_manager, jobs_in_use = std::move(jobs_in_use)]() mutable {
-          job_manager.EvictFinishedJobs(std::move(jobs_in_use));
+        [&job_manager, jobs_in_use = std::move(jobs_in_use)]() {
+          job_manager.EvictFinishedJobs([jobs_in_use] { return jobs_in_use; });
         },
         "GcsJobManagerTest.Evict");
   }
@@ -980,6 +980,61 @@ TEST_F(GcsJobManagerTest, TestEnforcesLimitOnJobsRecoveredAfterRestart) {
   // only the newest finished job is left.
   Evict(*job_manager, {});
   EXPECT_TRUE(StoredJobsBecome({JobID::FromInt(4)}));
+}
+
+TEST_F(GcsJobManagerTest, TestHidesConfigsWhileTheirDeleteIsInFlight) {
+  RayConfig::instance().initialize(R"({"maximum_gcs_finished_job_cached_count": 0})");
+  FakeClock clock;
+  auto job_manager = NewJobManager(clock);
+  gcs::GcsInitData gcs_init_data(*gcs_table_storage_);
+  job_manager->Initialize(gcs_init_data);
+  const auto job_id = JobID::FromInt(1);
+  AddJob(*job_manager, job_id);
+  FinishJob(*job_manager, job_id);
+
+  // The delete completes on a later turn of the io_context, so this lookup runs while it
+  // is in flight: a late actor or placement group request for the job must already be
+  // rejected.
+  std::promise<bool> config_hidden;
+  io_service_.post(
+      [&] {
+        job_manager->EvictFinishedJobs([] { return absl::flat_hash_set<JobID>(); });
+        config_hidden.set_value(job_manager->GetJobConfig(job_id) == nullptr);
+      },
+      "GcsJobManagerTest.EvictAndLookUp");
+  EXPECT_TRUE(config_hidden.get_future().get());
+  EXPECT_TRUE(StoredJobsBecome({}));
+}
+
+TEST_F(GcsJobManagerTest, TestChecksJobsInUseForEveryBatch) {
+  RayConfig::instance().initialize(
+      R"({"maximum_gcs_finished_job_cached_count": 0,
+          "maximum_gcs_deletion_batch_size": 1})");
+  FakeClock clock;
+  auto job_manager = NewJobManager(clock);
+  gcs::GcsInitData gcs_init_data(*gcs_table_storage_);
+  job_manager->Initialize(gcs_init_data);
+  for (int i = 1; i <= 3; ++i) {
+    AddJob(*job_manager, JobID::FromInt(i));
+    FinishJob(*job_manager, JobID::FromInt(i));
+    clock.AdvanceTime(absl::Seconds(1));
+  }
+
+  // Job 2 gets a live actor after the first batch was picked, e.g. from a registration
+  // that was already queued: the later batches must see it.
+  int batches = 0;
+  io_service_.post(
+      [&] {
+        job_manager->EvictFinishedJobs([&batches] {
+          return ++batches == 1 ? absl::flat_hash_set<JobID>()
+                                : absl::flat_hash_set<JobID>{JobID::FromInt(2)};
+        });
+      },
+      "GcsJobManagerTest.EvictWithChangingJobsInUse");
+
+  EXPECT_TRUE(StoredJobsBecome({JobID::FromInt(2)}));
+  EXPECT_EQ(job_manager->GetJobConfig(JobID::FromInt(2))->ray_namespace(),
+            "namespace_" + JobID::FromInt(2).Hex());
 }
 
 }  // namespace ray

@@ -102,9 +102,9 @@ class GcsJobManager : public rpc::JobInfoGcsServiceHandler {
 
   void AddJobFinishedListener(JobFinishListenerCallback listener) override;
 
-  /// The config of a registered job, or nullptr once the job has been evicted by
-  /// `EvictFinishedJobs`. Every job is registered through `HandleAddJob` before its
-  /// driver runs, so a missing config means the job is gone.
+  /// The config of a registered job, or nullptr once `EvictFinishedJobs` has picked the
+  /// job for deletion. Every job is registered through `HandleAddJob` before its driver
+  /// runs, so a missing config means the job is gone or going.
   std::shared_ptr<rpc::JobConfig> GetJobConfig(const JobID &job_id) const;
 
   /// Handle a node death. This will marks all jobs associated with the
@@ -126,11 +126,12 @@ class GcsJobManager : public rpc::JobInfoGcsServiceHandler {
 
   /// Delete the oldest finished jobs beyond `maximum_gcs_finished_job_cached_count`
   /// from the job table and the config cache, at most `maximum_gcs_deletion_batch_size`
-  /// per storage call. A job is skipped while it is in `jobs_in_use` (a live actor or
-  /// placement group of the job can still resolve its config, e.g. when a detached
-  /// actor creates a placement group). A request that arrives for an evicted job is
-  /// rejected by its handler.
-  void EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use);
+  /// per storage call. Each batch skips the jobs that `get_jobs_in_use` returns when the
+  /// batch starts (a live actor or placement group of the job can still resolve its
+  /// config, e.g. when a detached actor creates a placement group). From then on the
+  /// batch's configs resolve to nullptr, so a request that arrives for one of them,
+  /// during the delete or after, is rejected by its handler.
+  void EvictFinishedJobs(std::function<absl::flat_hash_set<JobID>()> get_jobs_in_use);
 
   /// Record metrics.
   /// For job manager, (1) running jobs count gauge and (2) new finished jobs (whether
@@ -171,6 +172,8 @@ class GcsJobManager : public rpc::JobInfoGcsServiceHandler {
   absl::flat_hash_map<JobID, int64_t> finished_job_end_times_;
   /// True while a batch delete of finished jobs is outstanding.
   bool eviction_in_flight_ = false;
+  /// The jobs of the outstanding batch delete.
+  absl::flat_hash_set<JobID> jobs_being_evicted_;
 
   ray::RuntimeEnvManager &runtime_env_manager_;
   GCSFunctionManager &function_manager_;
