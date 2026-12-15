@@ -14,6 +14,10 @@ routes = optional_utils.DashboardAgentRouteTable
 logger = logging.getLogger(__name__)
 
 
+class _GcsNotLeaderError(Exception):
+    """The local GCS is alive but is a passive standby."""
+
+
 class HealthzAgent(dashboard_utils.DashboardAgentModule):
     """Health check in the agent.
 
@@ -70,7 +74,7 @@ class HealthzAgent(dashboard_utils.DashboardAgentModule):
             return "success (no local gcs)"
         if require_leader:
             if not await self._health_checker.check_gcs_leadership():
-                raise Exception("GCS is not the leader.")
+                raise _GcsNotLeaderError("GCS is not the leader.")
             return "success"
         gcs_alive = await self._health_checker.check_gcs_liveness()
         if not gcs_alive:
@@ -103,7 +107,12 @@ class HealthzAgent(dashboard_utils.DashboardAgentModule):
         for name, result in checks.items():
             if isinstance(result, Exception):
                 status = 503
-                logger.warning(f"health check {name} failed: {result}")
+                if isinstance(result, _GcsNotLeaderError):
+                    # Expected on every readiness probe of a passive head, so
+                    # it is not worth a warning.
+                    logger.debug(f"health check {name} failed: {result}")
+                else:
+                    logger.warning(f"health check {name} failed: {result}")
 
         return Response(
             status=status,

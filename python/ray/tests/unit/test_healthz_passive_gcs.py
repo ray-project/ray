@@ -1,5 +1,7 @@
 # Unit tests for how the health check endpoints report a passive GCS.
+import logging
 import sys
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,6 +19,7 @@ from ray.exceptions import RpcError
 from ray.tests.unit.passive_test_utils import make_mock_gcs_client
 
 NODE_ID = "a" * 56
+AGENT_HEALTHZ_LOGGER = "ray.dashboard.modules.reporter.healthz_agent"
 
 
 def _request(path, query=""):
@@ -76,10 +79,20 @@ def test_parse_require_leader_rejects_non_boolean(value):
 
 @pytest.mark.parametrize("leader", [True, False])
 async def test_check_gcs_leadership(leader):
-    gcs_client = make_mock_gcs_client(leader=leader)
+    # The cached status is stale until CheckAlive refreshes it, so reading it
+    # before the CheckAlive gives the wrong answer.
+    gcs_client = make_mock_gcs_client(leader=not leader)
+
+    async def check_alive(node_ids, timeout):
+        gcs_client.is_gcs_leader_local.return_value = leader
+        return []
+
+    gcs_client.async_check_alive = AsyncMock(side_effect=check_alive)
+
     assert await HealthChecker(gcs_client).check_gcs_leadership() is leader
-    # The leadership status is refreshed by a CheckAlive first.
-    gcs_client.async_check_alive.assert_awaited_once()
+    gcs_client.async_check_alive.assert_awaited_once_with([], 0.1)
+    # is_gcs_leader() blocks on its own CheckAlive, which would stall the event loop.
+    gcs_client.is_gcs_leader.assert_not_called()
 
 
 async def test_check_gcs_leadership_raises_when_gcs_is_unreachable():
@@ -138,6 +151,29 @@ async def test_agent_healthz_require_leader_fails_when_gcs_is_unreachable():
     assert "gcs: success" not in resp.text
 
 
+async def test_agent_healthz_logs_passive_gcs_below_warning(caplog, capture_logger):
+    # A passive head fails every readiness probe, which must not flood the log.
+    capture_logger(AGENT_HEALTHZ_LOGGER, logging.DEBUG)
+    resp = await _agent_healthz(
+        _make_agent_module(leader=False), "?require_leader=true"
+    )
+    assert resp.status == 503
+    records = [r for r in caplog.records if "health check gcs failed" in r.getMessage()]
+    assert {r.levelno for r in records} == {logging.DEBUG}
+
+
+async def test_agent_healthz_warns_when_gcs_is_unreachable(caplog, capture_logger):
+    capture_logger(AGENT_HEALTHZ_LOGGER, logging.DEBUG)
+    module = _make_agent_module(leader=True)
+    module._dashboard_agent.gcs_client.async_check_alive.side_effect = RpcError(
+        "unavailable", rpc_code=GRPC_STATUS_CODE_UNAVAILABLE
+    )
+    resp = await _agent_healthz(module, "?require_leader=true")
+    assert resp.status == 503
+    records = [r for r in caplog.records if "health check gcs failed" in r.getMessage()]
+    assert {r.levelno for r in records} == {logging.WARNING}
+
+
 @pytest.mark.parametrize(
     "leader, query, expected_status",
     [
@@ -155,7 +191,12 @@ async def test_head_gcs_healthz(leader, query, expected_status):
     if expected_status == 200:
         assert resp.text == "success"
     elif expected_status == 503:
-        assert "GCS is not the leader" in resp.reason
+        assert "GCS is not the leader" in resp.text
+    else:
+        assert "require_leader" in resp.text
+    # The dashboard head's proxy to this module drops the reason phrase, and a
+    # long one overflows the status line, so messages belong in the body.
+    assert resp.reason == HTTPStatus(expected_status).phrase
 
 
 @pytest.mark.parametrize("query", ["", "?require_leader=true"])

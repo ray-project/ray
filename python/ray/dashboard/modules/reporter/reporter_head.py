@@ -1138,13 +1138,13 @@ class ReportHead(SubprocessModule):
         try:
             require_leader = parse_require_leader(req.query)
         except ValueError as e:
-            return aiohttp.web.HTTPBadRequest(reason=str(e))
+            return aiohttp.web.HTTPBadRequest(text=str(e))
 
         try:
             if require_leader:
                 if not await self._health_checker.check_gcs_leadership():
                     return aiohttp.web.HTTPServiceUnavailable(
-                        reason="Readiness check failed: GCS is not the leader"
+                        text="Readiness check failed: GCS is not the leader"
                     )
                 alive = True
             else:
