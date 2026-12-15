@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -3540,6 +3541,47 @@ def test_node_runsc_flags_go_on_the_command_that_restores_a_sandbox(
         f"restore --pid-file {root}/sandbox.pid --bundle {root} "
         f"--image-path {checkpoint}/state --background {sandbox_id}"
     )
+
+
+@pytest.mark.parametrize("network", ["none", "public"])
+@pytest.mark.parametrize("overlay", [None, "host", "userns"])
+@pytest.mark.parametrize("rootless", [True, False])
+def test_node_runsc_flags_end_the_global_flags_of_every_boot_command(
+    monkeypatch, network, overlay, rootless
+):
+    """RAY_SANDBOX_RUNSC_FLAGS reaches runsc word for word, after Ray's own
+    flags, whatever wraps runsc: a network="public" sandbox's launch script,
+    which quotes runsc's argv for bash, or an overlayfs sandbox's mount
+    namespace. A user namespace around runsc still drops --rootless."""
+    monkeypatch.setenv(
+        "RAY_SANDBOX_RUNSC_FLAGS", "--platform=kvm '--debug-log=/tmp/runsc logs/'"
+    )
+    _mark_overlay_wrap(monkeypatch)
+    cmd = GVisorSandboxBackend()._build_run_command(
+        GVisorSandboxConfig(image="busybox:latest", network=network, rootless=rootless),
+        "/tmp/rd",
+        "sb-1",
+        rootfs_overlay=overlay and _rootfs_overlay_for(in_userns=overlay == "userns"),
+    )
+    if network == "public":
+        # The launch script starts runsc last, in the background.
+        words = shlex.split(cmd[cmd.index("bash") + 2])
+        assert words[-3:] == ["&", "wait", "$!"]
+        runsc = words[words.index("runsc") : -3]
+    else:
+        runsc = cmd[cmd.index("runsc") :]
+    assert runsc[-8:] == [
+        "--platform=kvm",
+        "--debug-log=/tmp/runsc logs/",
+        "run",
+        "--pid-file",
+        "/tmp/rd/sandbox.pid",
+        "--bundle",
+        "/tmp/rd",
+        "sb-1",
+    ]
+    in_userns = overlay == "userns" or (network == "public" and overlay is None)
+    assert ("--rootless" in runsc) is (rootless and not in_userns)
 
 
 @pytest.mark.parametrize("value", ["--no-such-flag", "--platform='kvm"])
