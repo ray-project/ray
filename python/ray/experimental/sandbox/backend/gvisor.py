@@ -1,4 +1,5 @@
 import collections
+import dataclasses
 import fcntl
 import functools
 import glob
@@ -677,6 +678,13 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             The new sandbox's ID.
         """
         memory = parse_memory_bytes(config.memory) or 0
+        if config.cpu <= 0 and cpu_window_size():
+            # The sandbox runs on a window of the node's CPUs, and gVisor
+            # sizes it from them only if runsc leaves cgroups alone. If not,
+            # runsc sizes it from the CPUs of the cgroup it puts the sandbox
+            # in, which can be the whole node. On a copy, since the caller
+            # may use its config again.
+            config = dataclasses.replace(config, _ignore_cgroups=True)
         self._maybe_reclaim_unowned_bundles()
 
         if config.gpu_ids:

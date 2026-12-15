@@ -425,6 +425,31 @@ def test_a_sandbox_without_limits_boots_on_the_nodes_cpu_window(
     assert "--cpus" not in launched[1]
 
 
+def test_a_sandbox_with_a_cpu_window_keeps_runsc_off_cgroups(bundles, monkeypatch):
+    """runsc sizes a sandbox from the CPUs of the cgroup that it puts the
+    sandbox in, unless it leaves cgroups alone. So on a node with a CPU
+    window, every runsc call for a sandbox without a CPU limit, the reclaim's
+    included, passes --ignore-cgroups. Without a window nothing changes."""
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    backend = GVisorSandboxBackend(image_manager=Mock())
+    unlimited = SandboxConfig("busybox")
+    started = []
+
+    def start(config, sandbox_id, root_dir, owner_file, sandbox_cgroup):
+        started.append((config, sandbox_id))
+        owner_file.close()
+
+    for window in ("4", ""):
+        monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", window)
+        backend._provision(unlimited, None, start)
+    for (config, sandbox_id), ignored in zip(started, (True, False)):
+        assert ("--ignore-cgroups" in backend._runsc_base_args(config)) == ignored
+        owner = json.loads((bundles / sandbox_id / gvisor._OWNER_FILE).read_text())
+        assert owner["ignore_cgroups"] == ignored
+    # The caller's config is left alone.
+    assert "--ignore-cgroups" not in backend._runsc_base_args(unlimited)
+
+
 def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
