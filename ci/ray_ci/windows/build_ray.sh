@@ -14,6 +14,9 @@ cd /c/rayci
   # Set a shorter output_base to avoid long file paths that Windows can't handle.
   echo "startup --output_base=c:/bzl";
   echo "build --remote_cache=${BUILDKITE_BAZEL_CACHE_URL}";
+  # TEMPORARY, do not merge: ignore cached results. The shared cache has index
+  # entries whose files were expired, which fails the build with "lost inputs".
+  echo "build --noremote_accept_cached";
 } >> ~/.bazelrc
 
 if [[ "${BUILDKITE_CACHE_READONLY:-}" == "true" ]]; then
