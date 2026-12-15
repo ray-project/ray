@@ -155,7 +155,7 @@ steps:
       - oss
     instance_type: large
     commands:
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/experimental/sandbox/... core
+      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/sandbox/... core
         --install-mask all-ray-libraries
         --privileged
         --test-env=TEST_SANDBOX=1
@@ -668,7 +668,7 @@ steps:
       - gpu
     instance_type: gpu
     commands:
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/experimental/sandbox/... core
+      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/sandbox/... core
         --gpus 1
         --privileged
         --test-env=TEST_SANDBOX=1
@@ -687,7 +687,7 @@ steps:
       - gpu
     instance_type: gpu-large-flex
     commands:
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/experimental/sandbox/... core
+      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/sandbox/... core
         --gpus 4
         --privileged
         --test-env=TEST_SANDBOX=1
