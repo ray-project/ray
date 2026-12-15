@@ -1,5 +1,4 @@
 import asyncio
-import collections
 import inspect
 import sys
 import time
@@ -51,23 +50,43 @@ def _host() -> SandboxNodeHost:
     host = SandboxNodeHost(_Sandbox)
     host._executor_set = True
     host._node_id = "node"
-    host._warm = {"key": collections.deque()}
-    host._warm_booting = {"key": 0}
     return host
 
 
-@pytest.mark.parametrize("busy,expected_peak", [(False, 4), (True, 1)])
-def test_refill_boots_one_at_a_time_while_execs_are_busy(busy, expected_peak):
+_SPEC = {"image": "img"}
+_KEY = node_host.warm_key(_SPEC)
+
+
+def _pool_host(size, slab=None, reserve=None, host_class=_Sandbox) -> SandboxNodeHost:
+    """A host that keeps ``size`` sandboxes of ``_SPEC`` booted, once filled."""
+    host = SandboxNodeHost(
+        host_class, slab, [{"spec": _SPEC, "size": size, "reserve": reserve}]
+    )
+    host._executor_set = True
+    host._node_id = "node"
+    return host
+
+
+async def _settled(host: SandboxNodeHost) -> None:
+    """Wait for the host's background tasks, and for the ones they start."""
+    while host._background:
+        await asyncio.gather(*host._background)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    "busy,expected_peak", [(False, node_host._WARM_FILL_CONCURRENCY), (True, 1)]
+)
+def test_refill_boots_a_few_at_a_time_and_one_while_execs_are_busy(busy, expected_peak):
     async def scenario():
-        host = _host()
-        if busy:
-            now = time.monotonic()
-            host._exec_starts.extend([now] * (node_host._BUSY_EXECS_PER_SECOND + 1))
+        host = _pool_host(8)
+        # Stubbed rather than fed exec starts, which count for a second
+        # only: the boots must not have to finish within it.
+        host._busy = lambda: busy
         _Sandbox.peak = 0
-        host._warm_templates = {"key": ({}, 8)}
-        host._warm_booting["key"] = 8
-        await asyncio.gather(*(host._boot_warm("key", {}) for _ in range(8)))
-        return _Sandbox.peak, len(host._warm["key"]), host._warm_booting["key"]
+        host._refill()
+        await _settled(host)
+        return _Sandbox.peak, len(host._warm[_KEY]), host._warm_booting[_KEY]
 
     assert asyncio.run(scenario()) == (expected_peak, 8, 0)
 
@@ -119,32 +138,33 @@ def test_a_failed_warm_boot_backs_off():
     interval has passed, rather than a full batch on every create."""
 
     async def scenario():
-        host = _host()
-        host._host_class = _FailingSandbox
-        host._warm_templates = {"key": ({}, 2)}
+        host = _pool_host(2, host_class=_FailingSandbox)
         _FailingSandbox.boots = 0
         host._refill()
-        await asyncio.gather(*host._background)
+        await _settled(host)
         failed_boots = _FailingSandbox.boots
         for _ in range(5):
             host._refill()
         await asyncio.sleep(0)
         during_backoff = _FailingSandbox.boots
-        host._warm_failed_at["key"] -= node_host._WARM_RETRY_SECONDS
+        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
         host._refill()
-        await asyncio.gather(*host._background)
+        await _settled(host)
         return failed_boots, during_backoff, _FailingSandbox.boots
 
     assert asyncio.run(scenario()) == (2, 2, 4)
 
 
-def test_exec_starts_older_than_a_second_do_not_count():
+def test_exec_starts_older_than_a_second_do_not_count(monkeypatch):
     host = _host()
     now = time.monotonic()
+    monkeypatch.setattr(node_host, "time", SimpleNamespace(monotonic=lambda: now))
     host._exec_starts.extend([now - 5] * 500 + [now] * 3)
     assert host._recent_exec_starts(now) == 3
     assert len(host._exec_starts) == 3
     assert not host._busy()
+    host._exec_starts.extend([now] * node_host._BUSY_EXECS_PER_SECOND)
+    assert host._busy()
 
 
 @pytest.mark.parametrize("slab,reserved", [(None, False), ({"CPU": 4.0}, True)])
@@ -170,18 +190,11 @@ def test_a_cold_create_starts_filling_the_warm_pool():
     use the pool."""
 
     async def scenario():
-        host = _host()
-        host._sandboxes = {}
-        host._reservations = {}
-        host._executor_set = True
-        host._warm_templates = {"key": ({}, 2)}
+        host = _pool_host(2)
         await host.reserve("sb-cold", "ticket", {}, 1)
         await host.add("sb-cold", {"image": "img", "workdir": "/w"}, {}, "ticket")
-        for _ in range(100):
-            if len(host._warm["key"]) == 2:
-                break
-            await asyncio.sleep(0.01)
-        return len(host._warm["key"])
+        await _settled(host)
+        return len(host._warm[_KEY])
 
     assert asyncio.run(scenario()) == 2
 
@@ -214,10 +227,7 @@ def test_pregrow_skips_what_admits_reserved_for_the_pool():
     reserves it too, and the pool then grows nothing more."""
 
     async def scenario():
-        host = _host()
-        host._slabs = []
-        host._waiting = []
-        host._warm_templates = {"key": ({}, 4)}
+        host = _pool_host(4)
         host._reserve_floor = {"CPU": 4.0}
         grown = []
 
@@ -229,7 +239,7 @@ def test_pregrow_skips_what_admits_reserved_for_the_pool():
 
         host._grow = grow
         async with host._grow_lock:  # an admit holds the lock...
-            pregrow = asyncio.ensure_future(host._pregrow({"key": {"CPU": 4.0}}))
+            pregrow = asyncio.ensure_future(host._pregrow({_KEY: {"CPU": 4.0}}))
             await asyncio.sleep(0)  # ...while the pool's total starts waiting,
             host._waiting.append({"CPU": 1.0})
             await host._grow({"CPU": 1.0})  # and grows for both
@@ -302,29 +312,24 @@ def test_shrinking_a_pool_releases_surplus_and_its_old_floor():
 
 def test_shrinking_a_pool_during_refill_discards_surplus_boots():
     async def scenario():
-        spec = {"image": "img"}
-        key = node_host.warm_key(spec)
-        host = SandboxNodeHost(_Sandbox, None, [{"spec": spec, "size": 3}])
-        host._executor_set = True
+        host = _pool_host(3)
         host._refill()
-        assert host._warm_booting[key] == 3
-        await host.configure(None, [{"spec": spec, "size": 1}], {})
-        await asyncio.gather(*host._background)
-        assert len(host._warm[key]) == 1
-        assert host._warm_booting[key] == 0
+        assert host._warm_booting[_KEY] == 3
+        await host.configure(None, [{"spec": _SPEC, "size": 1}], {})
+        await _settled(host)
+        assert len(host._warm[_KEY]) == 1
+        assert host._warm_booting[_KEY] == 0
 
     asyncio.run(scenario())
 
 
 def test_a_pooled_sandbox_whose_container_died_is_not_adopted():
     async def scenario():
-        host = _host()
+        host = _pool_host(2)
         dead, live = _Sandbox(), _Sandbox()
         dead.alive = False
-        spec = {"image": "img"}
-        key = node_host.warm_key(spec)
-        host._warm = {key: collections.deque([dead, live])}
-        taken = host._take_warm(spec)
+        host._warm[_KEY].extend([dead, live])
+        taken = host._take_warm(_SPEC)
         await asyncio.sleep(0)
         return taken is live, dead.shut_down
 
