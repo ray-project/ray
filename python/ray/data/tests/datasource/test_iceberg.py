@@ -3501,6 +3501,26 @@ def ordered_rows_table(tmp_path_factory):
     yield table, task
 
 
+@pytest.fixture(scope="module")
+def min_max_catalog(tmp_path_factory):
+    """An empty SQL catalog; each example of a property makes its own table."""
+    warehouse = tmp_path_factory.mktemp("min_max")
+    catalog = SqlCatalog(
+        "min_max",
+        uri=f"sqlite:///{warehouse}/catalog.db",
+        warehouse=f"file://{warehouse}",
+    )
+    catalog.create_namespace("ns")
+    yield catalog
+
+
+def _nullable_floats(width: int) -> st.SearchStrategy:
+    """Floats of ``width`` bits, often an edge (+-inf, +-0.0, +-largest), or None."""
+    largest = float(np.finfo(np.float32 if width == 32 else np.float64).max)
+    edges = [math.inf, -math.inf, 0.0, -0.0, largest, -largest]
+    return st.none() | st.sampled_from(edges) | st.floats(width=width)
+
+
 _DATA_FILES = 4
 _ROWS_PER_DATA_FILE = 40
 
@@ -5239,7 +5259,7 @@ class TestIcebergDatasourceV2:
         table = catalog.create_table("db.t", schema=data.schema)
         table.append(data)
         table.append(data.slice(2))
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(table_identifier="db.t", catalog_kwargs=catalog_kwargs)
         bounded = ["i", "b", "d", "ts", "n"]
         aggs = [
@@ -5289,7 +5309,7 @@ class TestIcebergDatasourceV2:
     ):
         from ray.data.aggregate import Max
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -5299,6 +5319,138 @@ class TestIcebergDatasourceV2:
         )
         dropped = drop_rows(ds).groupby(None).aggregate(Max("col_a"))
         assert self._min_max_columns(dropped) == ()
+
+    @given(
+        files=st.lists(
+            st.tuples(
+                st.lists(
+                    st.tuples(
+                        st.none() | st.integers(-(2**63), 2**63 - 1),
+                        _nullable_floats(width=64),
+                        _nullable_floats(width=32),
+                    ),
+                    min_size=1,
+                    max_size=8,
+                ),
+                st.none() | st.sets(st.integers(0, 7)),
+            ),
+            min_size=1,
+            max_size=3,
+        ),
+        nan_counts_recorded=st.booleans(),
+    )
+    def test_min_max_from_bounds_match_the_rows(
+        self, min_max_catalog, files, nan_counts_recorded
+    ):
+        """Stand-in rows give each column the min, max, nulls and NaNs of the
+        rows no delete file names, and only files that need it are opened.
+
+        Each file is ``(rows, deleted positions)``, ``None`` for no delete file.
+        PyIceberg records no NaN counts; ``nan_counts_recorded`` adds them, as
+        Spark does, so float columns are answered from bounds too.
+        """
+        import tempfile
+        import uuid
+        from pathlib import Path
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        def is_nan(value) -> bool:
+            return isinstance(value, float) and math.isnan(value)
+
+        def exact_float_bounds(values, width) -> bool:
+            """No NaN for the bounds to leave out, and not only +inf or only
+            -inf, which Arrow writes as the largest finite float."""
+            present = [v for v in values if v is not None]
+            if not present:
+                return True
+            if not nan_counts_recorded or any(map(is_nan, present)):
+                return False
+            largest = float(np.finfo(width).max)
+            return min(present) < largest and max(present) > -largest
+
+        schema = pa.schema(
+            [("i", pa.int64()), ("d", pa.float64()), ("f", pa.float32())]
+        )
+        floats = {"d": np.float64, "f": np.float32}
+        table = min_max_catalog.create_table(f"ns.t{uuid.uuid4().hex}", schema=schema)
+        tasks, live, expected_rows = [], [], 0
+        with tempfile.TemporaryDirectory() as directory:
+            for n, (rows, deleted) in enumerate(files):
+                columns = {name: [r[k] for r in rows] for k, name in enumerate("idf")}
+                listed = {task.file.file_path for task in tasks}
+                table.append(pa.table(columns, schema=schema))
+                (task,) = [
+                    t
+                    for t in table.scan().plan_files()
+                    if t.file.file_path not in listed
+                ]
+                file = task.file
+                data_file = DataFile.from_args(
+                    content=file.content,
+                    file_path=file.file_path,
+                    file_format=file.file_format,
+                    partition=file.partition,
+                    record_count=file.record_count,
+                    file_size_in_bytes=file.file_size_in_bytes,
+                    null_value_counts=file.null_value_counts,
+                    nan_value_counts={
+                        table.schema()
+                        .find_field(name)
+                        .field_id: sum(map(is_nan, columns[name]))
+                        for name in floats
+                        if nan_counts_recorded
+                    },
+                    lower_bounds=file.lower_bounds,
+                    upper_bounds=file.upper_bounds,
+                )
+                data_file.spec_id = file.spec_id
+                delete_files = set()
+                if deleted is not None:
+                    delete_files.add(
+                        self._position_delete_file(
+                            path=Path(directory) / f"{n}.parquet",
+                            rows=[(file.file_path, p) for p in deleted],
+                        )
+                    )
+                tasks.append(FileScanTask(data_file, delete_files=delete_files))
+                kept = [r for p, r in enumerate(rows) if p not in (deleted or ())]
+                live += kept
+                answered = deleted is None and all(
+                    exact_float_bounds(columns[name], width)
+                    for name, width in floats.items()
+                )
+                expected_rows += 3 if answered else len(kept)
+
+            reader = IcebergFileReader(
+                table_metadata=table.metadata,
+                io=table.io,
+                projected_schema=table.schema(),
+                row_filter=pyi_expr.AlwaysTrue(),
+                min_max_from_bounds=True,
+            )
+            read = {name: [] for name in schema.names}
+            for block in reader.read(manifest_from_scan_tasks(tasks)):
+                for name, values in read.items():
+                    values += block[name].to_pylist()
+
+        def summary(values):
+            present = [v for v in values if v is not None and not is_nan(v)]
+            return (
+                min(present, default=None),
+                max(present, default=None),
+                None in values,
+                any(map(is_nan, values)),
+            )
+
+        for column, name in enumerate(read):
+            assert summary(read[name]) == summary([r[column] for r in live])
+        assert len(read["i"]) == expected_rows
 
 
 if __name__ == "__main__":

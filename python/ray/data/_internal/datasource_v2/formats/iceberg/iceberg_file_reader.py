@@ -387,6 +387,16 @@ def _stand_in_rows(
             lo = from_bytes(field.field_type, lower)
             hi = from_bytes(field.field_type, upper)
             if isinstance(lo, float):
+                # Arrow writes the largest finite float as the min of only +inf,
+                # and its negative as the max of only -inf.
+                width = (
+                    np.float32
+                    if isinstance(field.field_type, FloatType)
+                    else np.float64
+                )
+                largest = float(np.finfo(width).max)
+                if lo == largest or hi == -largest:
+                    return None
                 # Writers store a zero min as -0.0 whichever zero the rows hold.
                 lo += 0.0
         elif nulls == data_file.record_count:
