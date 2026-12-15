@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ray.experimental.sandbox.http import node_host
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
@@ -287,8 +288,6 @@ def test_list_names_skips_a_failing_host(monkeypatch):
 
 
 def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
-    from ray.experimental.sandbox.http import node_host
-
     async def scenario():
         host = _host()
         released = asyncio.Event()
@@ -442,6 +441,97 @@ def test_a_host_ray_cannot_schedule_is_dropped_and_another_node_probed(monkeypat
     )
     assert handle.host is hosts[nodes[1]]
     assert list(resolver._node_hosts) == [nodes[1]]
+
+
+def _watched(host):
+    """Record whether ``host`` was idle each time its idle timer fired, and
+    set the returned event, rather than kill an actor, when it exits."""
+    fires = []
+    exited = asyncio.Event()
+    exit_if_idle = host._exit_if_idle
+
+    def fire():
+        fires.append(host._idle())
+        exit_if_idle()
+
+    host._exit_if_idle = fire
+    host._exit = exited.set
+    return fires, exited
+
+
+def test_a_host_exits_after_holding_nothing_for_the_idle_period(monkeypatch):
+    """A host keeps its node busy for the autoscaler, so it exits once it has
+    held nothing for a while: not while a reserve waits for its placement
+    group, nor between that reserve and its add, and only a whole idle
+    period after it let its last sandbox go. Then it takes no reservation."""
+    monkeypatch.setattr(node_host, "_IDLE_EXIT_SECONDS", 0.05)
+    _placements(monkeypatch, _Group("node", delay=0.2))
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        host = _host()
+        host._node_id = "node"
+        host._remove_group = lambda *args: asyncio.sleep(0)
+        fires, exited = _watched(host)
+        reserved = await host.reserve("sb-1", "ticket", {"CPU": 1}, 1.0)
+        while len(fires) < 6:
+            await asyncio.sleep(0.01)
+        held = exited.is_set()
+        await host.abort("sb-1", "ticket")
+        released = loop.time()
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        idle_for = loop.time() - released
+        late = await host.reserve("sb-2", "ticket", {}, 1.0)
+        return reserved, fires, held, idle_for, late
+
+    reserved, fires, held, idle_for, late = asyncio.run(scenario())
+    assert reserved == {"ok": True}
+    # While the group was placed, and once the reservation was held.
+    assert fires[:6] == [False] * 6
+    assert fires[-1] is True and not held
+    assert idle_for >= 0.05
+    assert late["error_code"] == "exiting"
+
+
+@pytest.mark.parametrize("how", ["exiting", "died"])
+def test_a_create_that_races_a_host_exit_goes_to_the_next_host(monkeypatch, how):
+    """A create that reaches a host as it exits is placed on the host started
+    after it, not failed: the exiting host refuses the reservation, or the
+    call fails because the host is already gone."""
+    from ray.exceptions import ActorDiedError
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+
+    async def select_node(bundle):
+        return node
+
+    async def gone(*args):
+        if how == "died":
+            raise ActorDiedError()
+        return {"error_code": "exiting", "message": "the node host is exiting"}
+
+    async def ok(*args):
+        return {"ok": True}
+
+    hosts = [
+        SimpleNamespace(reserve=SimpleNamespace(remote=gone)),
+        SimpleNamespace(
+            reserve=SimpleNamespace(remote=ok), add=SimpleNamespace(remote=ok)
+        ),
+    ]
+    started = iter(hosts)
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(
+            remote=lambda host_class: next(started)
+        )
+    )
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert handle.host is hosts[1]
+    assert resolver._node_hosts[node][1] is hosts[1]
 
 
 @pytest.mark.parametrize("registered", [False, True])

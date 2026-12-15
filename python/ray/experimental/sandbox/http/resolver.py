@@ -504,9 +504,10 @@ class RayActorHandleResolver:
         """Reserve the sandbox's resources on a node and add it to its host.
 
         The probe's node is not a reservation: Ray may put the reservation on
-        another node, which then had room too. That, a host that has died,
-        or one Ray cannot schedule because its node has died, starts over
-        with a new probe, until ``acreate``'s deadline cancels this.
+        another node, which then had room too. That, a host that has exited
+        or is exiting, or one Ray cannot schedule because its node has died,
+        starts over with a new probe, until ``acreate``'s deadline cancels
+        this. A new probe of the same node gets the node's next host.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.scheduling_grace_seconds
@@ -530,8 +531,10 @@ class RayActorHandleResolver:
                     raise
                 self._drop_node_host(node_id, host)
                 continue
-            if reply["error_code"] != "misplaced":
+            if reply["error_code"] == "timeout":
                 raise _NoRoomError(reply["message"])
+            if reply["error_code"] == "exiting":
+                self._drop_node_host(node_id, host)
 
     async def _activate(
         self,

@@ -9,7 +9,7 @@ sandboxes without per-sandbox actors). A ``SandboxNodeHost`` runs the same
 by sandbox id. Each sandbox's resources are reserved by its own one-bundle
 placement group, which Ray schedules (and the autoscaler sees) like the
 actor's own request, without starting a process; the host releases it when
-the sandbox goes.
+the sandbox goes. A host with nothing to host exits.
 
 The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
 the host on the node Ray chose and hands the API
@@ -32,6 +32,10 @@ _EXECUTOR_THREADS = 512
 # A facade that dies or times out before confirming a reservation never
 # starts a sandbox. Return the unclaimed capacity even if no caller retries.
 _CLAIM_SECONDS = 10.0
+# A host that has held nothing for this long exits: while any actor lives on
+# a node, the autoscaler never sees the node idle. The next sandbox placed on
+# the node starts a new host.
+_IDLE_EXIT_SECONDS = 600.0
 
 
 def _gone(sandbox_id: str, *_: Any) -> Dict[str, Any]:
@@ -110,6 +114,10 @@ class SandboxNodeHost:
         self._pending: Dict[str, asyncio.TimerHandle] = {}
         self._node_id: Optional[str] = None
         self._executor_set = False
+        # Reserves still waiting for their placement group.
+        self._reserving = 0
+        self._idle_timer: Optional[asyncio.TimerHandle] = None
+        self._exiting = False
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
         self._background: Set[asyncio.Task] = set()
@@ -120,6 +128,9 @@ class SandboxNodeHost:
         task.add_done_callback(self._background.discard)
 
     def _use_executor(self) -> None:
+        """Set up this process on the first call of any entry point."""
+        if self._idle_timer is None:
+            self._watch_idle()
         # asyncio.to_thread uses the loop's default executor, sized for a
         # handful of blocking calls; this process makes them for every
         # sandbox on the node.
@@ -128,6 +139,38 @@ class SandboxNodeHost:
                 ThreadPoolExecutor(max_workers=_EXECUTOR_THREADS)
             )
             self._executor_set = True
+
+    def _idle(self) -> bool:
+        """True while this host holds nothing for anyone: no sandbox, no
+        reservation, and no reserve waiting for its placement group."""
+        return not (self._sandboxes or self._tickets or self._reserving)
+
+    def _watch_idle(self) -> None:
+        """Exit ``_IDLE_EXIT_SECONDS`` from now if the host is idle then."""
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        self._idle_timer = asyncio.get_running_loop().call_later(
+            _IDLE_EXIT_SECONDS, self._exit_if_idle
+        )
+
+    def _exit_if_idle(self) -> None:
+        if not self._idle():
+            # What the host holds restarts the count when it lets go (see
+            # _release); until then, look again a whole period later.
+            self._watch_idle()
+            return
+        # A reserve that arrives before the actor is gone is refused, so the
+        # host never exits between a reserve and its add.
+        self._exiting = True
+        logger.info("Sandbox node host exiting: nothing to host")
+        self._exit()
+
+    def _exit(self) -> None:
+        """Kill this actor. Ray frees its name and removes its placement
+        groups, so the next sandbox placed on this node starts a new host."""
+        import ray
+
+        ray.kill(ray.get_runtime_context().current_actor)
 
     def _local_node(self) -> str:
         if self._node_id is None:
@@ -164,15 +207,23 @@ class SandboxNodeHost:
         Returns:
             ``{"ok": True}``, or an error that says why nothing is held. The
             code is ``"misplaced"`` when Ray put the reservation on another
-            node, which had room, and ``"timeout"`` when no node had room in
-            time.
+            node, which had room; ``"timeout"`` when no node had room in
+            time; ``"exiting"`` when this host is exiting.
         """
         self._use_executor()
         if self._has_ticket(sandbox_id, ticket):
             return {"ok": True}
+        if self._exiting:
+            return {"error_code": "exiting", "message": "the node host is exiting"}
         if bundle:
-            group, error = await self._reserve_here(bundle, timeout)
+            self._reserving += 1
+            try:
+                group, error = await self._reserve_here(bundle, timeout)
+            finally:
+                self._reserving -= 1
             if group is None:
+                if self._idle():
+                    self._watch_idle()
                 return {
                     "error_code": error,
                     "message": f"the sandbox's reservation was {error}",
@@ -291,6 +342,8 @@ class SandboxNodeHost:
                     reservation, f"the reservation of sandbox {sandbox_id}"
                 )
             )
+        if self._idle():
+            self._watch_idle()
 
     # What the API layers call on a sandbox: its id, then the arguments of
     # the SandboxHost method of the same name. A hosted handle calls these by
