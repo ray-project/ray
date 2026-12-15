@@ -1513,7 +1513,9 @@ def _usable_cpus(
 # time, whatever the node's CPUs. While one build runs in a process, the
 # next ones run in child interpreters, at most ``_max_builds()`` in all. A
 # build waits for its turn before it looks at this process, so builds that
-# waited use this process as soon as its build ends.
+# waited use this process as soon as its build ends. A pull that waits
+# downloads nothing meanwhile: a build extracts each layer while the next
+# ones download, so its turn covers its downloads too.
 _builds = threading.Condition()
 _builds_running = 0
 _building_here = False
@@ -1581,7 +1583,14 @@ def _build_rootfs_image_here_or_in_a_child(
     while another build runs in this process."""
     global _builds_running, _building_here
     with _builds:
-        _builds.wait_for(lambda: _builds_running < _max_builds())
+        if _builds_running >= _max_builds():
+            logger.info(
+                "Pulling image %r waits for a build slot: this process already "
+                "runs %d image builds.",
+                image,
+                _builds_running,
+            )
+            _builds.wait_for(lambda: _builds_running < _max_builds())
         _builds_running += 1
         here = not _building_here
         _building_here = True

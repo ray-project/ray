@@ -824,11 +824,11 @@ def test_a_build_runs_here_once_this_process_is_free(monkeypatch):
 
 
 def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
-    monkeypatch,
+    monkeypatch, sandbox_log
 ):
     """With one child slot, a build that waits for a slot while builds run
-    here and in a child takes this process's place when its build ends, not
-    the child's."""
+    here and in a child says so, and takes this process's place when its
+    build ends, not the child's."""
     monkeypatch.setattr(image_utils, "_max_builds", lambda: 2)
     here_started, here_release = threading.Event(), threading.Event()
     child_started, child_release = threading.Event(), threading.Event()
@@ -852,9 +852,20 @@ def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
     builds[1].start()
     assert child_started.wait(10)
     here_started.clear()
-    builds[2].start()
-    # The third waits for a slot, then takes this process's when "a" ends,
-    # while "b" still builds in its child.
+    with sandbox_log.at_level(logging.INFO, logger=image_utils.__name__):
+        builds[2].start()
+        # "a" ends only once the third waits for a slot: one that had yet
+        # to start would build here whenever it looked at this process.
+        deadline = time.monotonic() + 10
+        while not sandbox_log.records:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    assert sandbox_log.records[0].getMessage() == (
+        "Pulling image 'c' waits for a build slot: this process already runs "
+        "2 image builds."
+    )
+    # The third then takes this process's place when "a" ends, while "b"
+    # still builds in its child.
     here_release.set()
     builds[0].join()
     assert here_started.wait(10)
