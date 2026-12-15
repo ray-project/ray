@@ -1391,13 +1391,14 @@ Status CoreWorker::CreateExisting(const std::shared_ptr<Buffer> &metadata,
                                   const rpc::Address &owner_address,
                                   std::shared_ptr<Buffer> *data,
                                   bool created_by_worker) {
-  return plasma_store_provider_->Create(metadata,
-                                        data_size,
-                                        object_id,
-                                        owner_address,
-                                        ProducerFreedCallbackWorkerId(),
-                                        data,
-                                        created_by_worker);
+  return plasma_store_provider_->Create(
+      metadata,
+      data_size,
+      object_id,
+      owner_address,
+      created_by_worker ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
+      data,
+      created_by_worker);
 }
 
 Status CoreWorker::ExperimentalChannelWriteAcquire(

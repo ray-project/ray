@@ -684,7 +684,8 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param[in] owner_address The address of the object's owner.
   /// \param[out] data Buffer for the user to write the object into.
   /// \param[in] created_by_worker Whether this worker creates the object, as opposed to
-  /// restoring it from a spilled file.
+  /// restoring it from a spilled file. Only an object the worker creates records it as
+  /// the producer.
   /// \return Status.
   Status CreateExisting(const std::shared_ptr<Buffer> &metadata,
                         const size_t data_size,
