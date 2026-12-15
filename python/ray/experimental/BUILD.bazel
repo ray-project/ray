@@ -5,7 +5,7 @@ doctest(
         ["**/*.py"],
         exclude = [
             "tf_utils.py",
-            "sandbox/**/*.py",
+            "sandbox.py",
         ],
     ),
     tags = ["team:core"],

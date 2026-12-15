@@ -298,6 +298,7 @@ python/ray/runtime_env/
 ;
 
 python/ray/util/sandbox/
+python/ray/experimental/sandbox.py
 @ core_python sandbox_tests
 ;
 

@@ -89,6 +89,7 @@
 
 # Ray Sandbox
 /python/ray/util/sandbox/ @andrewsykim @pcmoritz @xyuzh
+/python/ray/experimental/sandbox.py @andrewsykim @pcmoritz @xyuzh
 /doc/source/core/sandboxes.md @andrewsykim @pcmoritz @xyuzh @ray-project/ray-docs @ray-project/ray-docs-reviewers
 /doc/source/core/api/sandboxes.md @andrewsykim @pcmoritz @xyuzh @ray-project/ray-docs @ray-project/ray-docs-reviewers
 
