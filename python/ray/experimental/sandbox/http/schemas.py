@@ -340,7 +340,10 @@ class SandboxAPISettings(BaseModel):
 
     namespace: str = Field(
         default="ray_sandbox_api",
-        description="Ray namespace holding the detached per-sandbox actors.",
+        description=(
+            "Ray namespace holding the detached sandbox actors, including "
+            "the gRPC facade's node hosts."
+        ),
     )
     token_env_var: str = Field(
         default="RAY_SANDBOX_API_TOKEN",
@@ -411,13 +414,15 @@ class SandboxAPISettings(BaseModel):
         ),
     )
     host_mode: Literal["actor", "node"] = Field(
-        default="actor",
+        default="node",
         description=(
-            "The gRPC facade uses one actor per sandbox by default. "
-            "With 'node', unnamed sandboxes share a host on each CPU node. "
-            "A host failure ends all its sandboxes. CPU requests can share "
-            "placement groups when reservation_slab_cpus is positive. "
-            "Named sandboxes and the REST API always use 'actor'."
+            "How the gRPC facade hosts unnamed sandboxes. 'node': one "
+            "detached host actor per node runs every sandbox placed there in "
+            "one Ray worker process, and a placement group reserves each "
+            "sandbox's resources. A host failure ends all its sandboxes. "
+            "'actor': one detached actor, and so one Ray worker process, per "
+            "sandbox. Named sandboxes always get their own actor. The REST "
+            "app ignores this setting and always uses one actor per sandbox."
         ),
     )
     warm_pool: List[Dict[str, Any]] = Field(

@@ -19,30 +19,68 @@ from ray.experimental.sandbox.http.resolver import (
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 
 
-def test_node_host_defaults_and_actor_fallback(monkeypatch):
+def test_unnamed_sandboxes_go_to_node_hosts_by_default(monkeypatch):
     defaults = SandboxAPISettings()
-    assert defaults.host_mode == "actor"
+    assert defaults.host_mode == "node"
+    # Node hosting alone: its optimizations stay off by default.
     assert defaults.reservation_slab_cpus == 0.0
     assert defaults.host_channel is False
     assert not defaults.warm_pool
 
-    # Default, explicit actor mode and named creates bypass node admission.
-    for settings, named in [
-        (defaults, False),
-        (SandboxAPISettings(host_mode="actor"), False),
-        (SandboxAPISettings(host_mode="node"), True),
-    ]:
-        resolver = RayActorHandleResolver(settings)
-        calls = []
+    resolver = RayActorHandleResolver(defaults)
+    placed = []
 
-        def create(name, options, kwargs, get_if_exists):
-            calls.append((name, options, kwargs, get_if_exists))
-            return "actor"
+    async def place(bundle, ctor_kwargs):
+        placed.append(bundle)
+        return "hosted"
 
-        monkeypatch.setattr(resolver, "create", create)
-        result = asyncio.run(resolver.acreate("sb-test", {}, {}, get_if_exists=named))
-        assert result == "actor"
-        assert calls == [("sb-test", {}, {}, named)]
+    def create(*args, **kwargs):
+        raise AssertionError("created an actor for the sandbox")
+
+    monkeypatch.setattr(resolver, "_place", place)
+    monkeypatch.setattr(resolver, "create", create)
+    result = asyncio.run(
+        resolver.acreate("sb-test", {"num_cpus": 1}, {}, get_if_exists=False)
+    )
+    assert result == "hosted"
+    assert placed == [{"CPU": 1.0}]
+
+
+@pytest.mark.parametrize(
+    "settings, named",
+    [
+        # With host_mode="actor", the node-only settings change nothing.
+        (
+            {
+                "host_mode": "actor",
+                "reservation_slab_cpus": 4,
+                "host_channel": True,
+                "warm_pool": [{"image": "python:3.12-slim", "size": 2, "cpu": 1}],
+            },
+            False,
+        ),
+        # A named sandbox gets its own actor in node mode too.
+        ({"host_mode": "node", "reservation_slab_cpus": 4}, True),
+    ],
+)
+def test_actor_mode_and_named_sandboxes_get_an_actor_each(monkeypatch, settings, named):
+    resolver = RayActorHandleResolver(SandboxAPISettings(**settings))
+    calls = []
+
+    def create(name, options, kwargs, get_if_exists):
+        calls.append((name, options, kwargs, get_if_exists))
+        return "actor"
+
+    def node_host(node_id):
+        raise AssertionError("started a node host")
+
+    monkeypatch.setattr(resolver, "create", create)
+    monkeypatch.setattr(resolver, "_node_host", node_host)
+    result = asyncio.run(
+        resolver.acreate("sb-test", {"num_cpus": 0.5}, {}, get_if_exists=named)
+    )
+    assert result == "actor"
+    assert calls == [("sb-test", {"num_cpus": 0.5}, {}, named)]
 
 
 def test_only_explicit_unnamed_node_creates_use_shared_admission(monkeypatch):

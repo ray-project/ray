@@ -1211,7 +1211,7 @@ docker run --privileged -p 8000:8000 \
 
 ### gRPC facade for third-party sandbox clients
 
-`ray.experimental.sandbox.http.grpc_facade` serves the same detached sandbox actors over gRPC. It implements the subset of a third-party sandbox SDK's control-plane and command-router services that the SDK's Sandbox API uses, so you can point an unmodified client at a Ray cluster to create sandboxes, run commands, and use the client's filesystem API.
+`ray.experimental.sandbox.http.grpc_facade` serves Ray sandboxes over gRPC. It implements the subset of a third-party sandbox SDK's control-plane and command-router services that the SDK's Sandbox API uses, so you can point an unmodified client at a Ray cluster to create sandboxes, run commands, and use the client's filesystem API.
 
 The facade requires `ray[default]`, not the Serve extra. Run it on a node that can reach the cluster, with a token that clients must present:
 
@@ -1310,32 +1310,31 @@ spec:
 
 ingress-nginx defaults to 1 MiB per request and 60 seconds without data from the backend, which cap file writes at about 7.5 MiB and output reads on a running command at about 11 minutes, once the SDK's retries run out. The annotations `nginx.ingress.kubernetes.io/proxy-body-size: "0"`, `nginx.ingress.kubernetes.io/proxy-read-timeout`, and `nginx.ingress.kubernetes.io/proxy-send-timeout` on the facade's Ingress raise those limits, but no ingress-nginx setting lets it serve the client SDK's command-router connection.
 
-#### Try node hosting on a separate deployment
+#### Node hosting
 
-The gRPC facade uses one detached Ray actor per sandbox by default.
-Named sandboxes and the REST API always use this mode. For bursts of unnamed
-creates, you can opt in to a shared host on each CPU node. This saves a
-dedicated worker process per sandbox. If a node host dies, every sandbox
-on that host ends.
+By default, the facade runs each unnamed sandbox on a node host: one detached actor per node, named `sandbox-node-host-` followed by the node ID, in the facade's Ray namespace. A node host runs every sandbox on its node in one Ray worker process, so a create doesn't wait for Ray to start a worker process and register an actor for the sandbox. A placement group on the node reserves the resources that the sandbox's own actor would have requested, and the autoscaler sees it as it sees an actor's request. When no node has room, a create waits up to `scheduling_grace_seconds`, 60 seconds by default, and then fails with `UNAVAILABLE`, which the client SDK retries.
 
-Use a separate Ray namespace for each deployment. Replicas in the same
-namespace reuse detached hosts and can change their settings. Start with
-these facade builder arguments and keep your existing authentication settings.
+Named sandboxes always get an actor of their own. The REST API ignores `host_mode` and always creates one actor per sandbox.
 
-```yaml
-namespace: sandbox_canary
-host_mode: node
-reservation_slab_cpus: 0
-host_channel: false
-warm_pool: []
-```
+If a node host dies, every sandbox on its node ends. A sandbox with its own actor ends only with that actor.
 
-Node mode prestarts a zero-CPU host actor on each CPU node. Budget for those
-worker processes even when idle. Each sandbox with a resource request waits
-for a placement group on its host before it starts. When the cluster needs
-more capacity, a scheduling task exposes the request to the autoscaler.
-After `scheduling_grace_seconds` (60 seconds by default) the facade returns
-`UNAVAILABLE` and the client can retry.
+To give every sandbox its own detached actor, set `host_mode: actor` in the application's `args`, or pass `--host-mode actor` to `python -m ray.experimental.sandbox.http.grpc_facade`. Each sandbox then costs a Ray worker process, and a create waits for Ray to start one. `reservation_slab_cpus`, `warm_pool`, and `host_channel` configure node hosts, so with `host_mode: actor` they have no effect.
+
+#### Upgrade from one actor per sandbox
+
+Earlier versions of the facade created one actor per sandbox. After an upgrade, expect these changes:
+
+* When a facade replica starts, it starts a node host on every alive node with CPUs, including nodes that never run a sandbox, and waits up to 5 minutes for them in the background. A host that doesn't start is logged as a warning. The first sandbox placed on a node without a host starts one, as on a node that joins later. Each host is a zero-CPU actor and one Ray worker process, idle or not.
+* While a node host runs, Ray counts its node as busy, so the autoscaler doesn't remove the node. To let idle nodes scale down, retire the hosts as described in [Retire node hosts](#retire-node-hosts).
+* Node hosts are detached, so they outlive the facade's replicas and its Serve application. Replicas in the same namespace share them, and each replica sends them its settings when it starts. Deploy facades with different settings in different namespaces.
+* Sandboxes created before the upgrade keep their own actors, and the facade keeps serving them.
+* A create that finds no room fails with `UNAVAILABLE` after `scheduling_grace_seconds`, instead of returning a sandbox that waits for its actor to be scheduled.
+
+#### Roll back to one actor per sandbox
+
+Redeploy the facade with `host_mode: actor` in the same namespace. New sandboxes get their own actors, and the facade keeps serving the sandboxes on node hosts until they end. A facade with `host_mode: actor` never configures node hosts, so the hosts keep running, with the warm pools and reservations that their last configuration asked for, until you retire them.
+
+#### Tune node hosting
 
 Enable one optimization at a time and measure startup latency, failed creates,
 CPU reservations, resident memory and recovery after a host restart.
@@ -1354,19 +1353,13 @@ CPU reservations, resident memory and recovery after a host restart.
   payload travel in plaintext. Enable this only on an isolated network
   trusted by every participant. State-changing requests continue to use Ray.
 
-#### Roll back and retire node hosts
+#### Retire node hosts
 
-Return new creates to `host_mode="actor"` to roll back. Drain existing work
-while the node deployment is still reachable. Set `warm_pool` to an empty
-list on that deployment before draining so it stops refilling. Deleting a
-Serve application leaves its detached hosts alive, including any configured
-warm pools. Stop every producer in that namespace before retiring the hosts.
-
-In a Ray driver connected to the same cluster, use the dedicated namespace
+In a Ray driver connected to the same cluster, use the facade's namespace
 and the host name (`sandbox-node-host-` followed by the full node ID).
 Check `ray.get(host.sandbox_ids.remote())` and
 `ray.get(host.warm_status.remote())` on the handle returned by
-`ray.get_actor(name, namespace="sandbox_canary")`. After confirming that the
+`ray.get_actor(name, namespace=<namespace>)`. After confirming that the
 host has no active, ready or booting sandboxes and no new requests can arrive,
 retire that host with `ray.kill(host, no_restart=True)`. Repeat for each host
 in the retired deployment. Killing an active host terminates its sandboxes.

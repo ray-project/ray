@@ -2,10 +2,16 @@
 
 Implements the subset of a sandbox client SDK's control-plane
 (``ModalClient``) and command-router (``TaskCommandRouter``) services that
-its Sandbox API uses, backed by the same detached ``SandboxHost`` actors as
-the REST API in ``app.py``. An unmodified client pointed at this server can
-create sandboxes, run commands, and use its filesystem API against a Ray
-cluster. The wire contract is vendored under ``_proto/``.
+its Sandbox API uses, backed by the same ``SandboxHost`` objects as the REST
+API in ``app.py``. An unmodified client pointed at this server can create
+sandboxes, run commands, and use its filesystem API against a Ray cluster.
+The wire contract is vendored under ``_proto/``.
+
+By default (``SandboxAPISettings.host_mode="node"``), one detached
+``SandboxNodeHost`` actor per node hosts every unnamed sandbox placed there
+(see ``node_host``). Named sandboxes, and every sandbox with
+``host_mode="actor"``, get a detached ``SandboxHost`` actor each, as in the
+REST API.
 
 The facade keeps no registry: object ids carry their payload (``im-`` wraps
 an image ref, ``st-`` a secret's env dict) and the sandbox id doubles as the
@@ -1304,10 +1310,19 @@ def main(argv: Optional[List[str]] = None) -> None:
             "that nothing but an authenticating proxy can reach."
         ),
     )
+    parser.add_argument(
+        "--host-mode",
+        choices=("node", "actor"),
+        default="node",
+        help=(
+            "node: one actor per node hosts the unnamed sandboxes placed "
+            "there. actor: one actor per sandbox (default: node)"
+        ),
+    )
     args = parser.parse_args(argv)
     advertise = args.advertise_url or f"http://{args.host}:{args.port}"
 
-    settings = SandboxAPISettings()
+    settings = SandboxAPISettings(host_mode=args.host_mode)
     authenticated = bool(os.environ.get(settings.token_env_var))
     exposed = not authenticated and not _is_loopback(args.host)
     if exposed and not args.allow_unauthenticated:
