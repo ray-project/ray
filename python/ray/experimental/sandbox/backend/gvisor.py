@@ -1673,9 +1673,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         meta = self._sandbox_metadata.get(sandbox_id)
         if meta is not None and self.get_status(sandbox_id) == SandboxStatus.TERMINATED:
             cgroup = meta.get("cgroup")
-            return (
-                cgroup.termination_reason() if cgroup is not None else None
-            ) or "Sandbox runtime stopped unexpectedly"
+            if cgroup is not None:
+                reason = cgroup.termination_reason()
+                if reason:
+                    return reason
+                # pids.events counts all refusals over the cgroup's lifetime.
+                # Use it only after exit, never to diagnose a live command.
+                if cgroup.task_limit_reached():
+                    return "Sandbox stopped and may have reached RAY_SANDBOX_PIDS_MAX"
+            return "Sandbox runtime stopped unexpectedly"
         return None
 
     def get_config(self, sandbox_id: str) -> SandboxConfig:

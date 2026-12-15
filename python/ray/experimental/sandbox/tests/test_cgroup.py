@@ -191,14 +191,31 @@ def test_termination_reason_reports_task_refusals_only_as_a_possible_cause(tmp_p
     group = cgroup.SandboxCgroup(tmp_path, {"pids.max": "256"})
     (tmp_path / "memory.events").write_text("oom_kill 0\n")
     events = tmp_path / "pids.events"
-    events.write_text("max 0\n")
-    assert group.termination_reason() is None
+    backend = GVisorSandboxBackend(image_manager=Mock())
+    meta = {"root_dir": str(tmp_path), "cgroup": group}
+    backend._sandbox_metadata["sb"] = meta
     events.write_text("max 3\n")
-    assert "may have reached RAY_SANDBOX_PIDS_MAX" in group.termination_reason()
+    assert backend.get_termination_reason("sb") is None
+    meta["status"] = gvisor.SandboxStatus.TERMINATED
+    assert "may have reached RAY_SANDBOX_PIDS_MAX" in backend.get_termination_reason(
+        "sb"
+    )
     # A task refusal can also come from an ancestor's limit.
-    assert cgroup.SandboxCgroup(tmp_path, {}).termination_reason() is None
+    meta["cgroup"] = cgroup.SandboxCgroup(tmp_path, {})
+    assert (
+        backend.get_termination_reason("sb") == "Sandbox runtime stopped unexpectedly"
+    )
+    meta["cgroup"] = group
+    events.write_text("max 0\n")
+    assert (
+        backend.get_termination_reason("sb") == "Sandbox runtime stopped unexpectedly"
+    )
+    events.write_text("max 3\n")
     (tmp_path / "memory.events").write_text("oom_kill 1\n")
-    assert group.termination_reason() == "Sandbox exceeded its enforced memory limit"
+    assert (
+        backend.get_termination_reason("sb")
+        == "Sandbox exceeded its enforced memory limit"
+    )
 
 
 def test_a_node_pids_limit_caps_every_sandbox(manager, shared, monkeypatch):

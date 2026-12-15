@@ -190,10 +190,6 @@ class SandboxCgroup:
             values = dict(line.split() for line in _read(events).splitlines())
             if int(values.get("oom_kill", "0")):
                 return "Sandbox exceeded its enforced memory limit"
-        if self.task_limit_reached():
-            # pids.events is cumulative. A past refusal does not prove that
-            # the last command or the runtime exit was caused by the cap.
-            return "Sandbox stopped and may have reached RAY_SANDBOX_PIDS_MAX"
         return None
 
     def task_limit_reached(self) -> bool:
