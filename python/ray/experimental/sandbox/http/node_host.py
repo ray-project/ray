@@ -17,13 +17,23 @@ node, by asking hosts for room in their slabs or with a short probe task that
 requests the sandbox's resources, and hands the API layers a proxy with the
 ``SandboxHost`` method surface, so they call a hosted sandbox as they call a
 sandbox actor.
+
+A host can also keep sandboxes booted ahead of the creates that will use
+them: a warm pool per template spec. A create whose spec matches a template
+adopts one of its sandboxes instead of booting (see ``SandboxNodeHost.add``
+and ``warm_key``), and the host boots a replacement in the background.
 """
 
 import asyncio
+import collections
 import logging
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Coroutine, Dict, Optional, Set, Tuple
+from contextlib import nullcontext
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
+from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.http.host import HostSettings, SandboxHost, SandboxSpec
 from ray.util.annotations import DeveloperAPI
 
@@ -55,6 +65,52 @@ _SLAB_PLACEMENT_SECONDS = 1.0
 _FULL_SECONDS = 1.0
 _FULL_MAX_SECONDS = 30.0
 _EPSILON = 1e-9
+# Concurrent boots a host spends refilling each warm pool, so a refill never
+# crowds out the creates that drained it, and a template whose image pulls
+# slowly holds up only its own pool.
+_WARM_FILL_CONCURRENCY = 4
+# After a warm boot fails (say, its image can't be pulled), its template
+# boots no replacements for this long, rather than on every create, and then
+# one: the rest of its pool follows only once that one runs.
+_WARM_RETRY_SECONDS = 30.0
+# While the sandboxes on a host start more execs a second than this, its
+# refill boots one sandbox at a time: right after a burst drained the pool,
+# full-speed refills cost the new sandboxes' execs ~30 % of their throughput.
+_BUSY_EXECS_PER_SECOND = 50
+# The spec fields a pre-booted sandbox need not share with the create that
+# adopts it: ``SandboxHost._adopt`` applies the create's env, TTL and labels,
+# and the timeouts only bound a boot. Every other field has to match (see
+# warm_key), including any that ``SandboxSpec`` gains later.
+_ADOPTED_FIELDS = frozenset(
+    {
+        "env",
+        "ttl_seconds",
+        "labels",
+        "image_pull_timeout_seconds",
+        "start_timeout_seconds",
+    }
+)
+
+
+def warm_key(spec: SandboxSpec) -> tuple:
+    """What a pre-booted sandbox must share with a create to stand in for it.
+
+    Every field of the spec but ``_ADOPTED_FIELDS``, so a create with a
+    workdir, a resource limit or an egress allowlist takes only a sandbox
+    that booted with the same one.
+    """
+    # What a boot reads for a field the spec leaves out.
+    fields = {"network": "none", "rootless": True, **spec}
+    # Every spelling of one image (``python:3.12``,
+    # ``docker.io/library/python:3.12``) is the same image.
+    fields["image"] = image_cache_name(spec["image"])
+    return tuple(
+        sorted(
+            (name, repr(value))
+            for name, value in fields.items()
+            if name not in _ADOPTED_FIELDS and value is not None
+        )
+    )
 
 
 def _at_least(demand: Dict[str, float], refused: Dict[str, float]) -> bool:
@@ -160,18 +216,27 @@ class SandboxNodeHost:
         slab: The smallest reservation the host makes at a time and shares
             among its sandboxes, such as ``{"CPU": 4}`` (see ``admit``).
             None reserves each sandbox on its own.
+        warm_pool: Sandboxes to keep booted, as ``{"spec", "size"}`` dicts
+            with an optional ``"reserve"``: resources to reserve in slabs
+            for the full pool when the host takes this setting (ignored
+            without ``slab``).
+        warm_settings: The ``HostSettings`` that pre-booted sandboxes start
+            with; a create that adopts one applies its own.
     """
 
     def __init__(
         self,
         host_class: type = SandboxHost,
         slab: Optional[Dict[str, float]] = None,
+        warm_pool: Optional[List[Dict[str, Any]]] = None,
+        warm_settings: Optional[HostSettings] = None,
     ) -> None:
         self._host_class = host_class
         self._sandboxes: Dict[str, SandboxHost] = {}
         self._reservations: Dict[str, Any] = {}
         self._tickets: Dict[str, str] = {}
         self._pending: Dict[str, asyncio.TimerHandle] = {}
+        self._adding: Dict[str, asyncio.Event] = {}
         self._node_id: Optional[str] = None
         self._executor_set = False
         # Slab reservations (see admit): the smallest one this host reserves.
@@ -195,22 +260,84 @@ class SandboxNodeHost:
         self._reserving = 0
         self._idle_timer: Optional[asyncio.TimerHandle] = None
         self._exiting = False
-        # Boots run as tasks nobody awaits; the loop keeps only weak
-        # references to tasks.
+        # Boots and refills run as tasks nobody awaits; the loop keeps only
+        # weak references to tasks.
         self._background: Set[asyncio.Task] = set()
+        # Warm pool: per template, sandboxes booted ahead of the creates
+        # that will adopt them (see add), and the slabs to reserve for full
+        # pools (see _set_warm_pool).
+        self._warm_templates: Dict[tuple, Any] = {}
+        self._warm_reserve: Dict[tuple, Dict[str, float]] = {}
+        self._reserve_total: Dict[str, float] = {}
+        self._warm: Dict[tuple, collections.deque] = {}
+        self._warm_booting: Dict[tuple, int] = {}
+        # When each template's last warm boot failed (see _WARM_RETRY_SECONDS).
+        self._warm_failed_at: Dict[tuple, float] = {}
+        self._set_warm_pool(warm_pool)
+        self._warm_settings: HostSettings = dict(warm_settings or {})
+        self._busy_slot = asyncio.Semaphore(1)
+        self._exec_starts: collections.deque = collections.deque()
 
-    async def configure(self, slab: Optional[Dict[str, float]]) -> None:
+    def _set_warm_pool(self, warm_pool: Optional[List[Dict[str, Any]]]) -> None:
+        """Set the warm pools; a pool no longer listed shuts its sandboxes down."""
+        templates: Dict[tuple, Any] = {}
+        # Reservations for full pools: {"CPU": size x cpu} per template that
+        # asks for it (warm_pool "cpu"), and their sum: the free slab
+        # capacity that _pregrow tops up to.
+        reserve: Dict[tuple, Dict[str, float]] = {}
+        total: Dict[str, float] = {}
+        for profile in warm_pool or []:
+            if int(profile.get("size", 0)) <= 0:
+                continue
+            key = warm_key(profile["spec"])
+            templates[key] = (dict(profile["spec"]), int(profile["size"]))
+            # Only creates placed in slabs use the reserve, so a host
+            # without slabs would hold it beside each create's own group.
+            if profile.get("reserve") and self._slab_shape:
+                reserve[key] = {k: float(v) for k, v in profile["reserve"].items()}
+                for k, v in reserve[key].items():
+                    total[k] = total.get(k, 0.0) + v
+        for key in set(self._warm) - set(templates):
+            for host in self._warm.pop(key):
+                self._spawn(host._shutdown())
+            self._warm_failed_at.pop(key, None)
+            if self._warm_booting.get(key) == 0:
+                self._warm_booting.pop(key, None)
+        for key, (_, size) in templates.items():
+            pool = self._warm.setdefault(key, collections.deque())
+            while len(pool) > size:
+                self._spawn(pool.pop()._shutdown())
+            self._warm_booting.setdefault(key, 0)
+        self._warm_templates = templates
+        self._warm_reserve = reserve
+        self._reserve_total = total
+
+    async def configure(
+        self,
+        slab: Optional[Dict[str, float]],
+        warm_pool: Optional[List[Dict[str, Any]]],
+        warm_settings: Optional[HostSettings],
+    ) -> None:
         """Take the settings of the facade that calls this host.
 
         A host is detached and found by name, so it outlives the deployment
         that started it; each resolver sends its own settings on first use
-        (see ``RayActorHandleResolver``). Slabs stay; later reservations
-        follow these settings.
+        (see ``RayActorHandleResolver``). Slabs and booted sandboxes stay;
+        later reservations and boots follow these settings.
 
         Args:
             slab: As in the constructor.
+            warm_pool: As in the constructor.
+            warm_settings: As in the constructor.
         """
+        self._use_executor()
         self._slab_shape = dict(slab or {})
+        self._warm_settings = dict(warm_settings or {})
+        self._set_warm_pool(warm_pool)
+        self._refill()
+        if self._idle():
+            # The pools this took away may have been all the host held.
+            self._watch_idle()
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -240,14 +367,16 @@ class SandboxNodeHost:
 
     def _idle(self) -> bool:
         """True while this host holds nothing for anyone: no sandbox, no
-        reservation, no slab, and no reserve or admit waiting for a
-        placement group."""
+        reservation, no slab, no pooled sandbox, booted or booting, and no
+        reserve or admit waiting for a placement group."""
         return not (
             self._sandboxes
             or self._tickets
             or self._reserving
             or self._slabs
             or self._waiting
+            or any(self._warm.values())
+            or any(self._warm_booting.values())
         )
 
     def _watch_idle(self) -> None:
@@ -400,6 +529,9 @@ class SandboxNodeHost:
     ) -> Dict[str, Any]:
         """Register a sandbox and start booting it. Idempotent.
 
+        A create that a warm template matches takes a pre-booted sandbox
+        instead, which is running already.
+
         Args:
             sandbox_id: The id the sandbox was reserved under.
             spec: The sandbox's spec, as for ``SandboxHost``.
@@ -413,27 +545,205 @@ class SandboxNodeHost:
         """
         self._use_executor()
         if not self._has_ticket(sandbox_id, ticket):
-            return {
-                "error_code": "reservation_expired",
-                "message": "the sandbox's reservation expired",
-            }
-        if sandbox_id in self._sandboxes:
-            return {"ok": True}
+            return self._expired()
         timer = self._pending.pop(sandbox_id, None)
-        if timer is not None:
-            timer.cancel()
+        if timer is None:
+            # A retry can arrive during the warm sandbox's status check.
+            # Cancelling a retry must not cancel the original add.
+            adding = self._adding.get(sandbox_id)
+            if adding is not None:
+                await adding.wait()
+            if (
+                self._tickets.get(sandbox_id) != ticket
+                or sandbox_id not in self._sandboxes
+            ):
+                return self._expired()
+            return {"ok": True}
+        timer.cancel()
+        # Identify this particular reservation, even if its ticket is reused.
+        adding = self._adding[sandbox_id] = asyncio.Event()
+        host = None
         try:
-            self._sandboxes[sandbox_id] = self._host_class(
-                sandbox_id,
-                spec,
-                settings,
-                on_exit=lambda: self._release(sandbox_id),
-            )
-            self._spawn(self._sandboxes[sandbox_id].boot())
+            host = await self._take_warm(spec)
+            if self._adding.get(sandbox_id) is not adding:
+                # Aborted while a pooled sandbox's status was being checked,
+                # which released the reservation.
+                if host is not None:
+                    self._spawn(host._shutdown())
+                return self._expired()
+            if host is not None:
+                host._adopt(
+                    sandbox_id,
+                    spec,
+                    settings,
+                    on_exit=lambda: self._release(sandbox_id),
+                )
+            else:
+                host = self._host_class(
+                    sandbox_id,
+                    spec,
+                    settings,
+                    on_exit=lambda: self._release(sandbox_id),
+                )
+                self._spawn(host.boot())
+            self._sandboxes[sandbox_id] = host
         except BaseException:
-            self._release(sandbox_id)
+            if host is not None:
+                self._spawn(host._shutdown())
+            # Unless an abort already released the reservation.
+            if self._adding.get(sandbox_id) is adding:
+                self._release(sandbox_id)
             raise
+        finally:
+            if self._adding.get(sandbox_id) is adding:
+                del self._adding[sandbox_id]
+                adding.set()
+        # Every create tops the pools up, which also fills them on a host
+        # that prestart never reached (its node joined later) and after
+        # a fill whose boots failed.
+        self._refill()
         return {"ok": True}
+
+    async def _take_warm(self, spec: SandboxSpec) -> Optional[SandboxHost]:
+        """A running pre-booted sandbox that can stand in for ``spec``, if any."""
+        if not self._warm:
+            return None
+        key = warm_key(spec)
+        # The pool is looked up again after each check: configure may have
+        # shut it down meanwhile.
+        while self._warm.get(key):
+            host = self._warm[key].popleft()
+            try:
+                # Off the event loop, as in describe: a backend may ask a
+                # service for the status.
+                running = await asyncio.to_thread(host._container_running)
+            except Exception as exc:
+                logger.warning("Could not check a pre-booted sandbox: %s", exc)
+                running = False
+            if running and not host._terminating:
+                return host
+            # Died while pooled, or nobody can tell: free what it holds and
+            # try the next one.
+            self._spawn(host._shutdown())
+        return None
+
+    def _discard_warm(self, key: tuple, host: SandboxHost) -> None:
+        """Forget a pooled sandbox that ended on its own (its template's TTL)."""
+        pool = self._warm.get(key)
+        if pool is not None and host in pool:
+            pool.remove(host)
+
+    def _refill(self) -> None:
+        """Boot sandboxes toward full pools, a few per template at a time."""
+        if self._warm_reserve:
+            reserve, self._warm_reserve = self._warm_reserve, {}
+            self._spawn(self._pregrow(reserve))
+        now = time.monotonic()
+        for key, (_, size) in self._warm_templates.items():
+            wanted = min(size - len(self._warm[key]), _WARM_FILL_CONCURRENCY)
+            failed_at = self._warm_failed_at.get(key)
+            if failed_at is not None:
+                if now - failed_at < _WARM_RETRY_SECONDS:
+                    continue
+                # One boot finds out whether the template boots again.
+                wanted = min(wanted, 1)
+            for _ in range(wanted - self._warm_booting[key]):
+                self._warm_booting[key] += 1
+                self._spawn(self._boot_warm(key))
+
+    async def _pregrow(self, reserve: Dict[tuple, Dict[str, float]]) -> None:
+        """Reserve slabs for full warm pools ahead of the creates that use them.
+
+        Each entry is one sandbox's demand times its pool's size. This runs
+        once each time the host takes the setting; the slabs are like any
+        others, released once no sandbox has used them for
+        ``_SLAB_IDLE_SECONDS``.
+        """
+        for key, total in reserve.items():
+            size = self._warm_templates.get(key, (None, 1))[1]
+            one = {k: v / max(1, size) for k, v in total.items()}
+            # While it waits, the pool's total rides along with any admit that
+            # grows slabs; then only what the slabs lack free grows. Free,
+            # not held: what running sandboxes use is no reserve.
+            waiting = dict(total)
+            token = object()
+            self._waiting[token] = waiting
+            try:
+                async with self._grow_lock:
+                    for k in waiting:
+                        free = sum(
+                            s.capacity.get(k, 0.0) - s.used.get(k, 0.0)
+                            for s in self._slabs
+                        )
+                        waiting[k] = max(0.0, self._reserve_total.get(k, 0.0) - free)
+                    if any(v > _EPSILON for v in waiting.values()):
+                        await self._grow(one)
+            except Exception as exc:
+                logger.warning("Failed to reserve slabs for the warm pool: %s", exc)
+            finally:
+                del self._waiting[token]
+
+    def _recent_exec_starts(self, now: float) -> int:
+        """Execs this host's sandboxes started in the last second."""
+        starts = self._exec_starts
+        while starts and starts[0] < now - 1.0:
+            starts.popleft()
+        return len(starts)
+
+    def _busy(self) -> bool:
+        return self._recent_exec_starts(time.monotonic()) > _BUSY_EXECS_PER_SECOND
+
+    async def _boot_warm(self, key: tuple) -> None:
+        attempted = booted = False
+        try:
+            async with self._busy_slot if self._busy() else nullcontext():
+                # The pool can shrink or a preceding boot can fail while
+                # this task waits. Retire surplus slots without a boot.
+                if key not in self._warm_templates:
+                    return
+                template, target = self._warm_templates[key]
+                if len(self._warm[key]) + self._warm_booting[key] > target:
+                    return
+                failed_at = self._warm_failed_at.get(key)
+                if (
+                    failed_at is not None
+                    and time.monotonic() - failed_at < _WARM_RETRY_SECONDS
+                ):
+                    return
+                attempted = True
+                host = self._host_class(
+                    f"warm-{uuid.uuid4().hex[:12]}",
+                    template,
+                    self._warm_settings,
+                    # Without one, a pooled sandbox that ends on its own would
+                    # take this whole actor with it (see SandboxHost).
+                    on_exit=lambda: self._discard_warm(key, host),
+                    pooled=True,
+                )
+                await host.boot()
+            booted = host._status == "running"
+            if not booted:
+                logger.warning("A warm sandbox failed to boot: %s", host._error)
+            elif (
+                key in self._warm_templates
+                and len(self._warm[key]) < self._warm_templates[key][1]
+            ):
+                self._warm[key].append(host)
+            else:
+                await host._shutdown()  # The pool shrank or was removed.
+        finally:
+            self._warm_booting[key] -= 1
+            if key not in self._warm_templates:
+                if not self._warm_booting[key]:
+                    del self._warm_booting[key]
+            elif booted:
+                self._warm_failed_at.pop(key, None)
+            elif attempted:
+                self._warm_failed_at[key] = time.monotonic()
+            if self._idle():
+                self._watch_idle()
+        # The template's next boots, or none while it backs off.
+        self._refill()
 
     async def admit(
         self, sandbox_id: str, ticket: str, demand: Dict[str, float], budget: float
@@ -501,6 +811,12 @@ class SandboxNodeHost:
 
     def _full(self) -> Dict[str, Any]:
         return {"error_code": "full", "message": "no sandbox capacity on this node"}
+
+    def _expired(self) -> Dict[str, Any]:
+        return {
+            "error_code": "reservation_expired",
+            "message": "the sandbox's reservation expired",
+        }
 
     def _refuses(self, demand: Dict[str, float]) -> bool:
         """True while a growth for a demand no larger than this just failed."""
@@ -623,6 +939,9 @@ class SandboxNodeHost:
     def _release(self, sandbox_id: str) -> None:
         """Forget a sandbox whose container is gone and free its reservation."""
         self._tickets.pop(sandbox_id, None)
+        adding = self._adding.pop(sandbox_id, None)
+        if adding is not None:
+            adding.set()
         timer = self._pending.pop(sandbox_id, None)
         if timer is not None:
             timer.cancel()
@@ -644,7 +963,6 @@ class SandboxNodeHost:
     boot = _hosted("boot", lambda *_: None)
     describe = _hosted("describe", _terminated)
     set_network_access = _hosted("set_network_access")
-    start_exec = _hosted("start_exec")
     get_exec = _hosted("get_exec", _no_exec_id)
     get_exec_by_key = _hosted("get_exec_by_key", _no_exec)
     fs_read = _hosted("fs_read")
@@ -655,6 +973,18 @@ class SandboxNodeHost:
     read_file = _hosted("read_file")
     # The sandbox leaves this host shortly after (see SandboxHost.terminate).
     terminate = _hosted("terminate", lambda *_: {"ok": True})
+
+    async def start_exec(
+        self, sandbox_id: str, *args: Any, **kwargs: Any
+    ) -> Dict[str, Any]:
+        # Counted for _busy, which slows warm refills down while execs start.
+        now = time.monotonic()
+        self._recent_exec_starts(now)
+        self._exec_starts.append(now)
+        host = self._sandboxes.get(sandbox_id)
+        if host is None:
+            return _gone(sandbox_id)
+        return await host.start_exec(*args, **kwargs)
 
     async def remove(self, sandbox_id: str) -> None:
         """Delete the sandbox and leave at once (the per-actor ``ray.kill``)."""

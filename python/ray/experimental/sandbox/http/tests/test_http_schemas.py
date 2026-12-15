@@ -166,5 +166,38 @@ def test_network_modes_track_the_core_config() -> None:
         CreateSandboxRequest(image="python:3.12", network="bridge")
 
 
+def test_warm_pool_profiles_are_validated() -> None:
+    """A mistyped profile fails when the settings are read, rather than
+    start a facade whose pool is silently missing or never used."""
+    profile = {"image": "python:3.12", "size": 2}
+    settings = SandboxAPISettings(warm_pool=[profile, {**profile, "network": "public"}])
+    assert [(p.image, p.size, p.network, p.cpu) for p in settings.warm_pool] == [
+        ("python:3.12", 2, "none", None),
+        ("python:3.12", 2, "public", None),
+    ]
+    for invalid, error in [
+        ({"size": 2}, "image"),
+        ({"image": "", "size": 2}, "image"),
+        ({"image": "python:3.12"}, "size"),
+        ({**profile, "size": 0}, "greater than 0"),
+        ({**profile, "size": 1.5}, "size"),
+        ({**profile, "cpu": 0}, "greater than 0"),
+        ({**profile, "sizes": 4}, "sizes"),
+        ({**profile, "network": "host"}, "allowed_network_modes"),
+        ({**profile, "network": "bridge"}, "allowed_network_modes"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            SandboxAPISettings(warm_pool=[invalid])
+    # Every spelling of an image is the same pool.
+    for same in ("python:3.12", "docker.io/library/python:3.12"):
+        with pytest.raises(ValueError, match="more than once"):
+            SandboxAPISettings(warm_pool=[profile, {"image": same, "size": 8}])
+    allowed = SandboxAPISettings(
+        allowed_network_modes=["none", "host"],
+        warm_pool=[{**profile, "network": "host"}],
+    )
+    assert allowed.warm_pool[0].network == "host"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
