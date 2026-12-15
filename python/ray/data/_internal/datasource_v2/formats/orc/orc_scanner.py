@@ -1,5 +1,5 @@
 from dataclasses import dataclass, replace
-from typing import Optional, Tuple
+from typing import ClassVar, Optional, Tuple
 
 import pyarrow as pa
 from typing_extensions import override
@@ -34,6 +34,8 @@ class OrcScanner(ArrowFileScanner):
 
     synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
     target_block_size: Optional[int] = None
+    # ``OrcFileReader`` adds each file's partition values before filtering.
+    reader_filters_partition_columns: ClassVar[bool] = True
 
     @override
     def prune_partitions(self, predicate: Expr) -> "OrcScanner":

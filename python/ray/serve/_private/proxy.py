@@ -77,6 +77,7 @@ from ray.serve._private.logging_utils import (
     configure_component_logger,
     configure_component_memory_profiler,
     format_client_address,
+    get_component_logger_absolute_file_path,
     get_component_logger_file_path,
 )
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
@@ -1775,13 +1776,7 @@ class ProxyActor(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _dump_ingress_replicas_for_testing(self, route: str) -> Set[ReplicaID]:
         matched = self.http_proxy.proxy_router.match_route(route)

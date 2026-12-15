@@ -9,7 +9,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
-from ray._common.utils import env_bool, env_float, env_integer
+from ray._common.utils import env_bool, env_float, env_integer, env_tuple
 from ray._private.worker import global_worker
 from ray.data._internal.logging import update_dataset_logger_for_worker
 from ray.data.checkpoint import CheckpointBackend, CheckpointConfig
@@ -41,8 +41,10 @@ _DEPRECATED_SHUFFLE_V2_VALUE = "hash_shuffle_v2"
 @DeveloperAPI(stability="alpha")
 class ShuffleStrategy(str, enum.Enum):
     """Shuffle strategy determines shuffling algorithm employed by operations
-    like aggregate, repartition, etc"""
+    like aggregate, repartition, etc. ``HASH_SHUFFLE`` and the two
+    ``SORT_SHUFFLE_*`` strategies are deprecated and removed in Ray 2.64."""
 
+    # TODO(youcheng): remove these three deprecated members in Ray 2.64.
     SORT_SHUFFLE_PULL_BASED = "sort_shuffle_pull_based"
     SORT_SHUFFLE_PUSH_BASED = "sort_shuffle_push_based"
     HASH_SHUFFLE = "hash_shuffle"
@@ -68,6 +70,28 @@ class ShuffleStrategy(str, enum.Enum):
             return cls.SHUFFLE_V2
 
         return None
+
+
+# TODO(youcheng): remove the deprecated strategies and everything warning with
+# this version in Ray 2.64.
+SHUFFLE_V1_REMOVAL_VERSION = "2.64"
+
+# A tuple, not a set, so that a plain string value matches through `str.__eq__`.
+_DEPRECATED_SHUFFLE_STRATEGIES = (
+    ShuffleStrategy.HASH_SHUFFLE,
+    ShuffleStrategy.SORT_SHUFFLE_PULL_BASED,
+    ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED,
+)
+
+
+def _shuffle_v1_deprecation_message(subject: str) -> str:
+    return (
+        f"{subject} is deprecated and will be removed in Ray "
+        f"{SHUFFLE_V1_REMOVAL_VERSION}, after which `ShuffleStrategy.SHUFFLE_V2` "
+        "(the default, disk-based shuffle) is the only CPU shuffle strategy. "
+        "Remove the `DataContext.shuffle_strategy` and "
+        "`RAY_DATA_DEFAULT_SHUFFLE_STRATEGY` overrides to switch now."
+    )
 
 
 # We chose 128MiB for default: With streaming execution and num_cpus many concurrent
@@ -146,6 +170,19 @@ def _deduce_default_shuffle_compression() -> str:
 
 DEFAULT_SHUFFLE_COMPRESSION = _deduce_default_shuffle_compression()
 
+# Release that drops the object-store transport of ``SHUFFLE_V2``, three
+# minor releases after the deprecation shipped (Ray 2.61).
+OBJECT_STORE_SHUFFLE_REMOVAL_VERSION = "2.64"
+
+OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
+    "Shuffling through the object store under `ShuffleStrategy.SHUFFLE_V2` "
+    "(`DataContext.use_disk_based_hash_shuffle = False` or "
+    "`RAY_DATA_ENABLE_DISK_SHUFFLE=0`) is deprecated and will be removed in "
+    f"Ray {OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}, after which shuffle v2 always "
+    "uses the disk-based shuffle. Remove the override to switch now."
+)
+
+
 DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE = env_integer(
     "RAY_DATA_HASH_SHUFFLE_REDUCE_BATCH_SIZE", 16
 )
@@ -158,15 +195,26 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
     "RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES", 1024 * 1024 * 1024
 )
 
+# DataContext fields that only the object-store shuffle v2 path reads.
+_OBJECT_STORE_SHUFFLE_KNOBS = frozenset(
+    {
+        "hash_shuffle_reduce_batch_size",
+        "hash_shuffle_reduce_get_timeout_s",
+        "shuffle_input_batch_bytes",
+    }
+)
+
 
 def _deduce_default_enable_disk_shuffle() -> bool:
-    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", False)
+    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", True)
     if "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE" in os.environ:
         logger.warning(
             "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE is deprecated, please use "
             "RAY_DATA_ENABLE_DISK_SHUFFLE instead"
         )
 
+    # No log here: every worker imports this module too. The ``DataContext``
+    # built from this default warns once on the driver instead.
     return env_bool("RAY_DATA_ENABLE_DISK_SHUFFLE", legacy)
 
 
@@ -278,22 +326,30 @@ DEFAULT_WRITE_FILE_RETRY_ON_ERRORS = (
     "AWS Error UNKNOWN (HTTP status 503)",
 )
 
-DEFAULT_RETRIED_IO_ERRORS = (
-    "AWS Error INTERNAL_FAILURE",
-    "AWS Error NETWORK_CONNECTION",
-    "AWS Error SLOW_DOWN",
-    "AWS Error UNKNOWN (HTTP status 503)",
-    "AWS Error SERVICE_UNAVAILABLE",
-    # PyArrow's S3FileSystem surfaces a transient credential-lookup failure
-    # (e.g. an empty IMDS response under load) as ACCESS_DENIED on the
-    # bucket-existence check that `create_dir` runs before a write, e.g.
-    # "AWS Error ACCESS_DENIED during HeadBucket operation" (DATA-3602).
-    # Deliberately not the bare "AWS Error ACCESS_DENIED": a genuine per-object
-    # denial (HeadObject) on a read must still fail fast so the credentials hint
-    # in `_handle_read_os_error` is shown promptly instead of after ~3 minutes
-    # of retries.
-    "AWS Error ACCESS_DENIED during HeadBucket operation",
+DEFAULT_RETRIED_IO_ERRORS = env_tuple(
+    "RAY_DATA_RETRIED_IO_ERRORS",
+    (
+        "AWS Error INTERNAL_FAILURE",
+        "AWS Error NETWORK_CONNECTION",
+        "AWS Error SLOW_DOWN",
+        "AWS Error UNKNOWN (HTTP status 429)",
+        "AWS Error UNKNOWN (HTTP status 503)",
+        "AWS Error SERVICE_UNAVAILABLE",
+        # PyArrow's S3FileSystem surfaces a transient credential-lookup failure
+        # (e.g. an empty IMDS response under load) as ACCESS_DENIED on the
+        # bucket-existence check that `create_dir` runs before a write, e.g.
+        # "AWS Error ACCESS_DENIED during HeadBucket operation" (DATA-3602).
+        # Deliberately not the bare "AWS Error ACCESS_DENIED": a genuine per-object
+        # denial (HeadObject) on a read must still fail fast so the credentials hint
+        # in `_handle_read_os_error` is shown promptly instead of after ~3 minutes
+        # of retries.
+        "AWS Error ACCESS_DENIED during HeadBucket operation",
+    ),
 )
+
+# Maximum total attempts (first try + retries) for the shared Ray Data IO retry
+# wrappers (filesystem operations, stream reads, per-file writes).
+DEFAULT_IO_RETRY_MAX_ATTEMPTS = env_integer("RAY_DATA_IO_RETRY_MAX_ATTEMPTS", 10)
 
 DEFAULT_ICEBERG_WRITE_FILE_MAX_ATTEMPTS = env_integer(
     "RAY_DATA_ICEBERG_WRITE_FILE_MAX_ATTEMPTS", 10
@@ -436,12 +492,40 @@ DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
 )
 
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
+)
+
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
     "RAY_DATA_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S", 300
 )
 
 DEFAULT_HASH_SHUFFLE_AGGREGATOR_HEALTH_WARNING_INTERVAL_S = env_integer(
     "RAY_DATA_HASH_SHUFFLE_AGGREGATOR_HEALTH_WARNING_INTERVAL_S", 30
+)
+
+for _name in (
+    "RAY_DATA_MAX_HASH_SHUFFLE_AGGREGATORS",
+    "RAY_DATA_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S",
+    "RAY_DATA_HASH_SHUFFLE_AGGREGATOR_HEALTH_WARNING_INTERVAL_S",
+):
+    if _name in os.environ:
+        logger.warning(
+            f"{_name} only affects the deprecated `ShuffleStrategy.HASH_SHUFFLE` "
+            f"and will be removed with it in Ray {SHUFFLE_V1_REMOVAL_VERSION}."
+        )
+
+# DataContext fields only the deprecated shuffle strategies read.
+_SHUFFLE_V1_KNOBS = frozenset(
+    {
+        "pipeline_push_based_shuffle_reduce_tasks",
+        "max_hash_shuffle_aggregators",
+        "min_hash_shuffle_aggregator_wait_time_in_s",
+        "hash_shuffle_aggregator_health_warning_interval_s",
+        "max_hash_shuffle_finalization_batch_size",
+        "hash_shuffle_operator_actor_num_cpus_override",
+        "hash_aggregate_operator_actor_num_cpus_override",
+    }
 )
 
 # Environment variable for custom execution callbacks
@@ -634,8 +718,9 @@ def _execution_options_factory() -> "ExecutionOptions":
 def _deduce_default_shuffle_algorithm() -> ShuffleStrategy:
     if DEFAULT_USE_PUSH_BASED_SHUFFLE:
         logger.warning(
-            "RAY_DATA_PUSH_BASED_SHUFFLE is deprecated, please use "
-            "RAY_DATA_DEFAULT_SHUFFLE_STRATEGY to set shuffling strategy"
+            _shuffle_v1_deprecation_message(
+                "RAY_DATA_PUSH_BASED_SHUFFLE (`ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`)"
+            )
         )
 
         return ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED
@@ -643,7 +728,7 @@ def _deduce_default_shuffle_algorithm() -> ShuffleStrategy:
         try:
             # NOTE: This also resolves deprecated aliases (like `hash_shuffle_v2`)
             #       to their current strategy
-            return ShuffleStrategy(DEFAULT_SHUFFLE_STRATEGY)
+            strategy = ShuffleStrategy(DEFAULT_SHUFFLE_STRATEGY)
         except ValueError:
             vs = [s.value for s in ShuffleStrategy]
 
@@ -651,6 +736,16 @@ def _deduce_default_shuffle_algorithm() -> ShuffleStrategy:
                 f"RAY_DATA_DEFAULT_SHUFFLE_STRATEGY has to be one of the "
                 f"[{','.join(vs)}] (got {DEFAULT_SHUFFLE_STRATEGY})"
             ) from None
+
+        if strategy in _DEPRECATED_SHUFFLE_STRATEGIES:
+            logger.warning(
+                _shuffle_v1_deprecation_message(
+                    f"RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={strategy.value} "
+                    f"(`ShuffleStrategy.{strategy.name}`)"
+                )
+            )
+
+        return strategy
 
 
 def _default_fixed_shape_tensor_format():
@@ -724,8 +819,11 @@ class DataContext:
         enable_pandas_block: Whether pandas block format is enabled.
         actor_prefetcher_enabled: Whether to use actor based block prefetcher.
         autoscaling_config: Autoscaling configuration.
-        use_push_based_shuffle: Whether to use push-based shuffle.
-        pipeline_push_based_shuffle_reduce_tasks:
+        use_push_based_shuffle: Deprecated: selects
+            ``ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED``, removed in Ray 2.64.
+        pipeline_push_based_shuffle_reduce_tasks: Whether the push-based shuffle
+            starts reduce tasks while merge tasks still run. Deprecated:
+            ``SORT_SHUFFLE_PUSH_BASED`` only, removed in Ray 2.64.
         scheduling_strategy: Deprecated. Ray Data manages scheduling internally.
         scheduling_strategy_large_args: Deprecated. Ray Data manages scheduling
             internally.
@@ -743,8 +841,9 @@ class DataContext:
             ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
-        small_shuffle_chunk_size: Target uncompressed size in bytes of the row-group
-            runs that ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
+        small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
+            to Arrow, of the row-group runs that
+            ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
             Contiguous row groups are coalesced up to this size; a single row group
             larger than it is shuffled on its own.
         enable_tensor_extension_casting: Whether to automatically cast NumPy ndarray
@@ -914,7 +1013,17 @@ class DataContext:
         retried_io_errors: A list of patterns to match against error messages that should
             trigger a retry when reading or writing files. Each pattern is first checked
             as a substring, then as a regex. This is useful for handling
-            transient errors when reading from remote storage systems.
+            transient errors when reading from remote storage systems. The default
+            can be replaced by ``RAY_DATA_RETRIED_IO_ERRORS``, a JSON array of
+            strings read at module import. An empty array clears this list;
+            connector-specific retry patterns may still apply.
+        io_retry_max_attempts: Maximum number of total attempts (the first try plus
+            retries) for Ray Data's shared IO retry wrappers and Parquet reads.
+            Defaults to the ``RAY_DATA_IO_RETRY_MAX_ATTEMPTS`` environment variable,
+            or 10 if unset. Must be at least 1. Set this before creating a Dataset;
+            existing filesystem wrappers retain their configured retry budget.
+            Explicit retry counts and independent datasource or datasink retry
+            settings take precedence over this value.
         lance_config: Configuration for Lance datasource and datasink operations
             including retry settings for read and write operations. See
             :class:`LanceConfig` for details.
@@ -931,14 +1040,19 @@ class DataContext:
             alias: ``hash_shuffle_compression``.
         hash_shuffle_reduce_batch_size: Number of shard object references each
             hash-shuffle reduce task dereferences per ``ray.get()`` call.
+            Deprecated: only the object-store ``SHUFFLE_V2`` path reads it, and
+            it is removed with that path in Ray 2.64. The disk-based shuffle
+            fetches shards over Arrow Flight and ignores it.
         hash_shuffle_reduce_get_timeout_s: Timeout in seconds, for the
             ``ray.get()`` each hash-shuffle reduce task to fetch a batch of
             its input shards. A non-positive value (``<= 0``) disables the
             timeout, fetching each batch in a single blocking call.
+            Deprecated: only the object-store ``SHUFFLE_V2`` path reads it, and
+            it is removed with that path in Ray 2.64.
         shuffle_input_batch_bytes: Target batch size in bytes for coalescing
-            shuffle input blocks before partitioning. Applies to the
-            object-store ``SHUFFLE_V2`` shuffle strategy only; the disk-based
-            hash shuffle (``use_disk_based_hash_shuffle``) runs one map task
+            shuffle input blocks before partitioning. Deprecated: applies to the
+            object-store ``SHUFFLE_V2`` shuffle strategy only and is removed
+            with it in Ray 2.64; the disk-based hash shuffle runs one map task
             per input bundle since a file per mapper already bounds the
             number of shards, and other shuffle strategies ignore it. Input
             blocks are buffered per node and processed as a batch once this
@@ -951,7 +1065,11 @@ class DataContext:
             ``repartition()`` with keys or shuffle, aggregations, and joins under
             the ``SHUFFLE_V2`` strategy use the disk-based (file-transport)
             shuffle instead of the object store. Defaults to the ``RAY_DATA_ENABLE_DISK_SHUFFLE``
-            environment variable (``False`` when unset). Deprecated
+            environment variable (``True`` when unset). Deprecated: shuffling
+            through the object store (``False``, or
+            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is removed in Ray 2.64, after
+            which shuffle v2 always uses the disk-based shuffle and this flag
+            goes away. Deprecated
             aliases: ``use_external_hash_shuffle`` and the
             ``RAY_DATA_ENABLE_EXTERNAL_SHUFFLE`` environment variable.
         enable_aggregate_shuffle_elimination: Whether a group-by skips its shuffle
@@ -984,20 +1102,25 @@ class DataContext:
             ``RAY_DATA_TOP_N_REWRITE_MAX_LIMIT`` environment variable (10000
             when unset).
         max_hash_shuffle_aggregators: Maximum number of aggregating actors that can be
-            provisioned for hash-shuffle aggregations.
+            provisioned for hash-shuffle aggregations. Deprecated:
+            ``HASH_SHUFFLE`` only, removed in Ray 2.64.
         min_hash_shuffle_aggregator_wait_time_in_s: Minimum time to wait for hash
-            shuffle aggregators to become available, in seconds.
+            shuffle aggregators to become available, in seconds. Deprecated:
+            ``HASH_SHUFFLE`` only, removed in Ray 2.64.
         hash_shuffle_aggregator_health_warning_interval_s: Interval for health warning
-            checks on hash shuffle aggregators, in seconds.
+            checks on hash shuffle aggregators, in seconds. Deprecated:
+            ``HASH_SHUFFLE`` only, removed in Ray 2.64.
         max_hash_shuffle_finalization_batch_size: Maximum batch size for concurrent
             hash-shuffle finalization tasks. If `None`, defaults to
-            `max_hash_shuffle_aggregators`.
-        join_operator_actor_num_cpus_per_partition_override: Override CPU allocation
-            per partition for join operator actors.
-        hash_shuffle_operator_actor_num_cpus_per_partition_override: Override CPU
-            allocation per partition for hash shuffle operator actors.
-        hash_aggregate_operator_actor_num_cpus_per_partition_override: Override CPU
-            allocation per partition for hash aggregate operator actors.
+            `max_hash_shuffle_aggregators`. Deprecated: ``HASH_SHUFFLE`` only,
+            removed in Ray 2.64.
+        join_operator_actor_num_cpus_override: Deprecated and ignored.
+        hash_shuffle_operator_actor_num_cpus_override: Override CPU allocation
+            for hash shuffle aggregator actors. Deprecated: ``HASH_SHUFFLE``
+            only, removed in Ray 2.64.
+        hash_aggregate_operator_actor_num_cpus_override: Override CPU allocation
+            for hash aggregate aggregator actors. Deprecated: ``HASH_SHUFFLE``
+            only, removed in Ray 2.64.
         use_polars_sort: Whether to use Polars for tabular dataset sorting operations.
         use_legacy_dataset_ids: Whether to use legacy counter-based Dataset IDs.
         enable_per_node_metrics: Enable per node metrics reporting for Ray Data,
@@ -1060,6 +1183,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1098,15 +1225,18 @@ class DataContext:
     shuffle_compression: str = DEFAULT_SHUFFLE_COMPRESSION
 
     # Shard refs each reduce task dereferences per ray.get() call.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     hash_shuffle_reduce_batch_size: int = DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE
 
     # Timeout (seconds) for each reduce-task shard ray.get(); a stalled fetch is
     # logged and fails with GetTimeoutError. <= 0 disables.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     hash_shuffle_reduce_get_timeout_s: float = DEFAULT_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S
 
     # Target batch size (bytes) for coalescing shuffle input blocks before
-    # partitioning (currently shuffle_v2 only); blocks are buffered per
-    # node until this size is reached. 0 disables batching.
+    # partitioning; blocks are buffered per node until this size is reached.
+    # 0 disables batching.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     shuffle_input_batch_bytes: int = DEFAULT_SHUFFLE_INPUT_BATCH_BYTES
 
     # Max number of aggregators (actors) that could be provisioned
@@ -1142,7 +1272,8 @@ class DataContext:
     # Whether to use the on-disk (file-transport) path for SHUFFLE_V2
     # shuffle operations (random shuffle, sort, keyed repartition, aggregations,
     # joins).
-    # When False, use the object-store path.
+    # When False, use the object-store path. Deprecated: the object-store path
+    # and this flag are removed in Ray 2.64 (OBJECT_STORE_SHUFFLE_REMOVAL_VERSION).
     use_disk_based_hash_shuffle: bool = DEFAULT_ENABLE_DISK_SHUFFLE
 
     # Whether EliminateAggregateShuffle may skip a group-by's shuffle when its
@@ -1199,6 +1330,9 @@ class DataContext:
     # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
     # reader lands. Deleted when V2 becomes the default for Delta.
     _use_delta_datasource_v2: bool = False
+    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
+    # Iceberg DSv2 [15/15], which makes V2 the default.
+    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1258,6 +1392,7 @@ class DataContext:
     retried_io_errors: List[str] = field(
         default_factory=lambda: list(DEFAULT_RETRIED_IO_ERRORS)
     )
+    io_retry_max_attempts: int = DEFAULT_IO_RETRY_MAX_ATTEMPTS
     lance_config: LanceConfig = field(default_factory=LanceConfig)
     iceberg_config: IcebergConfig = field(default_factory=IcebergConfig)
     delta_config: DeltaConfig = field(default_factory=DeltaConfig)
@@ -1313,6 +1448,8 @@ class DataContext:
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
 
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
+
     _enable_ray_data_reconstruction: Optional[bool] = None
 
     object_store_reservation_overshoot_ratio: Optional[
@@ -1323,6 +1460,11 @@ class DataContext:
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
 
     def __post_init__(self):
+        if self.io_retry_max_attempts < 1:
+            raise ValueError(
+                "`io_retry_max_attempts` must be at least 1, got "
+                f"{self.io_retry_max_attempts}."
+            )
         # The additonal ray remote args that should be added to
         # the task-pool-based data tasks.
         self._task_pool_data_task_remote_args: Dict[str, Any] = {}
@@ -1405,11 +1547,50 @@ class DataContext:
                 DeprecationWarning,
             )
 
+        elif name == "shuffle_strategy" and value in _DEPRECATED_SHUFFLE_STRATEGIES:
+            warnings.warn(
+                _shuffle_v1_deprecation_message(
+                    f"`ShuffleStrategy.{ShuffleStrategy(value).name}`"
+                ),
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
+
         elif name == "use_push_based_shuffle":
             warnings.warn(
-                "`use_push_based_shuffle` is deprecated! Configure "
-                "`shuffle_strategy` instead.",
+                _shuffle_v1_deprecation_message("`use_push_based_shuffle`"),
                 DeprecationWarning,
+            )
+
+        elif name == "use_disk_based_hash_shuffle" and (
+            name in self.__dict__ or not value
+        ):
+            warnings.warn(
+                "`DataContext.use_disk_based_hash_shuffle` is deprecated. "
+                + OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
+
+        elif name in _OBJECT_STORE_SHUFFLE_KNOBS and name in self.__dict__:
+            warnings.warn(
+                f"`DataContext.{name}` only affects the deprecated object-store "
+                "shuffle v2 path and will be removed with it in Ray "
+                f"{OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}. The disk-based shuffle, "
+                "the default, ignores it.",
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
+
+        elif name in _SHUFFLE_V1_KNOBS and (
+            name in self.__dict__ or value != self.__dataclass_fields__[name].default
+        ):
+            warnings.warn(
+                f"`DataContext.{name}` only affects the deprecated `HASH_SHUFFLE` "
+                f"and `SORT_SHUFFLE_*` strategies and will be removed with them in "
+                f"Ray {SHUFFLE_V1_REMOVAL_VERSION}; `SHUFFLE_V2` ignores it.",
+                RayDeprecationWarning,
+                stacklevel=2,
             )
 
         elif name == "target_shuffle_max_block_size":
@@ -1530,10 +1711,7 @@ class DataContext:
     @property
     def shuffle_strategy(self) -> ShuffleStrategy:
         if self.use_push_based_shuffle:
-            logger.warning(
-                "`use_push_based_shuffle` is deprecated, please configure "
-                "`shuffle_strategy` instead.",
-            )
+            logger.warning(_shuffle_v1_deprecation_message("`use_push_based_shuffle`"))
 
             return ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED
 
@@ -1684,6 +1862,14 @@ class DataContext:
             key: The key of the config.
             value: The value of the config.
         """
+        if key == "debug_limit_shuffle_execution_to_num_blocks":
+            warnings.warn(
+                f"The `{key}` config only limits the deprecated sort-based shuffle "
+                f"(`ShuffleStrategy.SORT_SHUFFLE_*`) and will be removed with it in "
+                f"Ray {SHUFFLE_V1_REMOVAL_VERSION}; `SHUFFLE_V2` ignores it.",
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
         self._kv_configs[key] = value
 
     def remove_config(self, key: str) -> None:

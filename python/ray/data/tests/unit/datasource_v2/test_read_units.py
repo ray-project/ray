@@ -28,7 +28,10 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import
     FooterFileIndexer,
     _chunked_file_to_manifest,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import FooterReader
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    FooterReader,
+    RowGroupSizingConfig,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
@@ -49,6 +52,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data.context import DEFAULT_IO_RETRY_MAX_ATTEMPTS
 from ray.data.expressions import col
 
 ROW_GROUP_SIZE = 25
@@ -156,7 +160,8 @@ def test_footer_reader_ignores_unknown_ids_and_drops_a_finished_file(tmp_path):
 
 def test_footer_reader_excludes_before_predicate_and_limit_accounting(tmp_path):
     """A finished row group is gone before the predicate split, so it is neither
-    listed as a survivor nor counted as fully matched toward a pushed-down limit."""
+    listed as a survivor nor counted as fully matched toward a pushed-down limit
+    or a count."""
     path, size = _write_file(tmp_path / "data.parquet")
     # Row groups 0 and 1 (ids 0..49) match entirely, 2 (50..74) partially, 3 not.
     predicate = col("id") < 60
@@ -169,6 +174,14 @@ def test_footer_reader_excludes_before_predicate_and_limit_accounting(tmp_path):
         filter_expr=predicate, excluded_read_unit_ids=finished
     )._read_and_chunk(FileInfo(path, size))
     assert _chunked_row_groups(chunks) == [(1, True), (2, False)]
+
+    chunks = _footer_reader(
+        filter_expr=predicate, excluded_read_unit_ids=finished, stub_fully_matched=True
+    )._read_and_chunk(FileInfo(path, size))
+    assert [(rg.unit_ids, rg.needs_read) for rg in chunks.row_groups] == [
+        ((1,), False),
+        ((2,), True),
+    ]
 
 
 def test_plain_indexer_skips_whole_files_named_by_path(tmp_path):
@@ -248,6 +261,13 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "partitioning": None,
             "partition_pruner": None,
             "logical_schema": None,
+            "format_kwargs": {},
+            "read_schema": None,
+            "synthesized_columns": frozenset(),
+            "sizing_config": RowGroupSizingConfig(),
+            "retried_io_errors": None,
+            "io_retry_max_attempts": DEFAULT_IO_RETRY_MAX_ATTEMPTS,
+            "stub_fully_matched": False,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]
@@ -304,9 +324,10 @@ def test_excluding_units_at_listing_time_packs_only_remaining_work(tmp_path):
             for block in partition_files(manifests, _task_context(), partitioner)
         ]
 
-    # A bin holds exactly one file's worth of row groups.
+    # A bin holds exactly one file's worth of row groups: four of its largest,
+    # since the first row group's estimate can be a few bytes smaller.
     one_file = _footer_reader()._read_and_chunk(FileInfo(*files[0]))
-    file_bytes = sum(rg.size_bytes for rg in one_file.row_groups)
+    file_bytes = 4 * max(rg.size_bytes for rg in one_file.row_groups)
     partitioner = OnlineBinPacker(max_bin_bytes=file_bytes)
     full = _partitions(None)
     assert len(full) == num_files

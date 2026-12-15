@@ -39,6 +39,22 @@ BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO: float = env_float(
     "RAY_DATA_BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO", 0.25
 )
 
+# Whether an actor-only map task shrinks its target block size to fit the
+# actor's output budget (``budget * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO``). Off by
+# default: a lineage re-run may land on an actor with a different budget, cut
+# rows into different blocks, and break the positional "already delivered"
+# check, which duplicates or drops rows.
+BUDGET_BASED_BLOCK_SIZING: bool = env_bool(
+    "RAY_DATA_ACTOR_ONLY_BUDGET_BASED_BLOCK_SIZING", False
+)
+
+# How long the withheld-deadlock escape hatch waits for a deadlocked actor's
+# node peers to free output budget by draining, before it grants the actor
+# bytes nothing backs (which can spill). Seconds.
+WITHHELD_DEADLOCK_WAIT_MAX_S: float = env_float(
+    "RAY_DATA_WITHHELD_DEADLOCK_WAIT_MAX_S", 60.0
+)
+
 # Hard [min, max] bounds on the per-actor object-store output-bytes budget.
 PER_ACTOR_OBJECT_STORE_MIN_BYTES: int = env_integer(
     "RAY_DATA_PER_ACTOR_OBJECT_STORE_MIN_BYTES", 16 * MiB
@@ -64,18 +80,12 @@ PER_ACTOR_INPUT_BACKPRESSURE_LIMIT: int = env_integer(
     2,  # roughly 2 * 128MiB = 256 MiB
 )
 
-# If True, refresh each running actor's GCS-reported state (ALIVE/RESTARTING/
-# DEAD) and location on every pool refresh. This is an expensive operation and
-# should only be enabled where actors may move or die out from under the pool
-# (spot preemption, node/actor OOMs).
-REFRESH_ACTOR_STATE: bool = env_bool("RAY_DATA_REFRESH_ACTOR_STATE", True)
-
 # Seconds a PENDING actor may stay not-ready before the pool releases it,
 # kills the handle, and frees its claim for re-placement. Covers pendings that
-# can never resolve: the readiness probe is a task retried forever, so an
-# actor stuck dying and restarting on a bad node is never ready AND never
-# surfaces a RayError -- without this timeout the pending gate holds the
-# operator's sizing indefinitely. Also covers stuck runtime-env installs.
+# can never resolve: an actor pinned (hard node affinity) to a node that went
+# away is never placed AND never surfaces a RayError -- without this timeout
+# the pending gate holds the operator's sizing indefinitely. Also covers stuck
+# runtime-env installs.
 # Generous by design: ordinary starts (model download included) finish well
 # inside it.
 PENDING_ACTOR_EXPIRY_S: int = env_integer("RAY_DATA_PENDING_ACTOR_EXPIRY_S", 300)
@@ -84,6 +94,76 @@ PENDING_ACTOR_EXPIRY_S: int = env_integer("RAY_DATA_PENDING_ACTOR_EXPIRY_S", 300
 # in-flight tasks still finishing or output blocks still unconsumed) before the
 # pool emits a (debounced, aggregated) WARNING that it is holding node capacity.
 DRAIN_STALL_WARN_S: int = env_integer("RAY_DATA_DRAIN_STALL_WARN_S", 120)
+
+# --- OperatorSizer -----------------------------------------------------------
+
+# How often (seconds) the sizer evaluates sizing. The executor calls in every
+# scheduling-loop step (~100ms), but queue signals are noise below ~1s and
+# actor startup dominates anything decided faster.
+SIZER_CADENCE_S: float = env_float("RAY_DATA_SIZER_CADENCE_S", 2.0)
+
+# Warmup equal-share: fraction of the allocation shared out across autoscaled
+# operators; the rest is headroom for the warm loop to grow into.
+SIZER_RESERVATION_RATIO: float = env_float("RAY_DATA_SIZER_RESERVATION_RATIO", 0.8)
+
+# Warm-loop growth / shrink steps, as fractions of the pool's current size.
+SIZER_UPSCALE_FACTOR: float = env_float("RAY_DATA_SIZER_UPSCALE_FACTOR", 0.5)
+SIZER_DOWNSCALE_FACTOR: float = env_float("RAY_DATA_SIZER_DOWNSCALE_FACTOR", 0.1)
+
+# Consecutive fully-idle sizing ticks before the warm loop drains a pool.
+SIZER_DOWNSCALE_HYSTERESIS: int = env_integer("RAY_DATA_SIZER_DOWNSCALE_HYSTERESIS", 3)
+
+# Fraction of RUNNING actors with an exhausted pull budget at which an
+# operator's output reads as backpressured to the warm loop and the optimizer.
+SIZER_OUTQUEUE_FULL_FRACTION: float = env_float(
+    "RAY_DATA_SIZER_OUTQUEUE_FULL_FRACTION", 0.5
+)
+
+# Demand-target utilization divisor: the warm loop grows a fed pool only toward
+# its backlog-based actor count divided by this, so a cold-start empty output
+# queue cannot drive unbounded growth that fills the cluster. Matches the
+# standard actor autoscaler's default upscaling threshold.
+SIZER_UTIL_THRESHOLD: float = env_float("RAY_DATA_SIZER_UTIL_THRESHOLD", 1.75)
+
+# Pipeline optimizer: cancel a capacity transfer whose claimed pending actors
+# have not landed by then.
+SIZER_TRANSFER_TIMEOUT_S: float = env_float("RAY_DATA_SIZER_TRANSFER_TIMEOUT_S", 60.0)
+
+# Pipeline optimizer: for this many sizer ticks (SIZER_CADENCE_S each) after a
+# transfer closes, a transfer that would move its capacity back is refused as
+# thrashing. Bounded so a transfer that turns out wrong can still be undone.
+SIZER_TRANSFER_THRASH_WINDOW_TICKS: int = env_integer(
+    "RAY_DATA_SIZER_TRANSFER_THRASH_WINDOW_TICKS", 20
+)
+
+# Length of the optimizer's per-operator signal windows, in samples. One
+# sample is taken per scheduling-loop step.
+SIZER_SIGNAL_WINDOW_SAMPLES: int = env_integer(
+    "RAY_DATA_SIZER_SIGNAL_WINDOW_SAMPLES", 20
+)
+
+# Seconds the dataset's allocation must stay unchanged before the sizer treats
+# the cluster as settled. Capacity transfers wait for this: while the cluster
+# is still growing, the autoscaler gives starved ops capacity.
+SIZER_CLUSTER_SETTLE_S: float = env_float("RAY_DATA_SIZER_CLUSTER_SETTLE_S", 15.0)
+
+# Seconds the sizer stays in warmup at most. Warmup normally ends once every
+# critical operator has produced output; if one never does (e.g. it cannot get
+# an actor), the sizer moves to the warm phase anyway, whose feedback loop and
+# capacity transfers can unstick it.
+SIZER_WARMUP_TIMEOUT_S: float = env_float("RAY_DATA_SIZER_WARMUP_TIMEOUT_S", 300.0)
+
+# Consecutive sizing ticks with an unplaced ask before an operator qualifies
+# as a capacity-transfer recipient.
+SIZER_SHORTFALL_TICKS: int = env_integer("RAY_DATA_SIZER_SHORTFALL_TICKS", 3)
+
+# Fraction of an operator's actors that must have a task in flight, at every
+# sample of the signal window, for it to count as a silent bottleneck. Below 1
+# because some actors are always between tasks: a task needs a full input
+# bundle, and a slow upstream leaves less than one queued.
+SIZER_SILENT_BOTTLENECK_BUSY_FRACTION: float = env_float(
+    "RAY_DATA_SIZER_SILENT_BOTTLENECK_BUSY_FRACTION", 0.6
+)
 
 
 def actor_only_backend_enabled(

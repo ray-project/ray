@@ -20,6 +20,8 @@ from ray.util.state import get_worker, list_tasks
 import psutil  # We must import psutil after ray because we bundle it with ray.
 
 WAIT_TIMEOUT = 20
+# How long to wait for every task to start before killing the cluster.
+TASK_START_TIMEOUT = 60
 
 
 def get_all_ray_worker_processes():
@@ -39,6 +41,13 @@ def get_all_ray_worker_processes():
             result.append(p)
     print(f"all ray worker processes: {result}")
     return result
+
+
+def num_processes_running_task(task_name: str) -> int:
+    return sum(
+        p.info["cmdline"][0].strip() == f"ray::{task_name}"
+        for p in get_all_ray_worker_processes()
+    )
 
 
 @pytest.fixture
@@ -170,23 +179,27 @@ def test_ray_shutdown_then_wait(short_gcs_publish_timeout, shutdown_only):
 @pytest.mark.skipif(platform.system() == "Windows", reason="Hang on Windows.")
 def test_driver_dead(short_gcs_publish_timeout, shutdown_only):
     """Make sure all ray workers are shutdown when driver is killed."""
-    driver = """
+    num_cpus = 2
+    driver = f"""
+import time
 import ray
-ray.init(_system_config={"gcs_rpc_server_reconnect_timeout_s": 1})
+ray.init(num_cpus={num_cpus}, _system_config={{"gcs_rpc_server_reconnect_timeout_s": 1}})
 @ray.remote
 def f():
-    import time
-    time.sleep(10)
+    time.sleep(100)
 
-num_cpus = int(ray.available_resources()["CPU"])
-tasks = [f.remote() for _ in range(num_cpus)]
+tasks = [f.remote() for _ in range({num_cpus})]
+time.sleep(100)
 """
 
     p = run_string_as_driver_nonblocking(driver)
-    # Make sure the driver is running.
-    time.sleep(1)
+    # A worker that is still starting up when the cluster dies can take 30s or
+    # more to exit, so kill the driver only once every task is running.
+    wait_for_condition(
+        lambda: num_processes_running_task("f") == num_cpus,
+        timeout=TASK_START_TIMEOUT,
+    )
     assert p.poll() is None
-    wait_for_condition(lambda: len(get_all_ray_worker_processes()) > 0)
 
     # Kill the driver process.
     p.kill()
@@ -295,27 +308,27 @@ def test_head_node_down(short_gcs_publish_timeout, ray_start_cluster):
     cluster.wait_for_nodes()
 
     # Start a driver.
-    driver = """
+    num_cpus = 2 * (1 + num_worker_nodes)
+    driver = f"""
+import time
 import ray
-ray.init(address="{}")
+ray.init(address="{cluster.address}")
 @ray.remote
 def f():
-    import time
-    time.sleep(10)
+    time.sleep(100)
 
-num_cpus = int(ray.available_resources()["CPU"])
-tasks = [f.remote() for _ in range(num_cpus)]
-import time
+tasks = [f.remote() for _ in range({num_cpus})]
 time.sleep(100)
-""".format(
-        cluster.address
-    )
+"""
 
     p = run_string_as_driver_nonblocking(driver)
-    # Make sure the driver is running.
-    time.sleep(1)
-    wait_for_condition(lambda: p.poll() is None)
-    wait_for_condition(lambda: len(get_all_ray_worker_processes()) > 0)
+    # A worker that is still starting up when the cluster dies can take 30s or
+    # more to exit, so remove the head only once every task is running.
+    wait_for_condition(
+        lambda: num_processes_running_task("f") == num_cpus,
+        timeout=TASK_START_TIMEOUT,
+    )
+    assert p.poll() is None
 
     cluster.remove_node(head)
 
