@@ -347,7 +347,7 @@ def test_a_ray_store_that_cant_answer_lists_nothing(monkeypatch):
     publish still fails, and the pool publishes again at its next heartbeat."""
     store = RayWarmPoolStore(name="unreachable")
 
-    def unanswered(method, *args):
+    def unanswered(method, *args, timeout):
         raise ray.exceptions.GetTimeoutError("the directory didn't answer")
 
     monkeypatch.setattr(store, "_call", unanswered)
@@ -593,6 +593,36 @@ def test_ray_warm_pool_store_replaces_an_actor_killed_for_good(ray_cluster):
     assert store.ready("img") == []
     store.publish("a", [_entry("a", 0)])
     assert [e.host for e in store.ready("img")] == ["a"]
+
+
+def test_a_ray_store_whose_actor_hangs_answers_reads_quickly(ray_cluster, monkeypatch):
+    """A read gives up on an actor that doesn't answer well before a publish
+    would, since the caller can boot cold instead, and the store warns once,
+    not on every read."""
+    from ray.experimental.sandbox import warm_pool_store as store_module
+
+    warnings = []
+    # Ray's loggers don't propagate to the root logger that caplog watches.
+    monkeypatch.setattr(
+        store_module.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+
+    @ray.remote(num_cpus=0)
+    class _Hung:
+        def ready(self, profile):
+            time.sleep(3600)
+
+    # The store finds the actor by its name, as it would a directory whose
+    # node hangs.
+    name = f"pool-{uuid.uuid4().hex[:8]}"
+    hung = _Hung.options(name=name, namespace="ray_sandbox").remote()
+    ray.get(hung.__ray_ready__.remote())
+    store = RayWarmPoolStore(name=name)
+    for _ in range(3):
+        start = time.monotonic()
+        assert store.ready("img") == []
+        assert time.monotonic() - start < store_module._CALL_TIMEOUT_SECONDS / 2
+    assert len(warnings) == 1
 
 
 def test_callers_route_creates_to_hosts_with_ready_sandboxes(ray_cluster):

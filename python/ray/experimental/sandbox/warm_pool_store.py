@@ -18,8 +18,13 @@ from ray.util.annotations import PublicAPI
 
 logger = logging.getLogger(__name__)
 
-# How long a RayWarmPoolStore waits for its actor to answer.
+# How long a RayWarmPoolStore waits for its actor to take a publish.
 _CALL_TIMEOUT_SECONDS = 10.0
+# How long it waits for its actor to answer a read. A caller that gets no
+# records boots its sandbox cold, which costs less than a long wait.
+_READ_TIMEOUT_SECONDS = 1.0
+# While its actor can't answer reads, a store says so at most this often.
+_READ_WARNING_INTERVAL_SECONDS = 60.0
 
 # States a published sandbox can be in.
 READY = "ready"
@@ -176,6 +181,7 @@ class RayWarmPoolStore(WarmPoolStore):
         self._name = name
         self._namespace = namespace
         self._actor = None
+        self._read_warned_at: Optional[float] = None
 
     def __reduce__(self):
         return (RayWarmPoolStore, (self._name, self._namespace))
@@ -200,11 +206,10 @@ class RayWarmPoolStore(WarmPoolStore):
             ).remote()
         return self._actor
 
-    def _call(self, method: str, *args):
+    def _call(self, method: str, *args, timeout: float = _CALL_TIMEOUT_SECONDS):
         def call():
             return ray.get(
-                getattr(self._directory(), method).remote(*args),
-                timeout=_CALL_TIMEOUT_SECONDS,
+                getattr(self._directory(), method).remote(*args), timeout=timeout
             )
 
         try:
@@ -219,17 +224,25 @@ class RayWarmPoolStore(WarmPoolStore):
         """Read from the actor, or nothing while it can't answer.
 
         The records are a hint: a caller that finds none boots its sandbox
-        cold, which beats failing its create because the actor is restarting
-        or its node hangs.
+        cold, which beats failing its create, or holding it up for long,
+        because the actor is restarting or its node hangs.
         """
         try:
-            return self._call(method, *args)
+            return self._call(method, *args, timeout=_READ_TIMEOUT_SECONDS)
         except (ray.exceptions.RayActorError, ray.exceptions.GetTimeoutError) as err:
-            logger.warning(
-                "The warm pool store %r can't answer, so it lists nothing: %s",
-                self._name,
-                err,
-            )
+            # Every create may read, so warn about the first failure, then
+            # at most once a minute.
+            now = time.monotonic()
+            if (
+                self._read_warned_at is None
+                or now - self._read_warned_at > _READ_WARNING_INTERVAL_SECONDS
+            ):
+                self._read_warned_at = now
+                logger.warning(
+                    "The warm pool store %r can't answer, so it lists nothing: %s",
+                    self._name,
+                    err,
+                )
             return []
 
     def publish(self, host: str, entries: List[WarmPoolEntry]) -> None:
@@ -250,7 +263,8 @@ class RayWarmPoolStore(WarmPoolStore):
 
         Returns:
             The profile's ready entries that haven't expired, in no
-            particular order, or none while the store's actor can't answer.
+            particular order, or none if the store's actor doesn't answer
+            within a second.
         """
         return self._read("ready", profile)
 
@@ -258,7 +272,7 @@ class RayWarmPoolStore(WarmPoolStore):
         """Return every sandbox recorded, ready or claimed, on every host.
 
         Returns:
-            The latest entries of each host that hasn't expired, or none
-            while the store's actor can't answer.
+            The latest entries of each host that hasn't expired, or none if
+            the store's actor doesn't answer within a second.
         """
         return self._read("entries")
