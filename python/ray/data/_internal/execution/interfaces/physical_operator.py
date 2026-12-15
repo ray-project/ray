@@ -1085,11 +1085,16 @@ class PhysicalOperator(Operator):
     def has_execution_finished(self) -> bool:
         """Return True when this operator has finished execution.
 
-        The outputs may or may not have been taken.
+        The outputs may or may not have been taken. An operator marked
+        finished counts as finished even while tasks are still in flight:
+        nothing reads their outputs, and shutdown cancels them.
         """
         # NOTE: Execution is considered finished if
-        #   - There are no future or currently active or pending tasks
-        return self.will_launch_no_more_tasks() and self.num_active_tasks() == 0
+        #   - The operator was explicitly marked finished OR
+        #   - It will launch no more tasks and has no active or pending tasks
+        return self._is_execution_marked_finished or (
+            self.will_launch_no_more_tasks() and self.num_active_tasks() == 0
+        )
 
     def has_completed(self) -> bool:
         """Returns whether this operator has been fully completed.
