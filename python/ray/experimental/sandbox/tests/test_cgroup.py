@@ -187,6 +187,20 @@ def test_launcher_joins_the_cgroup_and_restricts_cpus(tmp_path):
     assert (tmp_path / "cgroup.procs").read_text() == pid.strip()
 
 
+def test_termination_reason_reports_task_refusals_only_as_a_possible_cause(tmp_path):
+    group = cgroup.SandboxCgroup(tmp_path, {"pids.max": "256"})
+    (tmp_path / "memory.events").write_text("oom_kill 0\n")
+    events = tmp_path / "pids.events"
+    events.write_text("max 0\n")
+    assert group.termination_reason() is None
+    events.write_text("max 3\n")
+    assert "may have reached RAY_SANDBOX_PIDS_MAX" in group.termination_reason()
+    # A task refusal can also come from an ancestor's limit.
+    assert cgroup.SandboxCgroup(tmp_path, {}).termination_reason() is None
+    (tmp_path / "memory.events").write_text("oom_kill 1\n")
+    assert group.termination_reason() == "Sandbox exceeded its enforced memory limit"
+
+
 def test_a_node_pids_limit_caps_every_sandbox(manager, shared, monkeypatch):
     """RAY_SANDBOX_PIDS_MAX puts every sandbox in a cgroup with that
     pids.max, limits or none, once the subtree has the pids controller."""
