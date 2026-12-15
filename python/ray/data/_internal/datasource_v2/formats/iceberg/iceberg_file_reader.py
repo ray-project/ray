@@ -16,7 +16,9 @@ Files are read one at a time, streaming each file's batches, and each delete
 file is read once: the listing decoded the position delete files shared by
 several data files (``iceberg_delete_files``) and found where each deletion
 vector sits; the read task reads each vector's bytes and decodes the other
-delete files once, dropping each after the last file that needs it.
+delete files once, dropping each after the last file that needs it. A file's
+deleted positions are sorted once (``_SortedPositions``), so each batch finds
+its own by binary search instead of PyIceberg's per-batch set.
 ``IcebergConfig.read_file_tasks_sequentially = False`` passes the whole unit
 to ``ArrowScan`` in one call instead, as V1 does: files read in parallel, but
 every file's batches are held.
@@ -28,7 +30,7 @@ that many null rows, and only the other rows are read.
 
 from __future__ import annotations
 
-import os
+import threading
 from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -61,10 +63,6 @@ if TYPE_CHECKING:
     from pyiceberg.table.metadata import TableMetadata
 
     from ray.data.expressions import Expr
-
-# Temporary, for the TPC-H A/B (TODO 74): ``sorted`` drops position deletes
-# with ``_SortedPositions``; anything else leaves it to PyIceberg.
-_DELETE_DROPPER_ENV = "RAY_DATA_ICEBERG_DELETE_DROPPER"
 
 
 @DeveloperAPI
@@ -188,7 +186,7 @@ class IcebergFileReader(Reader[FileManifest]):
                 return
             task = tasks[index]
             positions = deletes.positions(index=index)
-            if positions and os.environ.get(_DELETE_DROPPER_ENV) == "sorted":
+            if positions:
                 _install_sorted_dropper()
                 positions = _SortedPositions(positions)
             # The lazy form of ``to_record_batches``, given decoded deletes.
@@ -225,11 +223,13 @@ class _SortedPositions(list):
 
 
 _pyiceberg_combine_positional_deletes = None
+_install_lock = threading.Lock()
 
 
 def _combine_positional_deletes(positional_deletes, start_index, end_index):
     if isinstance(positional_deletes, _SortedPositions):
         return positional_deletes.kept(start_index, end_index)
+    assert _pyiceberg_combine_positional_deletes is not None
     return _pyiceberg_combine_positional_deletes(
         positional_deletes, start_index, end_index
     )
@@ -241,11 +241,13 @@ def _install_sorted_dropper() -> None:
     global _pyiceberg_combine_positional_deletes
     import pyiceberg.io.pyarrow as pyiceberg_pyarrow
 
-    if pyiceberg_pyarrow._combine_positional_deletes is not _combine_positional_deletes:
-        _pyiceberg_combine_positional_deletes = (
-            pyiceberg_pyarrow._combine_positional_deletes
-        )
-        pyiceberg_pyarrow._combine_positional_deletes = _combine_positional_deletes
+    # Read tasks can share a process; two installing at once must not save
+    # this module's function as PyIceberg's.
+    with _install_lock:
+        current = pyiceberg_pyarrow._combine_positional_deletes
+        if current is not _combine_positional_deletes:
+            _pyiceberg_combine_positional_deletes = current
+            pyiceberg_pyarrow._combine_positional_deletes = _combine_positional_deletes
 
 
 def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:

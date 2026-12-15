@@ -158,7 +158,7 @@ def both_iceberg_readers(request, restore_data_context):
     must hold for each, which is the parity bar.
     """
     reader_v2, one_file_per_call = request.param
-    restore_data_context._use_iceberg_datasource_v2 = reader_v2
+    restore_data_context.use_datasource_v2 = reader_v2
     restore_data_context.iceberg_config.read_file_tasks_sequentially = one_file_per_call
     return reader_v2
 
@@ -510,9 +510,13 @@ def test_default_size_estimate_uses_full_parquet_file_size():
     )
 
 
-def test_projection_pushdown_updates_planner_size_estimate(monkeypatch):
+def test_projection_pushdown_updates_planner_size_estimate(
+    monkeypatch, restore_data_context
+):
+    """The legacy reader's size estimate follows the projected columns."""
     from ray._private import auto_init_hook
 
+    restore_data_context.use_datasource_v2 = False
     monkeypatch.setattr(auto_init_hook, "enable_auto_connect", False)
     monkeypatch.setattr(ray.util, "get_current_placement_group", lambda: None)
     projected_ds = read_iceberg(
@@ -3470,6 +3474,33 @@ def _walk(op):
         yield from _walk(child)
 
 
+_ORDERED_ROWS = 1_000
+
+
+@pytest.fixture(scope="module")
+def ordered_rows_table(tmp_path_factory):
+    """One data file whose ``x`` is each row's position, in row groups of 100.
+
+    Yields ``(table, task)``. The small row groups make ``ArrowScan`` read the
+    file in several batches.
+    """
+    warehouse = tmp_path_factory.mktemp("ordered_rows")
+    catalog = SqlCatalog(
+        "ordered_rows",
+        uri=f"sqlite:///{warehouse}/catalog.db",
+        warehouse=f"file://{warehouse}",
+    )
+    catalog.create_namespace("ns")
+    table = catalog.create_table(
+        "ns.rows",
+        schema=pa.schema([("x", pa.int64())]),
+        properties={"write.parquet.row-group-limit": "100"},
+    )
+    table.append(pa.table({"x": pa.array(range(_ORDERED_ROWS), pa.int64())}))
+    (task,) = table.scan().plan_files()
+    yield table, task
+
+
 _DATA_FILES = 4
 _ROWS_PER_DATA_FILE = 40
 
@@ -3800,7 +3831,7 @@ class TestIcebergDatasourceV2:
         The fake server sends no residual, which PyIceberg reads as
         ``AlwaysTrue``.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         path = fake_rest_catalog.planned_path.removeprefix("file://")
         values = sorted(
             pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
@@ -3973,7 +4004,7 @@ class TestIcebergDatasourceV2:
 
         V1 reports this order in the schema but returns rows in table order.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -3998,7 +4029,7 @@ class TestIcebergDatasourceV2:
         """
         from ray.data._internal.datasource_v2.common import listing_utils
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def explode(*args, **kwargs):
             raise AssertionError("plan time sampled a file")
@@ -4050,7 +4081,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 3, "col_c": 2}])
         for task in table.scan().plan_files():
             os.remove(task.file.file_path.removeprefix("file://"))
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4080,7 +4111,7 @@ class TestIcebergDatasourceV2:
             scan_tasks_from_manifest,
         )
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4105,7 +4136,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_under_a_limit(self, restore_data_context):
         """A limit caps the rows taken from ``record_count`` too."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4138,7 +4169,7 @@ class TestIcebergDatasourceV2:
                 {"col_a": 3, "col_b": "c", "col_c": 4},
             ],
         )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read():
             return read_iceberg(
@@ -4169,7 +4200,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
         _append_files(table, [{"col_a": 5, "col_c": 2}, {"col_a": 6, "col_c": 2}])
         _append_files(table, [{"col_a": None, "col_c": 3}, {"col_a": 7, "col_c": 3}])
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = col("col_a") >= 2
 
         matched_partitions = []
@@ -4286,7 +4317,7 @@ class TestIcebergDatasourceV2:
                     {"col_a": value + 1, "col_c": value},
                 ],
             )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         listed = [
             task
@@ -4350,7 +4381,7 @@ class TestIcebergDatasourceV2:
         with table.transaction() as tx:
             with tx.update_snapshot().fast_append() as append:
                 append.append_data_file(data_file)
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(row_filter):
             return read_iceberg(
@@ -4823,6 +4854,97 @@ class TestIcebergDatasourceV2:
             if (number, x) not in named_rows
         ]
 
+    @given(
+        positions=st.lists(
+            st.lists(
+                st.lists(st.integers(0, 2_000), min_size=1, max_size=40),
+                min_size=1,
+                max_size=3,
+            ),
+            min_size=1,
+            max_size=3,
+        ),
+        bounds=st.lists(st.integers(0, 2_000), min_size=2, max_size=2).map(sorted),
+    )
+    def test_sorted_positions_keep_what_pyiceberg_keeps(self, positions, bounds):
+        """``_SortedPositions`` keeps the rows PyIceberg's own function keeps.
+
+        Any batch range, and any positions: repeated, past the batch, in
+        several arrays of several chunks.
+        """
+        import pyiceberg.io.pyarrow as pyiceberg_pyarrow
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            _SortedPositions,
+        )
+
+        arrays = [pa.chunked_array(chunks, pa.int64()) for chunks in positions]
+        start, end = bounds
+        # A plain list always reaches PyIceberg's function.
+        expected = pyiceberg_pyarrow._combine_positional_deletes(arrays, start, end)
+        kept = _SortedPositions(arrays).kept(start, end)
+        assert kept.to_pylist() == expected.to_pylist()
+
+    @given(
+        deleted=st.lists(
+            st.lists(st.integers(0, _ORDERED_ROWS - 1), max_size=150),
+            min_size=1,
+            max_size=3,
+        ),
+        threshold=st.none() | st.integers(-1, _ORDERED_ROWS),
+    )
+    def test_reader_drops_exactly_the_deleted_rows(
+        self, ordered_rows_table, deleted, threshold
+    ):
+        """The reader returns the rows no delete file names that pass the filter.
+
+        Each inner list of ``deleted`` is one position delete file; an empty
+        one leaves the file to PyIceberg's own path.
+        """
+        import tempfile
+        from pathlib import Path
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        table, task = ordered_rows_table
+        row_filter = (
+            pyi_expr.AlwaysTrue()
+            if threshold is None
+            else pyi_expr.GreaterThanOrEqual("x", threshold)
+        )
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=row_filter,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            delete_files = {
+                self._position_delete_file(
+                    path=Path(directory) / f"{i}.parquet",
+                    rows=[(task.file.file_path, p) for p in positions],
+                )
+                for i, positions in enumerate(deleted)
+            }
+            manifest = manifest_from_scan_tasks(
+                [FileScanTask(task.file, delete_files=delete_files)]
+            )
+            rows = [
+                x for block in reader.read(manifest) for x in block["x"].to_pylist()
+            ]
+
+        removed = set().union(*deleted)
+        assert rows == [
+            x
+            for x in range(_ORDERED_ROWS)
+            if x not in removed and (threshold is None or x >= threshold)
+        ]
+
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
         "predicate",
@@ -4853,7 +4975,7 @@ class TestIcebergDatasourceV2:
         statistics and PyIceberg's one-value ``NotIn`` would each drop it.
         """
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         restore_data_context.iceberg_config.read_file_tasks_sequentially = (
             one_file_per_call
         )
@@ -4897,7 +5019,7 @@ class TestIcebergDatasourceV2:
         or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
         ).filter(expr=predicate)
@@ -4912,7 +5034,7 @@ class TestIcebergDatasourceV2:
     ):
         """A column read only for the after-read filter isn't returned."""
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = ~(col("f") < 1.0)
         ds = (
             read_iceberg(
@@ -4931,7 +5053,7 @@ class TestIcebergDatasourceV2:
     ):
         """The limit counts rows after the after-read filter, not before."""
         identifier, _ = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = (
             read_iceberg(
                 table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
@@ -4946,7 +5068,7 @@ class TestIcebergDatasourceV2:
 
     def test_filter_that_does_not_bind_stays_above_the_read(self, restore_data_context):
         """``col_a >= 1.5`` on an ``int`` column fails Iceberg's bind, so Ray keeps it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = (col("col_c") >= 3) & (col("col_a") >= 1.5)
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4965,7 +5087,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
         """``count()`` reads the snapshot's ``total-records`` and runs no task."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         table = self._load_table()
         expected = len(table.scan().to_arrow())
         assert table.current_snapshot().summary[TOTAL_RECORDS] == str(expected)
@@ -4990,7 +5112,7 @@ class TestIcebergDatasourceV2:
         self, restore_data_context, make_dataset
     ):
         """The summary counts the whole snapshot, so a filter declines it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(**kwargs):
             return read_iceberg(
@@ -5013,7 +5135,7 @@ class TestIcebergDatasourceV2:
         """A scanner holding a limit doesn't report the snapshot's count."""
         from ray.data._internal.logical.operators.read_operator import ReadFiles
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
