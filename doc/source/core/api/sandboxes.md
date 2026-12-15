@@ -9,7 +9,9 @@ myst:
 # Sandbox API
 
 :::{note}
-Ray Sandboxes (`ray.experimental.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change before it graduates to stable.
+Ray Sandbox uses the {ref}`alpha <api-stability-alpha>` API. Import it with `from ray import sandbox`.
+Existing `ray.experimental.sandbox` imports still work and emit a deprecation warning.
+See {ref}`ray-sandbox-migrate-from-experimental`.
 :::
 
 For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
@@ -21,10 +23,10 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :nosignatures:
     :toctree: doc/
 
-    ray.experimental.sandbox.create
-    ray.experimental.sandbox.restore
-    ray.experimental.sandbox.Sandbox
-    ray.experimental.sandbox.SandboxRuntime
+    ray.sandbox.create
+    ray.sandbox.restore
+    ray.sandbox.Sandbox
+    ray.sandbox.SandboxRuntime
 ```
 
 ## Data structures and status
@@ -35,8 +37,8 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :toctree: doc/
     :template: autosummary/class_without_autosummary.rst
 
-    ray.experimental.sandbox.ExecResult
-    ray.experimental.sandbox.SandboxStatus
+    ray.sandbox.ExecResult
+    ray.sandbox.SandboxStatus
 ```
 
 ## Exceptions
@@ -46,10 +48,10 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     :nosignatures:
     :toctree: doc/
 
-    ray.experimental.sandbox.SandboxError
-    ray.experimental.sandbox.SandboxCreationError
-    ray.experimental.sandbox.SandboxTimeoutError
-    ray.experimental.sandbox.SandboxExecError
-    ray.experimental.sandbox.SandboxNotFoundError
-    ray.experimental.sandbox.SandboxFileTooLargeError
+    ray.sandbox.SandboxError
+    ray.sandbox.SandboxCreationError
+    ray.sandbox.SandboxTimeoutError
+    ray.sandbox.SandboxExecError
+    ray.sandbox.SandboxNotFoundError
+    ray.sandbox.SandboxFileTooLargeError
 ```
