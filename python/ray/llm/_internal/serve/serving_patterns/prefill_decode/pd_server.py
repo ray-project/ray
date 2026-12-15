@@ -744,6 +744,30 @@ class PDDecodeServer(PDOrchestratorMixin, LLMServer):
     ) -> AsyncGenerator[Union[str, CompletionResponse, ErrorResponse], None]:
         return self._pd_handle_request(request, raw_request_info)
 
+    async def reset_prefix_cache(self) -> None:
+        """Reset the prefix and KV connector caches of the whole P/D app.
+
+        Call on one decode replica. It pauses every decode replica with
+        ``mode="abort"``, so in-flight requests are aborted, including those
+        waiting for a remote KV transfer, then pauses and resumes every
+        prefill replica, then resumes decode. Each pause clears its engine's
+        prefix and connector caches. Pausing all decode replicas together also
+        satisfies the vLLM data-parallel pause, which completes only once
+        every rank has paused.
+        """
+        context = serve.get_replica_context()
+        decode_handle = serve.get_deployment_handle(
+            context.deployment, context.app_name
+        )
+        try:
+            await asyncio.to_thread(broadcast, decode_handle, "pause")
+            try:
+                await asyncio.to_thread(broadcast, self._prefill_handle, "pause")
+            finally:
+                await asyncio.to_thread(broadcast, self._prefill_handle, "resume")
+        finally:
+            await asyncio.to_thread(broadcast, decode_handle, "resume")
+
 
 # ---------------------------------------------------------------------------
 # DP + PD combined servers

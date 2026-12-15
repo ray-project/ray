@@ -20,6 +20,7 @@ from ray.llm._internal.serve.core.ingress.builder import (
 )
 from ray.llm._internal.serve.core.ingress.ingress import OpenAiIngress
 from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.serving_patterns.prefill_decode import pd_server
 from ray.llm._internal.serve.serving_patterns.prefill_decode.builder import (
     PDServingArgs,
     build_pd_openai_app,
@@ -994,6 +995,56 @@ class TestConnectorProtocolHook:
         )
         # Must return without raising (and without touching prepare_*).
         await server._maybe_prewarm()
+
+
+class TestPDResetPrefixCache:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failing_call, expected_calls",
+        [
+            (
+                None,
+                [
+                    ("decode", "pause"),
+                    ("prefill", "pause"),
+                    ("prefill", "resume"),
+                    ("decode", "resume"),
+                ],
+            ),
+            (
+                ("prefill", "pause"),
+                [
+                    ("decode", "pause"),
+                    ("prefill", "pause"),
+                    ("prefill", "resume"),
+                    ("decode", "resume"),
+                ],
+            ),
+            (("decode", "pause"), [("decode", "pause"), ("decode", "resume")]),
+        ],
+    )
+    async def test_pauses_decode_around_prefill(self, failing_call, expected_calls):
+        server = PDDecodeServer.__new__(PDDecodeServer)
+        server._prefill_handle = "prefill"
+        calls = []
+
+        def _fake_broadcast(handle, method_name):
+            calls.append((handle, method_name))
+            if (handle, method_name) == failing_call:
+                raise RuntimeError("pause failed")
+            return [None]
+
+        context = SimpleNamespace(deployment="decode-deployment", app_name="app")
+        with patch.object(pd_server, "broadcast", _fake_broadcast), patch.object(
+            serve, "get_replica_context", return_value=context
+        ), patch.object(serve, "get_deployment_handle", return_value="decode"):
+            if failing_call is None:
+                await server.reset_prefix_cache()
+            else:
+                with pytest.raises(RuntimeError, match="pause failed"):
+                    await server.reset_prefix_cache()
+
+        assert calls == expected_calls
 
 
 class TestBuildPDOpenaiApp:
