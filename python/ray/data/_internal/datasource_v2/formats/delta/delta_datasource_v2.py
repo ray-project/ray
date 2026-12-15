@@ -2,9 +2,9 @@
 
 ``read_delta`` opens the table once, on the driver (``open_delta_table``),
 which pins the version and loads the log. It takes the schema and partition
-columns, and a background thread puts the file list in the object store for
-the listing (``DeltaFileIndexer``). The data files are Parquet and read by the
-Parquet reader (``DeltaScanner``).
+columns, and puts the file list in the object store for the listing
+(``DeltaFileIndexer``). The data files are Parquet and read by the Parquet
+reader (``DeltaScanner``).
 
 Everything goes through a filesystem rooted at the table directory, with paths
 relative to it, as ``DeltaTable.to_pyarrow_dataset`` -- the V1 reader -- does.
@@ -29,13 +29,14 @@ from typing import (
 import pyarrow as pa
 from typing_extensions import override
 
+import ray
 from ray._common.utils import env_integer
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     DeltaFileIndexer,
     DeltaTableSnapshot,
-    LoadedAddActions,
     is_supported_partition_type,
+    load_add_actions,
     make_partitioning,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from deltalake import DeltaTable
     from pyarrow.fs import FileSystem
 
+    from ray import ObjectRef
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
         OnlineBinPacker,
     )
@@ -199,15 +201,14 @@ def open_delta_table(
     storage_options: Optional[Dict[str, Any]],
     partition_filters: Optional[List[Any]],
     include_paths: bool,
-) -> Tuple[DeltaTableInfo, Optional[LoadedAddActions]]:
+) -> Tuple[DeltaTableInfo, Optional["ObjectRef[pa.Table]"]]:
     """Open a Delta table once, on the driver, for :class:`DeltaDatasourceV2`.
 
     ``deltalake`` has no metadata-only load
     (https://github.com/delta-io/delta-rs/issues/5034), so opening a table
     loads its file list. ``read_delta`` needs only the table's description, so
-    a background thread puts the ``add`` actions in the object store, where
-    the listing reads them instead of loading the log again, and then frees
-    the table.
+    this puts the ``add`` actions in the object store, where the listing
+    reads them instead of loading the log again, and frees the table.
 
     Args:
         table_uri: The table URI.
@@ -237,7 +238,10 @@ def open_delta_table(
     if partition_filters is not None:
         # Rejects what the V1 reader rejects.
         _delta_partition_filter_kwargs(table, partition_filters)
-    return info, LoadedAddActions.in_background(table, partition_filters)
+    add_actions = load_add_actions(table, partition_filters)
+    # Frees the log before the ``add`` actions are copied to the object store.
+    del table
+    return info, ray.put(add_actions)
 
 
 @DeveloperAPI
@@ -255,7 +259,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         self,
         table_info: DeltaTableInfo,
         *,
-        loaded_add_actions: Optional[LoadedAddActions] = None,
+        loaded_add_actions: Optional["ObjectRef[pa.Table]"] = None,
         storage_options: Optional[Dict[str, Any]] = None,
         filesystem: Optional["FileSystem"] = None,
         columns: Optional[List[str]] = None,

@@ -11,7 +11,6 @@ import os
 import posixpath
 import re
 import sys
-import threading
 from decimal import Decimal
 from typing import Any, Dict, List
 
@@ -22,7 +21,7 @@ import pytest
 
 import ray
 from ray.data import DataContext
-from ray.data._internal.datasource_v2.formats.delta import delta_file_indexer
+from ray.data._internal.datasource_v2.formats.delta import delta_datasource_v2
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     resolve_data_file_path,
 )
@@ -524,24 +523,16 @@ def test_falls_back_to_v1_with_pyarrow_scan_options(partitioned_table, monkeypat
     assert opened == [1]
 
 
-def test_read_delta_loads_the_file_list_in_the_background(
-    partitioned_table, monkeypatch
-):
-    """``read_delta`` returns once it has the table's metadata; the read waits
-    for the ``add`` actions, which a background thread loads meanwhile."""
-    released = threading.Event()
-    load_add_actions = delta_file_indexer.load_add_actions
+def test_read_delta_raises_errors_loading_the_file_list(partitioned_table, monkeypatch):
+    """``read_delta`` loads the ``add`` actions, so it raises what that raises."""
 
-    def load_once_released(*args, **kwargs):
-        assert released.wait(timeout=30)
-        return load_add_actions(*args, **kwargs)
+    def fail(*args, **kwargs):
+        raise OSError("can't load the add actions")
 
-    monkeypatch.setattr(delta_file_indexer, "load_add_actions", load_once_released)
+    monkeypatch.setattr(delta_datasource_v2, "load_add_actions", fail)
 
-    ds = _read(partitioned_table)
-    released.set()
-
-    assert len(ds.take_all()) == 8
+    with pytest.raises(OSError, match="can't load the add actions"):
+        _read(partitioned_table)
 
 
 def test_read_delta_rejects_data_files_outside_the_table(tmp_path):

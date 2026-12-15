@@ -7084,9 +7084,8 @@ def read_delta(
                 f"PyArrow scan options were passed: {sorted(arrow_parquet_args)}"
             )
         else:
-            # Opens the table once: this returns once it has the schema, and
-            # a background thread puts the file list in the object store for
-            # the listing.
+            # Opens the table once, and puts its file list in the object store
+            # for the listing.
             table_info, loaded_add_actions = open_delta_table(
                 path,
                 version=version,

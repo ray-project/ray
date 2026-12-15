@@ -14,11 +14,9 @@ carries them to the reader in a manifest column (``PARTITION_VALUES_COLUMN``).
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import logging
 import posixpath
-import threading
 import urllib.parse
 from dataclasses import dataclass
 from typing import (
@@ -121,7 +119,7 @@ class DeltaTableSnapshot:
         default=None, repr=False
     )
     partition_filters: Optional[List[Any]] = None
-    loaded_add_actions: Optional["LoadedAddActions"] = dataclasses.field(
+    loaded_add_actions: Optional["ObjectRef[pa.Table]"] = dataclasses.field(
         default=None, repr=False
     )
 
@@ -149,94 +147,10 @@ class DeltaTableSnapshot:
             try:
                 # ``read_delta`` put them: Ray wrote these bytes, not the files.
                 with allow_unsafe_unpickling():
-                    return ray.get(self.loaded_add_actions.object_ref())
+                    return ray.get(self.loaded_add_actions)
             except ObjectLostError:
                 pass
         return load_add_actions(self.open(), self.partition_filters)
-
-
-class LoadedAddActions:
-    """The ``add`` actions of the table ``read_delta`` opened, in the object store.
-
-    ``read_delta`` returns once it has read the table's metadata. A background
-    thread of the driver loads the ``add`` actions meanwhile, which takes a
-    while for a table with many files, and puts them in the object store.
-    Pickling waits for that thread, so a listing task receives the object
-    reference. If the thread failed, pickling raises its error, and the read
-    fails with it.
-    """
-
-    def __init__(self, object_ref: "concurrent.futures.Future[ObjectRef[pa.Table]]"):
-        self._object_ref = object_ref
-
-    @classmethod
-    def in_background(
-        cls, table: "DeltaTable", partition_filters: Optional[List[Any]]
-    ) -> "LoadedAddActions":
-        """Load ``table``'s ``add`` actions in a background thread.
-
-        Args:
-            table: The table, opened at the version to read. Only the thread
-                keeps it, and only until the ``add`` actions are loaded.
-            partition_filters: ``read_delta``'s ``partition_filters``, already
-                checked.
-
-        Returns:
-            The ``add`` actions, once the thread has put them.
-        """
-        from ray._private.auto_init_hook import auto_init_ray
-
-        # ``ray.put`` connects to Ray if needed: do that here, not in the thread.
-        auto_init_ray()
-        object_ref: "concurrent.futures.Future[ObjectRef[pa.Table]]" = (
-            concurrent.futures.Future()
-        )
-        tables = [table]
-        del table
-
-        def put_add_actions() -> None:
-            import ray
-
-            try:
-                # Frees the log once the ``add`` actions are loaded.
-                add_actions = load_add_actions(tables.pop(), partition_filters)
-                object_ref.set_result(ray.put(add_actions))
-            except BaseException as e:
-                object_ref.set_exception(e)
-
-        threading.Thread(
-            target=put_add_actions, name="ray.data.read_delta", daemon=True
-        ).start()
-        return cls(object_ref)
-
-    @classmethod
-    def of(cls, object_ref: "ObjectRef[pa.Table]") -> "LoadedAddActions":
-        """``add`` actions already in the object store."""
-        loaded: "concurrent.futures.Future[ObjectRef[pa.Table]]" = (
-            concurrent.futures.Future()
-        )
-        loaded.set_result(object_ref)
-        return cls(loaded)
-
-    def object_ref(self) -> "ObjectRef[pa.Table]":
-        """Wait until the ``add`` actions are in the object store.
-
-        Returns:
-            The reference to them.
-
-        Raises:
-            Exception: What loading them raised.
-        """
-        return self._object_ref.result()
-
-    def __reduce__(self):
-        return LoadedAddActions.of, (self.object_ref(),)
-
-    def __copy__(self) -> "LoadedAddActions":
-        return self
-
-    def __deepcopy__(self, memo: Dict[int, Any]) -> "LoadedAddActions":
-        return self
 
 
 def load_add_actions(
