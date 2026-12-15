@@ -1,8 +1,10 @@
 import asyncio
+import ctypes
 import functools
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -452,6 +454,130 @@ def test_no_hook_runs_nothing(ray_start_regular_shared):
     actor = Plain.remote()
     assert ray.get(actor.schedule.remote(random_object_id())) == "ok"
     assert ray.get(actor.schedule.remote(random_object_id())) == "ok"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 14)
+    or sys.platform == "win32"
+    or not hasattr(ctypes.pythonapi, "PyUnstable_ThreadState_SetStackProtection")
+    or ctypes.sizeof(ctypes.c_void_p) != 8,
+    reason="Fiber stack re-anchoring only applies to 64-bit CPython >= 3.14.2.",
+)
+def test_async_hook_reanchors_fiber_stack_before_first_python_call(
+    ray_start_regular_shared,
+):
+    """On an asyncio actor, the hook's fiber re-anchors stack protection before
+    any Python runs on it.
+
+    Works like test_async_actor_reanchors_fiber_stack_before_first_python_call in
+    test_asyncio.py: every hook poisons the stack bounds as it exits, and the next
+    hook checks them in its first Python call. The poisoned bounds sit above every
+    real stack, so CPython defers every deallocation until they are re-anchored,
+    and a canary dropped in that call is freed right away only if they were.
+
+    The hook has its own concurrency group, so only hooks run on its fiber thread.
+    A parked hook keeps that thread's thread state alive between hooks, as other
+    in-flight work does under load; otherwise each hook gets a fresh thread state.
+    """
+    # The poisoned stack base must sit above every real stack pointer.
+    poisoned_stack_base = 1 << 62
+    # FiberState::kStackSize, the size of a real fiber stack.
+    fiber_stack_size = 256 * 1024
+    park_id = random_object_id()
+
+    @ray.remote(concurrency_groups={"freed": 2})
+    class Probe:
+        def __init__(self):
+            api = ctypes.pythonapi
+            api.PyThreadState_Get.restype = ctypes.c_void_p
+            set_stack_protection = api.PyUnstable_ThreadState_SetStackProtection
+            set_stack_protection.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            set_stack_protection.restype = ctypes.c_int
+
+            class Canary:
+                pass
+
+            def canary_freed_immediately():
+                freed = []
+                canary = Canary()
+                ref = weakref.ref(canary, lambda _: freed.append(True))  # noqa: F841
+                del canary
+                return bool(freed)
+
+            self.freed = []
+            self.parked = False
+            self._release = None
+            self._poisoned = False
+            self._freed_on_entry = []
+            real_run_hook = ray._raylet.run_on_object_freed_hook
+
+            # Stands in for run_on_object_freed_hook, the first Python call that
+            # on_object_freed_callback makes on the hook's fiber.
+            def probing_run_hook(object_id_hex):
+                if self._poisoned:
+                    self._freed_on_entry.append(canary_freed_immediately())
+                try:
+                    real_run_hook(object_id_hex)
+                finally:
+                    assert (
+                        set_stack_protection(
+                            api.PyThreadState_Get(),
+                            poisoned_stack_base,
+                            fiber_stack_size,
+                        )
+                        == 0
+                    )
+                    self._poisoned = True
+
+            ray._raylet.run_on_object_freed_hook = probing_run_hook
+
+        @ray.method(concurrency_group="freed")
+        async def __on_object_freed__(self, object_id):
+            if object_id == park_id:
+                self._release = asyncio.Event()
+                self.parked = True
+                await self._release.wait()
+            self.freed.append(object_id)
+
+        @ray.method(concurrency_group="freed")
+        async def release(self):
+            self._release.set()
+
+        async def schedule(self, object_id_hex):
+            core_worker = ray._private.worker.global_worker.core_worker
+            core_worker._schedule_on_object_freed_hook_for_testing(object_id_hex)
+
+        async def is_parked(self):
+            return self.parked
+
+        async def get_freed(self):
+            return self.freed
+
+        async def freed_on_entry(self):
+            return self._freed_on_entry
+
+    probe = Probe.remote()
+    ray.get(probe.schedule.remote(park_id))
+    wait_for_condition(lambda: ray.get(probe.is_parked.remote()))
+    # Run one hook at a time so that each starts on the bounds the previous one
+    # left behind, with no other fiber re-anchoring in between.
+    for _ in range(5):
+        object_id = random_object_id()
+        ray.get(probe.schedule.remote(object_id))
+        wait_for_condition(lambda: object_id in ray.get(probe.get_freed.remote()))
+
+    freed_on_entry = ray.get(probe.freed_on_entry.remote())
+    ray.get(probe.release.remote())
+    wait_for_condition(lambda: park_id in ray.get(probe.get_freed.remote()))
+    ray.kill(probe)
+    assert freed_on_entry and all(freed_on_entry), (
+        f"Deallocation was deferred on entry to the hook {freed_on_entry}: the "
+        "first Python call ran before the fiber stack was re-anchored"
+    )
 
 
 if __name__ == "__main__":
