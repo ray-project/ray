@@ -522,14 +522,14 @@ class _WarmPool:
         with self._lock:
             self._closed = True
             ready = []
-            for queue in self._ready.values():
-                for slot in queue:
+            for ready_slots in self._ready.values():
+                for slot in ready_slots:
                     if slot.state == _READY:
                         ready.append(slot.sandbox_id)
                         self._held.pop(slot.sandbox_id, None)
                         slot.enter(_EMPTY)
                         slot.sandbox_id = None
-                queue.clear()
+                ready_slots.clear()
             retries = list(self._retries.values())
             self._retries.clear()
             self._changed.notify_all()
