@@ -1929,6 +1929,106 @@ def test_clean_pending_checkpoint_with_partitioned_data(
     assert fs.get_file_info(pending.pending_path).type == FileType.NotFound
 
 
+def test_clean_pending_preserves_committed_output(ray_start_10_cpus_shared, tmp_path):
+    """Recovery preserves committed+pending output, cleans uncommitted pending, and handles all-committed pending."""
+    ctx = ray.data.DataContext.get_current()
+    ckpt_dir, data_dir = tmp_path / "checkpoint", tmp_path / "data"
+    part_dir = data_dir / "part=a"
+    ckpt_dir.mkdir()
+    part_dir.mkdir(parents=True)
+    ctx.checkpoint_config = CheckpointConfig(
+        id_column=ID_COL,
+        checkpoint_path=str(ckpt_dir),
+        delete_checkpoint_on_success=False,
+    )
+    writer = BatchBasedCheckpointWriter(ctx.checkpoint_config)
+
+    committed = writer.write_pending_checkpoint(
+        pa.array([10, 20]), checkpoint_id="committed_id"
+    )
+    assert committed is not None
+    writer.commit_checkpoint(committed)
+    # Simulate non-atomic cloud move crash: committed exists alongside stale pending.
+    (ckpt_dir / "committed_id.pending.parquet").write_bytes(b"stale")
+    uncommitted = writer.write_pending_checkpoint(
+        pa.array([30, 40]), checkpoint_id="uncommitted_id"
+    )
+    assert uncommitted is not None
+
+    for rel in (
+        "committed_id.parquet",
+        "part=a/committed_id-0.parquet",
+        "uncommitted_id.parquet",
+        "part=a/uncommitted_id-0.parquet",
+    ):
+        (data_dir / rel).write_bytes(b"data")
+
+    manager = IdColumnCheckpointManager(ctx.checkpoint_config, ctx)
+    ckpt_ref, ckpt_size = manager.load_checkpoint(str(data_dir))
+    assert {
+        p.relative_to(data_dir).as_posix() for p in data_dir.rglob("*") if p.is_file()
+    } == {"committed_id.parquet", "part=a/committed_id-0.parquet"}
+    assert {p.name for p in ckpt_dir.iterdir()} == {"committed_id.parquet"}
+    assert ckpt_ref is not None and ckpt_size > 0
+    assert ray.get(ckpt_ref).tolist() == [10, 20]
+
+    # All-committed-pending fast path: no uncommitted pending files.
+    (ckpt_dir / "committed_id.pending.parquet").write_bytes(b"stale")
+    ckpt_ref2, _ = manager.load_checkpoint(str(data_dir))
+    assert {
+        p.relative_to(data_dir).as_posix() for p in data_dir.rglob("*") if p.is_file()
+    } == {"committed_id.parquet", "part=a/committed_id-0.parquet"}
+    assert {p.name for p in ckpt_dir.iterdir()} == {"committed_id.parquet"}
+    assert ray.get(ckpt_ref2).tolist() == [10, 20]
+
+
+def test_clean_pending_prefix_overlap_preserves_committed(
+    ray_start_10_cpus_shared, tmp_path
+):
+    """Committed prefixes protect overlapping outputs and empty stems never match."""
+    ctx = ray.data.DataContext.get_current()
+    ckpt_dir, data_dir = tmp_path / "checkpoint", tmp_path / "data"
+    ckpt_dir.mkdir()
+    data_dir.mkdir()
+    ctx.checkpoint_config = CheckpointConfig(
+        id_column=ID_COL,
+        checkpoint_path=str(ckpt_dir),
+        delete_checkpoint_on_success=False,
+    )
+
+    for name in ("task_1.pending.parquet", "task_10.parquet", ".parquet"):
+        (ckpt_dir / name).touch()
+
+    for name in (
+        "task_1.parquet",
+        "task_1-0.parquet",
+        "task_10.parquet",
+        "task_10-0.parquet",
+        "unrelated.parquet",
+    ):
+        (data_dir / name).touch()
+
+    manager = IdColumnCheckpointManager(ctx.checkpoint_config, ctx)
+    manager._clean_pending_checkpoints(str(data_dir))
+    assert {p.name for p in data_dir.iterdir()} == {
+        "task_10.parquet",
+        "task_10-0.parquet",
+        "unrelated.parquet",
+    }
+    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet", ".parquet"}
+
+    # Verify an unpaired empty-stem pending file also cannot match unrelated data.
+    (ckpt_dir / ".parquet").unlink()
+    (ckpt_dir / ".pending.parquet").touch()
+    manager._clean_pending_checkpoints(str(data_dir))
+    assert {p.name for p in data_dir.iterdir()} == {
+        "task_10.parquet",
+        "task_10-0.parquet",
+        "unrelated.parquet",
+    }
+    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet"}
+
+
 def test_clean_pending_checkpoints_nonexistent_path(ray_start_10_cpus_shared, tmp_path):
     """Test that _clean_pending_checkpoints handles a non-existent checkpoint dir.
 

@@ -33,14 +33,15 @@ class PrefixTrie:
 
 
 def build_pending_checkpoint_trie(file_paths: List, pending_suffix: str) -> PrefixTrie:
-    """Build a PrefixTrie from pending checkpoint file paths.
+    """Build a PrefixTrie from checkpoint file paths.
 
-    Strips the given pending suffix to get the data file prefix.
+    Strips the given suffix to get the data file prefix.
     """
     trie = PrefixTrie()
     for f in file_paths:
         basename = posixpath.basename(f.path)
         if basename.endswith(pending_suffix):
             prefix = basename[: -len(pending_suffix)]
-            trie.insert(prefix)
+            if prefix:
+                trie.insert(prefix)
     return trie
