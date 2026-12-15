@@ -285,11 +285,9 @@ def test_an_actor_without_a_name_needs_a_host_to_publish(monkeypatch):
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
     monkeypatch.setattr(ray, "get_runtime_context", lambda: _Context(None))
     with pytest.raises(ValueError, match="warm_pool_host"):
-        _default_host(published=True)
-    # A pool that publishes nowhere still gets a name of its own.
-    assert _default_host() == "ab" * 16
+        _default_host()
     monkeypatch.setattr(ray, "get_runtime_context", lambda: _Context("host-actor"))
-    assert _default_host(published=True) == "host-actor"
+    assert _default_host() == "host-actor"
 
 
 def test_a_ray_store_that_cant_answer_lists_nothing(monkeypatch):
@@ -447,6 +445,29 @@ def ray_cluster():
         yield
     finally:
         ray.shutdown()
+
+
+def test_a_pool_asks_ray_where_it_is_only_to_publish(ray_cluster, monkeypatch):
+    """Only a pool that publishes needs a host name and a node ID. A pool with
+    no store asks Ray for neither, and in a driver neither kind of pool sets
+    off Ray's warning that an actor's name is for workers to ask."""
+    import ray.runtime_context
+
+    warnings = []
+    monkeypatch.setattr(
+        ray.runtime_context.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+    unpublished = _pooled_runtime([{"image": "img", "size": 1}], None, host=None)
+    assert (unpublished._warm._host, unpublished._warm._node_id) == (None, None)
+    store = _MemoryStore()
+    _pooled_runtime([_profile(1)], store, host=None)
+    host = f"{socket.gethostname()}:{os.getpid()}"
+    assert _wait_until(lambda: store.states(host))
+    (entry,) = store.hosts[host]
+    assert entry.node_id == ray.get_runtime_context().get_node_id()
+    assert not warnings
 
 
 def _entry(host, slot, state="ready", expires_in=30.0, profile="img"):

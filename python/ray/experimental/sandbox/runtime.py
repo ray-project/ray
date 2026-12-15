@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
+import ray
 from ray.experimental.sandbox._internal import image_push
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.backend.base import (
@@ -103,50 +104,38 @@ _CLAIMED = CLAIMED
 _DELETING = "deleting"
 
 
-def _default_host(published: bool = False) -> str:
-    """The current actor's name, else its ID, else this host and process.
-
-    Args:
-        published: Whether the name goes to a store. Callers reach a host by
-            the name it publishes, and Ray finds only named actors, so an
-            actor without a name has no default to publish.
+def _default_host() -> str:
+    """The name a pool publishes under when it's given none.
 
     Returns:
-        The name.
+        The current actor's name, or this host and process outside an actor.
 
     Raises:
-        ValueError: If ``published`` and the current actor has no name.
+        ValueError: If the current actor has no name. Callers reach a host
+            by the name it publishes, and Ray finds only named actors.
     """
-    actor_id = None
-    try:
-        import ray
-
-        if ray.is_initialized():
-            context = ray.get_runtime_context()
+    if ray.is_initialized():
+        context = ray.get_runtime_context()
+        # Outside an actor there is no name to ask for, and asking logs a
+        # warning in a driver.
+        if context.get_actor_id() is not None:
             name = context.get_actor_name()
-            if name:
-                return name
-            actor_id = context.get_actor_id()
-    except Exception:
-        pass
-    if actor_id and published:
-        raise ValueError(
-            "A warm pool in an actor without a name needs a warm_pool_host to "
-            "publish to a store: callers reach a host by the name it "
-            "publishes, and Ray finds only named actors. Name the actor, or "
-            "pass a warm_pool_host that callers can resolve."
-        )
-    return actor_id or f"{socket.gethostname()}:{os.getpid()}"
+            if not name:
+                raise ValueError(
+                    "A warm pool in an actor without a name needs a "
+                    "warm_pool_host to publish to a store: callers reach a "
+                    "host by the name it publishes, and Ray finds only named "
+                    "actors. Name the actor, or pass a warm_pool_host that "
+                    "callers can resolve."
+                )
+            return name
+    return f"{socket.gethostname()}:{os.getpid()}"
 
 
 def _node_id() -> Optional[str]:
-    try:
-        import ray
-
-        if ray.is_initialized():
-            return ray.get_runtime_context().get_node_id()
-    except Exception:
-        pass
+    """The Ray node this process runs on, or None outside Ray."""
+    if ray.is_initialized():
+        return ray.get_runtime_context().get_node_id()
     return None
 
 
@@ -266,10 +255,13 @@ class _WarmPool:
             self._slots[key] = [_Slot(key, index) for index in range(size)]
             self._ready[key] = collections.deque()
         self._store = store
-        self._host = host or _default_host(published=store is not None)
-        self._node_id = _node_id()
+        self._host = host
+        self._node_id = None
         self._publisher = None
         if store is not None:
+            # Only a pool that publishes tells anyone where it is.
+            self._host = host or _default_host()
+            self._node_id = _node_id()
             with _PUBLISHING_HOSTS_LOCK:
                 if (store, self._host) in _PUBLISHING_HOSTS:
                     raise ValueError(
