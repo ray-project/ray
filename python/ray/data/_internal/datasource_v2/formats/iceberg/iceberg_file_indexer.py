@@ -345,14 +345,12 @@ class IcebergFileIndexer(FileIndexer):
         pruners: Optional[List["FilePruner"]] = None,
         preserve_order: bool = False,
     ) -> Iterable[FileInfo]:
-        """Paths and sizes of the table's data files.
+        """Not supported: it would plan the whole scan a second time.
 
-        Unused: this only feeds schema sampling, and the schema comes from
-        table metadata.
+        This only feeds schema sampling, and the schema comes from table
+        metadata.
         """
-        scan, _ = self._data_scan()
-        for task in scan.plan_files():
-            yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
+        raise NotImplementedError("Iceberg lists files through list_files only.")
 
     def _planning_server(self) -> Optional[ServerSidePlanning]:
         """The REST catalog that plans this scan, if any.
