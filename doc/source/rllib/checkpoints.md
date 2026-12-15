@@ -25,7 +25,7 @@ A checkpoint is a directory on disk or some [PyArrow](https://arrow.apache.org/)
 (rllib-checkpoints-untrusted)=
 
 :::{warning}
-Restore only checkpoints that you trust. RLlib checkpoints contain `pickle` files, and loading a `pickle` file runs any Python code that it contains. {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.from_checkpoint` and {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.restore_from_path` load these files, so restoring a checkpoint that another party wrote or modified runs that party's code in your process, with your permissions. Don't restore from a path that other parties can write to, such as a shared directory or bucket, or from a checkpoint that you downloaded from a source you don't trust.
+Restore only checkpoints that you trust. RLlib checkpoints contain `pickle` files, and loading a `pickle` file runs any Python code that it contains. {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.from_checkpoint` and {py:meth}`~ray.rllib.utils.checkpoints.Checkpointable.restore_from_path` load these files. If another party wrote or modified a checkpoint, restoring it runs that party's code in your process with your permissions. Don't restore from a path that other parties can write to, such as a shared directory or bucket, or from a checkpoint that you downloaded from a source you don't trust.
 
 Checkpoints in `msgpack` format need the same care. They still contain a `class_and_ctor_args.pkl` file, which `from_checkpoint` loads with `pickle`.
 :::
