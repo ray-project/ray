@@ -212,16 +212,20 @@ class BaseSandboxBackend(ABC):
         """Hand a booted sandbox to a create that boots the same way.
 
         A warm pool boots sandboxes before the creates they serve. The
-        sandbox's stored config becomes ``config``, with its env on top of
-        the env the sandbox booted with.
+        backend must make ``config`` the sandbox's stored config, and must
+        run every later command with ``config.env``, under the command's own
+        env, as a sandbox that booted with ``config`` does. Storing the
+        config isn't enough for that: the sandbox booted without the
+        create's env.
 
         Optional: ``SandboxRuntime`` only calls it for a warm pool, which a
         backend without it can't serve.
 
         Args:
             sandbox_id: Unique string identifier of the booted sandbox.
-            config: The create's config, whose boot-time fields match the
-                sandbox's.
+            config: The create's config. Its boot-time fields match the
+                sandbox's, and its env is the env the sandbox booted with,
+                under the create's own.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support handing a booted sandbox "

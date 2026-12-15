@@ -491,6 +491,25 @@ def _wait_until(predicate, timeout_seconds=5.0):
     return True
 
 
+@pytest.fixture(autouse=True)
+def close_warm_pools(monkeypatch):
+    """Close every warm pool a test builds, whether the test passes or fails,
+    so that none of its boots or retry timers runs into a later test."""
+    from ray.experimental.sandbox.runtime import _WarmPool
+
+    pools = []
+    init = _WarmPool.__init__
+
+    def tracked_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        pools.append(self)
+
+    monkeypatch.setattr(_WarmPool, "__init__", tracked_init)
+    yield
+    for pool in pools:
+        pool.close()
+
+
 def test_warm_pool_hands_out_booted_sandboxes():
     runtime = _pooled_runtime(
         [
@@ -532,10 +551,10 @@ def test_warm_pool_hands_out_booted_sandboxes():
     runtime.close()
 
 
-def test_assigned_config_reaches_get_config_exec_and_checkpoints(tmp_path, monkeypatch):
-    """A pooled sandbox handed to a create stores the create's config, with
-    its env on top of the boot's, and runs every command with that env: the
-    backend's own exec_command, checkpoints and get_config all see it."""
+def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
+    """A pooled sandbox handed to a create stores the create's config and
+    runs every command with its env: the backend's own exec_command and
+    get_config both see it."""
     import subprocess
 
     from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
@@ -549,12 +568,12 @@ def test_assigned_config_reaches_get_config_exec_and_checkpoints(tmp_path, monke
         "cwd": "/",
         "status": SandboxStatus.RUNNING,
     }
-    create = dataclasses.replace(booted, env={"A": "create"}, ttl_seconds=60)
+    # As the runtime hands it over: the boot's env under the create's own.
+    create = dataclasses.replace(
+        booted, env={"A": "create", "B": "boot"}, ttl_seconds=60
+    )
     backend.assign_config("sb-1", create)
-
-    config = backend._sandbox_metadata["sb-1"]["config"]
-    assert config.env == {"A": "create", "B": "boot"}
-    assert config.ttl_seconds == 60
+    assert backend.get_config("sb-1") == create
 
     launched = []
 
@@ -574,37 +593,46 @@ def test_assigned_config_reaches_get_config_exec_and_checkpoints(tmp_path, monke
         [args[i + 1] for i, arg in enumerate(args) if arg == "-env"]
         for args in launched
     ]
-    # The boot's env is in the sandbox's spec; the create's is passed on
-    # every command, under the command's own.
-    assert envs == [["A=create", "C=exec"], ["A=exec"]]
+    # The create's env is passed on every command, under the command's own.
+    assert envs == [["A=create", "B=boot", "C=exec"], ["A=exec", "B=boot"]]
 
 
-def test_a_failed_boot_is_retried_once_the_pause_is_over(monkeypatch):
+@pytest.mark.parametrize("timer", [True, False])
+def test_a_failed_boot_is_retried_once_the_pause_is_over(monkeypatch, timer):
     """A failed boot pauses its profile's refills, and a timer refills it
-    once the pause is over, with no create or retry loop to restart it."""
+    once the pause is over, with no create or retry loop to restart it. A
+    pool of one slot has no other boot to refill it: without the timer, the
+    slot stays empty."""
+    from ray.experimental.sandbox import runtime as runtime_module
     from ray.experimental.sandbox.runtime import _WarmPool
 
-    monkeypatch.setattr("ray.experimental.sandbox.runtime._WARM_RETRY_SECONDS", 0.2)
+    pause = 0.1
+    monkeypatch.setattr(runtime_module, "_WARM_FIRST_RETRY_SECONDS", pause)
+    if not timer:
+        monkeypatch.setattr(_WarmPool, "_refill_later", lambda *args: None)
 
     class _FailsFirstBoot(_CountingBackend):
         def __init__(self):
             super().__init__()
-            self.failed = False
-            self.fail_lock = threading.Lock()
+            self.boots = []
 
         def create_sandbox(self, config):
-            with self.fail_lock:
-                if not self.failed:
-                    self.failed = True
-                    raise RuntimeError("boot failed")
+            self.boots.append(time.monotonic())
+            if len(self.boots) == 1:
+                raise RuntimeError("boot failed")
             return super().create_sandbox(config)
 
     runtime = SandboxRuntime()
     runtime._image_manager = _FakeImageManager()
-    runtime._backend = _FailsFirstBoot()
-    runtime._warm = _WarmPool(runtime, [{"image": "img", "size": 2}])
-    assert runtime.wait_for_warm_pool(timeout_seconds=5)
-    assert len(runtime._backend.configs) == 2
+    backend = runtime._backend = _FailsFirstBoot()
+    runtime._warm = _WarmPool(runtime, [{"image": "img", "size": 1}])
+    if timer:
+        assert runtime.wait_for_warm_pool(timeout_seconds=5)
+        first, second = backend.boots
+        assert second - first >= pause
+    else:
+        assert not runtime.wait_for_warm_pool(timeout_seconds=5 * pause)
+        assert len(backend.boots) == 1
 
 
 def test_a_create_no_profile_matches_boots_cold():
@@ -618,8 +646,12 @@ def test_a_create_no_profile_matches_boots_cold():
 def test_invalid_warm_pool_profiles_are_refused():
     from ray.experimental.sandbox.runtime import _WarmPool
 
-    with pytest.raises(ValueError, match="size"):
-        _WarmPool(_fake_runtime(), [{"image": "img"}])
+    for size in ({}, {"size": 0}, {"size": 2.9}, {"size": "2"}, {"size": True}):
+        with pytest.raises(ValueError, match="positive integer 'size'"):
+            _WarmPool(_fake_runtime(), [{"image": "img", **size}])
+    # A TTL starts when a create takes a sandbox, so a profile can't set one.
+    with pytest.raises(ValueError, match="pass ttl_seconds to each create"):
+        _WarmPool(_fake_runtime(), [{"image": "img", "ttl_seconds": 600, "size": 1}])
     # A create couldn't choose between two profiles that differ only in env.
     with pytest.raises(ValueError, match="earlier profile"):
         _WarmPool(
@@ -716,6 +748,10 @@ def test_boot_key_matches_a_gpu_sandboxs_driver_capabilities():
     )
 
 
+def test_a_runtime_with_no_warm_pool_has_nothing_to_wait_for():
+    assert _fake_runtime().wait_for_warm_pool(timeout_seconds=0)
+
+
 def test_close_deletes_the_booted_sandboxes():
     runtime = _pooled_runtime([{"image": "img", "size": 2}])
     runtime.close()
@@ -724,33 +760,41 @@ def test_close_deletes_the_booted_sandboxes():
     assert runtime.create(image="img", timeout_seconds=5) == "ray-sandbox-0003"
 
 
-def test_a_failing_profile_is_not_retried_on_every_create():
+def test_a_failing_profile_is_not_retried_on_every_create(monkeypatch):
+    from ray.experimental.sandbox import runtime as runtime_module
     from ray.experimental.sandbox.runtime import _WarmPool
 
+    # The pause outlasts the test, so its timer boots nothing either.
+    monkeypatch.setattr(runtime_module, "_WARM_FIRST_RETRY_SECONDS", 30.0)
+
+    class _PoolBootsFail(_CountingBackend):
+        """Fails the pool's boots, and boots the creates' sandboxes."""
+
+        def __init__(self):
+            super().__init__()
+            self.pool_boots = 0
+
+        def create_sandbox(self, config):
+            if threading.current_thread().name.startswith("sandbox-warm-pool"):
+                with self.ids_lock:
+                    self.pool_boots += 1
+                raise RuntimeError("image not found")
+            return super().create_sandbox(config)
+
     runtime = _fake_runtime()
-    runtime._backend = _CountingBackend()
-    boots = []
-
-    def broken(config):
-        boots.append(config)
-        raise RuntimeError("image not found")
-
-    runtime._backend.create_sandbox = broken
+    backend = runtime._backend = _PoolBootsFail()
     runtime._warm = _WarmPool(runtime, [{"image": "img", "size": 2}])
     (slots,) = runtime._warm._slots.values()
     assert _wait_until(lambda: not any(slot.state == "booting" for slot in slots))
     # A boot still queued when the first one failed is skipped.
-    attempts = len(boots)
+    attempts = backend.pool_boots
     assert 1 <= attempts <= 2
-    runtime._backend.create_sandbox = _CountingBackend.create_sandbox.__get__(
-        runtime._backend
-    )
     for _ in range(3):
         runtime.create(image="img", timeout_seconds=5)
     time.sleep(0.2)
     # The creates booted cold; the failed profile booted nothing more.
-    assert len(boots) == attempts
-    assert len(runtime._backend.configs) == 3
+    assert backend.pool_boots == attempts
+    assert len(backend.configs) == 3
     runtime.close()
 
 
@@ -788,13 +832,63 @@ def test_warm_pool_boots_on_a_few_threads():
         and time.monotonic() < deadline
     ):
         time.sleep(0.01)
-    assert len(runtime._warm._boots._threads) == _WARM_BOOT_CONCURRENCY
+    assert len(runtime._warm._workers) == _WARM_BOOT_CONCURRENCY
     assert not runtime.wait_for_warm_pool(timeout_seconds=0.1)
     release.set()
     assert runtime.wait_for_warm_pool(timeout_seconds=10)
     assert runtime._backend.most_running == _WARM_BOOT_CONCURRENCY
     assert len(runtime._backend.configs) == 24
     runtime.close()
+
+
+_EXITS_WITHOUT_CLOSE = """
+import sys
+import threading
+
+from ray.experimental.sandbox.runtime import SandboxRuntime
+
+booting = threading.Semaphore(0)
+
+
+class Backend:
+    image_manager = None
+
+    def create_sandbox(self, config):
+        with open(sys.argv[1], "a") as boots:
+            boots.write("boot\\n")
+        booting.release()
+        # Still booting when the process exits.
+        threading.Event().wait()
+
+    def assign_config(self, sandbox_id, config):
+        pass
+
+
+runtime = SandboxRuntime(Backend(), warm_pool=[{"image": "img", "size": 12}])
+for _ in range(int(sys.argv[2])):
+    booting.acquire()
+"""
+
+
+def test_a_process_that_exits_without_close_starts_no_queued_boot(tmp_path):
+    """A pool boots on daemon threads, so a process that exits without
+    closing its pool exits at once: it doesn't first boot every sandbox that
+    is still queued."""
+    from ray.experimental.sandbox.runtime import _WARM_BOOT_CONCURRENCY
+
+    boots = tmp_path / "boots"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXITS_WITHOUT_CLOSE,
+            str(boots),
+            str(_WARM_BOOT_CONCURRENCY),
+        ],
+        check=True,
+        timeout=60,
+    )
+    assert len(boots.read_text().splitlines()) == _WARM_BOOT_CONCURRENCY
 
 
 def test_a_matching_create_gets_the_profiles_env_warm_or_cold():

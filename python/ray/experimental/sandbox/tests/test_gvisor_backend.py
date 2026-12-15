@@ -3472,7 +3472,14 @@ def test_runtime_warm_pool_serves_matching_creates():
     runs commands with the create's env, through the runtime or the
     backend."""
     runtime = SandboxRuntime(
-        warm_pool=[{"image": "busybox:latest", "shell": "/bin/sh", "size": 2}]
+        warm_pool=[
+            {
+                "image": "busybox:latest",
+                "shell": "/bin/sh",
+                "env": {"MODE": "profile", "BASE": "profile"},
+                "size": 2,
+            }
+        ]
     )
     try:
         assert runtime.wait_for_warm_pool(timeout_seconds=120)
@@ -3481,14 +3488,15 @@ def test_runtime_warm_pool_serves_matching_creates():
             image="busybox:latest", shell="/bin/sh", env={"MODE": "warm"}
         )
         assert instance_id in booted
-        res = runtime.exec(instance_id, "echo $MODE")
-        assert (res.exit_code, res.stdout.strip()) == (0, "warm")
+        # The create's env, on top of the profile's.
+        res = runtime.exec(instance_id, "echo $MODE $BASE")
+        assert (res.exit_code, res.stdout.strip()) == (0, "warm profile")
         # The backend took the create's config, so its own exec_command and
         # stored config (what get_config and checkpoints read) see it too.
-        res = runtime.backend.exec_command(instance_id, "echo $MODE")
-        assert (res.exit_code, res.stdout.strip()) == (0, "warm")
+        res = runtime.backend.exec_command(instance_id, "echo $MODE $BASE")
+        assert (res.exit_code, res.stdout.strip()) == (0, "warm profile")
         config = runtime.backend._sandbox_metadata[instance_id]["config"]
-        assert config.env == {"MODE": "warm"}
+        assert config.env == {"MODE": "warm", "BASE": "profile"}
         # Deleting it boots a new sandbox in its slot.
         runtime.delete(instance_id)
         assert runtime.wait_for_warm_pool(timeout_seconds=120)
