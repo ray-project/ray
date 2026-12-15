@@ -114,22 +114,30 @@ sudo mkdir -p /var/run/sshd
 # Configure ssh port
 echo Port $SSH_PORT | sudo tee -a /etc/ssh/sshd_config
 
+# libfabric before 2.6.0amzn1.0 (EFA installer before 1.50.0) reports a same-host
+# GPU-to-GPU read complete before the copy has finished, so NIXL (Ray RDT) reads
+# stale data: https://github.com/ai-dynamo/nixl/issues/2838
+# LIBFABRIC_MIN_VERSION fails the build if the EFA installer ships an older one.
 if [[ ! -d /usr/local/cuda ]]; then
     EFA_VERSION="1.51.0"
+    LIBFABRIC_MIN_VERSION="2.6.0"
     GDRCOPY_VERSION=""
     AWS_OFI_NCCL_VERSION=""
 elif [[ -d "/usr/local/cuda-11" ]]; then
     EFA_VERSION="1.28.0"
+    LIBFABRIC_MIN_VERSION=""
     GDRCOPY_VERSION="2.4"
     AWS_OFI_NCCL_VERSION="1.7.3-aws"
 elif [[ -d "/usr/local/cuda-12" ]]; then
-    EFA_VERSION="1.42.0"
+    EFA_VERSION="1.51.0"
+    LIBFABRIC_MIN_VERSION="2.6.0"
     GDRCOPY_VERSION="2.5"
-    AWS_OFI_NCCL_VERSION="1.15.0"
+    AWS_OFI_NCCL_VERSION="1.22.0"
 elif [[ -d "/usr/local/cuda-13" ]]; then
-    EFA_VERSION="1.42.0"
+    EFA_VERSION="1.51.0"
+    LIBFABRIC_MIN_VERSION="2.6.0"
     GDRCOPY_VERSION="2.5.1"
-    AWS_OFI_NCCL_VERSION="1.18.0"
+    AWS_OFI_NCCL_VERSION="1.22.0"
 else
     echo "Unsupported CUDA major version"
     exit 1
@@ -144,6 +152,17 @@ gpg --verify "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz.sig"
 tar -xzf "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz" -C /tmp
 (cd /tmp/aws-efa-installer; sudo bash efa_installer.sh --yes --skip-kmod)
 rm -rf "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz" /tmp/aws-efa-installer.key /tmp/aws-efa-installer
+
+# Check that the installer finished, that the loader resolves libfabric.so.1 to
+# the installer's copy, and that this copy is new enough.
+sudo ldconfig
+grep -q "EFA installer version: ${EFA_VERSION}" /opt/amazon/efa_installed_packages
+ldconfig -p | grep -F 'libfabric.so.1 ' | grep -F /opt/amazon/efa/lib
+LIBFABRIC_VERSION="$(sed -n 's/^Version: //p' /opt/amazon/efa/lib/pkgconfig/libfabric.pc)"
+echo "libfabric version: ${LIBFABRIC_VERSION}"
+if [[ "${LIBFABRIC_MIN_VERSION}" != "" ]]; then
+    printf '%s\n' "${LIBFABRIC_MIN_VERSION}" "${LIBFABRIC_VERSION}" | sort -V -C
+fi
 
 # Install GDRCopy
 if [[ "${GDRCOPY_VERSION}" != "" ]]; then
