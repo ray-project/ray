@@ -191,7 +191,7 @@ def test_append_api_wiring(catalog):
     dataset = object.__new__(ray.data.Dataset)
     dataset._current_executor = None
     with (
-        mock.patch("ray.data.dataset.IcebergDatasink") as sink,
+        mock.patch("ray.data.dataset.write_tables.IcebergDatasink") as sink,
         mock.patch.object(ray.data.Dataset, "write_datasink"),
         mock.patch.object(
             catalog.__class__, "resolve", wraps=catalog.resolve

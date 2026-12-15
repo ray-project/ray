@@ -2730,6 +2730,20 @@ py_test(
 )
 
 py_test(
+    name = "test_dataset_layout",
+    size = "small",
+    srcs = ["tests/test_dataset_layout.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_daft",
     size = "small",
     srcs = ["tests/datasource/test_daft.py"],

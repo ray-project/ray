@@ -14,11 +14,9 @@ from ray.data.block import (
     UserDefinedFunction,
 )
 from ray.data.context import ShuffleStrategy
-from ray.data.dataset import (
-    EXPRESSION_API_GROUP,
-    Dataset,
-    _warn_on_ray_remote_args_fn,
-)
+from ray.data.dataset import Dataset
+from ray.data.dataset._remote_args import _warn_on_ray_remote_args_fn
+from ray.data.dataset.api_groups import EXPRESSION_API_GROUP
 from ray.data.expressions import DownloadExpr, Expr, StarExpr
 from ray.util.annotations import PublicAPI
 
