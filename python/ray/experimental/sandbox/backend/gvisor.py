@@ -2836,7 +2836,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             try:
                 fcntl.flock(owner_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                return False  # Another backend is reclaiming it.
+                # Another backend is reclaiming it, or its owner is a Ray 2.61
+                # process, which holds this lock rather than an owner lock.
+                return False
             if os.fstat(owner_file.fileno()).st_nlink == 0:
                 # Deleted, or replaced by _disown_bundle, since it was opened.
                 return False

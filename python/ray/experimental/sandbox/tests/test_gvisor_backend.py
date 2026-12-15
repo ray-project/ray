@@ -3137,6 +3137,34 @@ def test_a_process_holds_one_descriptor_for_all_its_sandboxes(private_bundles):
     assert backend._reclaim_unowned_bundles() == []
 
 
+def test_reclaim_takes_a_ray_2_61_bundle_once_its_owner_is_gone(private_bundles):
+    """Ray 2.61's owners hold a lock on each bundle's owner file, which names
+    no owner lock. A node upgraded from it reclaims the bundles that its
+    owners left, but not one whose owner still holds that lock."""
+    images = _RecordingImageManager()
+    backend = GVisorSandboxBackend(image_manager=images)
+    root = Path(gvisor._RAY_SANDBOX_DIR, "ray-sandbox-00000000000e")
+    root.mkdir(parents=True)
+    (root / ".owner").write_text(
+        json.dumps(
+            {
+                "pid": 1,
+                "image": "busybox:latest",
+                "rootless": True,
+                "ignore_cgroups": True,
+                "cpus": [],
+            }
+        )
+    )
+    with open(root / ".owner") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert backend._reclaim_unowned_bundles() == []
+    assert root.exists()
+    assert backend._reclaim_unowned_bundles() == ["ray-sandbox-00000000000e"]
+    assert not root.exists()
+    assert images.released == [("busybox:latest", "ray-sandbox-00000000000e")]
+
+
 def test_reclaim_never_runs_a_command_from_the_owner_file(private_bundles):
     """The bundle directory may be writable by others, and so the owner file:
     reclaiming runs runsc from PATH with known flags only."""
