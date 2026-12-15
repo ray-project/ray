@@ -28,7 +28,6 @@ from typing import (
 import gymnasium as gym
 import numpy as np
 import pyarrow.fs
-import tree  # pip install dm_tree
 from packaging import version
 
 import ray
@@ -94,7 +93,7 @@ from ray.rllib.offline.estimators import (
 from ray.rllib.offline.offline_evaluator import OfflineEvaluator
 from ray.rllib.policy.policy import Policy, PolicySpec
 from ray.rllib.policy.sample_batch import DEFAULT_POLICY_ID, SampleBatch
-from ray.rllib.utils import FilterManager, deep_update, force_list
+from ray.rllib.utils import FilterManager, deep_update, force_list, tree
 from ray.rllib.utils.actor_manager import FaultTolerantActorManager
 from ray.rllib.utils.annotations import (
     DeveloperAPI,
@@ -3925,8 +3924,8 @@ class Algorithm(Checkpointable, Trainable):
                         ),
                         kwargs=dict(
                             algorithm=self,
-                            env_runner_group=self.offline_eval_runner_group,
-                            env_runner_indices=restored,
+                            offline_eval_runner_group=self.offline_eval_runner_group,
+                            offline_eval_runner_indices=restored,
                         ),
                     )
 

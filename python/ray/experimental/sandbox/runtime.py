@@ -1,27 +1,65 @@
 import asyncio
+import json
 import os
+import tempfile
 import threading
 from typing import Callable, Dict, List, Optional, Union
 
-from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
+from ray.experimental.sandbox._internal import image_push
 from ray.experimental.sandbox.backend.base import (
+    BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
-from ray.experimental.sandbox.exceptions import SandboxCreationError
+from ray.experimental.sandbox.backend.registry import (
+    BUILTIN_BACKENDS,
+    resolve_backend_factory,
+)
+from ray.experimental.sandbox.config import (
+    SandboxConfig,
+    pop_removed_readonly,
+)
+from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
 from ray.experimental.sandbox.image_manager import ImageManager
 from ray.util.annotations import PublicAPI
+
+
+def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
+    """The backend that took a checkpoint, if this process can tell.
+
+    A ``<name>://`` handle names its backend when ``<name>`` is a built-in
+    backend; other schemes are left to the backend.
+    """
+    if "://" in checkpoint_path:
+        scheme = checkpoint_path.split("://", 1)[0].lower()
+        return scheme if scheme in BUILTIN_BACKENDS else None
+    try:
+        with open(
+            os.path.join(checkpoint_path, "manifest.json"), encoding="utf-8"
+        ) as f:
+            return json.load(f).get("backend", "gvisor")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 @PublicAPI(stability="alpha")
 class SandboxRuntime:
     """Low-level interface for managing local sandbox runtime environments."""
 
-    def __init__(self):
-        self._image_manager = ImageManager()
-        self._backend = GVisorSandboxBackend(image_manager=self._image_manager)
+    def __init__(self, backend: Union[str, BaseSandboxBackend, None] = None):
+        """Create a runtime on a sandbox backend.
+
+        Args:
+            backend: A backend instance, or the name of one (see
+                ``ray.experimental.sandbox.backend.registry``). None reads
+                the ``RAY_SANDBOX_BACKEND`` environment variable and
+                defaults to gVisor.
+        """
+        if backend is None or isinstance(backend, str):
+            self._backend = resolve_backend_factory(backend)()
+        else:
+            self._backend = backend
+        self._image_manager = self._backend.image_manager
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
     @property
@@ -30,7 +68,7 @@ class SandboxRuntime:
         return self._image_manager
 
     @property
-    def backend(self) -> GVisorSandboxBackend:
+    def backend(self) -> BaseSandboxBackend:
         """The backend instance used by this runtime."""
         return self._backend
 
@@ -53,15 +91,16 @@ class SandboxRuntime:
     ) -> None:
         """Reject unsupported resource limits before downloading an image.
 
+        The backend decides: by default (gVisor) the node's cgroups must be
+        able to enforce them; a backend that runs sandboxes elsewhere may
+        check nothing here.
+
         Args:
             cpu: CPU limit to enforce. Zero means no limit.
             memory: Memory limit to enforce, such as "512Mi". Zero means no limit.
         """
         try:
-            config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
-            memory_bytes = parse_memory_bytes(config.memory) or 0
-            if config.cpu > 0 or memory_bytes > 0:
-                SandboxCgroupManager().check(config.cpu, memory_bytes)
+            self._backend.check_resources(cpu=cpu, memory=memory)
         except Exception as err:
             raise SandboxCreationError(
                 f"Cannot enforce sandbox resources: {err}"
@@ -93,7 +132,6 @@ class SandboxRuntime:
         dns: Optional[List[str]] = None,
         cidr_allowlist: Optional[List[str]] = None,
         capabilities: Optional[List[str]] = None,
-        readonly: bool = True,
         gpu_ids: Optional[List[Union[int, str]]] = None,
         _oci_spec_transform_fn: Optional[Callable[[Dict], Optional[Dict]]] = None,
         _ignore_cgroups: bool = False,
@@ -102,15 +140,18 @@ class SandboxRuntime:
     ) -> str:
         """Provision the sandbox instance and return unique instance ID.
 
+        The sandbox writes to a private copy-on-write overlay over its image.
+        Sandboxes that share an image don't see each other's writes, the
+        cached image is never modified, and the overlay is discarded with
+        the sandbox.
+
         Args:
             image: Container image for the sandbox environment.
             cpu: Number of CPU cores allocated to the sandbox.
             memory: Amount of memory allocated to the sandbox (e.g. "1Gi", "512Mi").
             env: Environment variables to inject into the sandbox.
             workdir: Working directory for commands; None uses the image's
-                WORKDIR. On a readonly rootfs an explicit workdir is also the
-                sandbox's only writable path; see
-                :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+                WORKDIR.
             ttl_seconds: Optional time-to-live in seconds, wall-clock from
                 creation (not idle time), enforced by this runtime with a
                 daemon timer. None (default) or <= 0 disables it.
@@ -132,26 +173,25 @@ class SandboxRuntime:
             capabilities: Linux capabilities, written exactly (None keeps
                 the runtime default; ``[]`` means none). Use
                 ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
-            readonly: If True (default), mount container image rootfs in read-only mode
-                such that only ``workdir`` is writable. If False, the entire root filesystem
-                is writable. Writes are isolated within a per-sandbox copy-on-write overlay
-                filesystem, ensuring multiple sandboxes running the same container image do
-                not interfere with each other or modify the base image.
             gpu_ids: GPU device ids/UUIDs to expose via CDI; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
             _oci_spec_transform_fn: PRIVATE — development/testing only. Called with the fully-built OCI
                 spec dict before it is written; may mutate in place or return a new dict. Must be
                 cloudpickle-serializable. No stability guarantees. Accepts a transform function.
             _ignore_cgroups: PRIVATE — testing only. If True, passes --ignore-cgroups to runsc.
-            disk: Size cap of the writable rootfs (e.g. "10Gi"); writes past
-                it fail with ENOSPC. Zero means no cap. Requires
-                ``readonly=False`` or a ``workdir``; see
+            disk: Size cap of the root filesystem overlay (e.g. "10Gi");
+                writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
-            **kwargs: Additional parameters.
+            **kwargs: Additional parameters. The removed ``readonly`` option
+                is still recognized: ``readonly=False`` is ignored with a
+                deprecation warning, and ``readonly=True`` raises a
+                ``ValueError``.
 
         Returns:
             A unique string identifier for the created sandbox.
         """
+        # The option is gone, but callers written for it still pass it.
+        pop_removed_readonly(kwargs)
         cfg = SandboxConfig(
             image=image,
             cpu=cpu,
@@ -165,7 +205,6 @@ class SandboxRuntime:
             dns=dns,
             cidr_allowlist=cidr_allowlist,
             capabilities=capabilities,
-            readonly=readonly,
             gpu_ids=gpu_ids,
             _oci_spec_transform_fn=_oci_spec_transform_fn,
             _ignore_cgroups=_ignore_cgroups,
@@ -196,6 +235,7 @@ class SandboxRuntime:
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
         user: Optional[str] = None,
+        combine_output: bool = False,
     ) -> ExecResult:
         """Execute a command inside the specified sandbox.
 
@@ -211,6 +251,8 @@ class SandboxRuntime:
                 user (optionally ":group") name, resolved against the
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
+            combine_output: Return stdout and stderr together, as raw bytes in
+                the order written, in ``ExecResult.output``.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
@@ -223,6 +265,7 @@ class SandboxRuntime:
             env=env,
             shell=shell,
             user=user,
+            combine_output=combine_output,
         )
 
     async def exec_async(
@@ -234,6 +277,7 @@ class SandboxRuntime:
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
         user: Optional[str] = None,
+        combine_output: bool = False,
     ) -> ExecResult:
         """Execute a command inside the specified sandbox asynchronously.
 
@@ -249,6 +293,8 @@ class SandboxRuntime:
                 user (optionally ":group") name, resolved against the
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
+            combine_output: Return stdout and stderr together, as raw bytes in
+                the order written, in ``ExecResult.output``.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
@@ -262,6 +308,7 @@ class SandboxRuntime:
             env=env,
             shell=shell,
             user=user,
+            combine_output=combine_output,
         )
 
     def upload_file(self, instance_id: str, local_path: str, remote_path: str) -> None:
@@ -347,12 +394,62 @@ class SandboxRuntime:
         """
         self._backend.set_egress_allowlist(instance_id, cidrs)
 
+    def commit(
+        self,
+        instance_id: str,
+        image: str,
+        env: Optional[Dict[str, str]] = None,
+        timeout_seconds: float = 1800.0,
+    ) -> str:
+        """Push the sandbox's base image and root filesystem changes to a registry.
+
+        Mounts aren't included. Commit leaves the sandbox in the state it was
+        in: a running sandbox is paused only while its changes are exported,
+        and a paused sandbox stays paused. Registry credentials come from
+        ``$DOCKER_CONFIG`` and must allow push.
+
+        Args:
+            instance_id: Unique identifier of the sandbox instance.
+            image: Target reference with a tag, such as ``registry/repo:tag``.
+            env: Variables to replace or extend the base image config's Env.
+            timeout_seconds: Timeout for export and each registry request.
+
+        Returns:
+            The immutable ``registry/repo@sha256:...`` reference.
+        """
+        if not hasattr(self._backend, "export_rootfs_changes"):
+            raise NotImplementedError(
+                f"{type(self._backend).__name__} does not support commit()"
+            )
+        cfg = self._backend.get_config(instance_id)
+        # Fail before the export, which pauses a running sandbox.
+        image_push.validate_commit(cfg.image, image, self._image_manager.images_dir)
+        with tempfile.TemporaryDirectory(
+            prefix="commit-", dir=self._backend.sandbox_dir(instance_id)
+        ) as directory:
+            rootfs_tar = os.path.join(directory, "rootfs.tar")
+            self._backend.export_rootfs_changes(
+                instance_id, rootfs_tar, timeout=timeout_seconds
+            )
+            layers = image_push.build_layers(
+                rootfs_tar, directory, self._backend.mount_points(instance_id)
+            )
+            return image_push.push_image(
+                cfg.image,
+                image,
+                layers,
+                env,
+                self._image_manager.images_dir,
+                timeout_seconds,
+            )
+
     def checkpoint(
         self,
         instance_id: str,
         checkpoint_path: Optional[str] = None,
         leave_running: bool = True,
         timeout_seconds: float = 30.0,
+        remote: bool = False,
         **kwargs,
     ) -> str:
         """Create a checkpoint of the running sandbox.
@@ -363,6 +460,9 @@ class SandboxRuntime:
                 If None, a default directory inside the sandbox storage root is used.
             leave_running: If True, keep the sandbox running after checkpointing.
             timeout_seconds: Timeout for the checkpoint operation.
+            remote: If True, mark checkpoint as remote/shared across VM nodes.
+                Requires an absolute ``checkpoint_path`` on storage that every
+                node mounts at the same path.
             **kwargs: Backend-specific arguments.
 
         Returns:
@@ -372,6 +472,7 @@ class SandboxRuntime:
             sandbox_id=instance_id,
             checkpoint_path=checkpoint_path,
             leave_running=leave_running,
+            remote=remote,
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
@@ -391,6 +492,7 @@ class SandboxRuntime:
         memory: Optional[Union[str, int, float]] = None,
         ttl_seconds: Optional[int] = None,
         timeout_seconds: float = 30.0,
+        remote: Optional[bool] = None,
         **kwargs,
     ) -> str:
         """Restore a sandbox instance from a previously saved checkpoint.
@@ -406,24 +508,58 @@ class SandboxRuntime:
             memory: Memory allocation override.
             ttl_seconds: Optional time-to-live for the restored sandbox.
             timeout_seconds: Timeout for the restore operation.
-            **kwargs: Backend-specific arguments.
+            remote: If True, allow restore on a different VM node than where the
+                checkpoint was taken. If None, inherits from checkpoint manifest.
+            **kwargs: Backend-specific arguments. The removed ``readonly``
+                option is handled as in ``create``.
 
         Returns:
             A unique string identifier for the restored sandbox.
         """
+        pop_removed_readonly(kwargs)
+        self._check_checkpoint_format(checkpoint_path)
         instance_id = self._backend.restore_sandbox(
             checkpoint_path=checkpoint_path,
             cpu=cpu,
             memory=memory,
+            remote=remote,
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
+        # A backend can hand back an id this runtime already tracks (one that
+        # resumes the checkpointed sandbox in place): its old timer must not
+        # delete the restored sandbox, whatever ttl_seconds is now.
+        old = self._ttl_timers.pop(instance_id, None)
+        if old is not None:
+            old.cancel()
         if ttl_seconds is not None and ttl_seconds > 0:
             timer = threading.Timer(ttl_seconds, self._expire, args=(instance_id,))
             timer.daemon = True
             self._ttl_timers[instance_id] = timer
             timer.start()
         return instance_id
+
+    def _check_checkpoint_format(self, checkpoint_path: str) -> None:
+        expected = getattr(self._backend, "checkpoint_format", None)
+        found = _checkpoint_format(str(checkpoint_path))
+        if expected is not None and found is not None and found != expected:
+            raise SandboxError(
+                f"The checkpoint at '{checkpoint_path}' was taken by the {found} "
+                f"sandbox backend, but this runtime uses {expected}: select "
+                f"{found} (RAY_SANDBOX_BACKEND={found}) to restore it"
+            )
+
+    def delete_checkpoint(self, checkpoint_path: str) -> None:
+        """Delete a checkpoint that's no longer needed.
+
+        On gVisor that removes the checkpoint directory. A backend whose
+        checkpoints hold resources elsewhere releases them.
+
+        Args:
+            checkpoint_path: The checkpoint, as ``checkpoint()`` returned it.
+        """
+        self._check_checkpoint_format(checkpoint_path)
+        self._backend.delete_checkpoint(checkpoint_path)
 
     def pause(self, instance_id: str, timeout_seconds: float = 10.0) -> None:
         """Pause a running sandbox instance.
