@@ -116,6 +116,15 @@ def test_decode_video_selects_frames(video_path, kwargs, expected):
     assert out["frame_timestamp"].shape == (len(expected), 2)
 
 
+@pytest.mark.parametrize("video", ["video_path", "no_last_duration_video_path"])
+def test_decode_video_fps_samples_at_the_header_frame_rate(request, video):
+    # 30 / 12 = 2.5 rounds to a stride of 2, as read_videos' decord path does.
+    # A frame rate a little above 30 would round to 3.
+    out = decode_video(request.getfixturevalue(video), device="cpu", fps=12)
+
+    assert out["frame_index"].tolist() == list(range(0, NUM_FRAMES, 2))
+
+
 @pytest.mark.parametrize("fps", [None, 10])
 @pytest.mark.parametrize("video", ["video_path", "no_last_duration_video_path"])
 def test_decode_video_windows_tile_the_video(request, video, fps):
