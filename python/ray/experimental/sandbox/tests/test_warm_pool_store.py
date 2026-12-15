@@ -183,18 +183,44 @@ def test_a_published_profile_needs_a_name_of_its_own():
 
 
 def test_a_pool_publishes_every_heartbeat(monkeypatch):
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.runtime._PUBLISH_HEARTBEAT_SECONDS", 0.2
-    )
+    from ray.experimental.sandbox import runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "_PUBLISH_HEARTBEAT_SECONDS", 0.2)
     store = _MemoryStore()
     runtime = _pooled_runtime([_profile(1)], store)
     assert _wait_until(lambda: len(store.states("host-a")) == 1)
+    before = time.time()
     published = store.publishes
-    # Nothing changes, and the host publishes anyway, pushing its expiry on.
+    # Nothing changes, and the host publishes anyway, pushing its expiry on
+    # to three heartbeats after each publish. The second of these publishes
+    # starts after the first is done, so after `before`.
     assert _wait_until(lambda: store.publishes >= published + 3)
     (entry,) = store.hosts["host-a"]
-    assert time.time() < entry.expires_at <= time.time() + 0.6 + 0.1
+    expiry = 3 * runtime_module._PUBLISH_HEARTBEAT_SECONDS
+    assert before + expiry <= entry.expires_at <= time.time() + expiry
     runtime.close()
+
+
+def test_a_runtime_publishes_its_pool_as_its_warm_pool_host():
+    """SandboxRuntime's own arguments give its pool the store and the host
+    to publish as."""
+    backend = _FakeBackend()
+    backend.image_manager = _FakeImageManager()
+    store = _MemoryStore()
+    runtime = SandboxRuntime(
+        backend,
+        warm_pool=[_profile(2)],
+        warm_pool_store=store,
+        warm_pool_host="host-own",
+    )
+    _OPEN_RUNTIMES.append(runtime)
+    assert runtime.wait_for_warm_pool(timeout_seconds=10)
+    assert _wait_until(
+        lambda: [s[2] for s in store.states("host-own")] == ["ready", "ready"]
+    )
+    assert {e.sandbox_id for e in store.ready("img")} == backend.live
+    runtime.close()
+    assert "host-own" not in store.hosts
 
 
 def test_a_failing_store_doesnt_stop_the_pool(monkeypatch):
