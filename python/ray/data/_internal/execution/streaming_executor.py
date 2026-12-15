@@ -6,6 +6,7 @@ import time
 import typing
 from typing import Dict, List, Optional, Tuple
 
+import ray
 from ray.data._internal.actor_autoscaler import (
     create_actor_autoscaler,
 )
@@ -565,6 +566,11 @@ class StreamingExecutor(Executor, threading.Thread):
             # Stop the metadata fetcher (after the loop thread that feeds it has
             # been joined). No-op for the inline fetcher.
             self._metadata_fetcher.stop()
+
+            if not ray.is_initialized():
+                self._shutdown_without_ray(force, exception)
+                return
+
             self._update_stats_metrics(
                 state=DatasetState.FINISHED.name
                 if exception is None
@@ -632,6 +638,32 @@ class StreamingExecutor(Executor, threading.Thread):
             self._data_context.set_dataset_logger_id(
                 unregister_dataset_logger(self._dataset_id)
             )
+
+    def _shutdown_without_ray(
+        self, force: bool, exception: Optional[Exception] = None
+    ) -> None:
+        """Release driver-local state only, for a shutdown that runs after
+        ``ray.shutdown()``.
+
+        The rest of ``shutdown`` talks to the cluster (stats actor, autoscaling
+        coordinator, task cancellation, actor kills). With Ray down, calls like
+        ``ray.wait`` and ``ray.kill`` would auto-start a new cluster, which hangs
+        when this runs from a finalizer at interpreter exit. The tasks and actors
+        of this execution already went away with the driver's connection.
+        """
+        logger.debug(
+            f"Ray is shut down; skipping cluster cleanup for dataset "
+            f"{self._dataset_id}."
+        )
+        self._progress_manager.close_with_finishing_description(
+            f"{WARN_PREFIX} Dataset {self._dataset_id} execution stopped by "
+            "ray.shutdown()",
+            False,
+        )
+        self._clear_topology_queues_post_shutdown(force, exception)
+        self._data_context.set_dataset_logger_id(
+            unregister_dataset_logger(self._dataset_id)
+        )
 
     def _clear_topology_queues_post_shutdown(
         self, force: bool, exception: Optional[Exception] = None
