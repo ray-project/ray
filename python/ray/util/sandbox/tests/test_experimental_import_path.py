@@ -1,0 +1,167 @@
+"""ray.experimental.sandbox, the deprecated alias of ray.util.sandbox."""
+
+import importlib
+import pickle
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+import ray.util.sandbox
+from ray._common.utils import import_attr
+from ray.util.sandbox import ExecResult, SandboxStatus
+
+OLD = "ray.experimental.sandbox"
+NEW = "ray.util.sandbox"
+
+
+def _new_module_names():
+    root = Path(ray.util.sandbox.__file__).parent
+    for path in sorted(root.rglob("*.py")):
+        parts = path.relative_to(root).with_suffix("").parts
+        if "tests" in parts:
+            continue
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        yield ".".join((NEW, *parts))
+
+
+def _run(code: str) -> None:
+    """Run code in a new interpreter, where neither path is imported yet."""
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", list(_new_module_names()))
+def test_old_path_gives_the_module_of_the_new_path(name):
+    try:
+        new = importlib.import_module(name)
+    except ImportError as e:
+        pytest.skip(f"{name} needs an optional dependency: {e}")
+    old = importlib.import_module(OLD + name[len(NEW) :])
+    assert old is new
+    assert new.__name__ == name
+    assert new.__spec__.name == name
+
+
+def test_old_path_first_warns_once_and_reloads():
+    _run(
+        """
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import ray.experimental.sandbox
+            import ray.experimental.sandbox.backend.gvisor as old_gvisor
+            from ray.experimental.sandbox import Sandbox, SandboxRuntime
+            from ray.experimental.sandbox.config import SandboxConfig
+            import ray.util.sandbox as new
+            import ray.util.sandbox.backend.gvisor as new_gvisor
+            import ray.util.sandbox.config as new_config
+
+        assert ray.experimental.sandbox is new
+        assert old_gvisor is new_gvisor
+        assert Sandbox is new.Sandbox
+        assert SandboxRuntime is new.SandboxRuntime
+        assert SandboxConfig is new_config.SandboxConfig
+
+        moved = [w for w in caught if "ray.experimental.sandbox" in str(w.message)]
+        assert len(moved) == 1, moved
+        assert issubclass(moved[0].category, DeprecationWarning)
+        assert "ray.util.sandbox" in str(moved[0].message)
+        # Attributed to the import statement, not to the import system.
+        assert moved[0].filename == "<string>", moved[0].filename
+
+        # `serve run --reload` reloads the module behind an import path.
+        from ray._common.utils import import_module_and_attr
+
+        module, _ = import_module_and_attr(
+            "ray.experimental.sandbox.config:SandboxConfig", reload_module=True
+        )
+        assert module is new_config
+        assert module.__name__ == "ray.util.sandbox.config"
+        """
+    )
+
+
+def test_new_path_does_not_warn():
+    _run(
+        """
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import ray.util.sandbox
+            import ray.util.sandbox.backend.gvisor
+
+        assert not [w for w in caught if "ray.experimental" in str(w.message)]
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "http.app:build_app",
+        "http.grpc_app:build_app",
+        "http.grpc_facade.add_servicers_to_server",
+        "backend.gvisor:GVisorSandboxBackend",
+    ],
+)
+def test_import_paths_resolve_to_the_new_objects(path):
+    try:
+        new = import_attr(f"{NEW}.{path}")
+    except ImportError as e:
+        pytest.skip(f"{path} needs an optional dependency: {e}")
+    assert import_attr(f"{OLD}.{path}") is new
+
+
+def test_pickles_load_under_either_path():
+    old = importlib.import_module(OLD)
+    result = old.ExecResult(exit_code=0, stdout="out", stderr="", duration_seconds=1.0)
+    assert pickle.loads(pickle.dumps(result)) == result
+    assert type(pickle.loads(pickle.dumps(result))) is ExecResult
+
+    # A pickle written while the classes lived under the old path. Protocol 0
+    # names classes in plain text, so the path can be swapped in place.
+    data = pickle.dumps([result, SandboxStatus.RUNNING], protocol=0)
+    assert NEW.encode() in data
+    data = data.replace(NEW.encode(), OLD.encode())
+    _run(
+        f"""
+        import pickle
+
+        result, status = pickle.loads({data!r})
+        import ray.util.sandbox as new
+
+        assert type(result) is new.ExecResult, type(result)
+        assert result.stdout == "out"
+        assert status is new.SandboxStatus.RUNNING
+        """
+    )
+
+
+def test_python_m_runs_the_new_module():
+    pytest.importorskip("grpc")
+    result = subprocess.run(
+        [sys.executable, "-m", f"{OLD}.http.grpc_facade", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--advertise-url" in result.stdout
+
+
+def test_unknown_module_under_the_old_path():
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(f"{OLD}.no_such_module")
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-v", __file__]))
