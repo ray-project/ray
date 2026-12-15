@@ -417,7 +417,8 @@ class SandboxAPISettings(BaseModel):
             "'actor'). 'actor': one detached SandboxHost actor (one Ray "
             "worker process) per sandbox. 'node': one SandboxNodeHost actor "
             "per node hosts every sandbox placed there, and each sandbox's "
-            "resources are reserved by a one-bundle placement group; creates "
+            "resources are reserved by a placement group (its own, or with "
+            "reservation_slab_cpus a share of one its host holds); creates "
             "skip a worker process start. Named sandboxes always use 'actor'."
         ),
     )

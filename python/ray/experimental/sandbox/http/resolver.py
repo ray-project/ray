@@ -38,12 +38,14 @@ NODE_HOST_PREFIX = "sandbox-node-host-"
 _NODE_HOST_MAX_CONCURRENCY = 100_000
 # How long the list of nodes that can run sandboxes is reused.
 _NODES_TTL_SECONDS = 30.0
-# How many hosts one create asks for room before it stops looking, and how
-# long a replica skips a host that answered "full". Without them a create on
-# a nearly full cluster would ask every host in turn.
-# Bounds a probe, including lookup and placement. Only a separate add
-# can start work, so a late success here can safely expire on its host.
+# Bounds one probe of a host for room, including the host's lookup and a
+# slab's placement. The host gets what is left of it and takes no share
+# afterwards (see SandboxNodeHost.admit).
 _ADMIT_TIMEOUT_SECONDS = 2.0
+# How many hosts one create asks for room before it turns to Ray for a group
+# of its own, and how long a replica skips a host that answered "full" to a
+# demand no larger. Without them a create on a nearly full cluster would ask
+# every host in turn.
 _MAX_ADMIT_PROBES = 4
 _FULL_HOST_SECONDS = 1.0
 # How long a listing waits for the node hosts to report their sandboxes.
