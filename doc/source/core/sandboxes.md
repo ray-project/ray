@@ -1071,6 +1071,10 @@ The egress filter matches IP addresses only. Keep the following gaps in mind:
 For defense in depth, turn on Ray's token authentication with `RAY_AUTH_MODE=token` on clusters that host sandboxes, so that Ray's own ports refuse callers without the cluster's token. On Kubernetes, also set `automountServiceAccountToken: false` on worker Pods that don't call the Kubernetes API.
 :::
 
+### Worker ownership and cleanup
+
+Workers normally run under the same operating system user. Ray creates `/tmp/ray/sandbox/.owners` with the sticky bit and respects the worker's umask. For workers that share a node across user IDs, provision both the sandbox directory and its `.owners` subdirectory with the intended shared permissions and sticky bit before starting workers. Ray leaves existing directory permissions unchanged.
+
 ### Enforce resource limits
 
 Provision a writable cgroup v2 subtree on each eligible worker node and set `RAY_SANDBOX_CGROUP_PATH` to its mount path. Enable the `cpu` and `memory` controllers in the subtree's `cgroup.subtree_control`, and keep processes in separate leaf cgroups. Ray requires `cgroup.kill` support and permission to write it. Grant the worker permission to create child cgroups and to move its launch helpers from the worker cgroup into them. See [Linux cgroup v2 delegation](https://docs.kernel.org/admin-guide/cgroup-v2.html#delegation) for the directory, controller, and common-ancestor permissions.

@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -2974,6 +2975,31 @@ def test_reclaim_takes_only_bundles_whose_owner_is_gone(
     # Once the owner of the first bundle is gone, it goes next.
     orphan(live)
     assert backend._reclaim_unowned_bundles() == ["ray-sandbox-00000000000a"]
+
+
+def test_owner_sweep_ignores_a_fifo_and_protects_live_locks(
+    private_bundles, monkeypatch
+):
+    locks = Path(gvisor._owner_locks_dir())
+    live = gvisor._process_owner_lock()
+    assert locks.stat().st_mode & stat.S_ISVTX
+    fifo = locks / "999999-000000000000.lock"
+    os.mkfifo(fifo)
+    dead = locks / "999999-111111111111.lock"
+    dead.touch()
+    real_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        if path == str(fifo):
+            assert flags & os.O_NONBLOCK  # Fail before a blocking open.
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    assert gvisor._owner_alive({"owner_lock": fifo.name})
+    gvisor._remove_dead_owner_locks()
+    assert fifo.is_fifo()
+    assert (locks / live).is_file()
+    assert not dead.exists()
 
 
 def test_an_owner_is_alive_while_its_process_runs(private_bundles):

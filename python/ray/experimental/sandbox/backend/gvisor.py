@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -586,7 +587,9 @@ def _process_owner_lock() -> str:
     key = (os.getpid(), locks_dir)
     with _owner_locks_mutex:
         if key not in _owner_locks:
-            os.makedirs(locks_dir, mode=0o777, exist_ok=True)
+            # Keep the node's umask. If workers share a writable directory,
+            # the sticky bit protects other workers' live locks from unlink.
+            os.makedirs(locks_dir, mode=0o1777, exist_ok=True)
             name = f"{os.getpid()}-{uuid.uuid4().hex[:12]}.lock"
             path = os.path.join(locks_dir, name)
             lock_file = open(f"{path}.tmp", "x", encoding="utf-8")
@@ -624,6 +627,18 @@ def _forget_inherited_owner_locks() -> None:
 os.register_at_fork(after_in_child=_forget_inherited_owner_locks)
 
 
+def _open_owner_lock(path: str) -> int:
+    """Open only a regular owner lock, without waiting on a FIFO."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular sandbox owner lock")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _owner_alive(owner: Any, seen: Optional[Dict[str, bool]] = None) -> bool:
     """Whether the owner that a bundle's owner file names is alive.
 
@@ -651,10 +666,7 @@ def _owner_alive(owner: Any, seen: Optional[Dict[str, bool]] = None) -> bool:
     if seen is not None and name in seen:
         return seen[name]
     try:
-        fd = os.open(
-            os.path.join(_owner_locks_dir(), name),
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-        )
+        fd = _open_owner_lock(os.path.join(_owner_locks_dir(), name))
     except FileNotFoundError:
         alive = _pid_running(int(match.group(1)))
     except OSError:
@@ -701,10 +713,7 @@ def _remove_dead_owner_locks() -> None:
             if not _OWNER_LOCK_NAME.fullmatch(name):
                 continue
             try:
-                fd = os.open(
-                    os.path.join(locks_dir, name),
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                )
+                fd = _open_owner_lock(os.path.join(locks_dir, name))
             except OSError:
                 continue
             try:
