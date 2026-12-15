@@ -333,6 +333,9 @@ class SandboxNodeHost:
         self._warm_settings = dict(warm_settings or {})
         self._set_warm_pool(warm_pool)
         self._refill()
+        if self._idle():
+            # The pools this took away may have been all the host held.
+            self._watch_idle()
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -354,14 +357,16 @@ class SandboxNodeHost:
 
     def _idle(self) -> bool:
         """True while this host holds nothing for anyone: no sandbox, no
-        reservation, no slab, and no reserve or admit waiting for a
-        placement group."""
+        reservation, no slab, no pooled sandbox, booted or booting, and no
+        reserve or admit waiting for a placement group."""
         return not (
             self._sandboxes
             or self._tickets
             or self._reserving
             or self._slabs
             or self._waiting
+            or any(self._warm.values())
+            or any(self._warm_booting.values())
         )
 
     def _watch_idle(self) -> None:
@@ -701,6 +706,9 @@ class SandboxNodeHost:
                 self._warm_failed_at[key] = time.monotonic()
         # The template's next boots, or none while it backs off.
         self._refill()
+        if self._idle():
+            # A boot for a pool that configure removed, or one that failed.
+            self._watch_idle()
 
     async def admit(
         self, sandbox_id: str, ticket: str, demand: Dict[str, float], budget: float

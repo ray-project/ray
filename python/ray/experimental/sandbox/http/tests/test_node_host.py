@@ -404,6 +404,47 @@ def test_shrinking_a_pool_shuts_its_surplus_down():
     assert asyncio.run(scenario()) == (1, 2, [1.0])
 
 
+@pytest.mark.parametrize("emptied", ["filled", "booting"])
+def test_a_host_keeps_its_pool_and_exits_an_idle_period_after_losing_it(
+    monkeypatch, emptied
+):
+    """A pool is opt-in capacity held for the next creates, so a host with
+    pooled sandboxes, booted or booting, doesn't exit. Once a facade's
+    configure takes the pool away, the host exits a whole idle period after
+    its last pooled sandbox is gone, booted or not."""
+    monkeypatch.setattr(node_host, "_IDLE_EXIT_SECONDS", 0.05)
+    ended = []
+
+    class _SlowBoot(_Sandbox):
+        async def boot(self) -> None:
+            await asyncio.sleep(0.125)
+            ended.append(asyncio.get_running_loop().time())
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        host = _pool_host(2, host_class=_SlowBoot)
+        fires, exited = _watched(host)
+        exits = []
+        host._exit = lambda: exits.append(loop.time()) or exited.set()
+        await host.configure(None, [{"spec": _SPEC, "size": 2}], {})
+        if emptied == "filled":
+            await _settled(host)
+            assert len(host._warm[_KEY]) == 2
+            await asyncio.sleep(0.15)
+        else:
+            await asyncio.sleep(0.06)
+            assert host._warm_booting[_KEY] == 2
+        held = exited.is_set()
+        await host.configure(None, [], {})
+        emptied_at = loop.time()
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        return fires, held, exits[0] - max([emptied_at, *ended])
+
+    fires, held, idle_for = asyncio.run(scenario())
+    assert len(fires) >= 2 and not any(fires[:-1]) and fires[-1] is True
+    assert not held and idle_for >= 0.05
+
+
 def test_shrinking_a_pool_during_refill_discards_surplus_boots():
     async def scenario():
         host = _pool_host(3)
