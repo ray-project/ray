@@ -83,21 +83,42 @@ def test_actor_mode_and_named_sandboxes_get_an_actor_each(monkeypatch, settings,
     assert calls == [("sb-test", {"num_cpus": 0.5}, {}, named)]
 
 
-def test_only_explicit_unnamed_node_creates_use_shared_admission(monkeypatch):
-    settings = SandboxAPISettings(host_mode="node", reservation_slab_cpus=4)
+@pytest.mark.parametrize(
+    "slab_cpus, options, shares",
+    [
+        (4, {"num_cpus": 0.25}, True),
+        # Slabs hold CPUs only: any other request reserves on its own ...
+        (4, {"num_cpus": 0.25, "memory": 1 << 30}, False),
+        (4, {"num_cpus": 0.25, "resources": {"gvisor": 1}}, False),
+        # ... and without slabs, every request does.
+        (0, {"num_cpus": 0.25}, False),
+    ],
+)
+def test_only_cpu_only_creates_share_slabs(monkeypatch, slab_cpus, options, shares):
+    settings = SandboxAPISettings(host_mode="node", reservation_slab_cpus=slab_cpus)
     resolver = RayActorHandleResolver(settings)
-    calls = []
+    admitted = []
+
+    class _OwnGroup(Exception):
+        """The create went on to reserve a placement group of its own."""
 
     async def admit(demand, ctor):
-        calls.append((demand, ctor))
+        admitted.append(demand)
         return "hosted"
 
+    async def select_node(bundle):
+        raise _OwnGroup(bundle)
+
     monkeypatch.setattr(resolver, "_admit", admit)
-    result = asyncio.run(
-        resolver.acreate("sb", {"num_cpus": 0.25}, {}, get_if_exists=False)
-    )
-    assert result == "hosted"
-    assert calls == [({"CPU": 0.25}, {})]
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    create = resolver.acreate("sb", options, {}, get_if_exists=False)
+    if shares:
+        assert asyncio.run(create) == "hosted"
+        assert admitted == [{"CPU": 0.25}]
+    else:
+        with pytest.raises(_OwnGroup):
+            asyncio.run(create)
+        assert admitted == []
 
 
 class _Sandbox:
