@@ -103,6 +103,11 @@ def _close_runtimes():
         _OPEN_RUNTIMES.pop().close()
 
 
+def _profile(size):
+    """A profile with the name a store needs."""
+    return {"image": "img", "name": "img", "size": size}
+
+
 def _pooled_runtime(profiles, store, host="host-a"):
     runtime = SandboxRuntime()
     runtime._image_manager = _FakeImageManager()
@@ -124,7 +129,7 @@ def _wait_until(predicate, timeout_seconds=5.0):
 
 def test_a_pool_publishes_its_sandboxes_ready_then_claimed_then_gone():
     store = _MemoryStore()
-    runtime = _pooled_runtime([{"image": "img", "size": 2}], store)
+    runtime = _pooled_runtime([_profile(2)], store)
     assert _wait_until(
         lambda: [s[2] for s in store.states("host-a")] == ["ready", "ready"]
     )
@@ -154,11 +159,16 @@ def test_a_pool_publishes_its_sandboxes_ready_then_claimed_then_gone():
     assert "host-a" not in store.hosts
 
 
-def test_profiles_that_boot_the_same_image_need_names():
+def test_a_published_profile_needs_a_name_of_its_own():
+    """A store lists sandboxes by profile name on every host. The image is no
+    default for it: hosts may spell one image differently, and profiles with
+    different CPU or memory share an image."""
     store = _MemoryStore()
     profiles = [{"image": "img", "size": 1}, {"image": "img", "cpu": 1.0, "size": 1}]
-    with pytest.raises(ValueError, match="'name' each"):
+    with pytest.raises(ValueError, match="it needs a 'name'"):
         _pooled_runtime(profiles, store)
+    with pytest.raises(ValueError, match="'name' of its own"):
+        _pooled_runtime([{**profile, "name": "img"} for profile in profiles], store)
     # Names only go to a store. A pool that publishes nowhere needs none.
     _pooled_runtime(profiles, None).close()
     runtime = _pooled_runtime(
@@ -177,7 +187,7 @@ def test_a_pool_publishes_every_heartbeat(monkeypatch):
         "ray.experimental.sandbox.runtime._PUBLISH_HEARTBEAT_SECONDS", 0.2
     )
     store = _MemoryStore()
-    runtime = _pooled_runtime([{"image": "img", "size": 1}], store)
+    runtime = _pooled_runtime([_profile(1)], store)
     assert _wait_until(lambda: len(store.states("host-a")) == 1)
     published = store.publishes
     # Nothing changes, and the host publishes anyway, pushing its expiry on.
@@ -203,7 +213,7 @@ def test_a_failing_store_doesnt_stop_the_pool(monkeypatch):
             raise ConnectionError("store unreachable")
 
     store = _DownStore()
-    runtime = _pooled_runtime([{"image": "img", "size": 2}], store)
+    runtime = _pooled_runtime([_profile(2)], store)
     first = runtime.create(image="img", timeout_seconds=5)
     runtime.delete(first)
     assert runtime.wait_for_warm_pool(timeout_seconds=10)
@@ -216,18 +226,18 @@ def test_a_failing_store_doesnt_stop_the_pool(monkeypatch):
 
 def test_each_publishing_pool_in_a_process_needs_its_own_host():
     store = _MemoryStore()
-    runtime = _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+    runtime = _pooled_runtime([_profile(1)], store, host="shared")
     with pytest.raises(ValueError, match="warm_pool_host of its own"):
-        _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+        _pooled_runtime([_profile(1)], store, host="shared")
     runtime.close()
     # Once the first pool closes, the name is free.
-    _pooled_runtime([{"image": "img", "size": 1}], store, host="shared").close()
+    _pooled_runtime([_profile(1)], store, host="shared").close()
 
 
 def test_pools_that_publish_to_different_stores_may_share_a_host_name():
     first, second = _MemoryStore(), _MemoryStore()
-    one = _pooled_runtime([{"image": "img", "size": 1}], first, host="shared")
-    two = _pooled_runtime([{"image": "img", "size": 1}], second, host="shared")
+    one = _pooled_runtime([_profile(1)], first, host="shared")
+    two = _pooled_runtime([_profile(1)], second, host="shared")
     assert _wait_until(lambda: first.ready("img") and second.ready("img"))
     one.close()
     two.close()
@@ -251,11 +261,11 @@ def test_a_pool_that_fails_to_start_frees_its_host(monkeypatch):
     with monkeypatch.context() as failing:
         failing.setattr(_WarmPool, "refill_all", broken)
         with pytest.raises(RuntimeError, match="no executor"):
-            _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+            _pooled_runtime([_profile(1)], store, host="shared")
     assert _wait_until(
         lambda: (store, "shared") not in runtime_module._PUBLISHING_HOSTS
     )
-    _pooled_runtime([{"image": "img", "size": 1}], store, host="shared").close()
+    _pooled_runtime([_profile(1)], store, host="shared").close()
 
 
 def test_an_actor_without_a_name_needs_a_host_to_publish(monkeypatch):
@@ -323,17 +333,17 @@ def test_a_closed_pool_keeps_its_host_until_its_last_publish_is_done(monkeypatch
             super().publish(host, entries)
 
     store = _SlowStore()
-    runtime = _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+    runtime = _pooled_runtime([_profile(1)], store, host="shared")
     store.slow = True
     runtime.close()  # Gives up waiting for the last publish.
     with pytest.raises(ValueError, match="still sending its last publish"):
-        _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+        _pooled_runtime([_profile(1)], store, host="shared")
     store.slow = False
     release.set()
     assert _wait_until(
         lambda: (store, "shared") not in runtime_module._PUBLISHING_HOSTS
     )
-    new = _pooled_runtime([{"image": "img", "size": 1}], store, host="shared")
+    new = _pooled_runtime([_profile(1)], store, host="shared")
     assert _wait_until(lambda: len(store.ready("img")) == 1)
     (entry,) = store.ready("img")
     assert entry.sandbox_id in new._warm._held
@@ -345,8 +355,8 @@ def test_a_caller_that_names_listed_sandboxes_gets_exactly_those():
     record never sends a host more creates than it has sandboxes ready."""
     store = _MemoryStore()
     runtimes = {
-        "host-a": _pooled_runtime([{"image": "img", "size": 3}], store, host="host-a"),
-        "host-b": _pooled_runtime([{"image": "img", "size": 1}], store, host="host-b"),
+        "host-a": _pooled_runtime([_profile(3)], store, host="host-a"),
+        "host-b": _pooled_runtime([_profile(1)], store, host="host-b"),
     }
     assert _wait_until(lambda: len(store.ready("img")) == 4)
     entries = sorted(store.ready("img"), key=lambda e: e.slot, reverse=True)
@@ -420,7 +430,7 @@ def test_a_database_can_hold_the_pool(tmp_path):
     """Every sandbox a pool holds is a row, ready or claimed, and goes away
     when the pool deletes it or closes."""
     store = _SqliteStore(str(tmp_path / "pool.db"))
-    runtime = _pooled_runtime([{"image": "img", "size": 3}], store)
+    runtime = _pooled_runtime([_profile(3)], store)
     assert _wait_until(lambda: store.rows() == [(i, "ready") for i in range(3)])
     taken = runtime.create(image="img", timeout_seconds=5)
     assert _wait_until(lambda: sorted(s for _, s in store.rows()).count("claimed") == 1)

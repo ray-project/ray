@@ -200,8 +200,9 @@ class _WarmPool:
         self._dirty = False
         # Boot key -> the SandboxConfig its slots boot with.
         self._profiles: Dict[tuple, SandboxConfig] = {}
-        # Boot key -> the profile's name, which a store records.
-        self._names: Dict[tuple, str] = {}
+        # Boot key -> the profile's name, which a store records. Only a pool
+        # with a store needs them.
+        self._names: Dict[tuple, Optional[str]] = {}
         self._slots: Dict[tuple, List[_Slot]] = {}
         # Boot key -> its ready slots, in the order they became ready.
         self._ready: Dict[tuple, collections.deque] = {}
@@ -243,15 +244,23 @@ class _WarmPool:
                     "boots the same sandboxes (only env and timeout_seconds "
                     "differ)."
                 )
-            name = name or cfg.image
-            # A store keeps sandboxes by profile name. Without a store the
-            # names go nowhere, and profiles of one image may share one.
-            if store is not None and name in self._names.values():
-                raise ValueError(
-                    f"Invalid warm_pool profile {profile!r}: an earlier profile "
-                    f"is named {name!r}. Give profiles that boot the same image "
-                    "a 'name' each."
-                )
+            # A store lists sandboxes by profile name, on every host that
+            # publishes to it. Without a store the names go nowhere.
+            if store is not None:
+                if not name or not isinstance(name, str):
+                    raise ValueError(
+                        f"Invalid warm_pool profile {profile!r}: with a "
+                        "warm_pool_store it needs a 'name', which callers ask "
+                        "the store for. The image can't stand in for one: "
+                        "other hosts may spell it differently, or boot it "
+                        "with another cpu or memory."
+                    )
+                if name in self._names.values():
+                    raise ValueError(
+                        f"Invalid warm_pool profile {profile!r}: an earlier "
+                        f"profile is named {name!r}. Give each profile a 'name' "
+                        "of its own."
+                    )
             self._profiles[key] = cfg
             self._names[key] = name
             self._slots[key] = [_Slot(key, index) for index in range(size)]
@@ -670,8 +679,10 @@ class SandboxRuntime:
             runtime boots a new one when a sandbox it handed out is deleted,
             not when it's handed out.
 
-            A profile may also have a ``"name"``, which ``warm_pool_store``
-            records; it defaults to the profile's image.
+            With a ``warm_pool_store``, every profile also needs a
+            ``"name"``, which callers ask the store for. Give one name to
+            the profiles that boot the same sandboxes, on whichever host,
+            and to no others.
         warm_pool_store: Where to publish the warm pool's sandboxes, ready
             and in use, so that callers on other actors can find a runtime
             with ready ones and send their creates there. See
