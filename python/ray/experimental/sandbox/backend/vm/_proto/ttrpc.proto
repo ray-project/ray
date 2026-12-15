@@ -1,0 +1,31 @@
+// The ttRPC envelope (github.com/containerd/ttrpc, request.proto), and the
+// google.rpc.Status a response carries. Field numbers are verbatim.
+
+syntax = "proto3";
+
+package ray_sandbox_kata.ttrpc;
+
+message KeyValue {
+  string key = 1;
+  string value = 2;
+}
+
+message Request {
+  string service = 1;
+  string method = 2;
+  bytes payload = 3;
+  int64 timeout_nano = 4;
+  repeated KeyValue metadata = 5;
+}
+
+// google.rpc.Status, without its details (repeated Any = 3), which nothing
+// here reads.
+message Status {
+  int32 code = 1;
+  string message = 2;
+}
+
+message Response {
+  Status status = 1;
+  bytes payload = 2;
+}
