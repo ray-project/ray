@@ -1,7 +1,11 @@
 import asyncio
+import concurrent.futures
+import functools
 import importlib
 import inspect
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,11 +14,18 @@ from ray.experimental.sandbox.http import node_host, resolver as resolver_module
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
+    _HOSTED_ID,
     NODE_HOST_PREFIX,
+    HostedSandboxHandle,
     RayActorHandleResolver,
     _hosted_sandbox_id,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+from ray.experimental.sandbox.http.tests.conftest import (
+    FakeActor,
+    FakeSandboxRuntime,
+    _sandbox_test_enabled,
+)
 
 
 class _Sandbox:
@@ -175,15 +186,15 @@ def _slab_host(monkeypatch, free, slab=4.0):
         host.asked.append(1)
         return {"CPU": free - sum(host.reserved)} if free else {"memory": 1e9}
 
-    async def reserve(shape):
+    async def reserve(shape, timeout):
         host.reserved.append(shape["CPU"])
-        return f"pg-{len(host.reserved)}"
+        return f"pg-{len(host.reserved)}", None
 
     async def remove_group(reservation, what):
         pass
 
     monkeypatch.setattr(host, "_node_free", node_free)
-    monkeypatch.setattr(host, "_reserve_slab", reserve)
+    monkeypatch.setattr(host, "_reserve_here", reserve)
     monkeypatch.setattr(host, "_remove_group", remove_group)
     return host
 
@@ -271,12 +282,12 @@ def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
         pending = asyncio.Event()
         release = asyncio.Event()
 
-        async def reserve(shape):
+        async def reserve(shape, timeout):
             pending.set()
             await release.wait()
-            return "pg"
+            return "pg", None
 
-        monkeypatch.setattr(host, "_reserve_slab", reserve)
+        monkeypatch.setattr(host, "_reserve_here", reserve)
         task = asyncio.create_task(host.admit("sb", "token", {"CPU": 0.5}, 5))
         await asyncio.wait_for(pending.wait(), timeout=2)
         assert not task.done() and not host._sandboxes
@@ -288,8 +299,8 @@ def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
         assert host._slabs[0].used == {"CPU": 0.5}
         await host.abort("sb", "token")
         assert host._slabs[0].used == {"CPU": 0.0}
-        with pytest.raises(asyncio.TimeoutError):
-            await host.add("sb", {}, {}, "token")
+        late = await host.add("sb", {}, {}, "token")
+        assert late["error_code"] == "reservation_expired"
 
     asyncio.run(scenario())
 
@@ -305,12 +316,12 @@ def test_an_admit_whose_caller_gave_up_takes_no_share(monkeypatch, gave_up):
         placing = asyncio.Event()
         placed = asyncio.Event()
 
-        async def reserve(shape):
+        async def reserve(shape, timeout):
             placing.set()
             await placed.wait()
-            return "pg"
+            return "pg", None
 
-        monkeypatch.setattr(host, "_reserve_slab", reserve)
+        monkeypatch.setattr(host, "_reserve_here", reserve)
         budget = 0.01 if gave_up == "budget" else 60
         task = asyncio.create_task(host.admit("sb", "ticket", {"CPU": 0.5}, budget))
         await asyncio.wait_for(placing.wait(), timeout=2)
@@ -354,11 +365,11 @@ def test_busy_cluster_never_admits_without_a_reservation(monkeypatch):
         host = _slab_host(monkeypatch, free=8.0)
         attempts = []
 
-        async def unavailable(shape):
+        async def unavailable(shape, timeout):
             attempts.append(shape)
-            return None
+            return None, "timeout"
 
-        monkeypatch.setattr(host, "_reserve_slab", unavailable)
+        monkeypatch.setattr(host, "_reserve_here", unavailable)
         for i in range(3):
             result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5}, 5)
             assert result["error_code"] == "full"
@@ -401,10 +412,10 @@ def test_failed_growths_in_a_row_are_retried_ever_less_often(monkeypatch):
         loop = asyncio.get_running_loop()
         placed = []
 
-        async def reserve(shape):
-            return placed.pop() if placed else None
+        async def reserve(shape, timeout):
+            return (placed.pop(), None) if placed else (None, "timeout")
 
-        monkeypatch.setattr(host, "_reserve_slab", reserve)
+        monkeypatch.setattr(host, "_reserve_here", reserve)
         waits = []
         for i in range(5):
             result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5}, 5)
@@ -421,19 +432,6 @@ def test_failed_growths_in_a_row_are_retried_ever_less_often(monkeypatch):
     assert asyncio.run(scenario()) == [1, 2, 4, 8, 8, 1]
 
 
-class _Group:
-    """A placement group handle whose placement the test decides."""
-
-    def __init__(self, node):
-        self.node = node
-
-    def ready(self):
-        placed = asyncio.get_running_loop().create_future()
-        if self.node is not None:
-            placed.set_result(self)
-        return placed
-
-
 @pytest.mark.parametrize(
     "placed_on, kept", [("node", True), ("another", False), (None, False)]
 )
@@ -442,37 +440,27 @@ def test_a_slab_ray_places_elsewhere_or_not_in_time_is_removed(
 ):
     """The host's node is only a slab's preferred one. A group Ray put on
     another node, or didn't place in time, is removed, not shared out."""
-    # ``ray.util.placement_group`` itself names the function.
-    pg_module = importlib.import_module("ray.util.placement_group")
     monkeypatch.setattr(node_host, "_SLAB_PLACEMENT_SECONDS", 0.05)
+    group = _Group(placed_on)
+    removed = _placements(monkeypatch, group)
     requests = []
-
-    def placement_group(bundles, strategy, _soft_target_node_id):
-        requests.append((bundles, strategy, _soft_target_node_id))
-        return _Group(placed_on)
-
-    monkeypatch.setattr(pg_module, "placement_group", placement_group)
     monkeypatch.setattr(
-        pg_module,
-        "placement_group_table",
-        lambda group: {"bundles_to_node_id": {0: group.node}},
+        importlib.import_module("ray.util.placement_group"),
+        "placement_group",
+        lambda *args, **kwargs: requests.append((args, kwargs)) or group,
     )
 
     async def scenario():
         host = _host()
-        removed = []
+        return await host._grow_one({"CPU": 4.0}), host._slabs
 
-        async def remove_group(reservation, what):
-            removed.append(reservation)
-
-        host._remove_group = remove_group
-        group = await host._reserve_slab({"CPU": 4.0})
-        return group, removed
-
-    group, removed = asyncio.run(scenario())
-    assert requests == [([{"CPU": 4.0}], "STRICT_PACK", "node")]
-    assert (group is not None) == kept
-    assert [g.node for g in removed] == ([] if kept else [placed_on])
+    slab, slabs = asyncio.run(scenario())
+    assert requests == [
+        (([{"CPU": 4.0}],), {"strategy": "STRICT_PACK", "_soft_target_node_id": "node"})
+    ]
+    assert (slab is not None) == kept
+    assert slabs == ([slab] if kept else [])
+    assert removed == ([] if kept else [group])
 
 
 def test_slabs_on_real_placement_groups(monkeypatch):
@@ -553,26 +541,96 @@ def _node_resolver(monkeypatch, nodes, **settings):
     return resolver
 
 
-def test_unknown_prefix_polls_reuse_a_miss(monkeypatch):
-    import ray
-
+def test_unknown_prefix_lookups_list_the_nodes_at_most_once_a_second(monkeypatch):
+    """Each lookup of an id whose node the last listing lacks lists the
+    nodes again, but listings start at most once a second."""
     nodes = ["a" * 56]
     resolver = _node_resolver(monkeypatch, nodes)
-    listings = []
-    real_nodes = ray.nodes
-
-    def counted():
-        listings.append(True)
-        return real_nodes()
-
-    monkeypatch.setattr(ray, "nodes", counted)
+    slept = []
+    monkeypatch.setattr(
+        resolver_module,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=slept.append),
+    )
     prefix = "b" * 10
     assert resolver._nodes_for_prefix(prefix) == ()
-    assert resolver._nodes_for_prefix(prefix) == ()
-    assert len(listings) == 1
     nodes.append("b" * 56)
-    resolver._cpu_nodes(refresh=True)
     assert resolver._nodes_for_prefix(prefix) == (nodes[1],)
+    assert slept[0] == 0.0 and slept[1] > 0.5
+
+
+def test_a_lookup_waits_for_a_listing_that_started_after_it(monkeypatch):
+    """Two replicas while the cluster grows: replica A put a sandbox on a node
+    that joined after replica B last listed the nodes. A lookup of it on B,
+    while B lists the nodes for another lookup, waits for that listing and
+    lists again, since the first started before the node joined: it finds
+    the sandbox rather than answer that it doesn't exist."""
+    import ray
+
+    old, new = "a" * 56, "b" * 56
+    nodes = [old]
+    resolver = _node_resolver(monkeypatch, nodes)
+    monkeypatch.setattr(resolver_module, "_MIN_LISTING_SECONDS", 0.0)
+    resolver._cpu_nodes(refresh=True)
+    listing, release = threading.Event(), threading.Event()
+    listed = []
+
+    def slow_nodes():
+        snapshot = list(nodes)
+        listed.append(snapshot)
+        if len(listed) == 1:
+            listing.set()
+            release.wait(5)
+        return [
+            {"NodeID": n, "Alive": True, "Resources": {"CPU": 8.0}} for n in snapshot
+        ]
+
+    monkeypatch.setattr(ray, "nodes", slow_nodes)
+    monkeypatch.setattr(
+        ray, "get_actor", lambda name, namespace=None: SimpleNamespace(name=name)
+    )
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        other = pool.submit(resolver.get, _hosted_sandbox_id("c" * 56))
+        assert listing.wait(5)
+        nodes.append(new)
+        sandbox_id = _hosted_sandbox_id(new)
+        lookup = pool.submit(resolver.get, sandbox_id)
+        release.set()
+        handle = lookup.result(5)
+        assert other.result(5) is None
+    assert handle.host_name == NODE_HOST_PREFIX + new
+    assert listed[0] == [old] and listed[-1] == [old, new]
+
+
+def test_a_host_this_replica_starts_resolves_its_ids_from_memory(monkeypatch):
+    """The node a probe picked may have joined after the last listing; ids
+    on it resolve without listing the nodes once its host is known."""
+    import ray
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [])
+    host = SimpleNamespace(configure=SimpleNamespace(remote=lambda *config: None))
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(remote=lambda *ctor: host)
+    )
+
+    def unexpected():
+        raise AssertionError("listed the nodes")
+
+    monkeypatch.setattr(ray, "nodes", unexpected)
+    resolver._node_host(node)
+    handle = resolver.cached(_hosted_sandbox_id(node))
+    assert handle.host is host
+
+
+def test_hosted_ids_have_65_random_bits_in_the_sdks_id_shape():
+    """Every id on a node shares the node's prefix, so the random rest is
+    what keeps one client from guessing another's sandbox: 11 base62
+    characters, which the client SDK accepts in a sandbox id."""
+    ids = {_hosted_sandbox_id("a" * 56) for _ in range(200)}
+    assert len(ids) == 200
+    assert all(_HOSTED_ID.fullmatch(each) and len(each) == 25 for each in ids)
+    assert any(set(each[14:]) - set("0123456789abcdef") for each in ids)
 
 
 def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
@@ -588,6 +646,45 @@ def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
     assert resolver.cached(_hosted_sandbox_id(nodes[1])) is None
     assert resolver._nodes_for_prefix("bbbbbbbbbb") == tuple(nodes[1:])
     assert resolver._nodes_for_prefix("aaaaaaaaaa") == (nodes[0],)
+
+
+def test_lookups_of_ids_nobody_created_are_not_cached(monkeypatch):
+    """Any well-formed id on a known node resolves, and junk ids must not
+    push the handles of real sandboxes out of the cache."""
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+    resolver._cpu_nodes(refresh=True)
+    resolver._node_hosts[node] = ("host-a", object())
+    assert resolver.cached(_hosted_sandbox_id(node)).host_name == "host-a"
+    assert resolver.get(_hosted_sandbox_id(node)).host_name == "host-a"
+    assert not resolver._handles
+
+
+def test_kill_removes_a_hosted_sandbox_from_the_hosts_live_actor(monkeypatch):
+    """A host that exited and started again under its name is a new actor.
+    A kill through a handle made before that reaches the new one, as every
+    other call on the sandbox does."""
+    import ray
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+    removed = []
+
+    def host(actor_id):
+        return SimpleNamespace(
+            _actor_id=actor_id,
+            remove=SimpleNamespace(
+                remote=lambda sandbox_id: removed.append((actor_id, sandbox_id))
+            ),
+        )
+
+    old, new = host("old"), host("new")
+    resolver._node_hosts[node] = (NODE_HOST_PREFIX + node, old)
+    monkeypatch.setattr(ray, "get_actor", lambda name, namespace=None: new)
+    sandbox_id = _hosted_sandbox_id(node)
+    resolver.kill(HostedSandboxHandle(old, NODE_HOST_PREFIX + node, sandbox_id))
+    assert removed == [("new", sandbox_id)]
+    assert resolver._node_hosts[node][1] is new
 
 
 def test_a_sandbox_on_a_node_that_shares_its_id_prefix_is_still_found(monkeypatch):
@@ -759,7 +856,7 @@ def _slab_cluster(monkeypatch, room, **settings):
             _FakeHost(
                 node,
                 admit=lambda *a, _answer=answer: _answer,
-                reserve=lambda *a: True,
+                reserve=lambda *a: {"ok": True},
                 add=lambda *a: {"ok": True},
             )
         )
@@ -890,14 +987,12 @@ def test_list_names_skips_a_failing_host(monkeypatch):
 
 
 def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
-    from ray.experimental.sandbox.http import node_host
-
     async def scenario():
         host = _host()
         released = asyncio.Event()
 
         async def reserve(shape, timeout):
-            return "pg"
+            return "pg", None
 
         async def remove(group, what):
             assert group == "pg"
@@ -906,53 +1001,353 @@ def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
         monkeypatch.setattr(host, "_reserve_here", reserve)
         monkeypatch.setattr(host, "_remove_group", remove)
         monkeypatch.setattr(node_host, "_CLAIM_SECONDS", 0.01)
-        assert await host.reserve("sb", "a", {"CPU": 1}, 1)
+        assert await host.reserve("sb", "a", {"CPU": 1}, 1) == {"ok": True}
         with pytest.raises(ValueError, match="different reservation"):
             await host.reserve("sb", "b", {"CPU": 1}, 1)
         await asyncio.wait_for(released.wait(), timeout=2)
-        with pytest.raises(asyncio.TimeoutError):
-            await host.add("sb", {}, {}, "a")
+        late = await host.add("sb", {}, {}, "a")
+        assert late["error_code"] == "reservation_expired"
         assert not host._sandboxes and not host._reservations and not host._tickets
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("registered", [False, True])
-def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
+class _Group:
+    """A placement group that Ray places on ``node`` after ``delay`` seconds,
+    or never if ``node`` is None."""
+
+    def __init__(self, node, delay=0.0):
+        self.node = node
+        self.delay = delay
+
+    async def ready(self):
+        if self.node is None:
+            await asyncio.Event().wait()
+        await asyncio.sleep(self.delay)
+        return self
+
+
+def _placements(monkeypatch, *groups):
+    """Ray creates ``groups`` in turn; returns the list of removed groups."""
+    # ray.util names the function of the same name over this module.
+    placement = importlib.import_module("ray.util.placement_group")
+    created = list(groups)
+    removed = []
+    monkeypatch.setattr(
+        placement, "placement_group", lambda *args, **kwargs: created.pop(0)
+    )
+    monkeypatch.setattr(
+        placement,
+        "placement_group_table",
+        lambda group: {"bundles_to_node_id": {0: group.node}},
+    )
+    monkeypatch.setattr(placement, "remove_placement_group", removed.append)
+    return removed
+
+
+def test_reserve_tells_a_misplaced_reservation_from_a_timed_out_one(monkeypatch):
+    """Ray puts a group that doesn't fit on the host's node on another node,
+    which had room, or leaves it pending; either is removed. A placement
+    that takes a fraction of a second is waited for."""
+    here, elsewhere, pending = _Group("node", delay=0.2), _Group("other"), _Group(None)
+    removed = _placements(monkeypatch, here, elsewhere, pending)
+
     async def scenario():
         host = _host()
-        node = "a" * 56
-        resolver = _node_resolver(monkeypatch, [node], scheduling_grace_seconds=0.2)
-        started = asyncio.Event()
-        aborted = asyncio.Event()
-        args = []
+        host._node_id = "node"
+        replies = [
+            await host.reserve(f"sb-{i}", "ticket", {"CPU": 1}, 0.5) for i in range(3)
+        ]
+        return replies, dict(host._reservations)
 
-        async def add(*request):
-            args.extend(request)
-            if registered:
-                await host.add(*request)
-            started.set()
-            await asyncio.Event().wait()
+    replies, reservations = asyncio.run(scenario())
+    assert [reply.get("error_code") for reply in replies] == [
+        None,
+        "misplaced",
+        "timeout",
+    ]
+    assert reservations == {"sb-0": here}
+    assert removed == [elsewhere, pending]
 
-        async def abort(name, ticket):
-            await host.abort(name, ticket)
-            aborted.set()
+
+def test_a_reservation_placed_on_another_node_probes_again(monkeypatch):
+    """The probe's node is no reservation: when Ray puts the group elsewhere,
+    the create probes again rather than report that no node has room."""
+    nodes = ["a" * 56, "b" * 56]
+    resolver = _node_resolver(monkeypatch, nodes)
+    probed = []
+
+    async def select_node(bundle):
+        probed.append(nodes[len(probed)])
+        return probed[-1]
+
+    def node_host(node_id):
+        async def reserve(name, ticket, bundle, timeout):
+            if node_id == nodes[0]:
+                return {"error_code": "misplaced", "message": "elsewhere"}
+            return {"ok": True}
+
+        async def add(*args):
+            return {"ok": True}
 
         actor = SimpleNamespace(
-            reserve=SimpleNamespace(remote=host.reserve),
-            add=SimpleNamespace(remote=add),
-            abort=SimpleNamespace(remote=lambda *a: asyncio.create_task(abort(*a))),
+            reserve=SimpleNamespace(remote=reserve), add=SimpleNamespace(remote=add)
         )
-        monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
-        with pytest.raises(asyncio.TimeoutError):
-            await resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
-        assert started.is_set()
-        await asyncio.wait_for(aborted.wait(), timeout=2)
-        with pytest.raises(asyncio.TimeoutError):
-            await host.add(*args)
-        assert not host._sandboxes and not host._tickets and not resolver._handles
+        return f"host-{node_id}", actor
 
-    asyncio.run(scenario())
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    monkeypatch.setattr(resolver, "_node_host", node_host)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert probed == nodes
+    assert handle.host_name == f"host-{nodes[1]}"
+    assert handle.sandbox_id.startswith(f"sb-{nodes[1][:10]}")
+
+
+def test_a_host_ray_cannot_schedule_is_dropped_and_another_node_probed(monkeypatch):
+    """A host pinned to a node that has died can never be scheduled. The
+    create forgets it and probes again, which finds a live node."""
+    from ray.exceptions import ActorUnschedulableError
+
+    nodes = ["a" * 56, "b" * 56]
+    resolver = _node_resolver(monkeypatch, nodes)
+    probed = iter(nodes)
+
+    async def select_node(bundle):
+        return next(probed)
+
+    async def unschedulable(*args):
+        raise ActorUnschedulableError("its node has died")
+
+    async def ok(*args):
+        return {"ok": True}
+
+    configure = SimpleNamespace(remote=lambda *config: None)
+    hosts = {
+        nodes[0]: SimpleNamespace(
+            reserve=SimpleNamespace(remote=unschedulable), configure=configure
+        ),
+        nodes[1]: SimpleNamespace(
+            reserve=SimpleNamespace(remote=ok),
+            add=SimpleNamespace(remote=ok),
+            configure=configure,
+        ),
+    }
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(
+            remote=lambda *ctor: hosts[options["scheduling_strategy"].node_id]
+        )
+    )
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert handle.host is hosts[nodes[1]]
+    assert list(resolver._node_hosts) == [nodes[1]]
+
+
+def _watched(host):
+    """Record whether ``host`` was idle each time its idle timer fired, and
+    set the returned event, rather than kill an actor, when it exits."""
+    fires = []
+    exited = asyncio.Event()
+    exit_if_idle = host._exit_if_idle
+
+    def fire():
+        fires.append(host._idle())
+        exit_if_idle()
+
+    host._exit_if_idle = fire
+    host._exit = exited.set
+    return fires, exited
+
+
+def test_a_host_exits_after_holding_nothing_for_the_idle_period(monkeypatch):
+    """A host keeps its node busy for the autoscaler, so it exits once it has
+    held nothing for a while: not while a reserve waits for its placement
+    group, nor between that reserve and its add, and only a whole idle
+    period after it let its last sandbox go. Then it takes no reservation."""
+    monkeypatch.setattr(node_host, "_IDLE_EXIT_SECONDS", 0.05)
+    _placements(monkeypatch, _Group("node", delay=0.2))
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        host = _host()
+        host._node_id = "node"
+        host._remove_group = lambda *args: asyncio.sleep(0)
+        fires, exited = _watched(host)
+        reserved = await host.reserve("sb-1", "ticket", {"CPU": 1}, 1.0)
+        while len(fires) < 6:
+            await asyncio.sleep(0.01)
+        held = exited.is_set()
+        await host.abort("sb-1", "ticket")
+        released = loop.time()
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        idle_for = loop.time() - released
+        late = await host.reserve("sb-2", "ticket", {}, 1.0)
+        return reserved, fires, held, idle_for, late
+
+    reserved, fires, held, idle_for, late = asyncio.run(scenario())
+    assert reserved == {"ok": True}
+    # While the group was placed, and once the reservation was held.
+    assert fires[:6] == [False] * 6
+    assert fires[-1] is True and not held
+    assert idle_for >= 0.05
+    assert late["error_code"] == "exiting"
+
+
+@pytest.mark.parametrize("how", ["exiting", "died"])
+def test_a_create_that_races_a_host_exit_goes_to_the_next_host(monkeypatch, how):
+    """A create that reaches a host as it exits is placed on the host started
+    after it, not failed: the exiting host refuses the reservation, or the
+    call fails because the host is already gone."""
+    from ray.exceptions import ActorDiedError
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+
+    async def select_node(bundle):
+        return node
+
+    async def gone(*args):
+        if how == "died":
+            raise ActorDiedError()
+        return {"error_code": "exiting", "message": "the node host is exiting"}
+
+    async def ok(*args):
+        return {"ok": True}
+
+    configure = SimpleNamespace(remote=lambda *config: None)
+    hosts = [
+        SimpleNamespace(reserve=SimpleNamespace(remote=gone), configure=configure),
+        SimpleNamespace(
+            reserve=SimpleNamespace(remote=ok),
+            add=SimpleNamespace(remote=ok),
+            configure=configure,
+        ),
+    ]
+    started = iter(hosts)
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(remote=lambda *ctor: next(started))
+    )
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert handle.host is hosts[1]
+    assert resolver._node_hosts[node][1] is hosts[1]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_create_cancelled_while_registering_cancels_only_its_ticket(
+    monkeypatch, registered
+):
+    """A create that its deadline or its caller cancels while the host
+    registers the sandbox aborts its reservation. The host's calls run on,
+    as an actor's do: a registration that had landed is shut down, one that
+    lands after the abort is refused, and another sandbox's reservation is
+    kept."""
+    node = "a" * 56
+
+    async def scenario():
+        host = _host()
+        actor = FakeActor(host, asyncio.get_running_loop())
+        resolver = _node_resolver(monkeypatch, [node])
+        monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
+        assert await host.reserve("sb-other", "other", {}, 1.0) == {"ok": True}
+        reached, aborted, go, done = (asyncio.Event() for _ in range(4))
+        add, abort = host.add, host.abort
+        late = []
+
+        async def held_add(*request):
+            if registered:
+                await add(*request)
+            reached.set()
+            await go.wait()
+            if not registered:
+                late.append(await add(*request))
+            done.set()
+
+        async def recorded_abort(*request):
+            await abort(*request)
+            aborted.set()
+
+        host.add, host.abort = held_add, recorded_abort
+        create = asyncio.ensure_future(
+            resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
+        )
+        await reached.wait()
+        sandboxes = dict(host._sandboxes)
+        create.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await create
+        await asyncio.wait_for(aborted.wait(), timeout=5)
+        go.set()
+        await asyncio.wait_for(done.wait(), timeout=5)
+        return host, sandboxes, late, resolver
+
+    host, sandboxes, late, resolver = asyncio.run(scenario())
+    if registered:
+        (sandbox,) = sandboxes.values()
+        assert sandbox.shut_down
+        assert late == []
+    else:
+        assert sandboxes == {}
+        assert [reply["error_code"] for reply in late] == ["reservation_expired"]
+    assert not host._sandboxes and not resolver._handles
+    assert list(host._tickets) == ["sb-other"]
+
+
+@pytest.mark.skipif(
+    not _sandbox_test_enabled(),
+    reason="Starts a Ray cluster; runs when TEST_SANDBOX=1",
+)
+def test_a_hosted_sandboxs_reservation_goes_with_it_and_with_its_host():
+    """On a real cluster, the placement group that reserves a hosted
+    sandbox's resources is removed when the sandbox is, while its host
+    lives on, and when the host dies, which Ray does for the group's owner."""
+    import ray
+    from ray._private.test_utils import wait_for_condition
+    from ray.util.placement_group import placement_group_table
+
+    def state(group_id):
+        return placement_group_table()[group_id]["state"]
+
+    def created():
+        return {
+            group_id
+            for group_id, group in placement_group_table().items()
+            if group["state"] == "CREATED"
+        }
+
+    ray.init(num_cpus=4)
+    try:
+        resolver = RayActorHandleResolver(SandboxAPISettings(host_mode="node"))
+        resolver._sandbox_host_class = functools.partial(
+            SandboxHost, runtime_factory=FakeSandboxRuntime
+        )
+
+        def create():
+            before = created()
+            handle = asyncio.run(
+                resolver.acreate(
+                    "", {"num_cpus": 1}, {"spec": {"image": "x"}, "settings": {}}, False
+                )
+            )
+            (group_id,) = created() - before
+            return handle, group_id
+
+        removed, removed_group = create()
+        kept, kept_group = create()
+        resolver.kill(removed)
+        wait_for_condition(lambda: state(removed_group) == "REMOVED")
+        assert ray.get(kept.host.sandbox_ids.remote()) == [kept.sandbox_id]
+        assert state(kept_group) == "CREATED"
+        ray.kill(kept.host)
+        wait_for_condition(lambda: state(kept_group) == "REMOVED")
+    finally:
+        ray.shutdown()
 
 
 if __name__ == "__main__":

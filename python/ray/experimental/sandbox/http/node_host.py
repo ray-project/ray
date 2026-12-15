@@ -10,17 +10,19 @@ by sandbox id. Each sandbox's resources are reserved by a placement group,
 its own one-bundle group or a share of a slab its host holds (see
 ``SandboxNodeHost.admit``), which Ray schedules (and the autoscaler sees)
 like the actor's own request, without starting a process; the host releases
-it when the sandbox goes.
+it when the sandbox goes. A host with nothing to host exits.
 
-The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
-the host on the node Ray chose and hands the API
-layers a proxy with the ``SandboxHost`` method surface, so they don't change.
+The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks a
+node, by asking hosts for room in their slabs or with a short probe task that
+requests the sandbox's resources, and hands the API layers a proxy with the
+``SandboxHost`` method surface, so they call a hosted sandbox as they call a
+sandbox actor.
 """
 
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Coroutine, Dict, Optional, Set
+from typing import Any, Callable, Coroutine, Dict, Optional, Set, Tuple
 
 from ray.experimental.sandbox.http.host import HostSettings, SandboxHost, SandboxSpec
 from ray.util.annotations import DeveloperAPI
@@ -33,6 +35,10 @@ _EXECUTOR_THREADS = 512
 # A facade that dies or times out before confirming a reservation never
 # starts a sandbox. Return the unclaimed capacity even if no caller retries.
 _CLAIM_SECONDS = 10.0
+# A host that has held nothing for this long exits: while any actor lives on
+# a node, the autoscaler never sees the node idle. The next sandbox placed on
+# the node starts a new host.
+_IDLE_EXIT_SECONDS = 600.0
 # A slab with no sandboxes left is released after this long, so a burst that
 # follows a burst of terminates finds it still reserved.
 _SLAB_IDLE_SECONDS = 60.0
@@ -185,6 +191,10 @@ class SandboxNodeHost:
         # Sandbox id -> ticket of each abort that found nothing to cancel
         # yet (see abort).
         self._aborted: Dict[str, str] = {}
+        # Reserves still waiting for their placement group.
+        self._reserving = 0
+        self._idle_timer: Optional[asyncio.TimerHandle] = None
+        self._exiting = False
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
         self._background: Set[asyncio.Task] = set()
@@ -208,6 +218,9 @@ class SandboxNodeHost:
         task.add_done_callback(self._background.discard)
 
     def _use_executor(self) -> None:
+        """Set up this process on the first call of any entry point."""
+        if self._idle_timer is None:
+            self._watch_idle()
         # asyncio.to_thread uses the loop's default executor, sized for a
         # handful of blocking calls; this process makes them for every
         # sandbox on the node.
@@ -216,6 +229,38 @@ class SandboxNodeHost:
                 ThreadPoolExecutor(max_workers=_EXECUTOR_THREADS)
             )
             self._executor_set = True
+
+    def _idle(self) -> bool:
+        """True while this host holds nothing for anyone: no sandbox, no
+        reservation, and no reserve waiting for its placement group."""
+        return not (self._sandboxes or self._tickets or self._reserving)
+
+    def _watch_idle(self) -> None:
+        """Exit ``_IDLE_EXIT_SECONDS`` from now if the host is idle then."""
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        self._idle_timer = asyncio.get_running_loop().call_later(
+            _IDLE_EXIT_SECONDS, self._exit_if_idle
+        )
+
+    def _exit_if_idle(self) -> None:
+        if not self._idle():
+            # What the host holds restarts the count when it lets go (see
+            # _release); until then, look again a whole period later.
+            self._watch_idle()
+            return
+        # A reserve that arrives before the actor is gone is refused, so the
+        # host never exits between a reserve and its add.
+        self._exiting = True
+        logger.info("Sandbox node host exiting: nothing to host")
+        self._exit()
+
+    def _exit(self) -> None:
+        """Kill this actor. Ray frees its name and removes its placement
+        groups, so the next sandbox placed on this node starts a new host."""
+        import ray
+
+        ray.kill(ray.get_runtime_context().current_actor)
 
     def _local_node(self) -> str:
         if self._node_id is None:
@@ -240,24 +285,58 @@ class SandboxNodeHost:
 
     async def reserve(
         self, sandbox_id: str, ticket: str, bundle: Dict[str, float], timeout: float
-    ) -> bool:
-        """Hold resources without booting until the facade confirms with add."""
+    ) -> Dict[str, Any]:
+        """Hold resources without booting until the facade confirms with add.
+
+        Args:
+            sandbox_id: The id the caller adds the sandbox under.
+            ticket: Names this reservation in ``add`` and ``abort``.
+            bundle: The resources to reserve on this node, or ``{}``.
+            timeout: How long to wait for the reservation's placement.
+
+        Returns:
+            ``{"ok": True}``, or an error that says why nothing is held. The
+            code is ``"misplaced"`` when Ray put the reservation on another
+            node, which had room; ``"timeout"`` when no node had room in
+            time; ``"exiting"`` when this host is exiting.
+        """
+        self._use_executor()
         if self._has_ticket(sandbox_id, ticket):
-            return True
+            return {"ok": True}
+        if self._exiting:
+            return {"error_code": "exiting", "message": "the node host is exiting"}
         if bundle:
-            group = await self._reserve_here(bundle, timeout)
+            self._reserving += 1
+            try:
+                group, error = await self._reserve_here(bundle, timeout)
+            finally:
+                self._reserving -= 1
             if group is None:
-                return False
+                if self._idle():
+                    self._watch_idle()
+                return {
+                    "error_code": error,
+                    "message": f"the sandbox's reservation was {error}",
+                }
             # Racing requests can have acquired separate groups while waiting.
             if sandbox_id in self._tickets:
                 await self._remove_group(group, "a repeated reservation")
-                return self._has_ticket(sandbox_id, ticket)
+                self._has_ticket(sandbox_id, ticket)
+                return {"ok": True}
             self._reservations[sandbox_id] = group
         self._hold(sandbox_id, ticket)
-        return True
+        return {"ok": True}
 
-    async def _reserve_here(self, shape: Dict[str, float], timeout: float) -> Any:
-        """Reserve on this node. Ray removes the group when its owning actor dies."""
+    async def _reserve_here(
+        self, shape: Dict[str, float], timeout: float
+    ) -> Tuple[Any, Optional[str]]:
+        """Reserve ``shape`` on this node: the placed group, or None and why.
+
+        This node is only the group's soft target: Ray puts a group that
+        doesn't fit here on another node (``"misplaced"``) or leaves it
+        pending (``"timeout"``). Either is removed. Ray also removes the
+        group when its owner, this actor, dies.
+        """
         from ray.util.placement_group import placement_group, placement_group_table
 
         node_id = self._local_node()
@@ -267,15 +346,21 @@ class SandboxNodeHost:
             strategy="STRICT_PACK",
             _soft_target_node_id=node_id,
         )
-        keep = False
+        error: Optional[str] = "timeout"
         try:
-            if await asyncio.to_thread(group.wait, timeout):
-                table = await asyncio.to_thread(placement_group_table, group)
-                keep = table["bundles_to_node_id"].get(0) == node_id
-            return group if keep else None
+            # The core worker resolves ready() when the GCS reports the group
+            # placed, so no thread waits for it, and the timeout keeps its
+            # fractions of a second.
+            await asyncio.wait_for(group.ready(), timeout)
+            table = await asyncio.to_thread(placement_group_table, group)
+            placed_here = table["bundles_to_node_id"].get(0) == node_id
+            error = None if placed_here else "misplaced"
+        except asyncio.TimeoutError:
+            pass
         finally:
-            if not keep:
+            if error is not None:
                 await self._remove_group(group, "a misplaced or timed-out reservation")
+        return (group, None) if error is None else (None, error)
 
     async def abort(self, sandbox_id: str, ticket: str) -> None:
         """Cancel only the caller's reservation, including a late add."""
@@ -297,14 +382,29 @@ class SandboxNodeHost:
         settings: HostSettings,
         ticket: str,
     ) -> Dict[str, Any]:
-        """Register a sandbox and start booting it. Idempotent."""
+        """Register a sandbox and start booting it. Idempotent.
+
+        Args:
+            sandbox_id: The id the sandbox was reserved under.
+            spec: The sandbox's spec, as for ``SandboxHost``.
+            settings: The sandbox's host settings, as for ``SandboxHost``.
+            ticket: The reservation's ticket, from ``reserve``.
+
+        Returns:
+            ``{"ok": True}``, or the error ``"reservation_expired"`` when the
+            reservation under ``ticket`` was not confirmed in time or was
+            aborted.
+        """
+        self._use_executor()
         if not self._has_ticket(sandbox_id, ticket):
-            raise asyncio.TimeoutError("sandbox reservation expired")
+            return {
+                "error_code": "reservation_expired",
+                "message": "the sandbox's reservation expired",
+            }
         if sandbox_id in self._sandboxes:
             return {"ok": True}
         self._pending.pop(sandbox_id).cancel()
         try:
-            self._use_executor()
             self._sandboxes[sandbox_id] = self._host_class(
                 sandbox_id,
                 spec,
@@ -457,38 +557,8 @@ class SandboxNodeHost:
 
     async def _grow_one(self, shape: Dict[str, float]) -> Optional[_Slab]:
         """Reserve a slab on this node before accounting it as usable."""
-        group = await self._reserve_slab(shape)
+        group, _ = await self._reserve_here(shape, _SLAB_PLACEMENT_SECONDS)
         return self._add_slab(group, shape) if group is not None else None
-
-    async def _reserve_slab(self, shape: Dict[str, float]) -> Any:
-        """A placed group of ``shape`` on this node, or None.
-
-        This node is only the group's soft target: Ray puts a group that
-        doesn't fit here on another node, or leaves it pending. Either is
-        removed.
-        """
-        from ray.util.placement_group import placement_group, placement_group_table
-
-        node_id = self._local_node()
-        group = await asyncio.to_thread(
-            placement_group,
-            [shape],
-            strategy="STRICT_PACK",
-            _soft_target_node_id=node_id,
-        )
-        keep = False
-        try:
-            # Resolved by the core worker when the GCS reports the group
-            # placed, so no thread waits with it.
-            await asyncio.wait_for(group.ready(), _SLAB_PLACEMENT_SECONDS)
-            table = await asyncio.to_thread(placement_group_table, group)
-            keep = table["bundles_to_node_id"].get(0) == node_id
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            if not keep:
-                await self._remove_group(group, "a misplaced or timed-out slab")
-        return group if keep else None
 
     def _add_slab(self, reservation: Any, shape: Dict[str, float]) -> _Slab:
         slab = _Slab(reservation, shape)
@@ -542,6 +612,8 @@ class SandboxNodeHost:
                     reservation, f"the reservation of sandbox {sandbox_id}"
                 )
             )
+        if self._idle():
+            self._watch_idle()
 
     # What the API layers call on a sandbox: its id, then the arguments of
     # the SandboxHost method of the same name. A hosted handle calls these by
@@ -569,6 +641,10 @@ class SandboxNodeHost:
         self._release(sandbox_id)
 
     async def sandbox_ids(self) -> list:
-        """The sandboxes hosted here."""
+        """The sandboxes hosted here.
+
+        Like every entry point, the first call sets up this process (see
+        ``_use_executor``): ``prestart`` calls this to start a host.
+        """
         self._use_executor()
         return list(self._sandboxes)
