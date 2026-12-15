@@ -244,8 +244,11 @@ async def test_supervisor_result_and_cleanup(
     helper = process._helper
     control_fd = process._control_write
     cleanup_group = process._cleanup_group
+    driver_reaped_at_cleanup = []
 
     def cleanup():
+        # A zombie is no longer running, but still needs its parent to wait().
+        driver_reaped_at_cleanup.append(not psutil.pid_exists(process.pid))
         assert process._helper is helper
         assert helper.returncode is None
         assert not helper.stdout.closed
@@ -332,7 +335,8 @@ async def test_supervisor_result_and_cleanup(
         supervisor._logger.error.assert_not_called()
         assert supervisor._logger.exception.call_count == cleanup_failures
         assert cleanup_mock.call_count == (2 if cleanup_failures else 1)
-        assert reap_driver.call_count == (0 if stop_mode == "force" else 1)
+        assert driver_reaped_at_cleanup == [True] * cleanup_mock.call_count
+        reap_driver.assert_called_once_with()
         if cleanup_failures == 2:
             assert process._helper is helper
             assert helper.returncode is None
@@ -348,6 +352,34 @@ async def test_supervisor_result_and_cleanup(
         # Persistent failure must retain the identity for a later cleanup retry.
         monkeypatch.setattr(process, "_cleanup_group", cleanup_group)
         process.close()
+
+
+@pytest.mark.asyncio
+async def test_graceful_stop_waits_for_unknown_process_status(monkeypatch):
+    from ray.dashboard.modules.job.job_supervisor import JobSupervisor
+
+    supervisor = object.__new__(JobSupervisor)
+    supervisor.SUBPROCESS_POLL_PERIOD_S = 0
+    proc = Mock(spec=psutil.Process)
+    proc.status.side_effect = [psutil.AccessDenied(), psutil.STATUS_ZOMBIE]
+    monkeypatch.setattr(psutil, "wait_procs", Mock(return_value=([], [proc])))
+    await supervisor._poll_all([proc])
+    assert proc.status.call_count == 2
+
+
+def test_stop_skips_reused_pid_and_signals_remaining_processes(monkeypatch):
+    from ray.dashboard.modules.job.job_supervisor import JobSupervisor
+
+    supervisor = object.__new__(JobSupervisor)
+    stale = Mock(spec=psutil.Process, pid=123)
+    stale.send_signal.side_effect = psutil.NoSuchProcess(stale.pid)
+    live = Mock(spec=psutil.Process, pid=456)
+    kill = Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    supervisor._kill_processes([stale, live], signal.SIGKILL)
+    kill.assert_not_called()
+    stale.send_signal.assert_called_once_with(signal.SIGKILL)
+    live.send_signal.assert_called_once_with(signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -450,20 +482,20 @@ def test_reap_timeout_preserves_exit_code_and_retries_wait(launch, monkeypatch):
         wait(timeout=5)
 
 
-def test_missing_reap_acknowledgment_falls_back_to_group_cleanup(launch, monkeypatch):
+@pytest.mark.parametrize("missing", ["exit_status", "reap_ack"])
+def test_missing_watchdog_message_falls_back_to_group_cleanup(
+    launch, monkeypatch, missing
+):
     process = launch("raise SystemExit(7)")
     helper_pid = process._helper.pid
-    poller = select.poll()
-    poller.register(process._helper.stdout, select.POLLIN)
-    assert poller.poll(5000)
-    read_message = process._read_message
-
-    def read_without_acknowledgment(timeout):
-        return read_message(timeout=0) if timeout == 0 else None
-
-    monkeypatch.setattr(process, "_read_message", read_without_acknowledgment)
-    assert process.poll() == 7
+    if missing == "reap_ack":
+        wait_for(lambda: process.poll() is not None)
+        assert process.returncode == 7
+    monkeypatch.setattr(process, "_read_message", Mock(return_value=None))
+    cleanup = Mock(wraps=process._cleanup_group)
+    monkeypatch.setattr(process, "_cleanup_group", cleanup)
     process.close(reap_driver=True)
+    cleanup.assert_called_once_with()
     assert not psutil.pid_exists(helper_pid)
 
 

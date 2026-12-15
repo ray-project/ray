@@ -250,9 +250,6 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
         c_bool GetCurrentTaskRetryExceptions()
         CPlacementGroupID GetCurrentPlacementGroupId() const
         CWorkerID GetWorkerID()
-        c_bool SupportsJobProcessGroupCleanup() const
-        CRayStatus RegisterJobProcessGroup(int64_t pid)
-        CRayStatus CleanupJobProcessGroup()
         c_bool ShouldCaptureChildTasksInPlacementGroup()
         CActorID GetActorId() const
         const c_string GetActorName()
@@ -424,6 +421,10 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             int attempt_number,
             int64_t stdout_end_offset,
             int64_t stderr_end_offset) const
+
+        c_bool SupportsJobProcessGroupCleanup() const
+        CRayStatus RegisterJobProcessGroup(int64_t pid)
+        CRayStatus CleanupJobProcessGroup()
 
         void Exit(const CWorkerExitType exit_type,
                   const c_string &detail,

@@ -288,11 +288,6 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   void WaitForShutdownComplete(
       std::chrono::milliseconds timeout_ms = std::chrono::milliseconds(30000));
 
-  /// Start receiving and executing tasks.
-  void RunTaskExecutionLoop();
-
-  const WorkerID &GetWorkerID() const;
-
   /**
    * @brief Check whether the worker can retain an unreaped Jobs helper.
    * @return Whether the worker supports Jobs process-group cleanup.
@@ -315,6 +310,11 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
    * must still reap the helper. On error, the group remains registered.
    */
   Status CleanupJobProcessGroup();
+
+  /// Start receiving and executing tasks.
+  void RunTaskExecutionLoop();
+
+  const WorkerID &GetWorkerID() const;
 
   WorkerType GetWorkerType() const { return options_.worker_type; }
 

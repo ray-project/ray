@@ -329,6 +329,9 @@ class JobSupervisor:
                         break
                 except psutil.NoSuchProcess:
                     pass
+                except psutil.AccessDenied:
+                    # An unreadable status is not evidence that the process exited.
+                    break
             else:
                 return
             await asyncio.sleep(self.SUBPROCESS_POLL_PERIOD_S)
@@ -337,8 +340,10 @@ class JobSupervisor:
         """Ensure each process is already finished or send a kill signal."""
         for proc in processes:
             try:
-                os.kill(proc.pid, sig)
-            except ProcessLookupError:
+                # A descendant's PID may have been reused during the grace period.
+                # send_signal checks the identity captured by psutil.Process.
+                proc.send_signal(sig)
+            except psutil.NoSuchProcess:
                 # Process is already dead
                 pass
 
@@ -423,7 +428,6 @@ class JobSupervisor:
 
             if self._stop_event.is_set():
                 polling_task.cancel()
-                reap_driver = True
                 if sys.platform == "win32" and self._win32_job_object:
                     win32job.TerminateJobObject(self._win32_job_object, -1)
                 elif sys.platform != "win32" and child_process.poll() is None:
@@ -462,10 +466,10 @@ class JobSupervisor:
                             "force-killed with SIGKILL."
                         )
                         self._kill_processes(proc_to_kill, signal.SIGKILL)
-                        reap_driver = False
 
-                # Attempt cleanup before publishing the terminal job status.
-                self._cleanup_job_process(reap_driver=reap_driver)
+                # Even after SIGKILL, let the watchdog reap the driver before
+                # group cleanup kills the watchdog itself.
+                self._cleanup_job_process(reap_driver=True)
                 await self._job_info_client.put_status(self._job_id, JobStatus.STOPPED)
             else:
                 # Child process finished execution and no stop event is set

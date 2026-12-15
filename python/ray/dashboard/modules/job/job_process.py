@@ -104,7 +104,7 @@ class JobProcess:
             logger.exception("Failed to clean up the Jobs watchdog")
 
     def _reap_driver(self):
-        # A graceful stop can reach here before the watchdog has reported the
+        # A stop can reach here before the watchdog has reported the
         # driver's exit. The exit message means its PID is still reserved.
         try:
             if self.returncode is None:
