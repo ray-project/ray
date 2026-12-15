@@ -220,10 +220,14 @@ def iter_frames(
     metadata = decoder.metadata
     if frames_per_batch is None:
         frames_per_batch = _default_frames_per_batch(metadata)
-    stride = frame_stride(metadata.average_fps, fps)
+    # Not `average_fps`: when a file doesn't store the last frame's duration,
+    # the exact seek mode's average comes out a little high. The header's
+    # rate is the one read_videos' decord path samples with.
+    source_fps = metadata.average_fps_from_header or metadata.average_fps
+    stride = frame_stride(source_fps, fps)
 
     begin = metadata.begin_stream_seconds or 0.0
-    period = 1 / metadata.average_fps if metadata.average_fps else None
+    period = 1 / source_fps if source_fps else None
     if start_seconds is None and end_seconds is None:
         indices = range(0, len(decoder), stride)
         for i in range(0, len(indices), frames_per_batch):
