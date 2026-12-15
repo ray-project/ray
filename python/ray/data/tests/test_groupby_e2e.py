@@ -1343,6 +1343,50 @@ def test_map_groups_generator_udf(
     assert result_ds.count() == 6
 
 
+@pytest.mark.parametrize("num_parts", [1, 4])
+def test_groupby_map_groups_signed_zero_and_special_floats(
+    ray_start_regular_shared_2_cpus,
+    num_parts,
+    configure_shuffle_method,
+    disable_fallback_to_object_extension,
+):
+    def _group_ids(batch):
+        return {"ids": [sorted(batch["id"].to_pylist())]}
+
+    vals = [-0.0, np.inf, 0.0, -np.inf, np.nan, -0.0, None, np.nan, None, 1.0, 0.0]
+    table = pa.table({"k": pa.array(vals, type=pa.float64()), "id": list(range(11))})
+    ds = ray.data.from_arrow(table).repartition(num_parts)
+    rows = (
+        ds.groupby("k", num_partitions=num_parts)
+        .map_groups(_group_ids, batch_format="pyarrow")
+        .take_all()
+    )
+    assert sorted(r["ids"] for r in rows) == [
+        [0, 2, 5, 10],
+        [1],
+        [3],
+        [4, 7],
+        [6, 8],
+        [9],
+    ]
+
+    multi = pa.table(
+        {
+            "k1": pa.array([1.0, -0.0, 0.0, -0.0, 1.0, 0.0], type=pa.float64()),
+            "k2": ["a", "b", "a", "a", "a", "b"],
+            "id": [4, 2, 1, 0, 5, 3],
+        }
+    )
+    multi_rows = (
+        ray.data.from_arrow(multi)
+        .repartition(num_parts)
+        .groupby(["k1", "k2"], num_partitions=num_parts)
+        .map_groups(_group_ids, batch_format="pyarrow")
+        .take_all()
+    )
+    assert sorted(r["ids"] for r in multi_rows) == [[0, 1], [2, 3], [4, 5]]
+
+
 if __name__ == "__main__":
     import sys
 

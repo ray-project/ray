@@ -57,7 +57,6 @@ logger = logging.getLogger(__name__)
 
 
 _BATCH_SIZE_PRESERVING_STUB_COL_NAME = "__bsp_stub"
-_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME = "__rd_internal_num_rows"
 
 
 def _is_user_visible_column(name: str) -> bool:
@@ -635,7 +634,7 @@ class ArrowBlockAccessor(TableBlockAccessor):
         )
 
     def _get_group_boundaries_sorted(self, keys: List[str]) -> np.ndarray:
-        """Compute group boundaries natively in Arrow.
+        """Compute group boundaries natively in Arrow from adjacent key transitions.
 
         Overrides the base implementation, which first converts the key columns
         to NumPy. That conversion is free for fixed-width numeric columns, but
@@ -643,46 +642,64 @@ class ArrowBlockAccessor(TableBlockAccessor):
         per row, and for any column holding nulls it copies the values and
         promotes them to ``float64``.
 
+        Adjacent equality matches ``sort_by`` ordering: ``-0.0 == 0.0``,
+        ``NaN == NaN``, and ``null == null``, while ``NaN != null`` and
+        ``-inf != +inf``.
+
         NOTE: THIS METHOD ASSUMES THAT PROVIDED BLOCK IS ALREADY SORTED
         """
         import pyarrow.compute as pac
 
-        if self.num_rows() == 0:
+        num_rows = self.num_rows()
+        if num_rows == 0:
             return np.array([], dtype=np.int32)
-        elif not keys:
-            # If no keys are specified, whole block is considered a single group
-            return np.array([0, self.num_rows()])
+        elif not keys or num_rows == 1:
+            return np.array([0, num_rows])
 
-        # This method computes offsets for individual groups with a
-        # following algorithm:
-        #
-        #   - Column with single int value of 1 (for every row) is appended
-        ones = np.ones(self._table.num_rows, dtype=np.int32)
-
-        extended_table = self._table.append_column(
-            _INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME, pyarrow.array(ones)
-        )
-
-        #   - Block is aggregated based on the target group-key, where
-        #       newly added column is summed up (computing the size of the group)
-        aggregated_extended_table = (
-            extended_table.group_by(keys).aggregate(
-                [(_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME, "sum")]
+        any_diff = None
+        for key in keys:
+            col = self._table[key]
+            target_type = (
+                col.type.value_type
+                if pyarrow.types.is_dictionary(col.type)
+                else col.type
             )
-            # NOTE: Arrow performs hash-based aggregations and hence returned
-            #       table could be out of order
-            .sort_by([(k, "ascending") for k in keys])
-        )
+            if pyarrow.types.is_null(target_type):
+                continue
 
-        group_size_column = aggregated_extended_table[
-            f"{_INTERNAL_NUM_ROWS_COUNTER_COLUMN_NAME}_sum"
-        ]
+            if pyarrow.types.is_float16(target_type):
+                # Arrow's not_equal has no halffloat kernel; float32 is lossless.
+                target_type = pyarrow.float32()
+            if target_type != col.type:
+                col = pac.cast(col, target_type)
+            if pyarrow.types.is_decimal(target_type) and target_type.scale < 0:
+                # Arrow's not_equal rejects negative-scale decimals; identical
+                # scale/width lets us compare their fixed-width bytes zero-copy.
+                bin_type = pyarrow.binary(target_type.byte_width)
+                col = pyarrow.chunked_array(
+                    [c.view(bin_type) for c in col.chunks], type=bin_type
+                )
 
-        #   - Column with respective sizes of the group is transformed into
-        #       an array of offsets (by running cumulative sum on it)
-        offsets_col = pac.cumulative_sum(group_size_column)
+            prev = col[:-1]
+            curr = col[1:]
 
-        return np.concatenate([[0], offsets_col.to_numpy()])
+            col_diff = pac.not_equal(prev, curr)
+            if pyarrow.types.is_floating(target_type):
+                col_diff = pac.and_not(
+                    col_diff, pac.and_(pac.is_nan(prev), pac.is_nan(curr))
+                )
+            if col.null_count > 0:
+                col_diff = pac.coalesce(
+                    col_diff, pac.not_equal(pac.is_null(prev), pac.is_null(curr))
+                )
+
+            any_diff = col_diff if any_diff is None else pac.or_(any_diff, col_diff)
+
+        if any_diff is None:
+            return np.array([0, num_rows])
+
+        change_indices = np.flatnonzero(any_diff.to_numpy(zero_copy_only=False)) + 1
+        return np.concatenate([[0], change_indices, [num_rows]])
 
     def block_type(self) -> BlockType:
         return BlockType.ARROW
