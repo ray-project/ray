@@ -4,6 +4,7 @@ The pools run on a fake backend, so no runsc is needed.
 """
 
 import collections
+import concurrent.futures
 import os
 import pickle
 import socket
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -260,6 +262,18 @@ def test_each_publishing_pool_in_a_process_needs_its_own_host():
     _pooled_runtime([_profile(1)], store, host="shared").close()
 
 
+def test_unhashable_stores_reserve_and_release_equal_host_names():
+    class Store(_MemoryStore):
+        def __eq__(self, other):
+            return isinstance(other, Store)
+
+    runtime = _pooled_runtime([_profile(1)], Store(), host="shared")
+    with pytest.raises(ValueError, match="warm_pool_host of its own"):
+        _pooled_runtime([_profile(1)], Store(), host="shared")
+    runtime.close()
+    _pooled_runtime([_profile(1)], Store(), host="shared").close()
+
+
 def test_pools_that_publish_to_different_stores_may_share_a_host_name():
     first, second = _MemoryStore(), _MemoryStore()
     one = _pooled_runtime([_profile(1)], first, host="shared")
@@ -367,6 +381,63 @@ def test_an_actor_without_a_name_needs_a_host_to_publish(monkeypatch):
     assert _default_host() == "host-actor"
 
 
+def test_concurrent_lookups_share_one_directory_handle(monkeypatch):
+    from ray.experimental.sandbox import warm_pool_store as store_module
+
+    store = RayWarmPoolStore()
+    started = threading.Event()
+    release = threading.Event()
+    handles = []
+
+    def remote():
+        handle = object()
+        handles.append(handle)
+        started.set()
+        assert release.wait(5)
+        return handle
+
+    monkeypatch.setattr(
+        store_module._WarmPoolDirectory,
+        "options",
+        lambda **kwargs: SimpleNamespace(remote=remote),
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store._directory)
+        assert started.wait(5)
+        second = pool.submit(store._directory)
+        release.set()
+        assert first.result() is second.result()
+    assert len(handles) == 1
+
+
+def test_late_actor_failure_keeps_a_concurrent_replacement(monkeypatch):
+    from ray.experimental.sandbox import warm_pool_store as store_module
+
+    class DeadActor(Exception):
+        pass
+
+    store = RayWarmPoolStore()
+    previous = SimpleNamespace(entries=SimpleNamespace(remote=lambda: "old"))
+    replacement = SimpleNamespace(entries=SimpleNamespace(remote=lambda: "new"))
+    store._actor = previous
+
+    def get(ref, timeout):
+        if ref == "old":
+            # Another caller has already recovered by the time this RPC fails.
+            store._actor = replacement
+            raise DeadActor()
+        return [ref]
+
+    def unexpected_lookup(**kwargs):
+        pytest.fail("the replacement handle should still be cached")
+
+    monkeypatch.setattr(ray.exceptions, "ActorDiedError", DeadActor)
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(store_module._WarmPoolDirectory, "options", unexpected_lookup)
+    assert store.entries() == ["new"]
+    assert store._actor is replacement
+
+
 def test_a_ray_store_that_cant_answer_lists_nothing(monkeypatch):
     """While the store's actor restarts, or its node hangs, a caller gets no
     ready sandboxes and boots cold, rather than an error from its create. A
@@ -422,6 +493,23 @@ def test_a_closed_pool_keeps_its_host_until_its_last_publish_is_done(monkeypatch
     assert _wait_until(lambda: len(store.ready("img")) == 1)
     (entry,) = store.ready("img")
     assert entry.sandbox_id in new._warm._held
+
+
+def test_status_failure_leaves_the_preferred_slot_available(monkeypatch):
+    store = _MemoryStore()
+    runtime = _pooled_runtime([_profile(1)], store)
+    assert _wait_until(lambda: store.ready("img"))
+    sid = store.ready("img")[0].sandbox_id
+
+    def unavailable(instance_id):
+        raise RuntimeError("status unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "get_status", unavailable)
+        with pytest.raises(RuntimeError, match="status unavailable"):
+            runtime.create(image="img", warm_sandbox=sid)
+    assert runtime.create(image="img", warm_sandbox=sid) == sid
+    assert runtime._backend.booted == 1
 
 
 def test_a_caller_that_names_listed_sandboxes_gets_exactly_those():
@@ -559,6 +647,23 @@ def _entry(host, slot, state="ready", expires_in=30.0, profile="img"):
         since=now,
         expires_at=now + expires_in,
     )
+
+
+def test_ray_warm_pool_store_filters_expiration_within_a_host(ray_cluster):
+    store = RayWarmPoolStore(name=f"pool-{uuid.uuid4().hex[:8]}")
+    live = _entry("mixed", 0)
+    claimed = _entry("mixed", 1, state="claimed")
+    store.publish(
+        "mixed",
+        [
+            live,
+            claimed,
+            _entry("mixed", 2, expires_in=-1),
+            _entry("mixed", 3, state="claimed", expires_in=-1),
+        ],
+    )
+    assert store.ready("img") == [live]
+    assert store.entries() == [live, claimed]
 
 
 def test_ray_warm_pool_store_keeps_every_hosts_entries(ray_cluster):

@@ -59,7 +59,9 @@ _PUBLISH_COALESCE_SECONDS = 0.05
 # The (store, host) pairs that warm pools of this process publish as. Each
 # pool that publishes to a store needs a host name of its own there, since a
 # publish replaces everything the store holds for its host.
-_PUBLISHING_HOSTS = set()
+# Registration only runs on pool startup and shutdown. Compare stores by
+# equality there so a custom store need not implement __hash__.
+_PUBLISHING_HOSTS: List[tuple] = []
 _PUBLISHING_HOSTS_LOCK = threading.Lock()
 
 
@@ -270,7 +272,7 @@ class _WarmPool:
                         "still sending its last publish; give each pool a "
                         "warm_pool_host of its own."
                     )
-                _PUBLISHING_HOSTS.add((store, self._host))
+                _PUBLISHING_HOSTS.append((store, self._host))
             # From here on the publisher frees the host, with its last
             # publish, once the pool is closed.
             self._publisher = threading.Thread(
@@ -352,10 +354,14 @@ class _WarmPool:
                 ready.remove(preferred)
                 ready.appendleft(preferred)
             while ready and taken is None:
-                slot = ready.popleft()
+                slot = ready[0]
                 if slot.state != _READY:  # deleted while it waited
+                    ready.popleft()
                     continue
-                if self._runtime.get_status(slot.sandbox_id) == SandboxStatus.RUNNING:
+                # A transient status error must leave the slot in the queue.
+                status = self._runtime.get_status(slot.sandbox_id)
+                ready.popleft()
+                if status == SandboxStatus.RUNNING:
                     slot.enter(_CLAIMED)
                     taken = slot.sandbox_id
                 else:
@@ -584,7 +590,7 @@ class _WarmPool:
             self._publish_until_closed()
         finally:
             with _PUBLISHING_HOSTS_LOCK:
-                _PUBLISHING_HOSTS.discard((self._store, self._host))
+                _PUBLISHING_HOSTS.remove((self._store, self._host))
 
     def _publish_until_closed(self) -> None:
         last_warned = None

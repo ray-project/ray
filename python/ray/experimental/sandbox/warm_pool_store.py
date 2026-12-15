@@ -10,6 +10,7 @@ import abc
 import dataclasses
 import logging
 import random
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -116,7 +117,7 @@ class _WarmPoolDirectory:
         self._ready: Dict[str, Dict[str, List[WarmPoolEntry]]] = {}
 
     def publish(self, host: str, entries: List[WarmPoolEntry]) -> None:
-        self._drop_expired()
+        self._drop_expired(time.time())
         self._drop(host)
         if not entries:
             return
@@ -129,11 +130,13 @@ class _WarmPoolDirectory:
                 )
 
     def ready(self, profile: str) -> List[WarmPoolEntry]:
-        self._drop_expired()
+        now = time.time()
+        self._drop_expired(now)
         entries = [
             entry
             for entries in self._ready.get(profile, {}).values()
             for entry in entries
+            if entry.expires_at > now
         ]
         # Callers between two publishes get the same entries. Shuffled, they
         # don't all send their create to the first one's host.
@@ -141,12 +144,17 @@ class _WarmPoolDirectory:
         return entries
 
     def entries(self) -> List[WarmPoolEntry]:
-        self._drop_expired()
-        return [entry for entries in self._hosts.values() for entry in entries]
-
-    def _drop_expired(self) -> None:
-        """Forget the hosts that stopped publishing, claimed sandboxes and all."""
         now = time.time()
+        self._drop_expired(now)
+        return [
+            entry
+            for entries in self._hosts.values()
+            for entry in entries
+            if entry.expires_at > now
+        ]
+
+    def _drop_expired(self, now: float) -> None:
+        """Forget the hosts that stopped publishing, claimed sandboxes and all."""
         for host in [h for h, expires_at in self._expires.items() if expires_at <= now]:
             self._drop(host)
 
@@ -181,6 +189,7 @@ class RayWarmPoolStore(WarmPoolStore):
         self._name = name
         self._namespace = namespace
         self._actor = None
+        self._actor_lock = threading.Lock()
         self._read_warned_at: Optional[float] = None
 
     def __reduce__(self):
@@ -196,29 +205,30 @@ class RayWarmPoolStore(WarmPoolStore):
         return hash((self._name, self._namespace))
 
     def _directory(self):
-        if self._actor is None:
-            self._actor = _WarmPoolDirectory.options(
-                name=self._name,
-                namespace=self._namespace,
-                lifetime="detached",
-                get_if_exists=True,
-                max_restarts=-1,
-            ).remote()
-        return self._actor
+        with self._actor_lock:
+            if self._actor is None:
+                self._actor = _WarmPoolDirectory.options(
+                    name=self._name,
+                    namespace=self._namespace,
+                    lifetime="detached",
+                    get_if_exists=True,
+                    max_restarts=-1,
+                ).remote()
+            return self._actor
 
     def _call(self, method: str, *args, timeout: float = _CALL_TIMEOUT_SECONDS):
-        def call():
-            return ray.get(
-                getattr(self._directory(), method).remote(*args), timeout=timeout
-            )
+        def call(actor):
+            return ray.get(getattr(actor, method).remote(*args), timeout=timeout)
 
+        actor = self._directory()
         try:
-            return call()
+            return call(actor)
         except ray.exceptions.ActorDiedError:
-            # The actor is gone for good, say killed without a restart: start
-            # a new one, which the hosts' next publishes fill.
-            self._actor = None
-            return call()
+            # A concurrent caller may already have replaced the dead actor.
+            with self._actor_lock:
+                if self._actor is actor:
+                    self._actor = None
+            return call(self._directory())
 
     def _read(self, method: str, *args) -> List[WarmPoolEntry]:
         """Read from the actor, or nothing while it can't answer.
