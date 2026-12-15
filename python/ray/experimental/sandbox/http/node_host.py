@@ -19,7 +19,7 @@ layers a proxy with the ``SandboxHost`` method surface, so they don't change.
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Coroutine, Dict, Optional, Set
+from typing import Any, Callable, Coroutine, Dict, Optional, Set, Tuple
 
 from ray.experimental.sandbox.http.host import HostSettings, SandboxHost, SandboxSpec
 from ray.util.annotations import DeveloperAPI
@@ -152,24 +152,50 @@ class SandboxNodeHost:
 
     async def reserve(
         self, sandbox_id: str, ticket: str, bundle: Dict[str, float], timeout: float
-    ) -> bool:
-        """Hold resources without booting until the facade confirms with add."""
+    ) -> Dict[str, Any]:
+        """Hold resources without booting until the facade confirms with add.
+
+        Args:
+            sandbox_id: The id the caller adds the sandbox under.
+            ticket: Names this reservation in ``add`` and ``abort``.
+            bundle: The resources to reserve on this node, or ``{}``.
+            timeout: How long to wait for the reservation's placement.
+
+        Returns:
+            ``{"ok": True}``, or an error that says why nothing is held. The
+            code is ``"misplaced"`` when Ray put the reservation on another
+            node, which had room, and ``"timeout"`` when no node had room in
+            time.
+        """
+        self._use_executor()
         if self._has_ticket(sandbox_id, ticket):
-            return True
+            return {"ok": True}
         if bundle:
-            group = await self._reserve_here(bundle, timeout)
+            group, error = await self._reserve_here(bundle, timeout)
             if group is None:
-                return False
+                return {
+                    "error_code": error,
+                    "message": f"the sandbox's reservation was {error}",
+                }
             # Racing requests can have acquired separate groups while waiting.
             if sandbox_id in self._tickets:
                 await self._remove_group(group, "a repeated reservation")
-                return self._has_ticket(sandbox_id, ticket)
+                self._has_ticket(sandbox_id, ticket)
+                return {"ok": True}
             self._reservations[sandbox_id] = group
         self._hold(sandbox_id, ticket)
-        return True
+        return {"ok": True}
 
-    async def _reserve_here(self, shape: Dict[str, float], timeout: float) -> Any:
-        """Reserve on this node. Ray removes the group when its owning actor dies."""
+    async def _reserve_here(
+        self, shape: Dict[str, float], timeout: float
+    ) -> Tuple[Any, Optional[str]]:
+        """Reserve ``shape`` on this node: the placed group, or None and why.
+
+        This node is only the group's soft target: Ray puts a group that
+        doesn't fit here on another node (``"misplaced"``) or leaves it
+        pending (``"timeout"``). Either is removed. Ray also removes the
+        group when its owner, this actor, dies.
+        """
         from ray.util.placement_group import placement_group, placement_group_table
 
         node_id = self._local_node()
@@ -179,15 +205,21 @@ class SandboxNodeHost:
             strategy="STRICT_PACK",
             _soft_target_node_id=node_id,
         )
-        keep = False
+        error: Optional[str] = "timeout"
         try:
-            if await asyncio.to_thread(group.wait, timeout):
-                table = await asyncio.to_thread(placement_group_table, group)
-                keep = table["bundles_to_node_id"].get(0) == node_id
-            return group if keep else None
+            # The core worker resolves ready() when the GCS reports the group
+            # placed, so no thread waits for it, and the timeout keeps its
+            # fractions of a second.
+            await asyncio.wait_for(group.ready(), timeout)
+            table = await asyncio.to_thread(placement_group_table, group)
+            placed_here = table["bundles_to_node_id"].get(0) == node_id
+            error = None if placed_here else "misplaced"
+        except asyncio.TimeoutError:
+            pass
         finally:
-            if not keep:
+            if error is not None:
                 await self._remove_group(group, "a misplaced or timed-out reservation")
+        return (group, None) if error is None else (None, error)
 
     async def abort(self, sandbox_id: str, ticket: str) -> None:
         """Cancel only the caller's reservation, including a late add."""

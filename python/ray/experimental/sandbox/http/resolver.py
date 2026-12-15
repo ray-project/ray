@@ -490,23 +490,35 @@ class RayActorHandleResolver:
     async def _place(
         self, bundle: Dict[str, float], ctor_kwargs: Dict[str, Any]
     ) -> HostedSandboxHandle:
-        node_id = await self._select_node(bundle)
-        name = _hosted_sandbox_id(node_id)
-        ticket = uuid.uuid4().hex
-        for attempt in (0, 1):
+        """Reserve the sandbox's resources on a node and add it to its host.
+
+        The probe's node is not a reservation: Ray may put the reservation on
+        another node, which then had room too. That, or a host that has
+        died, starts over with a new probe, until ``acreate``'s deadline
+        cancels this.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settings.scheduling_grace_seconds
+        while True:
+            node_id = await self._select_node(bundle)
+            name = _hosted_sandbox_id(node_id)
+            ticket = uuid.uuid4().hex
             host_name, host = await asyncio.to_thread(self._node_host, node_id)
             try:
-                reserved = await host.reserve.remote(
-                    name, ticket, bundle, self._settings.scheduling_grace_seconds
+                reply = await host.reserve.remote(
+                    name, ticket, bundle, deadline - loop.time()
                 )
-                if not reserved:
-                    raise asyncio.TimeoutError
-                return await self._activate(host_name, host, name, ticket, ctor_kwargs)
+                if reply.get("ok"):
+                    return await self._activate(
+                        host_name, host, name, ticket, ctor_kwargs
+                    )
             except Exception as exc:
-                if attempt or not _is_actor_gone(exc) or _is_actor_unavailable(exc):
+                if not _is_actor_gone(exc) or _is_actor_unavailable(exc):
                     raise
                 self._drop_node_host(node_id, host)
-        raise asyncio.TimeoutError
+                continue
+            if reply["error_code"] != "misplaced":
+                raise asyncio.TimeoutError
 
     async def _activate(
         self,

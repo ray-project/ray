@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import inspect
 import sys
 from types import SimpleNamespace
@@ -292,7 +293,7 @@ def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
         released = asyncio.Event()
 
         async def reserve(shape, timeout):
-            return "pg"
+            return "pg", None
 
         async def remove(group, what):
             assert group == "pg"
@@ -301,7 +302,7 @@ def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
         monkeypatch.setattr(host, "_reserve_here", reserve)
         monkeypatch.setattr(host, "_remove_group", remove)
         monkeypatch.setattr(node_host, "_CLAIM_SECONDS", 0.01)
-        assert await host.reserve("sb", "a", {"CPU": 1}, 1)
+        assert await host.reserve("sb", "a", {"CPU": 1}, 1) == {"ok": True}
         with pytest.raises(ValueError, match="different reservation"):
             await host.reserve("sb", "b", {"CPU": 1}, 1)
         await asyncio.wait_for(released.wait(), timeout=2)
@@ -310,6 +311,99 @@ def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
         assert not host._sandboxes and not host._reservations and not host._tickets
 
     asyncio.run(scenario())
+
+
+class _Group:
+    """A placement group that Ray places on ``node`` after ``delay`` seconds,
+    or never if ``node`` is None."""
+
+    def __init__(self, node, delay=0.0):
+        self.node = node
+        self.delay = delay
+
+    async def ready(self):
+        if self.node is None:
+            await asyncio.Event().wait()
+        await asyncio.sleep(self.delay)
+        return self
+
+
+def _placements(monkeypatch, *groups):
+    """Ray creates ``groups`` in turn; returns the list of removed groups."""
+    # ray.util names the function of the same name over this module.
+    placement = importlib.import_module("ray.util.placement_group")
+    created = list(groups)
+    removed = []
+    monkeypatch.setattr(
+        placement, "placement_group", lambda *args, **kwargs: created.pop(0)
+    )
+    monkeypatch.setattr(
+        placement,
+        "placement_group_table",
+        lambda group: {"bundles_to_node_id": {0: group.node}},
+    )
+    monkeypatch.setattr(placement, "remove_placement_group", removed.append)
+    return removed
+
+
+def test_reserve_tells_a_misplaced_reservation_from_a_timed_out_one(monkeypatch):
+    """Ray puts a group that doesn't fit on the host's node on another node,
+    which had room, or leaves it pending; either is removed. A placement
+    that takes a fraction of a second is waited for."""
+    here, elsewhere, pending = _Group("node", delay=0.2), _Group("other"), _Group(None)
+    removed = _placements(monkeypatch, here, elsewhere, pending)
+
+    async def scenario():
+        host = _host()
+        host._node_id = "node"
+        replies = [
+            await host.reserve(f"sb-{i}", "ticket", {"CPU": 1}, 0.5) for i in range(3)
+        ]
+        return replies, dict(host._reservations)
+
+    replies, reservations = asyncio.run(scenario())
+    assert [reply.get("error_code") for reply in replies] == [
+        None,
+        "misplaced",
+        "timeout",
+    ]
+    assert reservations == {"sb-0": here}
+    assert removed == [elsewhere, pending]
+
+
+def test_a_reservation_placed_on_another_node_probes_again(monkeypatch):
+    """The probe's node is no reservation: when Ray puts the group elsewhere,
+    the create probes again rather than report that no node has room."""
+    nodes = ["a" * 56, "b" * 56]
+    resolver = _node_resolver(monkeypatch, nodes)
+    probed = []
+
+    async def select_node(bundle):
+        probed.append(nodes[len(probed)])
+        return probed[-1]
+
+    def node_host(node_id):
+        async def reserve(name, ticket, bundle, timeout):
+            if node_id == nodes[0]:
+                return {"error_code": "misplaced", "message": "elsewhere"}
+            return {"ok": True}
+
+        async def add(*args):
+            return {"ok": True}
+
+        actor = SimpleNamespace(
+            reserve=SimpleNamespace(remote=reserve), add=SimpleNamespace(remote=add)
+        )
+        return f"host-{node_id}", actor
+
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    monkeypatch.setattr(resolver, "_node_host", node_host)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert probed == nodes
+    assert handle.host_name == f"host-{nodes[1]}"
+    assert handle.sandbox_id.startswith(f"sb-{nodes[1][:10]}")
 
 
 @pytest.mark.parametrize("registered", [False, True])
