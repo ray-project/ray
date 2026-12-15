@@ -7,11 +7,9 @@ times. Here each is decoded once:
 
 - The listing decodes the delete files that two or more data files name
   (``decode_listed_deletes``), since those data files may land in different
-  read tasks. Each manifest row carries its own file's positions.
-- The listing also reads each Puffin file once and gives each data file its
-  deletion vector (Iceberg v3: a bitmap of the file's deleted rows, kept with
-  other files' bitmaps in one Puffin file). Each manifest row carries its own
-  file's bitmap, or null.
+  read tasks, and reads each Puffin file once for its deletion vectors
+  (Iceberg v3: a Roaring bitmap of one data file's deleted rows). Each manifest
+  row carries one bitmap of its own file's rows that both delete, or null.
 - A read task decodes the rest (``ReadTaskDeletes``), each once, and drops each
   after the last data file that needs it.
 
@@ -22,6 +20,7 @@ through PyIceberg's ``_read_deletes``.
 
 from __future__ import annotations
 
+import array
 import bisect
 import collections
 from dataclasses import dataclass
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.manifest import DataFile
     from pyiceberg.table import FileScanTask
+    from pyroaring import BitMap64
 
 # Bytes a decoded position takes: Iceberg's ``pos`` is an int64.
 BYTES_PER_POSITION = 8
@@ -68,30 +68,21 @@ _VECTOR_HEADER_BYTES = 8
 _VECTOR_CHECKSUM_BYTES = 4
 # The blob property naming the data file a deletion vector belongs to.
 _REFERENCED_DATA_FILE_PROPERTY = "referenced-data-file"
-# The bitmap is Roaring's 64-bit portable format
-# (https://github.com/RoaringBitmap/RoaringFormatSpec): a count of 32-bit
-# bitmaps (8 bytes), then per bitmap its key, the high 32 bits of its
-# positions (4 bytes), and the bitmap.
-_BITMAP_COUNT_BYTES = 8
-_BITMAP_KEY_BYTES = 4
 
 
 @dataclass(frozen=True)
 class ListedDeletes:
-    """For one data file: the delete files the listing read, the rows they
-    delete from it, and its deletion vector."""
+    """For one data file: the delete files the listing read, and the rows they
+    delete from it."""
 
     # Paths of the delete files the listing read; the read task skips them.
     delete_files: FrozenSet[str]
-    # The data file's deleted row numbers, int64.
-    positions: pa.ChunkedArray
-    # The data file's deletion vector bitmap, as stored in its Puffin file.
-    deletion_vector: Optional[bytes] = None
+    # The data file's deleted rows, or None if none. Serialized, it is an
+    # Iceberg deletion vector's bitmap.
+    deleted_rows: Optional["BitMap64"] = None
 
 
-NO_LISTED_DELETES = ListedDeletes(
-    delete_files=frozenset(), positions=pa.chunked_array([], pa.int64())
-)
+NO_LISTED_DELETES = ListedDeletes(delete_files=frozenset())
 
 
 def decode_listed_deletes(
@@ -107,18 +98,19 @@ def decode_listed_deletes(
     3. In parallel, decode the kept ones and read each Puffin file's deletion
        vectors. A bitmap takes about a bit per row of its data file at most,
        so they aren't budgeted.
-    4. Regroup per data file.
+    4. Merge each data file's rows into one bitmap.
 
     Args:
         io: The table's ``FileIO``.
         tasks: Every scan task of the read, one per data file.
 
     Returns:
-        Per data file path, the delete files read for it, their positions and
-        its deletion vector. A data file naming none of them is absent.
+        Per data file path, the delete files read for it and the rows they
+        delete. A data file naming none of them is absent.
     """
     from pyiceberg.manifest import FileFormat
     from pyiceberg.utils.concurrent import ExecutorFactory
+    from pyroaring import BitMap64
 
     delete_files: Dict[str, "DataFile"] = {}
     # Delete file path -> the data files naming it.
@@ -156,22 +148,25 @@ def decode_listed_deletes(
         puffin_paths,
     )
     read_files: Dict[str, Set[str]] = collections.defaultdict(set)
-    chunks: Dict[str, List[pa.Array]] = collections.defaultdict(list)
+    deleted_rows: Dict[str, BitMap64] = collections.defaultdict(BitMap64)
     for path, positions in zip(shared_paths, decoded):
         for data_path in data_paths_naming[path]:
             read_files[data_path].add(path)
             if data_path in positions:
-                chunks[data_path].extend(positions[data_path].chunks)
-    bitmaps: Dict[str, bytes] = {}
-    for path, bitmaps_in_file in zip(puffin_paths, vectors):
+                # pyroaring reads an ``array.array`` fast but iterates numpy.
+                # Positions are never negative, so int64 bytes read as uint64.
+                deleted_rows[data_path].update(
+                    array.array("Q", positions[data_path].to_numpy().tobytes())
+                )
+    for path, vectors_in_file in zip(puffin_paths, vectors):
         for data_path in data_paths_naming[path]:
             read_files[data_path].add(path)
-        bitmaps.update(bitmaps_in_file)
+        for data_path, vector in vectors_in_file.items():
+            deleted_rows[data_path] |= vector
     return {
         data_path: ListedDeletes(
             delete_files=frozenset(paths),
-            positions=pa.chunked_array(chunks[data_path], pa.int64()),
-            deletion_vector=bitmaps.get(data_path),
+            deleted_rows=deleted_rows.get(data_path) or None,
         )
         for data_path, paths in read_files.items()
     }
@@ -179,13 +174,14 @@ def decode_listed_deletes(
 
 def _read_deletion_vectors(
     *, io: "FileIO", path: str, data_paths: AbstractSet[str]
-) -> Dict[str, bytes]:
+) -> Dict[str, "BitMap64"]:
     """The deletion vector bitmaps Puffin file ``path`` holds for ``data_paths``.
 
     PyIceberg drops a deletion vector's offset when it plans, so this reads the
     whole file and finds each bitmap through the footer, as ``PuffinFile`` does.
     """
     from pyiceberg.table.puffin import Footer
+    from pyroaring import BitMap64
 
     with io.new_input(path).open() as f:
         puffin = f.read()
@@ -202,33 +198,16 @@ def _read_deletion_vectors(
                 raise ValueError(f"Compressed deletion vector in {path}")
             start = blob.offset + _VECTOR_HEADER_BYTES
             end = blob.offset + blob.length - _VECTOR_CHECKSUM_BYTES
-            bitmaps[data_path] = puffin[start:end]
+            bitmaps[data_path] = BitMap64.deserialize(puffin[start:end])
     return bitmaps
-
-
-def _deletion_vector_positions(bitmap: bytes) -> pa.ChunkedArray:
-    """The int64 row positions a deletion vector bitmap holds."""
-    from pyroaring import BitMap
-
-    count = int.from_bytes(bitmap[:_BITMAP_COUNT_BYTES], byteorder="little")
-    start = _BITMAP_COUNT_BYTES
-    chunks = []
-    for _ in range(count):
-        high = int.from_bytes(bitmap[start : start + _BITMAP_KEY_BYTES], "little")
-        low = BitMap.deserialize(bitmap[start + _BITMAP_KEY_BYTES :])
-        # The format doesn't store a bitmap's size, so measure it.
-        start += _BITMAP_KEY_BYTES + len(low.serialize())
-        positions = np.frombuffer(low.to_array(), np.uint32).astype(np.int64)
-        chunks.append(positions + (high << 32))
-    return pa.chunked_array(chunks, pa.int64())
 
 
 class ReadTaskDeletes:
     """The positions each of one read task's data files loses.
 
     Decodes each delete file the listing didn't, once, when the first data file
-    naming it is read, and drops it after the last. Turns a data file's
-    deletion vector into positions when that file is read.
+    naming it is read, and drops it after the last. Turns the listing's bitmap
+    of a data file's deleted rows into positions when that file is read.
     """
 
     def __init__(
@@ -290,10 +269,10 @@ class ReadTaskDeletes:
             for d in self._own_delete_files[index]
             if data_path in self._held[d.file_path]
         ]
-        listed = self._listed[index]
-        deleted.append(listed.positions)
-        if listed.deletion_vector is not None:
-            deleted.append(_deletion_vector_positions(listed.deletion_vector))
+        listed = self._listed[index].deleted_rows
+        if listed is not None:
+            positions = np.frombuffer(listed.to_array(), np.uint64).view(np.int64)
+            deleted.append(pa.chunked_array([pa.array(positions)]))
         # Empty arrays dropped: any array at all stops PyIceberg pushing the
         # row filter into the Parquet scan.
         return [positions for positions in deleted if len(positions)]

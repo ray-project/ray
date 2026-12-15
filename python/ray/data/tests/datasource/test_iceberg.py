@@ -4646,7 +4646,9 @@ class TestIcebergDatasourceV2:
         )
 
     def test_manifest_carries_listed_deletes(self):
-        """The listing's decoded positions survive the manifest round trip."""
+        """The listing's deleted rows survive the manifest round trip."""
+        from pyroaring import BitMap64
+
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501
             ListedDeletes,
         )
@@ -4659,8 +4661,7 @@ class TestIcebergDatasourceV2:
         first, second = list(table.scan().plan_files())[:2]
         listed = ListedDeletes(
             delete_files=frozenset({"s3://t/deletes.parquet"}),
-            positions=pa.chunked_array([[0, 2], [5]], pa.int64()),
-            deletion_vector=b"bitmap",
+            deleted_rows=BitMap64([0, 2, 5, 2**33]),
         )
         manifest = manifest_from_scan_tasks(
             tasks=[first, second], listed_deletes={first.file.file_path: listed}
@@ -4668,11 +4669,9 @@ class TestIcebergDatasourceV2:
 
         first_listed, second_listed = listed_deletes_from_manifest(manifest=manifest)
         assert first_listed.delete_files == listed.delete_files
-        assert first_listed.positions.to_pylist() == [0, 2, 5]
-        assert first_listed.deletion_vector == b"bitmap"
+        assert first_listed.deleted_rows == listed.deleted_rows
         assert second_listed.delete_files == frozenset()
-        assert second_listed.positions.to_pylist() == []
-        assert second_listed.deletion_vector is None
+        assert second_listed.deleted_rows is None
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
