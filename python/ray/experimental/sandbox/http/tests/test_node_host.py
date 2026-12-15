@@ -351,6 +351,26 @@ def test_busy_cluster_never_admits_without_a_reservation(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_refused_demand_does_not_refuse_a_smaller_one(monkeypatch):
+    """After a growth fails, only demands at least as large are told "full"
+    without another try: one oversized request doesn't close the node."""
+    monkeypatch.setattr(node_host, "_FULL_SECONDS", 3600.0)
+    monkeypatch.setattr(node_host, "_FULL_MAX_SECONDS", 3600.0)
+
+    async def scenario():
+        host = _slab_host(monkeypatch, free=4.0)
+        large = await host.admit("sb-large", "ticket", {"CPU": 8.0}, 5)
+        assert large["error_code"] == "full" and host.asked == [1]
+        assert await host.admit("sb-small", "ticket", {"CPU": 0.25}, 5) == {"ok": True}
+        assert host.reserved == [4.0] and host.asked == [1, 1]
+        for demand in (8.0, 16.0):
+            again = await host.admit("sb-again", "ticket", {"CPU": demand}, 5)
+            assert again["error_code"] == "full"
+        return host.asked
+
+    assert asyncio.run(scenario()) == [1, 1]
+
+
 def test_failed_growths_in_a_row_are_retried_ever_less_often(monkeypatch):
     """A node that stays full, or a group Ray keeps placing elsewhere, costs
     a look at the node (and a group created and removed) per try, so each
@@ -596,6 +616,8 @@ def test_admit_skips_full_hosts_and_stops_after_its_probes(monkeypatch):
     create asks a bounded number of hosts, so a create on a nearly full
     cluster doesn't ask every host in turn."""
     monkeypatch.setattr(resolver_module, "_MAX_ADMIT_PROBES", 3)
+    # No host is asked again while the test runs.
+    monkeypatch.setattr(resolver_module, "_FULL_HOST_SECONDS", 3600.0)
     nodes = [f"{i:010d}" + "0" * 46 for i in range(8)]
     resolver = _node_resolver(monkeypatch, nodes)
     full = {"error_code": "full", "message": "full"}
@@ -623,6 +645,35 @@ def test_admit_skips_full_hosts_and_stops_after_its_probes(monkeypatch):
     assert [r is not None for r in results] == [False, False, True, True]
     assert sum(h.calls.count("admit") for h in hosts.values()) == 3 + 3 + 2 + 1
     assert asked == list(range(8))
+
+
+def test_a_full_host_is_still_asked_for_a_smaller_demand(monkeypatch):
+    """A host that refused a large sandbox is skipped for ones at least as
+    large, not for a small one it may well have room for."""
+    monkeypatch.setattr(resolver_module, "_FULL_HOST_SECONDS", 3600.0)
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+    asked = []
+
+    def admit(name, ticket, demand, budget):
+        asked.append(demand["CPU"])
+        assert 0 < budget <= resolver_module._ADMIT_TIMEOUT_SECONDS
+        return {"ok": True} if demand["CPU"] < 4 else {"error_code": "full"}
+
+    host = _FakeHost(node, admit=admit, add=lambda *a: {"ok": True})
+    resolver._node_hosts[node] = ("host", host)
+    ctor = {"spec": {}, "settings": {}}
+
+    async def scenario():
+        resolver._cpu_nodes(refresh=True)
+        return [
+            await resolver._admit({"CPU": cpus}, ctor) is not None
+            for cpus in (8.0, 0.25, 8.0, 16.0, 4.0, 4.0)
+        ]
+
+    assert asyncio.run(scenario()) == [False, True, False, False, False, False]
+    # The 8 and 16 CPUs after the refusal of 8, and the second 4, never ask.
+    assert asked == [8.0, 0.25, 4.0]
 
 
 def test_a_probe_the_resolver_gives_up_on_holds_no_share(monkeypatch):

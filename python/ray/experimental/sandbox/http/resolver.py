@@ -16,7 +16,7 @@ from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.node_host import SandboxNodeHost
+from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _at_least
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.util.annotations import PublicAPI
 
@@ -264,8 +264,9 @@ class RayActorHandleResolver:
         self._nodes_at = 0.0
         self._refreshing_nodes = False
         self._refresh_task: Any = None
-        # Node id -> when this resolver may ask its host for room again.
-        self._full_hosts: Dict[str, float] = {}
+        # Node id -> when this resolver may ask its host for room again, and
+        # the demand the host refused: a smaller one is still worth asking.
+        self._full_hosts: Dict[str, Tuple[float, Dict[str, float]]] = {}
         self._spread = itertools.count()
 
     def _actor_class(self) -> Any:
@@ -347,18 +348,21 @@ class RayActorHandleResolver:
         if not nodes:
             return None
         start = next(self._spread)
-        now = time.monotonic()
         full = self._full_hosts
         probes = 0
         for i in range(len(nodes)):
             node_id = nodes[(start + i) % len(nodes)]
-            if full and full.get(node_id, 0.0) > now:
+            # The clock is read for each host: a probe can take seconds.
+            until, smallest = full.get(node_id, (0.0, {}))
+            if until > time.monotonic() and _at_least(demand, smallest):
                 continue
             if probes >= _MAX_ADMIT_PROBES:
                 break
             probes += 1
             name = _hosted_sandbox_id(node_id)
             ticket = uuid.uuid4().hex
+            # A host that doesn't answer is skipped whatever the demand.
+            refused: Dict[str, float] = {}
             try:
                 host_name, host, result = await asyncio.wait_for(
                     self._probe_host(
@@ -383,11 +387,12 @@ class RayActorHandleResolver:
                     return await self._activate(
                         host_name, host, name, ticket, ctor_kwargs
                     )
-            full[node_id] = time.monotonic() + _FULL_HOST_SECONDS
+                refused = demand
+            full[node_id] = (time.monotonic() + _FULL_HOST_SECONDS, refused)
             if len(full) > 4 * len(nodes):
                 # Nodes that left the cluster since they were marked.
                 self._full_hosts = {
-                    n: t for n, t in full.items() if t > time.monotonic()
+                    n: mark for n, mark in full.items() if mark[0] > time.monotonic()
                 }
                 full = self._full_hosts
         return None

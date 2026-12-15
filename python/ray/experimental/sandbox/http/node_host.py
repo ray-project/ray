@@ -41,14 +41,19 @@ _SLAB_IDLE_SECONDS = 60.0
 # this would only wait for a node to free up or join (and show the
 # autoscaler demand nobody has), so it is released instead.
 _SLAB_PLACEMENT_SECONDS = 1.0
-# After a failed growth the host answers "full" at once for this long, so a
-# burst on a full cluster doesn't wait out a placement per admit. Each
-# growth in a row that fails doubles the time, up to the maximum: a node
-# that stays full is asked what it has free, and Ray for a group it cannot
-# place, ever less often.
+# After a failed growth the host answers "full" at once for this long to
+# demands no smaller than the one that failed, so a burst on a full cluster
+# doesn't wait out a placement per admit. Each growth in a row that fails
+# doubles the time, up to the maximum: a node that stays full is asked what
+# it has free, and Ray for a group it cannot place, ever less often.
 _FULL_SECONDS = 1.0
 _FULL_MAX_SECONDS = 30.0
 _EPSILON = 1e-9
+
+
+def _at_least(demand: Dict[str, float], refused: Dict[str, float]) -> bool:
+    """True if ``demand`` asks for no less of any resource than ``refused`` did."""
+    return all(demand.get(k, 0.0) + _EPSILON >= v for k, v in refused.items())
 
 
 class _Slab:
@@ -171,9 +176,10 @@ class SandboxNodeHost:
         # The demands of the admits waiting for a growth, each under its own
         # key: two admits may ask for the same amount.
         self._waiting: Dict[object, Dict[str, float]] = {}
-        # Until _full_until, an admit no slab has room for gets "full"
-        # without a growth. The next growth that fails sets that for
+        # Until _full_until, a demand at least as large as _refused gets
+        # "full" without a growth. The next growth that fails sets that for
         # _full_seconds.
+        self._refused: Dict[str, float] = {}
         self._full_until = 0.0
         self._full_seconds = _FULL_SECONDS
         # Sandbox id -> ticket of each abort that found nothing to cancel
@@ -336,7 +342,7 @@ class SandboxNodeHost:
         deadline = loop.time() + budget
         slab = self._fitting_slab(demand)
         if slab is None:
-            if loop.time() < self._full_until:
+            if self._refuses(demand):
                 return self._full()
             waiting = object()
             self._waiting[waiting] = demand
@@ -346,10 +352,11 @@ class SandboxNodeHost:
                     if (
                         slab is None
                         and loop.time() < deadline
-                        and loop.time() >= self._full_until
+                        and not self._refuses(demand)
                     ):
                         slab = await self._grow(demand)
                         if slab is None:
+                            self._refused = demand
                             self._full_until = loop.time() + self._full_seconds
                             self._full_seconds = min(
                                 2 * self._full_seconds, _FULL_MAX_SECONDS
@@ -373,6 +380,12 @@ class SandboxNodeHost:
 
     def _full(self) -> Dict[str, Any]:
         return {"error_code": "full", "message": "no sandbox capacity on this node"}
+
+    def _refuses(self, demand: Dict[str, float]) -> bool:
+        """True while a growth for a demand no larger than this just failed."""
+        return asyncio.get_running_loop().time() < self._full_until and _at_least(
+            demand, self._refused
+        )
 
     def _fitting_slab(self, demand: Dict[str, float]) -> Optional[_Slab]:
         for slab in self._slabs:
