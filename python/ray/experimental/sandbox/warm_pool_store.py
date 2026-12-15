@@ -92,8 +92,9 @@ class WarmPoolStore(abc.ABC):
 
         Returns:
             The profile's ready entries that haven't expired, in no
-            particular order. Callers that all take the first entry should
-            get different ones, so that they don't all go to one host.
+            particular order. A store may return them in the same order to
+            every caller, so callers should pick among them at random: those
+            that all took the first entry would all go to one host.
         """
 
 

@@ -554,6 +554,8 @@ Call `close` to delete the sandboxes the pool still holds. It waits for the boot
 A warm pool belongs to the runtime that booted it, and only that runtime's `create` calls take its sandboxes. With pools on many actors, a caller needs to know which actor has a sandbox ready. Give the runtimes a `WarmPoolStore`, and each runtime publishes its pool to the store whenever the pool changes and every 10 seconds. The published records cover every sandbox in the pool, whether ready or in use. Callers ask the store for ready sandboxes and send each `create` call to the actor that holds one. `RayWarmPoolStore` keeps the records in a detached actor:
 
 ```python
+import random
+
 import ray
 from ray.experimental.sandbox import RayWarmPoolStore
 from ray.experimental.sandbox.runtime import SandboxRuntime
@@ -568,6 +570,9 @@ class SandboxHost:
             warm_pool_store=store,
         )
 
+    def ready(self, timeout_seconds: float = 300) -> bool:
+        return self.runtime.wait_for_warm_pool(timeout_seconds)
+
     def run(self, command: str, warm_sandbox=None) -> str:
         # Takes the listed sandbox if it's still ready, else another one.
         instance_id = self.runtime.create(**PROFILE, warm_sandbox=warm_sandbox)
@@ -578,25 +583,35 @@ class SandboxHost:
 
 store = RayWarmPoolStore()
 hosts = [SandboxHost.options(name=f"sandbox-host-{i}").remote(store) for i in range(4)]
+# Wait for the pools to fill. A host publishes its pool a moment after.
+ray.get([host.ready.remote() for host in hosts])
 
-# One create per ready record, each sent to the record's host for its sandbox.
-commands = ["python -c 'print(1 + 1)'", "python -c 'print(2 + 2)'"]
-entries = store.ready("py")
-runs = [
-    ray.get_actor(entry.host).run.remote(command, entry.sandbox_id)
-    for entry, command in zip(entries, commands)
-]
-runs += [hosts[0].run.remote(command) for command in commands[len(entries) :]]
-print(ray.get(runs))
+def run_in_sandbox(command: str) -> str:
+    entries = store.ready("py")
+    # Try the records in a random order, so that callers who read the same
+    # records don't all go to the same host.
+    random.shuffle(entries)
+    for entry in entries:
+        try:
+            host = ray.get_actor(entry.host)
+            return ray.get(host.run.remote(command, entry.sandbox_id))
+        except (ValueError, ray.exceptions.RayActorError):
+            # The host died after its last publish: try the next record.
+            continue
+    # The store lists no ready sandbox, or none yet: any host boots one.
+    return ray.get(random.choice(hosts).run.remote(command))
+
+for command in ["python -c 'print(1 + 1)'", "python -c 'print(2 + 2)'"]:
+    print(run_in_sandbox(command))
 ```
 
-A runtime publishes under its actor's name, which is the name that `ray.get_actor` finds. A store keeps one set of records for each host name, so an actor without a name has to set `warm_pool_host`, and so do actors that share a name across namespaces. `ready` returns a profile's sandboxes in no particular order, so callers that each take the first one spread over the hosts. Each record holds a sandbox's profile `name`, slot, state, and node.
+A runtime publishes under its actor's name, which is the name that `ray.get_actor` finds. A store keeps one set of records for each host name, so an actor without a name has to set `warm_pool_host`, and so do actors that share a name across namespaces. `ready` returns a profile's ready sandboxes in no particular order, and a store may give every caller the same order. Pick among them at random, as the example does: callers that all took the first record would all go to one host. Each record holds a sandbox's profile `name`, slot, state, and node.
 
 With a store, every profile needs a `name`, and callers ask the store for ready sandboxes by it. The image can't stand in for a name, because hosts can spell one image differently and profiles with different CPU or memory can share an image. Give one name to the profiles that boot the same sandboxes, on whichever host, and to no others.
 
 Only the runtime hands out its sandboxes, and only the ones still ready on it, so the store can lag without harm, and no sandbox goes to two `create` calls. Pass the record's `sandbox_id` as `warm_sandbox`, and the call takes that sandbox if it's still ready, so the sandbox you get is the one whose record you picked. A record reserves nothing, though. If another call took that sandbox first, or it died, the call takes any other ready sandbox, and boots one cold if the runtime has none ready.
 
-Records expire 30 seconds after their host's last publish, so an actor that dies drops out.
+Records expire 30 seconds after their host's last publish, so an actor that dies drops out. Until then the store still lists its sandboxes, so a caller has to expect a record whose host is gone, as the example does.
 
 To keep the records in your own database, subclass `WarmPoolStore` and implement two methods. `publish(host, entries)` replaces the records of `host`, and an empty list removes them. `ready(profile)` returns the profile's ready records that haven't expired. For example, with a table whose columns follow `WarmPoolEntry`'s fields:
 
