@@ -308,6 +308,30 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   bool GetObjectsFromPlasma(const std::vector<ObjectID> &object_ids,
                             std::vector<std::unique_ptr<RayObject>> *results);
 
+  /// The outcome of PinAndReportMovedObject.
+  enum class MovedObjectPinResult {
+    /// This node holds the primary copy, either already or after the pin.
+    kPinned,
+    /// The copy is not in the store, so a later pull of the object can still
+    /// bring it here as a move.
+    kNotInStore,
+    /// The owner is missing or dead, the object is being freed, or the copy here
+    /// holds an error, so the object must not be pinned and no later pull will bring
+    /// it here.
+    kNotPinnable,
+  };
+
+  /// Pin the local copy of a moved object as its primary copy and report the
+  /// new primary to the owner. Nothing to do if this node already holds the
+  /// primary copy.
+  ///
+  /// \param object_id The moved object.
+  /// \param owner_address The address of the object's owner.
+  /// \return Whether the object is pinned and, if not, why. An object that is
+  /// not pinned is left alone.
+  MovedObjectPinResult PinAndReportMovedObject(const ObjectID &object_id,
+                                               const rpc::Address &owner_address);
+
   /// Get the local drain request.
   std::optional<rpc::DrainRayletRequest> GetLocalDrainRequest() const {
     return cluster_resource_scheduler_.GetLocalResourceManager().GetLocalDrainRequest();
@@ -362,6 +386,9 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   void FreeLocalObjects(const std::vector<ObjectID> &object_ids);
 
   FRIEND_TEST(NodeManagerStaticTest, TestHandleReportWorkerBacklog);
+  FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgs);
+  FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgsSkipsErrorObject);
+  FRIEND_TEST(NodeManagerTest, TestPinAndReportMovedObject);
 
   /// Handle an accepted client connection.
   void HandleAccept(const boost::system::error_code &error);
@@ -450,6 +477,18 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// \param object_refs The objects that are requested.
   void AsyncWait(const std::shared_ptr<ClientConnection> &client,
                  const std::vector<rpc::ObjectReference> &object_refs);
+
+  /// Handle the args an actor task moves (TaskArg.is_move), before the wait
+  /// that fetches them starts: a local copy that is not the primary is pinned as
+  /// the new primary now, and any other arg this node does not hold the primary
+  /// copy of is recorded so that its pull pins the copy on arrival.
+  ///
+  /// \param worker_id The worker that will run the task.
+  /// \param refs The task's args.
+  /// \param is_move Parallel to `refs`: whether the task moves the arg.
+  void HandleMovedActorCallArgs(const WorkerID &worker_id,
+                                const std::vector<rpc::ObjectReference> &refs,
+                                const std::vector<bool> &is_move);
 
   /// Start a get request for the requested objects.
   ///
@@ -992,12 +1031,25 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// The number of workers killed not by memory above threshold since last report.
   uint64_t number_workers_killed_ = 0;
 
+  /// Moved objects pinned here as the new primary copy, and moved objects that were
+  /// not pinned because no later pull will bring them here: the owner is missing or
+  /// dead, the object is pending deletion, or the copy holds an error. A copy that
+  /// left the store before its pin is pulled again and counted when it lands.
+  uint64_t num_moved_objects_pinned_ = 0;
+  uint64_t num_moved_objects_pin_failed_ = 0;
+
   /// Managers all bundle-related operations.
   PlacementGroupResourceManager &placement_group_resource_manager_;
 
   /// `version` for the RaySyncer COMMANDS channel. Monotonically incremented each time
   /// we issue a GC command so that none of the messages are dropped.
   int64_t gc_command_sync_version_ = 0;
+
+  // Controls the lifecycle of the CgroupManager. Declared before
+  // `worker_killing_policy_`, `add_process_to_system_cgroup_hook_`, and
+  // `memory_monitors_` so all objects that hold/call references to the manager
+  // are destroyed before the manager itself is torn down.
+  std::unique_ptr<CgroupManagerInterface> cgroup_manager_;
 
   /// The Policy for selecting the worker to kill when the node runs out of memory.
   std::unique_ptr<WorkerKillingPolicyInterface> worker_killing_policy_;
@@ -1009,14 +1061,11 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   bool worker_killing_in_progress_ ABSL_GUARDED_BY(worker_killing_in_progress_mutex_) =
       false;
 
-  /// Monitors node memory usage and triggers kill callbacks when pressure is detected.
-  std::vector<std::unique_ptr<MemoryMonitorInterface>> memory_monitors_;
-
   /// Used to move the dashboard and runtime_env agents into the system cgroup.
   AddProcessToCgroupHook add_process_to_system_cgroup_hook_;
 
-  // Controls the lifecycle of the CgroupManager.
-  std::unique_ptr<CgroupManagerInterface> cgroup_manager_;
+  /// Monitors node memory usage and triggers kill callbacks when pressure is detected.
+  std::vector<std::unique_ptr<MemoryMonitorInterface>> memory_monitors_;
 
   std::atomic_bool &shutting_down_;
 

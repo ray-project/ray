@@ -1,5 +1,7 @@
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -11,6 +13,7 @@ from ray.train.v2._internal.constants import (
     is_v2_enabled,
 )
 from ray.train.v2.jax import JaxTrainer
+from ray.train.v2.jax.config import _setup_jax_distributed_environment
 
 assert is_v2_enabled()
 
@@ -926,6 +929,14 @@ def test_scaling_config_validation():
         )
 
 
+def test_default_scaling_config():
+    """JaxTrainer falls back to the default ScalingConfig when none is passed."""
+    trainer = JaxTrainer(lambda: None)
+    assert trainer.scaling_config == ScalingConfig()
+    assert not trainer.backend_config.use_tpu
+    assert not trainer.backend_config.use_gpu
+
+
 def train_func_with_collate_fn(config):
     import numpy as np
 
@@ -997,6 +1008,74 @@ def test_single_host_data_iterator_collate_fn(ray_tpu_single_host, tmp_path):
         assert len(r["batches"]) == 2
         for batch_shape in r["batches"]:
             assert batch_shape == (16, 2)
+
+
+@pytest.mark.parametrize(
+    "use_tpu, jax_platforms, expected_events",
+    [
+        (True, "", ["wait_vfio", "jax_init"]),
+        (False, "cpu", ["jax_init"]),
+    ],
+)
+def test_setup_jax_distributed_waits_for_tpu_vfio_ready(
+    monkeypatch, use_tpu, jax_platforms, expected_events
+):
+    """Verifies TPU setup waits for worker VFIO release before jax.distributed.initialize."""
+    events = []
+    fake_jax = SimpleNamespace(
+        distributed=SimpleNamespace(
+            initialize=lambda *args, **kwargs: events.append("jax_init")
+        )
+    )
+    monkeypatch.setenv("JAX_PLATFORMS", jax_platforms)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    with patch(
+        "ray.train.v2.jax.config.wait_for_tpu_vfio_ready",
+        side_effect=lambda: events.append("wait_vfio"),
+    ):
+        _setup_jax_distributed_environment(
+            master_addr_with_port="127.0.0.1:1234",
+            num_workers=2,
+            index=0,
+            use_tpu=use_tpu,
+            use_gpu=False,
+            resources_per_worker={"TPU": 4} if use_tpu else {"CPU": 1},
+        )
+    assert events == expected_events
+
+
+@pytest.mark.parametrize(
+    "ray_visible_devices, gpus_per_worker, expected_local_device_ids",
+    [("1", 1, [0]), ("2,3", 2, [0, 1]), (None, 2, [0, 1])],
+)
+def test_setup_jax_distributed_keeps_ray_assigned_gpus(
+    monkeypatch, ray_visible_devices, gpus_per_worker, expected_local_device_ids
+):
+    """JAX GPU setup keeps the CUDA_VISIBLE_DEVICES that Ray assigned to the worker."""
+    init_args = []
+    fake_jax = SimpleNamespace(
+        distributed=SimpleNamespace(
+            initialize=lambda *args, **kwargs: init_args.append(args)
+        )
+    )
+    monkeypatch.setenv("JAX_PLATFORMS", "")
+    if ray_visible_devices is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ray_visible_devices)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    _setup_jax_distributed_environment(
+        master_addr_with_port="127.0.0.1:1234",
+        num_workers=2,
+        index=1,
+        use_tpu=False,
+        use_gpu=True,
+        resources_per_worker={"GPU": gpus_per_worker},
+    )
+    assert os.environ.get("CUDA_VISIBLE_DEVICES") == ray_visible_devices
+    assert init_args == [("127.0.0.1:1234", 2, 1, expected_local_device_ids)]
 
 
 if __name__ == "__main__":
