@@ -4,10 +4,10 @@ import sys
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray
 from ray._common.deprecation import Deprecated
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, PublicAPI
 from ray.rllib.utils.typing import (
     TensorShape,

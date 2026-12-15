@@ -14,20 +14,20 @@
 
 #include "ray/core_worker/core_worker.h"
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <future>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/time/clock.h"
-#include "mock/ray/gcs_client/gcs_client.h"
-#include "mock/ray/object_manager/plasma/client.h"
 #include "ray/asio/fake_periodical_runner.h"
 #include "ray/common/buffer.h"
 #include "ray/common/ray_config.h"
@@ -48,6 +48,7 @@
 #include "ray/core_worker/task_submission/normal_task_submitter.h"
 #include "ray/core_worker_rpc_client/core_worker_client_pool.h"
 #include "ray/core_worker_rpc_client/fake_core_worker_client.h"
+#include "ray/gcs_rpc_client/fake_gcs_client.h"
 #include "ray/object_manager/plasma/fake_plasma_client.h"
 #include "ray/observability/fake_metric.h"
 #include "ray/observability/fake_ray_event_recorder.h"
@@ -60,9 +61,53 @@
 namespace ray {
 namespace core {
 
-using ::testing::_;
-using ::testing::InvokeWithoutArgs;
-using ::testing::Return;
+/// FakeRayletClient that captures PinObjectIDs callbacks for test control.
+class TestRayletClient : public rpc::FakeRayletClient {
+ public:
+  void PinObjectIDs(
+      const rpc::Address &caller_address,
+      const std::vector<ObjectID> &object_ids,
+      const ObjectID &generator_id,
+      const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) override {
+    pin_callbacks_.push_back(callback);
+  }
+
+  size_t FlushPinCallbacks(bool success = true) {
+    auto callbacks = std::move(pin_callbacks_);
+    pin_callbacks_.clear();
+    for (const auto &callback : callbacks) {
+      rpc::PinObjectIDsReply reply;
+      reply.add_successes(success);
+      callback(Status::OK(), std::move(reply));
+    }
+    return callbacks.size();
+  }
+
+  std::vector<rpc::ClientCallback<rpc::PinObjectIDsReply>> pin_callbacks_;
+};
+
+/// One UpdateGeneratorBackpressureConsumed request: executor, generator, consumed count.
+using ConsumedUpdate = std::tuple<WorkerID, ObjectID, int64_t>;
+
+/// FakeCoreWorkerClient that records the consumed-count updates sent to its worker.
+class ConsumedUpdateRecordingClient : public rpc::FakeCoreWorkerClient {
+ public:
+  ConsumedUpdateRecordingClient(WorkerID worker_id, std::vector<ConsumedUpdate> *log)
+      : worker_id_(worker_id), log_(log) {}
+
+  void UpdateGeneratorBackpressureConsumed(
+      rpc::UpdateGeneratorBackpressureConsumedRequest &&request,
+      const rpc::ClientCallback<rpc::UpdateGeneratorBackpressureConsumedReply> &callback)
+      override {
+    log_->emplace_back(worker_id_,
+                       ObjectID::FromBinary(request.generator_id()),
+                       request.total_num_object_consumed());
+  }
+
+ private:
+  WorkerID worker_id_;
+  std::vector<ConsumedUpdate> *log_;
+};
 
 class CoreWorkerTest : public ::testing::Test {
  public:
@@ -88,6 +133,7 @@ class CoreWorkerTest : public ::testing::Test {
            std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *returns,
            std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_returns,
            std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+           std::shared_ptr<RayObject> *streaming_generator_completion_error,
            std::shared_ptr<LocalMemoryBuffer> &creation_task_exception_pb_bytes,
            bool *is_retryable_error,
            std::string *actor_repr_name,
@@ -107,14 +153,16 @@ class CoreWorkerTest : public ::testing::Test {
         io_service_, /*record_stats=*/false, /*local_address=*/"");
 
     auto core_worker_client_pool =
-        std::make_shared<rpc::CoreWorkerClientPool>([](const rpc::Address &) {
-          return std::make_shared<rpc::FakeCoreWorkerClient>();
+        std::make_shared<rpc::CoreWorkerClientPool>([this](const rpc::Address &addr) {
+          return std::make_shared<ConsumedUpdateRecordingClient>(
+              WorkerID::FromBinary(addr.worker_id()), &consumed_updates_);
         });
 
+    test_raylet_client_ = std::make_shared<TestRayletClient>();
     auto raylet_client_pool = std::make_shared<rpc::RayletClientPool>(
-        [](const rpc::Address &) { return std::make_shared<rpc::FakeRayletClient>(); });
+        [this](const rpc::Address &) { return test_raylet_client_; });
 
-    mock_gcs_client_ = std::make_shared<gcs::MockGcsClient>();
+    fake_gcs_client_ = std::make_shared<gcs::FakeGcsClient>();
 
     auto fake_local_raylet_rpc_client = std::make_shared<rpc::FakeRayletClient>();
     local_raylet_client_ = fake_local_raylet_rpc_client;
@@ -157,7 +205,7 @@ class CoreWorkerTest : public ::testing::Test {
         rpc_address_,
         object_info_publisher.get(),
         fake_object_info_subscriber.get(),
-        [](const NodeID &) { return false; },
+        [this](const NodeID &node_id) { return dead_nodes_.contains(node_id); },
         [this](const ObjectID &object_id, const absl::flat_hash_set<NodeID> &locations) {
           core_worker_->FreeObjectOnNodesAsync(object_id, locations);
         },
@@ -179,7 +227,7 @@ class CoreWorkerTest : public ::testing::Test {
         rpc_address_);
 
     auto task_event_buffer = std::make_unique<worker::TaskEventBufferImpl>(
-        std::make_unique<gcs::MockGcsClient>(),
+        std::make_unique<gcs::FakeGcsClient>(),
         std::make_unique<rpc::EventAggregatorClientImpl>(0, *client_call_manager_),
         "test_session",
         NodeID::Nil(),
@@ -201,9 +249,10 @@ class CoreWorkerTest : public ::testing::Test {
         [](const ActorID &actor_id) {
           return std::make_shared<rpc::FakeCoreWorkerClient>();
         },
-        mock_gcs_client_,
+        fake_gcs_client_,
         fake_task_by_state_gauge_,
         fake_total_lineage_bytes_gauge_,
+        fake_task_retry_submissions_counter_,
         /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
         /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
         /*free_stale_unconsumed_generator_objects_async=*/
@@ -213,27 +262,31 @@ class CoreWorkerTest : public ::testing::Test {
     auto object_recovery_manager = std::make_unique<ObjectRecoveryManager>(
         rpc_address_,
         raylet_client_pool,
-        [](const ObjectID &object_id, const ObjectLookupCallback &callback) {
+        [this](const ObjectID &object_id, const ObjectLookupCallback &callback) {
+          object_lookup_callbacks_.push_back({object_id, callback});
           return Status::OK();
         },
         *task_manager_,
         *reference_counter_,
         *memory_store_,
-        [](const ObjectID &object_id, rpc::ErrorType reason, bool pin_object) {});
+        [this](const ObjectID &object_id, rpc::ErrorType reason, bool pin_object) {
+          failed_recoveries_[object_id] = reason;
+        },
+        fake_object_recovery_attempts_counter_);
 
     auto lease_policy = std::unique_ptr<LeasePolicyInterface>(
         std::make_unique<LocalLeasePolicy>(rpc_address_));
 
     auto lease_request_rate_limiter = std::make_shared<StaticLeaseRequestRateLimiter>(10);
 
-    actor_creator_ = std::make_shared<ActorCreator>(mock_gcs_client_->Actors());
+    actor_creator_ = std::make_shared<ActorCreator>(fake_gcs_client_->Actors());
 
     auto normal_task_submitter = std::make_unique<NormalTaskSubmitter>(
         rpc_address_,
         fake_local_raylet_rpc_client,
         core_worker_client_pool,
         raylet_client_pool,
-        mock_gcs_client_,
+        fake_gcs_client_,
         std::move(lease_policy),
         memory_store_,
         *task_manager_,
@@ -251,7 +304,7 @@ class CoreWorkerTest : public ::testing::Test {
     auto actor_task_submitter = std::make_unique<ActorTaskSubmitter>(
         *core_worker_client_pool,
         *raylet_client_pool,
-        mock_gcs_client_,
+        fake_gcs_client_,
         *memory_store_,
         *task_manager_,
         *actor_creator_,
@@ -264,9 +317,10 @@ class CoreWorkerTest : public ::testing::Test {
     actor_task_submitter_ = actor_task_submitter.get();
 
     auto actor_manager = std::make_unique<ActorManager>(
-        mock_gcs_client_, *actor_task_submitter, *reference_counter_);
+        fake_gcs_client_, *actor_task_submitter, *reference_counter_);
 
     auto periodical_runner = std::make_unique<FakePeriodicalRunner>();
+    periodical_runner_ = periodical_runner.get();
 
     // TODO(joshlee): Dependency inject socket into plasma_store_provider_ so we can
     // create a real plasma_store_provider_ and mutable_object_provider_
@@ -280,7 +334,7 @@ class CoreWorkerTest : public ::testing::Test {
         std::move(periodical_runner),
         std::move(core_worker_server),
         std::move(rpc_address_),
-        mock_gcs_client_,
+        fake_gcs_client_,
         std::move(fake_raylet_ipc_client),
         std::move(fake_local_raylet_rpc_client),
         io_thread_,
@@ -334,17 +388,47 @@ class CoreWorkerTest : public ::testing::Test {
   std::shared_ptr<rpc::FakeRayletClient> local_raylet_client_;
   pubsub::Publisher *object_info_publisher_;
   std::shared_ptr<TaskManager> task_manager_;
-  std::shared_ptr<gcs::MockGcsClient> mock_gcs_client_;
+  std::shared_ptr<gcs::FakeGcsClient> fake_gcs_client_;
   std::shared_ptr<ActorCreator> actor_creator_;
   std::shared_ptr<CoreWorker> core_worker_;
   ray::observability::FakeRayEventRecorder fake_ray_event_recorder_;
   ray::observability::FakeGauge fake_task_by_state_gauge_;
   ray::observability::FakeGauge fake_actor_by_state_gauge_;
+  ray::observability::FakeCounter fake_task_retry_submissions_counter_;
+  ray::observability::FakeCounter fake_object_recovery_attempts_counter_;
   ray::observability::FakeGauge fake_total_lineage_bytes_gauge_;
   ray::observability::FakeHistogram fake_scheduler_placement_time_ms_histogram_;
   ray::observability::FakeGauge fake_owned_object_count_gauge_;
   ray::observability::FakeGauge fake_owned_object_size_gauge_;
   std::unique_ptr<FakePeriodicalRunner> fake_periodical_runner_;
+
+  // Recovery test infrastructure.
+  FakePeriodicalRunner *periodical_runner_ = nullptr;
+  std::shared_ptr<TestRayletClient> test_raylet_client_;
+  absl::flat_hash_set<NodeID> dead_nodes_;
+  std::vector<std::pair<ObjectID, ObjectLookupCallback>> object_lookup_callbacks_;
+  absl::flat_hash_map<ObjectID, rpc::ErrorType> failed_recoveries_;
+
+  /// UpdateGeneratorBackpressureConsumed requests sent by core_worker_, in order.
+  std::vector<ConsumedUpdate> consumed_updates_;
+
+  /// Simulates GCS responding to object location lookups. Delivers the given
+  /// locations to all pending object_lookup_ callbacks, triggering
+  /// PinOrReconstructObject inside the recovery manager.
+  size_t FlushObjectLookups(
+      const absl::flat_hash_map<ObjectID, std::vector<rpc::Address>> &locations) {
+    auto callbacks = std::move(object_lookup_callbacks_);
+    object_lookup_callbacks_.clear();
+    for (const auto &[object_id, callback] : callbacks) {
+      auto it = locations.find(object_id);
+      if (it != locations.end()) {
+        callback(object_id, it->second);
+      } else {
+        callback(object_id, {});
+      }
+    }
+    return callbacks.size();
+  }
 };
 
 std::shared_ptr<RayObject> MakeRayObject(const std::string &data_str,
@@ -360,13 +444,15 @@ std::shared_ptr<RayObject> MakeRayObject(const std::string &data_str,
   return std::make_shared<RayObject>(data, metadata, std::vector<rpc::ObjectReference>());
 }
 
-TaskSpecification CreateStreamingGeneratorTaskSpec() {
+TaskSpecification CreateStreamingGeneratorTaskSpec(
+    int64_t generator_backpressure_num_objects = -1) {
   TaskSpecification task;
   task.GetMutableMessage().set_task_id(TaskID::FromRandom(JobID::FromInt(1)).Binary());
   task.GetMutableMessage().set_num_returns(1);
   task.GetMutableMessage().set_returns_dynamic(true);
   task.GetMutableMessage().set_streaming_generator(true);
-  task.GetMutableMessage().set_generator_backpressure_num_objects(-1);
+  task.GetMutableMessage().set_generator_backpressure_num_objects(
+      generator_backpressure_num_objects);
   return task;
 }
 
@@ -522,20 +608,162 @@ TEST_F(CoreWorkerTest, AsyncGeneratorUnblockNotifyFiresOnConsumptionUpdate) {
   ASSERT_EQ(count, 1);
 }
 
+// High enough that these tests never block the executor.
+constexpr int64_t kBackpressureNumObjects = 100;
+
+/// Address of a fake executor, standing in for the worker_addr an executor puts in
+/// its reports. Only the worker id is read on this path.
+rpc::Address MakeExecutorAddress(const WorkerID &worker_id) {
+  rpc::Address address;
+  address.set_worker_id(worker_id.Binary());
+  return address;
+}
+
+/// Used in place of an executor sending ReportGeneratorItemReturns for yielded item
+/// `item_index` (CoreWorker::ReportGeneratorItemReturns). Builds that request and
+/// passes it to the owner's HandleReportGeneratorItemReturns.
+void ReportGeneratorItem(CoreWorker &core_worker,
+                         const TaskSpecification &spec,
+                         const rpc::Address &executor_address,
+                         int64_t item_index) {
+  rpc::ReportGeneratorItemReturnsRequest request;
+  request.mutable_worker_addr()->CopyFrom(executor_address);
+  request.set_generator_id(spec.ReturnId(0).Binary());
+  request.set_item_index(item_index);
+  request.set_attempt_number(0);
+  auto *returned_object = request.add_returned_objects();
+  // Stream items start at return index 2; index 1 is the generator itself.
+  returned_object->set_object_id(
+      ObjectID::FromIndex(spec.TaskId(), item_index + 2).Binary());
+  // Inline, so the owner keeps it in memory and needs no plasma or node id.
+  returned_object->set_data("x");
+  rpc::ReportGeneratorItemReturnsReply reply;
+  core_worker.HandleReportGeneratorItemReturns(
+      std::move(request),
+      &reply,
+      [](Status, std::function<void()>, std::function<void()>) {});
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesMergeWhileSendIsQueued) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  for (int64_t i = 0; i < 3; i++) {
+    ReportGeneratorItem(*core_worker_, spec, executor, i);
+  }
+
+  ObjectID object_id;
+  for (int64_t i = 0; i < 3; i++) {
+    ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+    ASSERT_FALSE(object_id.IsNil());
+  }
+  // The send is queued on io_service_, which has not run yet.
+  ASSERT_TRUE(consumed_updates_.empty());
+
+  io_service_.poll();
+  // The three reads produce a single update carrying the latest count.
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 3}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdateAfterQueuedSendRunsIsSentSeparately) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, spec, executor, 1);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  io_service_.poll();
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  io_service_.poll();
+
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 1},
+                                         {executor_id, generator_id, 2}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorStreamDeletionSendsTeardownAfterQueuedCount) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, spec, executor, 1);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  task_manager_->TryDelObjectRefStream(generator_id);
+
+  io_service_.poll();
+  // The teardown is not merged into the queued count and is sent after it.
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 2},
+                                         {executor_id, generator_id, -1}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesForDifferentExecutorsAreNotMerged) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto first_executor_id = WorkerID::FromRandom();
+  const auto second_executor_id = WorkerID::FromRandom();
+
+  ReportGeneratorItem(*core_worker_, spec, MakeExecutorAddress(first_executor_id), 0);
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+
+  // The generator now reports from another worker. A send to the first worker
+  // is still queued, but this update must reach the new one.
+  ReportGeneratorItem(*core_worker_, spec, MakeExecutorAddress(second_executor_id), 1);
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+
+  io_service_.poll();
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{first_executor_id, generator_id, 1},
+                                         {second_executor_id, generator_id, 2}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesForGeneratorsOnSameExecutorAreNotMerged) {
+  // Generator tasks running concurrently on one actor share an executor and may
+  // share its actor-wide budget, so each needs its own consumed count.
+  auto first_spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  auto second_spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto first_generator_id = first_spec.ReturnId(0);
+  const auto second_generator_id = second_spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, first_spec, "call_site");
+  task_manager_->AddPendingTask(rpc_address_, second_spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, first_spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, first_spec, executor, 1);
+  ReportGeneratorItem(*core_worker_, second_spec, executor, 0);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(first_generator_id, &object_id).ok());
+  ASSERT_TRUE(
+      task_manager_->TryReadObjectRefStream(second_generator_id, &object_id).ok());
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(first_generator_id, &object_id).ok());
+
+  io_service_.poll();
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, first_generator_id, 2},
+                                         {executor_id, second_generator_id, 1}}));
+}
+
 TEST_F(CoreWorkerTest, GeneratorBackpressureSubscribesToOwnerFailureOnly) {
   const auto owner_worker_id = WorkerID::FromRandom();
   rpc::Address owner_address;
   owner_address.set_worker_id(owner_worker_id.Binary());
 
-  // Backpressure registration must never install the all-workers failure
-  // subscription. established once per owner no matter how
-  // many generator tasks it submits.
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailures(_, _))
-      .Times(0);
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .Times(1);
+  auto *worker_accessor = fake_gcs_client_->fake_worker_accessor;
 
   auto waiter = std::make_shared<TaskGeneratorBackpressureWaiter>(
       /*generator_backpressure_num_objects=*/1, []() { return Status::OK(); });
@@ -545,20 +773,34 @@ TEST_F(CoreWorkerTest, GeneratorBackpressureSubscribesToOwnerFailureOnly) {
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
 
+  // Backpressure registration must never install the all-workers failure
+  // subscription; it establishes exactly one keyed subscription per owner no
+  // matter how many generator tasks it submits.
+  EXPECT_EQ(worker_accessor->async_subscribe_to_worker_failures_call_count, 0);
+  EXPECT_EQ(std::count(worker_accessor->async_subscribe_to_worker_failure_calls.begin(),
+                       worker_accessor->async_subscribe_to_worker_failure_calls.end(),
+                       owner_worker_id),
+            1);
+
   // Once the owner dies its keyed subscription can never fire again, so the
   // sweep drops it.
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncUnsubscribeFromWorkerFailure(owner_worker_id))
-      .Times(1);
+  worker_accessor->async_unsubscribe_from_worker_failure_calls.clear();
   core_worker_->HandleOwnerDied(owner_worker_id);
+  EXPECT_EQ(
+      std::count(worker_accessor->async_unsubscribe_from_worker_failure_calls.begin(),
+                 worker_accessor->async_unsubscribe_from_worker_failure_calls.end(),
+                 owner_worker_id),
+      1);
 
   // With the owner gone, a fresh registration for it re-subscribes (the
   // liveness fetch after subscribing re-detects the death in production).
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .Times(1);
+  worker_accessor->async_subscribe_to_worker_failure_calls.clear();
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
+  EXPECT_EQ(std::count(worker_accessor->async_subscribe_to_worker_failure_calls.begin(),
+                       worker_accessor->async_subscribe_to_worker_failure_calls.end(),
+                       owner_worker_id),
+            1);
 }
 
 TEST_F(CoreWorkerTest, GeneratorBackpressureLivenessFetchTreatsMissingOwnerAsDead) {
@@ -566,28 +808,29 @@ TEST_F(CoreWorkerTest, GeneratorBackpressureLivenessFetchTreatsMissingOwnerAsDea
   rpc::Address owner_address;
   owner_address.set_worker_id(owner_worker_id.Binary());
 
-  rpc::StatusCallback subscribe_done;
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .WillOnce(::testing::SaveArg<2>(&subscribe_done));
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor, AsyncGet(owner_worker_id, _))
-      .WillOnce(::testing::Invoke(
-          [](const WorkerID &,
-             const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
-            // Alive workers are always in the worker table, so a missing row
-            // after a successful subscribe means dead-and-trimmed.
-            callback(Status::OK(), std::nullopt);
-          }));
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncUnsubscribeFromWorkerFailure(owner_worker_id))
-      .Times(1);
+  auto *worker_accessor = fake_gcs_client_->fake_worker_accessor;
+  // Alive workers are always in the worker table, so a missing row after a
+  // successful subscribe means dead-and-trimmed.
+  worker_accessor->async_get_hook =
+      [](const WorkerID &,
+         const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
+        callback(Status::OK(), std::nullopt);
+      };
 
   auto waiter = std::make_shared<TaskGeneratorBackpressureWaiter>(
       /*generator_backpressure_num_objects=*/1, []() { return Status::OK(); });
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
+  rpc::StatusCallback subscribe_done =
+      worker_accessor->async_subscribe_to_worker_failure_done;
   ASSERT_TRUE(subscribe_done);
+  worker_accessor->async_unsubscribe_from_worker_failure_calls.clear();
   subscribe_done(Status::OK());
+  EXPECT_EQ(
+      std::count(worker_accessor->async_unsubscribe_from_worker_failure_calls.begin(),
+                 worker_accessor->async_unsubscribe_from_worker_failure_calls.end(),
+                 owner_worker_id),
+      1);
 }
 
 TEST_F(CoreWorkerTest, GeneratorBackpressureSubscribeFailureKeepsClaimForResubscribe) {
@@ -595,40 +838,46 @@ TEST_F(CoreWorkerTest, GeneratorBackpressureSubscribeFailureKeepsClaimForResubsc
   rpc::Address owner_address;
   owner_address.set_worker_id(owner_worker_id.Binary());
 
-  rpc::StatusCallback subscribe_done;
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .Times(1)
-      .WillOnce(::testing::SaveArg<2>(&subscribe_done));
+  auto *worker_accessor = fake_gcs_client_->fake_worker_accessor;
 
   auto waiter = std::make_shared<TaskGeneratorBackpressureWaiter>(
       /*generator_backpressure_num_objects=*/1, []() { return Status::OK(); });
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
+  EXPECT_EQ(std::count(worker_accessor->async_subscribe_to_worker_failure_calls.begin(),
+                       worker_accessor->async_subscribe_to_worker_failure_calls.end(),
+                       owner_worker_id),
+            1);
+  rpc::StatusCallback subscribe_done =
+      worker_accessor->async_subscribe_to_worker_failure_done;
   ASSERT_TRUE(subscribe_done);
 
   // Subscribe failed but the owner is alive: keep the bookkeeping so
   // AsyncResubscribe can replay the stored operation. Do not unsubscribe.
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor, AsyncGet(owner_worker_id, _))
-      .WillOnce(::testing::Invoke(
-          [](const WorkerID &,
-             const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
-            rpc::WorkerTableData alive;
-            alive.set_is_alive(true);
-            callback(Status::OK(), alive);
-          }));
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncUnsubscribeFromWorkerFailure(owner_worker_id))
-      .Times(0);
+  worker_accessor->async_get_hook =
+      [](const WorkerID &,
+         const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
+        rpc::WorkerTableData alive;
+        alive.set_is_alive(true);
+        callback(Status::OK(), alive);
+      };
+  worker_accessor->async_unsubscribe_from_worker_failure_calls.clear();
   subscribe_done(Status::IOError("subscribe failed"));
+  EXPECT_EQ(
+      std::count(worker_accessor->async_unsubscribe_from_worker_failure_calls.begin(),
+                 worker_accessor->async_unsubscribe_from_worker_failure_calls.end(),
+                 owner_worker_id),
+      0);
 
   // Still subscribed: another registration must not start a duplicate
   // subscribe.
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .Times(0);
+  worker_accessor->async_subscribe_to_worker_failure_calls.clear();
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
+  EXPECT_EQ(std::count(worker_accessor->async_subscribe_to_worker_failure_calls.begin(),
+                       worker_accessor->async_subscribe_to_worker_failure_calls.end(),
+                       owner_worker_id),
+            0);
 }
 
 TEST_F(CoreWorkerTest, GeneratorBackpressureFailedSubscribeMissingOwnerDoesNotSweep) {
@@ -636,28 +885,29 @@ TEST_F(CoreWorkerTest, GeneratorBackpressureFailedSubscribeMissingOwnerDoesNotSw
   rpc::Address owner_address;
   owner_address.set_worker_id(owner_worker_id.Binary());
 
-  rpc::StatusCallback subscribe_done;
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncSubscribeToWorkerFailure(owner_worker_id, _, _))
-      .WillOnce(::testing::SaveArg<2>(&subscribe_done));
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor, AsyncGet(owner_worker_id, _))
-      .WillOnce(::testing::Invoke(
-          [](const WorkerID &,
-             const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
-            // Ambiguous: the subscribe failed and the row is missing, so
-            // there is no evidence the owner is dead. Do not sweep.
-            callback(Status::OK(), std::nullopt);
-          }));
-  EXPECT_CALL(*mock_gcs_client_->mock_worker_accessor,
-              AsyncUnsubscribeFromWorkerFailure(owner_worker_id))
-      .Times(0);
+  auto *worker_accessor = fake_gcs_client_->fake_worker_accessor;
+  // Ambiguous: the subscribe failed and the row is missing, so there is no
+  // evidence the owner is dead. Do not sweep.
+  worker_accessor->async_get_hook =
+      [](const WorkerID &,
+         const rpc::OptionalItemCallback<rpc::WorkerTableData> &callback) {
+        callback(Status::OK(), std::nullopt);
+      };
 
   auto waiter = std::make_shared<TaskGeneratorBackpressureWaiter>(
       /*generator_backpressure_num_objects=*/1, []() { return Status::OK(); });
   core_worker_->RegisterGeneratorBackpressureState(
       ObjectID::FromRandom(), waiter, /*actor_metadata=*/nullptr, owner_address);
+  rpc::StatusCallback subscribe_done =
+      worker_accessor->async_subscribe_to_worker_failure_done;
   ASSERT_TRUE(subscribe_done);
+  worker_accessor->async_unsubscribe_from_worker_failure_calls.clear();
   subscribe_done(Status::IOError("subscribe failed"));
+  EXPECT_EQ(
+      std::count(worker_accessor->async_unsubscribe_from_worker_failure_calls.begin(),
+                 worker_accessor->async_unsubscribe_from_worker_failure_calls.end(),
+                 owner_worker_id),
+      0);
 }
 
 TEST_F(CoreWorkerTest, HandleGetObjectStatusIdempotency) {
@@ -1091,7 +1341,7 @@ TEST_F(CoreWorkerTest, NamedActorRegisterFailureReleasesHandleReference) {
         R"({"serialized_runtime_env": "{\"env_vars\": {\"T\": \"1\"}}"})");
   };
 
-  mock_gcs_client_->mock_actor_accessor->sync_register_actor_status_ =
+  fake_gcs_client_->fake_actor_accessor->sync_register_actor_status_ =
       Status::TimedOut("injected registration timeout");
   ActorID actor_id;
   auto status = core_worker_->CreateActor(function,
@@ -1104,7 +1354,7 @@ TEST_F(CoreWorkerTest, NamedActorRegisterFailureReleasesHandleReference) {
   EXPECT_FALSE(reference_counter_->HasReference(ObjectID::ForActorHandle(actor_id)));
   EXPECT_EQ(task_manager_->NumPendingTasks(), 0);
 
-  mock_gcs_client_->mock_actor_accessor->sync_register_actor_status_ = Status::OK();
+  fake_gcs_client_->fake_actor_accessor->sync_register_actor_status_ = Status::OK();
   ActorID ok_actor_id;
   status = core_worker_->CreateActor(function,
                                      {},
@@ -1540,7 +1790,7 @@ TEST_P(HandleWaitForActorRefDeletedWhileRegisteringRetriesTest,
       });
 
   ASSERT_EQ(callback_count, 0);
-  mock_gcs_client_->mock_actor_accessor->async_register_actor_callback_(Status::OK());
+  fake_gcs_client_->fake_actor_accessor->async_register_actor_callback_(Status::OK());
   // Triggers the callbacks passed to AsyncWaitForActorRegisterFinish
   ASSERT_FALSE(actor_creator_->IsActorInRegistering(actor_id));
 
@@ -1737,6 +1987,66 @@ TEST_F(CoreWorkerTest, AddObjectOutOfScopeCallback_FiresExactlyOnce) {
   FlushObjectFreedCallbacks();  // second flush must not re-fire
 
   EXPECT_EQ(fire_count, 1);
+}
+
+TEST_F(CoreWorkerTest, RecoveryRequeuesWhenNodeDiesBetweenPinAndCallback) {
+  // Integration test for the race where a node dies after the pin reply
+  // arrives but before the GetAsync callback runs.
+
+  ObjectID object_id = ObjectID::FromRandom();
+  NodeID node_b = NodeID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+
+  // Object is owned and pinned at NodeB.
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::ELIGIBLE,
+                                     /*add_local_ref=*/true);
+  reference_counter_->UpdateObjectPinnedAtRaylet(object_id, node_b);
+
+  // NodeB dies
+  dead_nodes_.insert(node_b);
+  reference_counter_->ResetObjectsOnRemovedNode(node_b);
+
+  // Timer #1: starts recovery
+  periodical_runner_->Trigger("CoreWorker.RecoverObjects");
+  // RecoverObject posts GetAsync (object not in store) and object_lookup.
+  ASSERT_EQ(object_lookup_callbacks_.size(), 1);
+
+  // object_lookup returns NodeC as the new location.
+  NodeID node_c = NodeID::FromRandom();
+  rpc::Address node_c_address;
+  node_c_address.set_node_id(node_c.Binary());
+  ASSERT_EQ(FlushObjectLookups({{object_id, {node_c_address}}}), 1);
+
+  // PinObjectIDs RPC is sent to NodeC.
+  ASSERT_EQ(test_raylet_client_->pin_callbacks_.size(), 1);
+
+  // Pin succeeds, this calls Put(OBJECT_IN_PLASMA) which posts GetAsync callback.
+  ASSERT_EQ(test_raylet_client_->FlushPinCallbacks(/*success=*/true), 1);
+
+  // NodeC dies before the GetAsync callback runs
+  dead_nodes_.insert(node_c);
+  reference_counter_->ResetObjectsOnRemovedNode(node_c);
+
+  // Timer #2: recovery suppressed (still in objects_pending_recovery_)
+  periodical_runner_->Trigger("CoreWorker.RecoverObjects");
+  // No new object_lookup should be registered.
+  ASSERT_EQ(object_lookup_callbacks_.size(), 0);
+
+  // GetAsync callback fires
+  io_service_.poll();
+
+  // Timer #3: fresh recovery starts
+  // The callback should have requeued the object. The timer should now
+  // start a new recovery cycle.
+  periodical_runner_->Trigger("CoreWorker.RecoverObjects");
+  ASSERT_EQ(object_lookup_callbacks_.size(), 1);
+  EXPECT_EQ(object_lookup_callbacks_[0].first, object_id);
 }
 
 namespace {
@@ -2126,6 +2436,132 @@ TEST_F(CoreWorkerTest, LateLocationReportForFreedObjectFreesThatCopy) {
 
   report_location(object_id);
   EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+}
+
+// Tests that a primary-moved report makes the consumer's node the primary copy, so
+// losing the producer's node neither unpins the object nor starts its recovery.
+TEST_F(CoreWorkerTest, PrimaryMovedReportMovesThePrimaryCopy) {
+  const NodeID producer_node_id = NodeID::FromRandom();
+  const NodeID consumer_node_id = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::INELIGIBLE_PUT,
+                                     /*add_local_ref=*/true,
+                                     /*pinned_at_node_id=*/producer_node_id);
+
+  rpc::UpdateObjectLocationBatchRequest request;
+  request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+  request.set_node_id(consumer_node_id.Binary());
+  auto *update = request.add_object_location_updates();
+  update->set_object_id(object_id.Binary());
+  update->set_plasma_location_update(rpc::ObjectPlasmaLocationUpdate::ADDED);
+  update->set_primary_moved_to_node_id(consumer_node_id.Binary());
+  rpc::UpdateObjectLocationBatchReply reply;
+  core_worker_->HandleUpdateObjectLocationBatch(
+      request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+
+  bool owned_by_us = false;
+  bool spilled = false;
+  NodeID pinned_at;
+  ASSERT_TRUE(reference_counter_->IsPlasmaObjectPinnedOrSpilled(
+      object_id, &owned_by_us, &pinned_at, &spilled));
+  EXPECT_EQ(pinned_at, consumer_node_id);
+
+  reference_counter_->ResetObjectsOnRemovedNode(producer_node_id);
+  ASSERT_TRUE(reference_counter_->IsPlasmaObjectPinnedOrSpilled(
+      object_id, &owned_by_us, &pinned_at, &spilled));
+  EXPECT_EQ(pinned_at, consumer_node_id);
+  EXPECT_TRUE(reference_counter_->FlushObjectsToRecover().empty());
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
+}
+
+// Tests that when the primary copy moves to the consumer's node, the owner frees
+// the copy on the previous primary's node once, and a repeated update frees
+// nothing.
+TEST_F(CoreWorkerTest, PrimaryMovedFreesPreviousPrimaryCopy) {
+  const NodeID producer = core_worker_->GetCurrentNodeId();
+  const NodeID consumer = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::ELIGIBLE,
+                                     /*add_local_ref=*/true,
+                                     std::optional<NodeID>(producer));
+  auto report_primary_moved = [&]() {
+    rpc::UpdateObjectLocationBatchRequest request;
+    request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+    request.set_node_id(consumer.Binary());
+    auto *update = request.add_object_location_updates();
+    update->set_object_id(object_id.Binary());
+    update->set_plasma_location_update(rpc::ObjectPlasmaLocationUpdate::ADDED);
+    update->set_primary_moved_to_node_id(consumer.Binary());
+    rpc::UpdateObjectLocationBatchReply reply;
+    core_worker_->HandleUpdateObjectLocationBatch(
+        request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+  };
+
+  report_primary_moved();
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+  ASSERT_TRUE(local_raylet_client_->ReplyFreeLocalObjects());
+
+  report_primary_moved();
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+  EXPECT_FALSE(local_raylet_client_->ReplyFreeLocalObjects());
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
+}
+
+// Tests that when the consumer's node spills a moved object before its
+// primary-moved update leaves, so both arrive in one update, the owner keeps the
+// consumer's spill and frees the producer's copy.
+TEST_F(CoreWorkerTest, PrimaryMovedWithConsumerSpillKeepsConsumerSpill) {
+  const NodeID producer = core_worker_->GetCurrentNodeId();
+  const NodeID consumer = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::ELIGIBLE,
+                                     /*add_local_ref=*/true,
+                                     std::optional<NodeID>(producer),
+                                     /*tensor_transport=*/std::nullopt,
+                                     MoveState::MOVABLE);
+  ASSERT_TRUE(reference_counter_->TryCommitMoves({object_id}).ok());
+
+  rpc::UpdateObjectLocationBatchRequest request;
+  request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+  request.set_node_id(consumer.Binary());
+  auto *update = request.add_object_location_updates();
+  update->set_object_id(object_id.Binary());
+  update->mutable_spilled_location_update()->set_spilled_url("s3://consumer");
+  update->mutable_spilled_location_update()->set_spilled_to_local_storage(false);
+  update->set_primary_moved_to_node_id(consumer.Binary());
+  rpc::UpdateObjectLocationBatchReply reply;
+  core_worker_->HandleUpdateObjectLocationBatch(
+      request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+
+  rpc::WorkerObjectLocationsPubMessage object_info;
+  reference_counter_->FillObjectInformation(object_id, &object_info);
+  EXPECT_EQ(object_info.spilled_url(), "s3://consumer");
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
 }
 
 }  // namespace core

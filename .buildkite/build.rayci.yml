@@ -11,11 +11,11 @@ steps:
       - ./ci/build/copy_build_artifacts.sh wheel
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     depends_on:
       - ray-wheel-build($)
       - forge
@@ -28,6 +28,8 @@ steps:
   - name: ray-cpp-core-build
     label: "wanda: cpp core (x86_64)"
     wanda: ci/docker/ray-cpp-core.wanda.yaml
+    # TODO: drop after the move to manylinux_2_28 (see _forge.rayci.yml).
+    depends_on: bazel-glibc217-x86_64
     env_file: rayci.env
     env:
       ARCH_SUFFIX: ""
@@ -41,7 +43,7 @@ steps:
     wanda: ci/docker/ray-cpp-wheel.wanda.yaml
     env_file: rayci.env
     env:
-      PYTHON_VERSION: "3.10"  # Used for upstream images; wheel is Python-agnostic
+      PYTHON_VERSION: "3.11"  # Used for upstream images; wheel is Python-agnostic
       ARCH_SUFFIX: ""
       HOSTTYPE: "x86_64"
     tags:
@@ -49,7 +51,7 @@ steps:
       - linux_wheels
       - oss
     depends_on:
-      - ray-core-build(python=3.10)
+      - ray-core-build(python=3.11)
       - ray-cpp-core-build
       - ray-java-build
       - ray-dashboard-build
@@ -90,11 +92,11 @@ steps:
     wanda: ci/docker/ray-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -112,7 +114,6 @@ steps:
     wanda: ci/docker/ray-image-tpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -138,10 +139,10 @@ steps:
     commands:
       - aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin 029272617770.dkr.ecr.us-west-2.amazonaws.com
       - docker run --rm
-        "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py3.10-tpu
+        "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py3.11-tpu
         /bin/bash -c "python -c \"import ray; print('ray', ray.__version__); import jax; print('jax', jax.__version__)\""
     depends_on:
-      - ray-image-tpu-build(python=3.10)
+      - ray-image-tpu-build(python=3.11)
       - forge
 
   - name: ray-image-cuda-build
@@ -149,13 +150,11 @@ steps:
     wanda: ci/docker/ray-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
       cuda:
-        - "11.7.1-cudnn8"
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
         - "12.3.2-cudnn9"
@@ -165,6 +164,7 @@ steps:
         - "12.8.1-cudnn"
         - "12.9.1-cudnn"
         - "13.0.0-cudnn"
+        - "13.3.1-cudnn"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -187,7 +187,6 @@ steps:
         --python-version {{array.python}}
         --platform cpu
         --platform tpu
-        --platform cu11.7.1-cudnn8
         --platform cu11.8.0-cudnn8
         --platform cu12.1.1-cudnn8
         --platform cu12.3.2-cudnn9
@@ -197,11 +196,11 @@ steps:
         --platform cu12.8.1-cudnn
         --platform cu12.9.1-cudnn
         --platform cu13.0.0-cudnn
+        --platform cu13.3.1-cudnn
         --image-type ray
         --architecture x86_64
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -216,12 +215,34 @@ steps:
       - oss
       - skip-on-premerge
 
+  # Python 3.15 only has cpu images for now: no CUDA until cupy ships cp315
+  # wheels, and no TPU yet.
+  - label: ":crane: publish: ray py{{array.python}} (x86_64)"
+    key: ray_images_py315_push
+    instance_type: small
+    commands:
+      - bazel run //.buildkite:copy_files -- --destination docker_login
+      - bazel run //ci/ray_ci/automation:push_ray_image --
+        --python-version {{array.python}}
+        --platform cpu
+        --image-type ray
+        --architecture x86_64
+    array:
+      python:
+        - "3.15"
+    depends_on:
+      - ray-image-cpu-build($)
+    tags:
+      - python_dependencies
+      - docker
+      - oss
+      - skip-on-premerge
+
   - name: ray-extra-image-cpu-build
     label: "wanda: ray-extra py{{array.python}} cpu (x86_64)"
     wanda: ci/docker/ray-extra-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -243,13 +264,11 @@ steps:
     wanda: ci/docker/ray-extra-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
       cuda:
-        - "11.7.1-cudnn8"
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
         - "12.3.2-cudnn9"
@@ -259,6 +278,7 @@ steps:
         - "12.8.1-cudnn"
         - "12.9.1-cudnn"
         - "13.0.0-cudnn"
+        - "13.3.1-cudnn"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -322,7 +342,6 @@ steps:
       - bazel run //ci/ray_ci/automation:push_ray_image --
         --python-version {{array.python}}
         --platform cpu
-        --platform cu11.7.1-cudnn8
         --platform cu11.8.0-cudnn8
         --platform cu12.1.1-cudnn8
         --platform cu12.3.2-cudnn9
@@ -332,11 +351,11 @@ steps:
         --platform cu12.8.1-cudnn
         --platform cu12.9.1-cudnn
         --platform cu13.0.0-cudnn
+        --platform cu13.3.1-cudnn
         --image-type ray-extra
         --architecture x86_64
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"

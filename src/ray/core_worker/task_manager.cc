@@ -39,6 +39,9 @@ constexpr int64_t kTaskFailureThrottlingThreshold = 50;
 // Throttle task failure logs to once this interval.
 constexpr int64_t kTaskFailureLoggingFrequencyMillis = 5000;
 
+// Retry reason for a task resubmitted to recover a lost object it created.
+constexpr char kLineageReconstructionRetryReason[] = "LINEAGE_RECONSTRUCTION";
+
 namespace {
 
 rpc::ErrorType MapPlasmaPutStatusToErrorType(const Status &status) {
@@ -347,7 +350,17 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
     const rpc::Address &caller_address,
     const TaskSpecification &spec,
     const std::string &call_site,
-    int max_retries) {
+    int max_retries,
+    bool consume_once) {
+  // If consume_once is true, the task must be an actor task without a streaming
+  // generator or dynamic returns.
+  // TODO(karticam): Allow streaming generators in a follow-up PR. Dynamic returns stay
+  //  unsupported.
+  RAY_CHECK(!consume_once || (spec.IsActorTask() && !spec.IsStreamingGenerator() &&
+                              !spec.ReturnsDynamic()))
+      << absl::StrFormat(
+             "consume_once is only supported on non-generator actor tasks, got task %s",
+             spec.TaskId().Hex());
   int32_t max_oom_retries =
       (max_retries != 0) ? RayConfig::instance().task_oom_retries() : 0;
   RAY_LOG(DEBUG) << "Adding pending task " << spec.TaskId() << " with " << max_retries
@@ -380,6 +393,7 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
   std::vector<ObjectID> return_ids;
   return_ids.reserve(num_returns);
   auto tensor_transport = spec.TensorTransport();
+  const MoveState move_state = consume_once ? MoveState::MOVABLE : MoveState::NOT_MOVABLE;
   for (size_t i = 0; i < num_returns; i++) {
     auto return_id = spec.ReturnId(i);
     if (!spec.IsActorCreationTask()) {
@@ -406,7 +420,8 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
                                         lineage_eligibility,
                                         /*add_local_ref=*/true,
                                         /*pinned_at_node_id=*/std::optional<NodeID>(),
-                                        tensor_transport);
+                                        tensor_transport,
+                                        move_state);
     }
 
     return_ids.push_back(return_id);
@@ -486,22 +501,34 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
       return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_TASK_CANCELLED;
     }
 
-    if (task_entry.spec_.IsStreamingGenerator() &&
-        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER) {
+    const bool is_running_streaming_generator =
+        task_entry.spec_.IsStreamingGenerator() &&
+        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER;
+    if (!is_running_streaming_generator &&
+        task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
+        task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
+      // Assuming the task retry is already submitted / running.
+      RAY_LOG(DEBUG).WithField(task_id)
+          << "Task is already submitted/running, skipping resubmit";
+      return std::nullopt;
+    }
+
+    // Both paths below run the task again.
+    if (task_entry.spec_.UsesTensorTransport()) {
+      return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
+    }
+
+    if (is_running_streaming_generator) {
       if (task_entry.num_retries_left_ == 0) {
         // If the last attempt is in progress.
         return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED;
       }
       // If the task is a running streaming generator, the object may have been created,
-      // deleted, and then needed again for recovery. When the task is finished / failed,
-      // ResubmitTask will be called again.
+      // deleted, and then needed again for recovery. When the current attempt ends, the
+      // submitter resubmits the task through MarkGeneratorFailedAndResubmit, which
+      // doesn't come back through here, so anything that must block the resubmit has to
+      // be checked above.
       should_queue_generator_resubmit = true;
-    } else if (task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
-               task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
-      // Assuming the task retry is already submitted / running.
-      RAY_LOG(DEBUG).WithField(task_id)
-          << "Task is already submitted/running, skipping resubmit";
-      return std::nullopt;
     } else {
       // Going to resubmit the task now.
       SetupTaskEntryForResubmit(task_entry);
@@ -525,6 +552,7 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
   // issue #54260.
   RAY_LOG(INFO) << "Resubmitting task that produced lost plasma object, attempt #"
                 << spec.AttemptNumber() << ": " << spec.DebugString();
+  RecordTaskRetrySubmission(spec, kLineageReconstructionRetryReason);
   async_retry_task_callback_(spec, /*delay_ms=*/0);
 
   return std::nullopt;
@@ -613,6 +641,7 @@ void TaskManager::MarkGeneratorFailedAndResubmit(const TaskID &task_id) {
   // Note: Don't need to call UpdateReferencesForResubmit because CompletePendingTask or
   // FailPendingTask are not called when this is. Therefore, RemoveFinishedTaskReferences
   // never happened for this task.
+  RecordTaskRetrySubmission(spec, kLineageReconstructionRetryReason);
   async_retry_task_callback_(spec, /*delay_ms*/ 0);
 }
 
@@ -1247,14 +1276,43 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
                                       bool is_application_error) {
   RAY_LOG(DEBUG) << "Completing task " << task_id;
 
-  // Fail inconsistent streaming-generator replays before completion bookkeeping.
-  if (FailStreamingGeneratorReplayIfInconsistent(task_id, reply)) {
-    return;
-  }
-
   bool first_execution = false;
   const auto store_in_plasma_ids =
       GetTaskReturnObjectsToStoreInPlasma(task_id, &first_execution);
+  // A failed streaming generator attempt reports its serialized exception out of
+  // band: the worker cannot tell a plain retry from a lineage replay, so it always
+  // reports it. Act on it only for a lineage replay. On any first completion the
+  // error was already reported as a stream return, and the generator's own return
+  // object must keep the None completion value the worker sent.
+  if (!first_execution && reply.has_streaming_generator_completion_error()) {
+    const auto spec = GetTaskSpec(task_id);
+    // Only act when the replay left some pinned return unreported. A replay that
+    // re-reported every one has nothing to fill and must complete normally so the
+    // task stays reconstructable. Comparing with != rather than < also keeps a
+    // replay that reported more from being rewritten with the inconsistency error.
+    if (spec.has_value() && spec->IsStreamingGenerator() &&
+        static_cast<size_t>(reply.streaming_generator_return_ids_size()) !=
+            spec->NumStreamingGeneratorReturns()) {
+      RAY_LOG(DEBUG).WithField(task_id)
+          << "Finalizing a failed streaming generator lineage replay that reported "
+          << reply.streaming_generator_return_ids_size() << " of "
+          << spec->NumStreamingGeneratorReturns() << " pinned returns.";
+      // The diagnostic string can be empty even when a replay returned an error.
+      const auto error_info = gcs::GetRayErrorInfo(
+          rpc::ErrorType::TASK_EXECUTION_EXCEPTION, reply.task_execution_error());
+      FailPendingTaskInternal(task_id,
+                              rpc::ErrorType::TASK_EXECUTION_EXCEPTION,
+                              nullptr,
+                              &error_info,
+                              worker_addr,
+                              &reply);
+      return;
+    }
+  }
+
+  if (FailStreamingGeneratorReplayIfInconsistent(task_id, reply)) {
+    return;
+  }
   std::vector<ObjectID> dynamic_return_ids;
   std::vector<ObjectID> dynamic_returns_in_plasma;
   std::vector<ObjectID> direct_return_ids;
@@ -1419,10 +1477,9 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
   // If it is a streaming generator, mark the end of stream since the task is finished.
   // We handle this logic here because the lock shouldn't be held while calling
   // HandleTaskReturn. On re-execution the EOF was already pinned by the first
-  // successful attempt; stream values are rematerialized only via intermediate
-  // generator reports (retries must be reproducible). Do not copy
-  // return_objects(0) onto stream refs on app-error replay: for streaming
-  // generators the static return is intentionally serialized None.
+  // successful attempt; successful replays rematerialize stream values only
+  // through intermediate generator reports. Failed replays with serialized
+  // exceptions are finalized above.
   if (spec.IsStreamingGenerator() && first_execution) {
     const ObjectID generator_id =
         ObjectID::FromBinary(reply.return_objects(0).object_id());
@@ -1566,6 +1623,7 @@ bool TaskManager::RetryTaskIfPossible(const TaskID &task_id,
                   << " for attempt number: " << spec.AttemptNumber();
     uint32_t delay_ms =
         GetTaskRetryDelayMs(spec.AttemptNumber(), error_info.error_type());
+    RecordTaskRetrySubmission(spec, rpc::ErrorType_Name(error_info.error_type()));
     async_retry_task_callback_(spec, delay_ms);
     return true;
   } else {
@@ -1579,6 +1637,25 @@ void TaskManager::FailPendingTask(const TaskID &task_id,
                                   rpc::ErrorType error_type,
                                   const Status *status,
                                   const rpc::RayErrorInfo *ray_error_info) {
+  FailPendingTaskInternal(
+      task_id, error_type, status, ray_error_info, rpc::Address(), nullptr);
+}
+
+void TaskManager::FailPendingTaskInternal(
+    const TaskID &task_id,
+    rpc::ErrorType error_type,
+    const Status *status,
+    const rpc::RayErrorInfo *ray_error_info,
+    const rpc::Address &worker_addr,
+    const rpc::PushTaskReply *execution_error_reply) {
+  std::optional<rpc::ReturnObject> serialized_task_error;
+  size_t num_streaming_returns_to_keep = 0;
+  if (execution_error_reply != nullptr) {
+    RAY_CHECK(execution_error_reply->has_streaming_generator_completion_error());
+    serialized_task_error = execution_error_reply->streaming_generator_completion_error();
+    num_streaming_returns_to_keep =
+        execution_error_reply->streaming_generator_return_ids_size();
+  }
   // Note that this might be the __ray_terminate__ task, so we don't log
   // loudly with ERROR here.
   RAY_LOG(DEBUG) << "Task " << task_id << " failed with error "
@@ -1614,6 +1691,8 @@ void TaskManager::FailPendingTask(const TaskID &task_id,
       // precedence.
       error_type = rpc::ErrorType::TASK_CANCELLED;
       ray_error_info = nullptr;
+      serialized_task_error.reset();
+      num_streaming_returns_to_keep = 0;
     }
 
     if (status != nullptr && status->IsIntentionalSystemExit()) {
@@ -1655,14 +1734,20 @@ void TaskManager::FailPendingTask(const TaskID &task_id,
     }
   }
 
-  // The worker failed to execute the task, so it cannot be borrowing any
-  // objects.
+  // A completed execution may still have borrowers even when its replay failed.
   RemoveFinishedTaskReferences(spec,
                                /*release_lineage=*/true,
-                               rpc::Address(),
-                               ReferenceCounterInterface::ReferenceTableProto());
+                               worker_addr,
+                               execution_error_reply != nullptr
+                                   ? execution_error_reply->borrowed_refs()
+                                   : ReferenceCounterInterface::ReferenceTableProto());
 
-  MarkTaskReturnObjectsFailed(spec, error_type, ray_error_info, store_in_plasma_ids);
+  MarkTaskReturnObjectsFailed(spec,
+                              error_type,
+                              ray_error_info,
+                              store_in_plasma_ids,
+                              serialized_task_error,
+                              num_streaming_returns_to_keep);
 
   ShutdownIfNeeded();
 }
@@ -1810,7 +1895,9 @@ int64_t TaskManager::RemoveLineageReference(const ObjectID &object_id,
     submissible_tasks_.erase(it);
   }
 
-  return total_lineage_footprint_bytes_ - total_lineage_footprint_bytes_prev;
+  // LineageReleasedCallback expects the number of bytes released (>= 0). The
+  // footprint only decreases here, so return the negated delta.
+  return total_lineage_footprint_bytes_prev - total_lineage_footprint_bytes_;
 }
 
 void TaskManager::MarkTaskNoRetryInternal(const TaskID &task_id, bool canceled) {
@@ -1908,9 +1995,16 @@ void TaskManager::MarkTaskReturnObjectsFailed(
     const TaskSpecification &spec,
     rpc::ErrorType error_type,
     const rpc::RayErrorInfo *ray_error_info,
-    const absl::flat_hash_set<ObjectID> &store_in_plasma_ids) {
+    const absl::flat_hash_set<ObjectID> &store_in_plasma_ids,
+    const std::optional<rpc::ReturnObject> &serialized_task_error,
+    size_t num_streaming_returns_to_keep) {
   const TaskID task_id = spec.TaskId();
-  RayObject error(error_type, ray_error_info);
+  RayObject error = serialized_task_error.has_value()
+                        ? RayObject(MakeInlinedBuffer(serialized_task_error->data()),
+                                    MakeInlinedBuffer(serialized_task_error->metadata()),
+                                    VectorFromProtobuf<rpc::ObjectReference>(
+                                        serialized_task_error->nested_inlined_refs()))
+                        : RayObject(error_type, ray_error_info);
   RAY_LOG(DEBUG) << "Treat task as failed. task_id: " << task_id
                  << ", error_type: " << ErrorType_Name(error_type);
   int64_t num_returns = spec.NumReturns();
@@ -1960,7 +2054,8 @@ void TaskManager::MarkTaskReturnObjectsFailed(
                     error_type,
                     ray_error_info != nullptr
                         ? std::optional<rpc::RayErrorInfo>(*ray_error_info)
-                        : std::nullopt);
+                        : std::nullopt,
+                    serialized_task_error);
 
     // If it was a streaming generator, try failing all the return object refs.
     // In a normal time, it is no-op because the object ref values are already
@@ -1970,7 +2065,8 @@ void TaskManager::MarkTaskReturnObjectsFailed(
     // can overwrite them. See the test test_dynamic_generator_reconstruction_fails
     // for more details.
     auto num_streaming_generator_returns = spec.NumStreamingGeneratorReturns();
-    for (size_t i = 0; i < num_streaming_generator_returns; i++) {
+    for (size_t i = num_streaming_returns_to_keep; i < num_streaming_generator_returns;
+         i++) {
       const auto generator_return_id = spec.StreamingGeneratorReturnId(i);
       if (store_in_plasma_ids.contains(generator_return_id)) {
         Status s = put_in_local_plasma_callback_(error, generator_return_id);
@@ -2209,6 +2305,12 @@ void TaskManager::RecordMetrics() {
   task_counter_.ForEachEntry(
       [this](const std::tuple<std::string, rpc::TaskStatus, bool> &key, int64_t value)
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_) { RecordTaskState(key, value); });
+}
+
+void TaskManager::RecordTaskRetrySubmission(const TaskSpecification &spec,
+                                            const std::string &reason) {
+  task_retry_submissions_counter_.Record(1,
+                                         {{"Reason", reason}, {"Name", spec.GetName()}});
 }
 
 void TaskManager::RecordTaskState(

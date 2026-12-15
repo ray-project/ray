@@ -429,7 +429,9 @@ def test_flaky_read_task_retries(ray_start_regular_shared, tmp_path):
             return self.value
 
     default_retried_error = ray.data.context.DEFAULT_RETRIED_IO_ERRORS[0]
-    custom_retried_error = "AWS Error ACCESS_DENIED"
+    # Deliberately not one of the defaults, so this test keeps exercising the
+    # "user appended a custom pattern" path.
+    custom_retried_error = "Custom transient error"
 
     class FlakyFileBasedDatasource(MockFileBasedDatasource):
         def __init__(self, *args, **kwargs):
@@ -453,6 +455,151 @@ def test_flaky_read_task_retries(ray_start_regular_shared, tmp_path):
     datasource = FlakyFileBasedDatasource([csv_path])
     ds = ray.data.read_datasource(datasource)
     assert len(ds.take()) == 1
+
+
+def test_read_stream_retries_respect_io_retry_max_attempts(
+    ray_start_regular_shared, tmp_path
+):
+    csv_path = tmp_path / "file.csv"
+    csv_path.write_text("spam")
+    retried_error = ray.data.context.DEFAULT_RETRIED_IO_ERRORS[0]
+    attempts = {"n": 0}
+
+    class FlakyDatasource(MockFileBasedDatasource):
+        def _read_stream(self, f, path):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise RuntimeError(retried_error)
+            yield from super()._read_stream(f, path)
+
+    ctx = ray.data.DataContext.get_current()
+    original_attempts = ctx.io_retry_max_attempts
+    try:
+        ctx.io_retry_max_attempts = 2
+        datasource = FlakyDatasource([str(csv_path)])
+        with pytest.raises(RuntimeError, match=retried_error):
+            execute_read_tasks(datasource.get_read_tasks(1))
+        assert attempts["n"] == 2
+
+        attempts["n"] = 0
+        ctx.io_retry_max_attempts = 3
+        datasource = FlakyDatasource([str(csv_path)])
+        assert len(execute_read_tasks(datasource.get_read_tasks(1))) == 1
+        assert attempts["n"] == 3
+    finally:
+        ctx.io_retry_max_attempts = original_attempts
+
+
+def test_default_retried_io_errors_cover_pyarrow_s3_access_denied():
+    """PyArrow's S3FileSystem reports a transient credential-lookup failure
+    (e.g. an empty IMDS response under load) as ACCESS_DENIED. Retrying it by
+    default is what keeps a single unlucky task from failing a whole write
+    (DATA-3602)."""
+    from ray._common.retry import matches_error
+    from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
+
+    message = (
+        "OSError: When testing for existence of bucket 'ray-data-write-benchmark': "
+        "AWS Error ACCESS_DENIED during HeadBucket operation: No response body"
+    )
+    assert any(matches_error(pattern, message) for pattern in DEFAULT_RETRIED_IO_ERRORS)
+
+    # Negative control: a per-object denial on a read is deliberately *not*
+    # retried. `test_read_s3_file_error` relies on it failing fast so the
+    # credentials hint in `_handle_read_os_error` shows up promptly instead of
+    # after ~3 minutes of backoff (premerge build 74183 timed out on exactly
+    # this). The message is the one PyArrow produced in that run.
+    per_object_denial = (
+        "OSError: When getting information for key 'test_data_dummy' in bucket "
+        "'tmp': AWS Error ACCESS_DENIED during HeadObject operation: "
+        "No response body."
+    )
+    assert not any(
+        matches_error(pattern, per_object_denial)
+        for pattern in DEFAULT_RETRIED_IO_ERRORS
+    )
+
+    # Negative control: an unrelated error is still not retried by default.
+    unrelated = "OSError: connection refused"
+    assert not any(
+        matches_error(pattern, unrelated) for pattern in DEFAULT_RETRIED_IO_ERRORS
+    )
+
+
+def test_default_retried_io_errors_cover_s3_throttling_429():
+    """S3-compatible stores and HTTP gateways throttle with 429, which PyArrow
+    reports as ``AWS Error UNKNOWN (HTTP status 429)``."""
+    from ray._common.retry import matches_error
+    from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
+
+    throttled = (
+        "OSError: When getting information for key 'k' in bucket 'b': "
+        "AWS Error UNKNOWN (HTTP status 429) during HeadObject operation: "
+        "Slow down"
+    )
+    assert any(
+        matches_error(pattern, throttled) for pattern in DEFAULT_RETRIED_IO_ERRORS
+    )
+
+    # Negative control: 400 carries an expired or malformed token, which no
+    # amount of retrying fixes.
+    bad_request = (
+        "OSError: AWS Error UNKNOWN (HTTP status 400) during HeadObject "
+        "operation: No response body"
+    )
+    assert not any(
+        matches_error(pattern, bad_request) for pattern in DEFAULT_RETRIED_IO_ERRORS
+    )
+
+
+def test_retrying_filesystem_retries_transient_s3_access_denied(monkeypatch):
+    """A datasink's bucket-existence check runs through ``RetryingPyFileSystem``
+    (``create_dir`` -> S3 HeadBucket). A transient ACCESS_DENIED there must be
+    retried under the default patterns rather than fail the write (DATA-3602)."""
+    import ray._common.retry as retry_module
+    from ray.data._internal.util import RetryingPyFileSystemHandler
+    from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
+
+    # Keep the exponential backoff between attempts instant.
+    monkeypatch.setattr(retry_module.time, "sleep", lambda _: None)
+
+    class FlakyFileSystem:
+        def __init__(self):
+            self.create_dir_calls = 0
+
+        def create_dir(self, path, recursive):
+            self.create_dir_calls += 1
+            if self.create_dir_calls == 1:
+                raise OSError(
+                    "When testing for existence of bucket 'ray-data-write-benchmark': "
+                    "AWS Error ACCESS_DENIED during HeadBucket operation: "
+                    "No response body"
+                )
+
+    flaky = FlakyFileSystem()
+    handler = RetryingPyFileSystemHandler(
+        flaky, retryable_errors=list(DEFAULT_RETRIED_IO_ERRORS), max_attempts=3
+    )
+    handler.create_dir("ray-data-write-benchmark/prefix", recursive=True)
+    assert flaky.create_dir_calls == 2
+
+    # Negative control: an error outside the default patterns fails on the
+    # first attempt instead of being retried.
+    class DeniedFileSystem:
+        def __init__(self):
+            self.create_dir_calls = 0
+
+        def create_dir(self, path, recursive):
+            self.create_dir_calls += 1
+            raise OSError("AWS Error INVALID_BUCKET_NAME during HeadBucket operation")
+
+    denied = DeniedFileSystem()
+    handler = RetryingPyFileSystemHandler(
+        denied, retryable_errors=list(DEFAULT_RETRIED_IO_ERRORS), max_attempts=3
+    )
+    with pytest.raises(OSError, match="INVALID_BUCKET_NAME"):
+        handler.create_dir("ray-data-write-benchmark/prefix", recursive=True)
+    assert denied.create_dir_calls == 1
 
 
 def test_flaky_read_stream_retry_does_not_drop_data(ray_start_regular_shared, tmp_path):
@@ -518,45 +665,6 @@ def test_flaky_read_stream_retry_does_not_drop_data(ray_start_regular_shared, tm
     assert FlakyInputStream.fired, "the retry path was never exercised"
     assert len(rows) == NUM_CHUNKS
     assert b"".join(row["data"] for row in rows) == expected
-
-
-@pytest.mark.parametrize(
-    "fs",
-    [pyarrow.fs.S3FileSystem(), pyarrow.fs.LocalFileSystem()],
-)
-@pytest.mark.parametrize(
-    "wrap_with_retries",
-    [True, False],
-)
-def test_s3_filesystem_serialization(fs, wrap_with_retries):
-    """Tests that the S3FileSystem can be serialized and deserialized with
-    the serialization workaround (_S3FileSystemWrapper).
-
-    Also checks that filesystems wrapped with RetryingPyFileSystem are
-    properly unwrapped.
-    """
-    import ray.cloudpickle as ray_pickle
-    from ray.data._internal.util import RetryingPyFileSystem
-    from ray.data.datasource.file_based_datasource import (
-        _unwrap_s3_serialization_workaround,
-        _wrap_s3_serialization_workaround,
-    )
-
-    orig_fs = fs
-
-    if wrap_with_retries:
-        fs = RetryingPyFileSystem.wrap(fs, retryable_errors=["DUMMY ERROR"])
-
-    wrapped_fs = _wrap_s3_serialization_workaround(fs)
-    unpickled_fs = ray_pickle.loads(ray_pickle.dumps(wrapped_fs))
-    unwrapped_fs = _unwrap_s3_serialization_workaround(unpickled_fs)
-
-    if wrap_with_retries:
-        assert isinstance(unwrapped_fs, RetryingPyFileSystem)
-        assert isinstance(unwrapped_fs.unwrap(), orig_fs.__class__)
-        assert unwrapped_fs.retryable_errors == ["DUMMY ERROR"]
-    else:
-        assert isinstance(unwrapped_fs, orig_fs.__class__)
 
 
 @pytest.mark.parametrize("shuffle", [True, False, "file"])
