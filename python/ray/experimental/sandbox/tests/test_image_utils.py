@@ -829,7 +829,7 @@ def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
     """With one child slot, a build that waits for a slot while builds run
     here and in a child takes this process's place when its build ends, not
     the child's."""
-    monkeypatch.setattr(image_utils, "_builds", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(image_utils, "_max_builds", lambda: 2)
     here_started, here_release = threading.Event(), threading.Event()
     child_started, child_release = threading.Event(), threading.Event()
     calls = []
@@ -1131,16 +1131,21 @@ def test_a_child_build_stops_when_its_parent_dies(tmp_path):
 
 def test_a_child_build_loads_image_utils_without_ray():
     """The child entrypoint loads image_utils and the few modules it needs,
-    not Ray, whose import would cost most of a second per build."""
+    not Ray, whose import would cost most of a second per build. Loading
+    them reads no cgroup files: only the parent sizes the build slots."""
     load = (
         f"runpy.run_path({image_utils._CHILD_ENTRYPOINT!r})['_load_image_utils']"
         f"({image_utils._child_packages()!r})\n"
     )
     script = (
         "import runpy, sys\n"
+        "opened = []\n"
+        "sys.addaudithook(lambda event, args: "
+        "event == 'open' and opened.append(str(args[0])))\n"
         + load
         + "print(hasattr(sys.modules['ray'], '__file__'))\n"
         "print(' '.join(sorted(m for m in sys.modules if m.startswith('ray'))))\n"
+        "print([path for path in opened if 'cgroup' in path])\n"
     )
     result = subprocess.run(
         # -S: a site hook of the environment the tests run in may import Ray.
@@ -1150,8 +1155,9 @@ def test_a_child_build_loads_image_utils_without_ray():
         check=True,
         timeout=60,
     )
-    ray_ran, modules = result.stdout.splitlines()
+    ray_ran, modules, cgroup_files = result.stdout.splitlines()
     assert ray_ran == "False"
+    assert cgroup_files == "[]"
     assert set(modules.split()) <= {
         "ray",
         "ray.util",

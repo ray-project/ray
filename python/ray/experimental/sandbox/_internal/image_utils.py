@@ -1511,11 +1511,11 @@ def _usable_cpus(
 # and write every file through tarfile, which holds the interpreter lock, so
 # a process that pulls several images at once would build them one at a
 # time, whatever the node's CPUs. While one build runs in a process, the
-# next ones run in child interpreters, at most one per two CPUs. A build
-# takes one of these slots before it looks at this process, so builds that
-# waited for a slot use this process as soon as its build ends.
-_builds = threading.BoundedSemaphore(1 + max(1, _usable_cpus() // 2))
-_builds_lock = threading.Lock()
+# next ones run in child interpreters, at most ``_max_builds()`` in all. A
+# build waits for its turn before it looks at this process, so builds that
+# waited use this process as soon as its build ends.
+_builds = threading.Condition()
+_builds_running = 0
 _building_here = False
 # What a child runs: this module and the few it imports, without Ray.
 _CHILD_ENTRYPOINT = os.path.join(
@@ -1529,6 +1529,14 @@ _CHILD_PACKAGES = (
     "ray.experimental.sandbox",
     "ray.experimental.sandbox._internal",
 )
+
+
+@lru_cache(maxsize=1)
+def _max_builds() -> int:
+    """How many builds a process runs at once: one per two CPUs in children,
+    plus its own. The first build to ask reads the cgroup files, so a child,
+    which never asks, doesn't."""
+    return 1 + max(1, _usable_cpus() // 2)
 
 
 def _child_packages() -> Dict[str, List[str]]:
@@ -1571,21 +1579,25 @@ def _build_rootfs_image_here_or_in_a_child(
 ) -> None:
     """``_build_rootfs_image`` in this process, or in a child interpreter
     while another build runs in this process."""
-    global _building_here
+    global _builds_running, _building_here
     with _builds:
-        with _builds_lock:
-            here = not _building_here
-            _building_here = True
-        if not here:
+        _builds.wait_for(lambda: _builds_running < _max_builds())
+        _builds_running += 1
+        here = not _building_here
+        _building_here = True
+    try:
+        if here:
+            _build_rootfs_image(image, rootfs_dir, image_dir, timeout_seconds, blob_dir)
+        else:
             _build_rootfs_image_in_a_child(
                 image, rootfs_dir, image_dir, timeout_seconds, blob_dir
             )
-            return
-        try:
-            _build_rootfs_image(image, rootfs_dir, image_dir, timeout_seconds, blob_dir)
-        finally:
-            with _builds_lock:
+    finally:
+        with _builds:
+            _builds_running -= 1
+            if here:
                 _building_here = False
+            _builds.notify()
 
 
 def _build_rootfs_image_in_a_child(
