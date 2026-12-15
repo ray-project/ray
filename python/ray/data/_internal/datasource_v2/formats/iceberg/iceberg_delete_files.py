@@ -17,8 +17,9 @@ times. Here each is decoded once:
   after the last data file that needs it.
 
 ``decode_delete_file`` reads only a delete file's ``file_path`` and ``pos``
-columns and keeps the wanted data files' positions. Avro and ORC delete files go
-through PyIceberg's ``_read_deletes``.
+columns and keeps the wanted data files' positions. Other delete files (Avro,
+ORC, and Puffin files the listing skipped) go through PyIceberg's
+``_read_deletes``.
 """
 
 from __future__ import annotations
@@ -58,8 +59,7 @@ if TYPE_CHECKING:
 BYTES_PER_POSITION = 8
 
 # The most decoded positions, in bytes, the listing task holds; past it, read
-# tasks decode the remaining shared delete files. 32M deleted rows, and about
-# twice that at the listing's peak, with the manifests' copy.
+# tasks decode the remaining shared delete files. 32M deleted rows.
 _MAX_LISTING_DECODE_BYTES: NumBytes = 256 * MiB
 
 # Puffin layout, https://iceberg.apache.org/puffin-spec/. A file ends with its
@@ -70,10 +70,6 @@ _PUFFIN_FOOTER_SIZE_BYTES = 4
 # checksum (4).
 _VECTOR_HEADER_BYTES = 8
 _VECTOR_CHECKSUM_BYTES = 4
-# The blob properties naming the data file a deletion vector belongs to, and
-# how many rows it deletes.
-_REFERENCED_DATA_FILE_PROPERTY = "referenced-data-file"
-_CARDINALITY_PROPERTY = "cardinality"
 
 
 @dataclass(frozen=True)
@@ -94,14 +90,15 @@ class ListedDeletes:
     delete from it, and where its deletion vectors sit."""
 
     # Paths of the delete files the listing read; the read task skips them.
-    delete_files: FrozenSet[str]
+    delete_files: FrozenSet[str] = frozenset()
     # The rows the listed position delete files delete, or None if none.
     deleted_rows: Optional["BitMap64"] = None
     # The data file's deletion vectors; Iceberg allows at most one.
     deletion_vectors: Tuple[DeletionVector, ...] = ()
 
-
-NO_LISTED_DELETES = ListedDeletes(delete_files=frozenset())
+    def unread(self, task: "FileScanTask") -> List["DataFile"]:
+        """``task``'s delete files the listing didn't read."""
+        return [d for d in task.delete_files if d.file_path not in self.delete_files]
 
 
 def decode_listed_deletes(
@@ -111,8 +108,8 @@ def decode_listed_deletes(
     ``tasks`` name, and find where each deletion vector sits.
 
     1. Map each delete file to the data files naming it.
-    2. Keep the position delete files named by two or more, in order, while
-       their rows fit in ``_MAX_LISTING_DECODE_BYTES``. Read tasks decode the
+    2. Keep, in order, each position delete file named by two or more whose
+       rows still fit in ``_MAX_LISTING_DECODE_BYTES``. Read tasks decode the
        rest.
     3. In parallel, decode the kept ones and read each Puffin file's footer.
     4. Merge each data file's positions into one bitmap.
@@ -136,18 +133,14 @@ def decode_listed_deletes(
         for delete_file in task.delete_files:
             delete_files[delete_file.file_path] = delete_file
             data_paths_naming[delete_file.file_path].add(task.file.file_path)
-    puffin_paths = [
-        path
-        for path, delete_file in delete_files.items()
-        if delete_file.file_format == FileFormat.PUFFIN
-    ]
     budget_bytes = _MAX_LISTING_DECODE_BYTES
-    shared_paths = []
+    puffin_paths, shared_paths = [], []
     for path, data_paths in data_paths_naming.items():
-        if delete_files[path].file_format == FileFormat.PUFFIN:
-            continue
-        size_bytes = delete_files[path].record_count * BYTES_PER_POSITION
-        if len(data_paths) > 1 and size_bytes <= budget_bytes:
+        delete_file = delete_files[path]
+        size_bytes = delete_file.record_count * BYTES_PER_POSITION
+        if delete_file.file_format == FileFormat.PUFFIN:
+            puffin_paths.append(path)
+        elif len(data_paths) > 1 and size_bytes <= budget_bytes:
             shared_paths.append(path)
             budget_bytes -= size_bytes
 
@@ -173,9 +166,10 @@ def decode_listed_deletes(
             if data_path in positions:
                 # pyroaring reads an ``array.array`` fast but iterates numpy.
                 # Positions are never negative, so int64 bytes read as uint64.
-                deleted_rows[data_path].update(
-                    array.array("Q", positions[data_path].to_numpy().tobytes())
-                )
+                as_uint64 = array.array("Q")
+                for chunk in positions[data_path].chunks:
+                    as_uint64.frombytes(chunk.to_numpy().view(np.uint8))
+                deleted_rows[data_path].update(as_uint64)
     for path, vectors_in_file in zip(puffin_paths, vectors):
         for data_path in data_paths_naming[path]:
             read_files[data_path].add(path)
@@ -199,7 +193,7 @@ def _find_deletion_vectors(
     PyIceberg drops a deletion vector's offset when it plans, so this reads the
     file's footer, which lists every blob's byte range, and nothing else.
     """
-    from pyiceberg.table.puffin import Footer
+    from pyiceberg.table.puffin import PROPERTY_REFERENCED_DATA_FILE, Footer
 
     with io.new_input(path).open() as f:
         size = f.seek(0, os.SEEK_END)
@@ -211,7 +205,7 @@ def _find_deletion_vectors(
         footer = Footer.model_validate_json(f.read(footer_size))
     vectors = {}
     for blob in footer.blobs:
-        data_path = blob.properties[_REFERENCED_DATA_FILE_PROPERTY]
+        data_path = blob.properties[PROPERTY_REFERENCED_DATA_FILE]
         if data_path in data_paths:
             if blob.compression_codec is not None:
                 raise ValueError(f"Compressed deletion vector in {path}")
@@ -219,7 +213,7 @@ def _find_deletion_vectors(
                 path=path,
                 offset=blob.offset + _VECTOR_HEADER_BYTES,
                 length=blob.length - _VECTOR_HEADER_BYTES - _VECTOR_CHECKSUM_BYTES,
-                cardinality=int(blob.properties[_CARDINALITY_PROPERTY]),
+                cardinality=int(blob.properties["cardinality"]),
             )
     return vectors
 
@@ -254,12 +248,7 @@ class ReadTaskDeletes:
         self._listed = listed
         # Per task, its delete files the listing didn't read.
         self._own_delete_files: List[List["DataFile"]] = [
-            [
-                d
-                for d in task.delete_files
-                if d.file_path not in listed_for_task.delete_files
-            ]
-            for task, listed_for_task in zip(tasks, listed)
+            listed_for_task.unread(task) for task, listed_for_task in zip(tasks, listed)
         ]
         # Delete file path -> the data files of this read task that name it.
         self._data_paths_naming: Dict[str, Set[str]] = collections.defaultdict(set)
@@ -267,7 +256,8 @@ class ReadTaskDeletes:
             for delete_file in task_delete_files:
                 self._data_paths_naming[delete_file.file_path].add(task.file.file_path)
         self.read_order = _order_by_shared_deletes(
-            own_delete_files=self._own_delete_files
+            own_delete_files=self._own_delete_files,
+            data_paths_naming=self._data_paths_naming,
         )
         # Delete file path -> index of the last task in ``read_order`` naming it.
         self._last_use = {
@@ -321,22 +311,21 @@ class ReadTaskDeletes:
 
 
 def _order_by_shared_deletes(
-    *, own_delete_files: Sequence[Sequence["DataFile"]]
+    *,
+    own_delete_files: Sequence[Sequence["DataFile"]],
+    data_paths_naming: Mapping[str, AbstractSet[str]],
 ) -> List[int]:
     """Task indexes, with tasks sharing a delete file next to each other.
 
     A stable sort, so tasks sharing none keep their order.
     """
-    tasks_naming = collections.Counter(
-        d.file_path for delete_files in own_delete_files for d in delete_files
-    )
 
     def shared_paths(index: int) -> Tuple[str, ...]:
         return tuple(
             sorted(
                 d.file_path
                 for d in own_delete_files[index]
-                if tasks_naming[d.file_path] > 1
+                if len(data_paths_naming[d.file_path]) > 1
             )
         )
 

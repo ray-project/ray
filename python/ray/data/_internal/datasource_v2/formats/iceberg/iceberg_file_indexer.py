@@ -25,10 +25,11 @@ listing stops once those files hold the pushed limit's rows, as Parquet's
 footer indexer does. The sampled footers are read once planning is done.
 
 Then the listing decodes, once each, the position delete files that two or more
-listed data files name (``iceberg_delete_files``), and reads each Puffin file
-once for its deletion vectors. Each row carries one bitmap of only its own
-file's rows that both delete, so read tasks sharing a delete file don't each
-decode it. Read tasks decode the other delete files themselves. With
+listed data files name (``iceberg_delete_files``), and reads each Puffin file's
+footer for where its deletion vectors sit. Each row carries one bitmap of only
+its own file's rows those position delete files delete, and its deletion
+vector's byte range, so read tasks sharing a delete file don't each read it.
+Read tasks decode the other delete files themselves. With
 ``read_file_tasks_sequentially`` off, the reader ignores what the listing
 read, so the listing reads nothing; nor with a pushed limit, since such a read
 may open only a few files.

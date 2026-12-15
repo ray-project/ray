@@ -4647,7 +4647,7 @@ class TestIcebergDatasourceV2:
         )
 
     def test_manifest_carries_listed_deletes(self):
-        """The listing's deleted rows survive the manifest round trip."""
+        """What the listing found survives the manifest round trip."""
         from pyroaring import BitMap64
 
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501

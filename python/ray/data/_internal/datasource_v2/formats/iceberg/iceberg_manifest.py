@@ -57,7 +57,6 @@ import pyarrow as pa
 from ray import cloudpickle
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (
     BYTES_PER_POSITION,
-    NO_LISTED_DELETES,
     DeletionVector,
     ListedDeletes,
 )
@@ -138,7 +137,7 @@ def manifest_from_scan_tasks(
     if fully_matched is None:
         fully_matched = [False] * len(tasks)
     listed_per_task = [
-        (listed_deletes or {}).get(task.file.file_path, NO_LISTED_DELETES)
+        (listed_deletes or {}).get(task.file.file_path, ListedDeletes())
         for task in tasks
     ]
     pickled_tasks = [zlib.compress(cloudpickle.dumps(task), 1) for task in tasks]
@@ -215,32 +214,27 @@ def listed_deletes_from_manifest(manifest: FileManifest) -> Iterator[ListedDelet
     from pyroaring import BitMap64
 
     block = manifest.as_block()
-    assert isinstance(block, pa.Table)
-    for record_batch in block.to_batches():
-        delete_files = record_batch.column(LISTED_DELETE_FILES_COLUMN_NAME)
-        deleted_rows = record_batch.column(LISTED_DELETED_ROWS_COLUMN_NAME)
-        deletion_vectors = record_batch.column(LISTED_DELETION_VECTORS_COLUMN_NAME)
-        for index in range(record_batch.num_rows):
-            serialized = deleted_rows[index].as_py()
-            yield ListedDeletes(
-                delete_files=frozenset(delete_files[index].as_py()),
-                deleted_rows=None
-                if serialized is None
-                else BitMap64.deserialize(serialized),
-                deletion_vectors=tuple(
-                    DeletionVector(**v) for v in deletion_vectors[index].as_py()
-                ),
-            )
+    for delete_files, deleted_rows, deletion_vectors in zip(
+        block[LISTED_DELETE_FILES_COLUMN_NAME].to_pylist(),
+        block[LISTED_DELETED_ROWS_COLUMN_NAME].to_pylist(),
+        block[LISTED_DELETION_VECTORS_COLUMN_NAME].to_pylist(),
+    ):
+        yield ListedDeletes(
+            delete_files=frozenset(delete_files),
+            deleted_rows=None
+            if deleted_rows is None
+            else BitMap64.deserialize(deleted_rows),
+            deletion_vectors=tuple(DeletionVector(**v) for v in deletion_vectors),
+        )
 
 
 def _delete_memory_bytes(*, task: "FileScanTask", listed: ListedDeletes) -> int:
     """Memory a read task needs for ``task``'s deletes: the positions it holds,
     plus decoding the delete files the listing didn't."""
-    own = [d for d in task.delete_files if d.file_path not in listed.delete_files]
+    own_rows = sum(d.record_count for d in listed.unread(task))
     held = (
         (0 if listed.deleted_rows is None else len(listed.deleted_rows))
         + sum(v.cardinality for v in listed.deletion_vectors)
-        + min(task.file.record_count, sum(d.record_count for d in own))
+        + min(task.file.record_count, own_rows)
     )
-    decoding = sum(d.record_count for d in own)
-    return BYTES_PER_POSITION * held + _DECODE_BYTES_PER_DELETE_ROW * decoding
+    return BYTES_PER_POSITION * held + _DECODE_BYTES_PER_DELETE_ROW * own_rows
