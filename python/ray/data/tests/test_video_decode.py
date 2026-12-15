@@ -1,6 +1,7 @@
 import io
 import pathlib
 import sys
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -31,6 +32,19 @@ def video_path(tmp_path_factory):
     )
     path = str(tmp_path_factory.mktemp("video") / "gray.mp4")
     write_video(path, frames, fps=FPS)
+    return path
+
+
+@pytest.fixture(scope="module")
+def no_last_duration_video_path(tmp_path_factory):
+    """Like ``video_path``, but on a 1/90000 clock, for which PyAV's MP4 muxer
+    doesn't store the last frame's duration: the stream seems to end where that
+    frame starts, and its average frame rate is a little above 30."""
+    frames = np.stack(
+        [np.full((HEIGHT, WIDTH, 3), 16 + 3 * i, np.uint8) for i in range(NUM_FRAMES)]
+    )
+    path = str(tmp_path_factory.mktemp("video") / "no_last_duration.mp4")
+    write_video(path, frames, fps=FPS, time_base=Fraction(1, 90000))
     return path
 
 
@@ -103,7 +117,9 @@ def test_decode_video_selects_frames(video_path, kwargs, expected):
 
 
 @pytest.mark.parametrize("fps", [None, 10])
-def test_decode_video_windows_tile_the_video(video_path, fps):
+@pytest.mark.parametrize("video", ["video_path", "no_last_duration_video_path"])
+def test_decode_video_windows_tile_the_video(request, video, fps):
+    video_path = request.getfixturevalue(video)
     expected = decode_video(video_path, device="cpu", fps=fps, include_timestamps=True)
 
     edges = [0.0, 0.7, 1.35, 2.0]

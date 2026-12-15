@@ -3,6 +3,7 @@ import io
 import os
 import tempfile
 from contextlib import contextmanager
+from fractions import Fraction
 from typing import Any, Callable, Iterable, List, Optional
 
 import numpy as np
@@ -111,16 +112,25 @@ def write_video(
     codec: str = "libx264",
     pix_fmt: str = "yuv420p",
     options: Optional[dict] = None,
+    time_base: Optional[Fraction] = None,
 ) -> None:
-    """Encode ``frames``, an ``(N, H, W, 3)`` uint8 RGB array, with PyAV."""
+    """Encode ``frames``, an ``(N, H, W, 3)`` uint8 RGB array, with PyAV.
+
+    With ``time_base``, the frames are timestamped on that clock instead of
+    PyAV's default.
+    """
     import av
 
     with av.open(path, mode="w") as container:
         stream = container.add_stream(codec, rate=fps, options=options or {})
         stream.codec_context.height, stream.codec_context.width = frames.shape[1:3]
         stream.codec_context.pix_fmt = pix_fmt
-        for image in frames:
+        if time_base:
+            stream.codec_context.time_base = time_base
+        for i, image in enumerate(frames):
             frame = av.VideoFrame.from_ndarray(image, format="rgb24")
+            if time_base:
+                frame.time_base, frame.pts = time_base, round(i / fps / time_base)
             container.mux(stream.encode(frame))
         container.mux(stream.encode())
 
