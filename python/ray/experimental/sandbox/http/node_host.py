@@ -176,6 +176,9 @@ class SandboxNodeHost:
         # _full_seconds.
         self._full_until = 0.0
         self._full_seconds = _FULL_SECONDS
+        # Sandbox id -> ticket of each abort that found nothing to cancel
+        # yet (see abort).
+        self._aborted: Dict[str, str] = {}
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
         self._background: Set[asyncio.Task] = set()
@@ -272,6 +275,14 @@ class SandboxNodeHost:
         """Cancel only the caller's reservation, including a late add."""
         if self._tickets.get(sandbox_id) == ticket:
             await self.remove(sandbox_id)
+        elif sandbox_id not in self._tickets:
+            # The admit this cancels may still be waiting for a slab. It
+            # takes no share once it sees this, which is forgotten when a
+            # share it did take would have expired.
+            self._aborted[sandbox_id] = ticket
+            asyncio.get_running_loop().call_later(
+                _CLAIM_SECONDS, self._aborted.pop, sandbox_id, None
+            )
 
     async def add(
         self,
@@ -301,15 +312,28 @@ class SandboxNodeHost:
         return {"ok": True}
 
     async def admit(
-        self, sandbox_id: str, ticket: str, demand: Dict[str, float]
+        self, sandbox_id: str, ticket: str, demand: Dict[str, float], budget: float
     ) -> Dict[str, Any]:
         """Hold a share of a placed group until add confirms the create.
 
-        A timeout can race the reply. A probe never starts a sandbox, so
-        another host can be tried safely. An unconfirmed share expires.
+        A probe never starts a sandbox, so a caller that gets "full", or no
+        answer in time, can try another host safely. An unconfirmed share
+        expires.
+
+        Args:
+            sandbox_id: The id the caller adds the sandbox under.
+            ticket: Names this reservation in ``add`` and ``abort``.
+            demand: The resources the sandbox requests, such as
+                ``{"CPU": 0.25}``.
+            budget: How many seconds the caller still waits for the answer.
+                Nobody confirms a share taken later, so none is taken.
+
+        Returns:
+            ``{"ok": True}``, or an error with the code ``"full"``.
         """
         self._use_executor()
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget
         slab = self._fitting_slab(demand)
         if slab is None:
             if loop.time() < self._full_until:
@@ -319,7 +343,11 @@ class SandboxNodeHost:
             try:
                 async with self._grow_lock:
                     slab = self._fitting_slab(demand)
-                    if slab is None and loop.time() >= self._full_until:
+                    if (
+                        slab is None
+                        and loop.time() < deadline
+                        and loop.time() >= self._full_until
+                    ):
                         slab = await self._grow(demand)
                         if slab is None:
                             self._full_until = loop.time() + self._full_seconds
@@ -330,7 +358,13 @@ class SandboxNodeHost:
                             self._full_seconds = _FULL_SECONDS
             finally:
                 del self._waiting[waiting]
-        if slab is None:
+        # While this admit waited its caller may have given up, by the clock
+        # or with an abort: a share taken now would be held for nobody.
+        if (
+            slab is None
+            or loop.time() >= deadline
+            or self._aborted.pop(sandbox_id, None) == ticket
+        ):
             return self._full()
         slab.take(sandbox_id, demand)
         self._slab_of[sandbox_id] = slab

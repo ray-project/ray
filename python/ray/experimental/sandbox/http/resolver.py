@@ -361,7 +361,13 @@ class RayActorHandleResolver:
             ticket = uuid.uuid4().hex
             try:
                 host_name, host, result = await asyncio.wait_for(
-                    self._probe_host(node_id, name, ticket, demand),
+                    self._probe_host(
+                        node_id,
+                        name,
+                        ticket,
+                        demand,
+                        time.monotonic() + _ADMIT_TIMEOUT_SECONDS,
+                    ),
                     timeout=_ADMIT_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
@@ -387,13 +393,29 @@ class RayActorHandleResolver:
         return None
 
     async def _probe_host(
-        self, node_id: str, name: str, ticket: str, demand: Dict[str, float]
+        self,
+        node_id: str,
+        name: str,
+        ticket: str,
+        demand: Dict[str, float],
+        deadline: float,
     ) -> Tuple[str, Any, Dict[str, Any]]:
         host_name, host = self._cached_node_host(node_id) or await asyncio.to_thread(
             self._node_host, node_id
         )
         try:
-            result = await host.admit.remote(name, ticket, demand)
+            result = await host.admit.remote(
+                name, ticket, demand, deadline - time.monotonic()
+            )
+        except asyncio.CancelledError:
+            # Giving up on the answer doesn't stop the call. The host takes
+            # no share after the deadline it was given, but its clock starts
+            # when the call does, which a host still starting delays.
+            try:
+                host.abort.remote(name, ticket)
+            except Exception:
+                logger.warning("Could not cancel sandbox %s", name, exc_info=True)
+            raise
         except Exception as exc:
             if _is_actor_gone(exc) and not _is_actor_unavailable(exc):
                 self._drop_node_host(node_id, host)

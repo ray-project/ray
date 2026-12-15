@@ -198,7 +198,7 @@ def test_growth_reserves_only_what_ray_reports_free(monkeypatch):
         host = _slab_host(monkeypatch, free=2.0)
         for i in range(7):
             host._add_slab(f"full-{i}", {"CPU": 4.0}).take(f"sb-{i}", {"CPU": 4.0})
-        assert await host.admit("sb", "ticket", {"CPU": 0.25}) == {"ok": True}
+        assert await host.admit("sb", "ticket", {"CPU": 0.25}, 5) == {"ok": True}
         return host.reserved
 
     assert asyncio.run(scenario()) == [2.0]
@@ -211,7 +211,7 @@ def test_a_full_node_grows_no_slab(monkeypatch):
 
     async def scenario():
         host = _slab_host(monkeypatch, free=0)
-        return await host.admit("sb", "ticket", {"CPU": 0.25}), host.reserved
+        return await host.admit("sb", "ticket", {"CPU": 0.25}, 5), host.reserved
 
     result, reserved = asyncio.run(scenario())
     assert result["error_code"] == "full" and reserved == []
@@ -258,7 +258,7 @@ def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
             return "pg"
 
         monkeypatch.setattr(host, "_reserve_slab", reserve)
-        task = asyncio.create_task(host.admit("sb", "token", {"CPU": 0.5}))
+        task = asyncio.create_task(host.admit("sb", "token", {"CPU": 0.5}, 5))
         await asyncio.wait_for(pending.wait(), timeout=2)
         assert not task.done() and not host._sandboxes
         release.set()
@@ -273,6 +273,57 @@ def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
             await host.add("sb", {}, {}, "token")
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("gave_up", ["budget", "abort"])
+def test_an_admit_whose_caller_gave_up_takes_no_share(monkeypatch, gave_up):
+    """A caller stops waiting for a probe after its budget, or says so with
+    an abort that arrives while the slab is placed. A share taken after
+    either would be held, with its slab, for nobody."""
+
+    async def scenario():
+        host = _slab_host(monkeypatch, free=4.0)
+        placing = asyncio.Event()
+        placed = asyncio.Event()
+
+        async def reserve(shape):
+            placing.set()
+            await placed.wait()
+            return "pg"
+
+        monkeypatch.setattr(host, "_reserve_slab", reserve)
+        budget = 0.01 if gave_up == "budget" else 60
+        task = asyncio.create_task(host.admit("sb", "ticket", {"CPU": 0.5}, budget))
+        await asyncio.wait_for(placing.wait(), timeout=2)
+        if gave_up == "abort":
+            await host.abort("sb", "ticket")
+        else:
+            await asyncio.sleep(0.05)
+        placed.set()
+        result = await task
+        assert result["error_code"] == "full"
+        assert host._slabs[0].used == {"CPU": 0.0}
+        assert not host._tickets and not host._pending and not host._aborted
+        # The slab is there for the next caller, whom an abort of some
+        # other ticket doesn't stop.
+        await host.abort("sb-2", "other")
+        assert await host.admit("sb-2", "ticket", {"CPU": 0.5}, 60) == {"ok": True}
+        assert host._slabs[0].used == {"CPU": 0.5}
+
+    asyncio.run(scenario())
+
+
+def test_an_abort_with_nothing_to_cancel_is_forgotten(monkeypatch):
+    monkeypatch.setattr(node_host, "_CLAIM_SECONDS", 0.01)
+
+    async def scenario():
+        host = _host()
+        await host.abort("sb", "ticket")
+        assert host._aborted == {"sb": "ticket"}
+        await asyncio.sleep(0.05)
+        return host._aborted
+
+    assert asyncio.run(scenario()) == {}
 
 
 def test_busy_cluster_never_admits_without_a_reservation(monkeypatch):
@@ -290,7 +341,7 @@ def test_busy_cluster_never_admits_without_a_reservation(monkeypatch):
 
         monkeypatch.setattr(host, "_reserve_slab", unavailable)
         for i in range(3):
-            result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5})
+            result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5}, 5)
             assert result["error_code"] == "full"
         assert not host._sandboxes and not host._tickets and not host._slabs
         # One group was tried; the admits after it were refused at once.
@@ -317,13 +368,13 @@ def test_failed_growths_in_a_row_are_retried_ever_less_often(monkeypatch):
         monkeypatch.setattr(host, "_reserve_slab", reserve)
         waits = []
         for i in range(5):
-            result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5})
+            result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5}, 5)
             assert result["error_code"] == "full"
             waits.append(round(host._full_until - loop.time()))
             host._full_until = 0.0  # as if that time had passed
         placed.append("pg")
-        assert await host.admit("sb", "ticket", {"CPU": 4.0}) == {"ok": True}
-        again = await host.admit("sb-next", "ticket", {"CPU": 0.5})
+        assert await host.admit("sb", "ticket", {"CPU": 4.0}, 5) == {"ok": True}
+        again = await host.admit("sb-next", "ticket", {"CPU": 0.5}, 5)
         assert again["error_code"] == "full"
         waits.append(round(host._full_until - loop.time()))
         return waits
@@ -401,13 +452,13 @@ def test_slabs_on_real_placement_groups(monkeypatch):
     async def scenario():
         host = SandboxNodeHost(_Sandbox, slab={"CPU": 4.0})
         host._executor_set = True
-        assert await host.admit("sb-1", "t1", {"CPU": 0.5}) == {"ok": True}
-        assert await host.admit("sb-2", "t2", {"CPU": 0.5}) == {"ok": True}
+        assert await host.admit("sb-1", "t1", {"CPU": 0.5}, 30) == {"ok": True}
+        assert await host.admit("sb-2", "t2", {"CPU": 0.5}, 30) == {"ok": True}
         assert [slab.capacity for slab in host._slabs] == [{"CPU": 3.0}]
         assert sorted(host._slabs[0].sandboxes) == ["sb-1", "sb-2"]
         assert free_cpus() == 0
         # Nothing is left on the node, so a slab for this one has no room.
-        full = await host.admit("sb-3", "t3", {"CPU": 2.5})
+        full = await host.admit("sb-3", "t3", {"CPU": 2.5}, 30)
         assert full["error_code"] == "full" and len(host._slabs) == 1
         await host.abort("sb-1", "t1")
         await host.abort("sb-2", "t2")
@@ -574,28 +625,38 @@ def test_admit_skips_full_hosts_and_stops_after_its_probes(monkeypatch):
     assert asked == list(range(8))
 
 
-def test_slow_probe_cannot_start_a_second_sandbox(monkeypatch):
+def test_a_probe_the_resolver_gives_up_on_holds_no_share(monkeypatch):
+    """Giving up on a probe doesn't stop the call behind it. The resolver
+    aborts the ticket, so the host takes no share for a sandbox that is
+    started elsewhere, however late the call gets to run."""
+
     async def scenario():
         nodes = ["a" * 56, "b" * 56]
         resolver = _node_resolver(monkeypatch, nodes)
         resolver._cpu_nodes(refresh=True)
         monkeypatch.setattr(resolver_module, "_ADMIT_TIMEOUT_SECONDS", 0.05)
-        done = asyncio.Event()
         late = _host()
         late._add_slab("pg", {"CPU": 1})
         release = asyncio.Event()
+        answers = []
+        aborts = []
 
         async def slow(*args):
+            # The host is still starting: the call waits to run.
             await release.wait()
-            result = await late.admit(*args)
-            done.set()
-            return result
+            answers.append(await late.admit(*args))
 
         def submitted(*args):
             # A real actor call can finish after the local wait times out.
             return asyncio.shield(asyncio.create_task(slow(*args)))
 
-        first = SimpleNamespace(admit=SimpleNamespace(remote=submitted))
+        def abort(*args):
+            aborts.append(asyncio.create_task(late.abort(*args)))
+
+        first = SimpleNamespace(
+            admit=SimpleNamespace(remote=submitted),
+            abort=SimpleNamespace(remote=abort),
+        )
         second = _FakeHost(
             nodes[1], admit=lambda *a: {"ok": True}, add=lambda *a: {"ok": True}
         )
@@ -605,10 +666,14 @@ def test_slow_probe_cannot_start_a_second_sandbox(monkeypatch):
         }
         result = await resolver._admit({"CPU": 0.5}, {"spec": {}, "settings": {}})
         assert result.host is second
-        release.set()
-        await asyncio.wait_for(done.wait(), timeout=2)
-        assert not late._sandboxes
         assert second.calls == ["admit", "add"]
+        await asyncio.gather(*aborts)
+        release.set()
+        while not answers:
+            await asyncio.sleep(0.01)
+        assert answers[0]["error_code"] == "full"
+        assert late._slabs[0].used == {"CPU": 0.0}
+        assert not late._sandboxes and not late._tickets and not late._pending
 
     asyncio.run(scenario())
 
