@@ -138,7 +138,6 @@ def _create(runtime: SandboxRuntime, network: str = "none") -> str:
     return runtime.create(
         _IMAGE,
         network=network,
-        readonly=False,
         timeout_seconds=300,
         env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
         cpu=1,
