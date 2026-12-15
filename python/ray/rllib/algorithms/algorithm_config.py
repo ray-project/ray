@@ -2400,11 +2400,13 @@ class AlgorithmConfig(_Config):
                 or ``"GPU"`` in here -- use ``num_cpus_per_learner`` and
                 ``num_gpus_per_learner`` instead.
             num_aggregator_actors_per_learner: The number of aggregator actors per
-                Learner (if num_learners=0, one local learner is created). Must be at
-                least 1. Aggregator actors perform the task of a) converting episodes
-                into a train batch and b) move that train batch to the same GPU that
-                the corresponding learner is located on. Good values are 1 or 2, but
-                this strongly depends on your setup and `EnvRunner` throughput.
+                Learner (if num_learners=0, one local learner is created). A value of 0
+                (default) disables aggregator actors. A value greater than 0 enables
+                that many aggregator actors per Learner. Aggregator actors perform the
+                task of a) converting episodes into a train batch and b) move that
+                train batch to the same GPU that the corresponding learner is located
+                on. Good values are 1 or 2, but this strongly depends on your setup and
+                `EnvRunner` throughput.
             max_requests_in_flight_per_aggregator_actor: How many in-flight requests
                 are allowed per aggregator actor before new requests are dropped?
             local_gpu_idx: If `num_gpus_per_learner` > 0, and
