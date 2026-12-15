@@ -277,6 +277,7 @@ GcsActorManager::GcsActorManager(
     GCSFunctionManager &function_manager,
     std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed,
     std::function<bool(const PlacementGroupID &)> is_placement_group_registered,
+    std::function<bool(const JobID &)> is_job_registered,
     rpc::RayletClientPool &raylet_client_pool,
     rpc::CoreWorkerClientPool &worker_client_pool,
     observability::RayEventRecorderInterface &ray_event_recorder,
@@ -297,6 +298,7 @@ GcsActorManager::GcsActorManager(
       destroy_owned_placement_group_if_needed_(
           std::move(destroy_owned_placement_group_if_needed)),
       is_placement_group_registered_(std::move(is_placement_group_registered)),
+      is_job_registered_(std::move(is_job_registered)),
       runtime_env_manager_(runtime_env_manager),
       function_manager_(function_manager),
       usage_stats_client_(nullptr),
@@ -306,6 +308,7 @@ GcsActorManager::GcsActorManager(
       clock_(clock) {
   RAY_CHECK(destroy_owned_placement_group_if_needed_);
   RAY_CHECK(is_placement_group_registered_);
+  RAY_CHECK(is_job_registered_);
   actor_state_counter_ = std::make_shared<
       CounterMap<std::pair<rpc::ActorTableData::ActorState, std::string>>>();
   // On change, only retract keys that dropped to zero (emit their final 0). Live
@@ -732,6 +735,12 @@ Status GcsActorManager::RegisterActor(const ray::rpc::RegisterActorRequest &requ
   }
 
   const auto job_id = JobID::FromBinary(request.task_spec().job_id());
+  if (!is_job_registered_(job_id)) {
+    // The finished job was evicted while this request was in flight.
+    return Status::NotFound("Cannot register an actor for job " + job_id.Hex() +
+                            ": the job has finished and its metadata was removed from "
+                            "the GCS.");
+  }
 
   // Use the namespace in task options by default. Otherwise use the
   // namespace from the job.
@@ -2271,6 +2280,15 @@ std::string GcsActorManager::DebugString() const {
          << "\n- sorted_destroyed_actor_list_: "
          << sorted_destroyed_actor_observability_list_.size();
   return stream.str();
+}
+
+absl::flat_hash_set<JobID> GcsActorManager::GetJobsWithLiveActors() const {
+  // Actors that will not restart leave `registered_actors_` when they die.
+  absl::flat_hash_set<JobID> job_ids;
+  for (const auto &[actor_id, actor] : registered_actors_) {
+    job_ids.insert(actor_id.JobId());
+  }
+  return job_ids;
 }
 
 void GcsActorManager::RecordMetrics() const {

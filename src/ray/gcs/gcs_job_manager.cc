@@ -14,6 +14,7 @@
 
 #include "ray/gcs/gcs_job_manager.h"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -36,9 +37,11 @@ void GcsJobManager::Initialize(const GcsInitData &gcs_init_data) {
         std::make_shared<rpc::JobConfig>(job_table_data.config());
     function_manager_.AddJobReference(job_id);
 
-    // Recover [running_job_start_times_] from storage.
+    // Recover [running_job_start_times_] and the finished-job index from storage.
     if (!job_table_data.is_dead()) {
       running_job_start_times_.insert({job_id, job_table_data.start_time()});
+    } else {
+      TrackFinishedJob(job_id, job_table_data.end_time());
     }
   }
 }
@@ -169,6 +172,7 @@ void GcsJobManager::MarkJobAsFinished(rpc::JobTableData job_table_data,
       gcs_publisher_.PublishJob(job_id, job_table_data);
       runtime_env_manager_.RemoveURIReference(job_id.Hex());
       ClearJobInfos(job_table_data);
+      TrackFinishedJob(job_id, job_table_data.end_time());
       RAY_LOG(DEBUG).WithField(job_id) << "Marked job as finished.";
     }
     function_manager_.RemoveJobReference(job_id);
@@ -238,6 +242,67 @@ void GcsJobManager::ClearJobInfos(const rpc::JobTableData &job_data) {
   // job is finished. After `DRIVER_EXITED` state being introduced in issue
   // https://github.com/ray-project/ray/issues/21128, this line should work.
   // RAY_UNUSED(cached_job_configs_.erase(job_id));
+}
+
+void GcsJobManager::TrackFinishedJob(const JobID &job_id, int64_t end_time_ms) {
+  // A retried MarkJobFinished stores a new end time, so drop the old entry first.
+  auto [it, inserted] = finished_job_end_times_.try_emplace(job_id, end_time_ms);
+  if (!inserted) {
+    finished_jobs_.erase({it->second, job_id.Binary()});
+    it->second = end_time_ms;
+  }
+  finished_jobs_.emplace(end_time_ms, job_id.Binary());
+}
+
+void GcsJobManager::EvictFinishedJobs(absl::flat_hash_set<JobID> jobs_in_use) {
+  RAY_CHECK(thread_checker_.IsOnSameThread());
+  const size_t limit = RayConfig::instance().maximum_gcs_finished_job_cached_count();
+  if (eviction_in_flight_ || finished_jobs_.size() <= limit) {
+    return;
+  }
+  const size_t batch_size =
+      std::min<size_t>(finished_jobs_.size() - limit,
+                       RayConfig::instance().maximum_gcs_deletion_batch_size());
+
+  std::vector<JobID> batch;
+  for (const auto &entry : finished_jobs_) {
+    if (batch.size() == batch_size) {
+      break;
+    }
+    auto job_id = JobID::FromBinary(entry.second);
+    if (!jobs_in_use.contains(job_id)) {
+      batch.push_back(job_id);
+    }
+  }
+  if (batch.empty()) {
+    return;
+  }
+
+  eviction_in_flight_ = true;
+  auto on_done = [this, batch, jobs_in_use = std::move(jobs_in_use)](
+                     const Status &status) mutable {
+    RAY_CHECK(thread_checker_.IsOnSameThread());
+    eviction_in_flight_ = false;
+    if (!status.ok()) {
+      RAY_LOG(WARNING) << "Failed to delete " << batch.size()
+                       << " finished jobs from the job table: " << status;
+      return;
+    }
+    // The config cache entry goes only after the record is gone from storage, so a
+    // restarted GCS never loads a job whose config this GCS has already dropped.
+    for (const auto &job_id : batch) {
+      auto it = finished_job_end_times_.find(job_id);
+      if (it != finished_job_end_times_.end()) {
+        finished_jobs_.erase({it->second, job_id.Binary()});
+        finished_job_end_times_.erase(it);
+      }
+      cached_job_configs_.erase(job_id);
+    }
+    RAY_LOG(INFO) << "Deleted " << batch.size() << " finished jobs from the job table, "
+                  << finished_jobs_.size() << " finished jobs remain.";
+    EvictFinishedJobs(std::move(jobs_in_use));
+  };
+  gcs_table_storage_.JobTable().BatchDelete(batch, {std::move(on_done), io_context_});
 }
 
 /// Add listener to monitor the add action of nodes.
@@ -472,8 +537,7 @@ void GcsJobManager::HandleGetNextJobID(rpc::GetNextJobIDRequest request,
 
 std::shared_ptr<rpc::JobConfig> GcsJobManager::GetJobConfig(const JobID &job_id) const {
   auto it = cached_job_configs_.find(job_id);
-  RAY_CHECK(it != cached_job_configs_.end()) << "Couldn't find job with id: " << job_id;
-  return it->second;
+  return it == cached_job_configs_.end() ? nullptr : it->second;
 }
 
 void GcsJobManager::OnNodeDead(const NodeID &node_id) {

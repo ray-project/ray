@@ -201,6 +201,11 @@ class GcsServer {
   /// metrics exporter. Active GCS only; see the definition for why.
   void StartMetricsReporting();
 
+  /// Start the periodic deletion of finished jobs beyond
+  /// `maximum_gcs_finished_job_cached_count`. Active GCS only: it writes to the job
+  /// table.
+  void StartFinishedJobEviction();
+
   /// Register all GCS gRPC services on rpc_server_ in one place, so each service's
   /// gated-vs-exempt status is explicit and a new service must be added here.
   void RegisterRpcServices();

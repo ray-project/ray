@@ -14,8 +14,10 @@
 
 #include "ray/gcs/gcs_job_manager.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "ray/common/test_utils.h"
@@ -99,6 +101,77 @@ class GcsJobManagerTest : public ::testing::Test {
   ~GcsJobManagerTest() {
     io_service_.stop();
     thread_io_service_->join();
+  }
+
+  std::unique_ptr<gcs::GcsJobManager> NewJobManager(ClockInterface &clock) {
+    return std::make_unique<gcs::GcsJobManager>(*gcs_table_storage_,
+                                                *gcs_publisher_,
+                                                runtime_env_manager_,
+                                                *function_manager_,
+                                                *fake_kv_,
+                                                io_service_,
+                                                *worker_client_pool_,
+                                                *fake_ray_event_recorder_,
+                                                "test_session_name",
+                                                fake_running_job_gauge_,
+                                                fake_finished_job_counter_,
+                                                fake_job_duration_in_seconds_gauge_,
+                                                clock);
+  }
+
+  void AddJob(gcs::GcsJobManager &job_manager, const JobID &job_id) {
+    rpc::AddJobReply reply;
+    std::promise<bool> promise;
+    job_manager.HandleAddJob(
+        *GenAddJobRequest(job_id, "namespace_" + job_id.Hex()),
+        &reply,
+        [&promise](Status, std::function<void()>, std::function<void()>) {
+          promise.set_value(true);
+        });
+    (void)promise.get_future().get();
+  }
+
+  void FinishJob(gcs::GcsJobManager &job_manager, const JobID &job_id) {
+    rpc::MarkJobFinishedRequest request;
+    request.set_job_id(job_id.Binary());
+    rpc::MarkJobFinishedReply reply;
+    std::promise<bool> promise;
+    job_manager.HandleMarkJobFinished(
+        request,
+        &reply,
+        [&promise](Status, std::function<void()>, std::function<void()>) {
+          promise.set_value(true);
+        });
+    (void)promise.get_future().get();
+  }
+
+  void Evict(gcs::GcsJobManager &job_manager, absl::flat_hash_set<JobID> jobs_in_use) {
+    io_service_.post(
+        [&job_manager, jobs_in_use = std::move(jobs_in_use)]() mutable {
+          job_manager.EvictFinishedJobs(std::move(jobs_in_use));
+        },
+        "GcsJobManagerTest.Evict");
+  }
+
+  std::vector<JobID> StoredJobIds() {
+    std::promise<std::vector<JobID>> promise;
+    gcs_table_storage_->JobTable().GetAll(
+        {[&promise](absl::flat_hash_map<JobID, rpc::JobTableData> &&result) {
+           std::vector<JobID> job_ids;
+           for (const auto &[job_id, _] : result) {
+             job_ids.push_back(job_id);
+           }
+           std::sort(job_ids.begin(), job_ids.end(), [](JobID a, JobID b) {
+             return a.ToInt() < b.ToInt();
+           });
+           promise.set_value(std::move(job_ids));
+         },
+         io_service_});
+    return promise.get_future().get();
+  }
+
+  bool StoredJobsBecome(const std::vector<JobID> &expected) {
+    return WaitForCondition([&] { return StoredJobIds() == expected; }, 5000);
   }
 
  protected:
@@ -820,6 +893,93 @@ TEST_F(GcsJobManagerTest, TestNodeFailure) {
   };
 
   EXPECT_TRUE(WaitForCondition(condition, 2000));
+}
+
+TEST_F(GcsJobManagerTest, TestEvictsOldestFinishedJobsBeyondLimit) {
+  RayConfig::instance().initialize(R"({"maximum_gcs_finished_job_cached_count": 2})");
+  FakeClock clock;
+  auto job_manager = NewJobManager(clock);
+  gcs::GcsInitData gcs_init_data(*gcs_table_storage_);
+  job_manager->Initialize(gcs_init_data);
+
+  for (int i = 1; i <= 5; ++i) {
+    AddJob(*job_manager, JobID::FromInt(i));
+  }
+  // Finish jobs 4, 1, 3, 2 in that order: eviction follows end time, not job id.
+  for (int i : {4, 1, 3, 2}) {
+    FinishJob(*job_manager, JobID::FromInt(i));
+    clock.AdvanceTime(absl::Seconds(1));
+  }
+
+  Evict(*job_manager, {});
+
+  // The two newest finished jobs stay, and running job 5 does not count toward the limit.
+  EXPECT_TRUE(
+      StoredJobsBecome({JobID::FromInt(2), JobID::FromInt(3), JobID::FromInt(5)}));
+  EXPECT_EQ(job_manager->GetJobConfig(JobID::FromInt(3))->ray_namespace(),
+            "namespace_" + JobID::FromInt(3).Hex());
+  // An evicted job has no config, so late requests for it are rejected.
+  EXPECT_EQ(job_manager->GetJobConfig(JobID::FromInt(4)), nullptr);
+}
+
+TEST_F(GcsJobManagerTest, TestKeepsFinishedJobsThatAreInUse) {
+  RayConfig::instance().initialize(R"({"maximum_gcs_finished_job_cached_count": 0})");
+  FakeClock clock;
+  auto job_manager = NewJobManager(clock);
+  gcs::GcsInitData gcs_init_data(*gcs_table_storage_);
+  job_manager->Initialize(gcs_init_data);
+
+  const auto detached_actor_job = JobID::FromInt(1);
+  const auto plain_job = JobID::FromInt(2);
+  for (const auto &job_id : {detached_actor_job, plain_job}) {
+    AddJob(*job_manager, job_id);
+    FinishJob(*job_manager, job_id);
+  }
+
+  // Job 1 still has a live detached actor, so a placement group it creates later must
+  // resolve the job's namespace.
+  Evict(*job_manager, {detached_actor_job});
+  EXPECT_TRUE(StoredJobsBecome({detached_actor_job}));
+  EXPECT_EQ(job_manager->GetJobConfig(detached_actor_job)->ray_namespace(),
+            "namespace_" + detached_actor_job.Hex());
+
+  // Once the actor is gone the job goes too.
+  Evict(*job_manager, {});
+  EXPECT_TRUE(StoredJobsBecome({}));
+  EXPECT_EQ(job_manager->GetJobConfig(detached_actor_job), nullptr);
+}
+
+TEST_F(GcsJobManagerTest, TestEnforcesLimitOnJobsRecoveredAfterRestart) {
+  // Finished jobs written by an earlier GCS, which kept more of them than the limit
+  // now configured.
+  for (int i = 1; i <= 4; ++i) {
+    rpc::JobTableData job_data;
+    job_data.set_job_id(JobID::FromInt(i).Binary());
+    job_data.set_is_dead(true);
+    job_data.set_end_time(i * 1000);
+    std::promise<bool> promise;
+    gcs_table_storage_->JobTable().Put(
+        JobID::FromInt(i),
+        job_data,
+        {[&promise](Status status) { promise.set_value(status.ok()); }, io_service_});
+    ASSERT_TRUE(promise.get_future().get());
+  }
+  RayConfig::instance().initialize(
+      R"({"maximum_gcs_finished_job_cached_count": 1,
+          "maximum_gcs_deletion_batch_size": 2})");
+
+  FakeClock clock;
+  auto job_manager = NewJobManager(clock);
+  gcs::GcsInitData gcs_init_data(*gcs_table_storage_);
+  std::promise<void> loaded;
+  gcs_init_data.AsyncLoad({[&loaded] { loaded.set_value(); }, io_service_});
+  loaded.get_future().get();
+  job_manager->Initialize(gcs_init_data);
+
+  // Three jobs over the limit with a batch size of two: the pass keeps deleting until
+  // only the newest finished job is left.
+  Evict(*job_manager, {});
+  EXPECT_TRUE(StoredJobsBecome({JobID::FromInt(4)}));
 }
 
 }  // namespace ray

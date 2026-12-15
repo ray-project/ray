@@ -15,6 +15,7 @@
 #include "ray/gcs/gcs_server.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -543,6 +544,7 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
   // With leader election disabled IsLeader() is always true.
   if (IsLeader()) {
     StartMetricsReporting();
+    StartFinishedJobEviction();
   }
 
   is_started_ = true;
@@ -573,6 +575,18 @@ void GcsServer::StartMetricsReporting() {
   if (config_.metrics_agent_port > 0) {
     InitMetricsExporter(config_.metrics_agent_port);
   }
+}
+
+void GcsServer::StartFinishedJobEviction() {
+  periodical_runner_->RunFnPeriodically(
+      [this] {
+        auto jobs_in_use = gcs_actor_manager_->GetJobsWithLiveActors();
+        auto pg_jobs = gcs_placement_group_manager_->GetJobsWithLivePlacementGroups();
+        jobs_in_use.insert(pg_jobs.begin(), pg_jobs.end());
+        gcs_job_manager_->EvictFinishedJobs(std::move(jobs_in_use));
+      },
+      RayConfig::instance().gcs_finished_job_eviction_interval_ms(),
+      "GCSServer.deadline_timer.evict_finished_jobs");
 }
 
 void GcsServer::HydrateManagers(const GcsInitData &gcs_init_data) {
@@ -648,6 +662,7 @@ void GcsServer::PromoteToLeader() {
                               gcs_node_manager_->PromoteNodeManager();
                               WriteActiveOnlyKeys();
                               StartMetricsReporting();
+                              StartFinishedJobEviction();
                               RAY_LOG(INFO) << "GCS is now the active leader.";
                             },
                             io_context_provider_.GetDefaultIOContext()});
@@ -1003,6 +1018,9 @@ void GcsServer::InitGcsActorManager(
         return gcs_placement_group_manager_->IsPlacementGroupRegistered(
             placement_group_id);
       },
+      [this](const JobID &job_id) {
+        return gcs_job_manager_->GetJobConfig(job_id) != nullptr;
+      },
       raylet_client_pool_,
       worker_client_pool_,
       *ray_event_recorder_,
@@ -1036,8 +1054,12 @@ void GcsServer::InitGcsPlacementGroupManager(
       gcs_placement_group_scheduler_.get(),
       gcs_table_storage_.get(),
       *gcs_resource_manager_,
-      [this](const JobID &job_id) {
-        return gcs_job_manager_->GetJobConfig(job_id)->ray_namespace();
+      [this](const JobID &job_id) -> std::optional<std::string> {
+        auto job_config = gcs_job_manager_->GetJobConfig(job_id);
+        if (job_config == nullptr) {
+          return std::nullopt;
+        }
+        return job_config->ray_namespace();
       },
       placement_group_gauge,
       placement_group_creation_latency_in_ms_histogram,
