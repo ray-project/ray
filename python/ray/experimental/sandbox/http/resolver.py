@@ -38,6 +38,9 @@ NODE_HOST_PREFIX = "sandbox-node-host-"
 _NODE_HOST_MAX_CONCURRENCY = 100_000
 # How long the list of nodes that can run sandboxes is reused.
 _NODES_TTL_SECONDS = 30.0
+# Node listings start at most this often: each lookup of an id whose node
+# the last listing lacks needs a new one.
+_MIN_LISTING_SECONDS = 1.0
 # How long a listing waits for the node hosts to report their sandboxes.
 _LIST_HOSTS_SECONDS = 10.0
 # How long prestart waits for the hosts it started to answer.
@@ -249,14 +252,16 @@ class RayActorHandleResolver:
         # host_mode="node": node id -> (actor name, handle), and the nodes
         # that sandboxes without a reservation spread over.
         self._node_hosts: Dict[str, Tuple[str, Any]] = {}
-        # Alive nodes with CPUs, sorted, and the node each hosted sandbox id's
-        # prefix names (None for a prefix two nodes share). Replaced as a
-        # whole on each refresh, so readers need no lock or copy.
+        # Alive nodes with CPUs, sorted, and for each hosted sandbox id's
+        # prefix the nodes whose ids start with it: one, but for two nodes in
+        # about 2**40 pairs. Replaced as a whole, so readers need no lock or
+        # copy.
         self._nodes: Tuple[str, ...] = ()
         self._node_prefixes: Dict[str, Tuple[str, ...]] = {}
-        self._prefix_misses: Dict[str, float] = {}
+        # Held across a node listing, so listings run one at a time, and when
+        # the last one started.
+        self._nodes_lock = threading.Lock()
         self._nodes_at = 0.0
-        self._refreshing_nodes = False
         self._spread = itertools.count()
 
     def _actor_class(self) -> Any:
@@ -305,6 +310,15 @@ class RayActorHandleResolver:
         ).remote(self._sandbox_host_class)
         with self._lock:
             entry = self._node_hosts.setdefault(node_id, (name, handle))
+            # Ids on this node then resolve from memory (see cached), even
+            # before a node listing shows a node that joined since the last.
+            prefix = node_id[:_NODE_PREFIX_CHARS]
+            known = self._node_prefixes.get(prefix, ())
+            if node_id not in known:
+                self._node_prefixes = {
+                    **self._node_prefixes,
+                    prefix: known + (node_id,),
+                }
         return entry
 
     def prestart(self) -> int:
@@ -373,20 +387,29 @@ class RayActorHandleResolver:
                 del self._node_hosts[node_id]
 
     def _cpu_nodes(self, refresh: bool = False) -> Tuple[str, ...]:
-        """Alive nodes with CPUs, reused for a few seconds.
+        """Alive nodes with CPUs, from a listing at most _NODES_TTL_SECONDS old.
 
-        One caller refreshes a stale list while the others keep using it, so
-        a burst of lookups doesn't send the GCS a node listing each.
+        Listings run one at a time, and a caller that waited for one uses it,
+        so a burst of lookups doesn't send the GCS a node listing each.
+
+        Args:
+            refresh: Use a listing that started after this call, which shows
+                every node that a sandbox created before the call can be on.
+
+        Returns:
+            The node ids, sorted.
         """
         import ray
 
-        now = time.monotonic()
-        with self._lock:
-            stale = now - self._nodes_at > _NODES_TTL_SECONDS or not self._nodes
-            if not (stale or refresh) or (self._nodes and self._refreshing_nodes):
+        called = time.monotonic()
+        oldest = called if refresh else called - _NODES_TTL_SECONDS
+        with self._nodes_lock:
+            if self._nodes and self._nodes_at >= oldest:
                 return self._nodes
-            self._refreshing_nodes = True
-        try:
+            time.sleep(
+                max(0.0, self._nodes_at + _MIN_LISTING_SECONDS - time.monotonic())
+            )
+            started = time.monotonic()
             nodes = tuple(
                 sorted(
                     n["NodeID"]
@@ -399,12 +422,9 @@ class RayActorHandleResolver:
                 prefix = node_id[:_NODE_PREFIX_CHARS]
                 prefixes[prefix] = prefixes.get(prefix, ()) + (node_id,)
             with self._lock:
-                self._nodes, self._nodes_at = nodes, time.monotonic()
-                self._node_prefixes = prefixes
-        finally:
-            with self._lock:
-                self._refreshing_nodes = False
-        return self._nodes
+                self._nodes, self._node_prefixes = nodes, prefixes
+            self._nodes_at = started
+            return nodes
 
     def _spread_node(self) -> str:
         """A node for a sandbox that reserves nothing: round robin over CPU nodes."""
@@ -414,22 +434,16 @@ class RayActorHandleResolver:
         return nodes[next(self._spread) % len(nodes)]
 
     def _nodes_for_prefix(self, prefix: str) -> Tuple[str, ...]:
-        """The alive nodes whose ids start with ``prefix``: nearly always one."""
+        """The alive nodes whose ids start with ``prefix``: nearly always one.
+
+        A prefix the last listing lacks is looked up in one that starts after
+        this call, which has the node of any sandbox another replica created
+        before it, even on a node that joined since.
+        """
         nodes = self._node_prefixes.get(prefix)
-        if nodes is not None:
-            return nodes
-        # Polls for a lost sandbox should not each list the entire cluster.
-        # A normal refresh can still make a newly joined node visible at once.
-        with self._lock:
-            if time.monotonic() < self._prefix_misses.get(prefix, 0.0):
-                return ()
-        self._cpu_nodes(refresh=True)
-        nodes = self._node_prefixes.get(prefix, ())
-        if not nodes:
-            with self._lock:
-                if len(self._prefix_misses) >= 1024:
-                    self._prefix_misses.clear()
-                self._prefix_misses[prefix] = time.monotonic() + 1.0
+        if nodes is None:
+            self._cpu_nodes(refresh=True)
+            nodes = self._node_prefixes.get(prefix, ())
         return nodes
 
     async def acreate(

@@ -1,12 +1,15 @@
 import asyncio
+import concurrent.futures
 import importlib
 import inspect
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from ray.experimental.sandbox.http import node_host
+from ray.experimental.sandbox.http import node_host, resolver as resolver_module
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
@@ -138,26 +141,85 @@ def _node_resolver(monkeypatch, nodes, **settings):
     return resolver
 
 
-def test_unknown_prefix_polls_reuse_a_miss(monkeypatch):
-    import ray
-
+def test_unknown_prefix_lookups_list_the_nodes_at_most_once_a_second(monkeypatch):
+    """Each lookup of an id whose node the last listing lacks lists the
+    nodes again, but listings start at most once a second."""
     nodes = ["a" * 56]
     resolver = _node_resolver(monkeypatch, nodes)
-    listings = []
-    real_nodes = ray.nodes
-
-    def counted():
-        listings.append(True)
-        return real_nodes()
-
-    monkeypatch.setattr(ray, "nodes", counted)
+    slept = []
+    monkeypatch.setattr(
+        resolver_module,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=slept.append),
+    )
     prefix = "b" * 10
     assert resolver._nodes_for_prefix(prefix) == ()
-    assert resolver._nodes_for_prefix(prefix) == ()
-    assert len(listings) == 1
     nodes.append("b" * 56)
-    resolver._cpu_nodes(refresh=True)
     assert resolver._nodes_for_prefix(prefix) == (nodes[1],)
+    assert slept[0] == 0.0 and slept[1] > 0.5
+
+
+def test_a_lookup_waits_for_a_listing_that_started_after_it(monkeypatch):
+    """Two replicas while the cluster grows: replica A put a sandbox on a node
+    that joined after replica B last listed the nodes. A lookup of it on B,
+    while B lists the nodes for another lookup, waits for that listing and
+    lists again, since the first started before the node joined: it finds
+    the sandbox rather than answer that it doesn't exist."""
+    import ray
+
+    old, new = "a" * 56, "b" * 56
+    nodes = [old]
+    resolver = _node_resolver(monkeypatch, nodes)
+    monkeypatch.setattr(resolver_module, "_MIN_LISTING_SECONDS", 0.0)
+    resolver._cpu_nodes(refresh=True)
+    listing, release = threading.Event(), threading.Event()
+    listed = []
+
+    def slow_nodes():
+        snapshot = list(nodes)
+        listed.append(snapshot)
+        if len(listed) == 1:
+            listing.set()
+            release.wait(5)
+        return [
+            {"NodeID": n, "Alive": True, "Resources": {"CPU": 8.0}} for n in snapshot
+        ]
+
+    monkeypatch.setattr(ray, "nodes", slow_nodes)
+    monkeypatch.setattr(
+        ray, "get_actor", lambda name, namespace=None: SimpleNamespace(name=name)
+    )
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        other = pool.submit(resolver.get, _hosted_sandbox_id("c" * 56))
+        assert listing.wait(5)
+        nodes.append(new)
+        sandbox_id = _hosted_sandbox_id(new)
+        lookup = pool.submit(resolver.get, sandbox_id)
+        release.set()
+        handle = lookup.result(5)
+        assert other.result(5) is None
+    assert handle.host_name == NODE_HOST_PREFIX + new
+    assert listed[0] == [old] and listed[-1] == [old, new]
+
+
+def test_a_host_this_replica_starts_resolves_its_ids_from_memory(monkeypatch):
+    """The node a probe picked may have joined after the last listing; ids
+    on it resolve without listing the nodes once its host is known."""
+    import ray
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [])
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(remote=lambda host_class: "host")
+    )
+
+    def unexpected():
+        raise AssertionError("listed the nodes")
+
+    monkeypatch.setattr(ray, "nodes", unexpected)
+    resolver._node_host(node)
+    handle = resolver.cached(_hosted_sandbox_id(node))
+    assert handle.host == "host"
 
 
 def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
