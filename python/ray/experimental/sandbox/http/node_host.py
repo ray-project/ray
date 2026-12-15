@@ -232,8 +232,15 @@ class SandboxNodeHost:
 
     def _idle(self) -> bool:
         """True while this host holds nothing for anyone: no sandbox, no
-        reservation, and no reserve waiting for its placement group."""
-        return not (self._sandboxes or self._tickets or self._reserving)
+        reservation, no slab, and no reserve or admit waiting for a
+        placement group."""
+        return not (
+            self._sandboxes
+            or self._tickets
+            or self._reserving
+            or self._slabs
+            or self._waiting
+        )
 
     def _watch_idle(self) -> None:
         """Exit ``_IDLE_EXIT_SECONDS`` from now if the host is idle then."""
@@ -246,11 +253,12 @@ class SandboxNodeHost:
     def _exit_if_idle(self) -> None:
         if not self._idle():
             # What the host holds restarts the count when it lets go (see
-            # _release); until then, look again a whole period later.
+            # _release and _drop_slab); until then, look again a whole
+            # period later.
             self._watch_idle()
             return
-        # A reserve that arrives before the actor is gone is refused, so the
-        # host never exits between a reserve and its add.
+        # A reserve or admit that arrives before the actor is gone is
+        # refused, so the host never exits between one and its add.
         self._exiting = True
         logger.info("Sandbox node host exiting: nothing to host")
         self._exit()
@@ -435,9 +443,12 @@ class SandboxNodeHost:
                 Nobody confirms a share taken later, so none is taken.
 
         Returns:
-            ``{"ok": True}``, or an error with the code ``"full"``.
+            ``{"ok": True}``, or an error with the code ``"full"``, or
+            ``"exiting"`` when this host is exiting.
         """
         self._use_executor()
+        if self._exiting:
+            return {"error_code": "exiting", "message": "the node host is exiting"}
         loop = asyncio.get_running_loop()
         deadline = loop.time() + budget
         slab = self._fitting_slab(demand)
@@ -587,6 +598,8 @@ class SandboxNodeHost:
             return
         self._slabs.remove(slab)
         self._spawn(self._remove_group(slab.reservation, "a sandbox slab"))
+        if self._idle():
+            self._watch_idle()
 
     async def _remove_group(self, reservation: Any, what: str) -> None:
         """Release the reservation off the actor event loop."""

@@ -1239,6 +1239,72 @@ def test_a_create_that_races_a_host_exit_goes_to_the_next_host(monkeypatch, how)
     assert resolver._node_hosts[node][1] is hosts[1]
 
 
+def test_a_host_stays_while_it_holds_a_slab_and_exits_after_the_last(monkeypatch):
+    """A slab is capacity held for the host's next sandboxes, so the host
+    doesn't exit while it grows one or keeps one, even an empty one, and
+    exits only a whole idle period after it released the last."""
+    monkeypatch.setattr(node_host, "_IDLE_EXIT_SECONDS", 0.05)
+    monkeypatch.setattr(node_host, "_SLAB_IDLE_SECONDS", 0.2)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        host = _slab_host(monkeypatch, free=4.0)
+        fires, exited = _watched(host)
+        exits, drops = [], []
+        host._exit = lambda: exits.append(loop.time()) or exited.set()
+        drop_slab = host._drop_slab
+
+        def recorded_drop(slab):
+            drops.append((loop.time(), exited.is_set()))
+            drop_slab(slab)
+
+        async def slow_reserve(shape, timeout):
+            await asyncio.sleep(0.2)
+            return "pg", None
+
+        host._drop_slab = recorded_drop
+        monkeypatch.setattr(host, "_reserve_here", slow_reserve)
+        assert await host.admit("sb", "ticket", {"CPU": 0.5}, 5) == {"ok": True}
+        await host.abort("sb", "ticket")
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        return fires, drops, exits, host._slabs
+
+    fires, drops, exits, slabs = asyncio.run(scenario())
+    # While the slab was placed, and while it was kept with nobody in it.
+    assert len(fires) >= 4 and not any(fires[:-1]) and fires[-1] is True
+    [(dropped, exited_before)] = drops
+    assert slabs == [] and not exited_before
+    assert exits[0] - dropped >= 0.05
+
+
+def test_an_admit_that_races_a_host_exit_goes_to_the_next_host(monkeypatch):
+    """An exiting host refuses an admit as it refuses a reserve, so it never
+    exits holding a share. The create asks the next host and forgets the
+    exiting one, so the node's next create starts the node's next host."""
+    nodes = ["a" * 56, "b" * 56]
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        resolver = _node_resolver(monkeypatch, nodes)
+        resolver._cpu_nodes(refresh=True)
+        exiting = _slab_host(monkeypatch, free=4.0)
+        exiting._exiting = True
+        live = _host()
+        live._add_slab("pg", {"CPU": 4.0})
+        actors = [FakeActor(exiting, loop), FakeActor(live, loop)]
+        resolver._node_hosts = {
+            node: (f"host-{i}", actor)
+            for i, (node, actor) in enumerate(zip(nodes, actors))
+        }
+        handle = await resolver._admit({"CPU": 0.5}, {"spec": {}, "settings": {}})
+        return handle, actors, exiting, live, resolver._node_hosts
+
+    handle, actors, exiting, live, node_hosts = asyncio.run(scenario())
+    assert handle.host is actors[1] and list(live._sandboxes) == [handle.sandbox_id]
+    assert exiting.reserved == [] and not exiting._slabs and not exiting._tickets
+    assert list(node_hosts) == [nodes[1]]
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_a_create_cancelled_while_registering_cancels_only_its_ticket(
     monkeypatch, registered

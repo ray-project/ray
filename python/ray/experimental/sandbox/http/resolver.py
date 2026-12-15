@@ -413,7 +413,11 @@ class RayActorHandleResolver:
                     return await self._activate(
                         host_name, host, name, ticket, ctor_kwargs
                     )
-                refused = demand
+                if result.get("error_code") == "exiting":
+                    # Refuses every demand; the node's next host takes them.
+                    self._drop_node_host(node_id, host)
+                else:
+                    refused = demand
             full[node_id] = (time.monotonic() + _FULL_HOST_SECONDS, refused)
             if len(full) > 4 * len(nodes):
                 # Nodes that left the cluster since they were marked.
