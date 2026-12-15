@@ -32,6 +32,7 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReader,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
+    DEFAULT_BIN_PACKING_BYTES,
     ParquetDatasourceV2,
     _read_parquet_schema,
 )
@@ -52,7 +53,7 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     PartitionHints,
 )
 from ray.data._internal.util import unify_schemas_with_validation
-from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
@@ -131,6 +132,27 @@ def test_parquet_schema_reader_uses_listed_size_and_retries(monkeypatch, size):
         "test.parquet", filesystem=filesystem, file_size=size
     )
     assert metadata_property.call_count == 2
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_parquet_schema_reader_respects_io_retry_max_attempts(monkeypatch, attempts):
+    import pyarrow.dataset as pds
+
+    fragment = Mock()
+    metadata_property = PropertyMock(side_effect=OSError("retryable footer error"))
+    type(fragment).metadata = metadata_property
+    file_format = Mock()
+    file_format.make_fragment.return_value = fragment
+    monkeypatch.setattr(pds, "ParquetFileFormat", lambda: file_format)
+    monkeypatch.setattr("ray._common.retry.time.sleep", lambda _: None)
+    ctx = DataContext(io_retry_max_attempts=attempts)
+    ctx.retried_io_errors = ["retryable"]
+
+    with DataContext.current(ctx):
+        with pytest.raises(OSError, match="retryable footer error"):
+            _read_parquet_schema("test.parquet", pafs.LocalFileSystem(), 123)
+
+    assert metadata_property.call_count == attempts
 
 
 def test_infer_schema_unpartitioned(tmp_path):
@@ -530,16 +552,15 @@ def _bin_bytes(partitioner, sizes):
 
 
 @pytest.mark.parametrize(
-    "bucket, budget",
+    "bucket",
     [
-        pytest.param(2, 2, id="follows_block_target"),
-        pytest.param(
-            sys.maxsize, DEFAULT_TARGET_MAX_BLOCK_SIZE, id="default_when_sizing_off"
-        ),
+        pytest.param(2, id="small_block_target"),
+        pytest.param(sys.maxsize, id="block_sizing_off"),
     ],
 )
-def test_file_partitioner_bins_fill_to_the_block_target(tmp_path, bucket, budget):
-    """Bins close at the block target, or at the default one when block sizing is off."""
+def test_file_partitioner_bins_ignore_the_block_target(tmp_path, bucket):
+    """Bins close at ``DEFAULT_BIN_PACKING_BYTES`` whatever the block target."""
+    budget = DEFAULT_BIN_PACKING_BYTES
     datasource = ParquetDatasourceV2([str(tmp_path)])
     hints = PartitionHints(min_bucket_size=1, max_bucket_size=bucket, num_buckets=7)
     partitioner = datasource.get_file_partitioner(hints=hints)
@@ -828,6 +849,44 @@ def fake_footer_actors(monkeypatch):
     # The driver resolves refs and tears the pool down; neither needs a real Ray.
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     monkeypatch.setattr(ray, "kill", lambda _actor: None)
+
+
+@pytest.mark.parametrize("errors", [[], ["custom footer error"]])
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_footer_indexer_snapshots_and_forwards_io_retry_config(
+    tmp_path, monkeypatch, errors, attempts
+):
+    import ray
+    from ray.data._internal.datasource_v2.formats.parquet import footer_file_indexer
+
+    path = tmp_path / "ids.parquet"
+    _write_parquet(str(path), pa.table({"id": [1]}))
+    actor_class = Mock()
+    actor_class.options.return_value.remote.return_value = _FakeFooterActor()
+    monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", actor_class)
+    monkeypatch.setattr(ray, "get", lambda ref: ref)
+    monkeypatch.setattr(ray, "kill", lambda actor: None)
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+    ctx = DataContext(io_retry_max_attempts=attempts)
+    ctx.retried_io_errors = list(errors)
+
+    with DataContext.current(ctx):
+        datasource = ParquetDatasourceV2([str(path)])
+        indexer = datasource._get_file_indexer()
+        ctx.io_retry_max_attempts = 9
+        ctx.retried_io_errors.append("later error")
+        manifests = list(
+            indexer.list_files(
+                pa.array(datasource.paths), filesystem=datasource.filesystem
+            )
+        )
+
+    assert manifests
+    actor_class.options.assert_called_once_with(scheduling_strategy="SPREAD")
+    kwargs = actor_class.options.return_value.remote.call_args.kwargs
+    assert kwargs["io_retry_max_attempts"] == attempts
+    assert kwargs["retried_io_errors"] == errors
+    assert kwargs["retried_io_errors"] is not ctx.retried_io_errors
 
 
 def test_footer_indexer_preserves_listing_order_across_batches(

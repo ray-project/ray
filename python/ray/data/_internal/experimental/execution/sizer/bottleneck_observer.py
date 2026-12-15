@@ -81,14 +81,11 @@ K = TypeVar("K", bound=Hashable)
 
 @dataclass(frozen=True)
 class OpShareBreakdown:
-    """One operator's slot-time shares over the window, plus its current
-    size (in actors)."""
+    """One operator's slot-time shares over the window."""
 
     busy: float
     obp: float
     starved: float
-    # Serving actors at the latest sample.
-    actors: int
     # Share of the window spent with queued input and no serving actor (each
     # such second counts as one fully busy slot, so it is part of ``busy``).
     unstaffed: float = 0.0
@@ -101,16 +98,21 @@ class Arrow(enum.Enum):
 
 
 @dataclass(frozen=True)
-class EdgeShareBreakdown:
+class EdgeOBPShareBreakdown:
     """One edge's joint shares over the window, as fractions of the
     producer's slot time: its output-backpressured time, split by what the
-    consumer was doing at that moment."""
+    consumer was doing at that moment.
+
+    The producer need not be output-backpressured for the whole window. The
+    rest of its slot time, ``1 - producer_obp_consumer_full -
+    producer_obp_consumer_idle``, it was not output-backpressured: running
+    tasks or starved."""
 
     # The consumer had no idle slot: it is what holds the producer back.
-    producer_blocked: float
+    producer_obp_consumer_full: float
     # The consumer had an idle slot: the producer's own output budget (blocks
     # still in flight, counted against it until consumed) held it back.
-    producer_self_limited: float
+    producer_obp_consumer_idle: float
 
 
 # Each op's nearest actor-pool neighbours on one side (``prev_ops`` or
@@ -119,7 +121,7 @@ Adjacency = Dict[K, Tuple[K, ...]]
 OpShares = Dict[K, OpShareBreakdown]
 # (producer, consumer)
 EdgeKey = Tuple[K, K]
-EdgeSharesByEdge = Dict[EdgeKey[K], EdgeShareBreakdown]
+EdgeSharesByEdge = Dict[EdgeKey[K], EdgeOBPShareBreakdown]
 
 
 @dataclass(frozen=True)
@@ -127,8 +129,7 @@ class Edge(Generic[K]):
     producer: K
     consumer: K
     # The edge's joint shares, as fractions of the producer's slot time.
-    shares: EdgeShareBreakdown
-    consumer_starved: float
+    shares: EdgeOBPShareBreakdown
     arrow: Arrow
 
 
@@ -139,7 +140,7 @@ class Snapshot(Generic[K]):
     # Bottlenecks, most severe first, with their severity.
     bottlenecks: Tuple[Tuple[K, float], ...]
     # Joint shares per (producer, consumer); an edge missing here falls back
-    # to the producer's whole output backpressure as ``producer_blocked``.
+    # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
 
 
@@ -148,8 +149,8 @@ class Snapshot(Generic[K]):
 
 def classify_edge_direction(
     *,
-    producer_blocked: float,
-    producer_self_limited: float,
+    producer_obp_consumer_full: float,
+    producer_obp_consumer_idle: float,
     consumer_starved: float,
     margin: float,
 ) -> Arrow:
@@ -160,7 +161,12 @@ def classify_edge_direction(
     or the producer is held back by its own budget while the consumer has
     room, more than the producer is blocked.
     """
-    diff = producer_blocked - (consumer_starved + producer_self_limited)
+    # NOTE: `producer_obp_consumer_idle`` already includes the value of `consumer_starved in
+    # the evaluation of the arrow. The additional `producer_obp_consumer_idle` actually
+    # serves to be a tiebreak mechanism during large self-limited shares. (when the producer is blocked
+    # and the consumer is starved), because otherwise the |diff| <= margin, and no bottleneck
+    # would be determined.
+    diff = producer_obp_consumer_full - (consumer_starved + producer_obp_consumer_idle)
     if diff > margin:
         return Arrow.DOWNSTREAM
     if diff < -margin:
@@ -168,25 +174,7 @@ def classify_edge_direction(
     return Arrow.TIE
 
 
-def get_edge_share_breakdown_or_default(
-    *,
-    producer: K,
-    consumer: K,
-    shares: OpShares[K],
-    edge_shares: Optional[EdgeSharesByEdge[K]],
-) -> EdgeShareBreakdown:
-    """The edge's joint shares, or, without them, all of the producer's
-    output backpressure counted as blocked by the consumer."""
-    joint = (edge_shares or {}).get((producer, consumer))
-    if joint is not None:
-        return joint
-    return EdgeShareBreakdown(
-        producer_blocked=shares[producer].obp,
-        producer_self_limited=0.0,
-    )
-
-
-def blocked_share(
+def blocked_by_consumer_share(
     *,
     op: K,
     shares: OpShares[K],
@@ -198,133 +186,17 @@ def blocked_share(
     # 1. If no consumers, then just measure the raw OBP
     if not consumers:
         return shares[op].obp
-    # 2. Otherwise, get the more accurate producer_blocked. Note
-    # that OBP = producer_blocked + self-limited.
+    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
+    # that OBP = producer_obp_consumer_full + self-limited.
     return max(
-        get_edge_share_breakdown_or_default(
+        _get_edge_share_breakdown_or_default(
             producer=op,
             consumer=c,
             shares=shares,
             edge_shares=edge_shares,
-        ).producer_blocked
+        ).producer_obp_consumer_full
         for c in consumers
     )
-
-
-def build_edges(
-    *,
-    shares: OpShares[K],
-    next_ops: Adjacency[K],
-    margin: float,
-    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
-) -> Tuple[Edge[K], ...]:
-    """Every edge whose two ends both have shares, with its arrow."""
-    edges: List[Edge[K]] = []
-    for producer, consumers in next_ops.items():
-        if producer not in shares:
-            continue
-        for consumer in consumers:
-            if consumer not in shares:
-                continue
-            joint = get_edge_share_breakdown_or_default(
-                producer=producer,
-                consumer=consumer,
-                shares=shares,
-                edge_shares=edge_shares,
-            )
-            c_starved = shares[consumer].starved
-            edges.append(
-                Edge(
-                    producer=producer,
-                    consumer=consumer,
-                    shares=joint,
-                    consumer_starved=c_starved,
-                    arrow=classify_edge_direction(
-                        producer_blocked=joint.producer_blocked,
-                        producer_self_limited=joint.producer_self_limited,
-                        consumer_starved=c_starved,
-                        margin=margin,
-                    ),
-                )
-            )
-    return tuple(edges)
-
-
-def find_bottlenecks(
-    *,
-    shares: OpShares[K],
-    edges: Sequence[Edge[K]],
-    margin: float,
-    next_ops: Adjacency[K],
-    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
-) -> List[K]:
-    """Ops with shares and no outgoing arrow. A tie points nowhere.
-
-    An op a consumer holds back more than ``1 - margin`` of the time is never
-    one: it is waiting on something downstream. Normally that shows as an
-    outgoing arrow; this covers a consumer the snapshot has no shares for.
-    Output backpressure from the op's own budget does not count here.
-    """
-    has_outgoing = set()
-    for edge in edges:
-        if edge.arrow is Arrow.DOWNSTREAM:
-            has_outgoing.add(edge.producer)
-        elif edge.arrow is Arrow.UPSTREAM:
-            has_outgoing.add(edge.consumer)
-    return [
-        op
-        for op in shares
-        if op not in has_outgoing
-        and blocked_share(
-            op=op,
-            shares=shares,
-            next_ops=next_ops,
-            edge_shares=edge_shares,
-        )
-        <= 1 - margin
-    ]
-
-
-def severity(
-    *,
-    op: K,
-    shares: OpShares[K],
-    prev_ops: Adjacency[K],
-    next_ops: Adjacency[K],
-    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
-) -> float:
-    """How much neighbours wait on ``op``, net of the time something else
-    held it back: blocked(producers -> op) + starved(consumers) -
-    (blocked(op) + starved(op))."""
-    waiting_on = sum(
-        get_edge_share_breakdown_or_default(
-            producer=p, consumer=op, shares=shares, edge_shares=edge_shares
-        ).producer_blocked
-        for p in prev_ops[op]
-        if p in shares
-    )
-    waiting_on += sum(shares[c].starved for c in next_ops[op] if c in shares)
-    own = (
-        blocked_share(op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares)
-        + shares[op].starved
-    )
-    return waiting_on - own
-
-
-def path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]]:
-    """Ops strictly between ``src`` and a downstream ``dst``, or None if
-    ``dst`` is not downstream of ``src``."""
-    stack: List[Tuple[K, List[K]]] = [(src, [])]
-    seen = set()
-    while stack:
-        op, between = stack.pop()
-        for nxt in next_ops[op]:
-            if nxt == dst:
-                return between
-            if nxt not in seen:
-                seen.add(nxt)
-                stack.append((nxt, between + [nxt]))
-    return None
 
 
 def analyze(
@@ -336,23 +208,24 @@ def analyze(
     min_severity: float = 0.0,
     edge_shares: Optional[EdgeSharesByEdge[K]] = None,
 ) -> Snapshot[K]:
-    edges = build_edges(
+    edges = _build_edges(
         shares=shares, next_ops=next_ops, margin=arrow_margin, edge_shares=edge_shares
     )
     # Severity <= 0: no neighbour waits on the op more than it idles itself,
     # so upscaling it would not speed anything up. Below ``min_severity``, too
     # little waits on it to tell from noise.
-    bottlenecks = find_bottlenecks(
+    bottlenecks = _find_bottlenecks(
         shares=shares,
         edges=edges,
-        margin=arrow_margin,
+        # Held back by a consumer all the time, up to noise: waiting downstream.
+        max_blocked_share=1 - arrow_margin,
         next_ops=next_ops,
         edge_shares=edge_shares,
     )
     scored = (
         (
             op,
-            severity(
+            _severity(
                 op=op,
                 shares=shares,
                 prev_ops=prev_ops,
@@ -375,7 +248,7 @@ def analyze(
     )
 
 
-def why_should_not_upscale_blocker(
+def why_should_not_upscale_bottleneck(
     *,
     op: K,
     snapshot: Snapshot[K],
@@ -391,13 +264,173 @@ def why_should_not_upscale_blocker(
         if (
             other is not op
             and sev > named[op]
-            and path_between(src=other, dst=op, next_ops=next_ops) is not None
+            and _path_between(src=other, dst=op, next_ops=next_ops) is not None
         ):
             return "a more severe bottleneck is upstream"
     for edge in snapshot.edges:
-        self_limited = edge.shares.producer_self_limited
+        self_limited = edge.shares.producer_obp_consumer_idle
+        # The check filters out noise. If the operator upstream of the
+        # bottlenecked operator has a self-limited share of more than margin,
+        # then we avoid upscaling the bottleneck. This is because self-limited
+        # incorporates idle time, meaning that the bottleneck has IDLE slots,
+        # so upscaling the bottleneck wouldn't do any good.
         if edge.consumer is op and self_limited >= margin:
             return f"input self-limited ({self_limited:.2f})"
+    return None
+
+
+# --- pure analysis: helpers ------------------------------------------------
+
+
+def _get_edge_share_breakdown_or_default(
+    *,
+    producer: K,
+    consumer: K,
+    shares: OpShares[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]],
+) -> EdgeOBPShareBreakdown:
+    """The edge's joint shares, or, without them, all of the producer's
+    output backpressure counted as blocked by the consumer."""
+    joint = (edge_shares or {}).get((producer, consumer))
+    if joint is not None:
+        return joint
+    # The observer creates, fills and drops each edge window together with its
+    # two ops' windows, so an edge lacks an entry only when:
+    # 1. The producer had no actors all window (considered "unstaffed"):
+    #    it still records op shares (queued input counts as unstaffed slot time)
+    #    but has an empty edge share. Therefore, its ``obp`` is 0.
+    # 2. The consumer has completed: its edge windows are dropped with it.
+    return EdgeOBPShareBreakdown(
+        producer_obp_consumer_full=shares[producer].obp,
+        producer_obp_consumer_idle=0.0,
+    )
+
+
+def _build_edges(
+    *,
+    shares: OpShares[K],
+    next_ops: Adjacency[K],
+    margin: float,
+    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
+) -> Tuple[Edge[K], ...]:
+    """Every edge whose two ends both have shares, with its arrow."""
+    edges: List[Edge[K]] = []
+    for producer, consumers in next_ops.items():
+        if producer not in shares:
+            continue
+        for consumer in consumers:
+            if consumer not in shares:
+                continue
+            joint = _get_edge_share_breakdown_or_default(
+                producer=producer,
+                consumer=consumer,
+                shares=shares,
+                edge_shares=edge_shares,
+            )
+            edges.append(
+                Edge(
+                    producer=producer,
+                    consumer=consumer,
+                    shares=joint,
+                    arrow=classify_edge_direction(
+                        producer_obp_consumer_full=joint.producer_obp_consumer_full,
+                        producer_obp_consumer_idle=joint.producer_obp_consumer_idle,
+                        consumer_starved=shares[consumer].starved,
+                        margin=margin,
+                    ),
+                )
+            )
+    return tuple(edges)
+
+
+def _find_bottlenecks(
+    *,
+    shares: OpShares[K],
+    edges: Sequence[Edge[K]],
+    max_blocked_share: float,
+    next_ops: Adjacency[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
+) -> List[K]:
+    """The ops that limit the pipeline, found in two steps.
+
+    1. Keep each op that no edge arrow points away from. Each edge's arrow
+       points at the op that limits the edge. An arrow points away from an op
+       when the op's neighbour limits the op, so that op is not a bottleneck.
+       A tie points at neither op.
+    2. Drop each op whose consumers block its output more than
+       ``max_blocked_share`` of the time. Some blocked ops pass step 1
+       because no edge reaches the blocking consumer:
+
+       - The last actor-pool op on a path has no consumer in ``next_ops``.
+         Ops without an actor pool, or the reader of the dataset's output,
+         block that op. All of the op's output backpressure counts.
+       - A completed consumer has no shares, so its edge has no arrow.
+
+       Output backpressure from the op's own output budget does not count.
+    """
+    has_outgoing = set()
+    for edge in edges:
+        if edge.arrow is Arrow.DOWNSTREAM:
+            has_outgoing.add(edge.producer)
+        elif edge.arrow is Arrow.UPSTREAM:
+            has_outgoing.add(edge.consumer)
+    return [
+        op
+        for op in shares
+        # 1) Find all sinks in the bottleneck dag
+        if op not in has_outgoing
+        # 2) Filter out those which are blocked more than `max_blocked_share`
+        and blocked_by_consumer_share(
+            op=op,
+            shares=shares,
+            next_ops=next_ops,
+            edge_shares=edge_shares,
+        )
+        <= max_blocked_share
+    ]
+
+
+def _severity(
+    *,
+    op: K,
+    shares: OpShares[K],
+    prev_ops: Adjacency[K],
+    next_ops: Adjacency[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
+) -> float:
+    """How much neighbours wait on ``op``, net of the time something else
+    held it back: blocked(producers -> op) + starved(consumers) -
+    (blocked(op) + starved(op))."""
+    waiting_on = sum(
+        _get_edge_share_breakdown_or_default(
+            producer=p, consumer=op, shares=shares, edge_shares=edge_shares
+        ).producer_obp_consumer_full
+        for p in prev_ops[op]
+        if p in shares
+    )
+    waiting_on += sum(shares[c].starved for c in next_ops[op] if c in shares)
+    own = (
+        blocked_by_consumer_share(
+            op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares
+        )
+        + shares[op].starved
+    )
+    return waiting_on - own
+
+
+def _path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]]:
+    """Ops strictly between ``src`` and a downstream ``dst``, or None if
+    ``dst`` is not downstream of ``src``."""
+    stack: List[Tuple[K, List[K]]] = [(src, [])]
+    seen = set()
+    while stack:
+        op, between = stack.pop()
+        for nxt in next_ops[op]:
+            if nxt == dst:
+                return between
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append((nxt, between + [nxt]))
     return None
 
 
@@ -439,13 +472,11 @@ class OpShareWindow:
         self.window_s = window_s
         self._samples: Deque[_OpSample] = deque()
         self._span_s = 0.0
-        self._latest_actors = 0
 
     def record(
         self,
         *,
         dt: float,
-        actors: int,
         slot_s: float,
         non_obp_busy_s: float,
         obp_s: float,
@@ -461,7 +492,6 @@ class OpShareWindow:
 
         Args:
             dt: The interval's length, in seconds.
-            actors: Serving actors at the sample.
             slot_s: Slot-seconds of capacity over the interval.
             non_obp_busy_s: Slot-seconds holding a task on an actor not
                 output-backpressured.
@@ -475,7 +505,6 @@ class OpShareWindow:
                 (``dt`` is added to both ``slot_s`` and ``non_obp_busy_s``);
                 one in which any actor served (``slot_s > 0``) gets no credit.
         """
-        self._latest_actors = actors
         if dt <= 0:
             return
         unstaffed_s = dt if unstaffed and slot_s <= 0 else 0.0
@@ -507,7 +536,6 @@ class OpShareWindow:
             busy=sum(sample.non_obp_busy_s for sample in self._samples) / slot_s,
             obp=sum(sample.obp_s for sample in self._samples) / slot_s,
             starved=sum(sample.starved_s for sample in self._samples) / slot_s,
-            actors=self._latest_actors,
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
@@ -515,7 +543,7 @@ class OpShareWindow:
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
     with the parts output-backpressured while the consumer was saturated
-    (``producer_blocked``) or had an idle slot (``producer_self_limited``)."""
+    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``)."""
 
     def __init__(self, window_s: float):
         assert window_s > 0
@@ -557,7 +585,7 @@ class EdgeShareWindow:
         while self._samples and self._span_s - self._samples[0].dt >= self.window_s:
             self._span_s -= self._samples.popleft().dt
 
-    def shares(self) -> Optional[EdgeShareBreakdown]:
+    def shares(self) -> Optional[EdgeOBPShareBreakdown]:
         """None until a full window has been seen, or if the producer had no
         slot time in it."""
         if self._span_s < self.window_s:
@@ -565,9 +593,12 @@ class EdgeShareWindow:
         slot_s = sum(sample.slot_s for sample in self._samples)
         if slot_s <= 0:
             return None
-        return EdgeShareBreakdown(
-            producer_blocked=sum(sample.blocked_s for sample in self._samples) / slot_s,
-            producer_self_limited=sum(sample.self_limited_s for sample in self._samples)
+        return EdgeOBPShareBreakdown(
+            producer_obp_consumer_full=sum(sample.blocked_s for sample in self._samples)
+            / slot_s,
+            producer_obp_consumer_idle=sum(
+                sample.self_limited_s for sample in self._samples
+            )
             / slot_s,
         )
 
@@ -582,13 +613,11 @@ class BottleneckObserver:
         *,
         clock: Callable[[], float] = time.monotonic,
         window_s: float = SIZER_BOTTLENECK_WINDOW_S,
-        arrow_margin: float = SIZER_BOTTLENECK_ARROW_MARGIN,
         min_severity: float = SIZER_BOTTLENECK_MIN_SEVERITY,
     ):
         self.window_s = window_s
         self._profiles = profiles
         self._clock = clock
-        self._arrow_margin = arrow_margin
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
@@ -695,7 +724,6 @@ class BottleneckObserver:
             window = self._windows[op]
         window.record(
             dt=dt,
-            actors=usage.serving_actors,
             slot_s=slot_s,
             non_obp_busy_s=non_obp_busy_s,
             obp_s=obp_s,
@@ -719,7 +747,8 @@ class BottleneckObserver:
             shares=shares,
             prev_ops=self._profiles.prev_ops,
             next_ops=self._profiles.next_ops,
-            arrow_margin=self._arrow_margin,
+            # The flag the policy reads too, so both agree on what is noise.
+            arrow_margin=SIZER_BOTTLENECK_ARROW_MARGIN,
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
@@ -729,7 +758,13 @@ class BottleneckObserver:
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",
-            format_snapshot(snapshot=snapshot, names=self._names),
+            format_snapshot(
+                snapshot=snapshot,
+                names=self._names,
+                sizes={
+                    op: op.actor_pool.num_serving_actors() for op in snapshot.shares
+                },
+            ),
         )
         return snapshot
 
@@ -746,26 +781,32 @@ def _display_names(
     }
 
 
-def format_snapshot(*, snapshot: Snapshot[Any], names: Dict[Any, str]) -> str:
+def format_snapshot(
+    *, snapshot: Snapshot[Any], names: Dict[Any, str], sizes: Dict[Any, int]
+) -> str:
+    """One log line for ``snapshot``. ``sizes``: each op's serving actors now,
+    printed as ``n=``; the shares are window averages, the size is current."""
+
     def name(op: Any) -> str:
         return names.get(op, str(op))
 
     if not snapshot.shares:
         return "warming up (no op has a full window yet)"
     bottlenecks = ", ".join(
-        f"{name(op)}(sev={sev:.2f}, n={snapshot.shares[op].actors})"
+        f"{name(op)}(sev={sev:.2f}, n={sizes.get(op, 0)})"
         for op, sev in snapshot.bottlenecks
     )
     edges = ", ".join(
         f"{name(e.producer)}->{name(e.consumer)} "
-        f"blocked={e.shares.producer_blocked:.2f}"
-        f"/self={e.shares.producer_self_limited:.2f}"
-        f"/starved={e.consumer_starved:.2f} [{e.arrow.value}]"
+        f"blocked={e.shares.producer_obp_consumer_full:.2f}"
+        f"/self={e.shares.producer_obp_consumer_idle:.2f}"
+        f"/starved={snapshot.shares[e.consumer].starved:.2f} [{e.arrow.value}]"
         for e in snapshot.edges
     )
     ops = ", ".join(
         f"{name(op)} busy={s.busy:.2f} obp={s.obp:.2f} starved={s.starved:.2f} "
-        f"n={s.actors}" + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
+        f"n={sizes.get(op, 0)}"
+        + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
         for op, s in snapshot.shares.items()
     )
     return f"bottlenecks=[{bottlenecks}] | edges=[{edges}] | ops=[{ops}]"

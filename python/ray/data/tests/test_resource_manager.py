@@ -36,6 +36,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     IdleDetector,
     OutputBackpressureGuard,
     Topology,
+    _clear_downstream_completion_state,
     build_streaming_topology,
 )
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
@@ -597,6 +598,164 @@ class TestResourceManager:
 
         assert resource_manager.is_blocked_on_consumer()
 
+    def test_reopened_op_stays_out_of_reservation(self, restore_data_context):
+        """Lineage reconstruction reopens a finished op to re-run the tasks behind a
+        lost block. The reopened op must not take back a share of the reservation,
+        or every op that still has work gets a smaller budget."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(3)
+        allocator = resource_manager.op_resource_allocator
+        assert allocator._get_eligible_ops() == [first, second, third]
+
+        first.mark_execution_finished()
+        assert allocator._get_eligible_ops() == [second, third]
+
+        # The same reset lineage reconstruction applies to the seed op and
+        # everything downstream of it.
+        _clear_downstream_completion_state(topo, first)
+        assert not first.has_execution_finished()
+        assert allocator._get_eligible_ops() == [second, third]
+
+    @pytest.mark.parametrize(
+        "active_tasks, third_usage, all_reopened, output_bytes, expected",
+        [
+            pytest.param(
+                0,
+                ExecutionResources(cpu=8),
+                False,
+                None,
+                True,
+                id="idle_op_always_admitted",
+            ),
+            pytest.param(
+                1, ExecutionResources(), False, None, True, id="shared_resources_free"
+            ),
+            # `third` spills 4 CPUs past its reservation and uses up the shared
+            # resources. `second` keeps its 2 reserved CPUs idle, but those stay its own.
+            pytest.param(
+                1,
+                ExecutionResources(cpu=6),
+                False,
+                None,
+                False,
+                id="shared_used_up_idle_reservation_not_taken",
+            ),
+            # Actors on a dead node still count, so GPU usage can exceed the limit.
+            # The task needs no GPU, so that doesn't block it.
+            pytest.param(
+                1,
+                ExecutionResources(gpu=3),
+                False,
+                None,
+                True,
+                id="unneeded_gpu_overused",
+            ),
+            # Every op still running is reopened, so nothing is reserved and the whole
+            # limit not used by reconstruction is available.
+            pytest.param(
+                1, ExecutionResources(cpu=6), True, None, True, id="no_op_left_eligible"
+            ),
+            # 500 bytes of object store memory are shared. A task's outputs have to
+            # fit in them, as they do in an op's budget on the normal path.
+            pytest.param(
+                1,
+                ExecutionResources(),
+                False,
+                500,
+                True,
+                id="outputs_fit_shared_object_store",
+            ),
+            pytest.param(
+                1,
+                ExecutionResources(),
+                False,
+                501,
+                False,
+                id="outputs_exceed_shared_object_store",
+            ),
+            pytest.param(
+                0,
+                ExecutionResources(),
+                False,
+                501,
+                True,
+                id="idle_op_admitted_despite_outputs",
+            ),
+        ],
+    )
+    def test_reopened_op_admits_reconstruction_tasks_against_unused_shared_resources(
+        self,
+        restore_data_context,
+        active_tasks,
+        third_usage,
+        all_reopened,
+        output_bytes,
+        expected,
+    ):
+        """A reopened op has no reservation. Each reconstruction task has to fit in
+        the shared resources no op is using, never in another op's reservation."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
+            3, ray_remote_args={"num_cpus": 1}
+        )
+        allocator = resource_manager.op_resource_allocator
+        for op in (first, second, third) if all_reopened else (first,):
+            op.mark_execution_finished()
+        _clear_downstream_completion_state(topo, first)
+
+        first.num_active_tasks = MagicMock(return_value=active_tasks)
+        usage = {first: ExecutionResources(cpu=active_tasks), third: third_usage}
+        resource_manager.get_op_usage = MagicMock(
+            side_effect=lambda op, **_: usage.get(op, ExecutionResources.zero())
+        )
+        resource_manager.get_mem_op_internal = MagicMock(return_value=0)
+        resource_manager.get_mem_op_outputs = MagicMock(return_value=0)
+        # 8 CPUs: with `second` and `third` eligible, each reserves 2 and 4 are shared.
+        # Each reserves 250 of the 1000 bytes of object store memory, so 500 are shared.
+        allocator.update_budgets(
+            limits=ExecutionResources(cpu=8, gpu=2, object_store_memory=1000)
+        )
+
+        with patch.object(
+            type(first.metrics),
+            "obj_store_mem_max_pending_output_per_task",
+            new_callable=PropertyMock,
+            return_value=output_bytes,
+        ):
+            assert allocator.can_submit_new_task(first) == expected
+
+    @pytest.mark.parametrize(
+        "third_usage, expected_cpu",
+        [
+            # 4 shared CPUs, 1 used by the reopened op's own task.
+            pytest.param(ExecutionResources(), 3, id="shared_resources_free"),
+            pytest.param(ExecutionResources(cpu=6), 0, id="shared_used_up"),
+        ],
+    )
+    def test_reopened_op_budget_is_unused_shared_resources(
+        self, restore_data_context, third_usage, expected_cpu
+    ):
+        """A reopened actor pool op's tasks need no new resources, so the actor
+        autoscaler is what bounds it. It sizes the pool from the op's budget, so a
+        reopened op's budget must be the shared resources no op is using."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
+            3, ray_remote_args={"num_cpus": 1}
+        )
+        allocator = resource_manager.op_resource_allocator
+        first.mark_execution_finished()
+        _clear_downstream_completion_state(topo, first)
+
+        usage = {first: ExecutionResources(cpu=1), third: third_usage}
+        resource_manager.get_op_usage = MagicMock(
+            side_effect=lambda op, **_: usage.get(op, ExecutionResources.zero())
+        )
+        resource_manager.get_mem_op_internal = MagicMock(return_value=0)
+        resource_manager.get_mem_op_outputs = MagicMock(return_value=0)
+        # 8 CPUs: with `second` and `third` eligible, each reserves 2 and 4 are shared.
+        allocator.update_budgets(
+            limits=ExecutionResources(cpu=8, gpu=2, object_store_memory=1000)
+        )
+
+        assert allocator.get_budget(first).cpu == expected_cpu
+
     def test_get_completed_ops_usage(self, restore_data_context):
         """Test that _get_completed_ops_usage returns total usage of completed ops."""
         o1 = InputDataBuffer(DataContext.get_current(), [])
@@ -705,6 +864,25 @@ class TestResourceManager:
         with pytest.raises(AssertionError):
             resource_manager.set_external_consumer_bytes(-1)
 
+    def test_set_external_consumer_bytes_rejected_without_external_consumer(
+        self, restore_data_context
+    ):
+        """Whether an external consumer exists is fixed at construction, so an
+        execution declared consumer-less can never register one later."""
+        o1 = InputDataBuffer(DataContext.get_current(), [])
+        o2 = mock_map_op(o1)
+        resource_manager = ResourceManager(
+            build_streaming_topology(o2, ExecutionOptions(), noop_counter()),
+            ExecutionOptions(),
+            MagicMock(return_value=ExecutionResources.zero()),
+            DataContext.get_current(),
+            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
+        )
+        with pytest.raises(AssertionError, match="no external consumer"):
+            resource_manager.set_external_consumer_bytes(0)
+        assert resource_manager.has_external_consumer is False
+
     def test_external_consumer_bytes_surfaced_in_op_usage_str(
         self, restore_data_context
     ):
@@ -714,34 +892,47 @@ class TestResourceManager:
         downstream iterator vs. the operator's own queues."""
         cluster_resources = ExecutionResources(cpu=10, gpu=0, object_store_memory=1000)
 
-        o1 = InputDataBuffer(DataContext.get_current(), [])
-        o2 = mock_map_op(o1)
-        o3 = mock_map_op(o2)
+        def make_resource_manager(has_external_consumer: bool):
+            o1 = InputDataBuffer(DataContext.get_current(), [])
+            o2 = mock_map_op(o1)
+            o3 = mock_map_op(o2)
+            topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
+            manager = ResourceManager(
+                topo,
+                ExecutionOptions(),
+                lambda: cluster_resources,
+                DataContext.get_current(),
+                BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+                has_external_consumer=has_external_consumer,
+            )
+            for op in [o1, o2, o3]:
+                op.current_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.running_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.pending_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+            manager.update_usages()
+            return manager, o2, o3
 
-        topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
-        resource_manager = ResourceManager(
-            topo,
-            ExecutionOptions(),
-            lambda: cluster_resources,
-            DataContext.get_current(),
-            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
-        )
+        # No external consumer: nothing extra in the usage string.
+        no_consumer_rm, _, o3 = make_resource_manager(has_external_consumer=False)
+        terminal_str = no_consumer_rm.get_op_usage_str(o3, verbose=True)
+        assert "external_consumer=" not in terminal_str
 
-        for op in [o1, o2, o3]:
-            op.current_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.running_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.pending_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-
-        resource_manager.update_usages()
-
-        # No external consumer yet: nothing extra in the usage string.
+        # With an external consumer the field is there from the start (0 bytes
+        # until the iterator reports its prefetch buffer), on the terminal
+        # operator only.
+        resource_manager, o2, o3 = make_resource_manager(has_external_consumer=True)
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
         upstream_str = resource_manager.get_op_usage_str(o2, verbose=True)
-        assert "external_consumer=" not in terminal_str
+        assert "external_consumer=0.0B" in terminal_str
         assert "external_consumer=" not in upstream_str
 
-        # Register an external consumer. Only the terminal operator's string
-        # should pick up `external_consumer=...`.
+        # Reported bytes show up in place of the initial zero.
         resource_manager.set_external_consumer_bytes(200)
         resource_manager.update_usages()
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
@@ -950,6 +1141,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager)
 
@@ -1237,6 +1429,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(
             topo, resource_manager, release_interval_s=release_interval_s
@@ -1287,6 +1480,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager, release_interval_s=100)
 

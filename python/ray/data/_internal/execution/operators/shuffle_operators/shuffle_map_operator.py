@@ -73,6 +73,9 @@ def worker_stats_from_exec_stats(
 class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
     """Map phase of a shuffle: partition inputs and group shards by partition.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``plan_disk_hash_shuffle_map`` is the disk-based replacement.
+
     Each map task splits its input into num_partitions shards.  Shards land in a
     per-partition staging queue as tasks finish.  Once upstream is done and no
     map tasks remain, each staging queue is drained and merged into a single

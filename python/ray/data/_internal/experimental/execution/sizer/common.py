@@ -4,10 +4,10 @@ A leaf module: it imports nothing from the sizer, so any sizer module can
 import it without a cycle.
 """
 
-from typing import TYPE_CHECKING, Dict, NamedTuple
+from typing import TYPE_CHECKING, AbstractSet, Dict, List, NamedTuple
 
 from ray.data._internal.execution.interfaces import ExecutionResources
-from ray.data._internal.execution.interfaces.common import NodeIdStr
+from ray.data._internal.execution.interfaces.common import ActorId, NodeIdStr
 
 if TYPE_CHECKING:
     from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
@@ -56,3 +56,25 @@ class DrainCost(NamedTuple):
     tasks_in_flight: int
     # Output blocks the ResourceBank still counts against the actor.
     unconsumed_outputs: int
+
+
+class ShortUpscale(NamedTuple):
+    """An upscale still short of room this tick, as one downscaling op sees
+    it."""
+
+    op: "ExperimentalActorPoolMapOperator"
+    # Actors the upscale is still short.
+    num_short: int
+    # Nodes where removing some of the downscaling op's actors fits one of
+    # ``op``'s.
+    nodes_to_free: AbstractSet[NodeIdStr]
+
+
+class DownscalePick(NamedTuple):
+    """Which of an op's actors a downscale removes."""
+
+    # One node id per actor to remove there, repeated when several go from
+    # one node. The pool picks which actor.
+    nodes: List[NodeIdStr]
+    # Untargeted pending actors to cancel by id.
+    pending_ids: List[ActorId]

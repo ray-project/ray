@@ -96,10 +96,10 @@ def pg_free_by_bundle(
     for op in sorted(bundles_by_op, key=lambda o: len(bundles_by_op[o])):
         pool = op.actor_pool
         pack_actors(
-            free,
-            bundles_by_op[op],
-            pool.per_actor_resource_usage(),
-            pool.total_size(),
+            free=free,
+            slots=bundles_by_op[op],
+            per_actor=pool.per_actor_resource_usage(),
+            count=pool.total_size(),
         )
     return free
 

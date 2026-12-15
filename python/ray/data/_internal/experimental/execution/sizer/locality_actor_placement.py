@@ -280,9 +280,8 @@ class LocalityBasedActorPlacement(ActorPlacementStrategy):
             busy_by_node[node_id] = num_running - num_idle
 
         # Favored nodes first, when there are any: a short upscaler needs the
-        # room there, and the downscale was sized to make exactly that room
-        # (``SizingPolicy.decide``), so an actor removed elsewhere makes none
-        # of it. Then cost-class-major: cheap victims before busy ones,
+        # room there, so an actor removed elsewhere makes none of it. Then
+        # cost-class-major: cheap victims before busy ones,
         # since killing a busy actor wastes its in-flight work and delivers
         # the capacity late.
         favored = [node_id for node_id in nodes if node_id in favored_nodes]

@@ -8,7 +8,6 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set, TypeVar, cast
 
-from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.util import locality_string, memory_string
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
     ExperimentalActorPoolMapOperator,
@@ -75,7 +74,6 @@ class SizerTelemetry:
         # Last summaries logged, to suppress repeats.
         self._last_placement_summary: Optional[str] = None
         self._last_capacity_summary: Optional[str] = None
-        self._last_shortfall_summary: Optional[str] = None
         # Cumulative cross-node input bytes per op at the last tick, to log the
         # per-tick delta (see _log_locality).
         self._last_remote_bytes: Dict[ExperimentalActorPoolMapOperator, int] = {}
@@ -167,35 +165,6 @@ class SizerTelemetry:
             )
 
     # --- scale_where ---------------------------------------------------------
-
-    def log_placement_shortfall(
-        self,
-        *,
-        op: ExperimentalActorPoolMapOperator,
-        num_placed: int,
-        num_new: int,
-        num_reclaimed: int,
-        free: ExecutionResourcesByNode,
-        per_actor: ExecutionResources,
-    ) -> None:
-        total_free = ExecutionResources.zero()
-        for resources in free.values():
-            total_free = total_free.add(resources)
-        summary = (
-            f"{op.name}: placed {num_placed}/{num_new} new "
-            f"(reclaimed {num_reclaimed}; free across {len(free)} nodes: "
-            f"{total_free.cpu:.0f} cpu, {total_free.gpu:g} gpu, "
-            f"{total_free.memory / 1e9:.0f} GiB mem; per-actor "
-            f"{per_actor.cpu:g}cpu/{per_actor.gpu:g}gpu/"
-            f"{per_actor.memory / 1e9:.1f}GiBmem)"
-        )
-        if summary != self._last_shortfall_summary:
-            logger.debug(
-                "OperatorSizer placement shortfall: %s -- remainder "
-                "dropped, re-requested next tick.",
-                summary,
-            )
-            self._last_shortfall_summary = summary
 
     def log_placement(
         self,

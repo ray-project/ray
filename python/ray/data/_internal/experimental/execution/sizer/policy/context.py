@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
+    LedgerPlacement,
 )
 from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
 from ray.data._internal.experimental.execution.sizer.policy.states import SizerPhase
@@ -28,8 +29,8 @@ if TYPE_CHECKING:
 class DecisionContext:
     """One tick's inputs for the sizing policy.
 
-    Every upscale checks and spends free capacity through ``capacity``, the
-    tick's one ledger.
+    Every upscale spends free capacity through ``capacity``, the tick's one
+    ledger, and every blocked downscale makes room through it.
     """
 
     topology: "Topology"
@@ -53,13 +54,19 @@ class DecisionContext:
         apmo_profiles: OpProfiles,
         now: float,
         bottleneck_snapshot: Optional["Snapshot[EAPMO]"],
+        placement: LedgerPlacement,
     ) -> "DecisionContext":
         """This tick's context over ``snapshot`` plus the sizer's own state,
-        with a fresh ledger over the snapshot's free capacity."""
+        with a fresh ledger over the snapshot's free capacity that places its
+        decisions with ``placement``."""
         return cls(
             topology=topology,
             phase=phase,
-            capacity=ConstraintAwareCapacityLedger(snapshot),
+            capacity=ConstraintAwareCapacityLedger(
+                snapshot,
+                placement=placement,
+                pg_ops=frozenset(apmo_profiles.pg_ops),
+            ),
             apmo_profiles=apmo_profiles,
             snapshot=snapshot,
             now=now,
