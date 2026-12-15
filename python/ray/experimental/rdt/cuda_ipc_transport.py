@@ -80,7 +80,7 @@ class CudaIpcTransport(TensorTransportManager):
             # (hipIpcGetEventHandle returns hipErrorInvalidValue, see
             # ROCm/rocm-systems#14548), so the sender finishes its stream instead
             # and sends no event; the receiver then skips the wait.
-            use_ipc_event = torch.version.hip is None
+            use_ipc_event = getattr(torch.version, "hip", None) is None
             if use_ipc_event:
                 event = torch.cuda.Event(interprocess=True)
                 torch.cuda.current_stream(device).record_event(event)
