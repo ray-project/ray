@@ -678,6 +678,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             The new sandbox's ID.
         """
         memory = parse_memory_bytes(config.memory) or 0
+        requested_config = config
         if config.cpu <= 0 and cpu_window_size():
             # The sandbox runs on a window of the node's CPUs, and gVisor
             # sizes it from them only if runsc leaves cgroups alone. If not,
@@ -714,6 +715,12 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 # of an owner that dies before it starts the sandbox.
                 cgroup = cgroups.allocate(sandbox_id, config.cpu, memory, cpus)
             start(config, sandbox_id, root_dir, owner_file, cgroup)
+            if config is not requested_config:
+                # Keep the node-local flag for the lifetime of this sandbox.
+                # A restore must use the destination node's CPU window.
+                self._sandbox_metadata[sandbox_id][
+                    "checkpoint_config"
+                ] = requested_config
         except Exception as err:
             if _release_cgroup(sandbox_id, cgroup):
                 self._image_manager.release_image(config.image, sandbox_id)
@@ -1938,7 +1945,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     # Step 5: Generate checkpoint manifest and apply strict file permission hardening.
                     manifest = create_manifest(
                         sandbox_id=sandbox_id,
-                        config=config,
+                        config=meta.get("checkpoint_config", config),
                         cwd=meta["cwd"],
                         leave_running=leave_running,
                         remote=remote,

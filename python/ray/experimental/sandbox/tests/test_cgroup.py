@@ -436,6 +436,7 @@ def test_a_sandbox_with_a_cpu_window_keeps_runsc_off_cgroups(bundles, monkeypatc
     started = []
 
     def start(config, sandbox_id, root_dir, owner_file, sandbox_cgroup):
+        backend._sandbox_metadata[sandbox_id] = {"config": config}
         started.append((config, sandbox_id))
         owner_file.close()
 
@@ -448,6 +449,32 @@ def test_a_sandbox_with_a_cpu_window_keeps_runsc_off_cgroups(bundles, monkeypatc
         assert owner["ignore_cgroups"] == ignored
     # The caller's config is left alone.
     assert "--ignore-cgroups" not in backend._runsc_base_args(unlimited)
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_cpu_window_override_stays_out_of_checkpoint_config(
+    bundles, monkeypatch, requested
+):
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    backend = GVisorSandboxBackend(image_manager=Mock())
+
+    def start(config, sandbox_id, root_dir, owner_file, group):
+        backend._sandbox_metadata[sandbox_id] = {"config": config}
+        owner_file.close()
+
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    config = SandboxConfig("busybox", _ignore_cgroups=requested)
+    sid = backend._provision(config, None, start)
+    meta = backend._sandbox_metadata[sid]
+    assert meta["config"]._ignore_cgroups
+    manifest = gvisor.create_manifest(
+        sid, meta["checkpoint_config"], "/", False, node_id="source"
+    )
+    assert manifest["config"]["_ignore_cgroups"] is requested
+
+    monkeypatch.delenv("RAY_SANDBOX_CPU_WINDOW")
+    restored = backend._provision(SandboxConfig(**manifest["config"]), None, start)
+    assert backend._sandbox_metadata[restored]["config"]._ignore_cgroups is requested
 
 
 def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
