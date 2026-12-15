@@ -88,7 +88,7 @@ class ConstraintAwareCapacityLedger:
         self, op: ExperimentalActorPoolMapOperator
     ) -> Tuple[Dict, List[Hashable]]:
         """The free map ``op`` draws from, and its slots in fill order."""
-        bundles = self._capacity.schedulable_bundles_by_op.get(op)
+        bundles = self._capacity.pg_slots.static_bundles_by_op.get(op)
         if bundles is not None:
             return self.pg_free, [b for b in bundles if b in self.pg_free]
         # Least contended nodes first, so consuming them leaves contended

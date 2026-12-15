@@ -1831,7 +1831,7 @@ def _snapshot(
         reserved_by_node=dict(free),
         schedulable_nodes_by_op=schedulable_nodes_by_op,
         pg_free_by_bundle=dict(pg_free or {}),
-        schedulable_bundles_by_op=dict(bundles or {}),
+        pg_slots=PlacementGroupSlots(static_bundles_by_op=dict(bundles or {})),
         unknown_pg_headroom_by_op=unknown_pg_headroom or {},
     )
 
