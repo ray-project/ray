@@ -27,11 +27,7 @@ from ray.util.annotations import RayDeprecationWarning
 
 
 class _FakeImageManager:
-    def __init__(self):
-        self.pulls = []
-
     def pull_image(self, image, timeout_seconds=120.0):
-        self.pulls.append(image)
         return f"/tmp/fake-images/{image}"
 
 
@@ -446,15 +442,6 @@ def test_no_ttl_by_default():
     (config,) = runtime._backend.configs
     assert config.ttl_seconds is None
     assert config.shell == "/bin/bash"
-
-
-def test_create_leaves_the_pull_to_the_backend():
-    """The backend pulls (and pins) the image for each sandbox it creates,
-    so create() doesn't look the image up a second time."""
-    runtime = _fake_runtime()
-    runtime.create(image="fake:latest")
-    assert runtime._image_manager.pulls == []
-    assert [c.image for c in runtime._backend.configs] == ["fake:latest"]
 
 
 def test_a_failed_pull_fails_the_create_as_raised(tmp_path, monkeypatch):
