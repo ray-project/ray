@@ -134,7 +134,7 @@ py_test(
     size = "small",
     srcs = test_srcs,
     args = [
-        "--data-directory=10G-image-data-synthetic-raw-parquet",
+        "--data-directory=1G-image-data-synthetic-raw-parquet-v2",
         "--data-format=parquet",
         "--smoke-test",
     ],
