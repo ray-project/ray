@@ -102,8 +102,8 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
-    DEFAULT_BYTES_PER_OUTPUT,
     ResourceBankBase,
+    _prebuffer_blocks_from_object_cap,
 )
 from ray.data._internal.execution.util import memory_string, merge_label_selector
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
@@ -898,6 +898,27 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # which the pool resolves per actor from its node's object store.
         assert max_num_outputs_per_actor is not None
 
+        # The pull budget subtracts the prebuffer reserve from this cap once a
+        # task starts, so a cap at or below it leaves zero; keep one block.
+        min_num_outputs_per_actor = (
+            _prebuffer_blocks_from_object_cap(
+                raw=self._ray_remote_args.get(
+                    "_actor_generator_backpressure_num_objects"
+                )
+            )
+            + 1
+        )
+        if max_num_outputs_per_actor < min_num_outputs_per_actor:
+            if log_once(f"actor_only_output_count_limit_clamped_{id(self)}"):
+                logger.warning(
+                    f"{self.name}: raising the per-actor output-block cap from "
+                    f"{max_num_outputs_per_actor} to {min_num_outputs_per_actor}, "
+                    "one above the generator's prebuffer reserve, so actors can "
+                    "pull outputs. For a smaller cap, lower "
+                    "DataContext._max_num_blocks_in_streaming_gen_buffer."
+                )
+            max_num_outputs_per_actor = min_num_outputs_per_actor
+
         per_actor_resource_usage = ExecutionResources(
             cpu=self._ray_remote_args.get("num_cpus"),
             gpu=self._ray_remote_args.get("num_gpus"),
@@ -938,7 +959,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         for input_ref in input_refs:
             self._metrics.on_input_dequeued(input_ref, input_index=0)
-        self._bundle_queue.add(bundled_input)
+        # A lineage reconstruction task goes ahead of normal input: a plan
+        # withholds the outputs it has rebuilt until its last task runs, and
+        # the operators holding them can't free that budget until then.
+        self._bundle_queue.add(
+            bundled_input, priority=bundled_input.reconstruction_stamp is not None
+        )
         for (
             node_id,
             num_bytes,
@@ -1050,8 +1076,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         self._dequeue_bundle_for_dispatch(bundle)
         self.actor_pool.on_task_submitted(actor, input_bundle=bundle)
-        # _submit_data_task below assigns this task index, then increments.
-        task_index = self._next_data_task_idx
+        # _submit_data_task below assigns this task index: a rerun's own, else the
+        # next one.
+        task_index = (
+            bundle.rerun_stamp.task_index
+            if bundle.rerun_stamp is not None
+            else self._next_data_task_idx
+        )
 
         ctx = self._create_task_context(actor, bundle)
         gen = self._submit_to_actor(actor, bundle, ctx)
@@ -1069,7 +1100,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             task_done_callback=functools.partial(
                 self._on_task_done, actor_to_return=actor
             ),
-            actor_id=actor._actor_id.hex(),
         )
         data_task = self._data_tasks[task_index]
         ray_task_id = data_task.get_task_id()
@@ -1288,7 +1318,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
         delta_bytes = max(
             _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES,
-            int(math.ceil(self._mean_output_bytes(best_node))),
+            int(
+                math.ceil(
+                    self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=best_node
+                    )
+                )
+            ),
         )
         granted = self.actor_pool.grant_backpressure_deadlock_headroom(
             node_id=best_node,
@@ -1299,18 +1335,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             assert self._metrics_op_tag is not None
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
-
-    def _mean_output_bytes(self, node_id: NodeIdStr) -> float:
-        """Expected size of one output block on ``node_id``. Block size is
-        derived per node (a CPU share of that node's object store): the node's
-        observed mean output first, then the pool's per-node estimate."""
-        return (
-            self.resource_bank.cumulative_object_store(
-                op=self, node_id=node_id
-            ).output_bytes.mean
-            or self.actor_pool.estimate_bytes_per_output(node_id=node_id)
-            or DEFAULT_BYTES_PER_OUTPUT
-        )
 
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
@@ -1472,7 +1496,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id,
             reason=HeadroomReason.WITHHELD_DEADLOCK,
             num_bytes=int(
-                math.ceil(max(0.0, stuck_bytes) + self._mean_output_bytes(node_id))
+                math.ceil(
+                    max(0.0, stuck_bytes)
+                    + self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=node_id
+                    )
+                )
             ),
             num_outputs=max(0.0, stuck_blocks) + 1,
             funding=funding,

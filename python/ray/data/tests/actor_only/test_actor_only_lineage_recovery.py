@@ -8,8 +8,9 @@ import os
 import pytest
 
 import ray
+from ray.data._internal.execution.interfaces.op_runtime_metrics import OpRuntimeMetrics
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
-from ray.exceptions import ObjectLostError, OutOfMemoryError
+from ray.exceptions import ObjectLostError, OutOfMemoryError, RayTaskError
 from ray.job_config import JobConfig
 
 NUM_ROWS = 200
@@ -65,46 +66,124 @@ def test_plan_reconstruction_does_not_support_runs_without_it(
     assert len(_two_stage_pipeline().limit(5).take_all()) == 5
 
 
-@pytest.mark.parametrize(
-    "error, reruns_failed_task",
-    [
-        # A lost block is rebuilt from its seed input.
-        (ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test"), False),
-        # An OOM-killed actor's task is re-run alone on the input it holds.
-        (OutOfMemoryError("injected by test"), True),
-    ],
-)
-def test_failed_task_is_recovered(
-    ray_with_data_reconstruction,
-    monkeypatch,
-    caplog,
-    propagate_logs,
-    error,
-    reruns_failed_task,
-):
+def _fail_once(monkeypatch, error, *, after_outputs=0):
+    """Fail task 1 of the map with ``error`` once ``after_outputs`` of its
+    outputs reached the operator. Returns the list the number of outputs the
+    task had queued when it failed is appended to."""
+    failed = []
+    outputs = []
+    original_on_data_ready = DataOpTask.on_data_ready
+    original_on_output = OpRuntimeMetrics.on_task_output_generated
+
+    def count_outputs(self, task_index, output):
+        if "add_one" in self._op.name and task_index == 1:
+            outputs.append(output)
+        return original_on_output(self, task_index, output)
+
+    def fail_once(self, *, max_to_read, metadata_fetcher):
+        if (
+            "add_one" in self.operator_name
+            and not failed
+            and self.task_index() == 1
+            and len(outputs) >= after_outputs
+        ):
+            failed.append(len(outputs))
+            raise error
+        return original_on_data_ready(
+            self, max_to_read=max_to_read, metadata_fetcher=metadata_fetcher
+        )
+
+    monkeypatch.setattr(OpRuntimeMetrics, "on_task_output_generated", count_outputs)
+    monkeypatch.setattr(DataOpTask, "on_data_ready", fail_once)
+    return failed
+
+
+def test_lost_output_is_reconstructed(ray_with_data_reconstruction, monkeypatch):
+    """A block lost while being read is rebuilt from its seed input."""
     lost = []
     original = DataOpTask.on_data_ready
 
     def lose_once(self, *, max_to_read, metadata_fetcher):
         if "add_one" in self.operator_name and not lost and self.task_index() == 1:
             lost.append(self.task_index())
-            raise error
+            raise ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test")
         return original(
             self, max_to_read=max_to_read, metadata_fetcher=metadata_fetcher
         )
 
     monkeypatch.setattr(DataOpTask, "on_data_ready", lose_once)
 
+    _assert_every_row_once(_two_stage_pipeline())
+    assert lost == [1]
+
+
+@pytest.fixture
+def ray_with_or_without_data_reconstruction(request):
+    ray.shutdown()
+    # Ray Core lineage reconstruction off turns Ray Data's on.
+    ray.init(
+        num_cpus=4,
+        job_config=JobConfig(_disable_job_level_lineage_reconstruction=request.param),
+    )
+    yield
+    ray.shutdown()
+
+
+@pytest.mark.parametrize(
+    "ray_with_or_without_data_reconstruction, outputs_before_oom",
+    [
+        pytest.param(True, 0, id="before_any_output"),
+        pytest.param(True, 1, id="after_an_output"),
+        pytest.param(False, 1, id="after_an_output_without_reconstruction"),
+    ],
+    indirect=["ray_with_or_without_data_reconstruction"],
+)
+def test_oom_killed_task_is_resubmitted_on_its_own_input(
+    ray_with_or_without_data_reconstruction,
+    outputs_before_oom,
+    restore_data_context,
+    monkeypatch,
+    caplog,
+    propagate_logs,
+):
+    """An OOM-killed task re-runs alone on its own input, without lineage
+    reconstruction, and skips the outputs it already queued."""
+    # One block per batch, so a task has queued outputs when it's OOM-killed.
+    ray.data.DataContext.get_current().target_max_block_size = 1
+    failed = _fail_once(
+        monkeypatch, OutOfMemoryError("injected"), after_outputs=outputs_before_oom
+    )
+
     with caplog.at_level(logging.INFO, logger="ray.data"):
         _assert_every_row_once(_two_stage_pipeline())
-    assert lost == [1]
-    reinjected_ops = [
-        record.args[1]
+    resubmits = [
+        record.args[2]
         for record in caplog.records
-        if record.getMessage().startswith("[lineage-reconstruction] Re-injected")
+        if record.getMessage().startswith("Resubmitting task")
     ]
-    assert len(reinjected_ops) == 1
-    assert ("add_one" in reinjected_ops[0]) == reruns_failed_task
+    # Outputs reach the operator a read at a time, so the task may have queued
+    # more than ``outputs_before_oom``; the rerun skips exactly those.
+    assert resubmits == failed and failed[0] >= outputs_before_oom
+    assert "[lineage-reconstruction] Re-injected" not in caplog.text
+
+
+def test_oom_killed_input_producer_counts_as_errored_block(
+    ray_with_data_reconstruction, monkeypatch, caplog, propagate_logs
+):
+    """A task whose input's producer was OOM-killed gets the OOM wrapped in
+    ``RayTaskError``. Its input is lost, so it isn't resubmitted: the error
+    counts against ``max_errored_blocks`` like any other task error."""
+    error = RayTaskError(
+        "submit", "traceback", OutOfMemoryError("injected")
+    ).as_instanceof_cause()
+    failed = _fail_once(monkeypatch, error)
+
+    with caplog.at_level(logging.INFO, logger="ray.data"):
+        with pytest.raises(OutOfMemoryError):
+            _two_stage_pipeline().take_all()
+    assert failed == [0]
+    assert "Resubmitting task" not in caplog.text
+    assert "[lineage-reconstruction] Detected" not in caplog.text
 
 
 class _DieOnce:

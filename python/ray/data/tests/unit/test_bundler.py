@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import replace
 from typing import Any, List
 
 import pandas as pd
@@ -11,7 +12,12 @@ from ray.data._internal.execution.bundle_queue import (
     ExactMultipleSize,
     RebundleQueue,
 )
-from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    BlockEntry,
+    ReconstructionStamp,
+    RefBundle,
+    RerunStamp,
+)
 from ray.data.block import BlockAccessor
 
 
@@ -227,6 +233,35 @@ def test_peek_next():
     # get_next should return the same bundle
     got = bundler.get_next()
     assert got.num_rows() == peeked.num_rows()
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        pytest.param(
+            {
+                "reconstruction_stamp": ReconstructionStamp(
+                    lineage_task_id="op:0", reconstruction_plan_ids=frozenset({"p"})
+                )
+            },
+            id="reconstruction",
+        ),
+        pytest.param(
+            {"rerun_stamp": RerunStamp(task_index=0, num_outputs_to_skip=1)},
+            id="rerun",
+        ),
+    ],
+)
+def test_stamped_bundle_passes_through_unbundled(stamp):
+    """A stamped bundle is the exact input of the task it re-runs, so the
+    bundler hands it on as is instead of waiting to merge it with others."""
+    bundler = RebundleQueue(ExactMultipleSize(2))
+    (bundle,), _ = _make_ref_bundles_for_unit_test([[[1]]])
+    stamped = replace(bundle, **stamp)
+
+    bundler.add(stamped)
+
+    assert bundler.get_next() is stamped
 
 
 def test_clear():

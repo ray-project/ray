@@ -586,6 +586,48 @@ def test_read_webdataset_v2_cuts_tables_at_target_block_size(tmp_path):
     assert table_rows(None) == [10]
 
 
+@pytest.mark.parametrize(
+    "name,compress",
+    [
+        ("a.tar.br", pa.Codec("brotli").compress),
+        ("a.TAR.ZST", pa.Codec("zstd").compress),
+    ],
+)
+def test_read_webdataset_v2_decompresses_a_shard_by_its_extension(
+    tmp_path, name, compress
+):
+    from ray.data._internal.datasource_v2.formats.webdataset.webdataset_reader import (  # noqa: E501
+        WebDatasetReader,
+    )
+    from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+        FileManifest,
+    )
+
+    tar_path = os.path.join(tmp_path, "plain.tar")
+    with TarWriter(tar_path) as writer:
+        for i in range(10):
+            writer.write(f"{i:06d}.bin", bytes(100))
+    path = os.path.join(tmp_path, name)
+    with open(tar_path, "rb") as source, open(path, "wb") as target:
+        target.write(compress(source.read()))
+    manifest = FileManifest.construct_manifest(
+        paths=[path], sizes=[os.path.getsize(path)], chunk_metadatas=[None]
+    )
+    reader = WebDatasetReader(
+        filesystem=pa.fs.LocalFileSystem(),
+        decoder=None,
+        fileselect=None,
+        filerename=None,
+        suffixes=None,
+        verbose_open=False,
+        expand_json=False,
+        allow_unsafe_deserialization=False,
+        target_block_size=None,
+    )
+
+    assert sum(table.num_rows for table in reader.read(manifest)) == 10
+
+
 def test_read_webdataset_chunked_heterogeneous_keys(
     ray_start_2_cpus, tmp_path, use_datasource_v2
 ):

@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from unittest import mock
@@ -26,7 +27,11 @@ from ray.data._internal.execution.execution_flags import (
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
-from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    BlockEntry,
+    ReconstructionStamp,
+    RefBundle,
+)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
@@ -2384,6 +2389,30 @@ def test_awaiting_first_input_until_a_bundle_is_queued(has_on_start):
     assert len(calls) == int(has_on_start)
 
 
+def test_reconstruction_tasks_queue_ahead_of_normal_input():
+    """A lineage reconstruction task is dispatched before queued normal input,
+    and reconstruction tasks keep their arrival order among themselves."""
+    op = _make_actor_op({"num_cpus": 1})
+
+    def _stamped(task: str) -> RefBundle:
+        return replace(
+            _make_bundle(100),
+            reconstruction_stamp=ReconstructionStamp(task, frozenset({"plan"})),
+        )
+
+    normal1, normal2 = _make_bundle(100), _make_bundle(100)
+    rebuild1, rebuild2 = _stamped("task:1"), _stamped("task:2")
+    for bundle in (normal1, rebuild1, normal2, rebuild2):
+        op._add_input_inner(bundle, 0)
+
+    assert [op._bundle_queue.get_next() for _ in range(4)] == [
+        rebuild1,
+        rebuild2,
+        normal1,
+        normal2,
+    ]
+
+
 @pytest.mark.parametrize(
     "blocked, expected",
     [
@@ -2458,6 +2487,25 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
         else:
             pool._release_running_actor(actor, force=False)
     assert pool.get_resource_requests() == []
+
+
+@pytest.mark.parametrize(
+    "configured, backpressure_disabled, expected",
+    [(2, False, 3), (3, False, 3), (1, True, 1)],
+)
+def test_output_count_limit_clamped_above_prebuffer_reserve(
+    configured, backpressure_disabled, expected
+):
+    """A cap at or below the 2-block prebuffer reserve is raised to one block
+    above it; with generator backpressure off there is no reserve."""
+    op = _make_actor_op(
+        {"num_cpus": 1},
+        compute_strategy=ActorPoolStrategy(
+            size=1, max_num_outputs_per_actor=configured
+        ),
+        generator_backpressure_disabled=backpressure_disabled,
+    )
+    assert op.actor_pool._config.max_num_outputs_per_actor == expected
 
 
 if __name__ == "__main__":
