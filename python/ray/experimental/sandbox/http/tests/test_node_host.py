@@ -13,6 +13,7 @@ from ray.experimental.sandbox.http import node_host, resolver as resolver_module
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
+    _HOSTED_ID,
     NODE_HOST_PREFIX,
     RayActorHandleResolver,
     _hosted_sandbox_id,
@@ -220,6 +221,16 @@ def test_a_host_this_replica_starts_resolves_its_ids_from_memory(monkeypatch):
     resolver._node_host(node)
     handle = resolver.cached(_hosted_sandbox_id(node))
     assert handle.host == "host"
+
+
+def test_hosted_ids_have_65_random_bits_in_the_sdks_id_shape():
+    """Every id on a node shares the node's prefix, so the random rest is
+    what keeps one client from guessing another's sandbox: 11 base62
+    characters, which the client SDK accepts in a sandbox id."""
+    ids = {_hosted_sandbox_id("a" * 56) for _ in range(200)}
+    assert len(ids) == 200
+    assert all(_HOSTED_ID.fullmatch(each) and len(each) == 25 for each in ids)
+    assert any(set(each[14:]) - set("0123456789abcdef") for each in ids)
 
 
 def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):

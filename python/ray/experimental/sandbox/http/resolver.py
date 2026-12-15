@@ -9,6 +9,8 @@ import hashlib
 import itertools
 import logging
 import re
+import secrets
+import string
 import threading
 import time
 import uuid
@@ -47,20 +49,23 @@ _LIST_HOSTS_SECONDS = 10.0
 _PRESTART_SECONDS = 300.0
 # A hosted sandbox's id names its node, so any resolver finds the sandbox
 # without a registry: "sb-", then the first _NODE_PREFIX_CHARS hex characters
-# of the node id, a marker that hex never contains, and random hex, 22
-# characters after "sb-" like every other sandbox id.
+# of the node id, a marker that hex never contains, and 11 random base62
+# characters (65 bits), 22 characters after "sb-" like every other sandbox
+# id. The client SDK takes any base62 there.
 _NODE_PREFIX_CHARS = 10
 _HOSTED_MARKER = "z"
+_BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
 _HOSTED_ID = re.compile(
     rf"{SANDBOX_ID_PREFIX}([0-9a-f]{{{_NODE_PREFIX_CHARS}}}){_HOSTED_MARKER}"
-    r"[0-9a-f]{11}"
+    r"[0-9A-Za-z]{11}"
 )
 
 
 def _hosted_sandbox_id(node_id: str) -> str:
+    random_part = "".join(secrets.choice(_BASE62) for _ in range(11))
     return (
         f"{SANDBOX_ID_PREFIX}{node_id[:_NODE_PREFIX_CHARS]}{_HOSTED_MARKER}"
-        f"{uuid.uuid4().hex[:11]}"
+        f"{random_part}"
     )
 
 
