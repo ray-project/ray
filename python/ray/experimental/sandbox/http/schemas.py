@@ -418,12 +418,18 @@ class SandboxAPISettings(BaseModel):
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
         gt=0,
-        description="Per-stream cap on retained exec stdout/stderr.",
+        description=(
+            "Per-stream cap on retained exec stdout/stderr. The sandbox's "
+            "host reads the rest and drops it rather than buffering it."
+        ),
     )
     max_file_bytes: int = Field(
         default=256 * 1024 * 1024,
         gt=0,
-        description="Cap on file upload body size (HTTP 413 above it).",
+        description=(
+            "Cap on the size of a file written or read through the API "
+            "(HTTP 413 above it). A read stops once the file passes it."
+        ),
     )
     max_ttl_seconds: int = Field(default=7 * 24 * 3600, gt=0)
     max_exec_timeout_seconds: float = Field(default=6 * 3600.0, gt=0)
@@ -431,6 +437,18 @@ class SandboxAPISettings(BaseModel):
         default=256,
         gt=0,
         description="Completed exec records retained per sandbox.",
+    )
+    max_exec_history_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Total bytes of completed exec results, their output or a file "
+            "read's content, retained per sandbox. Above it the oldest results "
+            "are dropped, but never the one that just finished. A full result "
+            "is the larger of max_file_bytes and twice max_output_bytes; the "
+            "default holds four (1 GiB with the default caps), and a value "
+            "you set must hold one."
+        ),
     )
     scheduling_grace_seconds: float = Field(
         default=60.0,
@@ -555,6 +573,23 @@ class SandboxAPISettings(BaseModel):
                     f"{profile.network!r} more than once"
                 )
             pools.add(pool)
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_exec_history_bytes(self) -> "SandboxAPISettings":
+        largest = max(self.max_file_bytes, 2 * self.max_output_bytes)
+        if self.max_exec_history_bytes is None:
+            # Derived from the caps, so raising one keeps room for four
+            # full-size results.
+            self.max_exec_history_bytes = 4 * largest
+        elif self.max_exec_history_bytes < largest:
+            # A smaller budget would drop a full-size result as soon as any
+            # other result finished, possibly before its client read it.
+            raise ValueError(
+                f"max_exec_history_bytes ({self.max_exec_history_bytes}) must "
+                f"hold one full result, {largest} bytes: the larger of "
+                "max_file_bytes and twice max_output_bytes"
+            )
         return self
 
 
