@@ -75,6 +75,9 @@ from ray.data._internal.logical.operators import (
     ReadFiles,
     Write,
 )
+from ray.data._internal.progress.logging_progress import (
+    LoggingExecutionProgressManager,
+)
 from ray.data._internal.util import MiB
 from ray.data.block import BlockAccessor, BlockMetadataWithSchema, TaskExecWorkerStats
 from ray.data.context import EXECUTION_CALLBACKS_ENV_VAR, DataContext
@@ -907,6 +910,82 @@ def test_set_external_consumer_bytes_wakes_only_when_bytes_drop(
 
     resource_manager.set_external_consumer_bytes.assert_called_once_with(reported_bytes)
     assert executor._scheduler_wakeup.is_set() == expect_wakeup
+
+
+@pytest.mark.parametrize("should_refresh", [False, True])
+def test_refresh_progress_manager_respects_should_refresh(should_refresh):
+    """The cheap gate must run before the per-operator work it guards."""
+    calls = []
+    op = MagicMock()
+    op_state = MagicMock(op=op)
+    topology = {op: op_state}
+    progress_manager = MagicMock()
+    progress_manager.should_refresh.side_effect = lambda: (
+        calls.append("should_refresh") or should_refresh
+    )
+    progress_manager.update_operator_progress.side_effect = lambda *a, **kw: (
+        calls.append("update_operator_progress")
+    )
+    progress_manager.refresh.side_effect = lambda: calls.append("refresh")
+    resource_manager = MagicMock()
+    executor = MagicMock(
+        _progress_manager=progress_manager,
+        _resource_manager=resource_manager,
+    )
+    executor._get_operator_progress_extra.return_value = ""
+
+    StreamingExecutor._refresh_progress_manager(executor, topology)
+
+    if should_refresh:
+        assert calls == ["should_refresh", "update_operator_progress", "refresh"]
+        progress_manager.update_operator_progress.assert_called_once_with(
+            op_state, resource_manager, extra_summary=""
+        )
+    else:
+        assert calls == ["should_refresh"]
+
+
+def test_logging_progress_skips_operator_updates_between_log_intervals():
+    current_time = 0
+    op = MagicMock()
+    op.num_output_rows_total.return_value = 10
+    op.metrics.row_outputs_taken = 5
+    op_state = MagicMock(op=op)
+    topology = {op: op_state}
+    resource_manager = MagicMock()
+    progress_manager = LoggingExecutionProgressManager(
+        "dataset_123",
+        topology,
+        show_op_progress=True,
+        verbose_progress=True,
+        _get_time=lambda: current_time,
+    )
+    executor = MagicMock(
+        _progress_manager=progress_manager,
+        _resource_manager=resource_manager,
+    )
+    executor._get_operator_progress_extra.return_value = ""
+
+    with patch(
+        "ray.data._internal.progress.logging_progress.format_op_state_summary",
+        return_value="summary",
+    ) as mock_summary, patch("ray.data._internal.progress.logging_progress.logger"):
+        # The first refresh is due immediately.
+        StreamingExecutor._refresh_progress_manager(executor, topology)
+        mock_summary.assert_called_once_with(
+            op_state, resource_manager, extra_summary=""
+        )
+
+        # Within the log interval, the executor should skip the expensive
+        # operator summary update entirely.
+        current_time += LoggingExecutionProgressManager.LOG_REPORT_INTERVAL_SEC / 2
+        StreamingExecutor._refresh_progress_manager(executor, topology)
+        mock_summary.assert_called_once()
+
+        # Once the interval elapses, operator progress is updated again.
+        current_time += LoggingExecutionProgressManager.LOG_REPORT_INTERVAL_SEC / 2
+        StreamingExecutor._refresh_progress_manager(executor, topology)
+        assert mock_summary.call_count == 2
 
 
 @pytest.mark.parametrize(

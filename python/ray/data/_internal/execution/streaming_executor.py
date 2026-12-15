@@ -934,7 +934,7 @@ class StreamingExecutor(Executor, threading.Thread):
 
     def _refresh_progress_manager(self, topology: Topology):
         # Update the progress manager to reflect scheduling decisions.
-        if self._progress_manager:
+        if self._progress_manager and self._progress_manager.should_refresh():
             for op_state in topology.values():
                 if not isinstance(op_state.op, InputDataBuffer):
                     self._progress_manager.update_operator_progress(

@@ -90,9 +90,9 @@ class LoggingExecutionProgressManager(BaseExecutionProgressManager):
     # https://github.com/ray-project/ray/issues/60083
     # https://github.com/ray-project/ray/issues/57734
 
-    # This progress manager needs to refresh (log) based on elapsed time
-    # not scheduling steps. This elapsed time handling is done within
-    # this class.
+    # Check whether a time-based refresh is due after every dispatch. The
+    # executor uses should_refresh() to skip expensive progress updates between
+    # log intervals.
     TOTAL_PROGRESS_REFRESH_EVERY_N_STEPS = 1
 
     # Time interval (seconds) in which progress is logged to console again.
@@ -162,11 +162,13 @@ class LoggingExecutionProgressManager(BaseExecutionProgressManager):
         # logging progress manager doesn't need separate start
         pass
 
+    def should_refresh(self) -> bool:
+        return self._get_time() - self._last_log_time >= self.LOG_REPORT_INTERVAL_SEC
+
     def refresh(self):
-        current_time = self._get_time()
-        if current_time - self._last_log_time < self.LOG_REPORT_INTERVAL_SEC:
+        if not self.should_refresh():
             return
-        self._last_log_time = current_time
+        self._last_log_time = self._get_time()
 
         # starting delimiter
         firstline = f"======= Running Dataset: {self._dataset_id} ======="
