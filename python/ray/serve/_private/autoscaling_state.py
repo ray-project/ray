@@ -45,7 +45,10 @@ from ray.serve._private.metrics_utils import (
     merge_instantaneous_total,
 )
 from ray.serve._private.usage import ServeUsageTag
-from ray.serve._private.utils import get_capacity_adjusted_num_replicas
+from ray.serve._private.utils import (
+    get_capacity_adjusted_num_replicas,
+    is_capacity_limited,
+)
 from ray.serve.autoscaling_policy import (
     _apply_app_level_autoscaling_config,
     _apply_autoscaling_config,
@@ -415,9 +418,13 @@ class DeploymentAutoscalingState:
         self._replica_running_memo.pop(replica_id, None)
 
     def get_num_replicas_lower_bound(self) -> int:
-        if self._config.initial_replicas is not None and (
+        # `initial_replicas` is a floor only while ramping up under a capacity limit.
+        # The direction stays UP once the ramp reaches 100, where no limit applies.
+        ramping_up_under_limit = (
             self._target_capacity_direction == TargetCapacityDirection.UP
-        ):
+            and is_capacity_limited(self._target_capacity)
+        )
+        if self._config.initial_replicas is not None and ramping_up_under_limit:
             return get_capacity_adjusted_num_replicas(
                 self._config.initial_replicas,
                 self._target_capacity,
@@ -1164,8 +1171,7 @@ class ApplicationAutoscalingState:
         deployment_to_target_num_replicas: Dict[DeploymentID, int],
         _skip_bound_check: bool = False,
     ) -> Dict[DeploymentID, int]:
-        """
-        Decide scaling for all deployments in this application by calling
+        """Decide scaling for all deployments in this application by calling
         each deployment's autoscaling policy.
         """
         if self.has_policy():
@@ -1389,8 +1395,7 @@ class AutoscalingStateManager:
         app_name: ApplicationName,
         deployment_to_target_num_replicas: Dict[DeploymentID, int],
     ) -> Dict[DeploymentID, int]:
-        """
-        Decide scaling for all deployments in the application.
+        """Decide scaling for all deployments in the application.
 
         Args:
             app_name: The name of the application.

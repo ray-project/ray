@@ -72,34 +72,11 @@ class InternalQueueOperatorMixin(PhysicalOperator, abc.ABC):
         self.clear_internal_input_queue()
         self.clear_internal_output_queue()
 
-
-class OneToOneOperator(PhysicalOperator):
-    """An operator that has one input and one output dependency.
-
-    This operator serves as the base for map, filter, limit, etc.
-    """
-
-    def __init__(
-        self,
-        name: str,
-        input_op: PhysicalOperator,
-        data_context: DataContext,
-        target_max_block_size_override: Optional[int] = None,
-    ):
-        """Create a OneToOneOperator.
-
-        Args:
-            name: The name of this operator.
-            input_op: Operator generating input data for this op.
-            data_context: The :class:`DataContext` to use for this operator.
-            target_max_block_size_override: The target maximum number of bytes to
-                include in an output block.
-        """
-        super().__init__(name, [input_op], data_context, target_max_block_size_override)
-
-    @property
-    def input_dependency(self) -> PhysicalOperator:
-        return self.input_dependencies[0]
+    def min_num_rows_needed_to_make_progress(self) -> int:
+        """Some operators, like ExperimentalActorPoolMapOperator and OutputSplitter(equal=True)
+        require a certain # of rows before it can launch a task/pass the input into
+        the output queue. This is used in idle detection"""
+        return 0
 
 
 class AllToAllOperator(
@@ -242,6 +219,12 @@ class AllToAllOperator(
 
     def throttling_disabled(self) -> bool:
         # Disable resource allocation and throttling for the operator
+        return True
+
+    @property
+    def is_synchronization_barrier(self) -> bool:
+        # The bulk fn runs on the whole input; nothing downstream can start
+        # until it has.
         return True
 
 

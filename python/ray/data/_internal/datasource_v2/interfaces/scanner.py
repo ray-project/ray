@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Generic
+from typing import Generic, Optional
 
 import pyarrow as pa
 
@@ -30,13 +30,15 @@ class Scanner(ABC, Generic[InputSplit]):
     """
 
     @abstractmethod
-    def read_schema(self) -> pa.Schema:
+    def read_schema(self) -> Optional[pa.Schema]:
         """Return the schema that will be produced by this scanner.
 
-        This reflects the schema after all column pruning has been applied.
+        This reflects the schema after all column pruning has been applied
+        and includes any column the reader synthesizes rather than decodes.
 
         Returns:
-            PyArrow Schema describing the output data.
+            PyArrow Schema describing the output data, or ``None`` when the
+            blocks the reader produces define it, as for pandas blocks.
         """
         ...
 
@@ -49,7 +51,9 @@ class Scanner(ABC, Generic[InputSplit]):
         answer ``True`` under that filter; for most sources it collapses to "no
         row-reducing pushdown is set".
 
-        Default ``False``: over-claiming makes ``count()`` return a wrong number
+        Default ``False``. Override this to return ``True`` when the reader
+        mixes in ``SupportsMetadata`` and no pushdown on this scanner reduces
+        rows. Over-claiming makes ``count()`` return a wrong number
         silently, while declining only costs a real read. Account for every
         row-reducing knob, including ones set at construction
         (``read_iceberg(row_filter=...)``) rather than pushed down. The reader
@@ -58,13 +62,27 @@ class Scanner(ABC, Generic[InputSplit]):
         """
         return False
 
+    def exact_row_count(self) -> Optional[int]:
+        """The number of rows this scan returns, if known without any task.
+
+        ``ReadFiles.infer_metadata`` reports it, so ``Dataset.count()`` can
+        answer on the driver from metadata the source has already loaded, such
+        as a table-level row count.
+
+        Default ``None``. As with :meth:`metadata_row_count_is_exact`, return
+        ``None`` whenever any pushdown or construction argument can reduce the
+        rows: the number is returned to the user as the answer.
+        """
+        return None
+
     def prune_input_split(self, input_split: InputSplit) -> InputSplit:
         """Drop the parts of ``input_split`` this scan is known not to read.
 
         Called per split by ``plan_read_files_op.do_read`` before
         ``create_reader().read()``. Default: return it unchanged.
         ``FileScanner`` overrides it to drop files whose partition values
-        fail a pushed-down predicate.
+        fail a pushed-down predicate. Override this when a non-file scanner
+        has its own notion of partitions to prune by.
         """
         return input_split
 

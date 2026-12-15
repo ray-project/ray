@@ -14,6 +14,7 @@ from ray.data._internal.batcher import (
     Batcher,
     ShufflingBatcher,
 )
+from ray.data._internal.block_batching.block_batching import _numpy_copy_is_deep
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.tensor_extensions import chunked_tensor_take
 from ray.data._internal.tensor_extensions.arrow import ArrowTensorArray
@@ -22,6 +23,14 @@ from ray.data.block import BlockAccessor
 
 def gen_block(num_rows):
     return pa.table({"foo": [1] * num_rows})
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_batcher_rejects_non_positive_batch_size(batch_size):
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        Batcher(batch_size)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        ShufflingBatcher(batch_size=batch_size, shuffle_buffer_min_size=4)
 
 
 @pytest.mark.parametrize("ensure_copy", [False, True])
@@ -48,6 +57,34 @@ def test_batching_arrow_ipc_bytes(ensure_copy, max_chunksize, prefix_rows):
         [2, 2, 1] if prefix_rows == 0 else [2, 2, 2]
     )
     assert pa.concat_tables(batches).equals(expected)
+
+
+@pytest.mark.parametrize("batch_size", [None, 4])
+@pytest.mark.parametrize("numpy_format", [False, True])
+@pytest.mark.parametrize(
+    "values,copy_skippable",
+    [(list(range(4)), True), ([[i] for i in range(4)], False)],
+)
+def test_batcher_skip_copy(batch_size, numpy_format, values, copy_skippable):
+    block = pa.table({"a": values})
+    batcher = Batcher(
+        batch_size,
+        ensure_copy=True,
+        # What batch_blocks passes for batch_format='numpy'.
+        skip_copy=_numpy_copy_is_deep if numpy_format else None,
+    )
+    batcher.add(block)
+    batcher.done_adding()
+    batch = batcher.next_batch()
+
+    def data_address(table):
+        return table.column("a").chunk(0).buffers()[-1].address
+
+    # The block copy is skipped only for columns that the later NumPy copy
+    # fully copies.
+    copy_skipped = data_address(batch) == data_address(block)
+    assert copy_skipped == (numpy_format and copy_skippable)
+    assert batch.equals(block)
 
 
 def test_shuffling_batcher():
@@ -273,7 +310,8 @@ def _collect_rows_full_method(blocks, batch_size, buffer_size, seed):
     shuffle_buffer_min_size = max(buffer_size, batch_size)
 
     min_rows_to_yield_batch = max(
-        1, int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD)
+        batch_size,
+        int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD),
     )
 
     builder = DelegatingBlockBuilder()
@@ -380,11 +418,9 @@ def test_incremental_index_matches_full_method(
 def test_no_partial_batch_mid_stream():
     """has_batch() must not return True when total rows < batch_size.
 
-    With SHUFFLE_BUFFER_COMPACTION_THRESHOLD < 1.0, _min_rows_to_yield_batch
-    can be less than batch_size. If we drain the compacted buffer below
-    batch_size while no uncompacted rows are available, has_batch() must
-    return False — otherwise next_batch() would return a partial batch
-    mid-stream.
+    Once the compacted buffer is drained below batch_size and no uncompacted
+    rows are waiting, has_batch() must return False. Otherwise next_batch()
+    would return a partial batch mid-stream.
     """
     batch_size = 10
     buffer_size = 10  # common case: equal to batch_size
@@ -421,6 +457,42 @@ def test_no_partial_batch_mid_stream():
 
     total = sum(len(b) for b in batches) + len(final_batch)
     assert total == 35
+
+
+def test_no_partial_batch_when_uncompacted_rows_available():
+    """Rows waiting in the builder must be merged instead of yielding a short batch.
+
+    Regression test: `has_batch()` gates on the total number of unyielded rows, but
+    `next_batch()` used to only recompact once the compacted buffer fell to
+    `_min_rows_to_yield_batch`. When the compacted buffer held more than that but
+    fewer than `batch_size` rows, it was sliced on its own and yielded a short batch
+    mid-stream, even though more rows were already waiting in the builder.
+
+    With ``batch_size=8`` and blocks of ``[30, 10]``, the 30-row block drains to a
+    remainder of 6, which must be merged with the 10 pending rows rather than emitted
+    as a batch of 6.
+    """
+    batch_size = 8
+    batcher = ShufflingBatcher(
+        batch_size=batch_size,
+        shuffle_buffer_min_size=batch_size,
+        shuffle_seed=0,
+    )
+
+    sizes = []
+    for block_size in (30, 10):
+        batcher.add(gen_block(block_size))
+        while batcher.has_batch():
+            sizes.append(len(batcher.next_batch()))
+    batcher.done_adding()
+    while batcher.has_batch() or batcher.has_any():
+        sizes.append(len(batcher.next_batch()))
+
+    short_mid_stream = [size for size in sizes[:-1] if size != batch_size]
+    assert not short_mid_stream, f"expected only the last batch to be short: {sizes}"
+    assert sum(sizes) == 40
+    # 40 rows in batches of 8 is 5 batches, whatever the blocking.
+    assert sizes == [batch_size] * 5
 
 
 @pytest.mark.parametrize("fail_stage", [None, "prepare", "take"])

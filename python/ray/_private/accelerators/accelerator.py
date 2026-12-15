@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # https://github.com/ray-project/ray/issues/54868
 # Ray no longer overrides accelerator ids environment variables when the number
@@ -156,5 +156,84 @@ class AcceleratorManager(ABC):
 
         Returns:
             A dictionary mapping accelerator related label keys to values.
+        """
+        return None
+
+    @staticmethod
+    def get_node_group_accelerator_labels(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Get accelerator-related Ray node labels for a node group from its
+        base resources, required pod node labels, and optional pod annotations.
+
+        Args:
+            resources: Base Ray resources already parsed for the node group.
+            node_selector: Required pod node labels (for example from
+                `nodeSelector` and required `nodeAffinity`).
+            annotations: Optional pod metadata annotations dictionary.
+            group_name: Optional node group name for diagnostics.
+
+        Returns:
+            A dictionary mapping accelerator-related label keys to values, or
+            None if not applicable.
+        """
+        return None
+
+    @staticmethod
+    def get_node_group_additional_resources(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, int]]:
+        """Get any additional Ray resources derived for a node group from its
+        base resources, required pod node labels, and optional pod annotations.
+
+        Args:
+            resources: Base Ray resources already parsed for the node group.
+            node_selector: Required pod node labels (for example from
+                `nodeSelector` and required `nodeAffinity`).
+            annotations: Optional pod metadata annotations dictionary.
+            group_name: Optional node group name for diagnostics.
+
+        Returns:
+            A dictionary of additional node-group resources, or None if not
+            applicable.
+        """
+        return None
+
+    @staticmethod
+    def get_cdi_kind() -> Optional[str]:
+        """Get the CDI (Container Device Interface) kind for this
+        accelerator family, e.g. "nvidia.com/gpu".
+
+        Returns:
+            The CDI kind, or None if this accelerator family doesn't
+            support CDI-based device injection (e.g. into Ray Sandboxes).
+        """
+        return None
+
+    @staticmethod
+    def generate_cdi_spec() -> Optional[Dict]:
+        """Generate and return a CDI spec describing this accelerator
+        family's devices on the current node. Only meaningful when
+        `get_cdi_kind()` returns non-None. Returns the parsed spec directly
+        rather than writing to disk. Implementations should avoid writing
+        a spec file themselves too, so callers never have to reconcile a
+        cached-on-disk spec with one generated in-process.
+
+        Returns:
+            The parsed CDI spec. This default implementation returns None,
+            meaning this accelerator family doesn't implement CDI spec
+            generation. A family that does implement it (e.g.
+            NVIDIA's) instead raises if generation is attempted and fails.
+            Callers only call this once they've already confirmed CDI is
+            supported (via `get_cdi_kind()`), so at that point a failure
+            is a real error, not "unsupported". Callers should let
+            that exception propagate as a fatal error rather than
+            treating it like this method's None return.
         """
         return None

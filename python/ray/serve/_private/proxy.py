@@ -77,6 +77,7 @@ from ray.serve._private.logging_utils import (
     configure_component_logger,
     configure_component_memory_profiler,
     format_client_address,
+    get_component_logger_absolute_file_path,
     get_component_logger_file_path,
 )
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
@@ -93,6 +94,7 @@ from ray.serve._private.proxy_request_response import (
 from ray.serve._private.proxy_response_generator import ProxyResponseGenerator
 from ray.serve._private.proxy_router import ProxyRouter
 from ray.serve._private.request_ingress_metrics import RequestIngressMetrics
+from ray.serve._private.routing_config import RoutingConfigVersion
 from ray.serve._private.tracing_utils import (
     is_span_recording,
     set_http_span_attributes,
@@ -1470,7 +1472,7 @@ class ProxyActorInterface(ABC):
         node_id: NodeId,
         node_ip_address: str,
         logging_config: LoggingConfig,
-        tracing_config: Optional[TracingConfig] = None,
+        tracing_config: TracingConfig,
         log_buffer_size: int = RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE,
     ):
         """Initialize the proxy actor.
@@ -1485,10 +1487,18 @@ class ProxyActorInterface(ABC):
         self._node_id = node_id
         self._node_ip_address = node_ip_address
         self._logging_config = logging_config
-        self._tracing_config = tracing_config
         self._log_buffer_size = log_buffer_size
 
         self._update_logging_config(logging_config)
+
+        # OpenTelemetry allows one tracer provider per process, so set tracing
+        # up once, here. Let a failure raise so it surfaces at startup.
+        if setup_tracing(
+            component_name="proxy",
+            component_id=self._node_ip_address,
+            tracing_config=tracing_config,
+        ):
+            logger.info("Successfully set up tracing for proxy")
 
     @abstractmethod
     async def ready(self) -> str:
@@ -1500,11 +1510,17 @@ class ProxyActorInterface(ABC):
         pass
 
     @abstractmethod
-    async def serving(self, wait_for_applications_running: bool = True) -> None:
+    async def serving(
+        self,
+        wait_for_applications_running: bool = True,
+        expected_routing_config_version: Optional[RoutingConfigVersion] = None,
+    ) -> None:
         """Wait for the proxy to be ready to serve requests.
 
         Args:
             wait_for_applications_running: Whether to wait for the applications to be running
+            expected_routing_config_version: Routing configuration that must have
+                been applied before the proxy is considered ready.
 
         Returns:
             None
@@ -1619,12 +1635,14 @@ class ProxyActor(ProxyActorInterface):
         node_id: NodeId,
         node_ip_address: str,
         logging_config: LoggingConfig,
+        tracing_config: TracingConfig,
         long_poll_client: Optional[LongPollClient] = None,
     ):  # noqa: F821
         super().__init__(
             node_id=node_id,
             node_ip_address=node_ip_address,
             logging_config=logging_config,
+            tracing_config=tracing_config,
         )
 
         is_head = self._node_id == get_head_node_id()
@@ -1643,14 +1661,6 @@ class ProxyActor(ProxyActorInterface):
             call_in_event_loop=event_loop,
             client_id=f"{type(self).__name__}:{ray.get_runtime_context().get_actor_id()}",
         )
-
-        is_tracing_setup_successful = setup_tracing(
-            component_name="proxy",
-            component_id=node_ip_address,
-            tracing_config=self._tracing_config,
-        )
-        if is_tracing_setup_successful:
-            logger.info("Successfully set up tracing for proxy")
 
         startup_msg = f"Proxy starting on node {self._node_id} (HTTP port: {self._http_options.port}"
         if grpc_enabled:
@@ -1766,13 +1776,7 @@ class ProxyActor(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _dump_ingress_replicas_for_testing(self, route: str) -> Set[ReplicaID]:
         matched = self.http_proxy.proxy_router.match_route(route)
@@ -1826,7 +1830,11 @@ class ProxyActor(ProxyActorInterface):
             ]
         )
 
-    async def serving(self, wait_for_applications_running: bool = True) -> None:
+    async def serving(
+        self,
+        wait_for_applications_running: bool = True,
+        expected_routing_config_version: Optional[RoutingConfigVersion] = None,
+    ) -> None:
         """Wait for the proxy to be ready to serve requests."""
         return
 
