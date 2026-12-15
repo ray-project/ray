@@ -378,6 +378,14 @@ def test_gvisor_exec_timeout_drops_endless_output(
     assert peak < 4 * 1024 * 1024
 
 
+def test_communicate_requires_a_stdout_pipe():
+    with subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL
+    ) as proc:
+        with pytest.raises(ValueError, match="stdout"):
+            gvisor._communicate(proc, max_bytes=4)
+
+
 def test_gvisor_read_file_stops_at_max_bytes(tmp_path, monkeypatch) -> None:
     """A read keeps at most max_bytes + 1 of a file, then stops `cat` and
     refuses the file, so even an endless one can't hold up the read."""

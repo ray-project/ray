@@ -1001,6 +1001,17 @@ def test_only_named_creates_are_get_or_create() -> None:
     assert asyncio.run(scenario()) == [True, False]
 
 
+def test_file_too_large_without_error_detail():
+    error = grpc_facade._job_stream(
+        {"kind": "read", "status": "error", "failure_code": "too_large"},
+        want_stdout=False,
+    )
+    assert json.loads(error) == {
+        "error_kind": "FileTooLarge",
+        "message": "file exceeds the size limit",
+    }
+
+
 def test_malformed_image_and_fs_commands_are_invalid() -> None:
     """Malformed client input fails with INVALID_ARGUMENT, never INTERNAL."""
     port = next(_next_port)

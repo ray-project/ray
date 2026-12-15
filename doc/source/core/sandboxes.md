@@ -914,6 +914,8 @@ pip install ate-env-rl
 
 The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
 
+Substrate reads with a byte limit, including reads through the HTTP API, require a regular file and a guest image with `/bin/sh` and `head -c`. The guest reads at most one byte beyond the limit to detect oversized files. Reads without a limit use the SDK directly.
+
 Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
 
 | Variable | Meaning |

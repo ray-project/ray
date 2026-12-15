@@ -1482,7 +1482,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             if max_output_bytes is None:
                 return data
             stream = "output" if combine_output else name
-            data = data[: max_output_bytes + 1 - kept[stream]]
+            remaining = max(0, max_output_bytes + 1 - kept[stream])
+            data = data[:remaining]
             kept[stream] += len(data)
             return data
 
@@ -1495,11 +1496,16 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 chunks, exit_info = [], None
                 async for out in proc.output(follow=True):
                     if out.stdout is not None:
-                        chunks.append(("stdout", keep("stdout", out.stdout)))
+                        name, data = "stdout", out.stdout
                     elif out.stderr is not None:
-                        chunks.append(("stderr", keep("stderr", out.stderr)))
-                    elif out.exit is not None:
-                        exit_info = out.exit
+                        name, data = "stderr", out.stderr
+                    else:
+                        if out.exit is not None:
+                            exit_info = out.exit
+                        continue
+                    data = keep(name, data)
+                    if data:
+                        chunks.append((name, data))
             except asyncio.CancelledError:
                 # The caller gave up (its deadline, or shutdown): stop the
                 # command too, rather than leave it running in the guest.
@@ -1592,20 +1598,45 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             meta = _meta.get(sandbox_id) or {}
         path = _resolve(path, meta.get("workdir"))
         what = f"Substrate read {path} in {sandbox_id}"
-        too_large = f"{what}: the file is larger than {max_bytes} bytes"
-        # The SDK reads a file whole, in one call, so its size is checked
-        # first, and again after the read in case it grew in between.
-        if (
-            max_bytes is not None
-            and self._file_size(sandbox_id, path, what) > max_bytes
-        ):
-            raise SandboxFileTooLargeError(too_large)
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         try:
-            data = self._run(self._env(sandbox_id).read_file_bytes(path))
+            if max_bytes is None:
+                return self._run(self._env(sandbox_id).read_file_bytes(path))
+            # A stat followed by a whole-file RPC can race with a write. Reject
+            # devices and FIFOs before opening them, limit the guest read, and
+            # independently limit how much of its reply the host retains.
+            chunks, status = self._exec(
+                sandbox_id,
+                [
+                    "/bin/sh",
+                    "-c",
+                    'if [ ! -f "$1" ]; then exit 2; fi; exec head -c "$2" < "$1"',
+                    "sh",
+                    path,
+                    str(max_bytes + 1),
+                ],
+                "/",
+                {"PATH": _SYSTEM_PATH},
+                self.settings.rpc_timeout,
+                max_output_bytes=max_bytes,
+            )
         except Exception as err:
             raise self._guest_error(err, sandbox_id, SandboxError, what) from err
-        if max_bytes is not None and len(data) > max_bytes:
-            raise SandboxFileTooLargeError(too_large)
+        if getattr(status, "timed_out", False):
+            raise SandboxTimeoutError(f"{what}: read timed out")
+        if status.exit_code == 2:
+            raise SandboxError(f"{what}: path does not name a regular file")
+        if status.exit_code:
+            detail = b"".join(data for name, data in chunks if name == "stderr")
+            raise SandboxError(
+                f"{what}: read failed: {detail.decode(errors='replace')}"
+            )
+        data = b"".join(data for name, data in chunks if name == "stdout")
+        if len(data) > max_bytes:
+            raise SandboxFileTooLargeError(
+                f"{what}: the file is larger than {max_bytes} bytes"
+            )
         return data
 
     # --- checkpoint ---

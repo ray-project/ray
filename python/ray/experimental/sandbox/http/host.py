@@ -234,10 +234,11 @@ class SandboxHost:
         self._spec = spec
         self._max_output_bytes = int(settings.get("max_output_bytes", 10 * 1024**2))
         self._max_exec_history = int(settings.get("max_exec_history", 256))
-        self._max_exec_history_bytes = int(
-            settings.get("max_exec_history_bytes", 1024**3)
-        )
         self._max_file_bytes = int(settings.get("max_file_bytes", 256 * 1024**2))
+        budget = settings.get("max_exec_history_bytes")
+        if budget is None:
+            budget = 4 * max(self._max_file_bytes, 2 * self._max_output_bytes)
+        self._max_exec_history_bytes = int(budget)
         self._runtime_factory = runtime_factory
         self._runtime: Optional["SandboxRuntime"] = None
         self._instance_id: Optional[str] = None

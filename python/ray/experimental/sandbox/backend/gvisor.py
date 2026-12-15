@@ -540,6 +540,8 @@ def _communicate(
             reading the outputs that are still open.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    if proc.stdout is None:
+        raise ValueError("_communicate requires stdout=PIPE")
     limit = None if max_bytes is None else max_bytes + 1
     outputs = {p: bytearray() for p in (proc.stdout, proc.stderr) if p is not None}
 

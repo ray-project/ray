@@ -461,6 +461,18 @@ async def _kept(host: SandboxHost, *exec_ids: str) -> list:
     return ["error_code" not in await host.get_exec(exec_id) for exec_id in exec_ids]
 
 
+def test_default_history_budget_tracks_file_and_output_caps():
+    host = _make_host(
+        FakeSandboxRuntime(),
+        settings_overrides={
+            "max_exec_history_bytes": None,
+            "max_file_bytes": 12,
+            "max_output_bytes": 10,
+        },
+    )
+    assert host._max_exec_history_bytes == 4 * 20
+
+
 def test_exec_history_bytes_evicts_oldest_results_first() -> None:
     """Output and a read file's content both count, and the oldest go first."""
     runtime = FakeSandboxRuntime()
