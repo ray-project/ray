@@ -38,7 +38,7 @@ Ray Sandboxes need the following on every Ray node that runs a sandbox:
 
 * **Linux**: x86_64 or arm64.
 * **gVisor (`runsc`)**: Install the `runsc` binary on worker nodes and make it reachable from the system `$PATH`.
-* **Ray**: version 2.58.0 or later, which includes the `ray.util.sandbox` package.
+* **Ray**: version 2.58.0 or later. Releases that predate `ray.util.sandbox` provide the package as `ray.experimental.sandbox`. See {ref}`ray-sandbox-migrate-from-experimental`.
 * **erofs-utils**: `mkfs.erofs` 1.7 or later on the `$PATH`. Ray caches each image as an EROFS file that gVisor mounts inside its own kernel, so files in the sandbox keep the image's real owners and `chown` works for any uid, with no privileges or id mappings on the node. Sandbox creation fails without it.
 * **Overlayfs root filesystems**: Ray boots some sandboxes from a kernel overlayfs over their cached EROFS image, based on each sandbox's final OCI spec. Every worker needs `unshare`, `mount`, `mountpoint`, `flock`, and `setpriv` from util-linux for this. Workers without mount privileges also need `erofsfuse`, and so do workers with them whose kernel lacks the `erofs` driver or free loop devices. Workers without mount privileges that run as a user other than root need the `uidmap` package too. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
 * **slirp4netns (`network="public"` only)**: The [slirp4netns](https://github.com/rootless-containers/slirp4netns) binary on the `$PATH`, plus `/dev/net/tun` in the worker's environment. slirp4netns bridges each sandbox's private network namespace to the node. The `nsenter` and `setpriv` commands from util-linux 2.33 or later, which Ubuntu 20.04 and later include, must also be on the `$PATH`.
@@ -240,6 +240,14 @@ container writes never modify the shared image or lower directory. This needs
 overlayfs and namespace permissions, but not `/dev/fuse` or the kernel EROFS driver.
 
 On a worker that can't mount an overlayfs root filesystem, a sandbox with such hooks fails to start. For how to fix this, see [Troubleshooting](#troubleshooting).
+
+(ray-sandbox-migrate-from-experimental)=
+
+## Moving from `ray.experimental.sandbox` to `ray.util.sandbox`
+
+Ray Sandboxes moved from `ray.experimental.sandbox` to `ray.util.sandbox`. Only the import path changed: the API, the `RAY_SANDBOX_*` environment variables, actor names and namespaces, cached images, checkpoints, and the HTTP and gRPC APIs stay the same. Replace `ray.experimental.sandbox` with `ray.util.sandbox` in imports and in import paths such as Serve's `ray.util.sandbox.http.app:build_app`. Loggers follow the module names, such as `ray.util.sandbox.runtime`, so update logging configuration that names `ray.experimental.sandbox` loggers.
+
+The old path `ray.experimental.sandbox` keeps working as an alias of `ray.util.sandbox`. It gives you the same modules and classes, and its first import in a process emits a deprecation warning. A later Ray release removes the alias. Releases that predate `ray.util.sandbox` provide only `ray.experimental.sandbox`.
 
 ## Usage patterns and examples
 
@@ -1167,7 +1175,7 @@ serve run serve_config.yaml
 
 ### Deploying as an Anyscale service
 
-Build a cluster image whose nodes have every tool in [Requirements](#requirements). Start from one of the Dockerfiles there, and change the base image of its last stage to an Anyscale image, such as `anyscale/ray:2.58.0-py312`.
+Build a cluster image whose nodes have every tool in [Requirements](#requirements). Start from one of the Dockerfiles there, and change the base image of its last stage to an Anyscale image, such as `anyscale/ray:2.58.0-py312`. On a Ray release that predates `ray.util.sandbox`, write `ray.experimental.sandbox` in the service's `import_path` instead.
 
 Then deploy the builder as the service's application:
 

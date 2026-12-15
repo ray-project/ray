@@ -10,6 +10,8 @@ myst:
 
 :::{note}
 Ray Sandboxes (`ray.util.sandbox`) is an {ref}`alpha <api-stability-alpha>` library. The API can change before it graduates to stable.
+
+The package moved from `ray.experimental.sandbox` to `ray.util.sandbox`, which keeps the old path as a deprecated alias. See {ref}`ray-sandbox-migrate-from-experimental`.
 :::
 
 For an introduction and usage guides, see {ref}`ray-core-sandboxes`.

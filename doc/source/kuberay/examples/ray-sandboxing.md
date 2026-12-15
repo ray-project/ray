@@ -23,7 +23,7 @@ Ray Sandboxes (`ray.util.sandbox`) is an {ref}`alpha <api-stability-alpha>` libr
 * `kubectl` installed and configured with access to your Kubernetes cluster.
 * `gcloud` CLI installed and authenticated to your Google Cloud project.
 * [Helm](https://helm.sh/) v3 installed.
-* Ray 2.58.0 or newer with the `ray.util.sandbox` package.
+* Ray 2.58.0 or newer. Releases that predate `ray.util.sandbox` provide the package as `ray.experimental.sandbox`. See {ref}`ray-sandbox-migrate-from-experimental`.
 
 ---
 
