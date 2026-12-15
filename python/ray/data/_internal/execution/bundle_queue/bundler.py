@@ -26,6 +26,14 @@ class PendingBundleState:
 class RebundlingStrategy(abc.ABC):
     """Base class for strategies describing how to rebundle queues."""
 
+    @property
+    @abc.abstractmethod
+    def min_rows_per_bundle(self) -> int:
+        """The row target a batch of pending bundles must reach before a ready
+        bundle can be built (0 means no target / build as soon as any row is
+        pending)."""
+        ...
+
     @abc.abstractmethod
     def can_build_ready_bundle(self, state: PendingBundleState) -> bool:
         """Signifies whether we can build a ready bundle. A ready bundle is a bundle
@@ -67,6 +75,11 @@ class EstimateSize(RebundlingStrategy):
         ), "Min rows per bundle has to be non-negative"
         self._min_rows_per_bundle: Optional[int] = min_rows_per_bundle
 
+    @property
+    @override
+    def min_rows_per_bundle(self) -> int:
+        return self._min_rows_per_bundle or 0
+
     @override
     def can_build_ready_bundle(self, state: PendingBundleState) -> bool:
         return state.num_rows > 0 and (
@@ -89,6 +102,12 @@ class EstimateBytes(RebundlingStrategy):
         assert min_bytes_per_bundle >= 0, "Min bytes per bundle has to be non-negative"
         self._min_bytes_per_bundle = min_bytes_per_bundle
 
+    @property
+    @override
+    def min_rows_per_bundle(self) -> int:
+        # The target is in bytes, so there is no row threshold.
+        return 0
+
     @override
     def can_build_ready_bundle(self, state: PendingBundleState) -> bool:
         return state.num_rows > 0 and state.size_bytes >= self._min_bytes_per_bundle
@@ -107,6 +126,11 @@ class ExactMultipleSize(RebundlingStrategy):
             target_num_rows_per_block > 0
         ), "target_num_rows_per_block must be positive for streaming repartition."
         self._target_num_rows = target_num_rows_per_block
+
+    @property
+    @override
+    def min_rows_per_bundle(self) -> int:
+        return self._target_num_rows
 
     @override
     def can_build_ready_bundle(self, state: PendingBundleState) -> bool:
@@ -168,6 +192,10 @@ class RebundleQueue(BaseBundleQueue):
         self._consumed_bundles_list: Deque[List[RefBundle]] = deque()
         self._total_pending_rows: int = 0
         self._total_pending_bytes: int = 0
+
+    @property
+    def min_rows_per_bundle(self) -> int:
+        return self._strategy.min_rows_per_bundle
 
     def _merge_bundles(self):
         """Combine *ALL* pending_bundles into a single, ready bundle."""
@@ -252,6 +280,19 @@ class RebundleQueue(BaseBundleQueue):
     @override
     def add(self, bundle: RefBundle, **kwargs: Any):
         from ray.data._internal.execution.interfaces import RefBundle
+
+        # A stamped bundle is the exact input set of blocks for a lineage reconstruction task.
+        # After all blocks for a reconstruction task downstream are produced, the parent operator already assembles the
+        # input blocks and stores it in a ready bundle.
+        # For a seed task, linage tracker stores the bundled input built for the original attempt.
+        #
+        # Merging, slicing or holding the refbundle back would run the child reconstruction task against the wrong blocks.
+        # So we enqueue it as a ready bundle immediately.
+        if bundle.reconstruction_stamp is not None:
+            self._on_enqueue_bundle(bundle)
+            self._ready_bundles.append(bundle)
+            self._consumed_bundles_list.append([bundle])
+            return
 
         num_rows = bundle.num_rows() or 0
         self._total_pending_bytes += bundle.size_bytes()

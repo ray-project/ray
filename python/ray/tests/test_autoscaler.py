@@ -537,6 +537,7 @@ class AutoscalingTest(unittest.TestCase):
             config,
             MockProvider(),
             no_restart=False,
+            map_head_auth_token=False,
         )
 
         try:
@@ -941,8 +942,11 @@ class AutoscalingTest(unittest.TestCase):
             }
         ]
         runner.respond_to_call("json .Mounts", [json.dumps(mounts)])
-        # Two initial calls to rsync, +1 more call during run_init
-        runner.respond_to_call(".State.Running", ["false", "false", "true", "true"])
+        # Three initial calls to rsync, one of them for the auth token, +1 more
+        # call during run_init
+        runner.respond_to_call(
+            ".State.Running", ["false", "false", "false", "true", "true"]
+        )
         runner.respond_to_call("json .Config.Env", ["[]"])
         commands.get_or_create_head_node(
             config,
@@ -990,11 +994,14 @@ class AutoscalingTest(unittest.TestCase):
                 "Mode": "ro",
                 "RW": False,
                 "Propagation": "rprivate",
-            }
+            },
         ]
         runner.respond_to_call("json .Mounts", [json.dumps(mounts)])
-        # Two initial calls to rsync, +1 more call during run_init
-        runner.respond_to_call(".State.Running", ["false", "false", "true", "true"])
+        # Three initial calls to rsync, one of them for the auth token, +1 more
+        # call during run_init
+        runner.respond_to_call(
+            ".State.Running", ["false", "false", "false", "true", "true"]
+        )
         runner.respond_to_call("json .Config.Env", ["[]"])
         commands.get_or_create_head_node(
             config,
@@ -1027,6 +1034,11 @@ class AutoscalingTest(unittest.TestCase):
         )
         runner.assert_has_call(
             "1.2.3.4", pattern=common_container_copy + "ray_bootstrap_config.yaml"
+        )
+        # The auth token is copied in like the bootstrap files, not bind mounted.
+        runner.assert_not_has_call("1.2.3.4", pattern=r"-v \S*/\.ray/auth_token")
+        runner.assert_has_call(
+            "1.2.3.4", pattern=common_container_copy + r"\.ray/auth_token"
         )
 
     def testRsyncCommandWithDocker(self):

@@ -1,6 +1,9 @@
+import builtins
 import io
 import json
 import logging
+import logging.config
+import logging.handlers
 import os
 import re
 import string
@@ -9,6 +12,7 @@ import time
 from collections import Counter
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Tuple
 from unittest.mock import patch
 
@@ -23,16 +27,24 @@ import ray
 from ray import serve
 from ray._common.formatters import JSONFormatter
 from ray._common.test_utils import wait_for_condition
+from ray.serve._private import logging_utils
 from ray.serve._private.common import DeploymentID, ReplicaID, ServeComponentType
-from ray.serve._private.constants import SERVE_LOG_EXTRA_FIELDS, SERVE_LOGGER_NAME
+from ray.serve._private.constants import (
+    SERVE_LOG_EXTRA_FIELDS,
+    SERVE_LOGGER_NAME,
+    SERVE_NAMESPACE,
+)
 from ray.serve._private.logging_utils import (
     ServeComponentFilter,
     ServeFormatter,
     StreamToLogger,
     configure_component_logger,
     configure_default_serve_logger,
+    get_component_logger_absolute_file_path,
+    get_component_logger_file_path,
     get_serve_logs_dir,
     redirected_print,
+    restore_component_logger,
 )
 from ray.serve._private.test_utils import get_application_url, ping_grpc_call_method
 from ray.serve._private.utils import get_component_file_name
@@ -75,6 +87,118 @@ def _get_expected_replica_log_content(replica_id: ReplicaID):
     app_name = replica_id.deployment_id.app_name
     deployment_name = replica_id.deployment_id.name
     return f"{app_name}_{deployment_name} {replica_id.unique_id}"
+
+
+@pytest.fixture
+def serve_logger_in(tmp_path, monkeypatch):
+    """Configure the Serve component logger to write under tmp_path, which also
+    stands in for the Ray logs directory."""
+    monkeypatch.setattr(
+        ray._private.worker,
+        "_global_node",
+        SimpleNamespace(get_logs_dir_path=lambda: str(tmp_path)),
+        raising=False,
+    )
+    monkeypatch.setattr(logging_utils, "_component_log_file_handler", None)
+    logger = logging.getLogger(SERVE_LOGGER_NAME)
+    saved_handlers, saved_propagate = list(logger.handlers), logger.propagate
+    saved_level = logger.level
+    yield tmp_path
+    for handler in logger.handlers:
+        if handler in saved_handlers:
+            continue
+        target = (
+            handler.target
+            if isinstance(handler, logging.handlers.MemoryHandler)
+            else None
+        )
+        handler.close()
+        if target is not None:
+            target.close()
+    logger.handlers[:] = saved_handlers
+    logger.propagate = saved_propagate
+    logger.setLevel(saved_level)
+
+
+def _configure_file_logger(logs_dir, **kwargs):
+    configure_component_logger(
+        component_name="test_component",
+        component_id="abc123",
+        logging_config=LoggingConfig(logs_dir=str(logs_dir)),
+        max_bytes=1024,
+        backup_count=1,
+        **kwargs,
+    )
+
+
+def test_logger_file_path_tracks_active_handler(serve_logger_in):
+    _configure_file_logger(serve_logger_in)
+    filename = get_component_file_name(
+        component_name="test_component",
+        component_id="abc123",
+        component_type=None,
+        suffix=".log",
+    )
+    logfile = serve_logger_in / filename
+    assert get_component_logger_absolute_file_path() == str(logfile)
+    assert get_component_logger_file_path() == os.sep + filename
+
+    logger = logging.getLogger(SERVE_LOGGER_NAME)
+    (handler,) = (
+        h for h in logger.handlers if isinstance(h, logging.handlers.MemoryHandler)
+    )
+    # Reproduce dictConfig's shutdown for the Serve handlers only.
+    target = handler.target
+    assert target is not None
+    handler.close()
+    target.close()
+    logger.info("log after the file handler closed")
+    assert handler.buffer == []
+    assert get_component_logger_absolute_file_path() is None
+    assert get_component_logger_file_path() is None
+
+    restore_component_logger()
+    assert handler not in logger.handlers
+    assert get_component_logger_file_path() == os.sep + filename
+    logger.error("log after restoration")
+    assert "log after restoration" in logfile.read_text()
+
+
+def test_logger_file_path_for_relative_logs_dir(serve_logger_in, monkeypatch):
+    monkeypatch.chdir(serve_logger_in)
+    _configure_file_logger("serve")
+
+    absolute_path = get_component_logger_absolute_file_path()
+    assert absolute_path is not None
+    assert Path(absolute_path).parent == serve_logger_in / "serve"
+    assert get_component_logger_file_path() == os.sep + os.path.join(
+        "serve", Path(absolute_path).name
+    )
+
+
+def test_logger_file_path_outside_ray_logs_directory(serve_logger_in, monkeypatch):
+    ray_logs_dir = serve_logger_in / "logs"
+    monkeypatch.setattr(
+        ray._private.worker._global_node, "get_logs_dir_path", lambda: str(ray_logs_dir)
+    )
+    _configure_file_logger(serve_logger_in / "logs_custom")
+
+    assert get_component_logger_absolute_file_path() is not None
+    assert get_component_logger_file_path() is None
+
+
+def test_logger_file_path_is_none_for_stream_only(serve_logger_in):
+    _configure_file_logger(serve_logger_in, stream_handler_only=True)
+
+    assert get_component_logger_file_path() is None
+
+
+def test_logger_file_path_is_none_without_ray_node(serve_logger_in, monkeypatch):
+    """Outside a Ray cluster there is no global node; the lookup must not raise."""
+    _configure_file_logger(serve_logger_in)
+    monkeypatch.setattr(ray._private.worker, "_global_node", None, raising=False)
+
+    assert get_component_logger_file_path() is None
 
 
 def test_log_rotation_config(monkeypatch, ray_shutdown):
@@ -475,6 +599,89 @@ def test_handle_access_log(serve_instance):
         wait_for_condition(
             check_log, replica_id=replica_id, method_name="throw", fail=True
         )
+
+
+@pytest.mark.parametrize("log_to_stderr", ["1", "0"])
+def test_replica_reopens_log_file_after_dictconfig(serve_instance, log_to_stderr):
+    @serve.deployment(
+        ray_actor_options={
+            "runtime_env": {
+                "env_vars": {
+                    "RAY_SERVE_LOG_TO_STDERR": log_to_stderr,
+                    "RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE": "1",
+                }
+            }
+        }
+    )
+    class Handler:
+        def __init__(self):
+            self.configure_vllm_logging()
+            logging.getLogger("vllm").info("vLLM log during initialization")
+
+        def configure_vllm_logging(self):
+            logging.config.dictConfig(
+                {
+                    "version": 1,
+                    "disable_existing_loggers": False,
+                    "handlers": {
+                        "vllm": {
+                            "class": "logging.StreamHandler",
+                            "stream": "ext://sys.stdout",
+                        }
+                    },
+                    "loggers": {
+                        "vllm": {
+                            "handlers": ["vllm"],
+                            "level": "INFO",
+                            "propagate": False,
+                        }
+                    },
+                }
+            )
+
+        def __call__(self):
+            logging.getLogger("vllm").info("vLLM log after initialization")
+            return (
+                serve.get_replica_context().replica_id,
+                ray.get_runtime_context().get_worker_id(),
+                get_component_logger_absolute_file_path(),
+            )
+
+    handle = serve.run(Handler.bind())
+    replica_id, worker_id, log_path = handle.remote().result()
+    assert log_path is not None
+    serve_log = Path(log_path)
+    worker_logs_dir = Path(get_serve_logs_dir()).parent
+    (worker_stdout,) = worker_logs_dir.glob(f"worker-{worker_id}-*.out")
+    vllm_log = worker_stdout if log_to_stderr == "1" else serve_log
+
+    def check_logs():
+        assert "vLLM log during initialization" in worker_stdout.read_text()
+        assert "vLLM log after initialization" in vllm_log.read_text()
+        assert "CALL __call__ OK" in serve_log.read_text()
+        return True
+
+    wait_for_condition(check_logs)
+
+    # Recovery must also adopt the live replica if its log file is unavailable
+    # when is_allocated() runs.
+    handle.configure_vllm_logging.remote().result()
+    replica = ray.get_actor(replica_id.to_full_id_str(), namespace=SERVE_NAMESPACE)
+    assert ray.get(replica.is_allocated.remote(), timeout=10)[-1] is None
+
+    controller = serve_instance._controller
+    previous_controller = ray.get(controller.get_actor_details.remote())
+    ray.kill(controller, no_restart=False)
+
+    def check_recovered_replica():
+        current_controller = ray.get(controller.get_actor_details.remote(), timeout=5)
+        assert current_controller.worker_id != previous_controller.worker_id
+        running = ray.get(controller._all_running_replicas.remote(), timeout=5)
+        assert [r.replica_id for r in running[replica_id.deployment_id]] == [replica_id]
+        return True
+
+    wait_for_condition(check_recovered_replica)
+    assert handle.remote().result(timeout_s=10) == (replica_id, worker_id, log_path)
 
 
 def test_user_logs(serve_instance):
@@ -1503,6 +1710,36 @@ def test_request_id_uniqueness_with_buffering(serve_and_ray_shutdown, ray_instan
         return True
 
     wait_for_condition(check_logs)
+
+
+def test_redirected_print_file_fallback_preserves_print_semantics():
+    """The file fallback must behave like the builtin print.
+
+    With RAY_SERVE_LOG_TO_STDERR=0, print is replaced by redirected_print in
+    every replica. Anything that writes with print(..., file=f) — including
+    logging.Formatter.formatException, which formats tracebacks through
+    print(..., file=StringIO()) — must still receive the unpacked arguments.
+    """
+    buf = io.StringIO()
+    redirected_print("hello", "world", file=buf)
+    assert buf.getvalue() == "hello world\n"
+
+    original_print = builtins.print
+    builtins.print = redirected_print
+    try:
+        try:
+            raise ZeroDivisionError("division by zero")
+        except ZeroDivisionError as exc:
+            text = logging.Formatter().formatException(
+                (type(exc), exc, exc.__traceback__)
+            )
+    finally:
+        builtins.print = original_print
+
+    # startswith, not `in`: when the fallback garbles the traceback into a
+    # tuple repr, both strings still appear somewhere in the text.
+    assert text.startswith("Traceback (most recent call last):")
+    assert "ZeroDivisionError: division by zero" in text
 
 
 if __name__ == "__main__":

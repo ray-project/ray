@@ -6,6 +6,9 @@ orphan: true
 
 # Hyperparameter Tuning with Ray Tune (Deprecated API)
 
+```{include} /_includes/train/v1_deprecation.md
+```
+
 :::{important}
 This user guide covers the deprecated Train + Tune integration. See {ref}`train-tune` for the new API user guide.
 
@@ -115,7 +118,7 @@ There are a couple gotchas about parameter specification when using Tuners with 
 - Parameters that are duplicated in the Trainer and Tuner will be overwritten by the Tuner `param_space`.
 - **Exception:** all arguments of the {class}`ray.tune.RunConfig` and {class}`ray.tune.TuneConfig` are inherently un-tunable.
 
-See {doc}`/tune/tutorials/tune_get_data_in_and_out` for an example.
+See {doc}`/tune/tutorials/tune-get-data-in-and-out` for an example.
 
 ## Advanced Tuning
 

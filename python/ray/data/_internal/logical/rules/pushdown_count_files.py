@@ -2,6 +2,9 @@ import dataclasses
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    derive_list_files_pushdown,
+)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     PATH_COLUMN_NAME,
     FileManifest,
@@ -14,6 +17,7 @@ from ray.data._internal.logical.interfaces import LogicalPlan, Rule
 from ray.data._internal.logical.operators.count_operator import Count
 from ray.data._internal.logical.operators.map_operator import MapBatches, Project
 from ray.data._internal.logical.operators.read_operator import ListFiles, ReadFiles
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -108,11 +112,25 @@ class PushdownCountFiles(Rule):
             )
             return plan
 
+        # Keep the scanner's predicate on the listing: ``count_rows`` applies
+        # that same filter through the same reader the deleted ``ReadFiles``
+        # would have used, so the listing prunes by exactly what the consumer
+        # applies. The rest stay unset -- ``metadata_row_count_is_exact`` is
+        # false under a limit or a partition pruner, and ``projected_columns``
+        # only fed the indexer this rule just replaced.
+        pushdown = derive_list_files_pushdown(scanner)
+        assert pushdown.limit is None, "metadata_row_count_is_exact must refuse a limit"
+
         # ``ListFiles`` is frozen, so ``replace`` it with a fresh indexer.
         list_files = dataclasses.replace(
             list_files,
             file_partitioner=None,
             file_indexer=whole_file_indexer,
+            predicate=pushdown.predicate,
+            projected_columns=None,
+            limit=None,
+            partition_pruner=None,
+            pushdown_is_final=True,
         )
 
         # ``reader`` is narrowed to ``SupportsMetadata`` by the guard above, but
@@ -126,9 +144,21 @@ class PushdownCountFiles(Rule):
 
             assert PATH_COLUMN_NAME in batch.column_names, batch.column_names
             total_rows = 0
-            for block_metadata in metadata_reader.read_metadata(FileManifest(batch)):
-                total_rows += block_metadata.num_rows or 0
+            # ``read_metadata`` parses external file bytes, so it runs with the
+            # forbid flag set, like ``reader.read``.
+            with forbid_untrusted_unpickling():
+                for block_metadata in metadata_reader.read_metadata(
+                    FileManifest(batch)
+                ):
+                    total_rows += block_metadata.num_rows or 0
             return pa.table({Count.COLUMN_NAME: pa.array([total_rows])})
+
+        read_num_cpus = read_files.ray_remote_args.get(
+            "num_cpus", self._PER_TASK_NUM_CPUS_ALLOCATION
+        )
+        if read_num_cpus is None:
+            # Explicit None reserves no CPU in Ray Core.
+            read_num_cpus = 0
 
         count_rows_op = MapBatches(
             fn=count_rows,
@@ -138,7 +168,20 @@ class PushdownCountFiles(Rule):
             min_rows_per_bundled_input=batch_size,
             zero_copy_batch=True,
             can_modify_num_rows=True,
-            ray_remote_args={"num_cpus": self._PER_TASK_NUM_CPUS_ALLOCATION},
+            # Counting still accesses storage, but does not need read resources.
+            ray_remote_args={
+                "num_cpus": min(self._PER_TASK_NUM_CPUS_ALLOCATION, read_num_cpus),
+                **{
+                    key: read_files.ray_remote_args[key]
+                    for key in (
+                        "runtime_env",
+                        "label_selector",
+                        "fallback_strategy",
+                        "scheduling_strategy",
+                    )
+                    if key in read_files.ray_remote_args
+                },
+            },
         )
 
         return LogicalPlan(count_rows_op, plan.context)

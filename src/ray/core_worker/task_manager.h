@@ -319,6 +319,7 @@ class TaskManager : public TaskManagerInterface {
       std::shared_ptr<gcs::GcsClient> gcs_client,
       ray::observability::MetricInterface &task_by_state_counter,
       ray::observability::MetricInterface &total_lineage_bytes_gauge,
+      ray::observability::MetricInterface &task_retry_submissions_counter,
       FreeActorObjectCallback free_actor_object_callback,
       SetDirectTransportMetadata set_direct_transport_metadata,
       FreeObjectOnNodesCallback free_stale_unconsumed_generator_objects_async,
@@ -336,6 +337,7 @@ class TaskManager : public TaskManagerInterface {
         gcs_client_(std::move(gcs_client)),
         task_by_state_counter_(task_by_state_counter),
         total_lineage_bytes_gauge_(total_lineage_bytes_gauge),
+        task_retry_submissions_counter_(task_retry_submissions_counter),
         free_actor_object_callback_(std::move(free_actor_object_callback)),
         set_direct_transport_metadata_(std::move(set_direct_transport_metadata)),
         free_stale_unconsumed_generator_objects_async_(
@@ -361,7 +363,8 @@ class TaskManager : public TaskManagerInterface {
   std::vector<rpc::ObjectReference> AddPendingTask(const rpc::Address &caller_address,
                                                    const TaskSpecification &spec,
                                                    const std::string &call_site,
-                                                   int max_retries = 0) override;
+                                                   int max_retries = 0,
+                                                   bool consume_once = false) override;
 
   std::optional<rpc::ErrorType> ResubmitTask(const TaskID &task_id,
                                              std::vector<ObjectID> *task_deps) override;
@@ -626,12 +629,19 @@ class TaskManager : public TaskManagerInterface {
    * \param[in] spec The TaskSpec that contains return object.
    * \param[in] error_type The error type the returned Ray object will store.
    * \param[in] ray_error_info The error information of a given error type.
+   * \param[in] store_in_plasma_ids Return IDs that must be written to plasma.
+   * \param[in] serialized_task_error Serialized application exception, if available.
+   * \param[in] num_streaming_returns_to_keep Number of leading stream indices the
+   * replay already reported. Only indices at or beyond this are failed here, so the
+   * values the replay did produce are left intact.
    */
   void MarkTaskReturnObjectsFailed(
       const TaskSpecification &spec,
       rpc::ErrorType error_type,
       const rpc::RayErrorInfo *ray_error_info,
-      const absl::flat_hash_set<ObjectID> &store_in_plasma_ids) ABSL_LOCKS_EXCLUDED(mu_);
+      const absl::flat_hash_set<ObjectID> &store_in_plasma_ids,
+      const std::optional<rpc::ReturnObject> &serialized_task_error = std::nullopt,
+      size_t num_streaming_returns_to_keep = 0) ABSL_LOCKS_EXCLUDED(mu_);
 
   void OnTaskDependenciesInlined(const std::vector<ObjectID> &inlined_dependency_ids,
                                  const std::vector<ObjectID> &contained_ids) override;
@@ -735,6 +745,16 @@ class TaskManager : public TaskManagerInterface {
    */
   void RecordTaskState(const std::tuple<std::string, rpc::TaskStatus, bool> &key,
                        int64_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_);
+
+  /**
+   * Records one resubmission of a task this worker owns.
+   *
+   * \param spec The spec of the task being resubmitted.
+   * \param reason The rpc::ErrorType name of the failed attempt, or
+   * LINEAGE_RECONSTRUCTION when the task re-runs to recover a lost object.
+   */
+  void RecordTaskRetrySubmission(const TaskSpecification &spec,
+                                 const std::string &reason);
 
   struct TaskEntry {
     TaskEntry(TaskSpecification spec,
@@ -898,6 +918,30 @@ class TaskManager : public TaskManagerInterface {
       const ReferenceCounterInterface::ReferenceTableProto &borrowed_refs);
 
   /**
+   * @brief Finalize a failed task without making another retry decision.
+   *
+   * @param[in] task_id ID of the task to fail.
+   * @param[in] error_type Failure type; cancellation takes precedence when the
+   * task has already been marked as canceled.
+   * @param[in] status Optional execution or transport status; may be nullptr.
+   * @param[in] ray_error_info Optional detailed failure information; may be nullptr.
+   * @param[in] worker_addr Address of the executing worker for merging borrowed
+   * refs, or an empty address when no execution reply is available.
+   * @param[in] execution_error_reply Optional completed execution reply whose
+   * streaming_generator_completion_error carries the serialized application
+   * exception of a failed replay. Its borrowed refs are merged during cleanup,
+   * and its serialized error terminates the stream returns the replay did not
+   * produce. May be nullptr when no execution reply is available.
+   */
+  void FailPendingTaskInternal(const TaskID &task_id,
+                               rpc::ErrorType error_type,
+                               const Status *status,
+                               const rpc::RayErrorInfo *ray_error_info,
+                               const rpc::Address &worker_addr,
+                               const rpc::PushTaskReply *execution_error_reply)
+      ABSL_LOCKS_EXCLUDED(mu_);
+
+  /**
    * Get the objects that were stored in plasma upon the first successful
    * execution of this task. If the task is re-executed, these objects should
    * get stored in plasma again, even if they are small and were returned
@@ -1004,9 +1048,9 @@ class TaskManager : public TaskManagerInterface {
   /**
    * Fail a streaming generator task if a replay reports a different object
    * count than the first successful attempt. Must run before completion
-   * bookkeeping in CompletePendingTask. Runs for both successful and
-   * application-error completions — retries must reproduce the same object
-   * count.
+   * bookkeeping in CompletePendingTask. A replay that raised is intercepted
+   * earlier via streaming_generator_completion_error, and a first execution has
+   * no pinned count to compare against, so those never reach here.
    *
    * \param task_id The streaming generator task id.
    * \param reply Completing attempt; count from
@@ -1184,10 +1228,13 @@ class TaskManager : public TaskManagerInterface {
   /// reconstruction.
   observability::MetricInterface &total_lineage_bytes_gauge_;
 
+  /// Counts task resubmissions, tagged by Reason and Name.
+  observability::MetricInterface &task_retry_submissions_counter_;
+
   /// Callback to free GPU object from the in-actor RDT store.
   FreeActorObjectCallback free_actor_object_callback_;
 
-  /// Callback to set the direct transport metadata for a object.
+  /// Callback to set the direct transport metadata for an object.
   SetDirectTransportMetadata set_direct_transport_metadata_;
 
   /// Callback to asynchronously free an object's copies on a set of nodes.
