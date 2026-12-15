@@ -67,12 +67,13 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
 from ray.data._internal.planner.plan_expression.expression_visitors import (
+    _ColumnSubstitutionVisitor,
     get_column_references,
 )
 from ray.data._internal.util import call_with_retry, filesystem_for_sized_opens
 from ray.data.checkpoint.generated_id import GENERATED_ID_COLUMN_TYPE
-from ray.data.datasource.partitioning import Partitioning
-from ray.data.expressions import Operation
+from ray.data.datasource.partitioning import Partitioning, _broadcast_partition_value
+from ray.data.expressions import Operation, lit
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -290,6 +291,19 @@ def _is_float_leaf(column: ColumnSchema) -> bool:
     return logical_type is not None and logical_type.type == _FLOAT16_LOGICAL_TYPE
 
 
+def _bind_partition_values(
+    predicate: Expr, values: Mapping[str, Any], schema: pa.Schema | None
+) -> Expr:
+    """``predicate`` with each partition column replaced by this file's value."""
+    return _ColumnSubstitutionVisitor(
+        {
+            name: lit(_broadcast_partition_value(name, values[name], 1, schema)[0])
+            for name in get_column_references(predicate)
+            if name in values
+        }
+    ).visit(predicate)
+
+
 class _FilterLeaves(NamedTuple):
     """Where the predicate's columns sit in a file's schema.
 
@@ -338,6 +352,7 @@ class FooterReader:
         column_field_ids: Mapping[str, int] | None = None,
         *,
         io_retry_max_attempts: int | None = None,
+        stub_fully_matched: bool = False,
     ):
         from ray.data.context import (
             DEFAULT_IO_RETRY_MAX_ATTEMPTS,
@@ -374,6 +389,7 @@ class FooterReader:
             filter_expr,
             partition_pruner.predicate if partition_pruner is not None else None,
         )
+        self._stub_fully_matched = stub_fully_matched
         self._partition_value_parser = (
             _PartitionValueParser(self.partitioning)
             if self.partitioning is not None
@@ -387,9 +403,11 @@ class FooterReader:
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
         # pruning. ``None`` without a predicate, or when it has arithmetic,
-        # which ``_filter_for_file`` types per file.
+        # which ``_filter_for_file`` types per file. The dataset schema gives a
+        # date column compared with a midnight ``datetime`` a date literal,
+        # which row-group statistics can prune by.
         self.filter: "pc.Expression" | None = (
-            filter_expr.to_pyarrow()
+            filter_expr.to_pyarrow(schema=read_schema)
             if filter_expr is not None and not has_arithmetic(expr=filter_expr)
             else None
         )
@@ -711,16 +729,28 @@ class FooterReader:
         return _FilterLeaves(indices, len(leaves) == len(wanted), has_float_leaf)
 
     def _filter_for_file(
-        self, path: str, schema: ParquetSchema
+        self,
+        path: str,
+        schema: ParquetSchema,
+        partition_values: Mapping[str, Any] | None = None,
     ) -> tuple[pc.Expression | None, set[str], bool]:
-        """Select safe physical conditions and whether they cover the full filter."""
+        """Select safe physical conditions and whether they cover the full filter.
+
+        ``partition_values`` are the file's when the listing brought them;
+        ``None`` parses them from ``path``.
+        """
         if self._predicate is None or (
             self.partitioning is None
             and self.logical_schema is None
+            and partition_values is None
             and self.filter is not None
         ):
             return self.filter, set(self.filter_columns), True
-        values = self._partition_values(path)
+        values = (
+            self._partition_values(path)
+            if partition_values is None
+            else dict(partition_values)
+        )
         split = _split_predicate_by_columns(self._predicate, set(values))
         complete = split.residual_predicate is None
         if split.partition_predicate is not None:
@@ -737,15 +767,23 @@ class FooterReader:
                     )
                     is True
                 )
-        physical = split.data_predicate
         logical_schema = self.logical_schema
         physical_schema = schema.to_arrow_schema()
+        # The read types partition values and arithmetic with this schema.
+        reader_schema = (
+            logical_schema if logical_schema is not None else self.read_schema
+        )
+        physical = split.data_predicate
+        if split.residual_predicate is not None:
+            # Put in this file's partition values, so statistics prune by what
+            # is left: ``(p == "a") | (x > 1)`` under ``p=b`` becomes ``x > 1``.
+            physical = combine_predicates(
+                physical,
+                _bind_partition_values(split.residual_predicate, values, reader_schema),
+            )
         if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
-            arithmetic_schema = (
-                logical_schema if logical_schema is not None else self.read_schema
-            )
             conjuncts = list(
                 _flatten_and_split_predicate_chain(physical, Operation.AND)
             )
@@ -757,7 +795,7 @@ class FooterReader:
                     _read_schema_matches_physical_schema(
                         expr=conjunct,
                         physical_schema=physical_schema,
-                        read_schema=arithmetic_schema,
+                        read_schema=reader_schema,
                     )
                     and conjunct._is_pyarrow_convertible(schema=physical_schema)
                 )
@@ -899,7 +937,7 @@ class FooterReader:
         # single schema, so resolve them once rather than rescanning every leaf
         # for each group.
         file_filter, filter_columns, complete_filter = self._filter_for_file(
-            path, metadata.schema
+            path, metadata.schema, partition_values
         )
         filter_leaves = self._locate_filter_columns(metadata.schema, filter_columns)
         unprocessed_rg_ids = [
@@ -933,8 +971,13 @@ class FooterReader:
             # ~filter cannot match any of its rows, i.e. the negation prunes it
             # out. For those, num_rows is an exact survivor count and can drive
             # the limit push-down. Any failure defaults to "not fully matched",
-            # which is always safe (falls back to the post-filter stop).
-            not_fully_ids = self._try_split_by_row_group(fragment, ~file_filter, path)
+            # which is always safe (falls back to the post-filter stop). An
+            # incomplete filter matches no group fully, so skip the split.
+            not_fully_ids = (
+                self._try_split_by_row_group(fragment, ~file_filter, path)
+                if complete_filter
+                else None
+            )
             not_fully = set(rg_indices) if not_fully_ids is None else set(not_fully_ids)
             # The negation test alone is not sufficient: ``~filter`` can prune a
             # group that still holds a row the filter does not return, and then
@@ -962,13 +1005,21 @@ class FooterReader:
             # No physical predicate does not prove a missing path condition.
             fully_by_idx = dict.fromkeys(rg_indices, complete_filter)
 
-        per_rg: list[FileChunk] = []
-        if rg_indices:
+        # A count read answers fully matched row groups from their row counts
+        # (see ``FileChunk.matched_rows``), so it sizes only the others.
+        stubbed_ids = (
+            {i for i in rg_indices if fully_by_idx.get(i, True)}
+            if self._stub_fully_matched
+            else set()
+        )
+        rg_ids = [i for i in rg_indices if i not in stubbed_ids]
+        rates = _SizedRates(self.sizing_config.scaled_size_factor)
+        sizes: dict[int, tuple[int, int]] = {}
+        if rg_ids:
             # One Thrift walk per file over the footer bytes ``metadata`` already
             # holds, reading only the row groups sized -- no extra IO, though
-            # ``__reduce__`` re-serializes the footer, so skip it when every row
-            # group was pruned.
-            rg_ids = list(rg_indices)
+            # ``__reduce__`` re-serializes the footer, so skip it when no row
+            # group needs a size.
             sized = _row_groups_to_size(
                 rg_ids,
                 num_leaves=metadata.num_columns,
@@ -985,8 +1036,6 @@ class FooterReader:
                 metadata=metadata,
                 partition_values=partition_values,
             )
-            rates = _SizedRates(self.sizing_config.scaled_size_factor)
-            sizes: dict[int, tuple[int, int]] = {}
             for rg_idx in sized:
                 row_group = metadata.row_group(rg_idx)
                 row_group_sizes = self._row_group_sizes(
@@ -1003,18 +1052,23 @@ class FooterReader:
                         ),
                         sizes=row_group_sizes,
                     )
-            for rg_idx in rg_ids:
-                row_group = metadata.row_group(rg_idx)
-                decoded, peak = sizes.get(rg_idx) or rates.sizes(row_group)
-                per_rg.append(
-                    FileChunk(
-                        unit_ids=(rg_idx,),
-                        num_rows=row_group.num_rows,
-                        size_bytes=decoded,
-                        peak_decoded_memory_bytes=peak,
-                        fully_matched=fully_by_idx.get(rg_idx, True),
-                    )
+        per_rg: list[FileChunk] = []
+        for rg_idx in rg_indices:
+            row_group = metadata.row_group(rg_idx)
+            stubbed = rg_idx in stubbed_ids
+            decoded, peak = (
+                (0, 0) if stubbed else (sizes.get(rg_idx) or rates.sizes(row_group))
+            )
+            per_rg.append(
+                FileChunk(
+                    unit_ids=(rg_idx,),
+                    num_rows=row_group.num_rows,
+                    size_bytes=decoded,
+                    peak_decoded_memory_bytes=peak,
+                    fully_matched=fully_by_idx.get(rg_idx, True),
+                    matched_rows=row_group.num_rows if stubbed else None,
                 )
+            )
         # Coalesce contiguous row groups into ~coalesce_bytes chunks (no-op when
         # coalesce_bytes == 0) so only a handful of descriptors per file reach the
         # driver's bin-packer instead of one per physical row group.

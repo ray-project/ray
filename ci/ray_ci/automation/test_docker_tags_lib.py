@@ -519,6 +519,20 @@ def test_backup_release_tags(
                 "test-tpu",
             ],
         ),
+        # 3.15 GPU and TPU platforms excluded via exceptions in ray-images.json
+        (
+            "test",
+            "ray",
+            ["3.15"],
+            ["cpu", "tpu", "cu12.1.1-cudnn8"],
+            ["x86_64", "aarch64"],
+            [
+                "test-py315",
+                "test-py315-aarch64",
+                "test-py315-cpu",
+                "test-py315-cpu-aarch64",
+            ],
+        ),
     ],
 )
 def test_list_image_tags(

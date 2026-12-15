@@ -1237,6 +1237,23 @@ def test_multi_node_types_score_with_gpu(monkeypatch):
     to_launch, _ = _launch_and_terminate(reply)
     assert sorted(to_launch) == sorted({"type_multi": 1})
 
+    # Explicit zero GPU demand should also avoid launching GPU nodes.
+    for zero_gpu_request in [
+        sched_request(
+            node_type_configs=node_type_configs,
+            resource_requests=[ResourceRequestUtil.make({"CPU": 1, "GPU": 0})],
+        ),
+        sched_request(
+            node_type_configs=node_type_configs,
+            cluster_resource_constraints=[
+                ResourceRequestUtil.make({"CPU": 1, "GPU": 0})
+            ],
+        ),
+    ]:
+        reply = scheduler.schedule(zero_gpu_request)
+        to_launch, _ = _launch_and_terminate(reply)
+        assert sorted(to_launch) == sorted({"type_multi": 1})
+
     with monkeypatch.context() as m:
         m.setattr(ray.autoscaler.v2.scheduler, "AUTOSCALER_CONSERVE_GPU_NODES", 0)
         # type_multi should now be preferred over type_gpu.
