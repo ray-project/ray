@@ -38,6 +38,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _encode_shard,
     _Endpoint,
     _fetch_from_file_server,
+    _fetch_members,
     _file_server_name,
     _FileRanges,
     _group_by_server,
@@ -397,6 +398,47 @@ def test_fetch_from_file_server(tmp_path):
         # The two ranges land back to back, verbatim.
         assert os.pread(fd, 48, 0) == payload
     finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "mapper_node_id, local_files, expected",
+    [
+        pytest.param("node-1", ["a.shf", "b.shf"], b"LA01LA02LB02", id="same_node"),
+        pytest.param("node-2", ["a.shf", "b.shf"], b"SA01SA02SB02", id="other_node"),
+        # b.shf is missing once a.shf is copied, so the file server has to
+        # refill a partly written sink from its start.
+        pytest.param("node-1", ["a.shf"], b"SA01SA02SB02", id="same_node_file_missing"),
+    ],
+)
+def test_fetch_members(tmp_path, mapper_node_id, local_files, expected):
+    # The reducer runs on node-1. The mappers' paths and the file server hold
+    # different bytes, so the sink shows which of the two was read.
+    local_dir, served_dir = tmp_path / "local", tmp_path / "served"
+    local_dir.mkdir()
+    served_dir.mkdir()
+    for name in local_files:
+        (local_dir / name).write_bytes(
+            {"a.shf": b"LA01LA02", "b.shf": b"LB01LB02"}[name]
+        )
+    (served_dir / "a.shf").write_bytes(b"SA01SA02")
+    (served_dir / "b.shf").write_bytes(b"SB01SB02")
+    members = [
+        _FileRanges(path=str(local_dir / "a.shf"), ranges=[(0, 4), (4, 4)]),
+        _FileRanges(path=str(local_dir / "b.shf"), ranges=[(4, 4)]),
+    ]
+    fd, sink = _open_sink(tmp_path)
+    key = _file_server_name("shuffle-0", mapper_node_id)
+    try:
+        with _running_flight_server(served_dir) as endpoint:
+            with _ENDPOINT_CACHE_LOCK:
+                _ENDPOINT_CACHE[key] = endpoint
+            _fetch_members(
+                sink, "shuffle-0", mapper_node_id, members, local_node_id="node-1"
+            )
+        assert os.pread(fd, len(expected), 0) == expected
+    finally:
+        _clear_endpoint_cache("shuffle-0", mapper_node_id)
         os.close(fd)
 
 
