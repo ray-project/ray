@@ -22,8 +22,8 @@ import traceback
 import types
 from typing import Dict, List, Tuple
 
-# The format of a Ray worker's log records, which this process's stand
-# among: its stderr is the parent's.
+# The format of a Ray worker's log records. This process's records go to the
+# parent's stderr, among the worker's own.
 _LOG_FORMAT = "%(asctime)s\t%(levelname)s %(filename)s:%(lineno)s -- %(message)s"
 
 
