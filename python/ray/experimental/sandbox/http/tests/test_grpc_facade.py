@@ -873,6 +873,54 @@ def test_read_failures_are_typed(path: str, error_kind: str) -> None:
     assert json.loads(stderr)["error_kind"] == error_kind
 
 
+def test_file_reads_count_against_max_exec_history_bytes() -> None:
+    """A read's content counts, and an evicted read answers like one the
+    count cap evicted."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[bytes, Any, bytes]:
+        resolver = FakeResolver()
+        resolver.next_runtime = FakeSandboxRuntime()
+        resolver.next_runtime.readable_files.update({"/a": b"a" * 8, "/b": b"b" * 4})
+        settings = SandboxAPISettings(
+            max_output_bytes=4, max_file_bytes=8, max_exec_history_bytes=8
+        )
+        async with _Facade(resolver, port, settings):
+            channel, control, router = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                await _wait_running(control, sandbox_id)
+
+                async def read(exec_id: str, path: str) -> None:
+                    await router.TaskExecStart(
+                        sr_pb2.TaskExecStartRequest(
+                            task_id=sandbox_id,
+                            exec_id=exec_id,
+                            command_args=[
+                                _FS_TOOLS_PATH,
+                                json.dumps({"ReadFile": {"path": path}}),
+                            ],
+                        )
+                    )
+
+                await read("ex-a", "/a")
+                first = await _read_stdout(router, sandbox_id, "ex-a")
+                await read("ex-b", "/b")
+                with pytest.raises(grpc.aio.AioRpcError) as evicted:
+                    await _read_stdout(router, sandbox_id, "ex-a")
+                second = await _read_stdout(router, sandbox_id, "ex-b")
+                return first, evicted.value.code(), second
+            finally:
+                await channel.close()
+
+    first, evicted, second = asyncio.run(scenario())
+    assert first == b"a" * 8
+    assert evicted == StatusCode.NOT_FOUND
+    assert second == b"b" * 4
+
+
 def test_build_step_images_are_rejected() -> None:
     """Images needing a server-side build fail with INVALID_ARGUMENT."""
     port = next(_next_port)

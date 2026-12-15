@@ -357,6 +357,7 @@ def create_app(
         host_settings: HostSettings = {
             "max_output_bytes": settings.max_output_bytes,
             "max_exec_history": settings.max_exec_history,
+            "max_exec_history_bytes": settings.max_exec_history_bytes,
             "max_file_bytes": settings.max_file_bytes,
         }
         handle = await asyncio.to_thread(

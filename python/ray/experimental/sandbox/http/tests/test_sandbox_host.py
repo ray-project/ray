@@ -438,6 +438,90 @@ def test_exec_history_evicts_oldest_finished() -> None:
     assert last["status"] == "completed"
 
 
+def _sized_results(runtime: FakeSandboxRuntime, hold=None) -> None:
+    """Make ``"out N"`` print N bytes, and ``"hold"`` wait for ``hold``."""
+
+    def exec_(instance_id, command, **kwargs):
+        if command == "hold":
+            assert hold.wait(timeout=10)
+            return FakeExecResult(stdout="h")
+        _, size = command.split()
+        return FakeExecResult(stdout="o" * (int(size) - 2), stderr="ee")
+
+    runtime.exec = exec_
+
+
+async def _run(host: SandboxHost, command: str) -> str:
+    started = await host.start_exec(command)
+    await host.get_exec(started["exec_id"], wait_seconds=10.0)
+    return started["exec_id"]
+
+
+async def _kept(host: SandboxHost, *exec_ids: str) -> list:
+    return ["error_code" not in await host.get_exec(exec_id) for exec_id in exec_ids]
+
+
+def test_exec_history_bytes_evicts_oldest_results_first() -> None:
+    """Output and a read file's content both count, and the oldest go first."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/f"] = b"x" * 40
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        first = await _run(host, "out 40")
+        read = (await host.fs_read("read", "/f"))["exec_id"]
+        third = await _run(host, "out 40")
+        after_third = await _kept(host, first, read, third)
+        fourth = await _run(host, "out 90")
+        after_fourth = await _kept(host, read, third, fourth)
+        return after_third, after_fourth, await host.get_exec_by_key("read")
+
+    after_third, after_fourth, read = asyncio.run(scenario())
+    assert after_third == [False, True, True]
+    assert after_fourth == [False, False, True]
+    assert read["error_code"] == "exec_not_found"
+
+
+def test_exec_history_bytes_never_evicts_a_running_exec() -> None:
+    runtime = FakeSandboxRuntime()
+    hold = threading.Event()
+    _sized_results(runtime, hold)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        running = (await host.start_exec("hold"))["exec_id"]
+        first = await _run(host, "out 40")
+        second = await _run(host, "out 80")
+        kept = await _kept(host, running, first, second)
+        hold.set()
+        return kept, await host.get_exec(running, wait_seconds=10.0)
+
+    kept, held = asyncio.run(scenario())
+    assert kept == [True, False, True]
+    assert held["status"] == "completed"
+    assert held["stdout"] == "h"
+
+
+def test_exec_history_bytes_keeps_the_result_that_just_finished() -> None:
+    """A result over the whole budget is kept until the next one finishes."""
+    runtime = FakeSandboxRuntime()
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 10})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        small = await _run(host, "out 5")
+        big = await _run(host, "out 50")
+        return await _kept(host, small), await host.get_exec(big)
+
+    small_kept, big = asyncio.run(scenario())
+    assert small_kept == [False]
+    assert len(big["stdout"] + big["stderr"]) == 50
+
+
 # ----------------------------------------------------------------------
 # Files
 # ----------------------------------------------------------------------

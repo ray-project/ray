@@ -402,6 +402,18 @@ class SandboxAPISettings(BaseModel):
         gt=0,
         description="Completed exec records retained per sandbox.",
     )
+    max_exec_history_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Total bytes of completed exec results, their output or a file "
+            "read's content, retained per sandbox. Above it the oldest results "
+            "are dropped, but never the one that just finished. A full result "
+            "is the larger of max_file_bytes and twice max_output_bytes; the "
+            "default holds four (1 GiB with the default caps), and a value "
+            "you set must hold one."
+        ),
+    )
     scheduling_grace_seconds: float = Field(
         default=60.0,
         gt=0,
@@ -433,6 +445,23 @@ class SandboxAPISettings(BaseModel):
                 f"a subset of {VALID_NETWORK_MODES}"
             )
         return modes
+
+    @model_validator(mode="after")
+    def _resolve_exec_history_bytes(self) -> "SandboxAPISettings":
+        largest = max(self.max_file_bytes, 2 * self.max_output_bytes)
+        if self.max_exec_history_bytes is None:
+            # Derived from the caps, so raising one keeps room for four
+            # full-size results.
+            self.max_exec_history_bytes = 4 * largest
+        elif self.max_exec_history_bytes < largest:
+            # A smaller budget would drop a full-size result as soon as any
+            # other result finished, possibly before its client read it.
+            raise ValueError(
+                f"max_exec_history_bytes ({self.max_exec_history_bytes}) must "
+                f"hold one full result, {largest} bytes: the larger of "
+                "max_file_bytes and twice max_output_bytes"
+            )
+        return self
 
 
 def _require_token_env(settings: SandboxAPISettings) -> None:
