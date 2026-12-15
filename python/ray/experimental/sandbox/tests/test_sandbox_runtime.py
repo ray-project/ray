@@ -13,15 +13,22 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import warnings
+from typing import List
 from unittest.mock import Mock
 
 import pytest
 
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
+from ray.experimental.sandbox.backend import gvisor
 from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
 from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
+from ray.experimental.sandbox.exceptions import (
+    SandboxError,
+    SandboxFileTooLargeError,
+    SandboxTimeoutError,
+)
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.util.annotations import RayDeprecationWarning
 
@@ -53,6 +60,7 @@ class _FakeBackend:
         shell=None,
         user=None,
         combine_output=False,
+        max_output_bytes=None,
     ):
         self.exec_options = {
             "timeout": timeout,
@@ -61,6 +69,7 @@ class _FakeBackend:
             "shell": shell,
             "user": user,
             "combine_output": combine_output,
+            "max_output_bytes": max_output_bytes,
         }
         return ExecResult(
             exit_code=0,
@@ -73,7 +82,8 @@ class _FakeBackend:
     def write_file(self, sandbox_id, path, content):
         pass
 
-    def read_file(self, sandbox_id, path):
+    def read_file(self, sandbox_id, path, max_bytes=None):
+        self.read_max_bytes = max_bytes
         return b""
 
     def get_status(self, sandbox_id):
@@ -261,6 +271,131 @@ def test_runtime_exec_forwards_combine_output(
         result = runtime.exec(instance_id, ["true"], combine_output=combine_output)
     assert runtime._backend.exec_options["combine_output"] is combine_output
     assert result.output == (b"\xff" if combine_output else None)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_runtime_forwards_output_and_read_limits(asynchronous: bool) -> None:
+    runtime = _fake_runtime()
+    instance_id = runtime.create(image="fake:latest")
+    if asynchronous:
+        asyncio.run(runtime.exec_async(instance_id, ["true"], max_output_bytes=5))
+    else:
+        runtime.exec(instance_id, ["true"], max_output_bytes=5)
+    assert runtime._backend.exec_options["max_output_bytes"] == 5
+    runtime.read_file(instance_id, "/f", max_bytes=7)
+    assert runtime._backend.read_max_bytes == 7
+
+
+def _exec_locally(monkeypatch) -> List[subprocess.Popen]:
+    """Run each `runsc exec` command on this host; returns their processes."""
+    popen = subprocess.Popen
+    started = []
+
+    def local_popen(args, **kwargs):
+        started.append(popen(args[args.index("sandbox") + 1 :], **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", local_popen)
+    return started
+
+
+@pytest.mark.parametrize(
+    "fds, combine_output",
+    [((1,), False), ((2,), False), ((1, 2), False), ((1, 2), True)],
+)
+def test_gvisor_exec_keeps_at_most_max_output_bytes(
+    tmp_path, monkeypatch, fds, combine_output: bool
+) -> None:
+    """Output far over the cap, on either stream or both, is read and dropped
+    as it comes: the command writes all of it and exits, and the exec keeps
+    the cap plus one byte, which tells the caller the output was cut."""
+    backend = _fake_running_backend(tmp_path)
+    _exec_locally(monkeypatch)
+    # 32 MiB to each stream in turn: if a stream stopped being read at the
+    # cap, the command would block on its full pipe.
+    code = (
+        "import os\n"
+        f"for fd in {fds}:\n"
+        "    for _ in range(512):\n"
+        "        os.write(fd, b'AB'[fd - 1 : fd] * 65536)\n"
+        "os._exit(3)\n"
+    )
+    tracemalloc.start()
+    try:
+        result = backend.exec_command(
+            "sandbox",
+            [sys.executable, "-c", code],
+            timeout=60,
+            combine_output=combine_output,
+            max_output_bytes=1024,
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result.exit_code == 3
+    assert peak < 4 * 1024 * 1024
+    if combine_output:
+        assert result.output == b"A" * 1025
+        assert result.stdout == result.stderr == ""
+    else:
+        assert result.stdout == ("A" * 1025 if 1 in fds else "")
+        assert result.stderr == ("B" * 1025 if 2 in fds else "")
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+def test_gvisor_exec_timeout_drops_endless_output(
+    tmp_path, monkeypatch, escapes: bool
+) -> None:
+    """A command that never stops writing times out as before, and its
+    output is dropped past the cap throughout: before the timeout, while
+    the exec drains the pipes after the kill, and when a process that
+    escaped the kill keeps them open."""
+    monkeypatch.setattr(gvisor, "_EXEC_KILL_GRACE_SECONDS", 1.0)
+    backend = _fake_running_backend(tmp_path)
+    _exec_locally(monkeypatch)
+    write = "import os\nwhile True:\n    os.write(1, b'x' * 65536)\n"
+    code = write
+    if escapes:
+        # It dies of EPIPE once the exec gives up and closes the pipe.
+        code = (
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-c', {write!r}])\n" + write
+        )
+    start = time.monotonic()
+    tracemalloc.start()
+    try:
+        with pytest.raises(SandboxTimeoutError):
+            backend.exec_command(
+                "sandbox",
+                [sys.executable, "-c", code],
+                timeout=1,
+                max_output_bytes=1024,
+            )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert time.monotonic() - start < 10
+    assert peak < 4 * 1024 * 1024
+
+
+def test_gvisor_read_file_stops_at_max_bytes(tmp_path, monkeypatch) -> None:
+    """A read keeps at most max_bytes + 1 of a file, then stops `cat` and
+    refuses the file, so even an endless one can't hold up the read."""
+    backend = _fake_running_backend(tmp_path)
+    started = _exec_locally(monkeypatch)
+    fits = tmp_path / "fits"
+    fits.write_bytes(b"x" * 1024)
+    assert backend.read_file("sandbox", str(fits)) == b"x" * 1024
+    assert backend.read_file("sandbox", str(fits), max_bytes=1024) == b"x" * 1024
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 1023 bytes"):
+        backend.read_file("sandbox", str(fits), max_bytes=1023)
+    with pytest.raises(SandboxFileTooLargeError):
+        backend.read_file("sandbox", "/dev/zero", max_bytes=1024 * 1024)
+    assert all(proc.poll() is not None for proc in started)
+    # A missing file is still reported as missing, however small the cap.
+    with pytest.raises(SandboxError) as err:
+        backend.read_file("sandbox", str(tmp_path / "missing"), max_bytes=4)
+    assert not isinstance(err.value, SandboxFileTooLargeError)
 
 
 @pytest.mark.parametrize(

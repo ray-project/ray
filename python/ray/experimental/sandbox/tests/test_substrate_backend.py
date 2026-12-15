@@ -23,6 +23,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -1286,9 +1287,56 @@ def test_append_fails_rather_than_truncate(fake, monkeypatch):
     sid = rt.create(image=IMAGE)
     rt.write_file(sid, "/tmp/data", "keep")
     monkeypatch.setattr(sb, "_SYSTEM_PATH", "/nonexistent")  # no stat
-    with pytest.raises(SandboxError, match="size to append at"):
+    with pytest.raises(SandboxError, match="can't read the file's size"):
         rt.write_file(sid, "/tmp/data", "x", append=True)
     assert rt.read_file(sid, "/tmp/data") == b"keep"
+
+
+@pytest.mark.parametrize("combine_output", [False, True])
+def test_exec_keeps_at_most_max_output_bytes(fake, combine_output):
+    """Output over the cap is dropped as it streams in, past one byte that
+    tells the caller it was cut, per stream or for the combined output."""
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    code = "import os; os.write(1, b'A' * 100); os.write(2, b'B' * 100)"
+    # Not sys.executable: the fake rewrites /tmp/ paths in commands.
+    result = rt.exec(
+        sid,
+        ["python3", "-c", code],
+        combine_output=combine_output,
+        max_output_bytes=10,
+    )
+    if combine_output:
+        assert len(result.output) == 11
+        assert set(result.output) <= set(b"AB")
+    else:
+        assert (result.stdout, result.stderr) == ("A" * 11, "B" * 11)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="The fake runs the size check's GNU stat here"
+)
+def test_read_file_checks_the_size_before_reading(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "/tmp/data", "12345")
+    assert rt.read_file(sid, "/tmp/data", max_bytes=5) == b"12345"
+    reads = []
+    monkeypatch.setattr(
+        fake_mod.FakeEnv, "read_file_bytes", lambda *args: reads.append(args)
+    )
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 4 bytes"):
+        rt.read_file(sid, "/tmp/data", max_bytes=4)
+    assert reads == []
+
+
+def test_read_file_refuses_a_file_that_grew_past_the_size_check(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "/tmp/data", "12345")
+    monkeypatch.setattr(sb.SubstrateSandboxBackend, "_file_size", lambda *args: 0)
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 4 bytes"):
+        rt.read_file(sid, "/tmp/data", max_bytes=4)
 
 
 def test_checkpoint_files_are_private(fake, tmp_path):

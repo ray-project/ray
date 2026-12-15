@@ -63,6 +63,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -1348,6 +1349,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         if user is not None:
             raise SandboxExecError(
@@ -1368,7 +1370,15 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         what = f"Substrate exec in {sandbox_id}"
         for attempt in (0, 1):
             try:
-                chunks, exit_info = self._exec(sandbox_id, argv, cwd, env, timeout)
+                chunks, exit_info = self._exec(
+                    sandbox_id,
+                    argv,
+                    cwd,
+                    env,
+                    timeout,
+                    max_output_bytes,
+                    combine_output,
+                )
                 break
             except Exception as err:
                 if attempt or not (cwd == workdir and _is_missing_dir(err)):
@@ -1454,14 +1464,27 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         cwd: str,
         env: Dict[str, str],
         timeout: Optional[float],
+        max_output_bytes: Optional[int] = None,
+        combine_output: bool = False,
     ) -> Tuple[List[Tuple[str, bytes]], Any]:
         """Run ``argv`` in the guest: StartProcess, then its output stream.
 
         The same two calls as the SDK's ``Env.shell``, without its
         ``sh -c`` and its text decoding: raw chunks, in the order they come.
         Returns the ``("stdout" | "stderr", bytes)`` chunks and the exit info.
+        With ``max_output_bytes``, keeps at most that many bytes plus one of
+        each stream, or of both together with ``combine_output``.
         """
         env_handle = self._env(sandbox_id)
+        kept = collections.Counter()
+
+        def keep(name: str, data: bytes) -> bytes:
+            if max_output_bytes is None:
+                return data
+            stream = "output" if combine_output else name
+            data = data[: max_output_bytes + 1 - kept[stream]]
+            kept[stream] += len(data)
+            return data
 
         async def _go():
             proc = None
@@ -1472,9 +1495,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 chunks, exit_info = [], None
                 async for out in proc.output(follow=True):
                     if out.stdout is not None:
-                        chunks.append(("stdout", out.stdout))
+                        chunks.append(("stdout", keep("stdout", out.stdout)))
                     elif out.stderr is not None:
-                        chunks.append(("stderr", out.stderr))
+                        chunks.append(("stderr", keep("stderr", out.stderr)))
                     elif out.exit is not None:
                         exit_info = out.exit
             except asyncio.CancelledError:
@@ -1537,42 +1560,53 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         path = _resolve(path, meta.get("workdir"))
         data = content.encode() if isinstance(content, str) else bytes(content)
         what = f"Substrate write {path} in {sandbox_id}"
-        offset = 0
-        if append:
-            # The size of what the path names (a symlink's target): a missing
-            # file is empty, a failed stat an error, never a truncation.
-            try:
-                out, exit_info, stderr = self._system_sh(
-                    sandbox_id,
-                    'if [ -e "$1" ]; then stat -L -c %s -- "$1"; else echo 0; fi',
-                    path,
-                )
-            except Exception as err:
-                raise self._guest_error(err, sandbox_id, SandboxError, what) from err
-            try:
-                if exit_info.exit_code != 0:
-                    raise ValueError(stderr.strip())
-                offset = int(out.strip())
-            except ValueError as err:
-                raise SandboxError(
-                    f"{what}: can't read the size to append at: {err}"
-                ) from None
+        # A failed stat is an error, never a truncation.
+        offset = self._file_size(sandbox_id, path, what) if append else 0
         try:
             self._run(self._env(sandbox_id).write_file(path, data, seek_offset=offset))
         except Exception as err:
             raise self._guest_error(err, sandbox_id, SandboxError, what) from err
 
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def _file_size(self, sandbox_id: str, path: str, what: str) -> int:
+        """The size of what ``path`` names (a symlink's target); 0 if missing."""
+        try:
+            out, exit_info, stderr = self._system_sh(
+                sandbox_id,
+                'if [ -e "$1" ]; then stat -L -c %s -- "$1"; else echo 0; fi',
+                path,
+            )
+        except Exception as err:
+            raise self._guest_error(err, sandbox_id, SandboxError, what) from err
+        try:
+            if exit_info.exit_code != 0:
+                raise ValueError(stderr.strip())
+            return int(out.strip())
+        except ValueError as err:
+            raise SandboxError(f"{what}: can't read the file's size: {err}") from None
+
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         self._check_live(sandbox_id)
         with _lock:
             meta = _meta.get(sandbox_id) or {}
         path = _resolve(path, meta.get("workdir"))
+        what = f"Substrate read {path} in {sandbox_id}"
+        too_large = f"{what}: the file is larger than {max_bytes} bytes"
+        # The SDK reads a file whole, in one call, so its size is checked
+        # first, and again after the read in case it grew in between.
+        if (
+            max_bytes is not None
+            and self._file_size(sandbox_id, path, what) > max_bytes
+        ):
+            raise SandboxFileTooLargeError(too_large)
         try:
-            return self._run(self._env(sandbox_id).read_file_bytes(path))
+            data = self._run(self._env(sandbox_id).read_file_bytes(path))
         except Exception as err:
-            raise self._guest_error(
-                err, sandbox_id, SandboxError, f"Substrate read {path} in {sandbox_id}"
-            ) from err
+            raise self._guest_error(err, sandbox_id, SandboxError, what) from err
+        if max_bytes is not None and len(data) > max_bytes:
+            raise SandboxFileTooLargeError(too_large)
+        return data
 
     # --- checkpoint ---
 
