@@ -8,12 +8,13 @@ sandboxes without per-sandbox actors). A ``SandboxNodeHost`` runs the same
 ``SandboxHost`` objects in one long-lived actor per node instead, addressed
 by sandbox id. Each sandbox's resources are reserved by its own one-bundle
 placement group, which Ray schedules (and the autoscaler sees) like the
-actor's own request, without starting a process; the host releases it when
+actor's own request but which starts no process; the host releases it when
 the sandbox goes. A host with nothing to host exits.
 
-The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
-the host on the node Ray chose and hands the API
-layers a proxy with the ``SandboxHost`` method surface, so they don't change.
+The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks a
+node with a short probe task that requests the sandbox's resources, and
+hands the API layers a proxy with the ``SandboxHost`` method surface, so they
+call a hosted sandbox as they call a sandbox actor.
 """
 
 import asyncio
@@ -371,6 +372,10 @@ class SandboxNodeHost:
         self._release(sandbox_id)
 
     async def sandbox_ids(self) -> list:
-        """The sandboxes hosted here."""
+        """The sandboxes hosted here.
+
+        Like every entry point, the first call sets up this process (see
+        ``_use_executor``): ``prestart`` calls this to start a host.
+        """
         self._use_executor()
         return list(self._sandboxes)
