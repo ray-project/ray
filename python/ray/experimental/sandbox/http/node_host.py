@@ -52,12 +52,13 @@ _SLAB_PLACEMENT_SECONDS = 1
 # placement per admit.
 _FULL_SECONDS = 1.0
 _EPSILON = 1e-9
-# Concurrent boots a host spends refilling its warm pool, so a refill never
-# crowds out the creates that drained it.
+# Concurrent boots a host spends refilling each warm pool, so a refill never
+# crowds out the creates that drained it, and a template whose image pulls
+# slowly holds up only its own pool.
 _WARM_FILL_CONCURRENCY = 4
 # After a warm boot fails (say, its image can't be pulled), its template
-# boots no replacements for this long, rather than on every create, as in
-# SandboxRuntime's warm pool.
+# boots no replacements for this long, rather than on every create, and then
+# one: the rest of its pool follows only once that one runs.
 _WARM_RETRY_SECONDS = 30.0
 # While the sandboxes on a host start more execs a second than this, its
 # refill boots one sandbox at a time: right after a burst drained the pool,
@@ -239,7 +240,6 @@ class SandboxNodeHost:
         self._warm_failed_at: Dict[tuple, float] = {}
         self._set_warm_pool(warm_pool)
         self._warm_settings: HostSettings = dict(warm_settings or {})
-        self._fill_slots = asyncio.Semaphore(_WARM_FILL_CONCURRENCY)
         self._busy_slot = asyncio.Semaphore(1)
         self._exec_starts: collections.deque = collections.deque()
 
@@ -476,17 +476,20 @@ class SandboxNodeHost:
             pool.remove(host)
 
     def _refill(self) -> None:
-        """Boot sandboxes until every warm template's pool is full again."""
+        """Boot sandboxes toward full pools, a few per template at a time."""
         if self._warm_reserve:
             reserve, self._warm_reserve = self._warm_reserve, {}
             self._spawn(self._pregrow(reserve))
         now = time.monotonic()
         for key, (template, size) in self._warm_templates.items():
+            wanted = min(size - len(self._warm[key]), _WARM_FILL_CONCURRENCY)
             failed_at = self._warm_failed_at.get(key)
-            if failed_at is not None and now - failed_at < _WARM_RETRY_SECONDS:
-                continue
-            missing = size - len(self._warm[key]) - self._warm_booting[key]
-            for _ in range(max(0, missing)):
+            if failed_at is not None:
+                if now - failed_at < _WARM_RETRY_SECONDS:
+                    continue
+                # One boot finds out whether the template boots again.
+                wanted = min(wanted, 1)
+            for _ in range(wanted - self._warm_booting[key]):
                 self._warm_booting[key] += 1
                 self._spawn(self._boot_warm(key, template))
 
@@ -528,37 +531,41 @@ class SandboxNodeHost:
     async def _boot_warm(self, key: tuple, template: SandboxSpec) -> None:
         booted = False
         try:
-            async with self._fill_slots:
-                host = self._host_class(
-                    f"warm-{uuid.uuid4().hex[:12]}",
-                    template,
-                    self._warm_settings,
-                    # Without one, a pooled sandbox that ends on its own would
-                    # take this whole actor with it (see SandboxHost).
-                    on_exit=lambda: self._discard_warm(key, host),
-                    pooled=True,
-                )
-                if self._busy():
-                    async with self._busy_slot:
-                        await host.boot()
-                else:
+            host = self._host_class(
+                f"warm-{uuid.uuid4().hex[:12]}",
+                template,
+                self._warm_settings,
+                # Without one, a pooled sandbox that ends on its own would
+                # take this whole actor with it (see SandboxHost).
+                on_exit=lambda: self._discard_warm(key, host),
+                pooled=True,
+            )
+            if self._busy():
+                async with self._busy_slot:
                     await host.boot()
-                booted = host._status == "running"
-                if not booted:
-                    logger.warning("A warm sandbox failed to boot: %s", host._error)
-                elif (
-                    key in self._warm_templates
-                    and len(self._warm[key]) < self._warm_templates[key][1]
-                ):
-                    self._warm[key].append(host)
-                else:
-                    await host._shutdown()  # The pool shrank or was removed.
+            else:
+                await host.boot()
+            booted = host._status == "running"
+            if not booted:
+                logger.warning("A warm sandbox failed to boot: %s", host._error)
+            elif (
+                key in self._warm_templates
+                and len(self._warm[key]) < self._warm_templates[key][1]
+            ):
+                self._warm[key].append(host)
+            else:
+                await host._shutdown()  # The pool shrank or was removed.
         finally:
-            if not booted and key in self._warm_templates:
-                self._warm_failed_at[key] = time.monotonic()
             self._warm_booting[key] -= 1
-            if key not in self._warm_templates and not self._warm_booting[key]:
-                del self._warm_booting[key]
+            if key not in self._warm_templates:
+                if not self._warm_booting[key]:
+                    del self._warm_booting[key]
+            elif booted:
+                self._warm_failed_at.pop(key, None)
+            else:
+                self._warm_failed_at[key] = time.monotonic()
+        # The template's next boots, or none while it backs off.
+        self._refill()
 
     async def admit(
         self, sandbox_id: str, ticket: str, demand: Dict[str, float]

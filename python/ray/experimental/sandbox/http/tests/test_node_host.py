@@ -146,25 +146,68 @@ class _FailingSandbox(_Sandbox):
 
 
 def test_a_failed_warm_boot_backs_off():
-    """After a warm boot fails, refills boot no replacements until the retry
-    interval has passed, rather than a full batch on every create."""
+    """After a warm boot fails, its template boots nothing until the retry
+    interval has passed, then one sandbox, and the rest of its pool only
+    once that one runs: a pool of any size costs one failing boot per
+    interval, not a batch."""
 
     async def scenario():
-        host = _pool_host(2, host_class=_FailingSandbox)
+        host = _pool_host(8, host_class=_FailingSandbox)
         _FailingSandbox.boots = 0
-        host._refill()
-        await _settled(host)
-        failed_boots = _FailingSandbox.boots
-        for _ in range(5):
-            host._refill()
-        await asyncio.sleep(0)
-        during_backoff = _FailingSandbox.boots
-        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
-        host._refill()
-        await _settled(host)
-        return failed_boots, during_backoff, _FailingSandbox.boots
+        boots = []
 
-    assert asyncio.run(scenario()) == (2, 2, 4)
+        async def refilled():
+            host._refill()
+            await _settled(host)
+            boots.append(_FailingSandbox.boots)
+
+        await refilled()  # the boots that had started when the first failed
+        await refilled()  # backing off
+        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
+        await refilled()  # one boot tries again, and fails
+        await refilled()  # backing off again
+        host._warm_failed_at[_KEY] -= node_host._WARM_RETRY_SECONDS
+        host._host_class = _Sandbox
+        await refilled()  # one boot runs, and the rest follow
+        return boots, len(host._warm[_KEY]), _KEY in host._warm_failed_at
+
+    concurrency = node_host._WARM_FILL_CONCURRENCY
+    assert asyncio.run(scenario()) == (
+        [concurrency, concurrency, concurrency + 1, concurrency + 1, concurrency + 1],
+        8,
+        False,
+    )
+
+
+def test_a_template_whose_boots_hang_holds_up_only_its_own_pool():
+    """Each template refills with boots of its own, so one whose image pull
+    hangs leaves the other pools filling."""
+
+    class _ImageSandbox(_Sandbox):
+        async def boot(self) -> None:
+            if self.image == "hangs":
+                await asyncio.Event().wait()
+
+    def host_class(sandbox_id, spec, *args, **kwargs):
+        sandbox = _ImageSandbox(**kwargs)
+        sandbox.image = spec["image"]
+        return sandbox
+
+    async def scenario():
+        host = SandboxNodeHost(
+            host_class,
+            None,
+            [{"spec": {"image": "hangs"}, "size": 8}, {"spec": _SPEC, "size": 8}],
+        )
+        host._executor_set = True
+        host._refill()
+        for _ in range(100):
+            if len(host._warm[_KEY]) == 8:
+                break
+            await asyncio.sleep(0.01)
+        return len(host._warm[_KEY])
+
+    assert asyncio.run(scenario()) == 8
 
 
 def test_exec_starts_older_than_a_second_do_not_count(monkeypatch):
