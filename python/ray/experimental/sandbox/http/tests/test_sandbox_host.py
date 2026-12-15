@@ -869,17 +869,30 @@ def test_host_joins_starts_with_the_same_exec_key() -> None:
     assert status == "completed"
 
 
+async def _pre_booted_host(
+    runtime: FakeSandboxRuntime, exits: list, **spec
+) -> SandboxHost:
+    """A running sandbox booted ahead of a create, as a node host pools them."""
+    host = SandboxHost(
+        "warm-1",
+        {"image": "img", **spec},
+        {},
+        runtime_factory=lambda: runtime,
+        on_exit=lambda: exits.append("pool"),
+        pooled=True,
+    )
+    await host.boot()
+    return host
+
+
 def test_adopted_sandbox_runs_execs_with_the_creates_env() -> None:
     """A pre-booted sandbox booted without the create's env, so a host that
     adopts one passes that env with every exec (an exec's own env wins)."""
 
     async def scenario():
         runtime = FakeSandboxRuntime()
-        host = SandboxHost(
-            "warm-1", {"image": "img"}, {}, runtime_factory=lambda: runtime
-        )
-        await host.boot()
-        host.adopt(
+        host = await _pre_booted_host(runtime, [])
+        host._adopt(
             "sb-adopted",
             {"image": "img", "env": {"SECRET": "s", "MODE": "create"}},
             {"max_exec_history": 8},
@@ -891,6 +904,80 @@ def test_adopted_sandbox_runs_execs_with_the_creates_env() -> None:
     sandbox_id, env = asyncio.run(scenario())
     assert sandbox_id == "sb-adopted"
     assert env == {"SECRET": "s", "MODE": "exec"}
+
+
+def test_adopted_sandbox_lives_by_the_creates_ttl_and_exit() -> None:
+    """Adoption replaces what the template gave the sandbox: its TTL is the
+    create's, counted from the adoption, and when it runs out the sandbox
+    leaves through the create's ``on_exit``, not the pool's."""
+
+    async def scenario():
+        runtime = FakeSandboxRuntime()
+        exits = []
+        host = await _pre_booted_host(runtime, exits, ttl_seconds=3600)
+        templates_ttl = host._ttl_task
+        host._adopt(
+            "sb-adopted",
+            {"image": "img", "ttl_seconds": 0.05, "labels": {"owner": "test"}},
+            {},
+            on_exit=lambda: exits.append("create"),
+        )
+        info = await host.describe()
+        await asyncio.wait_for(host._ttl_task, timeout=5)
+        return info, templates_ttl.cancelled(), exits, host._status, runtime.deleted
+
+    info, template_cancelled, exits, status, deleted = asyncio.run(scenario())
+    assert (info["sandbox_id"], info["status"]) == ("sb-adopted", "running")
+    assert (info["ttl_seconds"], info["labels"]) == (0.05, {"owner": "test"})
+    assert template_cancelled
+    assert exits == ["create"]
+    assert status == "terminated"
+    assert deleted == ["ray-sandbox-fake0001"]
+
+
+def test_terminating_an_adopted_sandbox_exits_through_the_create(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "ray.experimental.sandbox.http.host._TERMINATE_EXIT_DELAY_SECONDS", 0.0
+    )
+
+    async def scenario():
+        exits = []
+        host = await _pre_booted_host(FakeSandboxRuntime(), exits)
+        host._adopt(
+            "sb-adopted", {"image": "img"}, {}, on_exit=lambda: exits.append("create")
+        )
+        await host.terminate()
+        await asyncio.sleep(0.01)
+        return exits
+
+    assert asyncio.run(scenario()) == ["create"]
+
+
+def test_only_a_pre_booted_sandbox_can_be_adopted_and_only_once() -> None:
+    """``_adopt`` and ``_container_running`` are actor methods of every
+    per-sandbox host as well; there, and on a sandbox a create already took,
+    they change and tell nothing."""
+
+    async def scenario():
+        runtime = FakeSandboxRuntime()
+        owned = _make_host(runtime)
+        await owned.boot()
+        with pytest.raises(RuntimeError, match="not a pre-booted sandbox"):
+            owned._adopt("sb-other", {"image": "img"}, {})
+        pooled = await _pre_booted_host(FakeSandboxRuntime(), [])
+        checks = [owned._container_running(), pooled._container_running()]
+        pooled._adopt("sb-first", {"image": "img"}, {})
+        with pytest.raises(RuntimeError, match="not a pre-booted sandbox"):
+            pooled._adopt("sb-second", {"image": "img"}, {})
+        checks.append(pooled._container_running())
+        await owned._shutdown()
+        return owned._sandbox_id, pooled._sandbox_id, checks
+
+    assert asyncio.run(scenario()) == (
+        "sb-test00000001",
+        "sb-first",
+        [False, True, False],
+    )
 
 
 def test_host_forgets_keys_of_evicted_execs() -> None:

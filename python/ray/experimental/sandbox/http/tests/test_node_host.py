@@ -32,7 +32,7 @@ class _Sandbox:
         self.shut_down = False
         self.alive = True
 
-    def container_running(self) -> bool:
+    def _container_running(self) -> bool:
         return self.alive
 
     async def boot(self) -> None:
@@ -113,7 +113,7 @@ def test_the_node_host_has_every_method_the_api_calls_on_a_sandbox():
     """A hosted handle calls the node host's method of the same name, so each
     ``SandboxHost`` method the API layers call needs one there."""
     # The node host calls these on its sandboxes itself.
-    own = {"adopt", "container_running", "finish", "to_dict"}
+    own = {"finish", "to_dict"}
     called = {
         name
         for name, _ in inspect.getmembers(SandboxHost, inspect.isfunction)
@@ -334,6 +334,24 @@ def test_a_pooled_sandbox_whose_container_died_is_not_adopted():
         return taken is live, dead.shut_down
 
     assert asyncio.run(scenario()) == (True, True)
+
+
+def test_a_pooled_sandbox_that_ends_on_its_own_only_leaves_its_pool():
+    """A pooled sandbox shares the node host's actor, so its own exit (its
+    template's TTL) must not be the actor's: it leaves its pool."""
+
+    async def scenario():
+        host = _pool_host(2)
+        host._refill()
+        await _settled(host)
+        first, second = host._warm[_KEY]
+        first.on_exit()
+        left = list(host._warm[_KEY])
+        await host.configure(None, [], {})
+        second.on_exit()  # its pool is gone already
+        return left == [second], host._warm
+
+    assert asyncio.run(scenario()) == (True, {})
 
 
 def test_a_pooled_sandbox_serves_only_its_own_egress_allowlist():

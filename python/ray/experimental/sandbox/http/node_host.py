@@ -412,7 +412,7 @@ class SandboxNodeHost:
             self._use_executor()
             warm = self._take_warm(spec)
             if warm is not None:
-                warm.adopt(
+                warm._adopt(
                     sandbox_id,
                     spec,
                     settings,
@@ -442,11 +442,17 @@ class SandboxNodeHost:
         while pool:
             host = pool.popleft()
             if host._status == "running" and not host._terminating:
-                if host.container_running():
+                if host._container_running():
                     return host
                 # Died while pooled: free what it holds, try the next one.
                 self._spawn(host._shutdown())
         return None
+
+    def _discard_warm(self, key: tuple, host: SandboxHost) -> None:
+        """Forget a pooled sandbox that ended on its own (its template's TTL)."""
+        pool = self._warm.get(key)
+        if pool is not None and host in pool:
+            pool.remove(host)
 
     def _refill(self) -> None:
         """Boot sandboxes until every warm template's pool is full again."""
@@ -503,7 +509,13 @@ class SandboxNodeHost:
         try:
             async with self._fill_slots:
                 host = self._host_class(
-                    f"warm-{uuid.uuid4().hex[:12]}", template, self._warm_settings
+                    f"warm-{uuid.uuid4().hex[:12]}",
+                    template,
+                    self._warm_settings,
+                    # Without one, a pooled sandbox that ends on its own would
+                    # take this whole actor with it (see SandboxHost).
+                    on_exit=lambda: self._discard_warm(key, host),
+                    pooled=True,
                 )
                 if self._busy():
                     async with self._busy_slot:
