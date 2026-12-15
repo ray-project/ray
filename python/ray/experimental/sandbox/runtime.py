@@ -437,16 +437,16 @@ class SandboxRuntime:
             ``ttl_seconds``: a TTL belongs to each create. None or empty
             keeps no pool.
 
-            * What must match: a create takes one of a profile's booted
-              sandboxes at once when its arguments equal the profile's,
-              apart from those in the next item. A GPU sandbox's
-              ``NVIDIA_DRIVER_CAPABILITIES`` in ``env`` must match too,
-              since it's fixed at boot.
+            * What must match: every argument but ``env``, ``ttl_seconds``
+              and ``timeout_seconds``, and a GPU sandbox's
+              ``NVIDIA_DRIVER_CAPABILITIES`` in ``env``, since it's fixed at
+              boot. A create that matches a profile takes one of its booted
+              sandboxes at once.
             * What may differ: ``env``, ``ttl_seconds`` and
               ``timeout_seconds``. The sandbox runs every command with the
               create's ``env`` on top of the profile's.
-            * What a miss does: a create that finds no sandbox ready boots
-              cold, outside the pool, with the same ``env``.
+            * What a miss does: a matching create that finds no sandbox
+              ready boots cold, outside the pool, with the same ``env``.
 
             A profile holds at most ``size`` sandboxes, ready or in use: the
             runtime boots a new one when a sandbox it handed out is deleted,
