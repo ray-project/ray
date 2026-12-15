@@ -228,21 +228,21 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             A freshly recomputed view, already handed to the resource bank, or
             ``None`` if no placement was rejected since the last step.
         """
-        failed_placements = [
+        # A list, not ``any()``: every op's flag must be taken (and so
+        # cleared), or one left set would force another refresh next step.
+        rejected = [
             op
             for op in topology
             if isinstance(op, ExperimentalActorPoolMapOperator)
-            and op.actor_placement_failed
+            and op.take_placement_rejected()
         ]
-        if failed_placements:
-            assert self._resource_reporter is not None
-            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
-            assert self._resource_bank is not None
-            self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
-            for op in failed_placements:
-                op.actor_placement_failed = False
-            return cluster_view
-        return None
+        if not rejected:
+            return None
+        assert self._resource_reporter is not None
+        cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
+        assert self._resource_bank is not None
+        self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
+        return cluster_view
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:

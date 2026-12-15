@@ -296,8 +296,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
-        # Consumed by the executor before its next sizing decision.
-        self.actor_placement_failed = False
+        # Whether an actor placement was rejected since the last
+        # ``take_placement_rejected`` call.
+        self._placement_rejected = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
@@ -434,6 +435,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
+    def take_placement_rejected(self) -> bool:
+        """Whether an actor placement was rejected since the last call.
+
+        Reading clears it, so each rejection is acted on once. The executor
+        is the only caller: it refreshes the allocation before its next sizing
+        decision.
+        """
+        rejected, self._placement_rejected = self._placement_rejected, False
+        return rejected
+
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
         """Charge the init-death budget for constructor/runtime-env failures.
@@ -444,7 +455,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         pending actor's resource claims in either case.
         """
         if isinstance(error, ActorUnschedulableError):
-            self.actor_placement_failed = True
+            self._placement_rejected = True
             logger.debug(
                 f"{self.name}: actor placement failed; refreshing the allocation.",
                 exc_info=error,

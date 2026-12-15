@@ -292,7 +292,7 @@ class _PlacementFailedOp(ExperimentalActorPoolMapOperator):
     Skips the operator's ``__init__``."""
 
     def __init__(self, placement_failed: bool):
-        self.actor_placement_failed = placement_failed
+        self._placement_rejected = placement_failed
 
 
 class _TwoViewReporter:
@@ -386,11 +386,11 @@ def test_rejected_placement_refreshes_the_cluster_view(
     executor._scheduling_loop_step(topology)
 
     view = getattr(reporter, expected_view)
-    assert (sink.cluster_views, sink.node_views[-1], op.actor_placement_failed) == (
-        [view],
-        view.reserved_by_node,
-        False,
-    )
+    assert (
+        sink.cluster_views,
+        sink.node_views[-1],
+        op.take_placement_rejected(),
+    ) == ([view], view.reserved_by_node, False)
 
 
 def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
