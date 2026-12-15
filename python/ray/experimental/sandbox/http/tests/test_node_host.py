@@ -8,7 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from ray.experimental.sandbox.exceptions import SandboxError
-from ray.experimental.sandbox.http import node_host, resolver as resolver_module
+from ray.experimental.sandbox.http import (
+    host as host_module,
+    node_host,
+    resolver as resolver_module,
+)
 from ray.experimental.sandbox.http.host import SandboxHost, SandboxSpec
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
 from ray.experimental.sandbox.http.resolver import (
@@ -17,6 +21,7 @@ from ray.experimental.sandbox.http.resolver import (
     _hosted_sandbox_id,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+from ray.experimental.sandbox.http.tests.conftest import FakeSandboxRuntime
 
 
 class _Sandbox:
@@ -56,6 +61,13 @@ class _Sandbox:
 
     async def _shutdown(self) -> None:
         self.shut_down = True
+
+
+class _RuntimeHost(SandboxHost):
+    """A real ``SandboxHost`` whose sandbox runs on a fake runtime."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, runtime_factory=FakeSandboxRuntime, **kwargs)
 
 
 def _host() -> SandboxNodeHost:
@@ -392,6 +404,54 @@ def test_shrinking_a_pool_during_refill_discards_surplus_boots():
         await _settled(host)
         assert len(host._warm[_KEY]) == 1
         assert host._warm_booting[_KEY] == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_matching_create_adopts_a_pre_booted_sandbox(monkeypatch):
+    """A create whose spec matches a template takes a pooled sandbox as it
+    runs, without a boot, and applies its own id, env, TTL and labels; when
+    the sandbox goes, its share of the slab is released like a booted one's.
+    A create that matches no template boots."""
+    monkeypatch.setattr(host_module, "_TERMINATE_EXIT_DELAY_SECONDS", 0.0)
+
+    async def scenario():
+        host = _pool_host(1, slab={"CPU": 1.0}, host_class=_RuntimeHost)
+        host._refill()
+        await _settled(host)
+        (pooled,) = host._warm[_KEY]
+        slab = host._add_slab("pg", {"CPU": 1.0})
+        specs = {
+            "sb-warm": {
+                "image": "docker.io/library/img:latest",
+                "env": {"K": "v"},
+                "ttl_seconds": 60,
+                "labels": {"owner": "test"},
+            },
+            "sb-cold": {**_SPEC, "workdir": "/w"},
+        }
+        for sandbox_id, spec in specs.items():
+            assert await host.admit(sandbox_id, "ticket", {"CPU": 0.25}) == {"ok": True}
+            assert await host.add(sandbox_id, spec, {}, "ticket") == {"ok": True}
+        warm, cold = host._sandboxes["sb-warm"], host._sandboxes["sb-cold"]
+        # Running at once: the create never sees it boot.
+        info = await host.describe("sb-warm")
+        await _settled(host)
+        assert warm is pooled and cold is not pooled
+        assert (info["sandbox_id"], info["status"]) == ("sb-warm", "running")
+        assert (info["ttl_seconds"], info["labels"]) == (60, {"owner": "test"})
+        assert [call.get("workdir") for call in warm._runtime.create_calls] == [None]
+        assert [call.get("workdir") for call in cold._runtime.create_calls] == ["/w"]
+        await host.start_exec("sb-warm", ["env"], exec_key="k")
+        await host.get_exec_by_key("sb-warm", "k", wait_seconds=5)
+        assert warm._runtime.exec_calls[-1]["env"] == {"K": "v"}
+        # The pool has its replacement, and each sandbox its share.
+        assert len(host._warm[_KEY]) == 1 and warm not in host._warm[_KEY]
+        assert slab.used == {"CPU": 0.5}
+        await host.terminate("sb-warm")
+        await asyncio.sleep(0.01)
+        assert list(host._sandboxes) == ["sb-cold"]
+        assert slab.used == {"CPU": 0.25}
 
     asyncio.run(scenario())
 
