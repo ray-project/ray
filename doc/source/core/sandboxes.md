@@ -1312,11 +1312,14 @@ ingress-nginx defaults to 1 MiB per request and 60 seconds without data from the
 
 #### Node hosting
 
-By default, the facade runs each unnamed sandbox on a node host: one detached actor per node, named `sandbox-node-host-` followed by the node ID, in the facade's Ray namespace. A node host runs every sandbox on its node in one Ray worker process, so a create doesn't wait for Ray to start a worker process and register an actor for the sandbox. A placement group on the node reserves the resources that the sandbox's own actor would have requested, and the autoscaler sees it as it sees an actor's request. When no node has room, a create waits up to `scheduling_grace_seconds`, 60 seconds by default, and then fails with `UNAVAILABLE`, which the client SDK retries.
+By default, the facade runs each unnamed sandbox on a node host: one detached actor per node, named `sandbox-node-host-` followed by the node ID, in the facade's Ray namespace. A node host runs the facade's unnamed sandboxes on its node in one Ray worker process, so a create doesn't wait for Ray to start a worker process and register an actor for the sandbox. A placement group on the node reserves the resources that the sandbox's own actor would have requested, and the autoscaler sees it as it sees an actor's request. When no node has room, a create waits up to `scheduling_grace_seconds`, 60 seconds by default, and then fails with `UNAVAILABLE`, which the client SDK retries.
 
 Named sandboxes always get an actor of their own. The REST API ignores `host_mode` and always creates one actor per sandbox.
 
-If a node host dies, every sandbox on its node ends. A sandbox with its own actor ends only with that actor.
+Sharing a process changes what a failure costs and what a node runs at once:
+
+* If a node host dies, every sandbox on its node ends. A sandbox with its own actor ends only with that actor.
+* The sandboxes on a node share their host's 512 threads for image pulls, boots, file transfers, status checks of running sandboxes, and running commands. A command holds its thread until it exits. Beyond 512 of these at once on a node, new ones wait for a thread, and so do status checks. A sandbox with its own actor has threads of its own.
 
 To give every sandbox its own detached actor, set `host_mode: actor` in the application's `args`, or pass `--host-mode actor` to `python -m ray.experimental.sandbox.http.grpc_facade`. Each sandbox then costs a Ray worker process, and a create waits for Ray to start one. `reservation_slab_cpus`, `warm_pool`, and `host_channel` configure node hosts, so with `host_mode: actor` they have no effect.
 
@@ -1336,43 +1339,51 @@ Redeploy the facade with `host_mode: actor` in the same namespace. New sandboxes
 
 #### Tune node hosting
 
-Enable one optimization at a time and measure startup latency, failed creates,
-CPU reservations, resident memory and recovery after a host restart.
+The following settings tune node hosts. Slabs and warm pools hold cluster capacity even while no client uses them, so enable one setting at a time and measure create latency, failed creates, reserved CPUs, and memory.
 
-* Set `reservation_slab_cpus` to a positive value such as `4` to let CPU-only
-  requests share placement groups. Two requests for 0.5 CPU can share a
-  one-CPU group. An empty group normally stays reserved for 60 seconds.
-  A pool can retain capacity longer. Keep the setting at zero to give each
-  request its own group.
-* Use `warm_pool` to keep matching sandboxes booted on every node. For example,
-  `[{"image": "python:3.12-slim", "network": "none", "size": 2, "cpu": 0.5}]`
-  asks each host for two ready sandboxes. With shared groups enabled, that
-  profile requests a floor of one CPU per host. Account for the memory and
-  boot cost of the ready sandboxes as well as active ones.
-* `host_channel=true` sends selected reads directly over TCP. The token and
-  payload travel in plaintext. Enable this only on an isolated network
-  trusted by every participant. State-changing requests continue to use Ray.
+* `reservation_slab_cpus` lets sandboxes that request only CPUs share placement groups. With `reservation_slab_cpus: 4`, a host reserves CPUs four at a time, one placement group per slab, and fits up to eight 0.5-CPU sandboxes into each slab, so a burst of creates costs Ray one placement group per slab rather than one per sandbox. A slab holds all of its CPUs while any sandbox uses it and for 60 seconds after the last one ends, so a single 0.5-CPU sandbox on a node keeps 4 CPUs reserved. A host never reserves more than its node has free. A sandbox with a memory request or a custom resource gets a placement group of its own. The default, `0`, gives every sandbox its own placement group.
+* `warm_pool` keeps sandboxes booted on every node host. A create with a pool's image and network settings, and no working directory or resource limits, takes a ready sandbox at once, and the host boots a replacement. For example, `[{"image": "python:3.12-slim", "network": "none", "size": 2, "cpu": 0.5}]` keeps two `python:3.12-slim` sandboxes running on every node, 200 sandboxes on 100 nodes, each using the memory and processes of a running sandbox. Ready sandboxes reserve no Ray resources unless the pool sets `cpu` and `reservation_slab_cpus` is positive. Then each host also reserves `size` times `cpu` CPUs, 1 CPU in this example, in slabs: with `reservation_slab_cpus: 4`, that's a whole 4-CPU slab on every node, 400 CPUs on 100 nodes. The host reserves these slabs when it starts and keeps them, used or not, until a facade configures it without that pool or the host is retired.
+* `host_channel: true` sends the facade's reads of sandbox status and of command output, which includes the contents of files that clients read, over a direct TCP connection from each replica to each node host instead of Ray calls. Every other call, and any read that the connection can't answer, goes through Ray. Each host listens on its node's IP address at a port that the operating system picks, so the facade's replicas must be able to reach every node on any TCP port. The connection authenticates with a token, but the token and the data cross the network in plaintext, so enable the channel only on a trusted, isolated network. The facade refuses to start with `host_channel: true` on a cluster that uses TLS (`RAY_USE_TLS=1`). A facade deployed with `host_channel: false` closes the listeners of the hosts it configures.
 
 #### Retire node hosts
 
-In a Ray driver connected to the same cluster, use the facade's namespace
-and the host name (`sandbox-node-host-` followed by the full node ID).
-Check `ray.get(host.sandbox_ids.remote())` and
-`ray.get(host.warm_status.remote())` on the handle returned by
-`ray.get_actor(name, namespace=<namespace>)`. After confirming that the
-host has no active, ready or booting sandboxes and no new requests can arrive,
-retire that host with `ray.kill(host, no_restart=True)`. Repeat for each host
-in the retired deployment. Killing an active host terminates its sandboxes.
-Verify that its placement groups have been released before reusing capacity.
+Node hosts stay alive after the deployment that started them is deleted or rolled back. To retire the hosts of a namespace, first stop every facade that places sandboxes on them: delete its application, or redeploy it with `host_mode: actor`. Then run the following script in a Ray driver connected to the cluster. It configures each host with no warm pool, no slabs, and no host channel, which shuts down the host's ready sandboxes, waits until the host runs no sandboxes, and then kills it. Ray removes the placement groups of a host when the host dies.
 
-#### Size the facade for bursts
+```python
+import time
 
-Measure cold and warm creates separately with the intended image, resource
-requests and client concurrency. First check whether image pulls or boots
-saturate node CPUs. Then increase the number of Serve replicas if request
-queues grow while nodes have capacity. Check file descriptor limits, proxy
-connection limits and HTTP/2 stream limits with long-lived command connections
-open. Tune limits to measured demand and the memory budget of each proxy.
+import ray
+from ray.util import list_named_actors
+
+NAMESPACE = "ray_sandbox_api"  # The facade's `namespace` setting.
+
+ray.init(address="auto")
+hosts = [
+    ray.get_actor(actor["name"], namespace=NAMESPACE)
+    for actor in list_named_actors(all_namespaces=True)
+    if actor["namespace"] == NAMESPACE
+    and actor["name"].startswith("sandbox-node-host-")
+]
+ray.get(
+    [
+        host.configure.remote(slab=None, warm_pool=[], warm_settings=None)
+        for host in hosts
+    ]
+)
+while hosts:
+    busy = []
+    for host in hosts:
+        if ray.get(host.sandbox_ids.remote()):
+            busy.append(host)
+        else:
+            ray.kill(host)
+    hosts = busy
+    if hosts:
+        print(f"{len(hosts)} node hosts still run sandboxes")
+        time.sleep(30)
+```
+
+A sandbox runs until it's terminated or its timeout ends, which can take up to `max_ttl_seconds`. To end the remaining sandboxes sooner, kill their hosts with `ray.kill`, which ends every sandbox on the host.
 
 ## API reference
 

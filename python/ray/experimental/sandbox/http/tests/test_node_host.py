@@ -1048,5 +1048,115 @@ def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
     asyncio.run(scenario())
 
 
+# The script in the "Retire node hosts" section of
+# doc/source/core/sandboxes.md; keep the two the same.
+_RETIRE_SCRIPT = """
+import time
+
+import ray
+from ray.util import list_named_actors
+
+NAMESPACE = "ray_sandbox_api"  # The facade's `namespace` setting.
+
+ray.init(address="auto")
+hosts = [
+    ray.get_actor(actor["name"], namespace=NAMESPACE)
+    for actor in list_named_actors(all_namespaces=True)
+    if actor["namespace"] == NAMESPACE
+    and actor["name"].startswith("sandbox-node-host-")
+]
+ray.get(
+    [
+        host.configure.remote(slab=None, warm_pool=[], warm_settings=None)
+        for host in hosts
+    ]
+)
+while hosts:
+    busy = []
+    for host in hosts:
+        if ray.get(host.sandbox_ids.remote()):
+            busy.append(host)
+        else:
+            ray.kill(host)
+    hosts = busy
+    if hosts:
+        print(f"{len(hosts)} node hosts still run sandboxes")
+        time.sleep(30)
+"""
+
+
+class _InProcessActor:
+    """An actor handle whose ``.remote`` calls return the method's coroutine."""
+
+    def __init__(self, target) -> None:
+        self.target = target
+
+    def __getattr__(self, name):
+        return SimpleNamespace(remote=getattr(self.target, name))
+
+
+def test_the_documented_retire_script_empties_then_kills_each_host(monkeypatch):
+    import ray
+    import ray.util
+
+    namespace = SandboxAPISettings().namespace
+    assert 'NAMESPACE = "%s"' % namespace in _RETIRE_SCRIPT
+    loop = asyncio.new_event_loop()
+
+    async def gather(aws):
+        return await asyncio.gather(*aws)
+
+    pool = [{"spec": {"image": "python:3.12-slim", "network": "none"}, "size": 2}]
+    hosts = {}
+    for node in ("idle", "busy"):
+        host = SandboxNodeHost(_Sandbox)
+        host._executor_set = True
+        loop.run_until_complete(host.configure(None, pool, None, host_channel=True))
+        loop.run_until_complete(host._channel.start("127.0.0.1"))
+        hosts[NODE_HOST_PREFIX + node] = host
+    idle, busy = hosts.values()
+    busy._sandboxes["sb-busy"] = _Sandbox()
+    loop.run_until_complete(gather([*idle._background, *busy._background]))
+    ready = [s for h in hosts.values() for p in h._warm.values() for s in p]
+    assert len(ready) == 4
+
+    # Only node hosts in the facade's namespace are retired.
+    actors = [{"namespace": namespace, "name": name} for name in hosts] + [
+        {"namespace": namespace, "name": "sb-0123456789"},
+        {"namespace": "other", "name": NODE_HOST_PREFIX + "other"},
+    ]
+    killed, sleeps = [], []
+
+    def get_actor(name, namespace):
+        assert namespace == SandboxAPISettings().namespace
+        return _InProcessActor(hosts[name])
+
+    def get(refs):
+        if isinstance(refs, list):
+            return loop.run_until_complete(gather(refs))
+        return loop.run_until_complete(refs)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        busy._release("sb-busy")  # Its sandbox ends while the script waits.
+
+    monkeypatch.setattr(ray, "init", lambda **kwargs: None)
+    monkeypatch.setattr(ray.util, "list_named_actors", lambda all_namespaces: actors)
+    monkeypatch.setattr(ray, "get_actor", get_actor)
+    monkeypatch.setattr(ray, "get", get)
+    monkeypatch.setattr(ray, "kill", lambda handle: killed.append(handle.target))
+    monkeypatch.setattr(time, "sleep", sleep)
+    exec(compile(_RETIRE_SCRIPT, "retire_node_hosts", "exec"), {})
+
+    # The idle host goes at once, the busy one once its sandbox has ended.
+    assert killed == [idle, busy] and sleeps == [30]
+    loop.run_until_complete(asyncio.sleep(0))
+    # The pools were emptied before the hosts were polled, and nothing refilled.
+    assert all(s.shut_down for s in ready)
+    assert not any(h._warm or h._warm_booting or h._background for h in killed)
+    assert not any(h._channel_on or h._channel._server for h in killed)
+    loop.close()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
