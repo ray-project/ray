@@ -27,8 +27,14 @@ from ray.experimental.sandbox.image_manager import (
 from ray.experimental.sandbox.runtime import SandboxRuntime
 
 
-def test_sandbox_init_stops_when_the_image_has_no_sleep(tmp_path):
-    """Without sleep, the init loop exits at once instead of spinning."""
+@pytest.mark.parametrize("sleep, status", [(None, 127), ("exit 1", 1)])
+def test_sandbox_init_stops_when_sleep_fails(tmp_path, sleep, status):
+    """Without sleep, or with one that rejects its argument, the init loop
+    exits at once instead of spinning."""
+    if sleep is not None:
+        fake = tmp_path / "sleep"
+        fake.write_text(f"#!/bin/sh\n{sleep}\n")
+        fake.chmod(0o755)
     start = time.monotonic()
     result = subprocess.run(
         ["/bin/sh", *SANDBOX_INIT_ARGS[1:]],
@@ -36,7 +42,7 @@ def test_sandbox_init_stops_when_the_image_has_no_sleep(tmp_path):
         capture_output=True,
         timeout=30,
     )
-    assert result.returncode == 127
+    assert result.returncode == status
     assert time.monotonic() - start < 10
 
 

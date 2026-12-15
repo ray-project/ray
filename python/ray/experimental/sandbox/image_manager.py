@@ -91,15 +91,17 @@ def _build_gpu_cdi_devices_transform_fn(
 #
 # gVisor delivers a signal to PID 1 as to any other process, so the shell
 # ignores the ones that would end it, and the sandbox with it: `kill 1` and
-# `pkill sh` leave the sandbox running. A sleep that is killed is started
-# again. One the image lacks (exit status 127) or can't run (126) ends the
-# loop instead of spinning. So does a sleep that can't be started because the
-# sandbox is out of process IDs, since a shell gives up when it can't fork.
+# `pkill sh` leave the sandbox running. A sleep that a signal killed is
+# started again. One that ends in any other way, such as one the image lacks
+# (exit status 127) or can't run (126), or one that rejects its argument,
+# ends the loop instead of spinning. So does a sleep that can't be started
+# because the sandbox is out of process IDs, since a shell gives up when it
+# can't fork.
 SANDBOX_INIT_ARGS = (
     "sh",
     "-c",
     "trap '' HUP INT QUIT TERM USR1 USR2; "
-    "while :; do sleep 2147483647; s=$?; case $s in 126|127) exit $s;; esac; done",
+    "while :; do sleep 2147483647; s=$?; [ $s -gt 128 ] || exit $s; done",
 )
 
 
