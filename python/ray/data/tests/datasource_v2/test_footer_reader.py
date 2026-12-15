@@ -625,7 +625,8 @@ class TestNullsAreNeverExactSurvivors:
         """A null count is only trustworthy when the writer actually wrote one.
 
         ``null_count`` reads as ``0`` on statistics that never recorded it, so
-        the value is meaningless unless ``has_null_count`` is set.
+        the value is meaningless unless ``has_null_count`` is set. A null recorded
+        in one column still wins over a missing count in another, in either order.
         """
         row_group = _FakeMetadata(
             *(_FakeColumn(f"c{i}", stats) for i, stats in enumerate(statistics))

@@ -29,7 +29,8 @@ Design decisions:
 - A float column may hold NaN, which min/max skip and which fails every
   comparison, so its comparisons and ``is_in`` can also be ``False``, and a NaN
   literal leaves the leaf undecided.
-- An ``is_in`` over more than 1,000 values is undecided, to bound the cost.
+- An ``is_in`` over more than 1,000 values is undecided, to bound the cost, and
+  so is one whose values change when cast to the column's type.
 - Bounds are used only for types whose footer min/max convert to Python
   exactly (``_bounds_convert_exactly``); other types' comparisons are undecided.
 - Anything else (arithmetic, two columns, nested fields, missing statistics)
@@ -328,7 +329,7 @@ def count_matching_rows(
     """How many rows of each row group ``predicate`` keeps, from footer statistics.
 
     Args:
-        predicate: The filter the read applies to this file's columns.
+        predicate: The filter's conditions on this file's columns.
         metadata: The file's footer.
         physical_schema: The file's Arrow schema.
         leaf_indices: Each predicate column the file has, as its leaf indices.

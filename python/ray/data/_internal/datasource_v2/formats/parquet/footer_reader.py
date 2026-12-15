@@ -340,7 +340,10 @@ class _FilterNullState(Enum):
 def _filter_null_state(
     row_group: RowGroupMetaData, indices: list[int]
 ) -> _FilterNullState:
-    """Whether the footer records a null in any of these leaves of the row group."""
+    """What the footer records about nulls in these leaves of the row group.
+
+    A null recorded in one leaf wins over a missing null count in another.
+    """
     unknown = False
     for j in indices:
         stats = row_group.column(j).statistics
@@ -799,10 +802,12 @@ class FooterReader:
         physical_schema: pa.Schema,
         partition_values: Mapping[str, Any] | None = None,
     ) -> tuple[pc.Expression | None, Expr | None, bool]:
-        """Select safe physical conditions and whether they cover the full filter.
+        """The conditions footer statistics can prune on, as a PyArrow and a Ray
+        expression, and whether they cover the full filter.
 
-        ``partition_values`` are the file's when the listing brought them;
-        ``None`` parses them from ``path``.
+        Conditions on a column the read's cast can change are left out (see
+        ``_columns_changed_by_cast``). ``partition_values`` are the file's when the
+        listing brought them; ``None`` parses them from ``path``.
         """
         if self._predicate is None or (
             self.partitioning is None
