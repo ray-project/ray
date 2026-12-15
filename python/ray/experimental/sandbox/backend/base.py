@@ -85,6 +85,10 @@ class BaseSandboxBackend(ABC):
     #: manifest without the field is gVisor's), or None to skip the check.
     #: ``SandboxRuntime.restore`` refuses a checkpoint of another backend.
     checkpoint_format: Optional[str] = None
+    #: Whether the backend caches the images it runs on the Ray node, as the
+    #: default ``ImageManager`` does. If so, ``image_scheduling_strategy``
+    #: places one image's sandboxes on one node, so that they share its cache.
+    caches_images_on_node: bool = True
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
