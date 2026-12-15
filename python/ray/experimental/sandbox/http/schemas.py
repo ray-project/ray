@@ -8,15 +8,18 @@ in ``tests/test_http_schemas.py`` deliberately when you do.
 
 import os
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     TypeAdapter,
     field_validator,
     model_validator,
 )
+
+from ray.experimental.sandbox._internal.image_utils import image_cache_name
 
 # Re-exported so the wire contract documents its default in one place; the
 # canonical definition (and rationale) lives in the core sandbox config.
@@ -335,6 +338,36 @@ class ExecInfo(BaseModel):
 
 
 @PublicAPI(stability="alpha")
+class WarmPoolProfile(BaseModel):
+    """One entry of ``SandboxAPISettings.warm_pool``: sandboxes of one image
+    and network mode that every node host keeps booted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image: str = Field(min_length=1, description="The image to boot.")
+    size: int = Field(
+        gt=0, description="How many sandboxes each node host keeps booted."
+    )
+    network: str = Field(
+        default="none",
+        description=(
+            "The sandboxes' network mode, one of allowed_network_modes. A "
+            "create takes a pooled sandbox only with the same mode: 'public' "
+            "for a client SDK create that doesn't block its network."
+        ),
+    )
+    cpu: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "The CPU request of the creates this pool is for. With "
+            "reservation_slab_cpus, each node host reserves size x cpu CPUs "
+            "in slabs for them when it takes the setting."
+        ),
+    )
+
+
+@PublicAPI(stability="alpha")
 class SandboxAPISettings(BaseModel):
     """Server-side settings, passed as Serve application builder args."""
 
@@ -421,20 +454,28 @@ class SandboxAPISettings(BaseModel):
             "skip a worker process start. Named sandboxes always use 'actor'."
         ),
     )
-    warm_pool: List[Dict[str, Any]] = Field(
+    warm_pool: List[WarmPoolProfile] = Field(
         default_factory=list,
         description=(
-            "With host_mode='node': sandboxes each node host keeps booted "
-            "ahead of creates, as a list of {'image', 'network', 'size'} "
-            "plus an optional 'cpu'. A gRPC facade create of that image and "
-            "network with no workdir or resource limits takes one at once, "
-            "and the host boots a replacement in the background. Booted "
-            "sandboxes reserve no cluster resources until a create takes "
-            "them; with 'cpu' (each sandbox's request) and "
-            "reservation_slab_cpus, the host also tops its free slab "
-            "capacity up to size x cpu CPUs when it takes this setting, so "
-            "a burst soon after finds its reservations ready. Those are "
-            "ordinary slabs, released once idle for a minute."
+            "With host_mode='node' (it has no effect otherwise): sandboxes "
+            "each node host keeps booted ahead of creates, one "
+            "WarmPoolProfile ({'image', 'size'}, optional 'network' and "
+            "'cpu') per image and network mode. A gRPC facade create of "
+            "that image and network with no workdir, resource limit or "
+            "egress allowlist takes one at once, and the host boots a "
+            "replacement in the background. A pool costs 'size' running "
+            "sandboxes per profile on every node with CPUs, the head node "
+            "included if it has any. They reserve no cluster resources "
+            "until a create takes them, so Ray's scheduler doesn't see the "
+            "memory they use. With 'cpu' and reservation_slab_cpus, each "
+            "host also tops its free slab capacity up to size x cpu CPUs "
+            "(no more than its node has free) when it takes the setting, so "
+            "a burst soon after finds its reservations ready; those are "
+            "ordinary slabs, released once idle for a minute. Node hosts "
+            "are detached and keep their pools after the facade is gone: "
+            "until a host_mode='node' facade whose warm_pool no longer "
+            "lists them (an empty one, say) starts in the same namespace, "
+            "or until their actors are killed."
         ),
     )
     reservation_slab_cpus: float = Field(
@@ -467,6 +508,27 @@ class SandboxAPISettings(BaseModel):
                 f"a subset of {VALID_NETWORK_MODES}"
             )
         return modes
+
+    @model_validator(mode="after")
+    def _validate_warm_pool(self) -> "SandboxAPISettings":
+        pools = set()
+        for profile in self.warm_pool:
+            if profile.network not in self.allowed_network_modes:
+                raise ValueError(
+                    f"warm_pool image {profile.image!r} has network "
+                    f"{profile.network!r}, which is not one of "
+                    f"allowed_network_modes {self.allowed_network_modes}"
+                )
+            # Two profiles of one image and network would be one pool, with
+            # the size of whichever came last.
+            pool = (image_cache_name(profile.image), profile.network)
+            if pool in pools:
+                raise ValueError(
+                    f"warm_pool lists image {profile.image!r} with network "
+                    f"{profile.network!r} more than once"
+                )
+            pools.add(pool)
+        return self
 
 
 def _require_token_env(settings: SandboxAPISettings) -> None:

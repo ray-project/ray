@@ -235,6 +235,10 @@ class RayActorHandleResolver:
         settings: The sandbox API settings. The resolver uses their
             ``namespace`` for the sandbox actors, and ``host_mode`` chooses
             per-sandbox or per-node hosting.
+        warm_templates: With ``host_mode="node"``, what each node host
+            keeps booted ahead of creates: the ``warm_pool`` argument of
+            ``SandboxNodeHost``. The gRPC facade builds it from
+            ``settings.warm_pool``.
     """
 
     # Bounds the handle cache, far above the sandboxes one process serves.
@@ -243,8 +247,13 @@ class RayActorHandleResolver:
     _sandbox_host_class: type = SandboxHost
     _node_host_class: type = SandboxNodeHost
 
-    def __init__(self, settings: SandboxAPISettings) -> None:
+    def __init__(
+        self,
+        settings: SandboxAPISettings,
+        warm_templates: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         self._settings = settings
+        self._warm_templates = list(warm_templates or [])
         self._lock = threading.Lock()
         self._host_class: Any = None
         self._node_host_actor_class: Any = None
@@ -253,9 +262,6 @@ class RayActorHandleResolver:
         # host_mode="node": node id -> (actor name, handle), and the nodes
         # that sandboxes without a reservation spread over.
         self._node_hosts: Dict[str, Tuple[str, Any]] = {}
-        # host_mode="node": sandbox specs each node host keeps booted ahead
-        # of creates, as [{"spec", "size"}] (set by the gRPC facade).
-        self.warm_templates: List[Dict[str, Any]] = []
         # Alive nodes with CPUs, sorted, and the node each hosted sandbox id's
         # prefix names (None for a prefix two nodes share). Replaced as a
         # whole on each refresh, so readers need no lock or copy.
@@ -312,7 +318,7 @@ class RayActorHandleResolver:
             {"CPU": self._settings.reservation_slab_cpus}
             if self._settings.reservation_slab_cpus
             else None,
-            self.warm_templates,
+            self._warm_templates,
             {
                 "max_output_bytes": self._settings.max_output_bytes,
                 "max_exec_history": self._settings.max_exec_history,

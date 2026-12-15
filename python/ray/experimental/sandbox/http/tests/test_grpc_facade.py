@@ -395,6 +395,58 @@ class _VacantNodeHostHandle:
         return _Method()
 
 
+_WARM_SETTINGS = dict(
+    host_mode="node",
+    reservation_slab_cpus=4.0,
+    warm_pool=[{"image": "ubuntu:24.04", "network": "public", "size": 2, "cpu": 0.5}],
+)
+
+
+def test_the_facades_warm_pool_reaches_the_node_hosts(monkeypatch) -> None:
+    """The resolver the facade builds starts and configures each node host
+    with the templates of ``settings.warm_pool``, in the argument order
+    ``SandboxNodeHost`` takes them."""
+    monkeypatch.setattr(grpc_facade.RayActorHandleResolver, "prestart", lambda self: 0)
+    settings = SandboxAPISettings(**_WARM_SETTINGS)
+    resolver = RaySandboxFacade(settings, advertise_url="http://x")._state.resolver
+    sent: List[Tuple[Any, ...]] = []
+
+    class _NodeHostActorClass:
+        def options(self, **options: Any) -> "_NodeHostActorClass":
+            return self
+
+        def remote(self, *args: Any) -> Any:
+            sent.append(args)
+            configure = types.SimpleNamespace(remote=lambda *a: sent.append(a))
+            return types.SimpleNamespace(configure=configure)
+
+    node_id = "a" * 56
+    resolver._node_host_actor_class = _NodeHostActorClass()
+    resolver._node_host(node_id)
+    (host_class, *constructed), configured = sent
+    assert tuple(constructed) == configured
+
+    host = node_host.SandboxNodeHost(host_class, *constructed)
+    (template,) = grpc_facade._warm_templates(settings)
+    key = node_host.warm_key(template["spec"])
+    assert host._warm_templates == {key: (template["spec"], 2)}
+    assert host._slab_shape == {"CPU": 4.0}
+    assert host._reserve_total == {"CPU": 1.0}
+    assert host._warm_settings["max_file_bytes"] == settings.max_file_bytes
+
+
+def test_a_warm_pool_without_node_hosts_warns(facade_log) -> None:
+    """Only node hosts keep sandboxes booted, so a pool configured with
+    ``host_mode="actor"`` does nothing: the facade says so when it starts."""
+    settings = SandboxAPISettings(host_mode="actor")
+    RaySandboxFacade(settings, handle_resolver=FakeResolver())
+    assert "warm_pool" not in facade_log.text
+    pool = [{"image": "ubuntu:24.04", "size": 2}]
+    settings = SandboxAPISettings(host_mode="actor", warm_pool=pool)
+    RaySandboxFacade(settings, handle_resolver=FakeResolver())
+    assert "warm_pool has no effect with host_mode='actor'" in facade_log.text
+
+
 def test_a_create_that_finds_no_room_answers_unavailable() -> None:
     """A create that waited for a node with room and found none answers
     UNAVAILABLE, which the client SDK retries, so a cluster that is adding
