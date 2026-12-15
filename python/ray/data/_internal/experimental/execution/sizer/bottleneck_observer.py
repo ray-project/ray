@@ -269,6 +269,11 @@ def why_should_not_upscale_bottleneck(
             return "a more severe bottleneck is upstream"
     for edge in snapshot.edges:
         self_limited = edge.shares.producer_obp_consumer_idle
+        # The check filters out noise. If the operator upstream of the
+        # bottlenecked operator has a self-limited share of more than margin,
+        # then we avoid upscaling the bottleneck. This is because self-limited
+        # incorporates idle time, meaning that the bottleneck has IDLE slots,
+        # so upscaling the bottleneck wouldn't do any good.
         if edge.consumer is op and self_limited >= margin:
             return f"input self-limited ({self_limited:.2f})"
     return None
