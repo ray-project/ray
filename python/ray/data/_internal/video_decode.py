@@ -268,7 +268,7 @@ def iter_frames(
         frames_per_batch = _default_frames_per_batch(metadata)
     stride = frame_stride(metadata.average_fps, fps)
 
-    begin, end = metadata.begin_stream_seconds or 0.0, metadata.end_stream_seconds
+    begin = metadata.begin_stream_seconds or 0.0
     period = 1 / metadata.average_fps if metadata.average_fps else None
     if start_seconds is None and end_seconds is None:
         indices = range(0, len(decoder), stride)
@@ -288,11 +288,13 @@ def iter_frames(
             )
         return
 
-    if end is None or period is None:
-        # The exact seek mode knows both for any stream that has frames.
+    if period is None:
+        # The exact seek mode knows it for any stream that has frames.
         return
-    start = begin if start_seconds is None else min(max(start_seconds, begin), end)
-    stop = end if end_seconds is None else min(max(end_seconds, begin), end)
+    start = begin if start_seconds is None else max(start_seconds, begin)
+    # Not the stream's end: when a file doesn't store the last frame's
+    # duration, the stream ends where that frame starts, which would drop it.
+    stop = math.inf if end_seconds is None else end_seconds
     if start >= stop:
         return
     windowed = _iter_window(
@@ -303,9 +305,9 @@ def iter_frames(
         begin=begin,
         period=period,
     )
-    for batch in windowed:
+    for first, batch in windowed:
         pts = batch.pts_seconds
-        frame_index = torch.round((pts - begin) / period).to(torch.int64)
+        frame_index = torch.arange(first, first + len(pts))
         keep = (pts >= start) & (pts < stop) & (frame_index % stride == 0)
         if not keep.any():
             continue
@@ -409,11 +411,11 @@ def _iter_window(
     frames_per_batch: int,
     begin: float,
     period: float,
-) -> Iterator["FrameBatch"]:
-    """Yield torchcodec ``FrameBatch``es of consecutive frames, from the frame
-    before ``start`` (alone in the first batch) through the first that starts
-    at or after ``stop``, or the last frame. The caller drops the frames
-    outside the window.
+) -> Iterator[Tuple[int, "FrameBatch"]]:
+    """Yield the index of the first frame and a torchcodec ``FrameBatch`` of
+    consecutive frames, from the frame before ``start`` (alone in the first
+    batch) through the first that starts at or after ``stop``, or the last
+    frame. The caller drops the frames outside the window.
 
     ``begin`` is the stream's start and ``period`` its average frame duration,
     in seconds. For constant frame rate video, each batch holds at most
@@ -424,7 +426,8 @@ def _iter_window(
     def index_at(seconds: float) -> int:
         # The first frame starting at or after `seconds`, for constant frame
         # rate video.
-        return math.ceil((seconds - begin) / period - _FRAME_INDEX_TOLERANCE)
+        index = (seconds - begin) / period - _FRAME_INDEX_TOLERANCE
+        return math.ceil(min(index, num_frames))
 
     stop_index = index_at(stop)
     index = min(max(index_at(start) - 1, 0), num_frames - 1)
@@ -441,12 +444,12 @@ def _iter_window(
         while index > 0 and float(lead.pts_seconds[0]) >= start:
             index, back = max(index - back, 0), 2 * back
             lead = decoder.get_frames_in_range(index, index + 1)
-        yield lead
+        yield index, lead
         index += 1
     while index < num_frames:
         last = min(index + frames_per_batch, max(stop_index, index) + 1, num_frames)
         batch = decoder.get_frames_in_range(index, last)
-        yield batch
+        yield index, batch
         index = last
         if float(batch.pts_seconds[-1]) >= stop:
             return
