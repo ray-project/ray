@@ -236,7 +236,7 @@ def test_warm_pool_reserve_needs_slabs(monkeypatch, slab, reserved):
         _Sandbox, slab, [{"spec": spec, "size": 4, "reserve": {"CPU": 1.0}}]
     )
     assert bool(host._warm_reserve) is reserved
-    assert host._reserve_floor == ({"CPU": 1.0} if reserved else {})
+    assert host._reserve_total == ({"CPU": 1.0} if reserved else {})
 
 
 def test_a_cold_create_starts_filling_the_warm_pool():
@@ -254,27 +254,27 @@ def test_a_cold_create_starts_filling_the_warm_pool():
     assert asyncio.run(scenario()) == 2
 
 
-def test_idle_slabs_never_drop_below_the_warm_pool_floor():
-    """Two idle timers that started while extra slabs were held: only the
-    first drop happens, so the slabs stay at the warm pools' floor."""
+def test_slabs_reserved_for_a_pool_are_released_once_idle(monkeypatch):
+    """A pool's reserve grows when the host takes the setting, into slabs
+    like any others: one that no sandbox uses goes once idle, rather than
+    stay reserved for a burst that may never come."""
+    monkeypatch.setattr(node_host, "_SLAB_IDLE_SECONDS", 0.02)
 
     async def scenario():
-        host = _host()
-        removed = []
+        host = _pool_host(4, slab={"CPU": 4.0}, reserve={"CPU": 4.0})
+        removed = _recording_releases(host)
+        grown = []
 
-        async def remove_group(reservation, what):
-            removed.append(reservation)
+        async def grow(demand):
+            grown.append(host._add_slab("reserved", {"CPU": 4.0}).reservation)
 
-        host._remove_group = remove_group
-        slabs = [_Slab(f"pg{i}", {"CPU": 10.0}) for i in range(4)]
-        host._slabs = list(slabs)
-        host._reserve_floor = {"CPU": 30.0}
-        host._drop_slab(slabs[0])
-        host._drop_slab(slabs[1])
-        await asyncio.sleep(0)
-        return removed, len(host._slabs)
+        host._grow = grow
+        host._refill()
+        await _settled(host)
+        await asyncio.sleep(0.1)  # several idle periods
+        return grown, removed, host._slabs
 
-    assert asyncio.run(scenario()) == (["pg0"], 3)
+    assert asyncio.run(scenario()) == (["reserved"], ["reserved"], [])
 
 
 def test_pregrow_skips_what_admits_reserved_for_the_pool():
@@ -283,7 +283,7 @@ def test_pregrow_skips_what_admits_reserved_for_the_pool():
 
     async def scenario():
         host = _pool_host(4)
-        host._reserve_floor = {"CPU": 4.0}
+        host._reserve_total = {"CPU": 4.0}
         grown = []
 
         async def grow(demand):
@@ -303,6 +303,27 @@ def test_pregrow_skips_what_admits_reserved_for_the_pool():
         return grown
 
     assert asyncio.run(scenario()) == [5.0]
+
+
+def test_pregrow_reserves_what_running_sandboxes_leave_short():
+    """A host that gets a pool while its slabs are in use reserves the pool's
+    whole reserve: held capacity that sandboxes use isn't free for it."""
+
+    async def scenario():
+        host = _pool_host(4)
+        host._reserve_total = {"CPU": 4.0}
+        used = host._add_slab("used", {"CPU": 4.0})
+        used.take("sb-1", {"CPU": 3.0})
+        grown = []
+
+        async def grow(demand):
+            grown.append(sum(waiting["CPU"] for waiting in host._waiting))
+
+        host._grow = grow
+        await host._pregrow({_KEY: {"CPU": 4.0}})
+        return grown
+
+    assert asyncio.run(scenario()) == [3.0]
 
 
 def test_configure_applies_a_later_deployments_pools(monkeypatch):
@@ -337,32 +358,27 @@ def test_configure_applies_a_later_deployments_pools(monkeypatch):
     assert filled == 2
 
 
-def test_shrinking_a_pool_releases_surplus_and_its_old_floor():
+def test_shrinking_a_pool_shuts_its_surplus_down():
+    """A host that keeps its slabs takes a smaller pool: the surplus
+    sandboxes shut down, and the pre-grow aims at the smaller reserve."""
+
     async def scenario():
-        spec = {"image": "img"}
-        key = node_host.warm_key(spec)
-        profile = {"spec": spec, "size": 3, "reserve": {"CPU": 1}}
-        host = SandboxNodeHost(_Sandbox, {"CPU": 1}, [profile])
-        host._executor_set = True
-        removed = []
+        slab = {"CPU": 1.0}
+        host = _pool_host(3, slab=slab, reserve={"CPU": 3.0})
+        grown = []
 
-        async def release(group, what):
-            removed.append(group)
+        async def grow(demand):
+            grown.append(sum(waiting["CPU"] for waiting in host._waiting))
 
-        host._remove_group = release
-        slab = host._add_slab("reserved", {"CPU": 1})
-        slab.idle_timer.cancel()
-        host._drop_slab(slab)
-        assert slab in host._slabs
+        host._grow = grow
         ready = [_Sandbox() for _ in range(3)]
-        host._warm[key].extend(ready)
-        await host.configure(None, [{"spec": spec, "size": 1}], {})
-        await asyncio.gather(*host._background)
-        assert len(host._warm[key]) == 1
-        assert sum(s.shut_down for s in ready) == 2
-        assert removed == ["reserved"]
+        host._warm[_KEY].extend(ready)
+        smaller = {"spec": _SPEC, "size": 1, "reserve": {"CPU": 1.0}}
+        await host.configure(slab, [smaller], {})
+        await _settled(host)
+        return len(host._warm[_KEY]), sum(s.shut_down for s in ready), grown
 
-    asyncio.run(scenario())
+    assert asyncio.run(scenario()) == (1, 2, [1.0])
 
 
 def test_shrinking_a_pool_during_refill_discards_surplus_boots():

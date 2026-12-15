@@ -194,8 +194,9 @@ class SandboxNodeHost:
             among its sandboxes, such as ``{"CPU": 4}`` (see ``admit``).
             None reserves each sandbox on its own.
         warm_pool: Sandboxes to keep booted, as ``{"spec", "size"}`` dicts
-            with an optional ``"reserve"``: resources to hold in slabs for
-            the full pool (ignored without ``slab``).
+            with an optional ``"reserve"``: resources to reserve in slabs
+            for the full pool when the host takes this setting (ignored
+            without ``slab``).
         warm_settings: The ``HostSettings`` that pre-booted sandboxes start
             with; a create that adopts one applies its own.
         node_resources: This node's total resources, such as ``{"CPU": 32}``.
@@ -229,11 +230,11 @@ class SandboxNodeHost:
         # weak references to tasks.
         self._background: Set[asyncio.Task] = set()
         # Warm pool: per template, sandboxes booted ahead of the creates
-        # that will adopt them (see add), and the reservations to hold for
-        # full pools (see _set_warm_pool).
+        # that will adopt them (see add), and the slabs to reserve for full
+        # pools (see _set_warm_pool).
         self._warm_templates: Dict[tuple, Any] = {}
         self._warm_reserve: Dict[tuple, Dict[str, float]] = {}
-        self._reserve_floor: Dict[str, float] = {}
+        self._reserve_total: Dict[str, float] = {}
         self._warm: Dict[tuple, collections.deque] = {}
         self._warm_booting: Dict[tuple, int] = {}
         # When each template's last warm boot failed (see _WARM_RETRY_SECONDS).
@@ -246,12 +247,11 @@ class SandboxNodeHost:
     def _set_warm_pool(self, warm_pool: Optional[List[Dict[str, Any]]]) -> None:
         """Set the warm pools; a pool no longer listed shuts its sandboxes down."""
         templates: Dict[tuple, Any] = {}
-        # Reservations to hold for full pools: {"CPU": size x cpu} per
-        # template that asks for it (warm_pool "cpu"), reserved while
-        # filling, and the slab capacity they keep: never released for
-        # idleness.
+        # Reservations for full pools: {"CPU": size x cpu} per template that
+        # asks for it (warm_pool "cpu"), and their sum: the free slab
+        # capacity that _pregrow tops up to.
         reserve: Dict[tuple, Dict[str, float]] = {}
-        floor: Dict[str, float] = {}
+        total: Dict[str, float] = {}
         for profile in warm_pool or []:
             key = warm_key(profile["spec"])
             if key is None or int(profile.get("size", 0)) <= 0:
@@ -262,7 +262,7 @@ class SandboxNodeHost:
             if profile.get("reserve") and self._slab_shape:
                 reserve[key] = {k: float(v) for k, v in profile["reserve"].items()}
                 for k, v in reserve[key].items():
-                    floor[k] = floor.get(k, 0.0) + v
+                    total[k] = total.get(k, 0.0) + v
         for key in set(self._warm) - set(templates):
             for host in self._warm.pop(key):
                 self._spawn(host._shutdown())
@@ -276,12 +276,7 @@ class SandboxNodeHost:
             self._warm_booting.setdefault(key, 0)
         self._warm_templates = templates
         self._warm_reserve = reserve
-        self._reserve_floor = floor
-        # An idle slab protected by the old floor may have already fired
-        # its only timer. Recheck it when a pool shrinks or is removed.
-        for slab in list(self._slabs):
-            if not slab.sandboxes and slab.idle_timer is None:
-                self._drop_slab(slab)
+        self._reserve_total = total
 
     async def configure(
         self,
@@ -496,21 +491,27 @@ class SandboxNodeHost:
     async def _pregrow(self, reserve: Dict[tuple, Dict[str, float]]) -> None:
         """Reserve slabs for full warm pools ahead of the creates that use them.
 
-        Each entry is one sandbox's demand times its pool's size. Slabs that
-        never held a sandbox are not released for idleness.
+        Each entry is one sandbox's demand times its pool's size. This runs
+        once each time the host takes the setting; the slabs are like any
+        others, released once no sandbox has used them for
+        ``_SLAB_IDLE_SECONDS``.
         """
         for key, total in reserve.items():
             size = self._warm_templates.get(key, (None, 1))[1]
             one = {k: v / max(1, size) for k, v in total.items()}
             # While it waits, the pool's total rides along with any admit that
-            # grows slabs; then only what is still short of the floor grows.
+            # grows slabs; then only what the slabs lack free grows. Free,
+            # not held: what running sandboxes use is no reserve.
             waiting = dict(total)
             self._waiting.append(waiting)
             try:
                 async with self._grow_lock:
                     for k in waiting:
-                        floor = self._reserve_floor.get(k, 0.0)
-                        waiting[k] = max(0.0, floor - self._held(k))
+                        free = sum(
+                            s.capacity.get(k, 0.0) - s.used.get(k, 0.0)
+                            for s in self._slabs
+                        )
+                        waiting[k] = max(0.0, self._reserve_total.get(k, 0.0) - free)
                     if any(v > _EPSILON for v in waiting.values()):
                         await self._grow(one)
             except Exception as exc:
@@ -680,8 +681,7 @@ class SandboxNodeHost:
         self._slabs.append(slab)
         # Idle from the start, not only once a sandbox leaves: a slab no
         # admit ends up taking (a repeated admit whose sandbox was already
-        # added, say) would stay reserved for good. A take cancels this, and
-        # the warm pools' floor keeps the slabs it needs (see _drop_slab).
+        # added, say) would stay reserved for good. A take cancels this.
         slab.idle_timer = asyncio.get_running_loop().call_later(
             _SLAB_IDLE_SECONDS, self._drop_slab, slab
         )
@@ -693,11 +693,7 @@ class SandboxNodeHost:
             return
         slab.give_back(sandbox_id)
         self._full_until = 0.0  # room again
-        if (
-            not slab.sandboxes
-            and slab.idle_timer is None
-            and not self._within_floor(slab)
-        ):
+        if not slab.sandboxes and slab.idle_timer is None:
             slab.idle_timer = asyncio.get_running_loop().call_later(
                 _SLAB_IDLE_SECONDS, self._drop_slab, slab
             )
@@ -706,18 +702,9 @@ class SandboxNodeHost:
         """How much of resource ``k`` this host's slabs hold."""
         return sum(s.capacity.get(k, 0.0) for s in self._slabs)
 
-    def _within_floor(self, slab: _Slab) -> bool:
-        """True if releasing ``slab`` would drop below the warm pools' reservation."""
-        for k, floor in self._reserve_floor.items():
-            if self._held(k) - slab.capacity.get(k, 0.0) < floor - _EPSILON:
-                return True
-        return False
-
     def _drop_slab(self, slab: _Slab) -> None:
         slab.idle_timer = None
-        # The floor again: other idle slabs may have gone since this timer
-        # started.
-        if slab.sandboxes or slab not in self._slabs or self._within_floor(slab):
+        if slab.sandboxes or slab not in self._slabs:
             return
         self._slabs.remove(slab)
         self._spawn(self._remove_group(slab.reservation, "a sandbox slab"))

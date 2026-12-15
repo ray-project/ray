@@ -431,9 +431,10 @@ class SandboxAPISettings(BaseModel):
             "and the host boots a replacement in the background. Booted "
             "sandboxes reserve no cluster resources until a create takes "
             "them; with 'cpu' (each sandbox's request) and "
-            "reservation_slab_cpus, the host also reserves size x cpu CPUs in "
-            "slabs while the pool fills, so a burst finds its reservations "
-            "ready."
+            "reservation_slab_cpus, the host also tops its free slab "
+            "capacity up to size x cpu CPUs when it takes this setting, so "
+            "a burst soon after finds its reservations ready. Those are "
+            "ordinary slabs, released once idle for a minute."
         ),
     )
     reservation_slab_cpus: float = Field(
