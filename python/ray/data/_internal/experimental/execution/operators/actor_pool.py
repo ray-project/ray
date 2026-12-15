@@ -1029,7 +1029,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 state.actor_location,
                 state.num_tasks_in_flight,
             )
-        self._release_running_actor(actor)
+        self._release_running_actor(actor, force=False)
 
     def _add_pending_actor(
         self,
@@ -1146,17 +1146,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         running = list(self._running_actors.keys())
 
         for actor in running:
-            self._release_running_actor(actor)
+            self._release_running_actor(actor, force=force)
 
-        # NOTE: Actors can't be brought back after being ``ray.kill``-ed,
-        #       hence we're only doing that if this is a forced release
-        if force:
-            for actor in running:
-                ray.kill(actor)
-
-    def _release_running_actor(self, actor: ActorHandle):
+    def _release_running_actor(self, actor: ActorHandle, *, force: bool):
         """Remove the given actor from the pool by dropping all pool references.
-        Ref counting then garbage collects the actor."""
+
+        Without ``force``, ref counting then garbage collects the actor. With
+        ``force``, also ``ray.kill`` it, which can't be undone: use it only when
+        the actor must die now, even if a handle to it is still held elsewhere.
+        No-op if the actor isn't running in the pool.
+        """
         if actor not in self._running_actors:
             return
 
@@ -1221,6 +1220,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Release this running actor's committed usage at its node.
         self._remove_committed_usage(node_id, usage)
 
+        if force:
+            ray.kill(actor)
+
     def _teardown_drained_actor(self, actor: ActorHandle) -> None:
         """Tear down a fully-drained actor (no in-flight tasks, no outstanding
         outputs): drop the pool's references and kill it.
@@ -1237,8 +1239,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._metrics.record_drain_completed(
                 self._op_tag, info.reason.value, time.time() - info.since
             )
-        self._release_running_actor(actor)
-        ray.kill(actor)
+        self._release_running_actor(actor, force=True)
 
     def begin_draining(self, actor: ActorHandle, *, reason: DrainReason) -> None:
         """Mark an actor for draining. While draining, no new tasks can be

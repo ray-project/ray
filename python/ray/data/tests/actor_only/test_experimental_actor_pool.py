@@ -1066,7 +1066,7 @@ class TestExperimentalActorPool(unittest.TestCase):
             num_bytes=300,
             num_outputs=1,
         )
-        pool._release_running_actor(lender)
+        pool._release_running_actor(lender, force=False)
         pool.release_output_headroom(borrower_id)
         assert self._cap(pool, borrower) == default
 
@@ -1216,7 +1216,7 @@ class TestExperimentalActorPool(unittest.TestCase):
             )
             == 300
         )
-        pool._release_running_actor(lender)
+        pool._release_running_actor(lender, force=False)
         # The borrower keeps the room: its blocks may already be using it.
         assert self._cap(pool, borrower) == default + 300
         self._check_node_caps(pool, "node1")
@@ -1347,7 +1347,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                     == default
                 )
                 assert self._cap(pool, lender) == 0
-                pool._release_running_actor(lender)
+                pool._release_running_actor(lender, force=False)
                 self._check_node_caps(pool, "node1")
 
                 first = self._add_ready_actor(pool, node_id="node1")
@@ -1547,9 +1547,9 @@ class TestExperimentalActorPool(unittest.TestCase):
         b4 = _make_bundle(100, node_id="node1")
         pool.on_task_submitted(actor1, b4)
         check(pool, 1, "actor1 active again")
-        pool._release_running_actor(actor1)
+        pool._release_running_actor(actor1, force=False)
         check(pool, 1, "active actor1 released")
-        pool._release_running_actor(actor2)
+        pool._release_running_actor(actor2, force=False)
         check(pool, 0, "idle actor2 released")
 
     def test_active_nodes_tracks_actors_with_tasks(self):
@@ -1617,10 +1617,10 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool.on_task_submitted(actor3, b5)
         check(pool, {"node1"}, "two active actors on node1")
         assert pool._node_to_active_actor_count["node1"] == 2
-        pool._release_running_actor(actor1)
+        pool._release_running_actor(actor1, force=False)
         check(pool, {"node1"}, "one active actor remains on node1")
         assert pool._node_to_active_actor_count["node1"] == 1
-        pool._release_running_actor(actor3)
+        pool._release_running_actor(actor3, force=False)
         check(pool, set(), "last active actor released")
 
         # Draining with in-flight work still counts as active until the
@@ -2456,7 +2456,7 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
             assert pool.get_resource_requests() == [request]
             pool.process_draining_actors()
         else:
-            pool._release_running_actor(actor)
+            pool._release_running_actor(actor, force=False)
     assert pool.get_resource_requests() == []
 
 

@@ -627,7 +627,7 @@ def test_on_task_completed_tolerates_released_actor(two_node_cluster):
 
         # Force-release the actor while a task is still in flight; releasing
         # reverses the in-flight accounting.
-        pool._release_running_actor(a)
+        pool._release_running_actor(a, force=False)
         assert pool._total_num_tasks_in_flight == 0
 
         # The in-flight task's (failed) completion arrives afterwards: it must be
@@ -662,7 +662,7 @@ def test_output_limits_tolerate_released_actor(two_node_cluster):
 
         # Released actor (force-kill / death) with a lingering task ref: no
         # constraint, no KeyError.
-        pool._release_running_actor(a)
+        pool._release_running_actor(a, force=False)
         assert not pool.has_actor(id_a)
         assert pool.output_bytes_limit(id_a) == float("inf")
         assert pool.output_count_limit(id_a) == float("inf")
