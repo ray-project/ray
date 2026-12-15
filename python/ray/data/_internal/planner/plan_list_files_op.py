@@ -27,7 +27,7 @@ import ray
 from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.datasource_v2.common.listing_utils import (
     list_files_for_each_block,
-    partition_files,
+    partition_files_per_task,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import PATH_COLUMN_NAME
 from ray.data._internal.execution.interfaces import (
@@ -128,7 +128,7 @@ def plan_list_files_op(
     if partitioner is not None:
         transform_fns.append(
             BlockMapTransformFn(
-                partial(partition_files, partitioner=partitioner),
+                partition_files_per_task(partitioner),
                 disable_block_shaping=True,
             )
         )

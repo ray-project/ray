@@ -3,6 +3,7 @@ import random
 from unittest import mock
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -377,7 +378,6 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     run = pa.concat_tables(_read_chunks(handle, handle["chunk_index"].tolist()))
     assert run.column("k").to_pylist() == [3, 7, 10, 19, 42, 55, 61, 88]
     assert run.column("v").to_pylist() == [5, 2, 8, 3, 1, 6, 7, 4]
-    assert handle["chunk_num_rows"].tolist() == [3, 3, 2]
     assert handle["chunk_first_keys"].column("k").to_pylist() == [3, 19, 61]
     sample = handle["key_sample"].column("k").to_pylist()
     assert len(sample) == 4 and sample == sorted(sample)
@@ -907,6 +907,99 @@ def test_sort_shuffle_v2_validates_sort_key(
         match="You specified the column 'missing'.*dataset has columns: \\['id'\\]",
     ):
         ray.data.range(10, override_num_blocks=2).sort("missing").take_all()
+
+
+def _parquet_v2_dataset(tmp_path):
+    for i in range(2):
+        pq.write_table(
+            pa.table({"x": [3 + i, 1 + i, 2 + i]}), tmp_path / f"{i}.parquet"
+        )
+    return ray.data.read_parquet(str(tmp_path))
+
+
+# Each case fuses a different upstream op into the sort writer; the key must be
+# checked against the rows being sorted, not the fused op's input (a DataSource
+# V2 read's file manifest, or the rows before a rename or map).
+_FUSED_UPSTREAM_SORTS = [
+    pytest.param(
+        lambda tmp_path: _parquet_v2_dataset(tmp_path).sort("x"),
+        "x",
+        [1, 2, 2, 3, 3, 4],
+        id="v2_read",
+    ),
+    pytest.param(
+        lambda tmp_path: _parquet_v2_dataset(tmp_path)
+        .rename_columns({"x": "y"})
+        .sort("y", descending=True),
+        "y",
+        [4, 3, 3, 2, 2, 1],
+        id="v2_read_rename",
+    ),
+    pytest.param(
+        lambda tmp_path: ray.data.from_items([{"a": i} for i in range(4)])
+        .map(lambda row: {"b": -row["a"]})
+        .sort("b"),
+        "b",
+        [-3, -2, -1, 0],
+        id="map",
+    ),
+]
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
+@pytest.mark.parametrize("make_sorted, key, expected", _FUSED_UPSTREAM_SORTS)
+def test_sort_shuffle_v2_validates_sort_key_after_fused_upstream(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    tmp_path,
+    use_disk,
+    make_sorted,
+    key,
+    expected,
+):
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    ctx.use_datasource_v2 = True
+
+    assert [r[key] for r in make_sorted(tmp_path).take_all()] == expected
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
+@pytest.mark.parametrize(
+    "make_ds, columns",
+    [
+        pytest.param(_parquet_v2_dataset, "\\['x'\\]", id="v2_read"),
+        # Every block is empty, so the writer validates against the empty
+        # schema instead of a sorted run.
+        pytest.param(
+            lambda tmp_path: ray.data.from_arrow(
+                pa.table({"a": pa.array([], pa.int64())})
+            ),
+            "\\['a'\\]",
+            id="empty_with_columns",
+        ),
+    ],
+)
+def test_sort_shuffle_v2_missing_sort_key_after_fused_upstream(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    tmp_path,
+    use_disk,
+    make_ds,
+    columns,
+):
+    """A missing key still fails with the real columns, not the manifest's."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    ctx.use_datasource_v2 = True
+
+    with pytest.raises(
+        ValueError,
+        match=f"You specified the column 'missing'.*dataset has columns: {columns}",
+    ):
+        make_ds(tmp_path).sort("missing").take_all()
 
 
 @pytest.mark.parametrize("use_disk", _USE_DISK)

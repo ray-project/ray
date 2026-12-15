@@ -34,6 +34,9 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
     _shuffle_file_infos,
 )
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    combine_predicates,
+)
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
     FooterReaderActor,
@@ -175,6 +178,8 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         max_inflight_batches: Optional[int] = None,
         partitioning: Optional[Partitioning] = None,
         logical_schema: Optional[pa.Schema] = None,
+        retried_io_errors: Optional[List[str]] = None,
+        io_retry_max_attempts: Optional[int] = None,
     ):
         super().__init__(
             ignore_missing_paths=ignore_missing_paths,
@@ -185,6 +190,14 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         self._coalesce_bytes = coalesce_bytes
         self._partitioning = partitioning
         self._logical_schema = logical_schema
+        self._retried_io_errors = (
+            list(retried_io_errors) if retried_io_errors is not None else None
+        )
+        if io_retry_max_attempts is None:
+            from ray.data.context import DEFAULT_IO_RETRY_MAX_ATTEMPTS
+
+            io_retry_max_attempts = DEFAULT_IO_RETRY_MAX_ATTEMPTS
+        self._io_retry_max_attempts = io_retry_max_attempts
         # Coalesce target used instead of ``coalesce_bytes`` (when larger) for a
         # row-group shuffle, so the shuffle unit is a ~chunk-sized run rather
         # than a single, possibly tiny, row group.
@@ -348,6 +361,18 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         coalesce_bytes = self._coalesce_bytes
         if shuffle_row_groups:
             coalesce_bytes = max(coalesce_bytes, self._small_shuffle_chunk_size)
+        read_predicate = combine_predicates(
+            predicate,
+            partition_pruner.predicate if partition_pruner is not None else None,
+        )
+        # A filtered count (no limit, no columns) needs only how many rows
+        # survive, so fully matched row groups are answered from the footer.
+        stub_fully_matched = (
+            read_predicate is not None
+            and limit is None
+            and projected_columns is not None
+            and len(projected_columns) == 0
+        )
         with reader_actor_pool(
             FooterReaderActor,
             num_actors=self._num_actors,
@@ -364,6 +389,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             read_schema=self._read_schema,
             synthesized_columns=self._synthesized_columns,
             sizing_config=self._sizing_config,
+            retried_io_errors=self._retried_io_errors,
+            io_retry_max_attempts=self._io_retry_max_attempts,
+            stub_fully_matched=stub_fully_matched,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:

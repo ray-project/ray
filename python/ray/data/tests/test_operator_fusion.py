@@ -577,13 +577,19 @@ def test_read_map_batches_operator_fusion_with_random_shuffle_operator(
     ],
 )
 def test_random_shuffle_fuses_at_most_one_upstream_map(
-    ray_start_regular_shared_2_cpus, filter_kwargs, map_batches_kwargs
+    ray_start_regular_shared_2_cpus,
+    filter_kwargs,
+    map_batches_kwargs,
+    restore_data_context,
 ):
     from ray.data._internal.util import explain_plan
 
     # Two MapOperators left unfused by map fusion must not both be fused into the
     # shuffle: only one `ctx.upstream_map_transformer` survives, so the outer map
-    # (here, Filter) would be silently dropped.
+    # (here, Filter) would be silently dropped. This seam belongs to the
+    # object-store random shuffle; the disk-based one (the default) is a plain
+    # map fused by the generic rule.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.from_items(list(range(100)), override_num_blocks=10)
     ds = ds.filter(lambda r: r["item"] % 2 == 0, **filter_kwargs)
     ds = ds.map_batches(lambda b: b, **map_batches_kwargs)
@@ -683,6 +689,7 @@ def test_map_not_fused_into_shuffle_reduce_with_downstream_limit(
 ):
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     ds = (
         ray.data.range(100)
@@ -707,6 +714,7 @@ def test_concurrency_capped_map_not_fused_into_shuffle_reduce(
 ):
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     ds = (
         ray.data.range(100)
@@ -728,6 +736,7 @@ def test_non_file_datasink_write_not_fused_into_shuffle_reduce(
 
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     class _NoopDatasink(Datasink):
         def write(self, blocks, ctx):
