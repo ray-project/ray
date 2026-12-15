@@ -397,6 +397,35 @@ def test_exec_submit_and_poll(fake_resolver: FakeResolver) -> None:
         assert exec_call["timeout"] == 5
 
 
+def test_results_over_max_exec_history_bytes_are_evicted_404(
+    fake_resolver: FakeResolver,
+) -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.exec_results = [
+        FakeExecResult(stdout="12345678"),
+        FakeExecResult(stdout="abcdefgh", stderr="ABCDEFGH"),
+    ]
+    fake_resolver.next_runtime = runtime
+    settings = SandboxAPISettings(
+        max_output_bytes=8, max_file_bytes=8, max_exec_history_bytes=16
+    )
+    with _client(fake_resolver, settings) as client:
+        sandbox_id = _create_sandbox(client)["sandbox_id"]
+        _wait_running(client, sandbox_id)
+        urls = []
+        for _ in range(2):
+            exec_id = client.post(
+                f"{BASE}/sandboxes/{sandbox_id}/execs", json={"command": "true"}
+            ).json()["exec_id"]
+            urls.append(f"{BASE}/sandboxes/{sandbox_id}/execs/{exec_id}")
+            client.get(urls[-1], params={"wait_seconds": 10})
+        first, second = [client.get(url) for url in urls]
+        assert first.status_code == 404
+        assert first.json()["error"]["code"] == "exec_not_found"
+        assert second.status_code == 200
+        assert second.json()["stderr"] == "ABCDEFGH"
+
+
 def test_exec_on_unknown_sandbox_404(fake_resolver: FakeResolver) -> None:
     with _client(fake_resolver) as client:
         response = client.post(
@@ -519,6 +548,22 @@ def test_file_put_too_large_413(fake_resolver: FakeResolver) -> None:
         )
         assert response.status_code == 413
         assert response.json()["error"]["code"] == "payload_too_large"
+
+
+def test_file_get_too_large_413(fake_resolver: FakeResolver) -> None:
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/big"] = b"123456789"
+    fake_resolver.next_runtime = runtime
+    settings = SandboxAPISettings(max_file_bytes=8)
+    with _client(fake_resolver, settings) as client:
+        info = _create_sandbox(client)
+        sandbox_id = info["sandbox_id"]
+        _wait_running(client, sandbox_id)
+        response = client.get(
+            f"{BASE}/sandboxes/{sandbox_id}/files", params={"path": "/big"}
+        )
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "file_too_large"
 
 
 def test_file_relative_path_400(fake_resolver: FakeResolver) -> None:
@@ -785,6 +830,24 @@ def test_host_network_and_rootful_need_server_opt_in(
 def test_allowed_network_modes_must_be_known() -> None:
     with pytest.raises(ValueError, match="bridge"):
         SandboxAPISettings(allowed_network_modes=["public", "bridge"])
+
+
+def test_max_exec_history_bytes_must_hold_one_full_result() -> None:
+    with pytest.raises(ValueError, match="greater than 0"):
+        SandboxAPISettings(max_exec_history_bytes=0)
+    with pytest.raises(ValueError, match="max_exec_history_bytes"):
+        SandboxAPISettings(
+            max_output_bytes=8, max_file_bytes=8, max_exec_history_bytes=15
+        )
+    SandboxAPISettings(max_output_bytes=8, max_file_bytes=8, max_exec_history_bytes=16)
+
+
+def test_max_exec_history_bytes_defaults_to_four_full_results() -> None:
+    """Raising a cap alone still validates, and the budget follows it."""
+    gib = 1024**3
+    assert SandboxAPISettings().max_exec_history_bytes == gib
+    assert SandboxAPISettings(max_file_bytes=2 * gib).max_exec_history_bytes == 8 * gib
+    assert SandboxAPISettings(max_output_bytes=gib).max_exec_history_bytes == 8 * gib
 
 
 def test_build_app_requires_a_token_unless_unauthenticated_is_allowed(

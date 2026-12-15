@@ -1198,12 +1198,18 @@ def test_set_network_access_refusals(hosting) -> None:
     assert calls == [0, 0]
 
 
-def test_read_missing_file_is_typed(hosting) -> None:
-    """A missing file surfaces as a NotFound fs error on the exec's stderr."""
+@pytest.mark.parametrize(
+    "path, error_kind", [("/missing", "NotFound"), ("/big", "FileTooLarge")]
+)
+def test_read_failures_are_typed(hosting, path: str, error_kind: str) -> None:
+    """A missing file, or one over max_file_bytes, surfaces as the client
+    SDK's typed fs error on the exec's stderr."""
     port = next(_next_port)
 
     async def scenario() -> Tuple[int, bytes]:
-        fakes = hosting()
+        fakes = hosting(max_file_bytes=4)
+        fakes.next_runtime = FakeSandboxRuntime()
+        fakes.next_runtime.readable_files["/big"] = b"12345"
         async with _Facade(fakes.resolver, port, fakes.settings):
             channel, control, router = _channel(port)
             try:
@@ -1215,7 +1221,7 @@ def test_read_missing_file_is_typed(hosting) -> None:
                         exec_id="ex-miss",
                         command_args=[
                             _FS_TOOLS_PATH,
-                            json.dumps({"ReadFile": {"path": "/missing"}}),
+                            json.dumps({"ReadFile": {"path": path}}),
                         ],
                     )
                 )
@@ -1241,7 +1247,55 @@ def test_read_missing_file_is_typed(hosting) -> None:
 
     code, stderr = asyncio.run(scenario())
     assert code == 1
-    assert json.loads(stderr)["error_kind"] == "NotFound"
+    assert json.loads(stderr)["error_kind"] == error_kind
+
+
+def test_file_reads_count_against_max_exec_history_bytes() -> None:
+    """A read's content counts, and an evicted read answers like one the
+    count cap evicted."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[bytes, Any, bytes]:
+        resolver = FakeResolver()
+        resolver.next_runtime = FakeSandboxRuntime()
+        resolver.next_runtime.readable_files.update({"/a": b"a" * 8, "/b": b"b" * 4})
+        settings = SandboxAPISettings(
+            max_output_bytes=4, max_file_bytes=8, max_exec_history_bytes=8
+        )
+        async with _Facade(resolver, port, settings):
+            channel, control, router = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                await _wait_running(control, sandbox_id)
+
+                async def read(exec_id: str, path: str) -> None:
+                    await router.TaskExecStart(
+                        sr_pb2.TaskExecStartRequest(
+                            task_id=sandbox_id,
+                            exec_id=exec_id,
+                            command_args=[
+                                _FS_TOOLS_PATH,
+                                json.dumps({"ReadFile": {"path": path}}),
+                            ],
+                        )
+                    )
+
+                await read("ex-a", "/a")
+                first = await _read_stdout(router, sandbox_id, "ex-a")
+                await read("ex-b", "/b")
+                with pytest.raises(grpc.aio.AioRpcError) as evicted:
+                    await _read_stdout(router, sandbox_id, "ex-a")
+                second = await _read_stdout(router, sandbox_id, "ex-b")
+                return first, evicted.value.code(), second
+            finally:
+                await channel.close()
+
+    first, evicted, second = asyncio.run(scenario())
+    assert first == b"a" * 8
+    assert evicted == StatusCode.NOT_FOUND
+    assert second == b"b" * 4
 
 
 def test_build_step_images_are_rejected(hosting) -> None:
@@ -1325,6 +1379,17 @@ def test_only_named_creates_are_get_or_create(hosting, host_mode) -> None:
 
     expected = {"actor": [True, False], "node": [True]}[host_mode]
     assert asyncio.run(scenario()) == expected
+
+
+def test_file_too_large_without_error_detail():
+    error = grpc_facade._job_stream(
+        {"kind": "read", "status": "error", "failure_code": "too_large"},
+        want_stdout=False,
+    )
+    assert json.loads(error) == {
+        "error_kind": "FileTooLarge",
+        "message": "file exceeds the size limit",
+    }
 
 
 def test_malformed_image_and_fs_commands_are_invalid(hosting) -> None:

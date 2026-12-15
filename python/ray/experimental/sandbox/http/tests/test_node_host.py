@@ -148,6 +148,26 @@ def _node_resolver(monkeypatch, nodes, **settings):
     return resolver
 
 
+def test_another_replica_can_find_a_host_on_a_memory_only_node(monkeypatch):
+    import ray
+
+    cpu, memory, dead = ("a" * 56, "b" * 56, "c" * 56)
+    resolver = _node_resolver(monkeypatch, [], default_actor_num_cpus=0)
+    monkeypatch.setattr(
+        ray,
+        "nodes",
+        lambda: [
+            {"NodeID": cpu, "Alive": True, "Resources": {"CPU": 1}},
+            {"NodeID": memory, "Alive": True, "Resources": {"memory": 1024}},
+            {"NodeID": dead, "Alive": False, "Resources": {"CPU": 1}},
+        ],
+    )
+    resolver._node_hosts[memory] = ("memory-host", object())
+    assert resolver._cpu_nodes(refresh=True) == (cpu,)
+    assert dead[:10] not in resolver._node_prefixes
+    assert resolver.get(_hosted_sandbox_id(memory)).host_name == "memory-host"
+
+
 def test_unknown_prefix_lookups_list_the_nodes_at_most_once_a_second(monkeypatch):
     """Each lookup of an id whose node the last listing lacks lists the
     nodes again, but listings start at most once a second."""
