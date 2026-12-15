@@ -3044,8 +3044,8 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMoved) {
   rc->RemoveLocalReference(id, nullptr);
 }
 
-/// A node that becomes the primary again, by a move back or by a pin, is no
-/// longer being freed.
+/// A node that becomes the primary again by a pin is no longer being freed. A move to
+/// a node whose copy is being freed is refused, since the free would delete that copy.
 TEST_F(ReferenceCountTest, TestPrimaryIsNotBeingFreed) {
   const NodeID producer = NodeID::FromRandom();
   const NodeID consumer = NodeID::FromRandom();
@@ -3066,10 +3066,10 @@ TEST_F(ReferenceCountTest, TestPrimaryIsNotBeingFreed) {
   };
 
   const ObjectID moved_back = add_moved_object();
-  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(moved_back, producer), consumer);
-  EXPECT_EQ(PinnedAt(*rc, moved_back), producer);
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(moved_back, producer), std::nullopt);
+  EXPECT_EQ(PinnedAt(*rc, moved_back), consumer);
   EXPECT_EQ(*rc->GetObjectLocationsForRecovery(moved_back),
-            absl::flat_hash_set<NodeID>{producer});
+            absl::flat_hash_set<NodeID>{consumer});
 
   const ObjectID pinned_back = add_moved_object();
   rc->UpdateObjectPinnedAtRaylet(pinned_back, producer);
@@ -3143,6 +3143,81 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMovedToDeadNode) {
   EXPECT_EQ(*dead_consumer_rc.GetObjectLocationsForRecovery(id),
             absl::flat_hash_set<NodeID>{producer});
   dead_consumer_rc.RemoveLocalReference(id, nullptr);
+}
+
+/// A retry of a streaming generator reports a moved object again from the
+/// producer's node. That copy is extra while the primary is on another node.
+TEST_F(ReferenceCountTest, TestMarkExtraCopyOfMovedObject) {
+  const NodeID producer = NodeID::FromRandom();
+  const NodeID consumer = NodeID::FromRandom();
+  auto add_object = [&](MoveState move_state) {
+    const ObjectID id = ObjectID::FromRandom();
+    rc->AddOwnedObject(id,
+                       {},
+                       rpc::Address(),
+                       "",
+                       0,
+                       LineageReconstructionEligibility::ELIGIBLE,
+                       /*add_local_ref=*/true,
+                       std::optional<NodeID>(producer),
+                       /*tensor_transport=*/std::nullopt,
+                       move_state);
+    rc->AddObjectLocation(id, producer);
+    return id;
+  };
+  auto add_moved_object = [&]() {
+    const ObjectID id = add_object(MoveState::MOVABLE);
+    EXPECT_TRUE(rc->TryCommitMoves({id}).ok());
+    rc->AddObjectLocation(id, consumer);
+    EXPECT_EQ(rc->UpdateObjectPrimaryMoved(id, consumer), producer);
+    // The producer's node deletes the moved copy.
+    rc->RemoveObjectLocation(id, producer);
+    return id;
+  };
+
+  // The retry's copy on the producer's node is extra, and recovery skips it.
+  const ObjectID moved = add_moved_object();
+  rc->AddObjectLocation(moved, producer);
+  EXPECT_TRUE(rc->MarkExtraCopyOfMovedObject(moved, producer));
+  EXPECT_EQ(PinnedAt(*rc, moved), consumer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(moved),
+            absl::flat_hash_set<NodeID>{consumer});
+
+  // A copy on the primary's own node is the primary.
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved, consumer));
+  EXPECT_EQ(PinnedAt(*rc, moved), consumer);
+
+  // A retry on the consumer's node reports the copy before the move does. That copy is
+  // freed, so the move is refused and the producer's copy stays the primary.
+  const ObjectID retried_on_consumer = add_object(MoveState::MOVABLE);
+  EXPECT_TRUE(rc->TryCommitMoves({retried_on_consumer}).ok());
+  rc->AddObjectLocation(retried_on_consumer, consumer);
+  EXPECT_TRUE(rc->MarkExtraCopyOfMovedObject(retried_on_consumer, consumer));
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(retried_on_consumer, consumer), std::nullopt);
+  EXPECT_EQ(PinnedAt(*rc, retried_on_consumer), producer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(retried_on_consumer),
+            absl::flat_hash_set<NodeID>{producer});
+  // Once the consumer's node reports its copy removed, a later move there is recorded.
+  rc->RemoveObjectLocation(retried_on_consumer, consumer);
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(retried_on_consumer, consumer), producer);
+  EXPECT_EQ(PinnedAt(*rc, retried_on_consumer), consumer);
+
+  // Without a primary, the reported copy becomes the primary.
+  const ObjectID moved_then_lost = add_moved_object();
+  rc->ResetObjectsOnRemovedNode(consumer);
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved_then_lost, producer));
+
+  // A copy of an object that was not moved is never extra.
+  const ObjectID movable = add_object(MoveState::MOVABLE);
+  const ObjectID not_movable = add_object(MoveState::NOT_MOVABLE);
+  const NodeID other = NodeID::FromRandom();
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(movable, other));
+  EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(not_movable, other));
+
+  for (const ObjectID &id :
+       {moved, retried_on_consumer, moved_then_lost, movable, not_movable}) {
+    rc->RemoveLocalReference(id, nullptr);
+  }
 }
 
 /// The copy being freed becomes usable for recovery again when its node dies
@@ -3589,6 +3664,51 @@ TEST_F(ReferenceCountTest, TestOwnDynamicStreamingTaskReturnRef) {
   rc->OwnDynamicStreamingTaskReturnRef(object_id_2, generator_id);
   ASSERT_FALSE(rc->GetOwner(object_id_2, &added_address));
   ASSERT_FALSE(rc->HasReference(object_id_2));
+}
+
+TEST_F(ReferenceCountTest, TestStreamingReturnsInheritYieldsConsumeOnce) {
+  rpc::Address address;
+  address.set_ip_address("1234");
+  auto add_generator = [&](bool yields_consume_once) {
+    ObjectID generator_id = ObjectID::FromRandom();
+    rc->AddOwnedObject(generator_id,
+                       {},
+                       address,
+                       "",
+                       0,
+                       LineageReconstructionEligibility::ELIGIBLE,
+                       /*add_local_ref=*/true,
+                       /*pinned_at_node_id=*/std::nullopt,
+                       /*tensor_transport=*/std::nullopt,
+                       MoveState::NOT_MOVABLE,
+                       yields_consume_once);
+    return generator_id;
+  };
+  ObjectID consume_once_generator = add_generator(/*yields_consume_once=*/true);
+  ObjectID plain_generator = add_generator(/*yields_consume_once=*/false);
+
+  // The generator object itself stays NOT_MOVABLE.
+  ASSERT_EQ(rc->GetMoveState(consume_once_generator), MoveState::NOT_MOVABLE);
+
+  ObjectID yielded = ObjectID::FromRandom();
+  ObjectID plain_yielded = ObjectID::FromRandom();
+  rc->OwnDynamicStreamingTaskReturnRef(yielded, consume_once_generator);
+  rc->OwnDynamicStreamingTaskReturnRef(plain_yielded, plain_generator);
+  ASSERT_EQ(rc->GetMoveState(yielded), MoveState::MOVABLE);
+  ASSERT_EQ(rc->GetMoveState(plain_yielded), MoveState::NOT_MOVABLE);
+
+  // A later call for an existing object, e.g. the item report after a peek, does not
+  // reset a moved object.
+  ASSERT_TRUE(rc->TryCommitMoves({yielded}).ok());
+  rc->OwnDynamicStreamingTaskReturnRef(yielded, consume_once_generator);
+  ASSERT_EQ(rc->GetMoveState(yielded), MoveState::MOVED);
+
+  std::vector<ObjectID> out;
+  for (const ObjectID &id :
+       {yielded, plain_yielded, consume_once_generator, plain_generator}) {
+    rc->RemoveLocalReference(id, &out);
+  }
+  ASSERT_EQ(rc->NumObjectIDsInScope(), 0);
 }
 
 TEST_F(ReferenceCountTest, TestOwnedObjectCounters) {

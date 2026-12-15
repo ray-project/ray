@@ -69,6 +69,11 @@ class EliminateAggregateShuffle(Rule):
     Runs before FuseOperators, which drops the partitioning. Each task of the
     new aggregation needs whole partitions; EnsureLocalAggregateReadsWholePartitions
     checks that after fusion, or puts the shuffle back.
+
+    A restored shuffle is one this rule removed and
+    EnsureLocalAggregateReadsWholePartitions put back. FuseOperators can then
+    merge the op before the group-by into its first op, or the op after into
+    its reduce. Replacing it would drop those ops, so the rule keeps it.
     """
 
     @classmethod
@@ -108,16 +113,18 @@ class EliminateAggregateShuffle(Rule):
             and isinstance(aggregate, Aggregate)
         ):
             return None
-        # Replacing it would drop the fused map. Only a shuffle restored in an
-        # earlier optimizer pass has one.
+        # The op after the group-by was merged in: a restored shuffle.
         if reduce_op._fused_output_map_transformer is not None:
             return None
         shuffle_ops = _shuffle_ops_before(reduce_op)
         if shuffle_ops is None:
             return None
         map_op = shuffle_ops[-1]
-        # Replacing it would drop the maps fused into the disk shuffle's writer.
-        # Only a shuffle restored in an earlier optimizer pass has them.
+
+        # The op before the group-by was merged in: a restored shuffle. E.g. in
+        # join(on="id").with_column("a", ...).groupby("id").sum("a"), if the
+        # with_column can't fuse into the join's reduce (different remote args),
+        # it ends up merged into this op, and replacing the shuffle would drop it.
         if len(map_op._logical_operators) > 1:
             return None
         (source,) = map_op.input_dependencies

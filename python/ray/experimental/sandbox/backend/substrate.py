@@ -965,6 +965,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     """
 
     checkpoint_format = "substrate"
+    caches_images_on_node = False
 
     def __init__(
         self,
