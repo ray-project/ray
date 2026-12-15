@@ -61,6 +61,10 @@ def _hosted_sandbox_id(node_id: str) -> str:
     )
 
 
+class _NoRoomError(Exception):
+    """No node could take a hosted sandbox before its create's deadline."""
+
+
 class _HostedCall:
     """A call on a sandbox's host that follows the host across a restart.
 
@@ -406,7 +410,7 @@ class RayActorHandleResolver:
         """A node for a sandbox that reserves nothing: round robin over CPU nodes."""
         nodes = self._cpu_nodes()
         if not nodes:
-            raise RuntimeError("no alive node with CPUs to host a sandbox")
+            raise _NoRoomError("no alive node with CPUs to host a sandbox")
         return nodes[next(self._spread) % len(nodes)]
 
     def _nodes_for_prefix(self, prefix: str) -> Tuple[str, ...]:
@@ -438,7 +442,8 @@ class RayActorHandleResolver:
         """``create`` for event-loop callers.
 
         With ``host_mode="node"``, a fresh sandbox waits for its reservation
-        and registration under one ``scheduling_grace_seconds`` deadline.
+        and registration under one ``scheduling_grace_seconds`` deadline,
+        and ``name`` is not used: a hosted sandbox's id names its node.
 
         Args:
             name: The sandbox id, used as the actor name.
@@ -449,15 +454,21 @@ class RayActorHandleResolver:
         Returns:
             The actor handle, or for a hosted sandbox a handle with the same
             methods.
+
+        Raises:
+            _NoRoomError: No node had room for a hosted sandbox in time.
         """
         if self._settings.host_mode != "node" or get_if_exists:
             return await asyncio.to_thread(
                 self.create, name, actor_options, ctor_kwargs, get_if_exists
             )
-        return await asyncio.wait_for(
-            self._place(_reservation_bundle(actor_options), ctor_kwargs),
-            timeout=self._settings.scheduling_grace_seconds,
-        )
+        try:
+            return await asyncio.wait_for(
+                self._place(_reservation_bundle(actor_options), ctor_kwargs),
+                timeout=self._settings.scheduling_grace_seconds,
+            )
+        except asyncio.TimeoutError:
+            raise _NoRoomError("no node had room for the sandbox in time") from None
 
     async def _select_node(self, bundle: Dict[str, float]) -> str:
         """Probe with a short Ray task so autoscaling sees the demand.
@@ -493,9 +504,9 @@ class RayActorHandleResolver:
         """Reserve the sandbox's resources on a node and add it to its host.
 
         The probe's node is not a reservation: Ray may put the reservation on
-        another node, which then had room too. That, or a host that has
-        died, starts over with a new probe, until ``acreate``'s deadline
-        cancels this.
+        another node, which then had room too. That, a host that has died,
+        or one Ray cannot schedule because its node has died, starts over
+        with a new probe, until ``acreate``'s deadline cancels this.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.scheduling_grace_seconds
@@ -513,12 +524,14 @@ class RayActorHandleResolver:
                         host_name, host, name, ticket, ctor_kwargs
                     )
             except Exception as exc:
-                if not _is_actor_gone(exc) or _is_actor_unavailable(exc):
+                if _is_actor_unavailable(exc) or not (
+                    _is_actor_gone(exc) or _is_unschedulable(exc)
+                ):
                     raise
                 self._drop_node_host(node_id, host)
                 continue
             if reply["error_code"] != "misplaced":
-                raise asyncio.TimeoutError
+                raise _NoRoomError(reply["message"])
 
     async def _activate(
         self,
@@ -529,7 +542,7 @@ class RayActorHandleResolver:
         ctor_kwargs: Dict[str, Any],
     ) -> HostedSandboxHandle:
         try:
-            await host.add.remote(
+            reply = await host.add.remote(
                 name, ctor_kwargs["spec"], ctor_kwargs["settings"], ticket
             )
         except BaseException:
@@ -540,6 +553,10 @@ class RayActorHandleResolver:
             except Exception:
                 logger.warning("Could not cancel sandbox %s", name, exc_info=True)
             raise
+        if not reply.get("ok"):
+            # The host released the reservation: this replica took longer
+            # than the host's claim timeout to confirm it.
+            raise _NoRoomError(reply["message"])
         handle = HostedSandboxHandle(host, host_name, name, self)
         self._cache(name, handle)
         return handle

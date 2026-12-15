@@ -233,14 +233,29 @@ class SandboxNodeHost:
         settings: HostSettings,
         ticket: str,
     ) -> Dict[str, Any]:
-        """Register a sandbox and start booting it. Idempotent."""
+        """Register a sandbox and start booting it. Idempotent.
+
+        Args:
+            sandbox_id: The id the sandbox was reserved under.
+            spec: The sandbox's spec, as for ``SandboxHost``.
+            settings: The sandbox's host settings, as for ``SandboxHost``.
+            ticket: The reservation's ticket, from ``reserve``.
+
+        Returns:
+            ``{"ok": True}``, or the error ``"reservation_expired"`` when the
+            reservation under ``ticket`` was not confirmed in time or was
+            aborted.
+        """
+        self._use_executor()
         if not self._has_ticket(sandbox_id, ticket):
-            raise asyncio.TimeoutError("sandbox reservation expired")
+            return {
+                "error_code": "reservation_expired",
+                "message": "the sandbox's reservation expired",
+            }
         if sandbox_id in self._sandboxes:
             return {"ok": True}
         self._pending.pop(sandbox_id).cancel()
         try:
-            self._use_executor()
             self._sandboxes[sandbox_id] = self._host_class(
                 sandbox_id,
                 spec,

@@ -12,6 +12,7 @@ from ray.experimental.sandbox.http.resolver import (
     NODE_HOST_PREFIX,
     RayActorHandleResolver,
     _hosted_sandbox_id,
+    _NoRoomError,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 
@@ -306,8 +307,8 @@ def test_unclaimed_reservation_expires_and_rejects_late_add(monkeypatch):
         with pytest.raises(ValueError, match="different reservation"):
             await host.reserve("sb", "b", {"CPU": 1}, 1)
         await asyncio.wait_for(released.wait(), timeout=2)
-        with pytest.raises(asyncio.TimeoutError):
-            await host.add("sb", {}, {}, "a")
+        late = await host.add("sb", {}, {}, "a")
+        assert late["error_code"] == "reservation_expired"
         assert not host._sandboxes and not host._reservations and not host._tickets
 
     asyncio.run(scenario())
@@ -406,6 +407,43 @@ def test_a_reservation_placed_on_another_node_probes_again(monkeypatch):
     assert handle.sandbox_id.startswith(f"sb-{nodes[1][:10]}")
 
 
+def test_a_host_ray_cannot_schedule_is_dropped_and_another_node_probed(monkeypatch):
+    """A host pinned to a node that has died can never be scheduled. The
+    create forgets it and probes again, which finds a live node."""
+    from ray.exceptions import ActorUnschedulableError
+
+    nodes = ["a" * 56, "b" * 56]
+    resolver = _node_resolver(monkeypatch, nodes)
+    probed = iter(nodes)
+
+    async def select_node(bundle):
+        return next(probed)
+
+    async def unschedulable(*args):
+        raise ActorUnschedulableError("its node has died")
+
+    async def ok(*args):
+        return {"ok": True}
+
+    hosts = {
+        nodes[0]: SimpleNamespace(reserve=SimpleNamespace(remote=unschedulable)),
+        nodes[1]: SimpleNamespace(
+            reserve=SimpleNamespace(remote=ok), add=SimpleNamespace(remote=ok)
+        ),
+    }
+    resolver._node_host_actor_class = SimpleNamespace(
+        options=lambda **options: SimpleNamespace(
+            remote=lambda host_class: hosts[options["scheduling_strategy"].node_id]
+        )
+    )
+    monkeypatch.setattr(resolver, "_select_node", select_node)
+    handle = asyncio.run(
+        resolver.acreate("sb", {"num_cpus": 1}, {"spec": {}, "settings": {}}, False)
+    )
+    assert handle.host is hosts[nodes[1]]
+    assert list(resolver._node_hosts) == [nodes[1]]
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
     async def scenario():
@@ -433,12 +471,12 @@ def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
             abort=SimpleNamespace(remote=lambda *a: asyncio.create_task(abort(*a))),
         )
         monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(_NoRoomError):
             await resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
         assert started.is_set()
         await asyncio.wait_for(aborted.wait(), timeout=2)
-        with pytest.raises(asyncio.TimeoutError):
-            await host.add(*args)
+        late = await host.add(*args)
+        assert late["error_code"] == "reservation_expired"
         assert not host._sandboxes and not host._tickets and not resolver._handles
 
     asyncio.run(scenario())

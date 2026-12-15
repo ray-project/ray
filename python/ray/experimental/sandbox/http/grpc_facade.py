@@ -77,6 +77,7 @@ from ray.experimental.sandbox.http.resolver import (
     _is_actor_gone,
     _is_actor_unavailable,
     _is_unschedulable,
+    _NoRoomError,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -708,18 +709,21 @@ class _ControlServicer(ModalClientServicer):
             "settings": host_settings,
         }
         try:
-            handle = await state.resolver.acreate(
-                sandbox_id,
-                actor_options,
-                ctor_kwargs,
-                # Named sandboxes are get-or-create so retries converge; a
-                # fresh random id needs no lookup.
-                get_if_exists=bool(definition.name),
+            # A node host's failure maps as any SandboxHost call's does.
+            handle = await _unbounded(
+                state.resolver.acreate(
+                    sandbox_id,
+                    actor_options,
+                    ctor_kwargs,
+                    # Named sandboxes are get-or-create so retries converge; a
+                    # fresh random id needs no lookup.
+                    get_if_exists=bool(definition.name),
+                )
             )
-        except asyncio.TimeoutError:
-            # UNAVAILABLE, which clients retry: each try reserves the
-            # sandbox's resources again, so a cluster that is adding
-            # nodes keeps seeing the demand until one has room.
+        except _NoRoomError:
+            # UNAVAILABLE, which the client SDK retries a few times: each try
+            # reserves the sandbox's resources again, so a cluster that is
+            # adding nodes keeps seeing the demand (see host_mode).
             raise _RpcError(
                 StatusCode.UNAVAILABLE,
                 "no node has room for the sandbox's resources yet",

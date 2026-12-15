@@ -20,6 +20,7 @@ import pytest
 from google.protobuf import empty_pb2
 from grpc import StatusCode
 
+from ray.exceptions import ActorDiedError, ActorUnavailableError, GetTimeoutError
 from ray.experimental.sandbox.http import grpc_facade, node_host
 from ray.experimental.sandbox.http._proto import (
     sandbox_control_pb2 as api_pb2,
@@ -35,6 +36,7 @@ from ray.experimental.sandbox.http.grpc_facade import (
     _FS_TOOLS_PATH,
     RaySandboxFacade,
 )
+from ray.experimental.sandbox.http.resolver import _NoRoomError
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.experimental.sandbox.http.tests.conftest import (
     FakeExecResult,
@@ -395,18 +397,29 @@ class _VacantNodeHostHandle:
         return _Method()
 
 
-def test_a_create_that_finds_no_room_answers_unavailable() -> None:
-    """A create that waited for a node with room and found none answers
-    UNAVAILABLE, which the client SDK retries, so a cluster that is adding
-    nodes keeps seeing the demand."""
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        # A create that waited for a node with room and found none: the
+        # client SDK retries, so a cluster that is adding nodes keeps seeing
+        # the demand.
+        (_NoRoomError("full"), StatusCode.UNAVAILABLE),
+        # A node host's failures, as for any call on a sandbox's host.
+        (ActorUnavailableError("restarting", None), StatusCode.UNAVAILABLE),
+        (ActorDiedError(), StatusCode.NOT_FOUND),
+        # Anything else is unexpected, as a sandbox actor's create failing is.
+        (GetTimeoutError("the GCS is slow"), StatusCode.UNKNOWN),
+    ],
+)
+def test_create_failures_map_to_statuses(error: Exception, code: Any) -> None:
     port = next(_next_port)
 
-    class _FullResolver(FakeResolver):
+    class _FailingResolver(FakeResolver):
         async def acreate(self, *args: Any, **kwargs: Any) -> Any:
-            raise asyncio.TimeoutError()
+            raise error
 
     async def scenario() -> Any:
-        async with _Facade(_FullResolver(), port):
+        async with _Facade(_FailingResolver(), port):
             channel, control, _ = _channel(port)
             try:
                 with pytest.raises(grpc.aio.AioRpcError) as failed:
@@ -415,7 +428,7 @@ def test_a_create_that_finds_no_room_answers_unavailable() -> None:
             finally:
                 await channel.close()
 
-    assert asyncio.run(scenario()) == StatusCode.UNAVAILABLE
+    assert asyncio.run(scenario()) == code
 
 
 def test_a_sandbox_its_node_host_lacks_is_not_found() -> None:
