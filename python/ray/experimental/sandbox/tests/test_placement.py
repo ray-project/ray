@@ -6,6 +6,7 @@ import ray
 import ray.experimental.sandbox as sandbox_module
 from ray.cluster_utils import Cluster
 from ray.experimental.sandbox import placement
+from ray.experimental.sandbox.backend import registry
 from ray.experimental.sandbox.placement import image_scheduling_strategy
 
 
@@ -24,6 +25,7 @@ def fake_nodes(monkeypatch):
     monkeypatch.setattr(placement, "_nodes_cluster", None)
     monkeypatch.setattr(placement, "_nodes_fetched_at", float("-inf"))
     monkeypatch.setattr(placement, "_NODES_TTL_SECONDS", 0)
+    monkeypatch.delenv(registry.RAY_SANDBOX_BACKEND_ENV, raising=False)
     return nodes
 
 
@@ -82,6 +84,27 @@ def test_no_preference_without_ray_for_archives_or_in_placement_groups(
     assert image_scheduling_strategy("busybox:latest") is None
     monkeypatch.setattr(placement.ray, "is_initialized", lambda: False)
     assert image_scheduling_strategy("busybox:latest") is None
+
+
+class _RemoteBackend:
+    caches_images_on_node = False
+
+
+def test_no_preference_for_a_backend_without_a_node_image_cache(
+    fake_nodes, monkeypatch
+):
+    """A backend that runs sandboxes off the Ray node, such as Substrate,
+    keeps no image cache there for one image's sandboxes to share."""
+    fake_nodes.append(_node("aa" * 28, CPU=8.0))
+    for backend in ("substrate", f"{__name__}:_RemoteBackend"):
+        monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, backend)
+        assert image_scheduling_strategy("busybox:latest") is None
+    # A backend that this process can't load keeps the preference, and the
+    # sandbox's own runtime reports it.
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "no_such_module:Backend")
+    assert image_scheduling_strategy("busybox:latest").node_id == "aa" * 28
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "gvisor")
+    assert image_scheduling_strategy("busybox:latest").node_id == "aa" * 28
 
 
 def test_a_failed_node_listing_keeps_the_last_one(fake_nodes, monkeypatch):

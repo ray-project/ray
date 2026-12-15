@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import ray
 from ray.experimental.sandbox._internal.image_utils import parse_image_ref
+from ray.experimental.sandbox.backend.registry import resolve_backend_factory
 from ray.util.annotations import PublicAPI
 from ray.util.placement_group import get_current_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -45,6 +46,22 @@ def _alive_nodes() -> List[Dict[str, Any]]:
                 logger.warning("Couldn't list the cluster's nodes: %s", err)
             _nodes_fetched_at = time.monotonic()
         return _nodes
+
+
+def _backend_caches_images() -> bool:
+    """Whether the backend that ``RAY_SANDBOX_BACKEND`` selects here caches
+    images on the node.
+
+    The sandboxes' own runtimes read the same variable, which the workers
+    usually share with this process.
+    """
+    try:
+        backend = resolve_backend_factory()
+    except Exception:
+        # A backend this process can't load says nothing about the workers',
+        # and their runtimes report a bad name themselves.
+        return True
+    return getattr(backend, "caches_images_on_node", True)
 
 
 def _is_local_archive(image: str) -> bool:
@@ -103,13 +120,16 @@ def image_scheduling_strategy(
     Returns:
         A soft node affinity. None when Ray isn't initialized, when ``image`` is
         a local archive, which is on one node's filesystem only, when no live
-        node fits the actor, or when the caller runs in a placement group,
-        whose child actors a strategy would take out of it.
+        node fits the actor, when the caller runs in a placement group,
+        whose child actors a strategy would take out of it, or when this
+        process's ``RAY_SANDBOX_BACKEND`` selects a backend that keeps no
+        image cache on the node, such as ``substrate``.
     """
     if (
         not ray.is_initialized()
         or _is_local_archive(image)
         or get_current_placement_group() is not None
+        or not _backend_caches_images()
     ):
         return None
     demand = {
