@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 from unittest.mock import Mock
@@ -53,6 +54,26 @@ def test_worker_log_offsets_after_file_removal(tmp_path, missing_stream):
         task_id, 2, str(stdout), str(stderr), *offsets
     )
     worker.core_worker.record_task_log_end.assert_called_once_with(task_id, 2, *offsets)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Requires unlinking an open log file"
+)
+def test_missing_worker_log_preserves_task_outcome(shutdown_only, monkeypatch):
+    monkeypatch.setenv("RAY_ROTATION_MAX_BYTES", "0")
+    monkeypatch.delenv("RAY_LOG_TO_STDERR", raising=False)
+    ray.init(num_cpus=1)
+
+    @ray.remote(max_calls=1, max_retries=0)
+    def remove_log(fail):
+        os.remove(ray._private.worker.global_worker.get_out_file_path())
+        if fail:
+            raise ValueError("original task error")
+        return 42
+
+    assert ray.get(remove_log.remote(False)) == 42
+    with pytest.raises(ValueError, match="original task error"):
+        ray.get(remove_log.remote(True))
 
 
 def test_worker_paused(shutdown_only):

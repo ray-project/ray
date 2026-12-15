@@ -758,7 +758,12 @@ class Worker:
         """Skip the offset pair if a log disappears rather than report a false zero."""
         try:
             return self.get_current_out_offset(), self.get_current_err_offset()
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if log_once("missing_task_log_file"):
+                logger.warning(
+                    "Skipping task log offset recording because %s is missing.",
+                    exc.filename,
+                )
             return None
 
     def get_current_out_offset(self) -> int:
