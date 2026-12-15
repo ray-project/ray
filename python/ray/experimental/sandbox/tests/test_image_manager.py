@@ -125,6 +125,47 @@ def test_a_pull_that_takes_the_cache_over_its_size_cap_evicts_at_once(
     assert not os.path.exists(first)
 
 
+def test_pull_enforces_the_free_space_floor_without_a_size_cap(tmp_path, monkeypatch):
+    from ray.experimental.sandbox._internal import image_utils
+
+    images = tmp_path / "images"
+    mgr = ImageManager(images_dir=str(images))
+    first = mgr.pull_image(str(_hello_tar(tmp_path, "first.tar")))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", "0")
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "1000")
+
+    def free_bytes(_):
+        # Only the second image takes free space below the floor.
+        return 500 if len(list(images.glob("*/.extracted"))) > 1 else 2000
+
+    monkeypatch.setattr(image_utils, "_free_bytes", free_bytes)
+    second = mgr.pull_image(str(_hello_tar(tmp_path, "second.tar")))
+    assert os.path.isdir(second)
+    assert not os.path.exists(first)
+
+
+def test_repull_reclaims_the_old_copy_before_checking_free_space(tmp_path, monkeypatch):
+    from ray.experimental.sandbox._internal import image_utils
+
+    images = tmp_path / "images"
+    mgr = ImageManager(images_dir=str(images))
+    first = mgr.pull_image(str(_hello_tar(tmp_path, "first.tar")))
+    tar = _hello_tar(tmp_path, "second.tar")
+    second = mgr.pull_image(str(tar))
+    os.utime(os.path.join(second, ".extracted"), (0, 0))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", str(1 << 40))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "1000")
+    monkeypatch.setattr(
+        image_utils,
+        "_free_bytes",
+        lambda _: 500 if list(images.glob(".deleting.*")) else 2000,
+    )
+    assert mgr.pull_image(str(tar), instance_id="sb-1") == second
+    assert os.path.isdir(first)
+    assert not list(images.glob(".deleting.*"))
+    assert os.listdir(os.path.join(second, ".users")) == ["sb-1"]
+
+
 def test_a_cache_hit_leaves_a_deletion_in_progress_to_its_owner(tmp_path):
     """A deletion holds a lock on the directory it deletes. A cache hit
     finishes the deletions that killed workers left, but not one that
@@ -168,20 +209,16 @@ def test_a_cache_hit_leaves_an_image_just_moved_aside_to_its_owner(
         return [n for n in os.listdir(images_dir) if n.startswith(".deleting.")]
 
     seen = []
+    delete = image_utils._delete_renamed
 
-    def hit_another_image(*args, **kwargs):
-        # In place of the pull's two eviction scans: one before the pull, one
-        # after the old image moved aside.
+    def hit_another_image(renamed, lock_fd):
         mgr.pull_image(str(other_tar))
         seen.append(len(moved_aside()))
+        delete(renamed, lock_fd)
 
-    monkeypatch.setattr(image_utils, "image_cache_max_bytes", lambda _: 1 << 40)
-    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "0")
-    monkeypatch.setattr(
-        image_utils, "evict_least_recently_used_images", hit_another_image
-    )
+    monkeypatch.setattr(image_utils, "_delete_renamed", hit_another_image)
     mgr.pull_image(str(local_tar))
-    assert seen == [0, 1]
+    assert seen == [1]
     # The pull deleted the old image itself, after it released the lock.
     assert moved_aside() == []
 

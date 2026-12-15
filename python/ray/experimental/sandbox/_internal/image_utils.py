@@ -1666,14 +1666,8 @@ def pull_and_extract_container_image(
             for user in users:
                 _mark_image_in_use(target_dir, user)
 
-            if max_cache > 0:
-                # Again, now that the new image counts. The scan before the
-                # pull couldn't see it, and cache hits don't check the size
-                # cap, so the cache would stay over it until the next pull.
-                evict_least_recently_used_images(
-                    images_dir, max_cache, keep=safe_name, min_free_bytes=min_free
-                )
-            return _finish()
+            # Register the caller before releasing the image lock.
+            result = _finish()
         finally:
             try:
                 fcntl.flock(f_lock, fcntl.LOCK_UN)
@@ -1683,6 +1677,17 @@ def pull_and_extract_container_image(
             # other pulls of this image don't wait for it.
             if moved_aside is not None:
                 _delete_renamed(*moved_aside)
+
+    # Count the new image only after deleting its predecessor. Until then
+    # statvfs includes both copies, which can cause unnecessary eviction.
+    if max_cache > 0 or _short_of_free_space(images_dir):
+        evict_least_recently_used_images(
+            images_dir,
+            max_cache if max_cache > 0 else None,
+            keep=safe_name,
+            min_free_bytes=min_free,
+        )
+    return result
 
 
 def _download_blobs(
