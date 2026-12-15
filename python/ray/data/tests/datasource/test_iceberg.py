@@ -4914,9 +4914,10 @@ class TestIcebergDatasourceV2:
         ),
         ranges=st.none()
         | st.lists(
-            st.lists(st.integers(-1, _ORDERED_ROWS + 1), min_size=2, max_size=2).map(
-                sorted
-            ),
+            # Wide enough that a range often misses the file's rows.
+            st.lists(
+                st.integers(-200, _ORDERED_ROWS + 200), min_size=2, max_size=2
+            ).map(sorted),
             min_size=1,
             max_size=3,
         ),
@@ -4924,16 +4925,20 @@ class TestIcebergDatasourceV2:
     def test_reader_drops_exactly_the_deleted_rows(
         self, ordered_rows_table, deleted, ranges
     ):
-        """The reader returns the rows no delete file names that pass the filter.
+        """The reader returns the rows no delete file names that pass the filter,
+        and reads the delete files only if a row group may pass it.
 
-        Each inner list of ``deleted`` is one position delete file; an empty
-        one leaves the file to PyIceberg's own path. The filter keeps ``x`` in
-        any of ``ranges`` (``[low, high)``), so it keeps no row group, all of
-        them, or any in between.
+        Each inner list of ``deleted`` is one position delete file, possibly
+        empty. The filter keeps ``x`` in any of ``ranges`` (``[low, high)``),
+        so it keeps no row group, all of them, or any in between.
         """
         import tempfile
         from pathlib import Path
+        from unittest import mock
 
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_delete_files,
+        )
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
             IcebergFileReader,
         )
@@ -4960,7 +4965,16 @@ class TestIcebergDatasourceV2:
             projected_schema=table.schema(),
             row_filter=row_filter,
         )
-        with tempfile.TemporaryDirectory() as directory:
+        decoded = []
+        decode = iceberg_delete_files.decode_delete_file
+
+        def recording_decode(**kwargs):
+            decoded.append(kwargs["delete_file"].file_path)
+            return decode(**kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            iceberg_delete_files, "decode_delete_file", recording_decode
+        ):
             delete_files = {
                 self._position_delete_file(
                     path=Path(directory) / f"{i}.parquet",
@@ -4975,6 +4989,14 @@ class TestIcebergDatasourceV2:
                 x for block in reader.read(manifest) for x in block["x"].to_pylist()
             ]
 
+        # Row group g holds x in [100g, 100g + 99]; its statistics rule a
+        # range out only if the range ends before 100g or starts after 100g + 99.
+        may_match = ranges is None or any(
+            high > 100 * g and low <= 100 * g + 99
+            for low, high in ranges
+            for g in range(_ORDERED_ROWS // 100)
+        )
+        assert len(decoded) == (len(deleted) if may_match else 0)
         removed = set().union(*deleted)
         assert rows == [
             x

@@ -21,7 +21,8 @@ deleted positions are sorted once (``_SortedPositions``), so each batch finds
 its own by binary search instead of PyIceberg's per-batch set.
 A filtered read of a Parquet file with position deletes reads only the row
 groups whose statistics may match (``_filtered_batches_with_deletes``), which
-PyIceberg skips only for files without deletes.
+PyIceberg skips only for files without deletes, and reads none of the file's
+deletes when no row group may match.
 ``IcebergConfig.read_file_tasks_sequentially = False`` passes the whole unit
 to ``ArrowScan`` in one call instead, as V1 does: files read in parallel, but
 every file's batches are held.
@@ -38,8 +39,19 @@ nulls: each becomes three stand-in rows, as Parquet's row groups do (see
 
 from __future__ import annotations
 
+import functools
 import threading
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -207,13 +219,15 @@ class IcebergFileReader(Reader[FileManifest]):
             if remaining is not None and remaining <= 0:
                 return
             task = tasks[index]
-            positions = deletes.positions(index=index)
             scan = self._scan(limit=remaining)
-            if positions and _prunes_row_groups(scan=scan, task=task):
+            if task.delete_files and _prunes_row_groups(scan=scan, task=task):
                 batches = _filtered_batches_with_deletes(
-                    scan=scan, task=task, positions=_SortedPositions(positions)
+                    scan=scan,
+                    task=task,
+                    positions=functools.partial(deletes.positions, index=index),
                 )
             else:
+                positions = deletes.positions(index=index)
                 if positions:
                     _install_sorted_dropper()
                     positions = _SortedPositions(positions)
@@ -238,7 +252,9 @@ class _SortedPositions(list):
 
     def __init__(self, positions: List[pa.ChunkedArray]):
         super().__init__(positions)
-        self.sorted = np.unique(np.concatenate([p.to_numpy() for p in positions]))
+        self.sorted = np.unique(
+            np.concatenate([np.empty(0, np.int64)] + [p.to_numpy() for p in positions])
+        )
 
     def kept(self, start_index: int, end_index: int) -> pa.Array:
         """The indices in ``[0, end_index - start_index)`` whose file
@@ -297,7 +313,9 @@ def _prunes_row_groups(scan: "ArrowScan", task: "FileScanTask") -> bool:
 
 
 def _filtered_batches_with_deletes(
-    scan: "ArrowScan", task: "FileScanTask", positions: _SortedPositions
+    scan: "ArrowScan",
+    task: "FileScanTask",
+    positions: Callable[[], List[pa.ChunkedArray]],
 ) -> Iterator[pa.RecordBatch]:
     """PyIceberg's ``_task_to_record_batches`` for a filtered read of a Parquet
     file with position deletes, reading only the row groups whose statistics
@@ -305,7 +323,9 @@ def _filtered_batches_with_deletes(
 
     PyIceberg reads every row group of such a file, since deletes name rows by
     their position in the file; here the positions are renumbered to the row
-    groups read. Its other steps (schema, projection, filter) are PyIceberg's.
+    groups read, and ``positions`` (which reads the deletes) is called only if
+    some row group may match. Its other steps (schema, projection, filter) are
+    PyIceberg's.
     """
     import pyarrow.dataset as ds
     from pyiceberg.expressions.visitors import bind, translate_column_names
@@ -356,11 +376,13 @@ def _filtered_batches_with_deletes(
             file_schema, scan._projected_field_ids, select_full_types=False
         )
         kept = fragment.subset(filter=arrow_filter, schema=physical_schema)
+        if not kept.row_groups:
+            return
         footer = fragment.metadata
         first_rows = np.cumsum(
             [0] + [footer.row_group(i).num_rows for i in range(footer.num_row_groups)]
         )
-        positions = positions.in_row_groups(
+        kept_positions = _SortedPositions(positions()).in_row_groups(
             [(int(first_rows[group.id]), group.num_rows) for group in kept.row_groups]
         )
         scanner = ds.Scanner.from_fragment(
@@ -371,7 +393,7 @@ def _filtered_batches_with_deletes(
         rows_scanned = 0
         for batch in scanner.to_batches():
             end = rows_scanned + len(batch)
-            batch = batch.take(positions.kept(rows_scanned, end))
+            batch = batch.take(kept_positions.kept(rows_scanned, end))
             rows_scanned = end
             table = pa.Table.from_batches([batch]).filter(arrow_filter)
             if table.num_rows:
