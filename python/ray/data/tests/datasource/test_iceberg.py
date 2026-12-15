@@ -4587,7 +4587,8 @@ class TestIcebergDatasourceV2:
         }
 
     def test_each_data_file_gets_its_own_deletion_vector(self, tmp_path, monkeypatch):
-        """The listing reads the Puffin file, and each row carries its own bitmap.
+        """The listing reads the Puffin file's footer, and each read task only
+        its own vector.
 
         Two data files' deletion vectors share one Puffin file. The read task
         decodes no delete file, and each data file loses only its own rows.
@@ -4650,6 +4651,7 @@ class TestIcebergDatasourceV2:
         from pyroaring import BitMap64
 
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501
+            DeletionVector,
             ListedDeletes,
         )
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
@@ -4662,6 +4664,11 @@ class TestIcebergDatasourceV2:
         listed = ListedDeletes(
             delete_files=frozenset({"s3://t/deletes.parquet"}),
             deleted_rows=BitMap64([0, 2, 5, 2**33]),
+            deletion_vectors=(
+                DeletionVector(
+                    path="s3://t/deletes.puffin", offset=12, length=40, cardinality=3
+                ),
+            ),
         )
         manifest = manifest_from_scan_tasks(
             tasks=[first, second], listed_deletes={first.file.file_path: listed}
@@ -4670,8 +4677,10 @@ class TestIcebergDatasourceV2:
         first_listed, second_listed = listed_deletes_from_manifest(manifest=manifest)
         assert first_listed.delete_files == listed.delete_files
         assert first_listed.deleted_rows == listed.deleted_rows
+        assert first_listed.deletion_vectors == listed.deletion_vectors
         assert second_listed.delete_files == frozenset()
         assert second_listed.deleted_rows is None
+        assert second_listed.deletion_vectors == ()
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(

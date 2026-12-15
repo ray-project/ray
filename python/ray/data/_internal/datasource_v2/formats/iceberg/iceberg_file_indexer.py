@@ -30,7 +30,8 @@ once for its deletion vectors. Each row carries one bitmap of only its own
 file's rows that both delete, so read tasks sharing a delete file don't each
 decode it. Read tasks decode the other delete files themselves. With
 ``read_file_tasks_sequentially`` off, the reader ignores what the listing
-read, so the listing reads nothing.
+read, so the listing reads nothing; nor with a pushed limit, since such a read
+may open only a few files.
 
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
@@ -42,7 +43,6 @@ the file's partition values, as local planning does.
 
 from __future__ import annotations
 
-import collections
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -272,13 +272,13 @@ class IcebergFileIndexer(FileIndexer):
                 # hold at least ``limit`` rows.
                 break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
+        # A limited read may open only a few files, so its read tasks decode
+        # just the delete files those name.
         listed_deletes = (
             decode_listed_deletes(io=self._io, tasks=tasks)
-            if DataContext.get_current().iceberg_config.read_file_tasks_sequentially
+            if limit is None
+            and DataContext.get_current().iceberg_config.read_file_tasks_sequentially
             else {}
-        )
-        data_files_naming = collections.Counter(
-            delete_file.file_path for task in tasks for delete_file in task.delete_files
         )
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
@@ -289,7 +289,6 @@ class IcebergFileIndexer(FileIndexer):
                 fully_matched=matched[start:end],
                 reads_no_columns=reads_no_columns,
                 listed_deletes=listed_deletes,
-                data_files_naming=data_files_naming,
             )
 
     def _decoded_projection(
