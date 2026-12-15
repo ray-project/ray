@@ -295,7 +295,8 @@ class _WarmPool:
         except BaseException:
             # Nobody gets this pool to close it, and its publisher would keep
             # it, and its host name, for the life of the process.
-            self.close()
+            for instance_id in self.close():
+                self._delete_quietly(instance_id, "warm-pool")
             raise
 
     def _work(self) -> None:
@@ -519,8 +520,6 @@ class _WarmPool:
         nothing.
         """
         with self._lock:
-            if self._closed:
-                return []
             self._closed = True
             ready = []
             for queue in self._ready.values():

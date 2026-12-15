@@ -268,6 +268,57 @@ def test_a_pool_that_fails_to_start_frees_its_host(monkeypatch):
     _pooled_runtime([_profile(1)], store, host="shared").close()
 
 
+def test_a_pool_that_fails_to_start_deletes_the_sandboxes_it_booted(monkeypatch):
+    """Nobody gets a pool whose constructor fails, so nobody else can delete
+    the sandboxes it had booted by then."""
+    refill_all = _WarmPool.refill_all
+
+    def fails_once_full(self):
+        refill_all(self)
+        assert self.wait_full(10)
+        raise RuntimeError("no executor")
+
+    monkeypatch.setattr(_WarmPool, "refill_all", fails_once_full)
+    runtime = SandboxRuntime()
+    runtime._image_manager = _FakeImageManager()
+    runtime._backend = _FakeBackend()
+    with pytest.raises(RuntimeError, match="no executor"):
+        _WarmPool(runtime, [{"image": "img", "size": 2}])
+    assert sorted(runtime._backend.deleted) == ["sb-0001", "sb-0002"]
+
+
+def test_a_second_close_waits_for_the_first():
+    """The pool holds nothing once close returns, whoever called it: a close
+    that finds another one waiting for a boot waits for that boot too."""
+    booting = threading.Event()
+    release = threading.Event()
+
+    class _SlowBackend(_FakeBackend):
+        def create_sandbox(self, config):
+            booting.set()
+            release.wait(10)
+            return super().create_sandbox(config)
+
+    runtime = SandboxRuntime()
+    runtime._image_manager = _FakeImageManager()
+    runtime._backend = _SlowBackend()
+    pool = runtime._warm = _WarmPool(runtime, [{"image": "img", "size": 1}])
+    _OPEN_RUNTIMES.append(runtime)
+    assert booting.wait(5)
+    first = threading.Thread(target=runtime.close)
+    first.start()
+    assert _wait_until(lambda: pool._closed)
+    second = threading.Thread(target=runtime.close)
+    second.start()
+    second.join(0.2)
+    assert second.is_alive()
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert runtime._backend.deleted == ["sb-0001"]
+
+
 def test_an_actor_without_a_name_needs_a_host_to_publish(monkeypatch):
     """Callers reach a host by the name it publishes, and Ray finds only
     named actors, so an unnamed actor has no default to publish under."""
