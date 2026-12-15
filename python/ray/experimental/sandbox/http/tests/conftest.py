@@ -631,6 +631,16 @@ class LoopbackResolver(FakeResolver):
         return runtime
 
 
+def loopback_node_resolver() -> RayActorHandleResolver:
+    """A real resolver with ``host_mode="node"``, whose node hosts are real
+    actors that run their sandboxes on ``LoopbackRuntime``."""
+    resolver = RayActorHandleResolver(SandboxAPISettings(host_mode="node"))
+    resolver._sandbox_host_class = functools.partial(
+        SandboxHost, runtime_factory=LoopbackRuntime
+    )
+    return resolver
+
+
 @pytest.fixture
 def fake_resolver() -> FakeResolver:
     return FakeResolver()
