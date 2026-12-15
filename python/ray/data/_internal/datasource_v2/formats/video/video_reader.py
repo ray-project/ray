@@ -65,7 +65,9 @@ class VideoReader(FileStreamReader):
         load_args = {}
         if self._resize is not None:
             load_args = {"height": self._resize[0], "width": self._resize[1]}
-        reader = decord.VideoReader(stream, **load_args)
+        # `Any`, since decord has no type hints and the frame type pyrefly infers
+        # depends on which deep learning frameworks are installed.
+        reader: Any = decord.VideoReader(stream, **load_args)
         stride = video_decode.frame_stride(reader.get_avg_fps(), self._fps)
         with_frames = self._wants("frame")
         with_timestamps = self._include_timestamps and self._wants("frame_timestamp")
@@ -74,10 +76,9 @@ class VideoReader(FileStreamReader):
 
         rows: Dict[str, List[Any]] = {}
         num_bytes = 0
-        # decord's reader has no `__iter__`, only indexing. `iter` also ends at a
-        # file with fewer frames than its header reports, where `reader[index]`
-        # raises StopIteration.
-        for index, frame in enumerate(iter(reader)):
+        # Not `reader[index]`: that raises StopIteration for a file with fewer
+        # frames than its header reports, where iterating just ends.
+        for index, frame in enumerate(reader):
             if index % stride != 0:
                 continue
             if with_frames:
