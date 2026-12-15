@@ -210,6 +210,25 @@ class RefBundle:
                 total += block_slice.num_rows
         return total
 
+    def reported_num_rows(self) -> Optional[int]:
+        """Number of rows this bundle represents in stats and row metrics.
+
+        Like :meth:`num_rows`, but a whole block counts its
+        ``reported_num_rows``, which a ``BlockStatsOverride`` can set for a
+        block standing in for data held elsewhere. A slice counts its own rows,
+        since an override describes a whole block. Use :meth:`num_rows` for
+        slicing and accounting.
+        """
+        total = 0
+        for metadata, block_slice in zip(self.metadata, self.slices):
+            if block_slice is None:
+                if metadata.reported_num_rows is None:
+                    return None
+                total += metadata.reported_num_rows
+            else:
+                total += block_slice.num_rows
+        return total
+
     def size_bytes(self) -> int:
         """Size of the blocks of this bundle in bytes.
 

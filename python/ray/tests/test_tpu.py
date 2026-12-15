@@ -58,6 +58,8 @@ def test_empty_get_current_pod_name_returns_none():
         (8, "v6e-16", 2),
         (4, "v7x-8", 1),
         (4, "v7x-16", 2),
+        (8, "v7x-8", 1),
+        (8, "v7x-16", 2),
     ],
 )
 @patch("glob.glob")
@@ -168,6 +170,8 @@ def test_get_current_node_tpu_topology_from_metadata():
         ("", "TPU-V3", None, False),
         ("4x", "TPU-V3", None, True),
         ("2x2x2", "TPU-V7X", "v7x-16", False),
+        ("2x2x2", "tpu7x", "v7x-16", False),
+        ("2x2x2", "tpu7x-16", "v7x-16", False),
     ],
 )
 def test_infer_tpu_pod_type_from_topology(
@@ -2441,6 +2445,10 @@ def test_discover_single_host_topology_completeness_check(mock_4x4_pgs):
         patch("ray.util.tpu.placement_group", return_value=mock_worker_pg),
         patch("ray.util.tpu.remove_placement_group"),
         patch("ray.nodes", return_value=dummy_nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"node_0": {"TPU": 8}},
+        ),
         patch("ray.get") as mock_ray_get,
         patch.object(
             ray.remote_function.RemoteFunction,
@@ -2954,48 +2962,130 @@ def test_wait_for_slice_resources_freed_ignores_dead_nodes():
     mock_sleep.assert_not_called()
 
 
-def test_subslice_waits_for_discovery_reservation_to_free():
-    """Regression: after discovery tears down its temporary full-slice PG, the
-    async remove_placement_group can leave TPU still marked as consumed. The
-    loop must wait for the release before re-reading availability, otherwise it
-    wrongly raises RuntimeError even though discovery + caching succeeded.
+def test_subslice_waits_for_discovery_reservation_to_free(mock_4x4_pgs):
+    """Regression: _discover_and_persist_subslices must shut down its full-slice
+    worker PG and wait for TPU resources to report free BEFORE persisting to KV
+    and releasing the head PG.
+    """
+    mock_head_pg, mock_worker_pg = mock_4x4_pgs
+    nodes = _slice_nodes("slice-race", "4x4")
+
+    busy = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
+    busy["slice-race-w0"] = {"TPU": 0}  # reservation not yet released
+    idle = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
+    avail_polls = iter([busy, idle])
+
+    events = []
+
+    def _record_remove(pg):
+        if pg is mock_worker_pg:
+            events.append("worker_shutdown")
+        elif pg is mock_head_pg:
+            events.append("head_remove")
+
+    def _record_avail():
+        events.append("avail_poll")
+        return next(avail_polls)
+
+    def _record_kv_put(*args, **kwargs):
+        events.append("kv_put")
+
+    discovery_results = [
+        {"node_id": f"slice-race-w{i}", "coords": _4X4_MOCK_COORDS[i]} for i in range(4)
+    ]
+
+    with (
+        patch(
+            "ray.util.tpu.reserve_tpu_slice",
+            return_value=("slice-race", mock_head_pg),
+        ),
+        patch("ray.util.tpu.placement_group", return_value=mock_worker_pg),
+        patch("ray.util.tpu.remove_placement_group", side_effect=_record_remove),
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            side_effect=_record_avail,
+        ),
+        patch("ray.experimental.internal_kv._internal_kv_get", return_value=None),
+        patch(
+            "ray.experimental.internal_kv._internal_kv_put",
+            side_effect=_record_kv_put,
+        ),
+        patch("ray.get", side_effect=[None, discovery_results]),
+        patch("ray.util.tpu.time.sleep", return_value=None),
+    ):
+        slice_name, worker_ids = ray.util.tpu._discover_and_persist_subslices(
+            parent_topology="4x4",
+            accelerator_version="v6e",
+            chips_per_vm=4,
+            head_reservation_timeout_s=10.0,
+            target_slice_name="slice-race",
+        )
+
+    assert slice_name == "slice-race"
+    assert worker_ids == _SUBSLICE_4X4_PHYSICAL_IDS
+    assert events == [
+        "worker_shutdown",
+        "avail_poll",
+        "avail_poll",
+        "kv_put",
+        "head_remove",
+    ]
+
+
+def test_subslice_concurrent_discovery_loser_skips_full_slice_wait():
+    """Regression: when a concurrent caller loses the cold-start discovery race
+    and hits the KV pre-check fast path while subslice 0 is already occupied by
+    the winner, it must not wait for full-slice idleness and must immediately
+    claim a remaining subslice (even with head_reservation_timeout_s=None).
     """
     ray.util.tpu._tpu_subslice_cache.clear()
     nodes = _slice_nodes("slice-race", "4x4")
+    mock_head_pg = MagicMock(id="mock_head_pg")
 
+    # Iter 1: slice looks idle and undiscovered -> enters discovery.
+    # Discovery KV pre-check finds the winner's persisted mapping.
+    # Iter 2: subslice 0 (worker 0) is already occupied by the winner; worker 1 is free.
     idle = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
-    busy = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
-    busy["slice-race-w0"] = {"TPU": 0}  # reservation not yet released
-    # iter1 (slice idle -> discover); wait poll1 busy; wait poll2 idle; iter2 idle.
-    avail_seq = [idle, busy, idle, idle]
-
-    def _fake_discover(
-        parent_topology, version, chips_per_vm, timeout, target_slice_name=None
-    ):
-        # Simulate real discovery: populate the cache and report the slice.
-        ray.util.tpu._tpu_subslice_cache["slice-race"] = _SUBSLICE_4X4_PHYSICAL_IDS
-        return "slice-race", _SUBSLICE_4X4_PHYSICAL_IDS
+    after_winner_claimed = {
+        "slice-race-w0": {"TPU": 3},
+        "slice-race-w1": {"TPU": 4},
+        "slice-race-w2": {"TPU": 4},
+        "slice-race-w3": {"TPU": 4},
+    }
+    kv_values = iter([None, json.dumps(_SUBSLICE_4X4_PHYSICAL_IDS).encode()])
 
     with (
         patch("ray.nodes", return_value=nodes),
         patch(
             "ray._private.state.available_resources_per_node",
-            side_effect=avail_seq,
+            side_effect=[idle, after_winner_claimed],
         ),
         patch(
-            "ray.util.tpu._discover_and_persist_subslices", side_effect=_fake_discover
+            "ray.experimental.internal_kv._internal_kv_get",
+            side_effect=lambda *a, **kw: next(kv_values),
+        ),
+        patch(
+            "ray.util.tpu.reserve_tpu_slice",
+            return_value=("slice-race", mock_head_pg),
+        ),
+        patch("ray.util.tpu.remove_placement_group"),
+        patch(
+            "ray.util.tpu._wait_for_slice_resources_freed",
+            side_effect=AssertionError("KV-hit loser must not wait for full slice"),
         ),
         patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
-        patch("ray.util.tpu.time.sleep", return_value=None),
     ):
         result = ray.util.tpu.subslice_placement_group(
-            subslice_topology="2x4",
+            subslice_topology="1x1",
             accelerator_version="v6e",
             chips_per_vm=4,
+            head_reservation_timeout_s=None,
         )
 
     assert isinstance(result, ray.util.tpu.SubslicePlacementGroup)
     assert result.slice_name == "slice-race"
+    assert result.subslice_index == 0
 
 
 def test_find_undiscovered_idle_slice_skips_held_head():
@@ -3168,6 +3258,488 @@ def test_physical_worker_ordering_in_subslice():
     )
     assert idx == 0
     assert worker_ids == ["3", "1"]
+
+
+def test_find_available_subslice_allows_subhost_sharing_1x1_and_2x2(monkeypatch):
+    """Sub-host subslices ('1x1' on 4-chip host, '2x2' on 8-chip host) can share
+    a host when sufficient free TPU chips remain, while multi-host subslices
+    still require whole hosts.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+
+    # 1. Two '1x1' subslices sharing a 4-chip host in a 4x4 slice.
+    nodes_4x4 = _make_dummy_nodes("slice-4x4", "4x4", 4)
+    w_phys_4x4 = {str(i): i for i in range(4)}
+    lookup_4x4 = ray.util.tpu._build_slice_worker_to_node(nodes_4x4)
+    # Worker 0 already has 1 chip used (3 free); workers 1..3 are busy (0 free).
+    avail_partial = {
+        "node_0": {"TPU": 3},
+        "node_1": {"TPU": 0},
+        "node_2": {"TPU": 0},
+        "node_3": {"TPU": 0},
+    }
+    wids, idx = ray.util.tpu._find_available_subslice(
+        "slice-4x4", "4x4", "1x1", w_phys_4x4, avail_partial, lookup_4x4
+    )
+    assert wids == ["0"]
+    assert idx == 0
+
+    # A multi-host '2x4' subslice must NOT schedule onto partially-used worker 0.
+    avail_multihost_partial = {
+        "node_0": {"TPU": 3},
+        "node_1": {"TPU": 4},
+        "node_2": {"TPU": 4},
+        "node_3": {"TPU": 4},
+    }
+    wids_2x4, idx_2x4 = ray.util.tpu._find_available_subslice(
+        "slice-4x4", "4x4", "2x4", w_phys_4x4, avail_multihost_partial, lookup_4x4
+    )
+    # Subslice 0 (workers 0, 2) is skipped because worker 0 has 3 < 4 TPUs;
+    # subslice 1 (workers 1, 3) is chosen instead.
+    assert idx_2x4 == 1
+    assert wids_2x4 == ["1", "3"]
+
+    # 2. Two '2x2' subslices sharing an 8-chip single-host '2x4' v6e node.
+    node_8chip = [
+        {
+            "NodeID": "node_8",
+            "Alive": True,
+            "Resources": {"TPU": 8},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-8chip",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+            },
+        }
+    ]
+    lookup_8 = ray.util.tpu._build_slice_worker_to_node(node_8chip)
+    wids_8, idx_8 = ray.util.tpu._find_available_subslice(
+        "slice-8chip", "2x4", "2x2", {"0": 0}, {"node_8": {"TPU": 4}}, lookup_8
+    )
+    assert wids_8 == ["0"]
+    assert idx_8 == 0
+
+    # Fewer than 4 free TPUs cannot fit another '2x2' subslice.
+    wids_none, idx_none = ray.util.tpu._find_available_subslice(
+        "slice-8chip", "2x4", "2x2", {"0": 0}, {"node_8": {"TPU": 3}}, lookup_8
+    )
+    assert (wids_none, idx_none) == (None, None)
+
+    # 3. Node advertising total TPU == 0 is never considered available.
+    node_zero_tpu = [
+        {
+            "NodeID": "node_zero",
+            "Alive": True,
+            "Resources": {"TPU": 0},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-zero",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "4x4",
+            },
+        }
+    ]
+    lookup_zero = ray.util.tpu._build_slice_worker_to_node(node_zero_tpu)
+    assert ray.util.tpu._find_available_subslice(
+        "slice-zero", "4x4", "1x1", {"0": 0}, {"node_zero": {"TPU": 4}}, lookup_zero
+    ) == (None, None)
+
+    # 4. RAY_TPU_RESOURCE_PER_CHIP=2 scales required logical TPUs for single-host
+    # subslices (e.g. '2x2x1' requires 8 TPUs, '1x1' requires 2 TPUs).
+    monkeypatch.setenv("RAY_TPU_RESOURCE_PER_CHIP", "2")
+    node_v7x = [
+        {
+            "NodeID": "node_v7x_0",
+            "Alive": True,
+            "Resources": {"TPU": 8},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-v7x",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x2x2",
+            },
+        },
+        {
+            "NodeID": "node_v7x_1",
+            "Alive": True,
+            "Resources": {"TPU": 8},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-v7x",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "1",
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x2x2",
+            },
+        },
+    ]
+    lookup_v7x = ray.util.tpu._build_slice_worker_to_node(node_v7x)
+    w_phys_v7x = {"0": 0, "1": 1}
+    assert ray.util.tpu._find_available_subslice(
+        "slice-v7x",
+        "2x2x2",
+        "2x2x1",
+        w_phys_v7x,
+        {"node_v7x_0": {"TPU": 7}, "node_v7x_1": {"TPU": 8}},
+        lookup_v7x,
+    ) == (["1"], 1)
+    assert ray.util.tpu._find_available_subslice(
+        "slice-v7x",
+        "2x2x2",
+        "2x2x1",
+        w_phys_v7x,
+        {"node_v7x_0": {"TPU": 7}, "node_v7x_1": {"TPU": 7}},
+        lookup_v7x,
+    ) == (None, None)
+    assert ray.util.tpu._find_available_subslice(
+        "slice-4x4",
+        "4x4",
+        "1x1",
+        w_phys_4x4,
+        {
+            "node_0": {"TPU": 1},
+            "node_1": {"TPU": 2},
+            "node_2": {"TPU": 0},
+            "node_3": {"TPU": 0},
+        },
+        lookup_4x4,
+    ) == (["1"], 1)
+
+
+def test_find_valid_parent_topologies_for_1x1_and_excludes_smaller():
+    """'1x1' accepts larger 2D parents, '1x1' is never a parent of '2x2', and
+    malformed topology labels are skipped safely.
+    """
+    nodes = [
+        {
+            "NodeID": "n0",
+            "Alive": True,
+            "Labels": {ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "invalid"},
+        },
+        {
+            "NodeID": "n1",
+            "Alive": True,
+            "Labels": {ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "1x1"},
+        },
+        {
+            "NodeID": "n2",
+            "Alive": True,
+            "Labels": {ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x2"},
+        },
+        {
+            "NodeID": "n3",
+            "Alive": True,
+            "Labels": {ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "4x4"},
+        },
+    ]
+    assert ray.util.tpu._find_valid_parent_topologies("1x1", nodes) == ["2x2", "4x4"]
+    assert ray.util.tpu._find_valid_parent_topologies("2x2", nodes) == ["4x4"]
+
+
+def test_subslice_pg_reserved_tpus_prevents_pending_oversubscription(monkeypatch):
+    """Pending and placed TPU placement group bundles in GCS are counted per
+    node without double-counting once available_resources_per_node catches up.
+    """
+    from ray._common.utils import hex_to_binary
+    from ray.core.generated import gcs_pb2
+
+    nodes = _slice_nodes("slice-4x4", "4x4")
+    node0_hex = "aa" * 28
+    nodes[0]["NodeID"] = node0_hex
+    monkeypatch.setitem(
+        ray.util.tpu._tpu_subslice_cache,
+        "slice-4x4",
+        {str(i): i for i in range(4)},
+    )
+
+    def _make_pg_proto(
+        pg_byte: int,
+        state: int,
+        placed: bool,
+        scheduling_attempt: int = 0,
+        scheduling_state: int = gcs_pb2.PlacementGroupStats.QUEUED,
+    ) -> bytes:
+        msg = gcs_pb2.PlacementGroupTableData()
+        msg.placement_group_id = bytes([pg_byte]) * 18
+        msg.state = state
+        msg.stats.scheduling_attempt = scheduling_attempt
+        msg.stats.scheduling_state = scheduling_state
+        b = msg.bundles.add()
+        b.bundle_id.bundle_index = 0
+        b.unit_resources["TPU"] = 1.0
+        b.unit_resources["CPU"] = 1.0
+        if placed:
+            b.node_id = hex_to_binary(node0_hex)
+        b.label_selector[ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY] = "slice-4x4"
+        b.label_selector[ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY] = "0"
+        return msg.SerializeToString()
+
+    raw_pgs_full = [
+        _make_pg_proto(1, gcs_pb2.PlacementGroupTableData.CREATED, True),
+        _make_pg_proto(2, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(3, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(4, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(5, gcs_pb2.PlacementGroupTableData.REMOVED, True),
+    ]
+    avail_stale = {
+        node0_hex: {"TPU": 3},
+        "slice-4x4-w1": {"TPU": 4},
+        "slice-4x4-w2": {"TPU": 4},
+        "slice-4x4-w3": {"TPU": 4},
+    }
+    mock_accessor = MagicMock()
+    mock_accessor.get_placement_group_table.return_value = raw_pgs_full
+
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value=avail_stale,
+        ),
+        patch("ray.is_initialized", return_value=True),
+        patch.object(
+            ray._private.state.state,
+            "_connect_and_get_accessor",
+            return_value=mock_accessor,
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg_next = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_next.subslice_index == 1
+        assert sg_next.bundle_label_selector == [
+            {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-4x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "1",
+            }
+        ]
+
+        # Once ResourceSyncer catches up on a node with 1 placed 1x1 PG
+        # (avail=3, placed=1, pending=0), min(3, 4 - 1) - 0 == 3 does not
+        # double-subtract.
+        mock_accessor.get_placement_group_table.return_value = [raw_pgs_full[0]]
+        sg_reuse = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_reuse.subslice_index == 0
+        assert sg_reuse.bundle_label_selector == [
+            {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-4x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            }
+        ]
+
+        # When 1 standalone task holds 1 TPU (avail=3, placed=0) and 3 PENDING
+        # 1x1 PGs are queued on worker "0" (pending=3), min(3, 4 - 0) - 3 == 0
+        # spills the next 1x1 PG onto worker "1".
+        mock_accessor.get_placement_group_table.return_value = raw_pgs_full[1:4]
+        sg_mixed = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_mixed.subslice_index == 1
+
+    # Queued RESCHEDULING PGs (scheduling_attempt=1, scheduling_state=QUEUED,
+    # empty node_id) must be counted as pending, not placed: with standalone
+    # tasks holding 2 of 4 TPUs (avail=2) and 2 RESCHEDULING 1x1 PGs queued on
+    # worker "0", min(2, 4 - 0) - 2 == 0 spills to worker "1".
+    rescheduling_pgs = [
+        _make_pg_proto(
+            6,
+            gcs_pb2.PlacementGroupTableData.RESCHEDULING,
+            False,
+            scheduling_attempt=1,
+            scheduling_state=gcs_pb2.PlacementGroupStats.QUEUED,
+        ),
+        _make_pg_proto(
+            7,
+            gcs_pb2.PlacementGroupTableData.RESCHEDULING,
+            False,
+            scheduling_attempt=1,
+            scheduling_state=gcs_pb2.PlacementGroupStats.QUEUED,
+        ),
+    ]
+    avail_half_standalone = {
+        node0_hex: {"TPU": 2},
+        "slice-4x4-w1": {"TPU": 4},
+        "slice-4x4-w2": {"TPU": 4},
+        "slice-4x4-w3": {"TPU": 4},
+    }
+    mock_accessor.get_placement_group_table.return_value = rescheduling_pgs
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value=avail_half_standalone,
+        ),
+        patch("ray.is_initialized", return_value=True),
+        patch.object(
+            ray._private.state.state,
+            "_connect_and_get_accessor",
+            return_value=mock_accessor,
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg_resched = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_resched.subslice_index == 1
+
+
+def test_refresh_cache_populates_partially_occupied_single_host_parent(monkeypatch):
+    """An intact single-host parent slice ('2x2' or 8-chip '2x4') populates
+    {wid: 0} without full-slice discovery even when partially occupied, while a
+    degraded multi-host slice with one alive 4-chip worker is skipped.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    ray.util.tpu._tpu_subslice_cache.clear()
+
+    sh_2x2_node = {
+        "NodeID": "sh-2x2",
+        "Alive": True,
+        "Resources": {"TPU": 4},
+        "Labels": {
+            ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-sh-2x2",
+            ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x2",
+        },
+    }
+    degraded_mh_2x4_node = {
+        "NodeID": "mh-2x4-w0",
+        "Alive": True,
+        "Resources": {"TPU": 4},  # only 4 of 8 chips present -> degraded 2-host 2x4
+        "Labels": {
+            ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-degraded-2x4",
+            ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+        },
+    }
+
+    with (
+        patch("ray.is_initialized", return_value=True),
+        patch("ray.nodes", return_value=[sh_2x2_node]),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"sh-2x2": {"TPU": 3}},
+        ),
+        patch(
+            "ray.experimental.internal_kv._internal_kv_get", return_value=None
+        ) as mock_kv_get,
+        patch(
+            "ray.util.tpu._discover_and_persist_subslices",
+            side_effect=AssertionError("single-host parent must not run discovery"),
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg = ray.util.tpu.subslice_placement_group("1x1", "v5litepod")
+
+    assert sg.slice_name == "slice-sh-2x2"
+    assert sg.parent_topology == "2x2"
+    mock_kv_get.assert_not_called()
+
+    with patch("ray.experimental.internal_kv._internal_kv_get", return_value=None):
+        ray.util.tpu._refresh_cache_from_kv(["2x4"], [degraded_mh_2x4_node])
+    assert "slice-degraded-2x4" not in ray.util.tpu._tpu_subslice_cache
+
+
+def test_subhost_2x2_on_8chip_host_sets_jax_lockfile_and_keeps_default_port():
+    """Sub-host '2x2' subslices sharing an 8-chip '2x4' host set
+    ALLOW_MULTIPLE_LIBTPU_LOAD='1' for JAX and keep the default SliceBuilder
+    port 8471 (callers pass explicit slicebuilder_port for isolation), while
+    whole-host subslices do not set ALLOW_MULTIPLE_LIBTPU_LOAD.
+    """
+    with patch("ray.util.tpu.placement_group", return_value=MagicMock()):
+        sg_a = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-8chip",
+            subslice_topology="2x2",
+            parent_topology="2x4",
+            chips_per_vm=8,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+        sg_b = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-8chip",
+            subslice_topology="2x2",
+            parent_topology="2x4",
+            chips_per_vm=8,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+        sg_whole = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-4x4",
+            subslice_topology="2x2",
+            parent_topology="4x4",
+            chips_per_vm=4,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+
+    jax_a = sg_a.get_jax_env_vars(worker_hostnames=["10.0.0.10"])
+    assert jax_a["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in sg_whole.get_jax_env_vars(
+        worker_hostnames=["10.0.0.10"]
+    )
+
+    expected_default = "10.0.0.10:8471,10.0.0.10:8472,10.0.0.10:8473,10.0.0.10:8474"
+    assert (
+        sg_a.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])[
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        ]
+        == expected_default
+    )
+    assert (
+        sg_b.get_torchtpu_env_vars(
+            worker_hostnames=["10.0.0.10"], slicebuilder_port=8475
+        )["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+        == "10.0.0.10:8475,10.0.0.10:8476,10.0.0.10:8477,10.0.0.10:8478"
+    )
+    assert (
+        sg_whole.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])[
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        ]
+        == expected_default
+    )
+
+
+def test_subslice_2x2_on_2host_2x4_omitted_chips_per_vm_is_not_subhost(monkeypatch):
+    """Scheduling a 2x2 subslice onto a cached 2-host (4 chips/VM) v6e 2x4
+    slice with chips_per_vm omitted must derive chips_per_vm=4 from the
+    selected worker's advertised TPU count and not tag it as sub-host.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    nodes = [
+        {
+            "NodeID": f"mh-2x4-w{i}",
+            "Alive": True,
+            "Resources": {"TPU": 4},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-mh-2x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: str(i),
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+            },
+        }
+        for i in range(2)
+    ]
+    monkeypatch.setitem(
+        ray.util.tpu._tpu_subslice_cache, "slice-mh-2x4", {"0": 0, "1": 1}
+    )
+
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"mh-2x4-w0": {"TPU": 4}, "mh-2x4-w1": {"TPU": 4}},
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg = ray.util.tpu.subslice_placement_group("2x2", "v6e")
+
+    assert sg.chips_per_host == 4
+    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in sg.get_jax_env_vars(
+        worker_hostnames=["10.0.0.10"]
+    )
 
 
 def test_subslice_placement_group_jax_env_vars(monkeypatch):
@@ -3628,6 +4200,18 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
         assert [addr.split(".")[-1] for addr in s0_addrs] == ["1", "2"]
         assert [addr.split(".")[-1] for addr in s1_addrs] == ["1", "2"]
 
+        all_hosts = spg.get_hosts()
+        assert len(all_hosts) == 4
+        assert [h.slice_index for h in all_hosts] == [0, 0, 1, 1]
+        assert [h.rank for h in all_hosts] == [0, 1, 0, 1]
+        assert [h.ip for h in all_hosts] == s0_addrs + s1_addrs
+        assert [h.bundle_index for h in all_hosts] == (
+            [0, 4, 0, 4] if pg_per_slice else [0, 4, 8, 12]
+        )
+        assert all(h.node_id is not None for h in all_hosts)
+        assert spg.get_hosts(0) == all_hosts[:2]
+        assert spg.get_hosts(1) == all_hosts[2:]
+
         expected_sb_s0 = ",".join(
             f"{host}:{8471 + i}" for host in s0_addrs for i in range(4)
         )
@@ -3654,6 +4238,32 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
                 "TPU_WORKER_ID": str(wid),
                 "MASTER_ADDR": s0_addrs[0],
             }
+            s0_rank_env = spg.get_torchtpu_env_vars(
+                wid,
+                slice_index=0,
+                local_rank=2,
+                master_port=29500,
+                skip_mds_query=True,
+            )
+            assert s0_rank_env["RANK"] == str(wid * 4 + 2)
+            assert s0_rank_env["LOCAL_RANK"] == "2"
+            assert s0_rank_env["WORLD_SIZE"] == "16"
+            assert s0_rank_env["MASTER_ADDR"] == s0_addrs[0]
+            assert s0_rank_env["MASTER_PORT"] == "29500"
+            assert s0_rank_env["TPU_SKIP_MDS_QUERY"] == "1"
+            s1_rank_env = spg.get_torchtpu_env_vars(
+                wid,
+                slice_index=1,
+                local_rank=3,
+                master_port=29505,
+                skip_mds_query=True,
+            )
+            assert s1_rank_env["RANK"] == str(8 + wid * 4 + 3)
+            assert s1_rank_env["LOCAL_RANK"] == "3"
+            assert s1_rank_env["WORLD_SIZE"] == "16"
+            assert s1_rank_env["MASTER_ADDR"] == s0_addrs[0]
+            assert s1_rank_env["MASTER_PORT"] == "29505"
+            assert s1_rank_env["TPU_SKIP_MDS_QUERY"] == "1"
         # Callers running independent single-slice worlds can override master_addr per slice.
         assert (
             spg.get_torchtpu_env_vars(0, slice_index=1, master_addr=s1_addrs[0])[
@@ -3679,6 +4289,35 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
             spg.get_torchtpu_env_vars(worker_id=2)
 
         spg.shutdown()
+
+    # Single-slice SlicePlacementGroup with local_rank / master_port / skip_mds_query.
+    spg_single = ray.util.tpu.slice_placement_group(
+        topology="2x2x2",
+        accelerator_version="v4",
+        num_slices=1,
+        resources_per_bundle={"CPU": 0, "TPU": 1},
+    )
+    ray.get(spg_single.placement_group.ready(), timeout=10)
+    single_addrs = spg_single.get_worker_addrs(0)
+    single_hosts = spg_single.get_hosts()
+    assert [h.slice_index for h in single_hosts] == [0, 0]
+    assert [h.rank for h in single_hosts] == [0, 1]
+    assert [h.ip for h in single_hosts] == single_addrs
+    assert [h.bundle_index for h in single_hosts] == [0, 4]
+    assert spg_single.get_hosts(0) == single_hosts
+    single_rank_env = spg_single.get_torchtpu_env_vars(
+        worker_id=1,
+        local_rank=1,
+        master_port=29504,
+        skip_mds_query=True,
+    )
+    assert single_rank_env["RANK"] == "5"
+    assert single_rank_env["LOCAL_RANK"] == "1"
+    assert single_rank_env["WORLD_SIZE"] == "8"
+    assert single_rank_env["MASTER_ADDR"] == single_addrs[0]
+    assert single_rank_env["MASTER_PORT"] == "29504"
+    assert single_rank_env["TPU_SKIP_MDS_QUERY"] == "1"
+    spg_single.shutdown()
 
     # Partially placed SlicePlacementGroup (slice 0 unplaced, slice 1 placed on
     # test-slice-1) must not leak ambient env vars on slice 0 or resolve MASTER_ADDR
@@ -3717,6 +4356,10 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
     )
     assert partial_s1["TPU_WORKER_HOSTNAMES"] == "10.0.1.1,10.0.1.2"
     assert partial_s1["MASTER_ADDR"] == "dns-0"
+    partial_hosts = spg_partial.get_hosts()
+    assert [h.slice_index for h in partial_hosts] == [0, 0, 1, 1]
+    assert [h.rank for h in partial_hosts] == [0, 1, 0, 1]
+    assert [h.ip for h in partial_hosts] == [None, None, "10.0.1.1", "10.0.1.2"]
     spg_partial.shutdown()
 
     # SubslicePlacementGroup via _build_subslice_pg (unplaced on ray_tpu_cluster).
@@ -3821,6 +4464,615 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
     finally:
         with ray.util.tpu._tpu_subslice_cache_lock:
             ray.util.tpu._tpu_subslice_cache.pop("slice-v7x", None)
+
+
+def test_get_torchtpu_env_vars_rank_port_and_mds():
+    """Verify rank, port, and MDS options on get_torchtpu_env_vars."""
+    hosts = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
+
+    # Backwards compatibility: omitting new params omits rank/port/MDS keys.
+    base_env = ray.util.tpu.get_torchtpu_env_vars(
+        topology="4x4", worker_hostnames=hosts, worker_id=1
+    )
+    for key in (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "MASTER_PORT",
+        "TPU_SKIP_MDS_QUERY",
+    ):
+        assert key not in base_env
+
+    # Single-slice 4x4 (4 hosts x 4 chips = 16 devices): worker 2, local_rank 3 -> 11.
+    rank_env = ray.util.tpu.get_torchtpu_env_vars(
+        topology="4x4",
+        worker_hostnames=hosts,
+        worker_id=2,
+        local_rank=3,
+        master_port=29500,
+        skip_mds_query=True,
+    )
+    assert rank_env["RANK"] == "11"
+    assert rank_env["LOCAL_RANK"] == "3"
+    assert rank_env["WORLD_SIZE"] == "16"
+    assert rank_env["MASTER_ADDR"] == "10.0.0.1"
+    assert rank_env["MASTER_PORT"] == "29500"
+    assert rank_env["TPU_SKIP_MDS_QUERY"] == "1"
+    assert rank_env["TPU_WORKER_ID"] == "2"
+
+    # Multi-slice 2x(4x4): slice 1, worker 1, local_rank 2 -> RANK=22, WORLD_SIZE=32.
+    ms_env = ray.util.tpu.get_torchtpu_env_vars(
+        topology="4x4",
+        worker_hostnames=hosts,
+        worker_id=1,
+        local_rank=2,
+        master_addr="10.0.0.100",
+        master_port=29501,
+        skip_mds_query=True,
+        slice_index=1,
+        num_slices=2,
+    )
+    assert ms_env["RANK"] == "22"
+    assert ms_env["LOCAL_RANK"] == "2"
+    assert ms_env["WORLD_SIZE"] == "32"
+    assert ms_env["MASTER_ADDR"] == "10.0.0.100"
+    assert ms_env["MASTER_PORT"] == "29501"
+    assert ms_env["TPU_SKIP_MDS_QUERY"] == "1"
+
+    # Single-host topology with local_rank defaults worker_id to 0.
+    sh_env = ray.util.tpu.get_torchtpu_env_vars(
+        topology="2x2",
+        worker_hostnames=["10.0.0.1"],
+        local_rank=2,
+        master_port=29502,
+    )
+    assert sh_env["RANK"] == "2"
+    assert sh_env["LOCAL_RANK"] == "2"
+    assert sh_env["WORLD_SIZE"] == "4"
+    assert sh_env["TPU_WORKER_ID"] == "0"
+    assert "TPU_SKIP_MDS_QUERY" not in sh_env
+
+    # Dual-device (v7x) topology: 2x2x2 (2 hosts x 4 chips x 2 devices = 16 devices).
+    v7x_env = ray.util.tpu.get_torchtpu_env_vars(
+        topology="2x2x2",
+        worker_hostnames=["10.0.0.1", "10.0.0.2"],
+        worker_id=1,
+        tpu_resource_per_chip=2,
+        accelerator_type="v7x",
+        local_rank=7,
+        master_port=29503,
+    )
+    assert v7x_env["RANK"] == "15"
+    assert v7x_env["LOCAL_RANK"] == "7"
+    assert v7x_env["WORLD_SIZE"] == "16"
+
+    # SubslicePlacementGroup forwarding.
+    sg = ray.util.tpu.SubslicePlacementGroup(
+        placement_group=MagicMock(),
+        parent_topology="4x4",
+        subslice_topology="2x4",
+        subslice_index=0,
+        slice_name="slice-0",
+        num_hosts=2,
+        chips_per_host=4,
+        bundle_resources={"CPU": 4, "TPU": 4},
+        accelerator_version="v6e",
+    )
+    sg_env = sg.get_torchtpu_env_vars(
+        worker_id=1,
+        worker_hostnames=["10.0.0.1", "10.0.0.2"],
+        local_rank=2,
+        master_port=29510,
+        skip_mds_query=True,
+    )
+    assert sg_env["RANK"] == "6"
+    assert sg_env["LOCAL_RANK"] == "2"
+    assert sg_env["WORLD_SIZE"] == "8"
+    assert sg_env["MASTER_PORT"] == "29510"
+    assert sg_env["TPU_SKIP_MDS_QUERY"] == "1"
+    assert sg_env["TPU_TOPOLOGY"] == "2x4"
+
+
+@pytest.mark.parametrize(
+    "kwargs, exc_type, match",
+    [
+        (
+            {"topology": "4x4", "local_rank": 0, "master_port": 29500},
+            ValueError,
+            "worker_hostnames or slicebuilder_addresses is required",
+        ),
+        (
+            {
+                "topology": "4x4",
+                "worker_hostnames": ["10.0.0.1", "10.0.0.2"],
+                "local_rank": 0,
+                "master_port": 29500,
+            },
+            ValueError,
+            "worker_id is required when local_rank is specified",
+        ),
+        (
+            {
+                "topology": "2x2",
+                "worker_hostnames": ["10.0.0.1"],
+                "local_rank": 0,
+            },
+            ValueError,
+            "master_port is required when local_rank is specified",
+        ),
+        (
+            {
+                "topology": "4x4",
+                "worker_hostnames": [
+                    "10.0.0.1",
+                    "10.0.0.2",
+                    "10.0.0.3",
+                    "10.0.0.4",
+                ],
+                "worker_id": 0,
+                "local_rank": 0,
+                "master_port": 29500,
+                "slice_index": 1,
+                "num_slices": 2,
+            },
+            ValueError,
+            "master_addr is required when local_rank is specified with slice_index > 0",
+        ),
+        (
+            {
+                "topology": "4x4",
+                "slicebuilder_addresses": [
+                    "10.0.0.1:8471",
+                    "10.0.0.2:8471",
+                    "10.0.0.3:8471",
+                    "10.0.0.4:8471",
+                ],
+                "worker_id": 0,
+                "local_rank": 0,
+                "master_port": 29500,
+            },
+            ValueError,
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES must contain 16 addresses",
+        ),
+        (
+            {
+                "topology": "4x4",
+                "worker_hostnames": [
+                    "10.0.0.1",
+                    "10.0.0.2",
+                    "10.0.0.3",
+                    "10.0.0.4",
+                ],
+                "worker_id": 0,
+                "local_rank": 4,
+                "master_port": 29500,
+            },
+            ValueError,
+            "local_rank 4 is out of bounds",
+        ),
+        (
+            {
+                "topology": "2x2",
+                "worker_hostnames": ["10.0.0.1"],
+                "local_rank": -1,
+                "master_port": 29500,
+            },
+            ValueError,
+            "local_rank -1 is out of bounds",
+        ),
+        (
+            {
+                "topology": "2x2x2",
+                "worker_hostnames": ["10.0.0.1", "10.0.0.2"],
+                "worker_id": 0,
+                "tpu_resource_per_chip": 2,
+                "accelerator_type": "v7x",
+                "local_rank": 8,
+                "master_port": 29500,
+            },
+            ValueError,
+            "local_rank 8 is out of bounds",
+        ),
+        (
+            {
+                "topology": "4x4",
+                "slicebuilder_addresses": [
+                    "10.0.0.1:8471",
+                    "10.0.0.2:8471",
+                    "10.0.0.3:8471",
+                ],
+                "worker_id": 0,
+                "local_rank": 0,
+                "master_port": 29500,
+            },
+            ValueError,
+            "must be divisible by the number of hosts",
+        ),
+        (
+            {"topology": "2x2", "worker_hostnames": ["10.0.0.1"], "local_rank": "0"},
+            TypeError,
+            "local_rank must be an integer",
+        ),
+        (
+            {"topology": "2x2", "worker_hostnames": ["10.0.0.1"], "local_rank": True},
+            TypeError,
+            "local_rank must be an integer",
+        ),
+        (
+            {"topology": "2x2", "master_port": 0},
+            ValueError,
+            "master_port must be in",
+        ),
+        (
+            {"topology": "2x2", "master_port": 70000},
+            ValueError,
+            "master_port must be in",
+        ),
+        (
+            {"topology": "2x2", "master_port": "29500"},
+            TypeError,
+            "master_port must be an integer",
+        ),
+        (
+            {"topology": "2x2", "master_port": True},
+            TypeError,
+            "master_port must be an integer",
+        ),
+        (
+            {"topology": "2x2", "skip_mds_query": "false"},
+            TypeError,
+            "skip_mds_query must be a bool",
+        ),
+        (
+            {"topology": "2x2", "skip_mds_query": 1},
+            TypeError,
+            "skip_mds_query must be a bool",
+        ),
+        (
+            {"topology": "2x2", "num_slices": 0},
+            ValueError,
+            "num_slices must be >= 1",
+        ),
+        (
+            {"topology": "2x2", "num_slices": True},
+            TypeError,
+            "num_slices must be an integer",
+        ),
+        (
+            {"topology": "2x2", "slice_index": -1, "num_slices": 2},
+            ValueError,
+            "slice_index -1 is out of range",
+        ),
+        (
+            {"topology": "2x2", "slice_index": 2, "num_slices": 2},
+            ValueError,
+            "slice_index 2 is out of range",
+        ),
+        (
+            {"topology": "2x2", "slice_index": False, "num_slices": 2},
+            TypeError,
+            "slice_index must be an integer",
+        ),
+    ],
+)
+def test_get_torchtpu_env_vars_rank_and_port_validation(kwargs, exc_type, match):
+    with pytest.raises(exc_type, match=match):
+        ray.util.tpu.get_torchtpu_env_vars(**kwargs)
+
+
+def test_slice_and_subslice_hosts_accessor(monkeypatch):
+    """TPUHostInfo and get_hosts() preserve bundle host order without KV calls."""
+    slice_name = "slice-hosts-4x4"
+    nodes = [
+        {
+            "NodeID": f"node-{i}",
+            "Alive": True,
+            "NodeManagerAddress": f"10.0.1.{10 + i}",
+            "Resources": {"TPU": 4, "CPU": 4},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: slice_name,
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: str(i),
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "4x4",
+            },
+        }
+        for i in range(4)
+    ]
+    monkeypatch.setattr("ray.nodes", lambda: nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("get_hosts() must not call internal_kv")
+        ),
+    )
+
+    # Mock a 4x4 SlicePlacementGroup with 4 bundles per host (16 bundles total).
+    spg = object.__new__(ray.util.tpu.SlicePlacementGroup)
+    mock_pg = MagicMock()
+    spg._managed_pgs = [mock_pg]
+    spg._head_pgs = []
+    spg._pg_per_slice = False
+    spg._num_slices = 1
+    spg._num_hosts = 4
+    spg._num_bundles = 16
+    spg._topology = "4x4"
+
+    monkeypatch.setattr(
+        "ray.util.tpu.placement_group_table",
+        lambda pg: {
+            "bundles_to_node_id": {
+                h * 4 + b: f"node-{h}" for h in range(4) for b in range(4)
+            }
+        },
+    )
+
+    hosts_default = spg.get_hosts()
+    assert len(hosts_default) == 4
+    assert [h.rank for h in hosts_default] == [0, 1, 2, 3]
+    assert [h.slice_index for h in hosts_default] == [0, 0, 0, 0]
+    assert [h.tpu_worker_id for h in hosts_default] == [0, 1, 2, 3]
+    assert [h.node_id for h in hosts_default] == [
+        "node-0",
+        "node-1",
+        "node-2",
+        "node-3",
+    ]
+    assert [h.ip for h in hosts_default] == [
+        "10.0.1.10",
+        "10.0.1.11",
+        "10.0.1.12",
+        "10.0.1.13",
+    ]
+    assert [h.bundle_index for h in hosts_default] == [0, 4, 8, 12]
+    assert all(h.slice_name == slice_name for h in hosts_default)
+    assert spg.get_hosts(0) == hosts_default
+    assert [h.ip for h in hosts_default] == spg.get_worker_addrs(0)
+
+    # SubslicePlacementGroup.get_hosts() matches get_worker_addrs() in bundle
+    # host order (node-2, node-3) with 4 bundles per host (8 bundles total).
+    sub_pg = MagicMock(bundle_count=8)
+    monkeypatch.setattr(
+        "ray.util.tpu.placement_group_table",
+        lambda pg: {
+            "bundles_to_node_id": {
+                **{b: "node-2" for b in range(4)},
+                **{4 + b: "node-3" for b in range(4)},
+            }
+        },
+    )
+    sg = ray.util.tpu.SubslicePlacementGroup(
+        placement_group=sub_pg,
+        parent_topology="4x4",
+        subslice_topology="2x4",
+        subslice_index=0,
+        slice_name=slice_name,
+        num_hosts=2,
+        chips_per_host=4,
+        bundle_resources={"CPU": 1, "TPU": 1},
+        accelerator_version="v6e",
+    )
+    sg_hosts = sg.get_hosts()
+    assert [h.rank for h in sg_hosts] == [0, 1]
+    assert [h.slice_index for h in sg_hosts] == [0, 0]
+    assert [h.tpu_worker_id for h in sg_hosts] == [2, 3]
+    assert [h.ip for h in sg_hosts] == sg.get_worker_addrs()
+    assert [h.bundle_index for h in sg_hosts] == [0, 4]
+    assert all(h.slice_name == slice_name for h in sg_hosts)
+
+    with patch("ray.util.tpu.remove_placement_group"):
+        sg.shutdown()
+        spg.shutdown()
+    with pytest.raises(RuntimeError, match="shut down"):
+        sg.get_hosts()
+    with pytest.raises(RuntimeError, match="shut down"):
+        spg.get_hosts()
+    with pytest.raises(RuntimeError, match="shut down"):
+        spg.get_hosts(0)
+
+
+@pytest.mark.parametrize("pg_per_slice", [False, True])
+def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
+    """Multi-slice get_hosts() uses slice-local ranks, multi-bundle stride, and bounds checks."""
+    nodes = [
+        {
+            "NodeID": f"s{s}-n{i}",
+            "Alive": True,
+            "NodeManagerAddress": f"10.0.{s}.{10 + i}",
+            "Resources": {"TPU": 4, "CPU": 4},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: f"slice-{s}",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: str(i),
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+            },
+        }
+        for s in range(2)
+        for i in range(2)
+    ]
+    nodes_calls = 0
+
+    def _fake_nodes():
+        nonlocal nodes_calls
+        nodes_calls += 1
+        return nodes
+
+    monkeypatch.setattr("ray.nodes", _fake_nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("get_hosts() must not call internal_kv")
+        ),
+    )
+
+    # 2 slices x 2 hosts/slice x 4 bundles/host = 16 bundles total.
+    # Deliberately omit _pg_per_slice to verify compatibility when only _managed_pgs is set.
+    spg = object.__new__(ray.util.tpu.SlicePlacementGroup)
+    spg._head_pgs = []
+    spg._num_slices = 2
+    spg._num_hosts = 4
+    spg._num_bundles = 16
+    spg._topology = "2x4"
+
+    if pg_per_slice:
+        pg0, pg1 = MagicMock(name="pg0"), MagicMock(name="pg1")
+        spg._managed_pgs = [pg0, pg1]
+        tables = {
+            pg0: {
+                "bundles_to_node_id": {
+                    h * 4 + b: f"s0-n{h}" for h in range(2) for b in range(4)
+                }
+            },
+            pg1: {
+                "bundles_to_node_id": {
+                    h * 4 + b: f"s1-n{h}" for h in range(2) for b in range(4)
+                }
+            },
+        }
+    else:
+        pg0 = MagicMock(name="pg0")
+        spg._managed_pgs = [pg0]
+        tables = {
+            pg0: {
+                "bundles_to_node_id": {
+                    (s * 2 + h) * 4 + b: f"s{s}-n{h}"
+                    for s in range(2)
+                    for h in range(2)
+                    for b in range(4)
+                }
+            }
+        }
+
+    pg_table_calls = 0
+
+    def _fake_pg_table(pg):
+        nonlocal pg_table_calls
+        pg_table_calls += 1
+        return tables[pg]
+
+    monkeypatch.setattr("ray.util.tpu.placement_group_table", _fake_pg_table)
+
+    all_hosts = spg.get_hosts()
+    assert nodes_calls == 1
+    assert pg_table_calls == (2 if pg_per_slice else 1)
+    assert [h.rank for h in all_hosts] == [0, 1, 0, 1]
+    assert [h.slice_index for h in all_hosts] == [0, 0, 1, 1]
+    assert [h.node_id for h in all_hosts] == ["s0-n0", "s0-n1", "s1-n0", "s1-n1"]
+    assert [h.bundle_index for h in all_hosts] == (
+        [0, 4, 0, 4] if pg_per_slice else [0, 4, 8, 12]
+    )
+    assert [h.slice_name for h in all_hosts] == [
+        "slice-0",
+        "slice-0",
+        "slice-1",
+        "slice-1",
+    ]
+
+    s1_hosts = spg.get_hosts(1)
+    assert [h.rank for h in s1_hosts] == [0, 1]
+    assert [h.slice_index for h in s1_hosts] == [1, 1]
+    assert [h.node_id for h in s1_hosts] == ["s1-n0", "s1-n1"]
+    assert [h.bundle_index for h in s1_hosts] == ([0, 4] if pg_per_slice else [8, 12])
+
+    for bad_index in (True, False, "0", 0.0):
+        with pytest.raises(TypeError, match="slice_index must be an int"):
+            spg.get_hosts(bad_index)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="out of range"):
+        spg.get_hosts(-1)
+    with pytest.raises(ValueError, match="out of range"):
+        spg.get_hosts(2)
+
+
+def test_hosts_unplaced_dead_missing_labels_and_frozen(monkeypatch):
+    """Unplaced bundles, dead nodes, missing labels, fallback_slice_name, and immutability."""
+    from dataclasses import FrozenInstanceError
+
+    nodes = [
+        {
+            "NodeID": "node-alive",
+            "Alive": True,
+            "NodeManagerAddress": "10.0.2.1",
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-edge",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "2",
+            },
+        },
+        {
+            "NodeID": "node-dead",
+            "Alive": False,
+            "NodeManagerAddress": "10.0.2.2",
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-edge",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            },
+        },
+        {
+            "NodeID": "node-bad-wid-no-slice",
+            "Alive": True,
+            "NodeManagerAddress": "10.0.2.3",
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "not-an-int",
+            },
+        },
+    ]
+    monkeypatch.setattr("ray.nodes", lambda: nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("_resolve_hosts_from_pg must not call internal_kv")
+        ),
+    )
+    monkeypatch.setattr(
+        "ray.util.tpu.placement_group_table",
+        lambda pg: {
+            "bundles_to_node_id": {
+                0: "",  # unplaced bundle reported as empty string
+                # 1 missing entirely (unplaced)
+                2: "node-dead",
+                3: "node-bad-wid-no-slice",
+                4: "node-alive",
+            }
+        },
+    )
+
+    hosts = ray.util.tpu._resolve_hosts_from_pg(
+        pg=MagicMock(),
+        bundle_indices=[0, 1, 2, 3, 4],
+        slice_index=2,
+        fallback_slice_name="fallback-slice",
+    )
+    assert [h.rank for h in hosts] == [0, 1, 2, 3, 4]
+    assert [h.slice_index for h in hosts] == [2, 2, 2, 2, 2]
+    assert [h.bundle_index for h in hosts] == [0, 1, 2, 3, 4]
+    for h in hosts[:3]:
+        assert h.node_id is None
+        assert h.ip is None
+        assert h.tpu_worker_id is None
+        assert h.slice_name == "fallback-slice"
+    assert hosts[3].node_id == "node-bad-wid-no-slice"
+    assert hosts[3].ip == "10.0.2.3"
+    assert hosts[3].tpu_worker_id is None
+    assert hosts[3].slice_name == "fallback-slice"
+    assert hosts[4].node_id == "node-alive"
+    assert hosts[4].tpu_worker_id == 2
+    assert hosts[4].slice_name == "slice-edge"
+
+    # Without fallback_slice_name, missing slice label resolves to None.
+    no_fallback = ray.util.tpu._resolve_hosts_from_pg(
+        pg=MagicMock(),
+        bundle_indices=[1, 3],
+    )
+    assert [h.slice_name for h in no_fallback] == [None, None]
+    assert [h.slice_index for h in no_fallback] == [0, 0]
+
+    info = ray.util.tpu.TPUHostInfo(
+        rank=0,
+        node_id="n0",
+        ip="10.0.0.1",
+        tpu_worker_id=0,
+        slice_name="s0",
+        bundle_index=0,
+    )
+    assert info.slice_index == 0
+    with pytest.raises(FrozenInstanceError):
+        info.rank = 1  # type: ignore[misc]
 
 
 if __name__ == "__main__":

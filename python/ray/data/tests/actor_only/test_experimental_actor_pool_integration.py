@@ -218,7 +218,6 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     op._ray_remote_args = {"_actor_generator_backpressure_num_objects": 0}
     op._ray_actor_task_remote_args = {}
     task_id_1 = _tid(1)
-    task_id_2 = _tid(2)
     bank = ResourceBank()
     pool, _ = _build_pool(_ProbeWorker)
     pool._actor_to_id[actor] = actor_id
@@ -244,7 +243,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     bank.maybe_register_actor(op=op, actor_id=actor_id, node_id=node_id)
     bank.on_task_submitted(actor_id=actor_id, task_id=task_id_1, input_bms=[])
 
-    assert op.output_backpressured_fraction() == (0, 1)
+    assert pool.is_output_backpressured(actor_id) is False
 
     bm = BlockMetadata(
         num_rows=1,
@@ -258,7 +257,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         bm=bm,
         task_id=task_id_1,
     )
-    assert op.output_backpressured_fraction() == (0, 1)
+    assert pool.is_output_backpressured(actor_id) is False
 
     bank.on_new_output(
         op=op,
@@ -266,20 +265,13 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         bm=bm,
         task_id=task_id_1,
     )
-    assert op.output_backpressured_fraction() == (1, 1)
+    # Two unconsumed outputs fill the 2-output limit.
+    assert pool.is_output_backpressured(actor_id) is True
 
-    op._task_ray_id[2] = task_id_2
-    op._data_tasks[2] = _FakeDataTask(task_idx=2, task_id=task_id_2)
-    bank.on_task_submitted(actor_id=actor_id, task_id=task_id_2, input_bms=[])
-    assert op.output_backpressured_fraction() == (2, 2)
-
+    # Completing the task leaves its outputs unconsumed: still backpressured.
     op._data_tasks.pop(1)
     bank.on_task_completed(op=op, task_id=task_id_1)
-    assert op.output_backpressured_fraction() == (1, 1)
-
-    pool._id_to_actor.pop(actor_id)
-    bank.deregister_actor(actor_id=actor_id)
-    assert op.output_backpressured_fraction() == (0, 0)
+    assert pool.is_output_backpressured(actor_id) is True
 
 
 _MiB = 1 << 20
@@ -663,7 +655,7 @@ def test_on_task_completed_tolerates_released_actor(two_node_cluster):
 
         # Force-release the actor while a task is still in flight; releasing
         # reverses the in-flight accounting.
-        pool._release_running_actor(a)
+        pool._release_running_actor(a, force=False)
         assert pool._total_num_tasks_in_flight == 0
 
         # The in-flight task's (failed) completion arrives afterwards: it must be
@@ -698,7 +690,7 @@ def test_output_limits_tolerate_released_actor(two_node_cluster):
 
         # Released actor (force-kill / death) with a lingering task ref: no
         # constraint, no KeyError.
-        pool._release_running_actor(a)
+        pool._release_running_actor(a, force=False)
         assert not pool.has_actor(id_a)
         assert pool.output_bytes_limit(id_a) == float("inf")
         assert pool.output_count_limit(id_a) == float("inf")

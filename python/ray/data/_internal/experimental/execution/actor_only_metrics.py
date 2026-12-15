@@ -701,12 +701,8 @@ class ActorOnlyMetrics:
         for op, op_state in topology.items():
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
-            # Periodic observer: read the operator's cached count rather than
-            # paying for the per-actor scan; the accessor recomputes only when
-            # no exact-value caller has refreshed it recently.
-            blocked, _serving = op.cached_output_backpressured_actors()
             self._op_output_backpressured_actors.set(
-                blocked,
+                op.actor_pool.num_output_backpressured_actors(),
                 tags={"dataset": self._dataset_id, "operator": op_state.op_tag()},
             )
 

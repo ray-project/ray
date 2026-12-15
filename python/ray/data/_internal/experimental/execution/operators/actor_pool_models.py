@@ -13,7 +13,16 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeGuard,
+    Union,
+)
 
 from ray.core.generated import gcs_pb2
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
@@ -143,8 +152,16 @@ class ScaleDownRequest(ActorPoolScalingRequest):
         )
 
 
-# What ``scale_where`` hands the pools.
+# A request the sizer placed, as the pools take it.
 PlacedScalingRequest = Union[ScaleUpRequest, ScaleDownRequest]
+
+
+def actor_pool_request_specifies_node(
+    request: ActorPoolScalingRequest,
+) -> TypeGuard[PlacedScalingRequest]:
+    """Whether ``request`` names where its actors go or come from. A plain
+    ``ActorPoolScalingRequest`` is only a count: ``delta`` actors, no nodes."""
+    return isinstance(request, (ScaleUpRequest, ScaleDownRequest))
 
 
 @dataclass

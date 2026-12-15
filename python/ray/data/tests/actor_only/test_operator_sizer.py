@@ -44,6 +44,8 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     DrainReason,
+    ScaleDownRequest,
+    ScaleUpRequest,
     _DrainingActorInfo,
 )
 from ray.data._internal.experimental.execution.operators.placement_constraints import (
@@ -52,6 +54,7 @@ from ray.data._internal.experimental.execution.operators.placement_constraints i
 from ray.data._internal.experimental.execution.sizer import placement_view
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     OpPlacementView,
+    max_placeable_actors,
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     OpShareWindow,
@@ -100,8 +103,8 @@ from ray.data._internal.experimental.execution.sizer.policy.warmup import (
     WarmupShares,
 )
 from ray.data._internal.experimental.execution.sizer.scale_where import (
-    compute_favored_nodes,
-    place_downscales,
+    SnapshotPlacement,
+    pick_downscale,
     resolve_evictions,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
@@ -111,7 +114,12 @@ from ray.data._internal.experimental.execution.sizer.telemetry import (
 from ray.data._internal.logical.operators.write_operator import Write
 from ray.data._internal.util import GiB, MiB
 from ray.data.context import DataContext
-from ray.data.tests.actor_only.actor_only_test_utils import FakeClock, fake_pg
+from ray.data.tests.actor_only.actor_only_test_utils import (
+    FakeClock,
+    FirstFitPlacement,
+    fake_pg,
+    first_fit_ledger,
+)
 from ray.util.scheduling_strategies import (
     In,
     NodeAffinitySchedulingStrategy,
@@ -120,6 +128,17 @@ from ray.util.scheduling_strategies import (
 )
 
 _NODE_ID_KEY = "ray.io/node-id"
+# An upscale ask larger than anything fits: the grant is then how many fit.
+_ALL = 1_000
+
+
+def _granted(ledger, op, want: int) -> int:
+    """How many of ``want`` actors ``ledger`` grants ``op``."""
+    if want == 0:
+        return 0
+    request = ledger.grant_op_up_to(op, ActorPoolScalingRequest.upscale(delta=want))
+    return request.delta if request is not None else 0
+
 
 # The real builder, before the fixture below swaps it out.
 _build_op_placement_view = placement_view.build_op_placement_view
@@ -242,6 +261,11 @@ class _FakePool:
 
     def num_reclaimable_draining_actors(self):
         return self.reclaimable
+
+    def reclaimable_node_ids(self, *, limit):
+        if self.node is None:
+            return []
+        return [self.node] * min(limit, self.reclaimable)
 
     def release_expired_pending_actors(self):
         self.upkeep_calls += 1
@@ -398,11 +422,20 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def build_placement_view(self, rank_victims=False):
         if self._canned_view is not None:
             return self._canned_view
+        # The same picture as ``actor_counts_by_node``: the pool's actors, on
+        # this fake's node.
+        num_pending = self._pool.num_pending_actors()
+        num_running = self._pool.total_size() - num_pending
+        nodes = [self._node] if self._node else []
         return _placement_view(
             per_actor=self._pool.per_actor_resource_usage(),
-            actors_by_node=(
-                {self._node: self._pool.total_size()} if self._node else {}
-            ),
+            actors_by_node={n: self._pool.total_size() for n in nodes},
+            victim_ids_by_node={
+                n: [f"{self.name}-r{i}" for i in range(num_running)] for n in nodes
+            },
+            pending_ids_by_node={
+                n: [f"{self.name}-p{i}" for i in range(num_pending)] for n in nodes
+            },
         )
 
     def actor_counts_by_node(self):
@@ -1279,9 +1312,9 @@ def test_pg_bundles_are_per_bundle_slots(caplog, propagate_logs):
         pg_free=free,
         bundles=bundles.static_bundles_by_op,
     )
-    ledger = ConstraintAwareCapacityLedger(snapshot)
-    assert ledger.max_upscale_delta(anywhere) == 4
-    assert ledger.max_upscale_delta(big) == 0  # 4 GPU free, but split in two
+    assert _granted(first_fit_ledger(snapshot), anywhere, _ALL) == 4
+    # 4 GPU free, but split in two.
+    assert _granted(first_fit_ledger(snapshot), big, _ALL) == 0
 
 
 def test_placement_group_bundles_are_not_free_for_non_pg_ops():
@@ -1356,8 +1389,8 @@ def test_sizer_measures_core_placed_caps(pg, uses_fn, pool_kwargs, expected_cap)
         op._placement_constraint = PlacementConstraint(placement_group=cast(Any, pg))
     sizer, _ = _bootstrapped(op, view=view, pg_bundles_by_id=pg_bundles_by_id)
     # Nothing running yet, so the whole cap is free.
-    ledger = ConstraintAwareCapacityLedger(_snapshot_of(sizer))
-    assert ledger.max_upscale_delta(op) == expected_cap
+    ledger = first_fit_ledger(_snapshot_of(sizer))
+    assert _granted(ledger, op, _ALL) == expected_cap
     assert build_op_profile(op).pg_managed
 
 
@@ -1848,11 +1881,16 @@ class _LedgerOp:
     """Duck-typed op the ledger reads its per-actor shape and reclaimable
     count off."""
 
-    def __init__(self, per_actor=None, reclaimable=0):
+    def __init__(self, per_actor=None, reclaimable=0, actors_by_node=None):
         shape = per_actor or ExecutionResources(cpu=1)
+        self.actor_counts_by_node = lambda: {
+            node_id: {ActorStatus.ACTIVE: n}
+            for node_id, n in (actors_by_node or {}).items()
+        }
         self.actor_pool = SimpleNamespace(
             per_actor_resource_usage=lambda: shape,
             num_reclaimable_draining_actors=lambda: reclaimable,
+            reclaimable_node_ids=lambda *, limit: ["n1"] * min(limit, reclaimable),
         )
 
 
@@ -1874,7 +1912,7 @@ def _snapshot(
         reserved_by_node=dict(free),
         schedulable_nodes_by_op=schedulable_nodes_by_op,
         pg_free_by_bundle=dict(pg_free or {}),
-        schedulable_bundles_by_op=dict(bundles or {}),
+        pg_slots=PlacementGroupSlots(static_bundles_by_op=dict(bundles or {})),
         unknown_pg_headroom_by_op=unknown_pg_headroom or {},
     )
 
@@ -1884,11 +1922,11 @@ def test_ledger_is_per_node_and_constraint_aware():
     # floor(6/2)=3 -- fragmentation is visible.
     op = cast(Any, _LedgerOp(ExecutionResources(cpu=2)))
     free = {"a": ExecutionResources(cpu=3), "b": ExecutionResources(cpu=3)}
-    ledger = ConstraintAwareCapacityLedger(_snapshot(free, {op: None}))
-    assert ledger.max_upscale_delta(op) == 2
+    ledger = first_fit_ledger(_snapshot(free, {op: None}))
+    assert _granted(ledger, op, _ALL) == 2
 
     # op1 eligible on all; op2 only on the shared GPU nodes. Granting op2
-    # first consumes the shared nodes, so op1 then sees less.
+    # first consumes the shared nodes, so op1 then gets none.
     op1 = cast(Any, _LedgerOp(ExecutionResources(gpu=1)))
     op2 = cast(Any, _LedgerOp(ExecutionResources(gpu=1)))
     free = {
@@ -1897,65 +1935,76 @@ def test_ledger_is_per_node_and_constraint_aware():
         "g2": ExecutionResources(gpu=4),
     }
     match = {op1: None, op2: frozenset({"g1", "g2"})}
-    ledger = ConstraintAwareCapacityLedger(_snapshot(free, match))
-    assert ledger.max_upscale_delta(op2) == 8  # 2 GPU nodes x 4
-    ledger.grant(op2, 8)
-    assert ledger.max_upscale_delta(op2) == 0
-    assert ledger.max_upscale_delta(op1) == 0  # the GPU nodes are drained
+    ledger = first_fit_ledger(_snapshot(free, match))
+    assert _granted(ledger, op2, _ALL) == 8  # 2 GPU nodes x 4
+    assert _granted(ledger, op1, _ALL) == 0  # the GPU nodes are drained
 
 
-def test_ledger_reclaimable_accounting():
-    # A node with room for 4 actors + 3 draining actors this op can reclaim:
-    # max_upscale_delta = 4 + 3. Granting the 3 reclaimable takes them back from
-    # their held slots and consumes ZERO free, so a peer contending for the
-    # same node still sees the full 4; granting past them debits free.
+@pytest.mark.parametrize(
+    "want, granted, peer_granted",
+    [
+        # The 3 reclaimable come back from their held slots and take no free
+        # room, so the peer still gets all 4.
+        pytest.param(3, 3, 4, id="reclaim-only"),
+        pytest.param(5, 5, 2, id="reclaim-then-new"),
+        pytest.param(_ALL, 7, 0, id="all"),
+    ],
+)
+def test_ledger_reclaimable_accounting(want, granted, peer_granted):
+    """A node with room for 4 actors, and 3 draining actors the op can
+    reclaim. The op's grant goes first, then a peer's on the same node."""
     op = cast(Any, _LedgerOp(ExecutionResources(cpu=1), reclaimable=3))
     peer = cast(Any, _LedgerOp(ExecutionResources(cpu=1)))
     free = {"n1": ExecutionResources(cpu=4)}
-    ledger = ConstraintAwareCapacityLedger(_snapshot(free, {op: None, peer: None}))
-    assert ledger.max_upscale_delta(op) == 7
-    ledger.grant(op, 3)
-    assert ledger.max_upscale_delta(peer) == 4
-    ledger.grant(op, 5)  # 3 reclaimed + 2 new
-    assert ledger.max_upscale_delta(peer) == 2
+    ledger = first_fit_ledger(_snapshot(free, {op: None, peer: None}))
+    assert (_granted(ledger, op, want), _granted(ledger, peer, _ALL)) == (
+        granted,
+        peer_granted,
+    )
 
 
 def test_ledger_pg_per_actor_ops_size_against_headroom():
     op = cast(Any, _LedgerOp(ExecutionResources(gpu=1)))
-    ledger = ConstraintAwareCapacityLedger(
+    ledger = first_fit_ledger(
         _snapshot(
             {"n1": ExecutionResources(cpu=8)},
             {op: None},
             unknown_pg_headroom={op: 3},
         )
     )
-    assert ledger.max_upscale_delta(op) == 3
-    ledger.grant(op, 5)  # capped at remaining
-    assert ledger.max_upscale_delta(op) == 0
+    assert _granted(ledger, op, 5) == 3  # capped at the headroom
+    assert ledger.unknown_pg_headroom[op] == 0
 
 
 def test_ledger_unknown_pg_ops_revive_draining_actors_on_top_of_headroom():
     # 2 revivable draining actors and room for 1 more under max_size (whose
     # headroom already counts the draining ones): reviving needs no new room.
     op = cast(Any, _LedgerOp(ExecutionResources(gpu=1), reclaimable=2))
-    ledger = ConstraintAwareCapacityLedger(
-        _snapshot({}, {op: None}, unknown_pg_headroom={op: 1})
-    )
-    assert ledger.max_upscale_delta(op) == 3
-    ledger.grant(op, 2)  # both revived: the headroom is untouched
+    snapshot = _snapshot({}, {op: None}, unknown_pg_headroom={op: 1})
+    assert _granted(first_fit_ledger(snapshot), op, _ALL) == 3
+    ledger = first_fit_ledger(snapshot)
+    _granted(ledger, op, 2)  # both revived: the headroom is untouched
     assert ledger.unknown_pg_headroom[op] == 1
-    ledger.grant(op, 3)  # 2 revived + 1 new: spends it
+    _granted(ledger, op, 3)  # 2 revived + 1 new: spends it
     assert ledger.unknown_pg_headroom[op] == 0
 
 
-def test_ledger_ops_sharing_a_pg_spend_the_same_bundles():
+@pytest.mark.parametrize(
+    "num_gpu_actors, cpu_actors_fit",
+    [
+        pytest.param(0, 4, id="cpu-op-alone"),
+        pytest.param(2, 2, id="bundles-2-and-3-untouched"),
+        pytest.param(4, 0, id="every-bundle-short-a-cpu"),
+    ],
+)
+def test_ledger_ops_sharing_a_pg_spend_the_same_bundles(num_gpu_actors, cpu_actors_fit):
     """4 bundles of {1 GPU, 4 CPU}. Alone, each op fits 4. Jointly they do
     not: every GPU actor also takes a CPU, leaving no bundle with the 4 CPU
     the other op's actor needs -- which a per-op actor cap cannot see."""
     gpu_op = cast(Any, _LedgerOp(ExecutionResources(cpu=1, gpu=1)))
     cpu_op = cast(Any, _LedgerOp(ExecutionResources(cpu=4)))
     keys = tuple(BundleKey("pg1", i) for i in range(4))
-    ledger = ConstraintAwareCapacityLedger(
+    ledger = first_fit_ledger(
         _snapshot(
             {},
             {},
@@ -1963,25 +2012,79 @@ def test_ledger_ops_sharing_a_pg_spend_the_same_bundles():
             bundles={gpu_op: keys, cpu_op: keys},
         )
     )
-    assert ledger.max_upscale_delta(gpu_op) == 4
-    assert ledger.max_upscale_delta(cpu_op) == 4
-    ledger.grant(gpu_op, 2)
-    assert ledger.max_upscale_delta(cpu_op) == 2  # bundles 2 and 3 untouched
-    ledger.grant(gpu_op, 2)
-    assert ledger.max_upscale_delta(cpu_op) == 0
+    assert _granted(ledger, gpu_op, num_gpu_actors) == num_gpu_actors
+    assert _granted(ledger, cpu_op, _ALL) == cpu_actors_fit
 
 
-def test_ledger_grants_do_not_reach_where():
-    """A grant is a count WHERE places later, so only the ledger's own map
-    loses it; the snapshot's free map, which WHERE places into, keeps it.
-    Later grants in the same tick see less room."""
+def test_ledger_grants_leave_the_snapshot_intact():
+    """A grant debits only the ledger's own free map, so later grants in the
+    same tick see less room; the snapshot's free map keeps it."""
     op = cast(Any, _LedgerOp(ExecutionResources(cpu=1)))
     snapshot = _snapshot({"n1": ExecutionResources(cpu=3)}, {op: None})
-    ledger = ConstraintAwareCapacityLedger(snapshot)
+    ledger = first_fit_ledger(snapshot)
 
-    ledger.grant(op, 1)
-    assert ledger.max_upscale_delta(op) == 2
-    assert snapshot.free_by_node["n1"] == ExecutionResources(cpu=3)
+    _granted(ledger, op, 1)
+    assert (ledger.free["n1"], snapshot.free_by_node["n1"]) == (
+        ExecutionResources(cpu=2),
+        ExecutionResources(cpu=3),
+    )
+
+
+class _SpreadOnePerNode(FirstFitPlacement):
+    """Puts at most one new actor on each node, as locality placement spreads
+    actors toward their data, and ranks nodes last id first."""
+
+    def place_upscale(self, op, *, free, num_new, num_to_reclaim):
+        per_actor = op.actor_pool.per_actor_resource_usage()
+        nodes = []
+        for node_id in sorted(free):
+            if len(nodes) < num_new and max_placeable_actors(free[node_id], per_actor):
+                free[node_id] = free[node_id].subtract(per_actor)
+                nodes.append(node_id)
+        return nodes
+
+    def rank_nodes(self, op, nodes):
+        return sorted(nodes, reverse=True)
+
+
+def test_ledger_grants_only_what_its_placement_places():
+    """The ledger places a grant's new actors and grants only the ones it
+    placed, as a request on their nodes. Two 2-CPU nodes fit four 1-CPU
+    actors, but the placer puts one per node: of 4 wanted, 1 reclaims a
+    draining actor and 2 are placed. That leaves 1 CPU on each node, so a
+    2-CPU actor gets nothing, though first-fit packing would have left a
+    whole node free for it."""
+    small = cast(Any, _LedgerOp(ExecutionResources(cpu=1), reclaimable=1))
+    big = cast(Any, _LedgerOp(ExecutionResources(cpu=2)))
+    free = {"n1": ExecutionResources(cpu=2), "n2": ExecutionResources(cpu=2)}
+    snapshot = _snapshot(free, {small: None, big: None})
+    ledger = ConstraintAwareCapacityLedger(
+        snapshot, placement=_SpreadOnePerNode(snapshot)
+    )
+
+    assert ledger.grant_op_up_to(
+        small, ActorPoolScalingRequest.upscale(delta=4, reason="busy")
+    ) == ScaleUpRequest.on_nodes(("n1", "n2"), num_to_reclaim=1, reason="busy")
+    assert _granted(ledger, big, 1) == 0
+
+
+def test_make_room_frees_the_node_placement_ranks_first():
+    """A blocked op makes room where placement would put the short op's
+    actor: on the node placement ranks first, not the first by id."""
+    short = cast(Any, _LedgerOp(ExecutionResources(cpu=1)))
+    blocked = cast(
+        Any, _LedgerOp(ExecutionResources(cpu=1), actors_by_node={"n1": 1, "n2": 1})
+    )
+    free = {"n1": ExecutionResources(cpu=0), "n2": ExecutionResources(cpu=0)}
+    snapshot = _snapshot(free, {short: None, blocked: None})
+    ledger = ConstraintAwareCapacityLedger(
+        snapshot, placement=_SpreadOnePerNode(snapshot)
+    )
+
+    assert _granted(ledger, short, 1) == 0
+    assert ledger.make_room(
+        blocked, ActorPoolScalingRequest.downscale(delta=-2, force=True)
+    ) == ScaleDownRequest.on_nodes(["n2"], force=True)
 
 
 def test_next_and_prev_actor_pool_ops_look_through_non_pool_ops():
@@ -2006,7 +2109,6 @@ def _feat(
     gpu=False,
     fixed=False,
     large_memory=False,
-    below_min=False,
     eligible=0,
 ):
     return OpOrderingSignals(
@@ -2016,7 +2118,6 @@ def _feat(
         is_gpu=gpu,
         is_fixed_concurrency=fixed,
         is_large_memory=large_memory,
-        below_min_size=below_min,
         num_schedulable_nodes=eligible,
     )
 
@@ -2038,30 +2139,6 @@ def _feat(
             },
             ["pg", "embed", "gpu", "fixed", "decode", "write", "read"],
             id="tiers",
-        ),
-        # Below min_size goes ahead of placement groups; within it, ops keep
-        # their tier order.
-        pytest.param(
-            {
-                "pg": _feat(0, pg=True),
-                "gpu": _feat(1, gpu=True),
-                "starved_gpu": _feat(2, gpu=True, below_min=True),
-                "starved_cpu": _feat(3, below_min=True),
-            },
-            ["starved_gpu", "starved_cpu", "pg", "gpu"],
-            id="below-min-size-first",
-        ),
-        # Initial sizing: every op is below min. A labeled op still goes ahead
-        # of a sink-most unconstrained op, which would otherwise take its nodes.
-        pytest.param(
-            {
-                "read": _feat(0, below_min=True),
-                "labeled": _feat(1, selector=True, fixed=True, below_min=True),
-                "hog": _feat(2, below_min=True),
-                "write": _feat(3, below_min=True),
-            },
-            ["labeled", "write", "hog", "read"],
-            id="all-below-min-keeps-tiers",
         ),
         pytest.param(
             {"a": _feat(0, gpu=True), "b": _feat(1, gpu=True)},
@@ -2096,22 +2173,20 @@ def test_scarcity_first_ordering(feats, expected):
 
 
 @pytest.mark.parametrize(
-    "pool_kwargs,large_memory,below_min",
+    "pool_kwargs,large_memory",
     [
         # Default reservation is 4 GiB per CPU less the system's share: not large.
-        pytest.param(dict(cpu=1, memory=3 * GiB), False, False, id="default-memory"),
-        pytest.param(dict(cpu=1, memory=8 * GiB), True, False, id="large-memory"),
-        pytest.param(dict(cpu=2, memory=8 * GiB), False, False, id="4gib-per-cpu"),
-        pytest.param(dict(cpu=1, running=1), False, True, id="below-min"),
+        pytest.param(dict(cpu=1, memory=3 * GiB), False, id="default-memory"),
+        pytest.param(dict(cpu=1, memory=8 * GiB), True, id="large-memory"),
+        pytest.param(dict(cpu=2, memory=8 * GiB), False, id="4gib-per-cpu"),
     ],
 )
-def test_ordering_signals_from_operator(pool_kwargs, large_memory, below_min):
+def test_ordering_signals_from_operator(pool_kwargs, large_memory):
     kwargs = dict(min_size=2, max_size=10, running=2)
     kwargs.update(pool_kwargs)
     op = _FakeOp("op", _FakePool(**kwargs))
     signals = OpOrderingSignals.from_operator(op, topo_index=0)
     assert signals.is_large_memory == large_memory
-    assert signals.below_min_size == below_min
 
 
 def test_ordered_ops_use_snapshot_eligibility_for_specificity():
@@ -2515,7 +2590,7 @@ class _PickFirstNodes:
         pytest.param(True, -4, ("p1", "p2"), ("n1", "n1"), id="completed-release"),
     ],
 )
-def test_place_downscales_sheds_untargeted_pendings_by_id(
+def test_pick_downscale_sheds_untargeted_pendings_by_id(
     completed, delta, expected_pending, expected_nodes
 ):
     op = _FakeOp(
@@ -2528,28 +2603,32 @@ def test_place_downscales_sheds_untargeted_pendings_by_id(
         ),
         untargeted_pending_ids=["p1", "p2"],
     )
-    placed: Dict[Any, Any] = {}
-    place_downscales(
-        placed=placed,
-        request={op: ActorPoolScalingRequest(delta=delta)},
-        views={op: view},
-        favored=set(),
-        free={},
+    nodes, pending_ids = pick_downscale(
+        op,
+        view,
+        count=-delta,
+        favored_nodes=set(),
         placement=cast(Any, _PickFirstNodes()),
-        evicted_ops=set(),
     )
-    req = placed[op]
-    assert req.delta == delta
-    assert req.pending_ids == expected_pending
-    assert req.nodes == expected_nodes
+    assert (tuple(nodes), tuple(pending_ids)) == (expected_nodes, expected_pending)
 
 
-def _favored_nodes_on_gpu_nodes(unmet: int):
-    """Four nodes with 8 CPUs and 1 GPU each. A GPU op (1 CPU + 1 GPU per
-    actor) is ``unmet`` actors short. On g3 and g4 its GPU is free but CPU
-    actors hold every CPU, so the ledger has no room for it there. CPUs
-    freed on g1 or g2, whose GPU it already uses, never help it. Returns the
-    nodes a CPU op's 4-actor downscale should favor, and the CPU op's view."""
+@pytest.mark.parametrize(
+    "unmet, expected_nodes",
+    [
+        # The GPU op is 2 short. Its GPU is free on g3 and g4, where CPU
+        # actors hold every CPU: removing them there lets it place. CPUs freed
+        # on g1 or g2, whose GPU it already uses, never help it.
+        pytest.param(2, {"g3": 2, "g4": 2}, id="frees-where-the-short-op-fits"),
+        # Nobody is short: the downscale takes actors from the first nodes.
+        pytest.param(0, {"g1": 2, "g2": 1, "g3": 1}, id="nobody-short"),
+    ],
+)
+def test_idle_downscale_frees_capacity_where_a_short_upscaler_fits(
+    unmet, expected_nodes
+):
+    """An idle CPU op's 4-actor downscale, on four nodes with 8 CPUs and 1
+    GPU each, while a GPU op (1 CPU + 1 GPU per actor) is ``unmet`` short."""
     nodes = ("g1", "g2", "g3", "g4")
     free = {
         "g1": ExecutionResources(cpu=3, gpu=0),
@@ -2562,51 +2641,34 @@ def _favored_nodes_on_gpu_nodes(unmet: int):
         _FakePool(min_size=1, max_size=10, cpu=1, gpu=1),
         view=_placement_view(per_actor=ExecutionResources(cpu=1, gpu=1)),
     )
-    cpu_view = _placement_view(
-        per_actor=ExecutionResources(cpu=1),
-        victim_ids_by_node={
-            "g1": ["a", "b"],
-            "g2": ["c"],
-            "g3": ["d", "e"],
-            "g4": ["f", "g"],
-        },
-    )
+    victims = {"g1": ["a", "b"], "g2": ["c"], "g3": ["d", "e"], "g4": ["f", "g"]}
     cpu_op = _FakeOp(
-        "preprocess", _FakePool(min_size=1, max_size=40, cpu=1), view=cpu_view
+        "preprocess",
+        _FakePool(min_size=1, max_size=40, cpu=1),
+        view=_placement_view(
+            per_actor=ExecutionResources(cpu=1), victim_ids_by_node=victims
+        ),
     )
+    cpu_op.actor_counts = {
+        node_id: Counter({ActorStatus.ACTIVE: len(ids)})
+        for node_id, ids in victims.items()
+    }
     snapshot = ClusterStateSnapshot(
         schedulable_nodes_by_op={op: frozenset(nodes) for op in (gpu_op, cpu_op)},
         reserved_by_node={n: ExecutionResources(cpu=8, gpu=1) for n in nodes},
         free_by_node=free,
     )
-    favored = compute_favored_nodes(
-        request=cast(Any, {cpu_op: ActorPoolScalingRequest.downscale(delta=-4)}),
-        # As the sizer passes it: only ops that are short.
-        unmet=cast(Any, {gpu_op: unmet} if unmet > 0 else {}),
-        views=cast(Any, {cpu_op: cpu_view}),
-        capacity=snapshot,
-        free=free,
-        placement=LocalityBasedActorPlacement(),
-        profiles=OpProfiles(_topology(cpu_op, gpu_op)),
-        ordered_ops=(gpu_op, cpu_op),
+    ledger = ConstraintAwareCapacityLedger(
+        snapshot,
+        placement=SnapshotPlacement(LocalityBasedActorPlacement(), snapshot),
     )
-    return favored, cpu_view
+    if unmet:
+        assert _granted(ledger, gpu_op, unmet) == 0
 
-
-def test_downscales_free_capacity_where_a_short_upscaler_fits():
-    """Downscales remove CPU actors on g3 and g4, where the freed CPUs let
-    the short GPU op place."""
-    favored, cpu_view = _favored_nodes_on_gpu_nodes(unmet=2)
-    assert favored == {"g3", "g4"}
-    victims = LocalityBasedActorPlacement().pick_downscale_nodes(
-        cpu_view, count=4, favored_nodes=favored
+    request = ledger.place_downscale(
+        cpu_op, ActorPoolScalingRequest.downscale(delta=-4)
     )
-    assert sorted(victims) == ["g3", "g3", "g4", "g4"]
-
-
-def test_downscales_favor_no_node_when_nobody_is_short():
-    favored, _ = _favored_nodes_on_gpu_nodes(unmet=0)
-    assert favored == set()
+    assert request is not None and Counter(request.nodes) == expected_nodes
 
 
 def test_resolve_evictions_mixed_overage_takes_one_actor_per_dimension():
