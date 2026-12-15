@@ -71,13 +71,12 @@ STEP_RULE_DIRECTION: Dict[OpRule, Direction] = {
 
 @dataclass(frozen=True)
 class OpDecision:
-    """One op's rule this tick, and its request, or None for no change. A
-    downscale is a count that WHERE places. An upscale is a
-    ``ScaleUpRequest`` the ledger already placed."""
+    """One op's rule this tick, and its request, or None for no change. The
+    ledger placed the request: an upscale is a ``ScaleUpRequest`` and a
+    downscale a ``ScaleDownRequest``."""
 
     rule: OpRule
     request: Optional["ActorPoolScalingRequest"] = None
-    # Actors an upscale wanted that free capacity could not hold this tick.
-    # WHERE uses it to pick downscale victims on nodes where the capacity
-    # they free would fit this op's actors.
+    # [Logging Only] Actors an upscale wanted that free capacity could not hold this tick,
+    # for the decision log. The ledger tracks what is still short itself.
     unmet: int = 0

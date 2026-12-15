@@ -33,7 +33,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     PlacedScalingRequest,
-    ScaleUpRequest,
+    actor_pool_request_specifies_node,
 )
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     ActorPlacementStrategy,
@@ -45,8 +45,6 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
 )
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
-    ExecutionResourcesByNode,
-    ScalingRequests,
 )
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
@@ -77,11 +75,8 @@ from ray.data._internal.experimental.execution.sizer.policy.states import (
     SizerPhase,
 )
 from ray.data._internal.experimental.execution.sizer.scale_where import (
-    build_placement_views,
-    compute_favored_nodes,
+    SnapshotPlacement,
     evict_from_reclaimed_nodes,
-    place_downscales,
-    upscale_placement_view,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,
@@ -279,19 +274,9 @@ class OperatorSizer:
     ) -> OpDecisions:
         """Step 1: pick one rule and count per op. Upscales take capacity
         from the tick's ledger in priority order, which is also the order
-        the decisions come back in. The ledger places each upscale's new
-        actors as it grants them, so an upscale decision's request is a
-        ``ScaleUpRequest`` naming its nodes.
+        the decisions come back in. The ledger places every request as it
+        decides it, so each decision's request names its nodes.
         """
-
-        def place_upscale(
-            op: ExperimentalActorPoolMapOperator,
-            free: ExecutionResourcesByNode,
-            num_new: int,
-            num_to_reclaim: int,
-        ) -> List[NodeIdStr]:
-            view = upscale_placement_view(op, snapshot, num_to_reclaim=num_to_reclaim)
-            return self._placement.place_upscale(view, free=free, count=num_new)
 
         decision_ctx = DecisionContext.from_snapshot(
             snapshot=snapshot,
@@ -300,7 +285,7 @@ class OperatorSizer:
             apmo_profiles=self._profiles,
             now=self._clock(),
             bottleneck_snapshot=bottleneck_snapshot,
-            place_upscale=place_upscale,
+            placement=SnapshotPlacement(self._placement, snapshot),
         )
         decisions = self._policy.decide(ctx=decision_ctx)
         self._telemetry.warn_unplaceable_ops(topology=self._topology, snapshot=snapshot)
@@ -318,89 +303,33 @@ class OperatorSizer:
         decisions: OpDecisions,
         snapshot: ClusterStateSnapshot,
     ) -> PlacedRequests:
-        """Step 2: give every count its nodes, in the order of
-        ``decisions``:
-
-        1. downscale off nodes being removed from the dataset's allocation
-        2. resolve downscales to the nodes they remove actors from
-        3. hand on upscales, which the ledger already placed
-
-        Stateless across ticks: placement is re-derived from current state
-        every time, so a failed placement or a slow drain retries when the
-        policy asks for the delta again next tick.
+        """Step 2: evict actors off nodes being removed from the dataset's
+        allocation, then hand on each decision's request, which the ledger
+        already placed. Eviction takes precedence over an evicted op's
+        decision this tick; the policy asks again next tick.
         """
-        counts: ScalingRequests = {
-            op: decision.request
-            for op, decision in decisions.items()
-            if decision.request is not None
-        }
-        unmet = {op: d.unmet for op, d in decisions.items() if d.unmet > 0}
-        return PlacedRequests(
-            by_op=self._place_counts(counts, snapshot=snapshot, unmet=unmet)
-        )
-
-    def _place_counts(
-        self,
-        request: ScalingRequests,
-        *,
-        snapshot: ClusterStateSnapshot,
-        unmet: Optional[Dict[ExperimentalActorPoolMapOperator, int]] = None,
-    ) -> Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest]:
-        """Nodes for each count, in its order, plus the downscales off nodes
-        being reclaimed. ``unmet`` is each upscale's part that free capacity
-        could not hold; downscales free room on the nodes where it would.
-        Upscales arrive already placed by the ledger."""
-        unmet = unmet or {}
-        if not request and not snapshot.nodes_to_reclaim:
-            return {}
-
-        reserved = dict(snapshot.reserved_by_node)
-        # Copy: place_downscales refunds into this map; the snapshot stays
-        # intact.
-        free = {node_id: res.copy() for node_id, res in snapshot.free_by_node.items()}
         placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest] = {}
-
-        # Give back nodes we are losing first -- that takes precedence over
-        # this tick's sizing for the same op, which re-requests next tick.
         evicted_ops = evict_from_reclaimed_nodes(
             placed=placed,
             nodes_to_reclaim=snapshot.nodes_to_reclaim,
             profiles=self._profiles,
         )
-        views = build_placement_views(request=request, capacity=snapshot)
-        # Nodes the capacity-short upscalers want freed, so downscales remove
-        # actors where the freed capacity actually helps.
-        favored = compute_favored_nodes(
-            request=request,
-            unmet=unmet,
-            views=views,
-            capacity=snapshot,
-            free=free,
-            placement=self._placement,
-            profiles=self._profiles,
-            ordered_ops=list(snapshot.ordered_ops),
-        )
-        place_downscales(
-            placed=placed,
-            request=request,
-            views=views,
-            favored=favored,
-            free=free,
-            placement=self._placement,
-            evicted_ops=evicted_ops,
-        )
-        # The ledger placed each upscale when it granted it, so its request
-        # names its nodes already (untargeted for a PG op). Hand it on.
-        for op, req in request.items():
-            if req.delta <= 0 or op in evicted_ops:
+        for op, decision in decisions.items():
+            request = decision.request
+            if request is None or op in evicted_ops:
                 continue
-            assert isinstance(
-                req, ScaleUpRequest
-            ), f"{op.name}: upscale {req} wasn't placed by the ledger"
-            placed[op] = req
-
-        self._telemetry.log_placement(reserved, free, placed, self._placement)
-        return placed
+            assert actor_pool_request_specifies_node(
+                request
+            ), f"{op.name}: request {request} wasn't placed by the ledger"
+            placed[op] = request
+        if placed:
+            self._telemetry.log_placement(
+                dict(snapshot.reserved_by_node),
+                snapshot.free_by_node,
+                placed,
+                self._placement,
+            )
+        return PlacedRequests(by_op=placed)
 
     @timed("apply")
     def _apply(self, *, where: PlacedRequests) -> None:

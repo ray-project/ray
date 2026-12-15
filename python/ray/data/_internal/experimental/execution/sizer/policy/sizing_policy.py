@@ -122,9 +122,12 @@ _WASTED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
 # share of its slot time: its actors' output budgets are that op's supply.
 _CONSUMER_STARVED_MAX = 0.05
 
-# The order upscales take free capacity in (lower first). Bottlenecks are
-# further ordered by severity, and every rank by the tick's op order.
-_UPSCALE_RANK = {
+# The order the ledger places each rule's request in (lower first).
+# Bottlenecks are further ordered by severity, and every rank by the tick's op
+# order.
+_RULE_RANK = {
+    # Upscales first, so every upscale's shortfall is known before any
+    # downscale.
     OpRule.UPSCALE_TO_MIN: 0,
     # Ahead of other upscales, so none takes the room the op held.
     OpRule.UPSCALE_RELEASED_HOLD: 1,
@@ -135,6 +138,13 @@ _UPSCALE_RANK = {
     # room the released op held. This rule never meets ranks 2 and 3, which
     # fire only after warmup.
     OpRule.UPSCALE_TO_WARMUP_SHARE: 4,
+    # Then blocked ops, which make room for the upscales that did not fit.
+    OpRule.DOWNSCALE_BLOCKED: 5,
+    # Then the other downscales, which prefer the nodes the upscales still
+    # short need freed: final only once every blocked op made its room.
+    OpRule.DOWNSCALE_IDLE: 6,
+    OpRule.RELEASE_POOL: 6,
+    OpRule.NONE: 7,
 }
 
 
@@ -158,26 +168,33 @@ class SizingPolicy:
         self._last_allocation_age_s: Optional[float] = None
 
     def decide(self, *, ctx: DecisionContext) -> OpDecisions:
-        """One tick: one ``OpDecision`` per op, in the order WHERE should
-        place them.
+        """One tick: one ``OpDecision`` per op, in priority order.
 
         1. ``decide_op`` picks each op's rule and request.
-        2. Upscales take free capacity in priority order (see the module
-           docstring), each cut to what the ledger still has.
+        2. Each op's request is placed by the ledger in priority order
+           (``_RULE_RANK``): upscales, then blocked downscales, then the
+           other downscales. Upscales take free capacity, each cut to what
+           the ledger still has.
         3. A blocked op downscales only to make room for upscalers that
            are short (``unmet``), and by no more than that room
            (``ConstraintAwareCapacityLedger.make_room``). Its actors have
            queued work, so removing them when no op needs the room only
            costs drains, and they are needed again once the consumer speeds
-           up. Downscales sort last, so every upscale's ``unmet`` part is
-           known by then. Blocked ops share the room still needed, so two of
-           them do not both make the same room. It waits until the allocation
+           up. Every upscale's ``unmet`` part is known by then. Blocked ops share the room still needed, so two of
+           them do not both make the same room. Its request names the nodes
+           to remove actors from, where the room helps. It waits until the allocation
            has not changed for ``SIZER_ALLOCATION_SETTLE_S``: while the cluster
            adds nodes, the short upscalers may fit on them. A blocked op that
-           is kept may still downscale as idle.
-        4. Each op the policy stepped starts cooling. A downscale records
-           its step now; an upscale records it once its actors land
+           is kept may still downscale as idle, placed right away.
+        4. The other downscales (idle ops, completed ops' pools) prefer
+           nodes where an upscale still short would fit
+           (``ConstraintAwareCapacityLedger.place_downscale``).
+        5. Each op the policy stepped starts cooling. A downscale records
+           the step it placed now; an upscale records it once its actors land
            (``record_landed_upscales``).
+
+        Every request comes back placed: an upscale is a ``ScaleUpRequest``
+        and a downscale a ``ScaleDownRequest``.
         """
         self._reset_steps_on_allocation_change(ctx=ctx)
         order = {op: i for i, op in enumerate(ctx.snapshot.ordered_ops)}
@@ -194,42 +211,18 @@ class SizingPolicy:
             gets higher scheduling priority. A lower value is a higher priority.
             The rank tuple is defined as:
 
-                1. Type of action (See `_UPSCALE_RANK`)
+                1. Type of action (See `_RULE_RANK`)
                 2. How severe of a bottleneck it is
                 3. Index in topological order.
 
             """
-            rank = _UPSCALE_RANK.get(wanted[op].rule, len(_UPSCALE_RANK))
-            return (rank, -severity.get(op, 0.0), order[op])
+            return (_RULE_RANK[wanted[op].rule], -severity.get(op, 0.0), order[op])
 
-        decisions: OpDecisions = {}
-        for op in sorted(wanted, key=priority):
-            decision = _clamp_decision_to_within_capacity(
-                op=op,
-                decision=wanted[op],
-                ctx=ctx,
-            )
-            request = decision.request
-            if decision.rule is OpRule.DOWNSCALE_BLOCKED and request is not None:
-                assert (
-                    request.delta < 0
-                ), f"A {decision.rule} means we should downscale with <= -1, but got {request.delta}"
-                remove = ctx.capacity.make_room(op=op, most=-request.delta)
-                if remove == 0:
-                    logger.debug(
-                        "SizingPolicy: %s not downscaled as blocked: no short "
-                        "upscaler would fit where it frees actors",
-                        op.name,
-                    )
-                    decision = self._downscale_idle(op=op, ctx=ctx)
-                elif remove < -request.delta:
-                    decision = OpDecision(
-                        decision.rule,
-                        ActorPoolScalingRequest.downscale(
-                            delta=-remove, force=True, reason=request.reason
-                        ),
-                    )
-            decisions[op] = decision
+        decisions: OpDecisions = {
+            op: self._place(op=op, decision=wanted[op], ctx=ctx)
+            for op in sorted(wanted, key=priority)
+        }
+        for op, decision in decisions.items():
             if decision.rule in STEP_RULE_DIRECTION and decision.request is not None:
                 size = op.actor_pool.committed_size()
                 delta = decision.request.delta
@@ -245,6 +238,58 @@ class SizingPolicy:
                     )
                     self._statuses.start_cooling(op=op, now=ctx.now)
         return decisions
+
+    def _place(
+        self,
+        *,
+        op: "ExperimentalActorPoolMapOperator",
+        decision: OpDecision,
+        ctx: DecisionContext,
+    ) -> OpDecision:
+        """``decision`` with its request placed by the ledger, by its rule.
+        ``decide`` calls it for each op in priority order."""
+        match decision.rule:
+            case (
+                OpRule.UPSCALE_TO_MIN
+                | OpRule.UPSCALE_TO_WARMUP_SHARE
+                | OpRule.UPSCALE_RELEASED_HOLD
+                | OpRule.UPSCALE_BOTTLENECK
+                | OpRule.UPSCALE_BUSY
+            ):
+                return _grant_upscale(op=op, decision=decision, ctx=ctx)
+            case OpRule.DOWNSCALE_BLOCKED:
+                return self._make_room(op=op, decision=decision, ctx=ctx)
+            case OpRule.DOWNSCALE_IDLE | OpRule.RELEASE_POOL:
+                return _place_downscale(op=op, decision=decision, ctx=ctx)
+            case OpRule.NONE:
+                return decision
+        raise AssertionError(f"{op.name}: unknown rule {decision.rule}")
+
+    def _make_room(
+        self,
+        *,
+        op: "ExperimentalActorPoolMapOperator",
+        decision: OpDecision,
+        ctx: DecisionContext,
+    ) -> OpDecision:
+        """A blocked op's downscale, on the nodes where removing its actors
+        makes room for the upscales that did not fit. If that makes no room,
+        the op may still downscale as idle."""
+        request = decision.request
+        if request is None:
+            return decision
+        assert request.delta < 0, f"{op.name}: blocked op upscales {request}"
+        placed = ctx.capacity.make_room(op, request)
+        if placed is not None:
+            return OpDecision(decision.rule, placed)
+        logger.debug(
+            "SizingPolicy: %s not downscaled as blocked: no short "
+            "upscaler would fit where it frees actors",
+            op.name,
+        )
+        return _place_downscale(
+            op=op, decision=self._downscale_idle(op=op, ctx=ctx), ctx=ctx
+        )
 
     def record_landed_upscales(
         self,
@@ -561,7 +606,7 @@ def _cap_at_ceiling(
     return ActorPoolScalingRequest.upscale(delta=allowed, reason=want.reason)
 
 
-def _clamp_decision_to_within_capacity(
+def _grant_upscale(
     *,
     op: "ExperimentalActorPoolMapOperator",
     decision: OpDecision,
@@ -569,17 +614,28 @@ def _clamp_decision_to_within_capacity(
 ) -> OpDecision:
     """``decision`` with its upscale cut to what still fits and granted in the
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
-    actors on, and the part that did not fit kept as ``unmet``. Downscales
-    pass through. An upscale with no room left keeps its rule but drops its
-    request."""
+    actors on, and the part that did not fit kept as ``unmet``. An upscale
+    with no room left keeps its rule but drops its request."""
     want = decision.request
-    if want is None or want.delta <= 0:
+    if want is None:
         return decision
-    delta = ctx.capacity.grant_op_up_to(op, want.delta)
-    if delta <= 0:
+    assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
+    granted = ctx.capacity.grant_op_up_to(op, want)
+    if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)
-    return OpDecision(
-        decision.rule,
-        request=ctx.capacity.get_granted_request_for_op(op, reason=want.reason),
-        unmet=want.delta - delta,
-    )
+    return OpDecision(decision.rule, request=granted, unmet=want.delta - granted.delta)
+
+
+def _place_downscale(
+    *,
+    op: "ExperimentalActorPoolMapOperator",
+    decision: OpDecision,
+    ctx: DecisionContext,
+) -> OpDecision:
+    """``decision`` with its downscale placed by the ledger, or no request if
+    it finds no actor to remove."""
+    request = decision.request
+    if request is None:
+        return decision
+    assert request.delta < 0, f"{op.name}: downscale rule upscales {request}"
+    return OpDecision(decision.rule, ctx.capacity.place_downscale(op, request))

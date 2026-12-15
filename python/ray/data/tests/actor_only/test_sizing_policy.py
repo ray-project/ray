@@ -17,6 +17,9 @@ from ray.data._internal.actor_autoscaler import (
 from ray.data._internal.execution.execution_flags import SIZER_ALLOCATION_SETTLE_S
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorStatus
+from ray.data._internal.experimental.execution.operators.actor_pool_models import (
+    ScaleDownRequest,
+)
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     EdgeOBPShareBreakdown,
     OpShareBreakdown,
@@ -900,27 +903,32 @@ def test_decide_still_downscales_a_kept_blocked_op_that_is_idle():
 
 
 @pytest.mark.parametrize(
-    "draining_nodes, expected_rule, expected_delta",
+    "draining_nodes, expected_rule, expected_nodes",
     [
         # The GPU op is 3 actors short, and its GPU is free on g1-g3, whose
         # CPUs CPU-only actors hold. Removing one actor on each of those
-        # nodes makes the room: 3, not the 5 of a full step (x0.8 of 25).
-        pytest.param((), OpRule.DOWNSCALE_BLOCKED, -3, id="nothing-draining"),
+        # nodes makes the room: 3, not the 5 of a full step (x0.8 of 25),
+        # and none on g4, where freeing a CPU gives the GPU op nothing.
+        pytest.param(
+            (), OpRule.DOWNSCALE_BLOCKED, ("g1", "g2", "g3"), id="nothing-draining"
+        ),
         # An earlier tick's drain frees a CPU on g1: only g2 and g3 still
         # need an actor removed.
-        pytest.param(("g1",), OpRule.DOWNSCALE_BLOCKED, -2, id="drain-covers-one-node"),
+        pytest.param(
+            ("g1",), OpRule.DOWNSCALE_BLOCKED, ("g2", "g3"), id="drain-covers-one-node"
+        ),
         # Drains already free the room on every node: removing more actors
         # would cut the producer twice for the same room.
-        pytest.param(("g1", "g2", "g3"), OpRule.NONE, 0, id="drains-cover-the-room"),
+        pytest.param(("g1", "g2", "g3"), OpRule.NONE, (), id="drains-cover-the-room"),
     ],
 )
 def test_decide_makes_only_the_room_a_short_bottleneck_needs(
-    draining_nodes, expected_rule, expected_delta
+    draining_nodes, expected_rule, expected_nodes
 ):
     """A blocked producer removes only the actors a short bottleneck needs
-    gone to place. Room that actors already draining will free counts
-    toward it, so the producer is not cut twice for the same room while its
-    drains finish."""
+    gone to place, on the nodes where the room helps. Room that actors
+    already draining will free counts toward it, so the producer is not cut
+    twice for the same room while its drains finish."""
     producer = _op("download", current=25)
     producer.actors_by_node = {"g1": 8, "g2": 8, "g3": 8, "g4": 1}
     gpu_op = _op("Predictor", current=7, max_size=10, cpu=1, gpu=1)
@@ -938,9 +946,11 @@ def test_decide_makes_only_the_room_a_short_bottleneck_needs(
     )
     decisions = policy.decide(ctx=ctx)
     assert decisions[gpu_op].unmet == 3
-    assert (decisions[producer].rule, _delta(decisions[producer])) == (
+    request = decisions[producer].request
+    nodes = request.nodes if isinstance(request, ScaleDownRequest) else ()
+    assert (decisions[producer].rule, nodes) == (
         expected_rule,
-        expected_delta,
+        expected_nodes,
     )
 
 
