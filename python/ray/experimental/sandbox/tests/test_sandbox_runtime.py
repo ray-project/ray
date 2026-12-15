@@ -962,6 +962,7 @@ def test_a_boot_that_works_ends_its_profiles_pause(monkeypatch):
     monkeypatch.setattr(
         "ray.experimental.sandbox.runtime._WARM_FIRST_RETRY_SECONDS", 30.0
     )
+    second_started = threading.Event()
     release = threading.Event()
 
     class _FirstFailsSecondWaits(_CountingBackend):
@@ -974,8 +975,12 @@ def test_a_boot_that_works_ends_its_profiles_pause(monkeypatch):
                 self.calls += 1
                 call = self.calls
             if call == 1:
+                # Fails once the second boot is under way; one that queued
+                # behind the failure would be skipped for the pause.
+                assert second_started.wait(10)
                 raise RuntimeError("boot failed")
             if call == 2:
+                second_started.set()
                 # Still booting when the first one fails.
                 assert release.wait(10)
             return super().create_sandbox(config)
