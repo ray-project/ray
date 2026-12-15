@@ -8,19 +8,29 @@ from types import SimpleNamespace
 import msgpack
 import pytest
 
-from ray.experimental.sandbox.http import host_channel, resolver as resolver_module
+from ray.experimental.sandbox.http import (
+    grpc_facade,
+    host_channel,
+    resolver as resolver_module,
+)
+from ray.experimental.sandbox.http._proto import (
+    sandbox_control_pb2 as api_pb2,
+    sandbox_exec_pb2 as sr_pb2,
+)
+from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.host_channel import (
     HostChannel,
     HostChannelError,
     HostChannelServer,
 )
-from ray.experimental.sandbox.http.node_host import CHANNEL_METHODS
+from ray.experimental.sandbox.http.node_host import CHANNEL_METHODS, SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
     NODE_HOST_PREFIX,
     HostedSandboxHandle,
     RayActorHandleResolver,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+from ray.experimental.sandbox.http.tests.conftest import FakeSandboxRuntime
 
 # Long enough that no call in these tests reaches its deadline by accident.
 _NO_DEADLINE = 60.0
@@ -776,6 +786,95 @@ def test_hosted_calls_skip_the_channel_when_disabled():
         assert not resolver._channels
 
     asyncio.run(scenario())
+
+
+class _GrpcContext:
+    """The parts of a ``grpc.aio`` servicer context the facade uses."""
+
+    def invocation_metadata(self):
+        return ()
+
+    async def abort(self, code, details):
+        raise AssertionError(f"the facade answered {code}: {details}")
+
+
+def test_the_facade_reads_over_the_channel_and_writes_over_ray(
+    monkeypatch, channel_log
+):
+    """With host_channel set, the facade's status and exec reads on a real
+    node host go over its channel once connected; starting a command, which
+    must not be repeated, stays on Ray. So does every read once the host has
+    its channel turned off."""
+    import ray
+
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "127.0.0.1")
+    settings = SandboxAPISettings(host_mode="node", host_channel=True)
+    # A channel call outlives the longest wait the facade gives a host call.
+    assert (
+        resolver_module._CHANNEL_REPLY_SECONDS > grpc_facade._SCHEDULING_GRACE_SECONDS
+    )
+
+    async def scenario():
+        node = SandboxNodeHost()
+        node._executor_set = True
+        await node.configure(None, [], {}, host_channel=True)
+        sandbox = node._sandboxes["sb-1"] = SandboxHost(
+            "sb-1",
+            grpc_facade._sandbox_spec(settings, "ubuntu:24.04", "none"),
+            {},
+            runtime_factory=FakeSandboxRuntime,
+        )
+        await sandbox.boot()
+        host = _HostHandle(node, None)
+        host.channel_endpoint = _Remote(node.channel_endpoint)
+        resolver = RayActorHandleResolver(settings)
+        monkeypatch.setattr(resolver, "prestart", lambda: 0)
+        resolver._cache("sb-1", HostedSandboxHandle(host, "host-a", "sb-1", resolver))
+        facade = grpc_facade.RaySandboxFacade(
+            settings, handle_resolver=resolver, advertise_url="http://facade"
+        )
+        context = _GrpcContext()
+        poll = api_pb2.SandboxWaitRequest(sandbox_id="sb-1", timeout=0)
+
+        # The first read uses Ray and starts the connection.
+        await facade.SandboxWait(poll, context)
+        assert host.ray_calls == ["describe"]
+        await _connect(resolver)
+
+        await facade.TaskExecStart(
+            sr_pb2.TaskExecStartRequest(
+                task_id="sb-1", exec_id="ex-1", command_args=["true"]
+            ),
+            context,
+        )
+        waited = await facade.TaskExecWait(
+            sr_pb2.TaskExecWaitRequest(task_id="sb-1", exec_id="ex-1"), context
+        )
+        status = await facade.TaskExecStdinStatus(
+            sr_pb2.TaskExecStdinStatusRequest(task_id="sb-1", exec_id="ex-1"), context
+        )
+        still_running = await facade.SandboxWait(poll, context)
+        over_channel = list(host.ray_calls)
+
+        await node.configure(None, [], {})
+        await asyncio.sleep(0.05)
+        (slot,) = resolver._channels.values()
+        slot.retry_at = 0.0
+        await facade.SandboxWait(poll, context)
+        await _connect(resolver)
+        await facade.SandboxWait(poll, context)
+        assert slot.channel is None
+        return over_channel, host.ray_calls, waited.code, status.closed, still_running
+
+    over_channel, ray_calls, exit_code, stdin_closed, still_running = asyncio.run(
+        scenario()
+    )
+    # The reads were answered, and none of them by a Ray call.
+    assert over_channel == ["describe", "start_exec"]
+    assert exit_code == 0 and not still_running.HasField("result")
+    assert stdin_closed is False
+    assert ray_calls == over_channel + ["describe", "describe"]
+    assert "the host's channel is turned off" in channel_log.text
 
 
 if __name__ == "__main__":

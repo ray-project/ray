@@ -408,7 +408,7 @@ class RayActorHandleResolver:
         ).remote(self._sandbox_host_class, *config)
         # The name may find a host an earlier deployment started, with other
         # settings: this resolver's apply from now on.
-        handle.configure.remote(*config)
+        handle.configure.remote(*config, host_channel=self._settings.host_channel)
         with self._lock:
             entry = self._node_hosts.setdefault(node_id, (name, handle))
         return entry
@@ -587,6 +587,8 @@ class RayActorHandleResolver:
             endpoint = await asyncio.wait_for(
                 host.channel_endpoint.remote(), _CHANNEL_CONNECT_SECONDS
             )
+            if endpoint is None:
+                raise HostChannelError("the host's channel is turned off")
             channel = HostChannel(endpoint)
             await asyncio.wait_for(channel.connect(), _CHANNEL_CONNECT_SECONDS)
             slot.channel = channel
