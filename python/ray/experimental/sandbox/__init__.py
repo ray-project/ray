@@ -13,6 +13,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     load_checkpoint_manifest,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.experimental.sandbox.backend.registry import checkpoint_handle_info
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_ALLOWLIST,
@@ -231,6 +232,16 @@ def restore(
         manifest_remote = checkpoint_path.remote
         target_node_id = checkpoint_path.node_id
 
+    # A substrate:// handle has no manifest: it restores on any node and
+    # carries the sandbox's cpu and memory.
+    handle = checkpoint_handle_info(str(checkpoint_path))
+    if handle is not None:
+        if recorded_cpu is None:
+            recorded_cpu = handle["cpu"]
+        if recorded_memory is None:
+            recorded_memory = handle["memory"]
+        manifest_remote, target_node_id = True, None
+
     # When this process can read the manifest, it's authoritative: a later
     # checkpoint at the same path may have replaced the one that a
     # CheckpointPath describes. A manifest this process can't read (missing,
@@ -255,7 +266,7 @@ def restore(
         # written before "remote" existed is node-local.
         manifest_remote = bool(manifest.get("remote", False))
         target_node_id = manifest.get("node_id", target_node_id)
-    elif not isinstance(checkpoint_path, CheckpointPath):
+    elif handle is None and not isinstance(checkpoint_path, CheckpointPath):
         if remote is not True:
             raise SandboxError(
                 f"Can't read the checkpoint at '{checkpoint_path}' from this "

@@ -16,10 +16,9 @@ One file per call bounds memory but re-reads a delete file shared by several
 data files once per file; ``IcebergConfig.read_file_tasks_sequentially =
 False`` trades the other way, passing the whole unit in one call as V1 does.
 
-A read of no columns (``count()``) opens no file whose ``record_count`` is
-exact (no delete files, an ``AlwaysTrue`` residual, and no after-read
-filter): those files become one block of that many null rows, and only the
-other files are read.
+A read of no columns (``count()``) opens no row the listing marked
+``fully_matched``: their row counts are exact, so they become one block of
+that many null rows, and only the other rows are read.
 """
 
 from __future__ import annotations
@@ -35,7 +34,10 @@ from ray.data._internal.arrow_block import (
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    FileManifest,
+)
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.util.annotations import DeveloperAPI
@@ -110,12 +112,12 @@ class IcebergFileReader(Reader[FileManifest]):
 
         rows_yielded = 0
         if self._drop_all_columns:
-            input_split, exact_rows = self._without_exact_counts(input_split)
+            input_split, matched_rows = _without_fully_matched(input_split)
             if self._limit is not None:
-                exact_rows = min(exact_rows, self._limit)
-            if exact_rows:
-                yield _null_rows(exact_rows)
-                rows_yielded = exact_rows
+                matched_rows = min(matched_rows, self._limit)
+            if matched_rows:
+                yield _null_rows(matched_rows)
+                rows_yielded = matched_rows
         # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
         # then; this loop stops instead.
         limit = (
@@ -169,79 +171,15 @@ class IcebergFileReader(Reader[FileManifest]):
                 rows_read += record_batch.num_rows
                 yield record_batch
 
-    def _without_exact_counts(self, manifest: FileManifest) -> Tuple[FileManifest, int]:
-        """``manifest`` without the files whose ``record_count`` is exact, and how
-        many rows those hold.
 
-        A file's count is exact when it has no delete files and its residual is
-        ``AlwaysTrue``, under a filter ``_residuals_match_arrow`` accepts. Not
-        under an after-read filter: its residual was planned with ``| is_nan``,
-        so it can keep rows Ray drops.
-        """
-        from pyiceberg.expressions import AlwaysTrue
-
-        trusted = self._after_read_filter is None and _residuals_match_arrow(
-            self._row_filter
-        )
-        tasks = list(scan_tasks_from_manifest(manifest=manifest))
-        exact = [
-            trusted and isinstance(task.residual, AlwaysTrue) and not task.delete_files
-            for task in tasks
-        ]
-        block = manifest.as_block()
-        assert isinstance(block, pa.Table)
-        keep = pa.array([not is_exact for is_exact in exact], pa.bool_())
-        exact_rows = sum(
-            task.file.record_count for task, is_exact in zip(tasks, exact) if is_exact
-        )
-        return FileManifest(block.filter(keep)), exact_rows
-
-
-def _residuals_match_arrow(row_filter: "BooleanExpression") -> bool:
-    """Whether an ``AlwaysTrue`` residual means ``ArrowScan`` keeps every row.
-
-    Iceberg plans residuals from partition values with ``null != 3`` true, but
-    PyArrow evaluates it as null and drops the row. So only filters built from
-    operators that treat null the same way in both qualify.
-    """
-    from pyiceberg.expressions import (
-        AlwaysFalse,
-        AlwaysTrue,
-        And,
-        EqualTo,
-        GreaterThan,
-        GreaterThanOrEqual,
-        In,
-        IsNaN,
-        IsNull,
-        LessThan,
-        LessThanOrEqual,
-        NotNull,
-        Or,
-    )
-    from pyiceberg.expressions.visitors import rewrite_not
-
-    def agrees(expr: "BooleanExpression") -> bool:
-        if isinstance(expr, (And, Or)):
-            return agrees(expr.left) and agrees(expr.right)
-        return isinstance(
-            expr,
-            (
-                AlwaysTrue,
-                AlwaysFalse,
-                EqualTo,
-                GreaterThan,
-                GreaterThanOrEqual,
-                In,
-                IsNaN,
-                IsNull,
-                LessThan,
-                LessThanOrEqual,
-                NotNull,
-            ),
-        )
-
-    return agrees(rewrite_not(row_filter))
+def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:
+    """``manifest`` without its ``fully_matched`` rows, and how many rows those hold."""
+    chunks = [FileChunk.from_metadata(c) for c in manifest.file_chunk_metadatas]
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    keep = pa.array([not chunk.fully_matched for chunk in chunks], pa.bool_())
+    matched_rows = sum(chunk.num_rows for chunk in chunks if chunk.fully_matched)
+    return FileManifest(block.filter(keep)), matched_rows
 
 
 def _null_rows(num_rows: int) -> pa.Table:
