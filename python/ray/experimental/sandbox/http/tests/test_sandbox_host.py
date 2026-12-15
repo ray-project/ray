@@ -496,6 +496,8 @@ def test_exec_output_truncated_with_marker() -> None:
         return await host.get_exec(started["exec_id"], wait_seconds=10.0)
 
     info = asyncio.run(scenario())
+    # The runtime gets the cap too, so it never buffers more than that.
+    assert runtime.exec_calls[-1]["max_output_bytes"] == 10
     assert info["stdout_truncated"] is True
     assert info["stdout"].startswith("x" * 10)
     assert "[truncated by ray-sandbox" in info["stdout"]
@@ -547,6 +549,102 @@ def test_exec_history_evicts_oldest_finished() -> None:
     assert last["status"] == "completed"
 
 
+def _sized_results(runtime: FakeSandboxRuntime, hold=None) -> None:
+    """Make ``"out N"`` print N bytes, and ``"hold"`` wait for ``hold``."""
+
+    def exec_(instance_id, command, **kwargs):
+        if command == "hold":
+            assert hold.wait(timeout=10)
+            return FakeExecResult(stdout="h")
+        _, size = command.split()
+        return FakeExecResult(stdout="o" * (int(size) - 2), stderr="ee")
+
+    runtime.exec = exec_
+
+
+async def _run(host: SandboxHost, command: str) -> str:
+    started = await host.start_exec(command)
+    await host.get_exec(started["exec_id"], wait_seconds=10.0)
+    return started["exec_id"]
+
+
+async def _kept(host: SandboxHost, *exec_ids: str) -> list:
+    return ["error_code" not in await host.get_exec(exec_id) for exec_id in exec_ids]
+
+
+def test_default_history_budget_tracks_file_and_output_caps():
+    host = _make_host(
+        FakeSandboxRuntime(),
+        settings_overrides={
+            "max_exec_history_bytes": None,
+            "max_file_bytes": 12,
+            "max_output_bytes": 10,
+        },
+    )
+    assert host._max_exec_history_bytes == 4 * 20
+
+
+def test_exec_history_bytes_evicts_oldest_results_first() -> None:
+    """Output and a read file's content both count, and the oldest go first."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/f"] = b"x" * 40
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        first = await _run(host, "out 40")
+        read = (await host.fs_read("read", "/f"))["exec_id"]
+        third = await _run(host, "out 40")
+        after_third = await _kept(host, first, read, third)
+        fourth = await _run(host, "out 90")
+        after_fourth = await _kept(host, read, third, fourth)
+        return after_third, after_fourth, await host.get_exec_by_key("read")
+
+    after_third, after_fourth, read = asyncio.run(scenario())
+    assert after_third == [False, True, True]
+    assert after_fourth == [False, False, True]
+    assert read["error_code"] == "exec_not_found"
+
+
+def test_exec_history_bytes_never_evicts_a_running_exec() -> None:
+    runtime = FakeSandboxRuntime()
+    hold = threading.Event()
+    _sized_results(runtime, hold)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 100})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        running = (await host.start_exec("hold"))["exec_id"]
+        first = await _run(host, "out 40")
+        second = await _run(host, "out 80")
+        kept = await _kept(host, running, first, second)
+        hold.set()
+        return kept, await host.get_exec(running, wait_seconds=10.0)
+
+    kept, held = asyncio.run(scenario())
+    assert kept == [True, False, True]
+    assert held["status"] == "completed"
+    assert held["stdout"] == "h"
+
+
+def test_exec_history_bytes_keeps_the_result_that_just_finished() -> None:
+    """A result over the whole budget is kept until the next one finishes."""
+    runtime = FakeSandboxRuntime()
+    _sized_results(runtime)
+    host = _make_host(runtime, settings_overrides={"max_exec_history_bytes": 10})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        small = await _run(host, "out 5")
+        big = await _run(host, "out 50")
+        return await _kept(host, small), await host.get_exec(big)
+
+    small_kept, big = asyncio.run(scenario())
+    assert small_kept == [False]
+    assert len(big["stdout"] + big["stderr"]) == 50
+
+
 # ----------------------------------------------------------------------
 # Files
 # ----------------------------------------------------------------------
@@ -570,6 +668,24 @@ def test_file_roundtrip_and_not_found() -> None:
     assert read["ok"] is True
     assert read["content"] == b"hello"
     assert missing["error_code"] == "file_not_found"
+
+
+def test_read_file_is_capped_by_max_file_bytes() -> None:
+    """The runtime refuses a file over max_file_bytes before reading all of
+    it, and the host reports that as too_large."""
+    runtime = FakeSandboxRuntime()
+    runtime.readable_files["/data/fits"] = b"1234"
+    runtime.readable_files["/data/big"] = b"12345"
+    host = _make_host(runtime, settings_overrides={"max_file_bytes": 4})
+
+    async def scenario() -> tuple:
+        await host.boot()
+        return await host.read_file("/data/fits"), await host.read_file("/data/big")
+
+    fits, big = asyncio.run(scenario())
+    assert fits == {"ok": True, "content": b"1234"}
+    assert big["error_code"] == "too_large"
+    assert "4-byte max_file_bytes" in big["message"]
 
 
 def test_file_ops_conflict_before_running() -> None:
@@ -994,6 +1110,26 @@ async def _pre_booted_host(
     )
     await host.boot()
     return host
+
+
+def test_adopted_sandbox_enforces_the_creates_history_budget() -> None:
+    async def scenario():
+        runtime = FakeSandboxRuntime()
+        _sized_results(runtime)
+        host = await _pre_booted_host(runtime, [])
+        host._adopt(
+            "sb-adopted",
+            {"image": "img"},
+            {
+                "max_output_bytes": 40,
+                "max_file_bytes": 80,
+                "max_exec_history_bytes": 80,
+            },
+        )
+        ids = [await _run(host, "out 40") for _ in range(3)]
+        return await _kept(host, *ids)
+
+    assert asyncio.run(scenario()) == [False, True, True]
 
 
 def test_adopted_sandbox_runs_execs_with_the_creates_env() -> None:

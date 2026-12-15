@@ -335,6 +335,7 @@ class RayActorHandleResolver:
             {
                 "max_output_bytes": self._settings.max_output_bytes,
                 "max_exec_history": self._settings.max_exec_history,
+                "max_exec_history_bytes": self._settings.max_exec_history_bytes,
                 "max_file_bytes": self._settings.max_file_bytes,
             },
         )
@@ -561,15 +562,18 @@ class RayActorHandleResolver:
                 max(0.0, self._nodes_at + _MIN_LISTING_SECONDS - time.monotonic())
             )
             started = time.monotonic()
+            # A memory-only request can reserve a node with no CPUs. Index
+            # every live node for lookup, but prewarm only those with CPUs.
+            live = [n for n in ray.nodes() if n.get("Alive")]
             nodes = tuple(
                 sorted(
                     n["NodeID"]
-                    for n in ray.nodes()
-                    if n.get("Alive") and n.get("Resources", {}).get("CPU", 0) > 0
+                    for n in live
+                    if n.get("Resources", {}).get("CPU", 0) > 0
                 )
             )
             prefixes: Dict[str, Tuple[str, ...]] = {}
-            for node_id in nodes:
+            for node_id in sorted(n["NodeID"] for n in live):
                 prefix = node_id[:_NODE_PREFIX_CHARS]
                 prefixes[prefix] = prefixes.get(prefix, ()) + (node_id,)
             with self._lock:

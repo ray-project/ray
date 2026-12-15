@@ -23,6 +23,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -1286,9 +1287,89 @@ def test_append_fails_rather_than_truncate(fake, monkeypatch):
     sid = rt.create(image=IMAGE)
     rt.write_file(sid, "/tmp/data", "keep")
     monkeypatch.setattr(sb, "_SYSTEM_PATH", "/nonexistent")  # no stat
-    with pytest.raises(SandboxError, match="size to append at"):
+    with pytest.raises(SandboxError, match="can't read the file's size"):
         rt.write_file(sid, "/tmp/data", "x", append=True)
     assert rt.read_file(sid, "/tmp/data") == b"keep"
+
+
+@pytest.mark.parametrize("combine_output", [False, True])
+def test_exec_keeps_at_most_max_output_bytes(fake, combine_output):
+    """Output over the cap is dropped as it streams in, past one byte that
+    tells the caller it was cut, per stream or for the combined output."""
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    code = "import os; os.write(1, b'A' * 100); os.write(2, b'B' * 100)"
+    # Not sys.executable: the fake rewrites /tmp/ paths in commands.
+    result = rt.exec(
+        sid,
+        ["python3", "-c", code],
+        combine_output=combine_output,
+        max_output_bytes=10,
+    )
+    if combine_output:
+        assert len(result.output) == 11
+        assert set(result.output) <= set(b"AB")
+    else:
+        assert (result.stdout, result.stderr) == ("A" * 11, "B" * 11)
+
+
+def test_capped_read_never_buffers_the_whole_file(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    path = "/tmp/a file ' with quotes"
+    rt.write_file(sid, path, b"1234\x00")
+
+    async def unbounded(*args):
+        pytest.fail("capped reads must not call read_file_bytes")
+
+    monkeypatch.setattr(fake_mod.FakeEnv, "read_file_bytes", unbounded)
+    assert rt.read_file(sid, path, max_bytes=5) == b"1234\x00"
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 4 bytes"):
+        rt.read_file(sid, path, max_bytes=4)
+    rt.write_file(sid, "/tmp/empty", b"")
+    assert rt.read_file(sid, "/tmp/empty", max_bytes=0) == b""
+    with pytest.raises(SandboxFileTooLargeError):
+        rt.read_file(sid, path, max_bytes=0)
+    with pytest.raises(ValueError, match="max_bytes"):
+        rt.read_file(sid, path, max_bytes=-1)
+
+
+def test_capped_read_rejects_a_pipe_before_opening_it(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "/tmp/file", b"data")
+    os.mkfifo(os.path.join(rt.backend._env(sid)._fs(), "tmp", "pipe"))
+
+    async def unbounded(*args):
+        pytest.fail("a FIFO must not reach the whole-file reader")
+
+    monkeypatch.setattr(fake_mod.FakeEnv, "read_file_bytes", unbounded)
+    with pytest.raises(SandboxError, match="regular file"):
+        rt.read_file(sid, "/tmp/pipe", max_bytes=10)
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_exec_discards_empty_chunks_after_limit(fake, monkeypatch, combined):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+
+    async def output(self, *, follow):
+        for _ in range(1000):
+            yield SimpleNamespace(stdout=b"abcd", stderr=None)
+            yield SimpleNamespace(stdout=None, stderr=b"efgh")
+        yield SimpleNamespace(
+            stdout=None, stderr=None, exit=SimpleNamespace(exit_code=0)
+        )
+
+    async def start(self, *args, **kwargs):
+        return SimpleNamespace(output=lambda **kw: output(self, **kw))
+
+    monkeypatch.setattr(fake_mod.FakeEnv, "start_process", start)
+    chunks, _ = rt.backend._exec(sid, ["true"], "/", {}, 10, 2, combined)
+    expected = [("stdout", b"abc")]
+    if not combined:
+        expected.append(("stderr", b"efg"))
+    assert chunks == expected
 
 
 def test_checkpoint_files_are_private(fake, tmp_path):
