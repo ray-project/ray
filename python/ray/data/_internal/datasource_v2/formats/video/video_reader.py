@@ -74,7 +74,10 @@ class VideoReader(FileStreamReader):
 
         rows: Dict[str, List[Any]] = {}
         num_bytes = 0
-        for index, frame in enumerate(reader):
+        # decord's reader has no `__iter__`, only indexing. `iter` also ends at a
+        # file with fewer frames than its header reports, where `reader[index]`
+        # raises StopIteration.
+        for index, frame in enumerate(iter(reader)):
             if index % stride != 0:
                 continue
             if with_frames:
