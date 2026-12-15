@@ -140,8 +140,6 @@ class CoreWorkerProcessImpl {
 
   ~CoreWorkerProcessImpl();
 
-  void InitializeSystemConfig();
-
   /// Try to get core worker. Returns nullptr if core worker doesn't exist.
   std::shared_ptr<CoreWorker> TryGetCoreWorker() const;
 
@@ -164,6 +162,9 @@ class CoreWorkerProcessImpl {
   void ShutdownDriver();
 
  private:
+  /// Initialize RayConfig and resolve local task event settings for the worker.
+  void InitializeSystemConfig(CoreWorkerOptions &worker_options);
+
   /// The various options.
   const CoreWorkerOptions options_;
 

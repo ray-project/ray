@@ -875,7 +875,8 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
 
   // NOTE(kfstorm): any initialization depending on RayConfig must happen after this
   // line.
-  InitializeSystemConfig();
+  auto worker_options = options_;
+  InitializeSystemConfig(worker_options);
   rpc::SetServerCallThreadPoolMode(rpc::ServerCallThreadPoolMode::CORE_WORKER);
 
   // Assume stats module will be initialized exactly once in once process.
@@ -887,7 +888,7 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
       {ray::stats::WorkerIdKey, worker_id_.Hex()},
       {ray::stats::VersionKey, kRayVersion},
       {ray::stats::NodeAddressKey, options_.node_ip_address},
-      {ray::stats::SessionNameKey, options_.session_name}};
+      {ray::stats::SessionNameKey, worker_options.session_name}};
 
   // NOTE(lingxuan.zlx): We assume RayConfig is initialized before it's used.
   // RayConfig is generated in Java_io_ray_runtime_RayNativeRuntime_nativeInitialize
@@ -939,17 +940,18 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
       service_handler_->SetCoreWorker(this->GetCoreWorker().get());
     };
     // Initialize global worker instance.
-    auto worker = CreateCoreWorker(options_, worker_id_);
+    const bool has_agent = worker_options.metrics_agent_port > 0;
+    auto worker = CreateCoreWorker(std::move(worker_options), worker_id_);
     auto write_locked = core_worker_.LockForWrite();
     write_locked.Get() = worker;
-    // Initialize metrics agent client.
-    // Port > 0 means valid port, -1 means metrics agent not available (minimal install).
+    // Only enable metrics exporters for runtimes that supplied a metrics port.
+    // Java discovers the same agent for task events only.
     if (options_.metrics_agent_port > 0) {
       // Initialize exporters synchronously to avoid a getenv/setenv race condition.
       // POSIX setenv is MT-Unsafe.
       stats::ConnectOpenCensusExporter(options_.metrics_agent_port);
       stats::InitOpenTelemetryExporter(options_.metrics_agent_port);
-    } else {
+    } else if (!has_agent) {
       RAY_LOG(INFO) << "Metrics agent not available. To enable metrics, install Ray "
                        "with dashboard support: `pip install 'ray[default]'`.";
     }
@@ -981,11 +983,11 @@ void CoreWorkerProcess::EnsureInitialized(bool quick_exit) {
   }
 }
 
-void CoreWorkerProcessImpl::InitializeSystemConfig() {
+void CoreWorkerProcessImpl::InitializeSystemConfig(CoreWorkerOptions &worker_options) {
   // We have to create a short-time thread here because the RPC request to get the
   // system config from Raylet is asynchronous, and we need to synchronously initialize
   // the system config in the constructor of `CoreWorkerProcessImpl`.
-  std::promise<std::string> promise;
+  std::promise<rpc::GetSystemConfigReply> promise;
   std::thread thread([&] {
     instrumented_io_context io_service{/*emit_metrics=*/false,
                                        /*running_on_single_thread=*/true};
@@ -1011,7 +1013,7 @@ void CoreWorkerProcessImpl::InitializeSystemConfig() {
             RAY_LOG(DEBUG) << "Getting system config from raylet, remaining retries = "
                            << num_attempts;
             if (status.ok()) {
-              promise.set_value(reply.system_config());
+              promise.set_value(reply);
               io_service.stop();
               return;
             }
@@ -1051,7 +1053,20 @@ void CoreWorkerProcessImpl::InitializeSystemConfig() {
   });
   thread.join();
 
-  RayConfig::instance().initialize(promise.get_future().get());
+  const auto reply = promise.get_future().get();
+  RayConfig::instance().initialize(reply.system_config());
+  // Java drivers and workers don't receive the event destination or session at
+  // launch. Use their own raylet, even when several nodes share an IP.
+  if (worker_options.language == Language::JAVA) {
+    if (worker_options.metrics_agent_port == 0) {
+      // Old raylets omit this field (0). Minimal installs report -1.
+      worker_options.metrics_agent_port =
+          reply.metrics_agent_port() > 0 ? reply.metrics_agent_port() : -1;
+    }
+    if (worker_options.session_name.empty()) {
+      worker_options.session_name = reply.session_name();
+    }
+  }
   ray::asio::testing::Init();
   ray::rpc::testing::Init();
 }
