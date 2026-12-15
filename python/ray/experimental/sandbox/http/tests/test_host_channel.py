@@ -37,11 +37,11 @@ _NO_DEADLINE = 60.0
 
 
 @pytest.fixture
-def channel_log(caplog):
-    """Capture the channel's log records; the ``ray`` logger does not
-    propagate to the root logger caplog listens on."""
+def channel_log(caplog, monkeypatch):
+    """Capture each record once, regardless of Ray's logger configuration."""
     loggers = [logging.getLogger(m.__name__) for m in (host_channel, resolver_module)]
     for logger in loggers:
+        monkeypatch.setattr(logger, "propagate", False)
         logger.addHandler(caplog.handler)
         caplog.set_level(logging.DEBUG, logger=logger.name)
     try:
