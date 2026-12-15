@@ -490,11 +490,26 @@ class PDOrchestratorMixin:
         Start from the engine-native app (same as non-P/D direct streaming)
         and re-point only ``/v1/chat/completions`` and ``/v1/completions`` at
         this server's ``chat`` / ``completions``, which run remote prefill
-        then local decode. All other routes stay engine-native.
+        then local decode. If the engine-native app has
+        ``/reset_prefix_cache`` (vLLM registers it only under
+        ``VLLM_SERVER_DEV_MODE``), it is re-pointed at ``reset_prefix_cache``,
+        which resets every replica of the P/D app. All other routes stay
+        engine-native.
         """
         app = await super().__serve_build_asgi_app__()
         _strip_routes(app, "/v1/chat/completions")
         _strip_routes(app, "/v1/completions")
+
+        if any(
+            isinstance(r, APIRoute) and r.path == "/reset_prefix_cache"
+            for r in app.routes
+        ):
+            _strip_routes(app, "/reset_prefix_cache")
+
+            @app.post("/reset_prefix_cache")
+            async def _pd_reset_prefix_cache():
+                await self.reset_prefix_cache()
+                return JSONResponse(content={"success": True})
 
         @app.post("/v1/chat/completions")
         async def _pd_chat(body: ChatCompletionRequest, request: Request):

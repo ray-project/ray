@@ -1046,6 +1046,47 @@ class TestPDResetPrefixCache:
 
         assert calls == expected_calls
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("engine_has_route", [True, False])
+    async def test_direct_streaming_route_follows_engine_dev_route(
+        self, engine_has_route
+    ):
+        """The P/D app serves its reset only where the engine-native app has
+        vLLM's dev-mode /reset_prefix_cache route."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        engine_app = FastAPI()
+        if engine_has_route:
+
+            @engine_app.post("/reset_prefix_cache")
+            async def _engine_reset():
+                raise AssertionError("engine-native reset must be replaced")
+
+        async def _fake_build_asgi_app(self):
+            return engine_app
+
+        server = PDDecodeServer.__new__(PDDecodeServer)
+        resets = []
+
+        async def _fake_reset():
+            resets.append(True)
+
+        server.reset_prefix_cache = _fake_reset
+        with patch.object(LLMServer, "__serve_build_asgi_app__", _fake_build_asgi_app):
+            app = await server.__serve_build_asgi_app__()
+
+        with TestClient(app) as client:
+            resp = client.post("/reset_prefix_cache")
+
+        if engine_has_route:
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"success": True}
+            assert resets == [True]
+        else:
+            assert resp.status_code == 404
+            assert resets == []
+
 
 class TestBuildPDOpenaiApp:
     """Test suite for build_pd_openai_app function."""
