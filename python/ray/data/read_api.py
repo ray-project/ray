@@ -3410,6 +3410,16 @@ def read_numpy(
         files. Only set ``allow_pickle=True`` if you trust the source of the
         data.
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. It takes the type of
+        "data" from the headers of the first files. Files whose rows differ in
+        shape produce a variable-shaped tensor column, and a file that doesn't
+        fit the type raises an error. To use the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray. Reads with ``allow_pickle=True`` always use the V1 reader.
+
     Examples:
         Read a directory of files in remote storage.
 
@@ -3462,6 +3472,31 @@ def read_numpy(
     Returns:
         Dataset holding Tensor records read from the specified paths.
     """  # noqa: E501
+
+    # The type of an object array is only known after unpickling it, which V2
+    # would have to do on the driver to plan the read.
+    if DataContext.get_current().use_datasource_v2 and not allow_pickle:
+        from ray.data._internal.datasource_v2.formats.numpy.numpy_datasource_v2 import (
+            NumpyDatasourceV2,
+        )
+
+        datasource_v2 = NumpyDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            numpy_load_args=numpy_load_args,
+            filesystem=filesystem,
+            open_stream_args=arrow_open_stream_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
 
     datasource = NumpyDatasource(
         paths,
