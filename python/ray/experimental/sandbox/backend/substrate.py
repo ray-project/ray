@@ -1351,6 +1351,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         combine_output: bool = False,
         max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
+        if max_output_bytes is not None and max_output_bytes < 0:
+            raise ValueError("max_output_bytes must be nonnegative")
         if user is not None:
             raise SandboxExecError(
                 "The Substrate sandbox backend does not support exec(user=...)"
@@ -1593,13 +1595,13 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     def read_file(
         self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
     ) -> bytes:
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
         self._check_live(sandbox_id)
         with _lock:
             meta = _meta.get(sandbox_id) or {}
         path = _resolve(path, meta.get("workdir"))
         what = f"Substrate read {path} in {sandbox_id}"
-        if max_bytes is not None and max_bytes < 0:
-            raise ValueError("max_bytes must be nonnegative")
         try:
             if max_bytes is None:
                 return self._run(self._env(sandbox_id).read_file_bytes(path))
