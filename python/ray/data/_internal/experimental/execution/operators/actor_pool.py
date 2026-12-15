@@ -364,14 +364,27 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return False
         return state.num_tasks_in_flight < state.max_tasks_in_flight
 
-    def output_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
+    def output_pull_budget(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> TaskPullRequest:
         """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it."""
+        outputs, clamped at zero. All tasks on an actor share it.
+
+        Outputs withheld by lineage reconstruction count as pulled. With
+        ``count_withheld=False`` they are left out: the budget the actor would
+        have once its plans release them."""
         live = self.resource_bank.live_object_store(actor_id=actor_id)
+        pulled_bytes = live.num_pulled_output_bytes
+        pulled_blocks = live.num_pulled_output_blocks
+        if not count_withheld:
+            # Withheld outputs are part of the pulled counts; take them out.
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(0, pulled_bytes - live.num_withheld_output_bytes)
+            pulled_blocks = max(0, pulled_blocks - live.num_withheld_output_blocks)
         max_bytes_to_read = max(
             0.0,
             self.output_bytes_limit(actor_id=actor_id)
-            - live.num_pulled_output_bytes
+            - pulled_bytes
             - live.num_prebuffered_output_bytes,
         )
         # NOTE: This can go below 0 when the user specified a max_output_per_actor
@@ -379,7 +392,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         max_blocks_to_read = max(
             0.0,
             self.output_count_limit(actor_id=actor_id)
-            - live.num_pulled_output_blocks
+            - pulled_blocks
             - live.num_prebuffered_output_blocks,
         )
         return TaskPullRequest(
@@ -387,11 +400,17 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             blocks_to_read=max_blocks_to_read,
         )
 
-    def is_output_backpressured(self, actor_id: ActorId) -> bool:
-        """Whether ``actor_id``'s output pull budget is used up."""
-        return not self.output_pull_budget(actor_id).all_fields_gt(
-            TaskPullRequest.zero()
-        )
+    def is_output_backpressured(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> bool:
+        """Whether ``actor_id``'s output pull budget is used up.
+
+        With ``count_withheld=False`` an actor blocked only by outputs that
+        lineage reconstruction withholds is not backpressured (see
+        ``output_pull_budget``)."""
+        return not self.output_pull_budget(
+            actor_id, count_withheld=count_withheld
+        ).all_fields_gt(TaskPullRequest.zero())
 
     def on_output_budget_changed(self, actor_id: ActorId) -> None:
         """Re-sync ``actor_id``'s place in the scheduling heaps after its

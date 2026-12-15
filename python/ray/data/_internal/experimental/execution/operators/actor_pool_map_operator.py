@@ -1672,6 +1672,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         integrals, so tasks shorter than a sizer tick and actors that join or
         leave mid-tick still count; output backpressure is sampled here, since
         it changes on output pulls the pool does not see.
+
+        Output backpressure here leaves out outputs that lineage
+        reconstruction withholds: they wait for the plan's other tasks, not
+        for this op's consumers, so holding the op's size doesn't free them.
+        Task dispatch still counts them.
         """
         conc = self.actor_pool.slots_per_actor()
         serving = busy = obp_actors = obp_busy = 0
@@ -1682,7 +1687,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 serving += 1
                 held = min(conc, state.num_tasks_in_flight)
                 busy += held
-                if self.actor_pool.is_output_backpressured(actor_id):
+                if self.actor_pool.is_output_backpressured(
+                    actor_id, count_withheld=False
+                ):
                     obp_actors += 1
                     obp_busy += held
         return SlotUsage(

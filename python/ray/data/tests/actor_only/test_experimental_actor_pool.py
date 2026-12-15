@@ -2286,7 +2286,9 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     pool.max_actor_concurrency = lambda: 2
     pool.busy_slot_seconds = lambda: 42.0
     pool.slot_seconds = lambda: 50.0
-    pool.is_output_backpressured = lambda actor_id: actor_id in blocked
+    pool.is_output_backpressured = lambda actor_id, count_withheld=True: (
+        actor_id in blocked
+    )
     op._actor_pool = pool
 
     usage = op.slot_usage()
@@ -2299,6 +2301,63 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     assert usage.idle_slots == 2
     assert usage.busy_slot_seconds == 42.0
     assert usage.slot_seconds == 50.0
+
+
+def test_slot_usage_leaves_out_actors_blocked_only_by_withheld_outputs():
+    """Outputs withheld by lineage reconstruction wait for the plan's other
+    tasks, not for the op's consumers, so an actor they alone block is not
+    output-backpressured for the sizer."""
+    states = {
+        "consumer_blocked": SimpleNamespace(
+            status=ActorStatus.ACTIVE, num_tasks_in_flight=1
+        ),
+        "withheld_blocked": SimpleNamespace(
+            status=ActorStatus.ACTIVE, num_tasks_in_flight=1
+        ),
+    }
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    pool = cast(Any, object.__new__(_ExperimentalActorPool))
+    pool.alive_actor_states_by_node = lambda: {"node1": states}
+    pool.max_actor_concurrency = lambda: 1
+    pool.busy_slot_seconds = lambda: 0.0
+    pool.slot_seconds = lambda: 0.0
+    pool.is_output_backpressured = lambda actor_id, count_withheld=True: (
+        actor_id == "consumer_blocked" or count_withheld
+    )
+    op._actor_pool = pool
+
+    usage = op.slot_usage()
+    assert (usage.obp_slots, usage.obp_busy_slots) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "count_withheld, expected",
+    [
+        pytest.param(True, (0, 0), id="withheld-counted"),
+        pytest.param(False, (60, 3), id="withheld-left-out"),
+    ],
+)
+def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, expected):
+    """Withheld outputs count as pulled; leaving them out gives back their
+    bytes and blocks."""
+    live = SimpleNamespace(
+        num_pulled_output_bytes=100,
+        num_pulled_output_blocks=4,
+        num_prebuffered_output_bytes=0,
+        num_prebuffered_output_blocks=0,
+        num_withheld_output_bytes=60,
+        num_withheld_output_blocks=3,
+    )
+    pool = cast(Any, object.__new__(_ExperimentalActorPool))
+    pool._resource_bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    pool.output_bytes_limit = lambda actor_id: 100
+    pool.output_count_limit = lambda actor_id: 4
+
+    budget = pool.output_pull_budget("a", count_withheld=count_withheld)
+    assert (budget.bytes_to_read, budget.blocks_to_read) == expected
+    assert pool.is_output_backpressured("a", count_withheld=count_withheld) is (
+        expected == (0, 0)
+    )
 
 
 def test_expired_pending_actor_is_released_and_killed(monkeypatch):
