@@ -24,6 +24,7 @@ import pytest
 
 from ray.experimental.sandbox.exceptions import (
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxTimeoutError,
 )
 from ray.experimental.sandbox.http.host import SandboxHost
@@ -121,6 +122,7 @@ class FakeSandboxRuntime:
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
         user: Optional[str] = None,
+        max_output_bytes: Optional[int] = None,
     ) -> FakeExecResult:
         self.exec_calls.append(
             {
@@ -131,6 +133,7 @@ class FakeSandboxRuntime:
                 "env": env,
                 "shell": shell,
                 "user": user,
+                "max_output_bytes": max_output_bytes,
             }
         )
         if self.exec_error is not None:
@@ -148,6 +151,7 @@ class FakeSandboxRuntime:
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
         user: Optional[str] = None,
+        max_output_bytes: Optional[int] = None,
     ) -> FakeExecResult:
         return await asyncio.to_thread(
             self.exec,
@@ -158,6 +162,7 @@ class FakeSandboxRuntime:
             env=env,
             shell=shell,
             user=user,
+            max_output_bytes=max_output_bytes,
         )
 
     def write_file(
@@ -176,9 +181,13 @@ class FakeSandboxRuntime:
         else:
             self.written_files[path] = content
 
-    def read_file(self, instance_id: str, path: str) -> bytes:
+    def read_file(
+        self, instance_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         if path not in self.readable_files:
             raise SandboxExecError(f"cat: {path}: No such file or directory")
+        if max_bytes is not None and len(self.readable_files[path]) > max_bytes:
+            raise SandboxFileTooLargeError(f"{path} is larger than {max_bytes} bytes")
         return self.readable_files[path]
 
     def set_egress_allowlist(self, instance_id: str, cidrs: List[str]) -> None:
@@ -607,10 +616,12 @@ class LoopbackRuntime(FakeSandboxRuntime):
             return FakeExecResult(exit_code=int(argv[2].split()[1]))
         return result
 
-    def read_file(self, instance_id: str, path: str) -> bytes:
+    def read_file(
+        self, instance_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         if path in self.written_files:
             return self.written_files[path]
-        return super().read_file(instance_id, path)
+        return super().read_file(instance_id, path, max_bytes)
 
 
 class LoopbackResolver(FakeResolver):
