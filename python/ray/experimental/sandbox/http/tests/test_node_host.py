@@ -18,9 +18,9 @@ from ray.experimental.sandbox.http.resolver import (
     HostedSandboxHandle,
     RayActorHandleResolver,
     _hosted_sandbox_id,
-    _NoRoomError,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+from ray.experimental.sandbox.http.tests.conftest import FakeActor
 
 
 class _Sandbox:
@@ -648,41 +648,63 @@ def test_a_create_that_races_a_host_exit_goes_to_the_next_host(monkeypatch, how)
 
 
 @pytest.mark.parametrize("registered", [False, True])
-def test_registration_timeout_cancels_only_its_ticket(monkeypatch, registered):
+def test_a_create_cancelled_while_registering_cancels_only_its_ticket(
+    monkeypatch, registered
+):
+    """A create that its deadline or its caller cancels while the host
+    registers the sandbox aborts its reservation. The host's calls run on,
+    as an actor's do: a registration that had landed is shut down, one that
+    lands after the abort is refused, and another sandbox's reservation is
+    kept."""
+    node = "a" * 56
+
     async def scenario():
         host = _host()
-        node = "a" * 56
-        resolver = _node_resolver(monkeypatch, [node], scheduling_grace_seconds=0.2)
-        started = asyncio.Event()
-        aborted = asyncio.Event()
-        args = []
+        actor = FakeActor(host, asyncio.get_running_loop())
+        resolver = _node_resolver(monkeypatch, [node])
+        monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
+        assert await host.reserve("sb-other", "other", {}, 1.0) == {"ok": True}
+        reached, aborted, go, done = (asyncio.Event() for _ in range(4))
+        add, abort = host.add, host.abort
+        late = []
 
-        async def add(*request):
-            args.extend(request)
+        async def held_add(*request):
             if registered:
-                await host.add(*request)
-            started.set()
-            await asyncio.Event().wait()
+                await add(*request)
+            reached.set()
+            await go.wait()
+            if not registered:
+                late.append(await add(*request))
+            done.set()
 
-        async def abort(name, ticket):
-            await host.abort(name, ticket)
+        async def recorded_abort(*request):
+            await abort(*request)
             aborted.set()
 
-        actor = SimpleNamespace(
-            reserve=SimpleNamespace(remote=host.reserve),
-            add=SimpleNamespace(remote=add),
-            abort=SimpleNamespace(remote=lambda *a: asyncio.create_task(abort(*a))),
+        host.add, host.abort = held_add, recorded_abort
+        create = asyncio.ensure_future(
+            resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
         )
-        monkeypatch.setattr(resolver, "_node_host", lambda _: ("host", actor))
-        with pytest.raises(_NoRoomError):
-            await resolver.acreate("sb", {}, {"spec": {}, "settings": {}}, False)
-        assert started.is_set()
-        await asyncio.wait_for(aborted.wait(), timeout=2)
-        late = await host.add(*args)
-        assert late["error_code"] == "reservation_expired"
-        assert not host._sandboxes and not host._tickets and not resolver._handles
+        await reached.wait()
+        sandboxes = dict(host._sandboxes)
+        create.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await create
+        await asyncio.wait_for(aborted.wait(), timeout=5)
+        go.set()
+        await asyncio.wait_for(done.wait(), timeout=5)
+        return host, sandboxes, late, resolver
 
-    asyncio.run(scenario())
+    host, sandboxes, late, resolver = asyncio.run(scenario())
+    if registered:
+        (sandbox,) = sandboxes.values()
+        assert sandbox.shut_down
+        assert late == []
+    else:
+        assert sandboxes == {}
+        assert [reply["error_code"] for reply in late] == ["reservation_expired"]
+    assert not host._sandboxes and not resolver._handles
+    assert list(host._tickets) == ["sb-other"]
 
 
 if __name__ == "__main__":
