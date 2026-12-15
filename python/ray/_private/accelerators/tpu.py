@@ -1003,10 +1003,10 @@ class TPUAcceleratorManager(AcceleratorManager):
         if tpu_visible_chips is None:
             return None
 
-        # libtpu parses TPU_VISIBLE_CHIPS as an unordered set of non-negative
-        # decimal indices scanned in ascending order, ignoring non-numeric
-        # tokens (e.g. "-1" or "none"). Match that canonical order so Raylet
-        # slots stay contiguous even when GKE injects permuted chip lists.
+        # libtpu treats TPU_VISIBLE_CHIPS as a set: it opens the listed chips in
+        # ascending index order and ignores tokens that are not a chip index.
+        # Use the same order so Raylet slot i maps to the i-th lowest visible
+        # chip, whatever order the variable lists them in (GKE can permute it).
         chips = sorted(set(_parse_indices(tpu_visible_chips)))
         if not chips:
             return []
