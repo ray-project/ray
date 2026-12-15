@@ -581,7 +581,8 @@ service CoreWorkerService {
   // Notification from the raylet that an object this worker's actor created was freed.
   // Runs the actor's __on_object_freed__ hook. Replies once the hook is scheduled, not
   // once it has run.
-  // Failure: Not retried. A hook that doesn't run is the same as a dead worker's hook.
+  // Failure: Always from the local raylet, so it isn't retried. A hook that doesn't run
+  // is the same as a dead worker's hook.
   rpc OnObjectFreed(OnObjectFreedRequest) returns (OnObjectFreedReply);
 
   // Request for a worker to exit from its raylet.
