@@ -333,6 +333,7 @@ class RayActorHandleResolver:
         self,
         demand: Dict[str, float],
         ctor_kwargs: Dict[str, Any],
+        every_host: bool = False,
     ) -> Optional[HostedSandboxHandle]:
         """Place a sandbox in some node host's slab, round robin.
 
@@ -340,6 +341,8 @@ class RayActorHandleResolver:
             demand: The resources the sandbox requests, such as
                 ``{"CPU": 0.25}``.
             ctor_kwargs: The ``SandboxHost`` constructor arguments.
+            every_host: Ask every host that hasn't just refused such a
+                demand, rather than stop after ``_MAX_ADMIT_PROBES``.
 
         Returns:
             The sandbox's handle, or None if the hosts it asked are full.
@@ -356,7 +359,7 @@ class RayActorHandleResolver:
             until, smallest = full.get(node_id, (0.0, {}))
             if until > time.monotonic() and _at_least(demand, smallest):
                 continue
-            if probes >= _MAX_ADMIT_PROBES:
+            if probes >= _MAX_ADMIT_PROBES and not every_host:
                 break
             probes += 1
             name = _hosted_sandbox_id(node_id)
@@ -638,7 +641,25 @@ class RayActorHandleResolver:
             if handle is not None:
                 return handle
             # The individual placement below also signals autoscaling demand.
-        node_id = await self._select_node(bundle)
+            select = asyncio.ensure_future(self._select_node(bundle))
+            try:
+                # While Ray finds no room outside the slabs, a host the
+                # probes above didn't reach may have room in one of its.
+                while True:
+                    done, _ = await asyncio.wait({select}, timeout=_FULL_HOST_SECONDS)
+                    if done:
+                        break
+                    handle = await self._admit(bundle, ctor_kwargs, every_host=True)
+                    if handle is not None:
+                        return handle
+                node_id = select.result()
+            finally:
+                if not select.cancel():
+                    # Already over: reading how keeps asyncio from logging
+                    # a failure as never retrieved.
+                    select.exception()
+        else:
+            node_id = await self._select_node(bundle)
         name = _hosted_sandbox_id(node_id)
         ticket = uuid.uuid4().hex
         for attempt in (0, 1):

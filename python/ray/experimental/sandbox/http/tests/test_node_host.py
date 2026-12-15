@@ -729,6 +729,75 @@ def test_a_probe_the_resolver_gives_up_on_holds_no_share(monkeypatch):
     asyncio.run(scenario())
 
 
+def _slab_cluster(monkeypatch, room, **settings):
+    """A resolver over five node hosts, of which those in ``room`` have room."""
+    nodes = [f"{i:010d}" + "0" * 46 for i in range(5)]
+    resolver = _node_resolver(monkeypatch, nodes, reservation_slab_cpus=4, **settings)
+    hosts = []
+    for i, node in enumerate(nodes):
+        answer = {"ok": True} if i in room else {"error_code": "full"}
+        hosts.append(
+            _FakeHost(
+                node,
+                admit=lambda *a, _answer=answer: _answer,
+                reserve=lambda *a: True,
+                add=lambda *a: {"ok": True},
+            )
+        )
+        resolver._node_hosts[node] = (f"host-{i}", hosts[i])
+    resolver._cpu_nodes(refresh=True)
+    return resolver, nodes, hosts
+
+
+def test_a_create_asks_the_remaining_hosts_while_ray_has_no_room(monkeypatch):
+    """When every CPU is in some host's slab, Ray can't place a group for
+    the sandbox alone. The create doesn't wait for that: it asks the hosts
+    its first probes didn't reach, one of which has room."""
+    monkeypatch.setattr(resolver_module, "_FULL_HOST_SECONDS", 0.05)
+    cancelled = []
+
+    async def no_room(bundle):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(bundle)
+
+    async def scenario():
+        resolver, nodes, hosts = _slab_cluster(
+            monkeypatch, room={4}, scheduling_grace_seconds=5
+        )
+        monkeypatch.setattr(resolver, "_select_node", no_room)
+        handle = await resolver.acreate(
+            "sb", {"num_cpus": 0.25}, {"spec": {}, "settings": {}}, False
+        )
+        await asyncio.sleep(0)
+        return handle, hosts
+
+    handle, hosts = asyncio.run(scenario())
+    assert handle.host is hosts[4] and hosts[4].calls == ["admit", "add"]
+    assert all("reserve" not in host.calls for host in hosts)
+    assert cancelled == [{"CPU": 0.25}]
+
+
+def test_a_create_no_slab_has_room_for_gets_its_own_group(monkeypatch):
+    async def scenario():
+        resolver, nodes, hosts = _slab_cluster(monkeypatch, room=())
+
+        async def select(bundle):
+            return nodes[2]
+
+        monkeypatch.setattr(resolver, "_select_node", select)
+        handle = await resolver.acreate(
+            "sb", {"num_cpus": 0.25}, {"spec": {}, "settings": {}}, False
+        )
+        return handle, hosts
+
+    handle, hosts = asyncio.run(scenario())
+    assert handle.host is hosts[2]
+    assert hosts[2].calls == ["admit", "reserve", "add"]
+    assert sum(host.calls.count("admit") for host in hosts) == 4
+
+
 def test_prestart_starts_every_host_before_waiting_for_any(monkeypatch):
     import ray
 
