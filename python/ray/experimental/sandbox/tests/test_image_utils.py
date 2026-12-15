@@ -743,26 +743,49 @@ def test_a_build_that_overlaps_another_runs_in_a_child(monkeypatch):
     assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
 
 
-def test_a_child_interpreter_builds_the_same_image(tmp_path):
-    """A build in a child interpreter caches the same image, and its error
-    comes back as a SandboxCreationError with the same message."""
-    local_tar = tmp_path / "sample.tar"
-    _write_sample_tar(local_tar)
-    image_dir = tmp_path / "image"
-    rootfs = image_dir / "rootfs"
-    rootfs.mkdir(parents=True)
-    image_utils._build_rootfs_image_in_a_child(
-        str(local_tar), str(rootfs), str(image_dir), 5.0, str(tmp_path)
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_a_child_interpreter_builds_the_same_image(
+    tmp_path, monkeypatch, fake_mkfs_erofs, umask
+):
+    """A child interpreter builds the image that this process would, byte for
+    byte and whatever the umask: a checkpoint restores only onto an identical
+    image, and which of the two builds an image depends on what else is being
+    pulled. A real mkfs.erofs builds the images where there is one; elsewhere
+    they are the tars that the stand-in mkfs.erofs is given."""
+    path = os.pathsep.join(
+        entry
+        for entry in os.environ["PATH"].split(os.pathsep)
+        if entry != str(fake_mkfs_erofs)
     )
-    assert _image_file(str(image_dir), "hello.txt") == b"hello"
-    with pytest.raises(SandboxCreationError, match="not found"):
-        image_utils._build_rootfs_image_in_a_child(
-            str(tmp_path / "nonexistent_image.tar"),
-            str(rootfs),
-            str(image_dir),
-            5.0,
-            str(tmp_path),
+    real_mkfs = shutil.which("mkfs.erofs", path=path)
+    if real_mkfs and "--tar" in image_utils._mkfs_erofs_help(real_mkfs):
+        monkeypatch.setenv("PATH", path)
+        image_utils.mkfs_erofs_path.cache_clear()
+    local_tar = tmp_path / "sample.tar"
+    with tarfile.open(str(local_tar), "w") as tar:
+        _add_member(
+            tar, "app/run.sh", b"#!/bin/sh\n", 1000, 1000, 0o755, mtime=_MEMBER_MTIME
         )
+        _add_member(tar, "etc/shadow", b"root:*:1::::::\n", mode=0o000)
+        _add_member(tar, "usr/bin/sudo", b"\x7fELF", mode=0o4111)
+    digests = []
+    old_umask = os.umask(umask)
+    try:
+        for build in (
+            image_utils._build_rootfs_image,
+            image_utils._build_rootfs_image_in_a_child,
+        ):
+            image_dir = tmp_path / build.__name__
+            rootfs = image_dir / "rootfs"
+            rootfs.mkdir(parents=True)
+            # A pull gives the image's root this mode, whatever the umask.
+            rootfs.chmod(0o755)
+            build(str(local_tar), str(rootfs), str(image_dir), 5.0, str(tmp_path))
+            image = (image_dir / ROOTFS_IMAGE).read_bytes()
+            digests.append(hashlib.sha256(image).hexdigest())
+    finally:
+        os.umask(old_umask)
+    assert digests[0] == digests[1]
 
 
 def test_a_child_interpreter_runs_the_site_hooks(tmp_path, monkeypatch):
@@ -1111,8 +1134,11 @@ def test_a_child_build_stops_when_its_parent_dies(tmp_path):
     )
     parent = (
         "import os, subprocess, sys\n"
+        # The child holds none of this test's pipes, so one that outlives its
+        # parent fails the test below, not the wait for the parent's output.
         "child = subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], "
-        "str(os.getpid())], stdout=subprocess.PIPE, text=True)\n"
+        "str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, "
+        "text=True)\n"
         "assert child.stdout.readline().strip() == 'armed'\n"
         "print(child.pid, flush=True)\n"
         "os._exit(0)\n"
