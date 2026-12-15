@@ -4,7 +4,10 @@ import pyarrow as pa
 import pytest
 
 import ray
-from ray.data._internal.execution.bundle_queue import create_bundle_queue
+from ray.data._internal.execution.bundle_queue import (
+    HashLinkedQueue,
+    create_bundle_queue,
+)
 from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
 from ray.data.block import BlockAccessor
 
@@ -139,6 +142,65 @@ def test_clear():
     assert queue.estimate_size_bytes() == 0
     assert queue.num_blocks() == 0
     assert queue.num_rows() == 0
+
+
+def test_priority_bundles_go_first_in_arrival_order():
+    queue = create_bundle_queue()
+    normal1, normal2 = _create_bundle("n1"), _create_bundle("n2")
+    priority1, priority2 = _create_bundle("p1"), _create_bundle("p2")
+    queue.add(normal1)
+    queue.add(priority1, priority=True)
+    queue.add(normal2)
+    queue.add(priority2, priority=True)
+
+    assert [queue.get_next() for _ in range(4)] == [
+        priority1,
+        priority2,
+        normal1,
+        normal2,
+    ]
+
+
+def test_priority_lane_after_removal_and_clear():
+    queue = HashLinkedQueue()
+    normal = _create_bundle("n")
+    priority1, priority2, priority3 = (_create_bundle(f"p{i}") for i in range(3))
+    queue.add(normal)
+    queue.add(priority1, priority=True)
+    queue.add(priority2, priority=True)
+
+    # Removing the last priority bundle moves the lane's end back.
+    queue.remove(priority2)
+    queue.add(priority3, priority=True)
+    assert list(queue) == [priority1, priority3, normal]
+
+    # Emptying the lane starts it again at the head.
+    queue.remove(priority1)
+    queue.remove(priority3)
+    queue.add(priority2, priority=True)
+    assert list(queue) == [priority2, normal]
+
+    queue.clear()
+    queue.add(normal)
+    queue.add(priority1, priority=True)
+    assert list(queue) == [priority1, normal]
+
+
+def test_duplicate_bundle_in_both_lanes_keeps_queue_order():
+    queue = HashLinkedQueue()
+    bundle, other = _create_bundle("b"), _create_bundle("o")
+    queue.add(bundle)
+    queue.add(bundle, priority=True)
+    queue.add(other, priority=True)
+    assert list(queue) == [bundle, other, bundle]
+
+    # Pops and removes take the copy nearest the head.
+    assert queue.get_next() is bundle
+    assert list(queue) == [other, bundle]
+    queue.add(bundle, priority=True)
+    queue.remove(bundle)
+    assert list(queue) == [other, bundle]
+    assert [queue.get_next() for _ in range(2)] == [other, bundle]
 
 
 # CVGA-end

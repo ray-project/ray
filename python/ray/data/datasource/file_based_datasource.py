@@ -19,6 +19,7 @@ from typing import (
 import numpy as np
 
 import ray
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     RetryingContextManager,
     RetryingPyFileSystem,
@@ -254,15 +255,19 @@ class FileBasedDatasource(Datasource):
         self._paths_ref = ray.put(paths)
         self._file_sizes_ref = ray.put(file_sizes)
 
+    # These refs hold Ray's own objects, so they may be unpickled inside the guard.
     @property
     def _source_paths(self) -> List[str]:
-        return ray.get(self._source_paths_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._source_paths_ref)
 
     def _paths(self) -> List[str]:
-        return ray.get(self._paths_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._paths_ref)
 
     def _file_sizes(self) -> List[float]:
-        return ray.get(self._file_sizes_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._file_sizes_ref)
 
     def estimate_inmemory_data_size(self) -> Optional[int]:
         total_size = 0
@@ -320,6 +325,7 @@ class FileBasedDatasource(Datasource):
                     with RetryingContextManager(
                         self._open_input_source(fs, read_path, **open_stream_args),
                         context=self._data_context,
+                        max_attempts=self._data_context.io_retry_max_attempts,
                     ) as f:
                         yield from self._read_stream(f, read_path)
 
@@ -327,6 +333,7 @@ class FileBasedDatasource(Datasource):
                     open_and_read_stream,
                     description="read stream iteratively",
                     match=self._data_context.retried_io_errors,
+                    max_attempts=self._data_context.io_retry_max_attempts,
                 ):
                     if partitions:
                         block = _add_partitions(

@@ -37,10 +37,10 @@ Design decisions:
 
 import logging
 import math
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Iterator, List, Tuple
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
-from ray.data._internal.util import KiB, NumBytes
+from ray.data._internal.util import KiB, MiB, NumBytes
 
 if TYPE_CHECKING:
     import pyarrow
@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 # Bytes read past a chunk's end in the same request, so the line that crosses
 # the end is usually finished without a second request.
 _LINE_PROBE_BYTES = 64 * KiB
+
+# Bytes asked of a stream per read in :func:`iter_line_pieces`.
+_STREAM_READ_BYTES = 8 * MiB
 
 
 def line_chunk_byte_range(
@@ -108,7 +111,7 @@ def split_into_line_chunks(
 
 def read_line_aligned(
     file: "pyarrow.NativeFile", *, start: int, end: int, file_size: NumBytes
-) -> memoryview:
+) -> Tuple[memoryview, bool]:
     """Read the whole lines that begin in ``[start, end)``.
 
     1. The first line starts at byte 0, or else just after the first ``\\n``
@@ -125,8 +128,8 @@ def read_line_aligned(
         file_size: Size of the file in bytes.
 
     Returns:
-        The chunk's lines; empty when no line begins in the range, which
-        happens when a line is longer than a chunk.
+        The chunk's lines and whether they include the file's last byte.
+        If no line begins in the range, returns an empty view and False.
     """
     # One request covers the byte before the range, the range itself, and
     # usually the rest of the line that crosses ``end``.
@@ -143,7 +146,7 @@ def read_line_aligned(
         first_line_start = len(data) if previous_newline == -1 else previous_newline + 1
     if fetch_start + first_line_start >= end:
         logger.debug("Line chunk [%d, %d) holds no line start", start, end)
-        return memoryview(b"")
+        return memoryview(b""), False
 
     last_newline = data.find(b"\n", end - 1 - fetch_start)
     if last_newline != -1:
@@ -155,14 +158,54 @@ def read_line_aligned(
         tail = _read_through_newline(file=file, offset=fetch_end, file_size=file_size)
         lines = memoryview(b"".join((memoryview(data)[first_line_start:], tail)))
     aligned_start = fetch_start + first_line_start
+    aligned_end = aligned_start + len(lines)
     logger.debug(
         "Line chunk [%d, %d) aligned to [%d, %d)",
         start,
         end,
         aligned_start,
-        aligned_start + len(lines),
+        aligned_end,
     )
-    return lines
+    return lines, bool(lines) and aligned_end == file_size
+
+
+def iter_line_pieces(
+    file: "pyarrow.NativeFile", piece_size: NumBytes, *, ln_delimiter: bytes = b"\n"
+) -> Iterator[bytearray]:
+    """Yield a stream's bytes as pieces of whole lines, about ``piece_size`` each.
+
+    A line longer than ``piece_size`` makes its piece longer. The stream is read
+    forward only, so it may be one whose size is unknown or that decompresses
+    on the fly.
+
+    Args:
+        file: The stream to read.
+        piece_size: Bytes to gather before cutting a piece at its last line ending.
+        ln_delimiter: The bytes that end a line, not a field separator.
+
+    Yields:
+        bytearray: Each piece, ending in ``ln_delimiter`` except possibly the last.
+    """
+    assert ln_delimiter, "A line ending needs at least one byte."
+    buffer = bytearray()
+    searched = 0
+    while True:
+        part = file.read(min(_STREAM_READ_BYTES, piece_size))
+        buffer += part
+        if not part:
+            if buffer:
+                yield buffer
+            return
+        if len(buffer) >= piece_size:
+            # A line ending can straddle the end of the bytes already searched.
+            found = buffer.rfind(ln_delimiter, max(searched - len(ln_delimiter) + 1, 0))
+            if found != -1:
+                cut = found + len(ln_delimiter)
+                # Hand the buffer over and keep a copy of only the tail.
+                piece, buffer = buffer, buffer[cut:]
+                del piece[cut:]
+                yield piece
+            searched = len(buffer)
 
 
 def _read_through_newline(
