@@ -19,6 +19,9 @@ vector sits; the read task reads each vector's bytes and decodes the other
 delete files once, dropping each after the last file that needs it. A file's
 deleted positions are sorted once (``_SortedPositions``), so each batch finds
 its own by binary search instead of PyIceberg's per-batch set.
+A filtered read of a Parquet file with position deletes reads only the row
+groups whose statistics may match (``_filtered_batches_with_deletes``), which
+PyIceberg skips only for files without deletes.
 ``IcebergConfig.read_file_tasks_sequentially = False`` passes the whole unit
 to ``ArrowScan`` in one call instead, as V1 does: files read in parallel, but
 every file's batches are held.
@@ -205,16 +208,21 @@ class IcebergFileReader(Reader[FileManifest]):
                 return
             task = tasks[index]
             positions = deletes.positions(index=index)
-            if positions:
-                _install_sorted_dropper()
-                positions = _SortedPositions(positions)
-            # The lazy form of ``to_record_batches``, given decoded deletes.
-            for record_batch in self._scan(
-                limit=remaining
-            )._record_batches_from_scan_tasks_and_deletes(
-                tasks=[task],
-                deletes_per_file={task.file.file_path: positions},
-            ):
+            scan = self._scan(limit=remaining)
+            if positions and _prunes_row_groups(scan=scan, task=task):
+                batches = _filtered_batches_with_deletes(
+                    scan=scan, task=task, positions=_SortedPositions(positions)
+                )
+            else:
+                if positions:
+                    _install_sorted_dropper()
+                    positions = _SortedPositions(positions)
+                # The lazy form of ``to_record_batches``, given decoded deletes.
+                batches = scan._record_batches_from_scan_tasks_and_deletes(
+                    tasks=[task],
+                    deletes_per_file={task.file.file_path: positions},
+                )
+            for record_batch in batches:
                 rows_read += record_batch.num_rows
                 yield record_batch
             deletes.release(index=index)
@@ -239,6 +247,16 @@ class _SortedPositions(list):
         keep = np.ones(end_index - start_index, dtype=bool)
         keep[self.sorted[low:high] - start_index] = False
         return pa.array(np.flatnonzero(keep), pa.int64())
+
+    def in_row_groups(self, row_groups: List[Tuple[int, int]]) -> "_SortedPositions":
+        """These positions numbered as if only ``row_groups``, each a
+        ``(first row, row count)``, were read, in that order."""
+        renumbered, rows_before = [np.empty(0, np.int64)], 0
+        for first_row, num_rows in row_groups:
+            low, high = np.searchsorted(self.sorted, [first_row, first_row + num_rows])
+            renumbered.append(self.sorted[low:high] - first_row + rows_before)
+            rows_before += num_rows
+        return _SortedPositions([pa.chunked_array([np.concatenate(renumbered)])])
 
 
 _pyiceberg_combine_positional_deletes = None
@@ -267,6 +285,104 @@ def _install_sorted_dropper() -> None:
         if current is not _combine_positional_deletes:
             _pyiceberg_combine_positional_deletes = current
             pyiceberg_pyarrow._combine_positional_deletes = _combine_positional_deletes
+
+
+def _prunes_row_groups(scan: "ArrowScan", task: "FileScanTask") -> bool:
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.manifest import FileFormat
+
+    return task.file.file_format == FileFormat.PARQUET and not isinstance(
+        scan._bound_row_filter, AlwaysTrue
+    )
+
+
+def _filtered_batches_with_deletes(
+    scan: "ArrowScan", task: "FileScanTask", positions: _SortedPositions
+) -> Iterator[pa.RecordBatch]:
+    """PyIceberg's ``_task_to_record_batches`` for a filtered read of a Parquet
+    file with position deletes, reading only the row groups whose statistics
+    may match the filter.
+
+    PyIceberg reads every row group of such a file, since deletes name rows by
+    their position in the file; here the positions are renumbered to the row
+    groups read. Its other steps (schema, projection, filter) are PyIceberg's.
+    """
+    import pyarrow.dataset as ds
+    from pyiceberg.expressions.visitors import bind, translate_column_names
+    from pyiceberg.io.pyarrow import (
+        ONE_MEGABYTE,
+        _get_column_projection_values,
+        _get_file_format,
+        _to_requested_schema,
+        expression_to_pyarrow,
+        pyarrow_to_schema,
+    )
+    from pyiceberg.schema import prune_columns
+
+    metadata = scan._table_metadata
+    downcast = scan._downcast_ns_timestamp_to_us
+    if downcast is None:
+        downcast = metadata.format_version <= 2
+    file_format = _get_file_format(
+        task.file.file_format, pre_buffer=True, buffer_size=ONE_MEGABYTE * 8
+    )
+    with scan._io.new_input(task.file.file_path).open() as file:
+        fragment = file_format.make_fragment(file)
+        physical_schema = fragment.physical_schema
+        file_schema = pyarrow_to_schema(
+            physical_schema,
+            metadata.name_mapping(),
+            downcast_ns_timestamp_to_us=downcast,
+            format_version=metadata.format_version,
+        )
+        missing_fields = _get_column_projection_values(
+            task.file,
+            scan._projected_schema,
+            metadata.schema(),
+            metadata.specs().get(task.file.spec_id),
+            file_schema.field_ids,
+        )
+        file_filter = translate_column_names(
+            scan._bound_row_filter,
+            file_schema,
+            case_sensitive=scan._case_sensitive,
+            projected_field_values=missing_fields,
+        )
+        arrow_filter = expression_to_pyarrow(
+            bind(file_schema, file_filter, case_sensitive=scan._case_sensitive),
+            file_schema,
+        )
+        read_schema = prune_columns(
+            file_schema, scan._projected_field_ids, select_full_types=False
+        )
+        kept = fragment.subset(filter=arrow_filter, schema=physical_schema)
+        footer = fragment.metadata
+        first_rows = np.cumsum(
+            [0] + [footer.row_group(i).num_rows for i in range(footer.num_row_groups)]
+        )
+        positions = positions.in_row_groups(
+            [(int(first_rows[group.id]), group.num_rows) for group in kept.row_groups]
+        )
+        scanner = ds.Scanner.from_fragment(
+            fragment=kept,
+            schema=physical_schema,
+            columns=[column.name for column in read_schema.columns],
+        )
+        rows_scanned = 0
+        for batch in scanner.to_batches():
+            end = rows_scanned + len(batch)
+            batch = batch.take(positions.kept(rows_scanned, end))
+            rows_scanned = end
+            table = pa.Table.from_batches([batch]).filter(arrow_filter)
+            if table.num_rows:
+                yield _to_requested_schema(
+                    scan._projected_schema,
+                    read_schema,
+                    table.combine_chunks().to_batches()[0],
+                    downcast_ns_timestamp_to_us=downcast,
+                    projected_missing_fields=missing_fields,
+                    allow_timestamp_tz_mismatch=True,
+                )
 
 
 def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:

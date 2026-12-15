@@ -1,3 +1,4 @@
+import functools
 import json
 import math
 import os
@@ -4911,15 +4912,24 @@ class TestIcebergDatasourceV2:
             min_size=1,
             max_size=3,
         ),
-        threshold=st.none() | st.integers(-1, _ORDERED_ROWS),
+        ranges=st.none()
+        | st.lists(
+            st.lists(st.integers(-1, _ORDERED_ROWS + 1), min_size=2, max_size=2).map(
+                sorted
+            ),
+            min_size=1,
+            max_size=3,
+        ),
     )
     def test_reader_drops_exactly_the_deleted_rows(
-        self, ordered_rows_table, deleted, threshold
+        self, ordered_rows_table, deleted, ranges
     ):
         """The reader returns the rows no delete file names that pass the filter.
 
         Each inner list of ``deleted`` is one position delete file; an empty
-        one leaves the file to PyIceberg's own path.
+        one leaves the file to PyIceberg's own path. The filter keeps ``x`` in
+        any of ``ranges`` (``[low, high)``), so it keeps no row group, all of
+        them, or any in between.
         """
         import tempfile
         from pathlib import Path
@@ -4932,11 +4942,18 @@ class TestIcebergDatasourceV2:
         )
 
         table, task = ordered_rows_table
-        row_filter = (
-            pyi_expr.AlwaysTrue()
-            if threshold is None
-            else pyi_expr.GreaterThanOrEqual("x", threshold)
-        )
+        row_filter = pyi_expr.AlwaysTrue()
+        if ranges is not None:
+            row_filter = functools.reduce(
+                pyi_expr.Or,
+                [
+                    pyi_expr.And(
+                        pyi_expr.GreaterThanOrEqual("x", low),
+                        pyi_expr.LessThan("x", high),
+                    )
+                    for low, high in ranges
+                ],
+            )
         reader = IcebergFileReader(
             table_metadata=table.metadata,
             io=table.io,
@@ -4962,8 +4979,86 @@ class TestIcebergDatasourceV2:
         assert rows == [
             x
             for x in range(_ORDERED_ROWS)
-            if x not in removed and (threshold is None or x >= threshold)
+            if x not in removed
+            and (ranges is None or any(low <= x < high for low, high in ranges))
         ]
+
+    @given(
+        positions=st.lists(st.integers(0, 999), max_size=60),
+        row_groups=st.sets(st.integers(0, 9)),
+    )
+    def test_positions_in_row_groups_renumber_like_a_scan(self, positions, row_groups):
+        """Positions in a 1,000-row file of 10 row groups of 100, renumbered to
+        a read of only ``row_groups``, name the same rows of that read."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            _SortedPositions,
+        )
+
+        groups = sorted(row_groups)
+        scanned = [p for g in groups for p in range(g * 100, (g + 1) * 100)]
+        sorted_positions = _SortedPositions([pa.chunked_array([positions], pa.int64())])
+        renumbered = sorted_positions.in_row_groups([(g * 100, 100) for g in groups])
+        assert renumbered.sorted.tolist() == [
+            i for i, p in enumerate(scanned) if p in set(positions)
+        ]
+
+    def test_filtered_read_with_deletes_skips_excluded_row_groups(self, tmp_path):
+        """A filtered read of a file with position deletes never decodes the
+        row groups the filter excludes: those are corrupted here, and only
+        PyIceberg's own read, which reads every row group, fails."""
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        catalog = SqlCatalog(
+            "skips",
+            uri=f"sqlite:///{tmp_path}/catalog.db",
+            warehouse=f"file://{tmp_path}",
+        )
+        catalog.create_namespace("ns")
+        table = catalog.create_table(
+            "ns.rows",
+            schema=pa.schema([("x", pa.int64())]),
+            properties={"write.parquet.row-group-limit": "100"},
+        )
+        table.append(pa.table({"x": pa.array(range(1_000), pa.int64())}))
+        (task,) = table.scan().plan_files()
+        path = task.file.file_path[len("file://") :]
+        metadata = pq.read_metadata(path)
+        with open(path, "rb") as f:
+            raw = bytearray(f.read())
+        # Row groups 0-6 hold x < 700, which the filter below excludes.
+        for row_group in range(7):
+            chunk = metadata.row_group(row_group).column(0)
+            for offset in (chunk.dictionary_page_offset, chunk.data_page_offset):
+                if offset:
+                    raw[offset : offset + 8] = b"\xff" * 8
+        with open(path, "wb") as f:
+            f.write(raw)
+        delete_file = self._position_delete_file(
+            path=tmp_path / "deletes.parquet",
+            rows=[(task.file.file_path, p) for p in (5, 150, 720, 999)],
+        )
+        dirty = FileScanTask(task.file, delete_files={delete_file})
+        row_filter = pyi_expr.GreaterThanOrEqual("x", 700)
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=row_filter,
+        )
+
+        blocks = reader.read(manifest_from_scan_tasks([dirty]))
+        rows = [x for block in blocks for x in block["x"].to_pylist()]
+        assert rows == [x for x in range(700, 1_000) if x not in (720, 999)]
+        scan = ArrowScan(table.metadata, table.io, table.schema(), row_filter)
+        with pytest.raises(Exception, match="page header"):
+            scan.to_table([dirty])
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
