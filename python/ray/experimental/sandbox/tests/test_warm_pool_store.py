@@ -400,8 +400,8 @@ def test_a_closed_pool_keeps_its_host_until_its_last_publish_is_done(monkeypatch
 
 def test_a_caller_that_names_listed_sandboxes_gets_exactly_those():
     """Creates that each name a ready record's sandbox take exactly the
-    listed sandboxes, in any order, so a caller that sends one create per
-    record never sends a host more creates than it has sandboxes ready."""
+    listed sandboxes, in any order, so the record a caller picked and the
+    sandbox its host hands it are the same one."""
     store = _MemoryStore()
     runtimes = {
         "host-a": _pooled_runtime([_profile(3)], store, host="host-a"),

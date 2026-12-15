@@ -839,11 +839,12 @@ class SandboxRuntime:
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
             warm_sandbox: The ``sandbox_id`` of a
                 :class:`~ray.experimental.sandbox.WarmPoolEntry` that this
-                runtime published: the create takes that sandbox if it's
-                still ready for these arguments. A caller that sends one
-                create per ready record then never sends a runtime more
-                creates than it has sandboxes ready. Otherwise the create
-                takes any ready sandbox, or boots one, as without it.
+                runtime published. The create takes that sandbox if it's
+                still ready for these arguments, so the sandbox it returns
+                is the one whose record the caller picked. It reserves
+                nothing: if another create took that sandbox first, or it
+                died, the create takes any other ready sandbox, and boots
+                one cold if none is ready, as without it.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a

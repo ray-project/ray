@@ -1099,7 +1099,8 @@ class _PoolCountingBackend(_CountingBackend):
 def test_a_create_takes_the_warm_sandbox_it_names():
     """A create that names a ready pooled sandbox, as a store record lists
     it, takes that one, not the one the pool would hand out first. Once it's
-    taken, or for a name the pool doesn't hold, a create takes another."""
+    taken, or for a name the pool doesn't hold, a create takes another, and
+    it boots cold once none is ready."""
     runtime = _pooled_runtime([{"image": "img", "size": 3}])
     (queue,) = runtime._warm._ready.values()
     order = [slot.sandbox_id for slot in queue]
@@ -1115,6 +1116,8 @@ def test_a_create_takes_the_warm_sandbox_it_names():
         runtime.create(image="img", timeout_seconds=5, warm_sandbox="ray-sandbox-gone")
         == order[1]
     )
+    cold = runtime.create(image="img", timeout_seconds=5, warm_sandbox=order[1])
+    assert cold not in order
     runtime.close()
 
 

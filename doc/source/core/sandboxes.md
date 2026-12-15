@@ -594,7 +594,7 @@ A runtime publishes under its actor's name, which is the name that `ray.get_acto
 
 With a store, every profile needs a `name`, and callers ask the store for ready sandboxes by it. The image can't stand in for a name, because hosts can spell one image differently and profiles with different CPU or memory can share an image. Give one name to the profiles that boot the same sandboxes, on whichever host, and to no others.
 
-Only the runtime hands out its sandboxes, and only the ones still ready on it, so the store can lag without harm. A `create` call sent on a stale record boots a sandbox cold, and no sandbox goes to two `create` calls. Pass the record's `sandbox_id` as `warm_sandbox`, and the call takes that sandbox while it's still ready. A caller that sends at most one `create` call per record then never sends a runtime more calls than it has sandboxes ready, even when the store lags by a publish.
+Only the runtime hands out its sandboxes, and only the ones still ready on it, so the store can lag without harm, and no sandbox goes to two `create` calls. Pass the record's `sandbox_id` as `warm_sandbox`, and the call takes that sandbox if it's still ready, so the sandbox you get is the one whose record you picked. A record reserves nothing, though. If another call took that sandbox first, or it died, the call takes any other ready sandbox, and boots one cold if the runtime has none ready.
 
 Records expire 30 seconds after their host's last publish, so an actor that dies drops out.
 

@@ -67,10 +67,10 @@ class WarmPoolStore(abc.ABC):
     host that holds one.
 
     Only a host hands out its sandboxes, and only those still ready on it, so
-    a store doesn't need to be exact: a create sent on a stale entry boots a
-    sandbox cold, and a sandbox is never handed out twice. Implement both
-    methods to keep the records elsewhere, such as in a database; they may be
-    called from many processes at once.
+    a store doesn't need to be exact: a create sent on a stale entry takes
+    another ready sandbox or boots one cold, and a sandbox is never handed
+    out twice. Implement both methods to keep the records elsewhere, such as
+    in a database; they may be called from many processes at once.
     """
 
     @abc.abstractmethod
