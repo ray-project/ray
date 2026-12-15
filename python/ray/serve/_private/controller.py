@@ -56,6 +56,7 @@ from ray.serve._private.constants import (
     SERVE_LOGGER_NAME,
     SERVE_NAMESPACE,
 )
+from ray.serve._private.constants_utils import get_set_env_vars
 from ray.serve._private.controller_health_metrics_tracker import (
     ControllerHealthMetricsTracker,
 )
@@ -121,6 +122,7 @@ from ray.serve.schema import (
     ServeActorDetails,
     ServeApplicationSchema,
     ServeDeploySchema,
+    ServeEnvVar,
     ServeInstanceDetails,
     Target,
     TargetGroup,
@@ -1595,6 +1597,10 @@ class ServeController:
             # Set this explicitly so exclude_unset includes it in the response.
             restores_unset_config_options=True,
             applied_config_id=self._applied_config_id,
+            controller_env_vars=[
+                ServeEnvVar(name=name, value=value, default=default)
+                for name, (value, default) in sorted(get_set_env_vars().items())
+            ],
         )._get_user_facing_json_serializable_dict(exclude_unset=True)
 
     def _get_proxy_target_groups(self) -> List[TargetGroup]:
