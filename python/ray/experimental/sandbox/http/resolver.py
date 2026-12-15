@@ -609,7 +609,6 @@ class RayActorHandleResolver:
         ]
         if not hosts:
             return None
-        entry = hosts[0]
         if len(hosts) > 1:
             for candidate in hosts:
                 try:
@@ -624,9 +623,11 @@ class RayActorHandleResolver:
                     )
                     continue
                 if name in held:
-                    entry = candidate
-                    break
-        return HostedSandboxHandle(entry[1], entry[0], name, self)
+                    handle = HostedSandboxHandle(candidate[1], candidate[0], name, self)
+                    # Found by asking the hosts, which later lookups skip.
+                    self._cache(name, handle)
+                    return handle
+        return HostedSandboxHandle(hosts[0][1], hosts[0][0], name, self)
 
     def _existing_node_host(self, node_id: str) -> Optional[Tuple[str, Any]]:
         """The host on ``node_id`` if one runs there. It's never created here."""
@@ -711,9 +712,9 @@ class RayActorHandleResolver:
             entry = self._node_hosts.get(node_id)
         if entry is None:
             return None
-        handle = HostedSandboxHandle(entry[1], entry[0], name, self)
-        self._cache(name, handle)
-        return handle
+        # Not cached: any well-formed id gets this far, and the handle is
+        # cheap to make again.
+        return HostedSandboxHandle(entry[1], entry[0], name, self)
 
     def get(self, name: str) -> Optional[Any]:
         """Look up a sandbox actor by name.
@@ -731,10 +732,7 @@ class RayActorHandleResolver:
         import ray
 
         if _HOSTED_ID.fullmatch(name):
-            hosted = self._hosted(name)
-            if hosted is not None:
-                self._cache(name, hosted)
-            return hosted
+            return self._hosted(name)
         try:
             return ray.get_actor(name, namespace=self._settings.namespace)
         except ValueError:
@@ -793,7 +791,7 @@ class RayActorHandleResolver:
         return names
 
     def kill(self, handle: Any) -> None:
-        """Kill a sandbox actor with ``ray.kill``.
+        """Kill a sandbox actor with ``ray.kill``, or remove a hosted sandbox.
 
         A failure to kill the actor is logged at debug level and not raised.
 
@@ -802,11 +800,15 @@ class RayActorHandleResolver:
         """
         import ray
 
-        if isinstance(handle, HostedSandboxHandle):
-            # Deletes the sandbox and frees its reservation; the host lives on.
-            handle.host.remove.remote(handle.sandbox_id)
-            return
         try:
+            if isinstance(handle, HostedSandboxHandle):
+                # Deletes the sandbox and frees its reservation; the host lives
+                # on. Like every call on a hosted sandbox, it goes to the live
+                # host under the host's name, which is another actor than the
+                # handle's if that one has exited (see _HostedCall).
+                self._refresh_host(handle)
+                handle.host.remove.remote(handle.sandbox_id)
+                return
             ray.kill(handle)
         except Exception as exc:
             logger.debug("Failed to kill sandbox actor: %s", exc)

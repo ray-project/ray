@@ -15,6 +15,7 @@ from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
     _HOSTED_ID,
     NODE_HOST_PREFIX,
+    HostedSandboxHandle,
     RayActorHandleResolver,
     _hosted_sandbox_id,
     _NoRoomError,
@@ -246,6 +247,45 @@ def test_hosted_ids_resolve_without_scanning_the_nodes(monkeypatch):
     assert resolver.cached(_hosted_sandbox_id(nodes[1])) is None
     assert resolver._nodes_for_prefix("bbbbbbbbbb") == tuple(nodes[1:])
     assert resolver._nodes_for_prefix("aaaaaaaaaa") == (nodes[0],)
+
+
+def test_lookups_of_ids_nobody_created_are_not_cached(monkeypatch):
+    """Any well-formed id on a known node resolves, and junk ids must not
+    push the handles of real sandboxes out of the cache."""
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+    resolver._cpu_nodes(refresh=True)
+    resolver._node_hosts[node] = ("host-a", object())
+    assert resolver.cached(_hosted_sandbox_id(node)).host_name == "host-a"
+    assert resolver.get(_hosted_sandbox_id(node)).host_name == "host-a"
+    assert not resolver._handles
+
+
+def test_kill_removes_a_hosted_sandbox_from_the_hosts_live_actor(monkeypatch):
+    """A host that exited and started again under its name is a new actor.
+    A kill through a handle made before that reaches the new one, as every
+    other call on the sandbox does."""
+    import ray
+
+    node = "a" * 56
+    resolver = _node_resolver(monkeypatch, [node])
+    removed = []
+
+    def host(actor_id):
+        return SimpleNamespace(
+            _actor_id=actor_id,
+            remove=SimpleNamespace(
+                remote=lambda sandbox_id: removed.append((actor_id, sandbox_id))
+            ),
+        )
+
+    old, new = host("old"), host("new")
+    resolver._node_hosts[node] = (NODE_HOST_PREFIX + node, old)
+    monkeypatch.setattr(ray, "get_actor", lambda name, namespace=None: new)
+    sandbox_id = _hosted_sandbox_id(node)
+    resolver.kill(HostedSandboxHandle(old, NODE_HOST_PREFIX + node, sandbox_id))
+    assert removed == [("new", sandbox_id)]
+    assert resolver._node_hosts[node][1] is new
 
 
 def test_a_sandbox_on_a_node_that_shares_its_id_prefix_is_still_found(monkeypatch):
