@@ -320,7 +320,6 @@ def validate_byod_type(byod_type: str, python_version: str) -> None:
     ]:
         raise Exception(f"{byod_type} BYOD tests must use Python 3.11 or 3.14")
     if byod_type in ["cpu", "cu123"] and python_version not in [
-        "3.10",
         "3.11",
         "3.12",
         "3.13",
