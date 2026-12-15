@@ -125,6 +125,10 @@ SIZER_DOWNSCALE_STEP: float = env_float("RAY_DATA_SIZER_DOWNSCALE_STEP", 0.2)
 # fractions. An op resized after warmup also waits this long, once its resize
 # lands, before its next resize, so its window describes its new size.
 SIZER_BOTTLENECK_WINDOW_S: float = env_float("RAY_DATA_SIZER_BOTTLENECK_WINDOW_S", 10.0)
+# Seconds the dataset's allocation must stay unchanged before a blocked op
+# downscales to make room for a short op. While the cluster still adds nodes,
+# the short op may fit on them without removing anyone.
+SIZER_ALLOCATION_SETTLE_S: float = env_float("RAY_DATA_SIZER_ALLOCATION_SETTLE_S", 60.0)
 # How far output-backpressured(producer) and starved(consumer) must differ
 # before an edge's arrow picks a side; closer than this, the edge is a tie.
 SIZER_BOTTLENECK_ARROW_MARGIN: float = env_float(

@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import (
     AbstractSet,
     Dict,
-    FrozenSet,
     Hashable,
     Iterable,
     List,
@@ -63,6 +62,7 @@ SlotT = TypeVar("SlotT", bound=Hashable)
 
 
 def pack_actors(
+    *,
     free: Dict[SlotT, ExecutionResources],
     slots: Iterable[SlotT],
     per_actor: ExecutionResources,
@@ -81,30 +81,6 @@ def pack_actors(
             free[slot] = free[slot].subtract(per_actor.scale(n))
             placed.extend([slot] * n)
     return placed
-
-
-def nodes_where_freeing_fits(
-    *,
-    per_actor: ExecutionResources,
-    nodes: Iterable[NodeIdStr],
-    free: ExecutionResourcesByNode,
-    freeable: ExecutionResourcesByNode,
-) -> FrozenSet[NodeIdStr]:
-    """The ``nodes`` where one actor of shape ``per_actor`` fits once
-    ``freeable`` is freed on top of ``free``.
-
-    An actor needing a GPU and a CPU, for example, fits nowhere that CPUs are
-    freed next to a GPU already taken.
-    """
-    zero = ExecutionResources.zero()
-    return frozenset(
-        node_id
-        for node_id in nodes
-        if max_placeable_actors(
-            free.get(node_id, zero).add(freeable.get(node_id, zero)), per_actor
-        )
-        >= 1
-    )
 
 
 @dataclass(frozen=True)
@@ -241,9 +217,9 @@ class ActorPlacementStrategy(abc.ABC):
 
         Args:
             capacity_short_views: (view, unmet delta) per capacity-short
-                upscaling op, scarcest first.
+                upscaling op.
             all_nodes: Every node in the allocation.
-            fast_free_nodes: Nodes where a downscaling op has pending/idle
+            fast_free_nodes: Nodes where the downscaling op has pending/idle
                 victims -- eviction there is ~instant, so "capacity free now"
                 ranking applies; elsewhere the capacity arrives only after a
                 slow drain of busy actors.

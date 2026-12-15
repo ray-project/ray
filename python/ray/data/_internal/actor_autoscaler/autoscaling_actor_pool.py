@@ -88,6 +88,9 @@ class ActorPoolInfo:
     idle: int = 0
     pool_utilization: float = 0.0
     tasks_in_flight: int = 0
+    # Serving actors whose output budget is used up (see
+    # ``num_output_backpressured_actors``); 0 for pools that do not track it.
+    output_backpressured: int = 0
 
     def __str__(self):
         return (
@@ -293,6 +296,7 @@ class AutoscalingActorPool(ABC):
             idle=self.num_idle_actors(),
             pool_utilization=pool_util,
             tasks_in_flight=self.num_tasks_in_flight(),
+            output_backpressured=self.num_output_backpressured_actors(),
         )
 
     def num_alive_actors(self) -> int:
@@ -315,6 +319,11 @@ class AutoscalingActorPool(ABC):
         Pools that know the shape of each actor override this.
         """
         return []
+
+    def num_output_backpressured_actors(self) -> int:
+        """Serving actors whose output budget is used up. 0 unless the pool
+        tracks per-actor output budgets."""
+        return 0
 
     def max_actor_concurrency(self) -> int:
         """Returns max number of tasks single actor could run concurrently."""

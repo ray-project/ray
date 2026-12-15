@@ -664,12 +664,15 @@ class _AutoscalingCoordinatorActor:
     ):
         logger.debug("Canceling request for %s.", requester_id)
         with self._lock:
-            self._placement_group_ids.pop(requester_id, None)
-            if requester_id not in self._ongoing_reqs:
+            had_groups = self._placement_group_ids.pop(requester_id, None) is not None
+            had_request = self._ongoing_reqs.pop(requester_id, None) is not None
+            if not (had_groups or had_request):
                 return
-            del self._ongoing_reqs[requester_id]
             self._subcluster_selectors.pop(requester_id, None)
-            self._merge_and_send_requests()
+            if had_request:
+                self._merge_and_send_requests()
+            # A group outlives an expired request, so freeing it alone still
+            # changes everyone else's capacity.
             self._refresh_resource_reservations()
 
     def set_placement_groups(
@@ -703,11 +706,16 @@ class _AutoscalingCoordinatorActor:
            {"node1": {"CPU": 8}} for Data, the node the placement group left
            free.
 
-        An empty set clears the requester's groups. Adds nothing to the request: the groups' bundles must already be
-        among the trailing bundles of ``request_resources``, and those they
-        cover are reserved where Ray placed them instead of packed. A group
-        stays out of everyone else's capacity until removed, even if the
-        request expires.
+        An empty set clears the requester's groups. Adds nothing to the
+        request: the groups' bundles must already be among the trailing bundles
+        of ``request_resources``, and those they cover are reserved where Ray
+        placed them instead of packed.
+
+        A group stays out of everyone else's capacity while Ray holds it, even
+        if the request expires. Each refresh reads the group's state from the
+        placement group table and forgets the group once Ray removes it, which
+        includes Ray's cleanup of a non-detached group after its creator
+        dies.
         """
         placement_group_ids = frozenset(placement_group_ids)
         with self._lock:
@@ -1099,19 +1107,28 @@ def _add_bundle_in_place(target: ResourceDict, bundle: ResourceDict) -> None:
             target[key] = target.get(key, 0) + amount
 
 
+@functools.cache
+def _get_autoscaling_coordinator_actor_class():
+    # Run on the head node, which lives as long as the cluster. Every requester on
+    # the cluster shares this detached actor. Cached because each `ray.remote(...)`
+    # call on a class adds an entry to Ray's actor method metadata cache. Built on
+    # first use rather than at import: validating the fractional resource needs
+    # `ray._raylet`, which the docs build mocks, so an import-time `ray.remote`
+    # breaks importing `ray.data` (and `ray.train`) there.
+    return ray.remote(
+        num_cpus=0,
+        resources={HEAD_NODE_RESOURCE_NAME: 0.001},
+        max_restarts=-1,
+        max_task_retries=-1,
+    )(_AutoscalingCoordinatorActor)
+
+
 _get_or_create_lock = threading.Lock()
 
 
 def get_or_create_autoscaling_coordinator():
     """Get or create the AutoscalingCoordinator detached actor on the head node."""
-    # Run on the head node, which lives as long as the cluster. Every requester
-    # on the cluster shares this detached actor.
-    actor_cls = ray.remote(
-        num_cpus=0,
-        resources={HEAD_NODE_RESOURCE_NAME: 0.001},
-        max_restarts=-1,
-        max_task_retries=-1,
-    )(_AutoscalingCoordinatorActor).options(
+    actor_cls = _get_autoscaling_coordinator_actor_class().options(
         name="AutoscalingCoordinator",
         namespace="AutoscalingCoordinator",
         get_if_exists=True,

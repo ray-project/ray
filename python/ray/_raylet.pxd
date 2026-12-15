@@ -128,6 +128,7 @@ cdef class ActorID(BaseID):
 cdef class CoreWorker:
     cdef:
         c_bool is_driver
+        c_bool _is_shut_down
         object async_thread
         object async_event_loop
         object job_config
@@ -150,6 +151,7 @@ cdef class CoreWorker:
         c_bool pin_object=*,
         c_bool inline_small_object=*,
         c_bool _is_experimental_channel=*,
+        c_bool intended_put=*,
     )
     cdef store_task_output(
             self, serialized_object,

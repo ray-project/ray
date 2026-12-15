@@ -57,6 +57,10 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # A plan that traces back to a queued seed is batched here instead of
         # re-injecting the seed.
         self._batched_plans: Dict[LineageTaskId, Set[ReconstructionPlanId]] = {}
+        # Whether this operator's outputs leave the executor to external consumer
+        # tasks, such as the push-based split's deliveries. No operator owns those
+        # child tasks, so there is no queued reconstruction task to join.
+        self._has_external_consumer = False
         # Reconstruction tasks that finished successfully.
         self._num_reconstruction_tasks_finished = 0
         # Mapping of lineage task ID -> block IDs of the input bundle the parent
@@ -67,14 +71,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # in that queued input: they are still needed, not dropped.
         self._queued_input_block_ids: Dict[LineageTaskId, FrozenSet[BlockId]] = {}
         super().__init__(*args, **kwargs)
-
-    @abc.abstractmethod
-    def available_task_inputs(
-        self, lineage_task_id: LineageTaskId
-    ) -> Optional[RefBundle]:
-        """The input of this operator's task ``lineage_task_id``, if it is still
-        available to re-run the task on, else ``None``."""
-        ...
 
     @abc.abstractmethod
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -192,14 +188,13 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
 
         return self._lineage_task_id_for(task_index), frozenset(), dependencies
 
-    def stamp_reconstruction_task(
+    def stamp_seed_reconstruction_task(
         self,
         seed_task_id: LineageTaskId,
         reconstruction_plan_ids: Iterable[ReconstructionPlanId],
         seed_input: RefBundle,
     ) -> RefBundle:
-        """Prepare a task's input to be re-injected for reconstruction: a seed
-        task's retained input, or the input a task whose actor died still holds.
+        """Prepare a seed task's retained input to be re-injected for reconstruction.
 
         Stamping marks the input as a reconstruction task for ``seed_task_id`` rather than a
         fresh task. When the seed operator submits it, the task registers under the
@@ -228,6 +223,11 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 reconstruction_plan_ids=plan_ids,
             ),
         )
+
+    def set_has_external_consumer(self) -> None:
+        """Mark that every child task of this operator is an external consumer
+        task. Called by the executor before the operator starts."""
+        self._has_external_consumer = True
 
     def _queue_reconstruction_task(
         self,
@@ -440,9 +440,17 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             # If the child reconstruction task is already queued, batch these plans into
             # it instead of queueing it again. The queued input holds the same
             # rows, so these blocks are dropped -- except the ones that are the
-            # very refs in that queued input, which stay live.
-            consumer = self._consumer_of(child_task_id)
-            if consumer.join_queued_reconstruction_task(child_task_id, ready_plan_ids):
+            # very refs in that queued input, which stay live. An external
+            # consumer task is never queued in an operator, so there is nothing
+            # to join or queue.
+            consumer = (
+                None
+                if self._has_external_consumer
+                else self._consumer_of(child_task_id)
+            )
+            if consumer is not None and consumer.join_queued_reconstruction_task(
+                child_task_id, ready_plan_ids
+            ):
                 self._drop_withheld_outputs(
                     blocks_per_plan,
                     queued=consumer._queued_input_block_ids.get(
@@ -460,13 +468,14 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     reconstruction_plan_ids=frozenset(ready_plan_ids),
                 ),
             )
-            consumer._queue_reconstruction_task(
-                child_task_id,
-                frozenset(
-                    ref.hex()  # pyrefly: ignore[missing-attribute]
-                    for ref in inputs.block_refs
-                ),
-            )
+            if consumer is not None:
+                consumer._queue_reconstruction_task(
+                    child_task_id,
+                    frozenset(
+                        ref.hex()  # pyrefly: ignore[missing-attribute]
+                        for ref in inputs.block_refs
+                    ),
+                )
             # Add to the output queue of the current task
             self._enqueue_reconstruction_output(inputs, task_index)
 
