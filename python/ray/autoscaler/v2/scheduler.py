@@ -416,6 +416,9 @@ class SchedulingNode:
     launch_request_id: Optional[str] = None
     # True when the node belongs to a draining or tearing-down replica.
     is_draining_replica: bool = False
+    # True when this node is a synthetic pending placeholder for a vanished
+    # mid-boot pod of an unclaimed multi-worker launch batch.
+    is_vanished_slot: bool = False
 
     def __init__(
         self,
@@ -461,6 +464,7 @@ class SchedulingNode:
         self.cloud_instance_id = cloud_instance_id or None
         self.launch_request_id = launch_request_id or None
         self.is_draining_replica = False
+        self.is_vanished_slot = False
 
     def get_available_resources(self, resource_request_source: ResourceRequestSource):
         """Get the available resources for the given resource request source."""
@@ -1039,6 +1043,14 @@ class SchedulingNode:
         )
 
     @property
+    def is_live_draining_member(self) -> bool:
+        """Whether this node is a live sibling of a draining replica needing stop."""
+        return self.is_draining_replica and self.im_instance_status not in (
+            Instance.RAY_STOP_REQUESTED,
+            Instance.REQUESTED,
+        )
+
+    @property
     def is_locally_cancelable(self) -> bool:
         """Whether this node can be canceled without a cloud call."""
         return self.im_instance_status in (None, Instance.QUEUED)
@@ -1596,6 +1608,27 @@ class ResourceDemandScheduler(IResourceScheduler):
                         if node.ray_node_id:
                             node.ippr_status.raylet_id = node.ray_node_id
 
+            # Project vanished mid-boot batch slots as pending REQUESTED nodes
+            # so replica grouping, demand packing, min, and max caps treat an
+            # unclaimed vanished batch identically to a full REQUESTED batch.
+            if req.replica_view is not None:
+                for (v_nt, v_lid), v_cids in sorted(
+                    req.replica_view.vanished_cids_by_lid.items()
+                ):
+                    v_cfg = node_type_configs.get(v_nt)
+                    if v_cfg is None:
+                        continue
+                    for _ in v_cids:
+                        slot = SchedulingNode.from_node_config(
+                            v_cfg,
+                            SchedulingNodeStatus.SCHEDULABLE,
+                            node_kind=NodeKind.WORKER,
+                            im_instance_status=Instance.REQUESTED,
+                            launch_request_id=v_lid,
+                        )
+                        slot.is_vanished_slot = True
+                        nodes.append(slot)
+
             return cls(
                 nodes=nodes,
                 node_type_configs=node_type_configs,
@@ -1963,12 +1996,6 @@ class ResourceDemandScheduler(IResourceScheduler):
             TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
         ], "Other termination causes don't have to select nodes for termination."
 
-        def _is_draining_reemit(node: SchedulingNode) -> bool:
-            return node.is_draining_replica and node.im_instance_status not in (
-                Instance.RAY_STOP_REQUESTED,
-                Instance.REQUESTED,
-            )
-
         replica_sizes = ctx.get_multihost_replica_sizes()
         base_real = count_replica_slots(nodes, replica_sizes)
         if base_real + missing_slots <= limit:
@@ -1982,7 +2009,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 break
 
         cancelable_rem = sum(1 for n in worker_nodes if n.is_locally_cancelable)
-        draining_rem = sum(1 for n in worker_nodes if _is_draining_reemit(n))
+        draining_rem = sum(1 for n in worker_nodes if n.is_live_draining_member)
 
         # Use `missing_slots` only to cancel local launches (TO_LAUNCH or QUEUED)
         # and finish draining leaving replicas, not to evict healthy allocated or
@@ -2010,7 +2037,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 for n in unit:
                     if n.is_locally_cancelable:
                         cancelable_rem -= 1
-                    elif _is_draining_reemit(n):
+                    elif n.is_live_draining_member:
                         draining_rem -= 1
             else:
                 remained_nodes.extend(unit)
@@ -2026,9 +2053,9 @@ class ResourceDemandScheduler(IResourceScheduler):
         for node in terminated_nodes:
             was_to_launch = node.status == SchedulingNodeStatus.TO_LAUNCH
             node.status = SchedulingNodeStatus.TO_TERMINATE
-            if was_to_launch:
-                # The launch is only cancelled: there is no instance to terminate, and a
-                # request without an instance id would fail the instance manager update.
+            if was_to_launch or not node.im_instance_id:
+                # Locally planned launches and vanished-slot placeholders have no
+                # IM instance to terminate; an empty instance_id fails IM updates.
                 continue
             node.termination_request = TerminationRequest(
                 id=str(uuid.uuid4()),
@@ -3150,8 +3177,8 @@ class ResourceDemandScheduler(IResourceScheduler):
                 replica_sizes,
             )
         )
-        # Count non-queued workers separately so QUEUED rows alone cannot satisfy
-        # `min_worker_nodes` and trigger idle eviction of allocated or running workers.
+        # Exclude QUEUED rows and vanished-slot placeholders so neither can
+        # satisfy `min_worker_nodes` and trigger idle eviction of live replicas.
         non_queued_count_by_type: Counter = Counter(
             n.node_type
             for n in iter_unique_replica_slots(
@@ -3161,6 +3188,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                     if n.status == SchedulingNodeStatus.SCHEDULABLE
                     and not n.is_locally_cancelable
                     and not n.is_leaving
+                    and not n.is_vanished_slot
                 ),
                 replica_sizes,
             )

@@ -284,6 +284,19 @@ class MultiHostReplicaView:
             )
         return matched
 
+    def vanished_slots_by_type(self) -> Dict[NodeType, int]:
+        """Count vanished mid-boot batch slots per type.
+
+        `_reattach_missing_rows()` is the only writer of `vanished_cids_by_lid`
+        and records a batch only while it is unclaimed, not torn down, and
+        still has REQUESTED rows; `claim_replica_slot()` pops the entry when a
+        pod of the batch binds to a replica.
+        """
+        slots: Dict[NodeType, int] = defaultdict(int)
+        for (nt, _), vanished_cids in self.vanished_cids_by_lid.items():
+            slots[nt] += len(vanished_cids)
+        return dict(slots)
+
     def uncovered_replica_slots_by_type(
         self, replica_sizes: Dict[NodeType, int]
     ) -> Dict[NodeType, int]:
@@ -327,9 +340,8 @@ class MultiHostReplicaView:
             if extra_gap > 0:
                 uncovered[nt] += extra_gap
 
-        for (nt, lid), vanished_cids in self.vanished_cids_by_lid.items():
-            if self.requested_by_lid.get((nt, lid), 0) > 0 and vanished_cids:
-                uncovered[nt] += len(vanished_cids)
+        for nt, vanished in self.vanished_slots_by_type().items():
+            uncovered[nt] += vanished
 
         return dict(uncovered)
 
@@ -348,7 +360,8 @@ class MultiHostReplicaView:
             and (t, lid) not in self.torn_down_lids
             and not self.claimed_reps_by_lid.get((t, lid))
         )
-        return (-(len(unlabeled) + unclaimed_req + extra_queued)) % size
+        vanished = self.vanished_slots_by_type().get(nt, 0)
+        return (-(len(unlabeled) + unclaimed_req + vanished + extra_queued)) % size
 
     @classmethod
     def build(

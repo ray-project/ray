@@ -424,12 +424,11 @@ def build_termination_units(
         # units that are not all REQUESTED evict before complete ones.
         if all(m.is_locally_cancelable for m in unit):
             tier_key = (0, False, worst)
-        elif any(m.is_leaving for m in unit):
-            has_live_drain = any(
-                m.im_instance_status
-                not in (Instance.RAY_STOP_REQUESTED, Instance.REQUESTED)
-                for m in unit
-            )
+        elif all(m.is_leaving for m in unit):
+            # Require all members leaving so an unlabeled pod restarting its
+            # raylet (stale RAY_STOP_REQUESTED + live RAY_RUNNING) stays in
+            # tier 3 behind booting and draining replicas.
+            has_live_drain = any(m.is_live_draining_member for m in unit)
             tier_key = (1, not has_live_drain, worst)
         else:
             tier = 3 if any(m.ray_node_id for m in unit) else 2
@@ -465,12 +464,7 @@ def build_idle_units(
             # Re-emit idle running siblings and their non-REQUESTED booting peers on
             # a draining replica so transient stop failures finish draining instead of
             # waiting for `terminating_status_timeout_s`.
-            draining_live = [
-                m
-                for m in r_nodes
-                if m.im_instance_status
-                not in (Instance.RAY_STOP_REQUESTED, Instance.REQUESTED)
-            ]
+            draining_live = [m for m in r_nodes if m.is_live_draining_member]
             if any(m.is_running for m in draining_live) and all(
                 id(m) in expired_ids for m in draining_live if m.is_running
             ):

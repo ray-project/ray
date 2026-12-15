@@ -281,10 +281,15 @@ class Reconciler:
             non_terminated_cloud_instances,
             ray_nodes,
             autoscaling_config=autoscaling_config,
+            replica_sizes=replica_sizes,
         )
 
         Reconciler._handle_ray_status_transition(
-            instance_manager, ray_nodes, autoscaling_config
+            instance_manager,
+            ray_nodes,
+            autoscaling_config,
+            non_terminated_cloud_instances=non_terminated_cloud_instances,
+            replica_sizes=replica_sizes,
         )
 
         Reconciler._handle_ray_install_failed(instance_manager, ray_install_errors)
@@ -773,18 +778,13 @@ class Reconciler:
         updates = {}
         instances, version = Reconciler._get_im_instances(instance_manager)
 
-        non_terminated_instances_with_cloud_instance_assigned = {
-            instance.cloud_instance_id: instance
-            for instance in instances
-            if instance.cloud_instance_id and instance.status != IMInstance.TERMINATED
-        }
-
-        for (
-            cloud_instance_id,
-            instance,
-        ) in non_terminated_instances_with_cloud_instance_assigned.items():
-            if cloud_instance_id in non_terminated_cloud_instances.keys():
-                # The cloud instance is still running.
+        for instance in instances:
+            cloud_instance_id = instance.cloud_instance_id
+            if (
+                not cloud_instance_id
+                or instance.status == IMInstance.TERMINATED
+                or cloud_instance_id in non_terminated_cloud_instances
+            ):
                 continue
 
             # The cloud instance is terminated.
@@ -822,16 +822,11 @@ class Reconciler:
             if isinstance(error, TerminateNodeError)
         }
 
-        terminating_instances_by_cloud_instance_id = {
-            instance.cloud_instance_id: instance
-            for instance in instances
-            if instance.status == IMInstance.TERMINATING
-        }
-
-        for cloud_instance_id, failure in termination_errors.items():
-            instance = terminating_instances_by_cloud_instance_id.get(cloud_instance_id)
-            if not instance:
-                # The instance is no longer in TERMINATING status.
+        for instance in instances:
+            if instance.status != IMInstance.TERMINATING:
+                continue
+            failure = termination_errors.get(instance.cloud_instance_id)
+            if not failure:
                 continue
 
             updates[instance.instance_id] = IMInstanceUpdateEvent(
@@ -965,10 +960,33 @@ class Reconciler:
             )
 
     @staticmethod
+    def _is_cloud_absent_multihost_worker_ray_node(
+        ray_node: NodeState,
+        non_terminated_cloud_instances: Optional[Dict[CloudInstanceId, CloudInstance]],
+        replica_sizes: Dict[NodeType, int],
+    ) -> bool:
+        """Return True if `ray_node` reports a multi-worker type and its pod is
+        absent from `non_terminated_cloud_instances`.
+
+        Multi-worker types are never the head type (rejected by
+        `AutoscalingConfig.get_node_type_configs()`) and never exist under
+        READ_ONLY (`ReadOnlyProviderConfigReader` sets no `replica_config`).
+        """
+        return (
+            non_terminated_cloud_instances is not None
+            and ray_node.ray_node_type_name in replica_sizes
+            and ray_node.instance_id not in non_terminated_cloud_instances
+        )
+
+    @staticmethod
     def _handle_ray_status_transition(
         instance_manager: InstanceManager,
         ray_nodes: List[NodeState],
         autoscaling_config: AutoscalingConfig,
+        non_terminated_cloud_instances: Optional[
+            Dict[CloudInstanceId, CloudInstance]
+        ] = None,
+        replica_sizes: Optional[Dict[NodeType, int]] = None,
     ):
         """Handle the ray status transition for the instance manager.
 
@@ -980,9 +998,15 @@ class Reconciler:
             instance_manager: The instance manager to reconcile.
             ray_nodes: The ray cluster's states of ray nodes.
             autoscaling_config: The autoscaling config.
+            non_terminated_cloud_instances: Optional cloud provider snapshot used to
+                skip cloud-absent multi-worker raylets whose adoption was skipped in
+                `_handle_extra_cloud_instances_from_ray_nodes`.
+            replica_sizes: Optional multi-worker replica sizes by node type.
         """
         instances, version = Reconciler._get_im_instances(instance_manager)
         updates = {}
+        if replica_sizes is None:
+            replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
 
         im_instances_by_cloud_instance_id = {
             instance.cloud_instance_id: instance
@@ -1006,9 +1030,25 @@ class Reconciler:
                     # provider.
                     im_instance = im_instances_by_cloud_instance_id[ray_node_id]
                 elif ray_node.instance_id:
-                    im_instance = im_instances_by_cloud_instance_id[
+                    im_instance = im_instances_by_cloud_instance_id.get(
                         ray_node.instance_id
-                    ]
+                    )
+                    if (
+                        im_instance is None
+                        and Reconciler._is_cloud_absent_multihost_worker_ray_node(
+                            ray_node,
+                            non_terminated_cloud_instances,
+                            replica_sizes,
+                        )
+                    ):
+                        logger.debug(
+                            "Skipping ray status transition for cloud-absent "
+                            "multi-worker ray node %s (cloud_instance_id=%s, type=%s).",
+                            ray_node_id,
+                            ray_node.instance_id,
+                            ray_node.ray_node_type_name,
+                        )
+                        continue
                 else:
                     # This should only happen to a ray node that's not managed by us.
                     logger.warning(
@@ -2484,6 +2524,7 @@ class Reconciler:
         non_terminated_cloud_instances: Dict[CloudInstanceId, CloudInstance],
         ray_nodes: List[NodeState],
         autoscaling_config: Optional[AutoscalingConfig] = None,
+        replica_sizes: Optional[Dict[NodeType, int]] = None,
     ):
         """For extra cloud instances (i.e. cloud instances that are non terminated as
         returned by cloud provider, but not managed by the instance manager), we
@@ -2501,8 +2542,10 @@ class Reconciler:
                actions: i.e. KubeRay scaling up the cluster with ray cluster config
                change.
             3. Ray nodes with cloud instance id not in the cloud provider. This could
-            happen if there's delay in the Ray's state (i.e. cloud instance already
-            terminated, but the ray node is still not dead yet).
+            happen if there's delay in Ray's state (i.e. cloud instance already
+            terminated, but the ray node is still not dead yet). Multi-worker ray
+            nodes in this state are skipped on non-READ_ONLY providers instead of
+            being adopted as unlabeled ghosts.
 
         Args:
             instance_manager: The instance manager to reconcile.
@@ -2511,6 +2554,8 @@ class Reconciler:
             ray_nodes: The ray cluster's states of ray nodes.
             autoscaling_config: Optional autoscaling config used to bound queued
                 replacement cancellation by min_worker_nodes.
+            replica_sizes: Optional mapping of multi-worker node types to workers
+                per replica.
         """
         active_statuses = (
             IMInstance.REQUESTED,
@@ -2552,7 +2597,11 @@ class Reconciler:
                         unlabeled_active_before[nt] += 1
 
         Reconciler._handle_extra_cloud_instances_from_ray_nodes(
-            instance_manager, ray_nodes
+            instance_manager,
+            ray_nodes,
+            non_terminated_cloud_instances=non_terminated_cloud_instances,
+            autoscaling_config=autoscaling_config,
+            replica_sizes=replica_sizes,
         )
         Reconciler._handle_extra_cloud_instances_from_cloud_provider(
             instance_manager,
@@ -2669,7 +2718,13 @@ class Reconciler:
 
     @staticmethod
     def _handle_extra_cloud_instances_from_ray_nodes(
-        instance_manager: InstanceManager, ray_nodes: List[NodeState]
+        instance_manager: InstanceManager,
+        ray_nodes: List[NodeState],
+        non_terminated_cloud_instances: Optional[
+            Dict[CloudInstanceId, CloudInstance]
+        ] = None,
+        autoscaling_config: Optional[AutoscalingConfig] = None,
+        replica_sizes: Optional[Dict[NodeType, int]] = None,
     ):
         """For extra cloud instances reported by Ray but not managed by the instance
         manager, we will create new IM instances with ALLOCATED status.
@@ -2677,6 +2732,13 @@ class Reconciler:
         Args:
             instance_manager: The instance manager to reconcile.
             ray_nodes: The ray cluster's states of ray nodes.
+            non_terminated_cloud_instances: Optional cloud provider snapshot. When
+                provided, cloud-absent multi-worker raylets are not resurrected as
+                unlabeled instances (multi-worker types never exist on READ_ONLY
+                or head node types).
+            autoscaling_config: Optional autoscaling config for resolving
+                multi-worker replica sizes when `replica_sizes` is omitted.
+            replica_sizes: Optional multi-worker replica sizes by node type.
         """
         updates = {}
 
@@ -2702,6 +2764,8 @@ class Reconciler:
             and instance.launch_request_id
             and instance.status not in TERMINAL_INSTANCE_STATUSES
         }
+        if replica_sizes is None:
+            replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
 
         for ray_node in ray_nodes:
             if not ray_node.instance_id:
@@ -2715,6 +2779,20 @@ class Reconciler:
             if cloud_instance_id in cloud_instance_ids_managed_by_im:
                 continue
 
+            if Reconciler._is_cloud_absent_multihost_worker_ray_node(
+                ray_node,
+                non_terminated_cloud_instances,
+                replica_sizes,
+            ):
+                logger.debug(
+                    "Skipping cloud-absent multi-worker ray node %s "
+                    "(cloud_instance_id=%s, type=%s, status=%s).",
+                    ray_node_id,
+                    cloud_instance_id,
+                    ray_node.ray_node_type_name,
+                    NodeStatus.Name(ray_node.status),
+                )
+                continue
             is_head = is_head_node(ray_node)
             launch_request_id = (
                 ""

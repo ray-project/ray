@@ -2408,6 +2408,263 @@ def test_raylet_restart_duplicate_row_min_workers_global_cap_and_unlabeled():
     )
 
 
+def test_vanished_midboot_batch_projects_pending_slot_for_caps_headroom_and_demand():
+    """Vanished mid-boot batch slots project as synthetic pending REQUESTED nodes
+    so caps, headroom, demand packing, and gang head-resource placement match a
+    full REQUESTED batch without emitting empty-id TerminationRequests."""
+    configs = {
+        **node_cfg("head", {"CPU": 0}, max_workers=1),
+        **tpu_cfg("tpu", workers_per_replica=4, max_workers=4),
+        **node_cfg("cpu", {"CPU": 4}, max_workers=2),
+    }
+    head = worker("head", "head-0", {"CPU": 0}, node_kind=NodeKind.HEAD)
+    vanished = im_worker("tpu", "v-0", Instance.TERMINATED, launch_id="L1")
+    reqs = im_workers("tpu", "r", 3, Instance.REQUESTED, launch_id="L1")
+    cpu_q = im_worker("cpu", "cpu-q", Instance.QUEUED)
+
+    base_insts = [head, vanished, *reqs]
+    ctx = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=configs,
+            max_num_nodes=5,
+            current_instances=base_insts,
+            replica_view=_build_replica_view(configs, base_insts),
+        )
+    )
+    assert ctx.get_cluster_shape()["tpu"] == 4
+    assert ctx.get_node_type_available()["tpu"] == 0
+    assert ctx.get_headroom() == 0
+
+    # Global max_num_nodes=5 (4 workers): 1 vanished + 3 REQUESTED tpu + 1 QUEUED cpu
+    # must cancel cpu-q rather than exceeding max_workers=4.
+    assert_schedule(
+        configs,
+        [*base_insts, cpu_q],
+        max_nodes=5,
+        requests=[req({"CPU": 4}, 1)],
+        launch={},
+        terminate=["cpu-q"],
+        cause=Cause.MAX_NUM_NODES,
+    )
+    # At cap with 4-slot pending batch (32 CPUs), 7 x 4-CPU tasks fit without
+    # false infeasibility, and 9 x 4-CPU tasks report 1 infeasible without
+    # over-launching cpu beyond max_num_nodes=5.
+    assert_schedule(
+        configs,
+        base_insts,
+        max_nodes=5,
+        requests=[req({"CPU": 4}, 7)],
+        launch={},
+        terminate=[],
+        infeasible_requests=0,
+    )
+    assert_schedule(
+        configs,
+        base_insts,
+        max_nodes=5,
+        requests=[req({"CPU": 4}, 9)],
+        launch={},
+        terminate=[],
+        infeasible_requests=1,
+    )
+
+    # Demand-driven overshoot check (min_workers=0, max_workers=8): demand for a
+    # full 4-worker replica (plus slice head resource on slot 0) lands on the
+    # in-flight batch without launching a second 4-worker replica.
+    configs_demand = tpu_cfg(
+        "tpu",
+        workers_per_replica=4,
+        min_workers=0,
+        max_workers=8,
+        head_resource="TPU-v6e-slice",
+    )
+    assert_schedule(
+        configs_demand,
+        [vanished, *reqs],
+        requests=[req(TPU_8CPU, 4), req({"TPU-v6e-slice": 1}, 1)],
+        launch={},
+        terminate=[],
+        infeasible_requests=0,
+    )
+
+    # Under global cap pressure with a live tier-3 cpu worker, the tier-2
+    # vanished batch evicts its real REQUESTED rows (sparing cpu-run) without
+    # emitting any empty-instance-id TerminationRequest for the vanished slot.
+    cpu_run = worker("cpu", "cpu-run", {"CPU": 4}, used={"CPU": 4})
+    assert_schedule(
+        configs,
+        [*base_insts, cpu_run],
+        max_nodes=5,
+        launch={},
+        terminate=["r-0", "r-1", "r-2"],
+        cause=Cause.MAX_NUM_NODES,
+    )
+
+    # Negative counter-case: torn-down vanished batch drops both vanished slots
+    # and REQUESTED rows, leaving headroom=4 for new launches.
+    td_insts = [head, im_worker("tpu", "v-td", launch_id="L1", torn_down=True), *reqs]
+    ctx_td = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=configs,
+            max_num_nodes=5,
+            current_instances=td_insts,
+            replica_view=_build_replica_view(configs, td_insts),
+        )
+    )
+    assert ctx_td.get_cluster_shape()["tpu"] == 0
+    assert ctx_td.get_headroom() == 4
+
+
+@pytest.mark.parametrize("vanished_count", [1, 3])
+def test_vanished_midboot_batch_satisfies_min_workers_without_overlaunch(
+    vanished_count,
+):
+    """A non-torn-down vanished mid-boot batch (1..size-1 vanished pods plus
+    remaining REQUESTED rows) already satisfies min_worker_nodes and must not
+    round a phantom deficit up into a second replica launch."""
+    configs = tpu_cfg("tpu", workers_per_replica=4, min_workers=4, max_workers=8)
+    insts = [
+        *(
+            im_worker("tpu", f"v-{i}", Instance.TERMINATED, launch_id="L1")
+            for i in range(vanished_count)
+        ),
+        *im_workers("tpu", "r", 4 - vanished_count, Instance.REQUESTED, launch_id="L1"),
+    ]
+    assert_schedule(configs, insts, launch={}, terminate=[])
+
+
+def test_vanished_midboot_batch_does_not_trigger_idle_eviction_of_running_replica():
+    """Negative counter-case: vanished REQUESTED batch slots must NOT credit
+    _enforce_idle_termination's min_worker_nodes floor, so an unmaterialized
+    vanished batch cannot trigger idle eviction of a live running replica."""
+    configs = tpu_cfg("tpu", workers_per_replica=4, min_workers=4, max_workers=8)
+    live_idle = slice_workers(
+        "tpu", "live", "slice-0", idle_ms=120_000, replica_id="rep-0"
+    )
+    vanished = im_worker("tpu", "v-0", Instance.TERMINATED, launch_id="L1")
+    reqs = im_workers("tpu", "r", 3, Instance.REQUESTED, launch_id="L1")
+    assert_schedule(
+        configs,
+        [*live_idle, vanished, *reqs],
+        idle_timeout_s=60.0,
+        launch={},
+        terminate=[],
+    )
+
+
+def test_vanished_midboot_batch_still_cancels_surplus_queued_replica():
+    """A vanished batch that covers `min_workers` counts toward the total idle
+    floor like a full REQUESTED batch, so a surplus QUEUED replica past the
+    pending idle timeout is still canceled while live replicas stay protected."""
+    configs = tpu_cfg("tpu", workers_per_replica=4, min_workers=4, max_workers=8)
+    vanished = im_worker("tpu", "v-0", Instance.TERMINATED, launch_id="L1")
+    reqs = im_workers("tpu", "r", 3, Instance.REQUESTED, launch_id="L1")
+    queued = im_workers("tpu", "q", 4, Instance.QUEUED)
+    assert_pending_idle(
+        configs,
+        [vanished, *reqs, *queued],
+        terminate=["q-0", "q-1", "q-2", "q-3"],
+        cause=Cause.IDLE,
+    )
+
+
+@pytest.mark.parametrize("cap_scope", ["per_type", "global"])
+def test_unlabeled_raylet_restart_does_not_preempt_labeled_draining_replica(cap_scope):
+    """An unlabeled pod undergoing an in-place raylet restart (stale
+    RAY_STOP_REQUESTED + live RAY_RUNNING) must not enter tier (1, False) ahead
+    of a higher-utilization labeled draining replica."""
+    lab0 = worker(
+        "tpu",
+        "lab-0",
+        TPU_8CPU,
+        used=TPU_8CPU,
+        replica_id="rep-L",
+        cloud_instance_id="lab-pod-0",
+    )
+    lab1 = im_worker("tpu", "lab-1", Instance.RAY_STOPPED, replica_id="rep-L")
+    unl_old = worker(
+        "tpu",
+        "unl-old",
+        TPU_8CPU,
+        status=Instance.RAY_STOP_REQUESTED,
+        cloud_instance_id="unl-pod-0",
+    )
+    unl_new = worker(
+        "tpu",
+        "unl-new",
+        TPU_8CPU,
+        used={"CPU": 4, "TPU": 2},
+        cloud_instance_id="unl-pod-0",
+    )
+    if cap_scope == "per_type":
+        configs = tpu_cfg("tpu", workers_per_replica=4, max_workers=4)
+        assert_schedule(
+            configs,
+            [lab0, lab1, unl_old, unl_new],
+            launch={},
+            terminate=["lab-0"],
+            cause=Cause.MAX_NUM_NODE_PER_TYPE,
+        )
+    else:
+        configs = {
+            **node_cfg("head", {"CPU": 0}, max_workers=1),
+            **tpu_cfg("tpu", workers_per_replica=4, max_workers=8),
+        }
+        head = worker("head", "head-0", {"CPU": 0}, node_kind=NodeKind.HEAD)
+        assert_schedule(
+            configs,
+            [head, lab0, lab1, unl_old, unl_new],
+            max_nodes=5,
+            launch={},
+            terminate=["lab-0"],
+            cause=Cause.MAX_NUM_NODES,
+        )
+
+
+def test_unlabeled_raylet_restart_stays_tier3_behind_booting_replica_on_cap_shrink():
+    """On a cap shrink (base_real > limit), a healthy busy unlabeled pod with a
+    stale RAY_STOP_REQUESTED row stays in tier 3 behind a booting ALLOCATED
+    replica (tier 2), whereas a genuinely draining single-row RAY_STOP_REQUESTED
+    unlabeled pod stays in tier 1 ahead of tier 2."""
+    configs = tpu_cfg("tpu", workers_per_replica=4, max_workers=4)
+    unl_old = worker(
+        "tpu",
+        "unl-old",
+        TPU_8CPU,
+        status=Instance.RAY_STOP_REQUESTED,
+        cloud_instance_id="unl-pod-0",
+    )
+    unl_new = worker(
+        "tpu",
+        "unl-new",
+        TPU_8CPU,
+        used=TPU_8CPU,
+        cloud_instance_id="unl-pod-0",
+    )
+    boot_rep = im_workers("tpu", "boot", 4, Instance.ALLOCATED, replica_id="rep-boot")
+
+    # Healthy busy unlabeled pod restarting its raylet is tier 3 -> evict booting rep-boot.
+    assert_schedule(
+        configs,
+        [unl_old, unl_new, *boot_rep],
+        launch={},
+        terminate=[f"boot-{i}" for i in range(4)],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+    # Negative counter-case: genuinely draining unlabeled pod (no live RAY_RUNNING
+    # sibling on the pod) is tier 1 -> evict unl-old, sparing booting rep-boot.
+    assert_schedule(
+        configs,
+        [unl_old, *boot_rep],
+        launch={},
+        terminate=["unl-old"],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):
         sys.exit(pytest.main(["-n", "auto", "--boxed", "-vs", __file__]))

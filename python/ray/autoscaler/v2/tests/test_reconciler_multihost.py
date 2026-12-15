@@ -34,6 +34,7 @@ from ray.autoscaler.v2.instance_manager.node_provider import (
     CloudInstance,
     LaunchNodeError,
     ReconcileStepContext,
+    TerminateNodeError,
 )
 from ray.autoscaler.v2.instance_manager.reconciler import Reconciler
 from ray.autoscaler.v2.instance_manager.replica_view import (
@@ -83,6 +84,7 @@ from ray.core.generated.instance_manager_pb2 import (
     TerminationRequest,
 )
 from ray.tests.kuberay.test_autoscaling_config import get_basic_ray_cr
+from ray.util.debug import reset_log_once
 
 # Short status aliases keep compact test fixtures under the 88-char line limit.
 S_QUEUED = Instance.QUEUED
@@ -4827,6 +4829,497 @@ class TestReconcilerMultiHost:
             for i in insts_t2.values()
             if i.instance_type == "tpu"
         )
+
+    def test_unlabeled_backfill_gap_counts_vanished_midboot_batch_slots(self):
+        """An unclaimed vanished mid-boot batch occupies its full req + vanished
+        slots, so unlabeled_backfill_gap must not be distorted by vanished pods."""
+        view = MultiHostReplicaView.build(
+            [
+                _run("u-0", "cu-0", _nid_hex("nu-0")),
+                _run("u-1", "cu-1", _nid_hex("nu-1")),
+                _term_i(
+                    "v-0",
+                    "cv-0",
+                    "lid-van",
+                    times=[(S_ALLOC, 100), (S_TERM, 110)],
+                ),
+                *_reqs("r-", 3, "lid-van"),
+            ],
+            _clouds([("cu-0", None), ("cu-1", None)]),
+            {"tpu": 4},
+        )
+        assert view.vanished_cids_by_lid == {("tpu", "lid-van"): {"cv-0"}}
+        assert view.uncovered_replica_slots_by_type({"tpu": 4}) == {"tpu": 1}
+        assert view.unlabeled_backfill_gap("tpu", 4) == 2
+
+        # Negative counter-case: torn-down batch drops both REQUESTED and vanished slots.
+        view_td = MultiHostReplicaView.build(
+            [
+                _run("u-0", "cu-0", _nid_hex("nu-0")),
+                _run("u-1", "cu-1", _nid_hex("nu-1")),
+                _term_i(
+                    "v-0",
+                    "cv-0",
+                    "lid-td",
+                    times=[(S_ALLOC, 100), (S_TERMING, 105), (S_TERM, 110)],
+                ),
+                *_reqs("r-", 3, "lid-td"),
+            ],
+            _clouds([("cu-0", None), ("cu-1", None)]),
+            {"tpu": 4},
+        )
+        assert view_td.uncovered_replica_slots_by_type({"tpu": 4}) == {}
+        assert view_td.unlabeled_backfill_gap("tpu", 4) == 2
+
+    @pytest.mark.parametrize("mode", ["min1_no_demand", "min0_demand"])
+    def test_kuberay_vanished_midboot_batch_does_not_overshoot_replicas(self, mode):
+        """Full Reconciler + ResourceDemandScheduler + KubeRayProvider E2E:
+        losing a booting pod under either minReplicas=1 (zero demand) or
+        minReplicas=0 (4-worker demand) keeps CR replicas=1 instead of 2."""
+        sched = ResourceDemandScheduler()
+        min_r = 1 if mode == "min1_no_demand" else 0
+        env = self._kr_single(
+            f"e2e_vanished_{mode}",
+            "tpu",
+            replicas=0,
+            min_r=min_r,
+            max_r=2,
+            hosts=4,
+            rep=True,
+            max_w=8,
+        )
+        rs = (
+            env.rs(pending=[_pending({"CPU": 4}, 4)])
+            if mode == "min0_demand"
+            else env.rs()
+        )
+        env.tick(sched=sched, rs=rs)
+        assert env.wg()["replicas"] == 1
+        env.add_pods(env.pod("r0-0", "tpu", "rep-0"), rv="2")
+        env.tick(sched=sched, rs=rs)
+        env.rm_pods(lambda n: n == "r0-0", rv="3")
+        env.tick(sched=sched, rs=rs)
+        assert env.wg()["replicas"] == 1
+        assert _count(env.store, S_REQ, "tpu") == 3
+        assert _count(env.store, S_QUEUED, "tpu") == 0
+
+    def test_kuberay_vanished_midboot_batch_enforces_global_cap(self):
+        """Global max_workers=4 (max_num_nodes=5): 1 vanished + 3 REQUESTED tpu
+        slots plus 1 QUEUED cpu cancels cpu-q instead of launching 5 workers."""
+        env2 = self._kuberay_env(
+            "e2e_vanished_global",
+            [
+                _wg("tpu", replicas=1, max_r=1, hosts=4),
+                _wg("cpu", replicas=0, max_r=2),
+            ],
+            {
+                "tpu": _nt_cfg("tpu", 4, 4, res={"CPU": 4}),
+                "cpu": _nt_cfg("cpu", 2, res={"CPU": 4}),
+            },
+            max_w=4,
+        )
+        now_ns = time.time_ns()
+        self._add_instances(
+            env2.store,
+            [
+                _term_i(
+                    "tpu-van",
+                    "r0-0",
+                    "lid-1",
+                    times=[
+                        (S_QUEUED, now_ns),
+                        (S_REQ, now_ns),
+                        (S_ALLOC, now_ns),
+                        (S_TERM, now_ns),
+                    ],
+                ),
+                *(_req(f"tpu-req-{i}", "lid-1", ts=now_ns) for i in range(3)),
+                _inst("cpu-q", S_QUEUED, "cpu", times=[(S_QUEUED, now_ns)]),
+            ],
+        )
+        env2.tick(
+            sched=ResourceDemandScheduler(),
+            rs=env2.rs(pending=[_pending({"CPU": 1}, 1)]),
+        )
+        assert env2.insts()["cpu-q"].status == S_TERM
+        assert env2.wg(0)["replicas"] == 1
+        assert env2.wg(1)["replicas"] == 0
+
+    def test_reconcile_unlabeled_raylet_restart_does_not_preempt_labeled_draining_replica(
+        self,
+    ):
+        """Full Reconciler.reconcile seam: an unlabeled pod restarting its raylet
+        while its stale row is RAY_STOP_REQUESTED must not preempt a labeled
+        draining replica under per-type max_worker_nodes cap."""
+        provider = _noop_provider()
+        res = {"CPU": 4}
+        head_node = _node("head", "c-head", nt="")
+        now_ns = time.time_ns()
+        env = self._env(
+            "reconcile_unlabeled_restart_tier1",
+            [
+                _head("head", "head", "c-head", _nid_hex("head")),
+                _run("lab-0", "lab-pod-0", _nid_hex("n-lab0")),
+                _inst(
+                    "lab-1",
+                    S_STOPPED,
+                    cid="lab-pod-1",
+                    nid=_nid_hex("n-lab1"),
+                    times=[(S_RUN, now_ns), (S_STOP_REQ, now_ns), (S_STOPPED, now_ns)],
+                ),
+                _inst(
+                    "unl-old",
+                    S_STOP_REQ,
+                    cid="unl-pod-0",
+                    nid=_nid_hex("n-unl-old"),
+                    times=[(S_RUN, now_ns), (S_STOP_REQ, now_ns)],
+                ),
+            ],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 4, 4, res=res),
+            },
+        )
+        cloud = _clouds(
+            [
+                ("lab-pod-0", "rep-L"),
+                ("lab-pod-1", "rep-L"),
+                ("unl-pod-0", None),
+            ],
+            head=("c-head", "head"),
+        )
+        rs = _crs(
+            head_node,
+            _node("n-lab0", "lab-pod-0", res=res, avail={"CPU": 0}),
+            _node("n-lab1", "lab-pod-1", status=NodeStatus.DEAD, res=res, avail=res),
+            _node("n-unl-old", "unl-pod-0", res=res, avail=res),
+            _node("n-unl-new", "unl-pod-0", res=res, avail={"CPU": 2}),
+        )
+        self.run_tick(
+            env.im,
+            env.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=rs,
+            cloud_instances=cloud,
+        )
+        insts = env.insts()
+        unl_new = next(i for i in insts.values() if i.node_id == _nid_hex("n-unl-new"))
+        assert insts["lab-0"].status == S_STOP_REQ
+        assert unl_new.status == S_RUN
+
+    def test_cloud_absent_booting_multihost_pod_not_resurrected_no_double_count(self):
+        """A booting multi-host pod (ALLOCATED, node_id='') that vanishes from
+        cloud_instances while GCS still reports its raylet RUNNING must not be
+        resurrected as an unlabeled RAY_RUNNING ghost, must not emit a false
+        unlabeled warning, and must not double-count or cancel QUEUED replicas."""
+        nt = "mh2_ghost_no_double_count"
+        reset_log_once(f"multihost_missing_provider_replica_id:{nt}")
+        provider = _noop_provider()
+        res = {"CPU": 4}
+        head_node = _node("head", "c-head", nt="")
+        now_ns = time.time_ns()
+        env = self._env(
+            "reconcile_ghost_no_double_count",
+            [
+                _head("head", "head", "c-head", _nid_hex("head")),
+                _run("i-p0", "pod-0", _nid_hex("n-p0"), lid="lid-1", nt=nt),
+                _inst(
+                    "i-p1",
+                    S_ALLOC,
+                    nt=nt,
+                    cid="pod-1",
+                    lid="lid-1",
+                    times=[(S_ALLOC, now_ns)],
+                ),
+                _inst("q-0", S_QUEUED, nt=nt, times=[(S_QUEUED, now_ns)]),
+                _inst("q-1", S_QUEUED, nt=nt, times=[(S_QUEUED, now_ns)]),
+            ],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                nt: _nt_cfg(nt, 4, 2, res=res),
+            },
+            extra_cfg={"max_num_worker_nodes": 4},
+            subs=[CloudInstanceUpdater(provider)],
+        )
+        cloud = {
+            "c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True),
+            "pod-0": CloudInstance(
+                "pod-0", nt, NodeKind.WORKER, True, replica_id="rep-1"
+            ),
+        }
+        rs = _crs(
+            head_node,
+            _node("n-p0", "pod-0", nt=nt, res=res, avail={"CPU": 0}),
+            _node("n-p1", "pod-1", nt=nt, res=res, avail={"CPU": 0}),
+            pending=[_pending({"CPU": 3}, 1)],
+        )
+        with mock.patch(
+            "ray.autoscaler.v2._replica_grouper.logger.warning"
+        ) as mock_warn:
+            state = self.run_tick(
+                env.im,
+                env.cfg,
+                scheduler=ResourceDemandScheduler(),
+                cloud_provider=provider,
+                ray_state=rs,
+                cloud_instances=cloud,
+            )
+        insts = env.insts()
+        assert insts["i-p1"].status == S_TERM
+        assert not any(
+            i.cloud_instance_id == "pod-1" and i.status != S_TERM
+            for i in insts.values()
+        )
+        assert insts["q-0"].status == S_REQ and insts["q-1"].status == S_REQ
+        assert list(state.infeasible_resource_requests) == []
+        assert mock_warn.call_count == 0
+
+    @pytest.mark.parametrize(
+        "mode", ["single_terminated", "dual_terminated", "sub5s_never_seen"]
+    )
+    def test_cloud_absent_multihost_ghost_does_not_evict_replacement_slice(self, mode):
+        """Cloud-absent multi-host raylets (single booting pod loss, dual booting
+        pod loss, or sub-5s create-register-delete race never seen by IM) must
+        not resurrect and evict a healthy ALLOCATED replacement slice at cap."""
+        provider = _noop_provider()
+        res = {"CPU": 4}
+        head_node = _node("head", "c-head", nt="")
+        now_ns = time.time_ns()
+        init_rows = [
+            _head("head", "head", "c-head", _nid_hex("head")),
+            _inst(
+                "i-new-0",
+                S_ALLOC,
+                cid="pod-new-0",
+                lid="lid-new",
+                times=[(S_ALLOC, now_ns)],
+            ),
+            _inst(
+                "i-new-1",
+                S_ALLOC,
+                cid="pod-new-1",
+                lid="lid-new",
+                times=[(S_ALLOC, now_ns)],
+            ),
+        ]
+        ghost_nodes = []
+        if mode == "single_terminated":
+            init_rows.append(
+                _inst(
+                    "i-old-0",
+                    S_ALLOC,
+                    cid="pod-old-0",
+                    lid="lid-old",
+                    times=[(S_ALLOC, now_ns)],
+                )
+            )
+            ghost_nodes.append(_node("n-old-0", "pod-old-0", res=res, avail=res))
+        elif mode == "dual_terminated":
+            for k in (0, 1):
+                init_rows.append(
+                    _inst(
+                        f"i-old-{k}",
+                        S_ALLOC,
+                        cid=f"pod-old-{k}",
+                        lid="lid-old",
+                        times=[(S_ALLOC, now_ns)],
+                    )
+                )
+                ghost_nodes.append(
+                    _node(f"n-old-{k}", f"pod-old-{k}", res=res, avail=res)
+                )
+        else:
+            ghost_nodes.append(_node("n-never", "pod-never-seen", res=res, avail=res))
+
+        env = self._env(
+            f"reconcile_ghost_no_evict_{mode}",
+            init_rows,
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 2, 2, res=res),
+            },
+            extra_cfg={"max_num_worker_nodes": 2},
+        )
+        cloud = _clouds(
+            [("pod-new-0", "rep-new"), ("pod-new-1", "rep-new")],
+            head=("c-head", "head"),
+        )
+        self.run_tick(
+            env.im,
+            env.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(head_node, *ghost_nodes),
+            cloud_instances=cloud,
+        )
+        insts = env.insts()
+        assert insts["i-new-0"].status == S_ALLOC
+        assert insts["i-new-1"].status == S_ALLOC
+        ghost_cids = {gn.instance_id for gn in ghost_nodes}
+        assert not any(
+            i.cloud_instance_id in ghost_cids and i.status != S_TERM
+            for i in insts.values()
+        )
+
+    def test_cloud_absent_multihost_informer_lag_recovers_on_next_tick(self):
+        """When a multi-host raylet registers 1 tick before K8s lists the pod,
+        tick 1 skips cloud-absent adoption and tick 2 binds cleanly to REQUESTED."""
+        provider = _noop_provider()
+        res = {"CPU": 4}
+        head_node = _node("head", "c-head", nt="")
+        head_cloud = {"c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True)}
+        now_ns = time.time_ns()
+        e_lag = self._env(
+            "multihost_informer_lag",
+            [
+                _head("head", "head", "c-head", _nid_hex("head")),
+                _req("r-0", "lid-1", ts=now_ns),
+                _req("r-1", "lid-1", ts=now_ns),
+            ],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 2, 2, res=res),
+            },
+        )
+        rn0 = _node("n-lag0", "lag-pod-0", res=res, avail=res)
+        self.run_tick(
+            e_lag.im,
+            e_lag.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(head_node, rn0),
+            cloud_instances=head_cloud,
+        )
+        assert _count(e_lag.store, S_REQ, "tpu") == 2
+        assert _count(e_lag.store, S_RUN, "tpu") == 0
+
+        self.run_tick(
+            e_lag.im,
+            e_lag.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(head_node, rn0),
+            cloud_instances=_clouds(
+                [("lag-pod-0", "rep-lag")], head=("c-head", "head")
+            ),
+        )
+        lag_insts = e_lag.insts()
+        assert lag_insts["r-0"].status == S_RUN
+        assert lag_insts["r-0"].cloud_instance_id == "lag-pod-0"
+        assert lag_insts["r-0"].launch_request_id == "lid-1"
+        assert lag_insts["r-1"].status == S_REQ
+
+    def test_cloud_absent_single_host_adoption_unchanged(self):
+        """Cloud-absent single-host workers keep upstream adoption parity even
+        when multi-worker types exist in the same cluster."""
+        provider = _noop_provider()
+        res = {"CPU": 4}
+        head_node = _node("head", "c-head", nt="")
+        head_cloud = {"c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True)}
+        e_oob = self._env(
+            "single_host_oob_parity",
+            [_head("head", "head", "c-head", _nid_hex("head"))],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "cpu": _nt_cfg("cpu", 2, res=res),
+            },
+        )
+        self.run_tick(
+            e_oob.im,
+            e_oob.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(
+                head_node,
+                _node("n-oob", "cpu-oob", nt="cpu", res=res, avail=res),
+            ),
+            cloud_instances=head_cloud,
+        )
+        assert any(
+            i.cloud_instance_id == "cpu-oob" and i.status == S_RUN
+            for i in e_oob.insts().values()
+        )
+
+    def test_ray_status_transition_asserts_for_cloud_present_and_single_host_missing_im(
+        self,
+    ):
+        """_handle_ray_status_transition still fails loudly when a cloud-present
+        multi-worker raylet or any single-host raylet is missing from IM."""
+        res = {"CPU": 4}
+        e_bug = self._env(
+            "cloud_present_and_sh_missing_im",
+            [_head("head", "head", "c-head", _nid_hex("head"))],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 2, 2, res=res),
+                "cpu": _nt_cfg("cpu", 2, res=res),
+            },
+        )
+        with pytest.raises(AssertionError, match="has no matching instance"):
+            Reconciler._handle_ray_status_transition(
+                e_bug.im,
+                [_node("n-missing", "live-pod-0", res=res, avail=res)],
+                e_bug.cfg,
+                non_terminated_cloud_instances=_clouds(
+                    [("live-pod-0", "rep-live")], head=("c-head", "head")
+                ),
+            )
+        with pytest.raises(AssertionError, match="has no matching instance"):
+            Reconciler._handle_ray_status_transition(
+                e_bug.im,
+                [_node("n-sh-missing", "cpu-missing", nt="cpu", res=res, avail=res)],
+                e_bug.cfg,
+                non_terminated_cloud_instances={},
+            )
+
+    def test_cloud_instance_terminated_transitions_all_duplicate_cid_rows(self):
+        """When a pod carries multiple non-terminal IM rows on the same
+        cloud_instance_id (e.g. dual-ALIVE raylet restart), disappearing from
+        cloud_instances transitions ALL rows to TERMINATED in one tick."""
+        e = self._env(
+            "dup_cid_terminate_all",
+            [
+                _run("r-old", "pod-0", _nid_hex("n-old"), lid="lid-0"),
+                _run("r-new", "pod-0", _nid_hex("n-new"), lid="lid-0"),
+                _run("r-live", "pod-1", _nid_hex("n-live"), lid="lid-0"),
+            ],
+        )
+        Reconciler._handle_cloud_instance_terminated(
+            e.im, _clouds([("pod-1", "rep-0")])
+        )
+        insts = e.insts()
+        assert insts["r-old"].status == S_TERM
+        assert insts["r-new"].status == S_TERM
+        assert insts["r-live"].status == S_RUN
+
+    def test_cloud_instance_termination_errors_transition_all_duplicate_cid_rows(self):
+        """When multiple TERMINATING rows share one cloud_instance_id, a
+        TerminateNodeError transitions ALL of them to TERMINATION_FAILED."""
+        now_ns = time.time_ns()
+        e_err = self._env(
+            "dup_cid_term_err_all",
+            [
+                _inst("t-old", S_TERMING, cid="pod-0", times=[(S_TERMING, now_ns)]),
+                _inst("t-new", S_TERMING, cid="pod-0", times=[(S_TERMING, now_ns)]),
+                _inst("t-other", S_TERMING, cid="pod-1", times=[(S_TERMING, now_ns)]),
+            ],
+        )
+        Reconciler._handle_cloud_instance_termination_errors(
+            e_err.im,
+            [
+                TerminateNodeError(
+                    cloud_instance_id="pod-0",
+                    request_id="req-t",
+                    timestamp_ns=now_ns,
+                    details="422 conflict",
+                )
+            ],
+        )
+        err_insts = e_err.insts()
+        assert err_insts["t-old"].status == Instance.TERMINATION_FAILED
+        assert err_insts["t-new"].status == Instance.TERMINATION_FAILED
+        assert err_insts["t-other"].status == S_TERMING
 
 
 if __name__ == "__main__":
