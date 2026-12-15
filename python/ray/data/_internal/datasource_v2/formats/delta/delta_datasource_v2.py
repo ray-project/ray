@@ -253,7 +253,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
 
     def __init__(
         self,
-        table: Union["DeltaTable", DeltaTableInfo],
+        table_info: DeltaTableInfo,
         *,
         loaded_add_actions: Optional[LoadedAddActions] = None,
         storage_options: Optional[Dict[str, Any]] = None,
@@ -267,8 +267,9 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         """Create the datasource.
 
         Args:
-            table: The table, opened at the version to read, or its
-                description from ``open_delta_table``.
+            table_info: The table, as ``open_delta_table`` or
+                ``DeltaTableInfo.from_table`` describes it, at the version to
+                read.
             loaded_add_actions: The ``add`` actions ``open_delta_table``
                 loads, which the listing reads instead of loading the log
                 again. ``None`` loads them in the listing.
@@ -283,7 +284,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             shuffle: ``"files"`` or a ``FileShuffleConfig`` to shuffle the
                 table's data files before reading them.
             version_pinned_by_caller: Whether the caller chose the version
-                ``table`` is opened at, rather than the latest one.
+                ``table_info`` describes, rather than the latest one.
             partition_filters: ``read_delta``'s ``partition_filters``, already
                 checked. The listing reads only the files they select, the
                 files the V1 reader reads (see ``delta_partition_filters``).
@@ -293,27 +294,22 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 to its column's type, or NaN.
         """
         super().__init__(name="DeltaV2", category=DatasourceCategory.DATA_LAKE)
-        info = (
-            table
-            if isinstance(table, DeltaTableInfo)
-            else DeltaTableInfo.from_table(table, include_paths=include_paths)
-        )
-        if info.unsupported_reason is not None:
+        if table_info.unsupported_reason is not None:
             raise ValueError(
-                f"The V2 reader can't read the Delta table {info.table_uri!r}: "
-                f"{info.unsupported_reason}."
+                f"The V2 reader can't read the Delta table {table_info.table_uri!r}: "
+                f"{table_info.unsupported_reason}."
             )
         # Pinned here so every listing task, retry and re-execution reads the
         # same version, even if the table changes in the meantime.
         self._snapshot = DeltaTableSnapshot(
-            table_uri=info.table_uri,
-            version=info.version,
+            table_uri=table_info.table_uri,
+            version=table_info.version,
             storage_options=storage_options,
             partition_filters=partition_filters,
             loaded_add_actions=loaded_add_actions,
         )
-        self._table_schema = info.schema
-        self._partition_columns: List[str] = list(info.partition_columns)
+        self._table_schema = table_info.schema
+        self._partition_columns: List[str] = list(table_info.partition_columns)
         self._partition_schema = pa.schema(
             [self._table_schema.field(name) for name in self._partition_columns]
         )
@@ -324,7 +320,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         self._partitioning = make_partitioning(self._partition_columns)
         self._version_pinned_by_caller = version_pinned_by_caller
         if filesystem is None:
-            filesystem = make_table_filesystem(info.table_uri, storage_options)
+            filesystem = make_table_filesystem(table_info.table_uri, storage_options)
         self._filesystem = RetryingPyFileSystem.wrap(
             filesystem,
             retryable_errors=DataContext.get_current().retried_io_errors,
@@ -340,7 +336,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             if unknown:
                 raise ValueError(
                     f"Columns {unknown} don't exist in the Delta table "
-                    f"{info.table_uri!r}, whose columns are "
+                    f"{table_info.table_uri!r}, whose columns are "
                     f"{self._table_schema.names}."
                 )
         # Pinned on the scanner so the output keeps the table's (or the

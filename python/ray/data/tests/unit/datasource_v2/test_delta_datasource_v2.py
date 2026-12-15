@@ -46,7 +46,11 @@ def _open(path: str, version: Optional[int] = None) -> "deltalake.DeltaTable":
 
 
 def _datasource(path: str, **kwargs) -> DeltaDatasourceV2:
-    return DeltaDatasourceV2(_open(path, kwargs.pop("version", None)), **kwargs)
+    table_info = DeltaTableInfo.from_table(
+        _open(path, kwargs.pop("version", None)),
+        include_paths=kwargs.get("include_paths", False),
+    )
+    return DeltaDatasourceV2(table_info, **kwargs)
 
 
 def _listed_paths(indexer, **kwargs) -> List[str]:
@@ -332,8 +336,9 @@ def test_generated_id_column_is_bound(partitioned_table, tmp_path, monkeypatch, 
         "warning",
         lambda message, *args: warnings.append(message),
     )
-    datasource = DeltaDatasourceV2(
-        _open(partitioned_table, version=0 if pinned else None),
+    datasource = _datasource(
+        partitioned_table,
+        version=0 if pinned else None,
         version_pinned_by_caller=pinned,
     )
 
