@@ -162,8 +162,49 @@ class _FailingSandbox(_Sandbox):
 
     async def boot(self) -> None:
         _FailingSandbox.boots += 1
+        await asyncio.sleep(0)  # Let the concurrent boots start before failure.
         self._status = "error"
         self._error = "image pull failed"
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_queued_boot_rechecks_the_pool_after_waiting_for_a_slot(target):
+    class CountingSandbox(_Sandbox):
+        boots = 0
+
+        async def boot(self):
+            CountingSandbox.boots += 1
+            await super().boot()
+
+    async def scenario():
+        host = _pool_host(16, host_class=CountingSandbox)
+        host._busy = lambda: True
+        async with host._busy_slot:
+            host._refill()
+            await asyncio.sleep(0)
+            assert host._warm_booting[_KEY] == node_host._WARM_FILL_CONCURRENCY
+            await host.configure(None, [{"spec": _SPEC, "size": target}], {})
+        await _settled(host)
+        assert CountingSandbox.boots == target
+        assert len(host._warm.get(_KEY, ())) == target
+        assert not any(host._warm_booting.values())
+        assert _KEY not in host._warm_failed_at
+
+    asyncio.run(scenario())
+
+
+def test_queued_boot_respects_backoff_after_a_failed_boot():
+    async def scenario():
+        host = _pool_host(16, host_class=_FailingSandbox)
+        host._busy = lambda: True
+        _FailingSandbox.boots = 0
+        host._refill()
+        await _settled(host)
+        assert _FailingSandbox.boots == 1
+        assert _KEY in host._warm_failed_at
+        assert not any(host._warm_booting.values())
+
+    asyncio.run(scenario())
 
 
 def test_a_failed_warm_boot_backs_off():

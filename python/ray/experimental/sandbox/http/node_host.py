@@ -30,6 +30,7 @@ import logging
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
@@ -614,7 +615,7 @@ class SandboxNodeHost:
             reserve, self._warm_reserve = self._warm_reserve, {}
             self._spawn(self._pregrow(reserve))
         now = time.monotonic()
-        for key, (template, size) in self._warm_templates.items():
+        for key, (_, size) in self._warm_templates.items():
             wanted = min(size - len(self._warm[key]), _WARM_FILL_CONCURRENCY)
             failed_at = self._warm_failed_at.get(key)
             if failed_at is not None:
@@ -624,7 +625,7 @@ class SandboxNodeHost:
                 wanted = min(wanted, 1)
             for _ in range(wanted - self._warm_booting[key]):
                 self._warm_booting[key] += 1
-                self._spawn(self._boot_warm(key, template))
+                self._spawn(self._boot_warm(key))
 
     async def _pregrow(self, reserve: Dict[tuple, Dict[str, float]]) -> None:
         """Reserve slabs for full warm pools ahead of the creates that use them.
@@ -668,22 +669,33 @@ class SandboxNodeHost:
     def _busy(self) -> bool:
         return self._recent_exec_starts(time.monotonic()) > _BUSY_EXECS_PER_SECOND
 
-    async def _boot_warm(self, key: tuple, template: SandboxSpec) -> None:
-        booted = False
+    async def _boot_warm(self, key: tuple) -> None:
+        attempted = booted = False
         try:
-            host = self._host_class(
-                f"warm-{uuid.uuid4().hex[:12]}",
-                template,
-                self._warm_settings,
-                # Without one, a pooled sandbox that ends on its own would
-                # take this whole actor with it (see SandboxHost).
-                on_exit=lambda: self._discard_warm(key, host),
-                pooled=True,
-            )
-            if self._busy():
-                async with self._busy_slot:
-                    await host.boot()
-            else:
+            async with self._busy_slot if self._busy() else nullcontext():
+                # The pool can shrink or a preceding boot can fail while
+                # this task waits. Retire surplus slots without a boot.
+                if key not in self._warm_templates:
+                    return
+                template, target = self._warm_templates[key]
+                if len(self._warm[key]) + self._warm_booting[key] > target:
+                    return
+                failed_at = self._warm_failed_at.get(key)
+                if (
+                    failed_at is not None
+                    and time.monotonic() - failed_at < _WARM_RETRY_SECONDS
+                ):
+                    return
+                attempted = True
+                host = self._host_class(
+                    f"warm-{uuid.uuid4().hex[:12]}",
+                    template,
+                    self._warm_settings,
+                    # Without one, a pooled sandbox that ends on its own would
+                    # take this whole actor with it (see SandboxHost).
+                    on_exit=lambda: self._discard_warm(key, host),
+                    pooled=True,
+                )
                 await host.boot()
             booted = host._status == "running"
             if not booted:
@@ -702,13 +714,12 @@ class SandboxNodeHost:
                     del self._warm_booting[key]
             elif booted:
                 self._warm_failed_at.pop(key, None)
-            else:
+            elif attempted:
                 self._warm_failed_at[key] = time.monotonic()
+            if self._idle():
+                self._watch_idle()
         # The template's next boots, or none while it backs off.
         self._refill()
-        if self._idle():
-            # A boot for a pool that configure removed, or one that failed.
-            self._watch_idle()
 
     async def admit(
         self, sandbox_id: str, ticket: str, demand: Dict[str, float], budget: float
