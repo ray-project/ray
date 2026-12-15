@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+import numpy as np
 import pyarrow as pa
 
 from ray.data._internal.arrow_block import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.schema import Schema
+    from pyiceberg.table import FileScanTask
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.types import IcebergType, NestedField
 
@@ -308,6 +310,16 @@ def _stand_in_rows(
             lo = from_bytes(field.field_type, lower)
             hi = from_bytes(field.field_type, upper)
             if isinstance(lo, float):
+                # Arrow writes the largest finite float as the min of only +inf,
+                # and its negative as the max of only -inf.
+                width = (
+                    np.float32
+                    if isinstance(field.field_type, FloatType)
+                    else np.float64
+                )
+                largest = float(np.finfo(width).max)
+                if lo == largest or hi == -largest:
+                    return None
                 # Writers store a zero min as -0.0 whichever zero the rows hold.
                 lo += 0.0
         elif nulls == data_file.record_count:
