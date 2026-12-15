@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -388,6 +389,164 @@ class _DeadHandle:
                 return asyncio.get_running_loop().create_task(_raise())
 
         return _Method()
+
+
+def _watch_describe(monkeypatch, host: Any, on_call: Any = None) -> List[Tuple]:
+    """Record each ``describe`` that ``host`` answers: the wait it was asked
+    for and the status it answered with."""
+    answers: List[Tuple] = []
+    describe = host.describe
+
+    async def watched(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        if on_call is not None:
+            on_call()
+        info = await describe(*args, **kwargs)
+        answers.append((kwargs.get("wait_seconds", 0.0), info["status"]))
+        return info
+
+    monkeypatch.setattr(host, "describe", watched)
+    return answers
+
+
+async def _wait_for_start(runtime: FakeSandboxRuntime) -> None:
+    """Return once the sandbox on ``runtime`` is starting."""
+
+    async def poll() -> None:
+        while not runtime.create_calls:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout=5.0)
+
+
+def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
+    """The SDK sleeps half a second after each empty answer, so the call is
+    held while the sandbox boots and answers once it runs, rather than on
+    each step of the boot."""
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[List[Tuple], List[Tuple], str, str]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.pull_gate = threading.Event()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                # The host observes the completed pull on this event loop, so
+                # its long poll starts before it yields to that transition.
+                answers = _watch_describe(
+                    monkeypatch,
+                    resolver.handles[sandbox_id].host,
+                    on_call=runtime.pull_gate.set,
+                )
+                call = asyncio.ensure_future(
+                    control.SandboxGetTaskId(
+                        api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                    )
+                )
+                await _wait_for_start(runtime)
+                # Pulled, and now starting: the earlier facade answered here
+                # with an empty task id. The host runs on this loop, so a
+                # describe woken by that step has answered a few turns later.
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                while_starting = list(answers)
+                runtime.create_gate.set()
+                reply = await asyncio.wait_for(call, timeout=5.0)
+                return while_starting, answers, reply.task_id, sandbox_id
+            finally:
+                runtime.pull_gate.set()
+                runtime.create_gate.set()
+                await channel.close()
+
+    while_starting, answers, task_id, sandbox_id = asyncio.run(scenario())
+    assert while_starting == []
+    assert answers == [(grpc_facade._TASK_ID_HOLD_SECONDS, "running")]
+    assert task_id == sandbox_id
+
+
+def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) -> None:
+    monkeypatch.setattr(grpc_facade, "_TASK_ID_HOLD_SECONDS", 0.1)
+    # Far past the bound on the call below, so the answer can only be the
+    # host's own at the end of its hold, not the facade giving up on the host.
+    monkeypatch.setattr(grpc_facade, "_TASK_ID_GRACE_SECONDS", 60.0)
+    port = next(_next_port)
+
+    async def scenario() -> Tuple[str, List[Tuple]]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
+                )
+                await _wait_for_start(runtime)
+                reply = await asyncio.wait_for(
+                    control.SandboxGetTaskId(
+                        api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
+                    ),
+                    timeout=5.0,
+                )
+                return reply.task_id, answers
+            finally:
+                runtime.create_gate.set()
+                await channel.close()
+
+    task_id, answers = asyncio.run(scenario())
+    assert task_id == ""
+    assert answers == [(0.1, "starting")]
+
+
+def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
+    """A caller whose deadline is shorter than the hold gets the empty task
+    id it polls on rather than DEADLINE_EXCEEDED, whether the sandbox is
+    still booting or its host has not answered."""
+    port = next(_next_port)
+    deadline = 3.0
+
+    async def scenario() -> Tuple[List[Tuple], List[str]]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        # An actor that never answers, as one still being scheduled.
+        never = types.SimpleNamespace(
+            remote=lambda **kwargs: asyncio.get_running_loop().create_future()
+        )
+        resolver.handles["sb-stalled0001"] = types.SimpleNamespace(describe=never)
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
+                )
+                await _wait_for_start(runtime)
+                replies = await asyncio.gather(
+                    *(
+                        control.SandboxGetTaskId(
+                            api_pb2.SandboxGetTaskIdRequest(sandbox_id=each),
+                            timeout=deadline,
+                        )
+                        for each in (sandbox_id, "sb-stalled0001")
+                    )
+                )
+                return answers, [reply.task_id for reply in replies]
+            finally:
+                runtime.create_gate.set()
+                await channel.close()
+
+    answers, task_ids = asyncio.run(scenario())
+    assert task_ids == ["", ""]
+    ((hold, status),) = answers
+    assert status == "starting"
+    assert hold == pytest.approx(deadline / 3, abs=0.2)
 
 
 @pytest.mark.parametrize(

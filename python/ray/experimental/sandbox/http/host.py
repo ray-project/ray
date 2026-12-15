@@ -237,6 +237,8 @@ class SandboxHost:
         self._error: Optional[str] = None
         self._created_at = datetime.now(timezone.utc)
         self._status_changed = asyncio.Event()
+        # Set once the sandbox runs, has failed or is terminated.
+        self._boot_over = asyncio.Event()
         self._execs: "OrderedDict[str, _ExecJob]" = OrderedDict()
         # A client's own exec id -> the exec id here: a start retried with the
         # same key (by any API replica) joins the first one.
@@ -495,6 +497,8 @@ class SandboxHost:
 
     def _set_status(self, status: str) -> None:
         self._status = status
+        if status not in _BOOTING_STATUSES:
+            self._boot_over.set()
         # Replace-then-set so current waiters wake once and later waiters
         # block on a fresh event.
         event, self._status_changed = self._status_changed, asyncio.Event()
@@ -520,8 +524,20 @@ class SandboxHost:
             "error": self._error,
         }
 
-    async def describe(self, wait_seconds: float = 0.0) -> Dict[str, Any]:
-        """Report sandbox state, optionally long-polling while it boots."""
+    async def describe(
+        self, wait_seconds: float = 0.0, until_booted: bool = False
+    ) -> Dict[str, Any]:
+        """Report sandbox state, optionally long-polling while it boots.
+
+        Args:
+            wait_seconds: How long to wait while the sandbox boots.
+            until_booted: Wait until the sandbox runs, fails or is terminated
+                rather than for its next status change, such as pulling to
+                starting.
+
+        Returns:
+            The sandbox's state.
+        """
         if self._status == "running" and not self._terminating:
             reason = await asyncio.to_thread(
                 self._runtime.get_termination_reason, self._instance_id
@@ -530,7 +546,7 @@ class SandboxHost:
                 self._error = reason
                 self._set_status("error")
         if wait_seconds > 0 and self._status in _BOOTING_STATUSES:
-            event = self._status_changed
+            event = self._boot_over if until_booted else self._status_changed
             try:
                 await asyncio.wait_for(event.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:

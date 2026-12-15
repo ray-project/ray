@@ -151,6 +151,7 @@ cdef class CoreWorker:
         c_bool pin_object=*,
         c_bool inline_small_object=*,
         c_bool _is_experimental_channel=*,
+        c_bool intended_put=*,
     )
     cdef store_task_output(
             self, serialized_object,

@@ -51,7 +51,8 @@ Status PutSerializedObject(JNIEnv *env,
         data_size,
         nested_ids,
         out_object_id,
-        &data);
+        &data,
+        /*intended_put=*/true);
   } else {
     status = CoreWorkerProcess::GetCoreWorker().CreateExisting(
         native_ray_object->GetMetadata(),
@@ -73,8 +74,9 @@ Status PutSerializedObject(JNIEnv *env,
       memcpy(data->Data(), native_ray_object->GetData()->Data(), data->Size());
     }
     if (object_id.IsNil()) {
-      RAY_CHECK_OK(
-          CoreWorkerProcess::GetCoreWorker().SealOwned(*out_object_id, pin_object));
+      RAY_CHECK_OK(CoreWorkerProcess::GetCoreWorker().SealOwned(*out_object_id,
+                                                                pin_object,
+                                                                /*intended_put=*/true));
     } else {
       RAY_CHECK_OK(CoreWorkerProcess::GetCoreWorker().SealExisting(
           *out_object_id,

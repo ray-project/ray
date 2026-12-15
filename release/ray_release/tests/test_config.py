@@ -349,7 +349,7 @@ def test_schema_validation():
     # Faulty BYOD and Python version match
     invalid_test = Test(**copy.deepcopy(VALID_TEST))
     invalid_test["cluster"]["byod"]["type"] = "torch-cu128"
-    invalid_test["python"] = "3.10"
+    invalid_test["python"] = "3.12"
     assert validate_test(invalid_test, schema)
 
 
