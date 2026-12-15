@@ -26,6 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set
 
+from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.http.host import HostSettings, SandboxHost, SandboxSpec
 from ray.util.annotations import DeveloperAPI
 
@@ -64,32 +65,39 @@ _WARM_RETRY_SECONDS = 30.0
 # refill boots one sandbox at a time: right after a burst drained the pool,
 # full-speed refills cost the new sandboxes' execs ~30 % of their throughput.
 _BUSY_EXECS_PER_SECOND = 50
+# The spec fields a pre-booted sandbox need not share with the create that
+# adopts it: ``SandboxHost._adopt`` applies the create's env, TTL and labels,
+# and the timeouts only bound a boot. Every other field has to match (see
+# warm_key), including any that ``SandboxSpec`` gains later.
+_ADOPTED_FIELDS = frozenset(
+    {
+        "env",
+        "ttl_seconds",
+        "labels",
+        "image_pull_timeout_seconds",
+        "start_timeout_seconds",
+    }
+)
 
 
-def warm_key(spec: SandboxSpec) -> Optional[tuple]:
+def warm_key(spec: SandboxSpec) -> tuple:
     """What a pre-booted sandbox must share with a create to stand in for it.
 
-    None for a create no pre-booted sandbox can serve: one with a workdir
-    (mounted at boot) or resource limits (set at boot).
+    Every field of the spec but ``_ADOPTED_FIELDS``, so a create with a
+    workdir, a resource limit or an egress allowlist takes only a sandbox
+    that booted with the same one.
     """
-    if (
-        spec.get("workdir")
-        or spec.get("cpu_limit") is not None
-        or spec.get("memory_limit_mb") is not None
-        or spec.get("disk_limit_mb") is not None
-    ):
-        return None
-    capabilities = spec.get("capabilities")
-    # The egress allowlist is applied at boot as well; None is the default.
-    cidrs = spec.get("cidr_allowlist")
-    return (
-        spec["image"],
-        spec.get("network", "none"),
-        tuple(cidrs) if cidrs is not None else None,
-        bool(spec.get("rootless", True)),
-        tuple(capabilities) if capabilities is not None else None,
-        spec.get("shell"),
-        tuple(spec.get("dns") or ()),
+    # What a boot reads for a field the spec leaves out.
+    fields = {"network": "none", "rootless": True, **spec}
+    # Every spelling of one image (``python:3.12``,
+    # ``docker.io/library/python:3.12``) is the same image.
+    fields["image"] = image_cache_name(spec["image"])
+    return tuple(
+        sorted(
+            (name, repr(value))
+            for name, value in fields.items()
+            if name not in _ADOPTED_FIELDS and value is not None
+        )
     )
 
 
@@ -253,9 +261,9 @@ class SandboxNodeHost:
         reserve: Dict[tuple, Dict[str, float]] = {}
         total: Dict[str, float] = {}
         for profile in warm_pool or []:
-            key = warm_key(profile["spec"])
-            if key is None or int(profile.get("size", 0)) <= 0:
+            if int(profile.get("size", 0)) <= 0:
                 continue
+            key = warm_key(profile["spec"])
             templates[key] = (dict(profile["spec"]), int(profile["size"]))
             # Only creates placed in slabs use the reserve, so a host
             # without slabs would hold it beside each create's own group.

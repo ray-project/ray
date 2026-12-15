@@ -9,7 +9,7 @@ import pytest
 
 from ray.experimental.sandbox.exceptions import SandboxError
 from ray.experimental.sandbox.http import node_host, resolver as resolver_module
-from ray.experimental.sandbox.http.host import SandboxHost
+from ray.experimental.sandbox.http.host import SandboxHost, SandboxSpec
 from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
 from ray.experimental.sandbox.http.resolver import (
     NODE_HOST_PREFIX,
@@ -524,15 +524,51 @@ def test_a_pooled_sandbox_that_ends_on_its_own_only_leaves_its_pool():
     assert asyncio.run(scenario()) == (True, {})
 
 
-def test_a_pooled_sandbox_serves_only_its_own_egress_allowlist():
-    default = node_host.warm_key({"image": "img", "network": "public"})
-    custom = node_host.warm_key(
-        {"image": "img", "network": "public", "cidr_allowlist": ["10.0.0.0/8"]}
+def test_every_spec_field_must_match_or_is_applied_at_adoption():
+    """A pre-booted sandbox stands in for a create only if it booted from
+    the same spec, but for the fields the create applies when it adopts the
+    sandbox. A field added to ``SandboxSpec`` belongs in one of the two sets
+    below; until it is in ``_ADOPTED_FIELDS`` it has to match."""
+    fixed_at_boot = {
+        "image": "other",
+        "workdir": "/w",
+        "network": "public",
+        "dns": ["1.1.1.1"],
+        "cidr_allowlist": ["10.0.0.0/8"],
+        "shell": "/bin/sh",
+        "rootless": False,
+        "capabilities": ["CAP_CHOWN"],
+        "cpu_limit": 1.0,
+        "memory_limit_mb": 512,
+        "disk_limit_mb": 1024,
+    }
+    applied_at_adoption = {
+        "env": {"K": "v"},
+        "ttl_seconds": 60,
+        "labels": {"a": "b"},
+        "image_pull_timeout_seconds": 1.0,
+        "start_timeout_seconds": 1.0,
+    }
+    assert set(applied_at_adoption) == node_host._ADOPTED_FIELDS
+    assert set(SandboxSpec.__annotations__) == {*fixed_at_boot, *applied_at_adoption}
+    for field, value in fixed_at_boot.items():
+        assert node_host.warm_key({**_SPEC, field: value}) != _KEY, field
+    assert node_host.warm_key({**_SPEC, **applied_at_adoption}) == _KEY
+    # A key the spec's type doesn't know yet has to match as well.
+    assert node_host.warm_key({**_SPEC, "gpus": 1}) != _KEY
+    # A field left out boots like one set to None.
+    assert node_host.warm_key({**_SPEC, "workdir": None, "network": "none"}) == _KEY
+
+
+def test_every_spelling_of_an_image_shares_its_pool():
+    spellings = ["python:3.12", "library/python:3.12", "docker.io/library/python:3.12"]
+    assert len({node_host.warm_key({"image": image}) for image in spellings}) == 1
+    assert node_host.warm_key({"image": "ubuntu"}) == node_host.warm_key(
+        {"image": "ubuntu:latest"}
     )
-    assert default is not None and custom is not None
-    assert default != custom
-    # A disk limit, like the other limits, is set when the sandbox boots.
-    assert node_host.warm_key({"image": "img", "disk_limit_mb": 1024}) is None
+    assert node_host.warm_key({"image": "python:3.12"}) != node_host.warm_key(
+        {"image": "python:3.13"}
+    )
 
 
 def test_add_boots_once_and_remove_releases_the_reservation():
