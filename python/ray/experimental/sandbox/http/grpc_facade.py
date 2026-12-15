@@ -707,36 +707,28 @@ class _ControlServicer(ModalClientServicer):
             "spec": spec,
             "settings": host_settings,
         }
-        # Named sandboxes are get-or-create so retries converge; a fresh
-        # random id needs no lookup.
-        get_if_exists = bool(definition.name)
-        acreate = getattr(state.resolver, "acreate", None)
-        if acreate is not None:
-            try:
-                handle = await acreate(
-                    sandbox_id, actor_options, ctor_kwargs, get_if_exists=get_if_exists
-                )
-            except asyncio.TimeoutError:
-                # UNAVAILABLE, which clients retry: each try reserves the
-                # sandbox's resources again, so a cluster that is adding
-                # nodes keeps seeing the demand until one has room.
-                raise _RpcError(
-                    StatusCode.UNAVAILABLE,
-                    "no node has room for the sandbox's resources yet",
-                )
-            if isinstance(handle, HostedSandboxHandle):
-                # A hosted sandbox's id names its node, so the resolver picks it.
-                sandbox_id = handle.sandbox_id
-        else:
-            handle = await asyncio.to_thread(
-                state.resolver.create,
+        try:
+            handle = await state.resolver.acreate(
                 sandbox_id,
                 actor_options,
                 ctor_kwargs,
-                get_if_exists=get_if_exists,
+                # Named sandboxes are get-or-create so retries converge; a
+                # fresh random id needs no lookup.
+                get_if_exists=bool(definition.name),
             )
-        if not isinstance(handle, HostedSandboxHandle):
-            # A node host starts the boot when it adds the sandbox.
+        except asyncio.TimeoutError:
+            # UNAVAILABLE, which clients retry: each try reserves the
+            # sandbox's resources again, so a cluster that is adding
+            # nodes keeps seeing the demand until one has room.
+            raise _RpcError(
+                StatusCode.UNAVAILABLE,
+                "no node has room for the sandbox's resources yet",
+            )
+        if isinstance(handle, HostedSandboxHandle):
+            # A hosted sandbox's id names its node, so the resolver picks it,
+            # and its node host starts the boot when it adds the sandbox.
+            sandbox_id = handle.sandbox_id
+        else:
             handle.boot.remote()
         logger.info(
             "Created sandbox %s (image=%s, network=%s, cidr_allowlist=%s)",
@@ -1166,7 +1158,7 @@ class RaySandboxFacade(_ControlServicer, _RouterServicer):
     ) -> None:
         settings = settings or SandboxAPISettings()
         resolver = handle_resolver or RayActorHandleResolver(settings)
-        if settings.host_mode == "node" and hasattr(resolver, "prestart"):
+        if settings.host_mode == "node":
             # Node hosts start in the background, so the first sandbox on
             # each node doesn't wait for one.
             threading.Thread(target=_prestart, args=(resolver,), daemon=True).start()

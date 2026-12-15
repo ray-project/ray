@@ -240,6 +240,15 @@ class FakeResolver:
         self.handles[name] = handle
         return handle
 
+    async def acreate(
+        self,
+        name: str,
+        actor_options: Dict[str, Any],
+        ctor_kwargs: Dict[str, Any],
+        get_if_exists: bool = True,
+    ) -> FakeHandle:
+        return self.create(name, actor_options, ctor_kwargs, get_if_exists)
+
     def get(self, name: str) -> Optional[FakeHandle]:
         return self.handles.get(name)
 
