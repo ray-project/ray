@@ -33,15 +33,21 @@ _VLLM_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", {global_f
 # that also carry model_name / WorkerId labels).
 _VLLM_DEPLOYMENT_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", deployment=~"$deployment", deployment!~"LLMRouter.*", {global_filters}'
 
-# A prefill/decode request runs on both a Prefill and a Decode replica, so
-# totals leave out prefill workers to count each request once. max_over_time
-# keeps prefill workers that stopped reporting within the window.
-def _without_prefill(expr: str, window: str) -> str:
+# A prefill/decode request runs on both a Prefill and a Decode replica. Totals
+# and client-facing panels leave out Prefill workers, so they count each request
+# once and show the engine that streams tokens to the client. Prompt cache
+# panels leave out Decode workers, which pull the prompt's KV from Prefill.
+# Apps without prefill/decode have neither prefix and are unaffected.
+# max_over_time keeps workers that stopped reporting within the window.
+def _without_role(expr: str, window: str, role: str = "Prefill") -> str:
     return (
         f"({expr}) unless on(WorkerId) max by(WorkerId) (max_over_time("
-        f'ray_serve_deployment_request_counter_total{{{{deployment=~"Prefill:.*", {{global_filters}}}}}}[{window}]))'
+        f'ray_serve_deployment_request_counter_total{{{{deployment=~"{role}:.*", {{global_filters}}}}}}[{window}]))'
     )
 
+
+_DECODE_ONLY = "Prefill/decode apps show Decode replicas only."
+_PREFILL_ONLY = "Prefill/decode apps show Prefill replicas only."
 
 # Legend used by most per-worker panels
 _DEP_REPLICA = "{{deployment}}: {{replica}}"
@@ -161,15 +167,22 @@ def _histogram_panels(
     unit: str = "s",
     linewidth: int = 2,
     description: str = "",
+    exclude_role: str | None = None,
 ) -> list:
     """Return [Mean, P50, P90] panels for a histogram metric."""
+
+    def expr(e: str) -> str:
+        return _without_role(e, "$interval", exclude_role) if exclude_role else e
+
     return [
         Panel(
             id=ids[0],
             title=f"{label} -- Mean",
             description=description,
             unit=unit,
-            targets=[Target(expr=_mean_with_join(metric_base), legend=_DEP_REPLICA)],
+            targets=[
+                Target(expr=expr(_mean_with_join(metric_base)), legend=_DEP_REPLICA)
+            ],
             fill=1,
             linewidth=linewidth,
             stack=False,
@@ -182,7 +195,8 @@ def _histogram_panels(
             unit=unit,
             targets=[
                 Target(
-                    expr=_percentile_with_join(metric_base, 0.5), legend=_DEP_REPLICA
+                    expr=expr(_percentile_with_join(metric_base, 0.5)),
+                    legend=_DEP_REPLICA,
                 )
             ],
             fill=1,
@@ -197,7 +211,8 @@ def _histogram_panels(
             unit=unit,
             targets=[
                 Target(
-                    expr=_percentile_with_join(metric_base, 0.9), legend=_DEP_REPLICA
+                    expr=expr(_percentile_with_join(metric_base, 0.9)),
+                    legend=_DEP_REPLICA,
                 )
             ],
             fill=1,
@@ -244,7 +259,7 @@ _throughput_panels = [
             ),
             Target(
                 expr="sum("
-                + _without_prefill(
+                + _without_role(
                     f"rate(ray_vllm_request_prompt_tokens_sum{{{{{_VLLM_FILTER}}}}}[$interval])",
                     "$interval",
                 )
@@ -269,7 +284,7 @@ _throughput_panels = [
             ),
             Target(
                 expr="sum("
-                + _without_prefill(
+                + _without_role(
                     f"rate(ray_vllm_generation_tokens_total{{{{{_VLLM_FILTER}}}}}[$interval])",
                     "$interval",
                 )
@@ -289,15 +304,28 @@ _throughput_panels = [
 # ===================================================================
 _latency_panels_list = [
     *_histogram_panels(
-        "ray_vllm_request_time_per_output_token_seconds", "TPOT", (6, 7, 8), 10
+        "ray_vllm_request_time_per_output_token_seconds",
+        "TPOT",
+        (6, 7, 8),
+        10,
+        description=_DECODE_ONLY,
+        exclude_role="Prefill",
     ),
-    *_histogram_panels("ray_vllm_time_to_first_token_seconds", "TTFT", (9, 10, 11), 18),
+    *_histogram_panels(
+        "ray_vllm_time_to_first_token_seconds",
+        "TTFT",
+        (9, 10, 11),
+        18,
+        description=f"{_DECODE_ONLY} Starts when the Decode engine receives the request.",
+        exclude_role="Prefill",
+    ),
     *_histogram_panels(
         "ray_vllm_e2e_request_latency_seconds",
         "Request Latency",
         (12, 13, 14),
         26,
-        description="Latency from request start to first token returned (in seconds).",
+        description=f"Latency from request arrival to the last token (in seconds). {_DECODE_ONLY}",
+        exclude_role="Prefill",
     ),
 ]
 
@@ -324,17 +352,19 @@ _cache_panels = [
     Panel(
         id=17,
         title="GPU KV Cache Hit Rate",
-        description="",
+        description=_PREFILL_ONLY,
         unit="percent",
         targets=[
             Target(
-                expr=(
+                expr=_without_role(
                     f"100 * ("
                     f"(sum by(WorkerId) (rate(ray_vllm_prefix_cache_hits_total{{{{{_VLLM_FILTER}}}}}[$interval])) "
                     f"/ sum by(WorkerId) (rate(ray_vllm_prefix_cache_queries_total{{{{{_VLLM_FILTER}}}}}[$interval])))"
                     f" and on(WorkerId) "
                     f"(sum by(WorkerId) (rate(ray_vllm_prefix_cache_queries_total{{{{{_VLLM_FILTER}}}}}[$interval])) > 0))"
-                    + _WORKER_JOIN
+                    + _WORKER_JOIN,
+                    "$interval",
+                    "Decode",
                 ),
                 legend=_DEP_REPLICA,
             ),
@@ -365,6 +395,8 @@ _request_length_panels = [
         52,
         unit="short",
         linewidth=1,
+        description=_DECODE_ONLY,
+        exclude_role="Prefill",
     ),
 ]
 
@@ -423,13 +455,14 @@ _scheduler_panels = [
     Panel(
         id=29,
         title="Finish Reason",
-        description="Number of finished requests by their finish reason.",
+        description=f"Number of finished requests by their finish reason. {_DECODE_ONLY}",
         unit="short",
         targets=[
             Target(
-                expr=(
+                expr=_without_role(
                     f"sum by(finished_reason, WorkerId) (increase(ray_vllm_request_success_total{{{{{_VLLM_FILTER}}}}}[$interval]))"
-                    + _WORKER_JOIN
+                    + _WORKER_JOIN,
+                    "$interval",
                 ),
                 legend="{{finished_reason}} \u2014 {{deployment}}: {{replica}}",
             ),
@@ -458,11 +491,15 @@ _scheduler_panels = [
     Panel(
         id=31,
         title="Prefill Time",
-        description="",
+        description=_PREFILL_ONLY,
         unit="s",
         targets=[
             Target(
-                expr=_rate_with_join("ray_vllm_request_prefill_time_seconds_sum"),
+                expr=_without_role(
+                    _rate_with_join("ray_vllm_request_prefill_time_seconds_sum"),
+                    "$interval",
+                    "Decode",
+                ),
                 legend=_DEP_REPLICA,
             )
         ],
@@ -474,11 +511,14 @@ _scheduler_panels = [
     Panel(
         id=32,
         title="Decode Time",
-        description="",
+        description=_DECODE_ONLY,
         unit="s",
         targets=[
             Target(
-                expr=_rate_with_join("ray_vllm_request_decode_time_seconds_sum"),
+                expr=_without_role(
+                    _rate_with_join("ray_vllm_request_decode_time_seconds_sum"),
+                    "$interval",
+                ),
                 legend=_DEP_REPLICA,
             )
         ],
@@ -738,16 +778,18 @@ _kv_offload_panels = [
     Panel(
         id=58,
         title="KV Offload: External Prefix Hit Rate",
-        description="Connector prefix-cache hit rate.",
+        description=f"Connector prefix-cache hit rate. {_PREFILL_ONLY}",
         unit="percent",
         targets=[
             Target(
-                expr=(
+                expr=_without_role(
                     "100 * "
                     + _ratio_with_join_and_guard(
                         "ray_vllm_external_prefix_cache_hits_total",
                         "ray_vllm_external_prefix_cache_queries_total",
-                    )
+                    ),
+                    "$interval",
+                    "Decode",
                 ),
                 legend=_DEP_REPLICA,
             ),
@@ -760,11 +802,11 @@ _kv_offload_panels = [
     Panel(
         id=60,
         title="KV Offload: Overall Prefix Hit Rate",
-        description="Prompt tokens served from either cache tier, GPU or offloaded.",
+        description=f"Prompt tokens served from either cache tier, GPU or offloaded. {_PREFILL_ONLY}",
         unit="percent",
         targets=[
             Target(
-                expr=(
+                expr=_without_role(
                     "100 * "
                     + _summed_ratio_with_join_and_guard(
                         [
@@ -772,17 +814,21 @@ _kv_offload_panels = [
                             "ray_vllm_external_prefix_cache_hits_total",
                         ],
                         "ray_vllm_prefix_cache_queries_total",
-                    )
+                    ),
+                    "$interval",
+                    "Decode",
                 ),
                 legend="overall — " + _DEP_REPLICA,
             ),
             Target(
-                expr=(
+                expr=_without_role(
                     "100 * "
                     + _ratio_with_join_and_guard(
                         "ray_vllm_prefix_cache_hits_total",
                         "ray_vllm_prefix_cache_queries_total",
-                    )
+                    ),
+                    "$interval",
+                    "Decode",
                 ),
                 legend="GPU only — " + _DEP_REPLICA,
             ),
@@ -821,7 +867,7 @@ _WORKERID_FILTER = 'WorkerId=~"$workerid", {global_filters}'
 def _by_model(fn: str, metric: str, window: str) -> str:
     """fn(metric[window]) summed by model_name, without prefill workers."""
     inner = f"{fn}({metric}{{{{{_WORKERID_FILTER}}}}}[{window}])"
-    return f"sum by (model_name) ({_without_prefill(inner, window)})"
+    return f"sum by (model_name) ({_without_role(inner, window)})"
 
 
 _token_distribution_panels = [
