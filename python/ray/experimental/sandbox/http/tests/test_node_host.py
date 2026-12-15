@@ -8,7 +8,7 @@ import pytest
 
 from ray.experimental.sandbox.http import node_host, resolver as resolver_module
 from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _Slab
+from ray.experimental.sandbox.http.node_host import SandboxNodeHost
 from ray.experimental.sandbox.http.resolver import (
     NODE_HOST_PREFIX,
     RayActorHandleResolver,
@@ -124,8 +124,7 @@ def test_a_sandbox_that_exits_on_its_own_frees_its_reservation():
 
 
 def test_a_slab_no_admit_takes_is_released_when_idle(monkeypatch):
-    """A slab grown for an admit that ended up not taking it (a repeat whose
-    sandbox was already added) is released after the idle time."""
+    """A slab that no admit ends up taking is released after the idle time."""
     monkeypatch.setattr(node_host, "_SLAB_IDLE_SECONDS", 0.05)
 
     async def scenario():
@@ -194,49 +193,16 @@ def test_a_full_node_grows_no_slab():
         host._node_free = lambda: {"memory": 1e9}  # CPU fully reserved
         grown = []
 
-        async def grow_one(shape, wait_seconds=None):
+        async def grow_one(shape):
             grown.append(shape)
             return None
 
         host._grow_one = grow_one
         demand = {"CPU": 0.25}
-        host._waiting.append(demand)
+        host._waiting[object()] = demand
         return await host._grow(demand), grown
 
     assert asyncio.run(scenario()) == (None, [])
-
-
-def test_a_repeated_admit_takes_its_share_once():
-    """A repeat of an admit (a lost reply replayed through Ray) that arrives
-    while the first waits must not charge the slab twice."""
-
-    async def scenario():
-        host = _host()
-        slab = _Slab(
-            SimpleNamespace(id=SimpleNamespace(hex=lambda: "pg")), {"CPU": 1.0}
-        )
-
-        async def grow(demand):
-            # Both admits wait here, for the one slab this grows.
-            await asyncio.sleep(0.05)
-            if slab not in host._slabs:
-                host._slabs.append(slab)
-            return slab
-
-        host._grow = grow
-        spec = {"image": "python:3.12-slim"}
-        demand = {"CPU": 0.25}
-        results = await asyncio.gather(
-            *(host.admit("sb-1", "ticket", demand) for _ in range(2))
-        )
-        assert not host._sandboxes
-        await host.add("sb-1", spec, {}, "ticket")
-        return results, slab.used, list(host._sandboxes), list(slab.sandboxes)
-
-    results, used, sandboxes, holders = asyncio.run(scenario())
-    assert results == [{"ok": True}, {"ok": True}]
-    assert used == {"CPU": 0.25}
-    assert sandboxes == holders == ["sb-1"]
 
 
 def test_admit_waits_for_a_placed_slab_and_releases_a_late_share(monkeypatch):

@@ -65,8 +65,6 @@ class _Slab:
         )
 
     def take(self, sandbox_id: str, demand: Dict[str, float]) -> None:
-        if sandbox_id in self.sandboxes:
-            return
         if self.idle_timer is not None:
             self.idle_timer.cancel()
             self.idle_timer = None
@@ -170,7 +168,9 @@ class SandboxNodeHost:
         self._slabs: list = []
         self._slab_of: Dict[str, _Slab] = {}
         self._grow_lock = asyncio.Lock()
-        self._waiting: list = []
+        # The demands of the admits waiting for a growth, each under its own
+        # key: two admits may ask for the same amount.
+        self._waiting: Dict[object, Dict[str, float]] = {}
         self._full_until = 0.0
         self._node_total = dict(node_resources or {})
         # Boots run as tasks nobody awaits; the loop keeps only weak
@@ -313,14 +313,13 @@ class SandboxNodeHost:
         another host can be tried safely. An unconfirmed share expires.
         """
         self._use_executor()
-        if self._has_ticket(sandbox_id, ticket):
-            return {"ok": True}
         slab = self._fitting_slab(demand)
         loop = asyncio.get_running_loop()
         if slab is None and loop.time() < self._full_until:
             return self._full()
         if slab is None:
-            self._waiting.append(demand)
+            waiting = object()
+            self._waiting[waiting] = demand
             try:
                 async with self._grow_lock:
                     slab = self._fitting_slab(demand)
@@ -329,10 +328,7 @@ class SandboxNodeHost:
                         if slab is None:
                             self._full_until = loop.time() + _FULL_SECONDS
             finally:
-                self._waiting.remove(demand)
-        # The same request may have won the race while this one waited.
-        if self._has_ticket(sandbox_id, ticket):
-            return {"ok": True}
+                del self._waiting[waiting]
         if slab is None:
             return self._full()
         slab.take(sandbox_id, demand)
@@ -357,7 +353,7 @@ class SandboxNodeHost:
         than one per slab. None when the node has no room.
         """
         need = {k: 0.0 for k in demand}
-        for waiting in self._waiting:
+        for waiting in self._waiting.values():
             for k in need:
                 need[k] += waiting.get(k, 0.0)
         # Never reserve past what the node has free: slabs that don't fit go
@@ -446,8 +442,8 @@ class SandboxNodeHost:
         slab = _Slab(reservation, shape)
         self._slabs.append(slab)
         # Idle from the start, not only once a sandbox leaves: a slab no
-        # admit ends up taking (a repeated admit whose sandbox was already
-        # added, say) would stay reserved for good. A take cancels this.
+        # admit ends up taking would stay reserved for good. A take cancels
+        # this.
         slab.idle_timer = asyncio.get_running_loop().call_later(
             _SLAB_IDLE_SECONDS, self._drop_slab, slab
         )
