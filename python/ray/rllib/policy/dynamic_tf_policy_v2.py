@@ -1,10 +1,9 @@
 import logging
 import re
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 
 from ray.rllib.models.catalog import ModelCatalog
 from ray.rllib.models.modelv2 import ModelV2
@@ -14,7 +13,7 @@ from ray.rllib.policy.policy import Policy
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.tf_policy import TFPolicy
 from ray.rllib.policy.view_requirement import ViewRequirement
-from ray.rllib.utils import force_list
+from ray.rllib.utils import force_list, tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic,
@@ -189,6 +188,8 @@ class DynamicTFPolicyV2(TFPolicy):
 
         Args:
             train_batch: The SampleBatch (already) used for training.
+            grads: The gradients (as a list of (gradient, variable) tuples)
+                computed for `train_batch`.
 
         Returns:
             The stats dict.
@@ -221,8 +222,6 @@ class DynamicTFPolicyV2(TFPolicy):
         """Gradients computing function (from loss tensor, using local optimizer).
 
         Args:
-            policy: The Policy object that generated the loss tensor and
-                that holds the given local optimizer.
             optimizer: The tf (local) optimizer object to
                 calculate the gradients with.
             loss: The loss tensor for which gradients should be
@@ -267,6 +266,7 @@ class DynamicTFPolicyV2(TFPolicy):
             model: Underlying model.
             obs_batch: Observation tensor batch.
             state_batches: Action sampling state batch.
+            **kwargs: Forward compatibility placeholder.
 
         Returns:
             Sampled action
@@ -291,6 +291,7 @@ class DynamicTFPolicyV2(TFPolicy):
             model: Underlying model.
             obs_batch: Observation tensor batch.
             state_batches: Action sampling state batch.
+            **kwargs: Forward compatibility placeholder.
 
         Returns:
             Distribution input.
@@ -341,8 +342,8 @@ class DynamicTFPolicyV2(TFPolicy):
         self,
         sample_batch: SampleBatch,
         other_agent_batches: Optional[SampleBatch] = None,
-        episode=None,
-    ):
+        episode: Optional[Any] = None,
+    ) -> SampleBatch:
         """Post process trajectory in the format of a SampleBatch.
 
         Args:
@@ -476,7 +477,11 @@ class DynamicTFPolicyV2(TFPolicy):
 
         return timestep, explore
 
-    def _create_input_dict_and_dummy_batch(self, view_requirements, existing_inputs):
+    def _create_input_dict_and_dummy_batch(
+        self,
+        view_requirements: Dict[str, ViewRequirement],
+        existing_inputs: Dict[str, "tf1.placeholder"],
+    ) -> Tuple[SampleBatch, SampleBatch]:
         """Creates input_dict and dummy_batch for loss initialization.
 
         Used for managing the Policy's input placeholders and for loss
@@ -485,8 +490,7 @@ class DynamicTFPolicyV2(TFPolicy):
 
         Args:
             view_requirements: The view requirements dict.
-            existing_inputs (Dict[str, tf.placeholder]): A dict of already
-                existing placeholders.
+            existing_inputs: A dict of already existing placeholders.
 
         Returns:
             Tuple[Dict[str, tf.placeholder], Dict[str, np.ndarray]]: The

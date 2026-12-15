@@ -78,8 +78,7 @@ def _gang_request_to_dict(gang_request: GangResourceRequest) -> Dict:
 
 
 class AutoscalerEventLogger:
-    """
-    Logs events related to the autoscaler.
+    """Logs events related to the autoscaler.
 
     When ONE-event is enabled (an autoscaler event type is present in
     ``RAY_ENABLE_PYTHON_RAY_EVENT_TYPES``), structured events are published
@@ -145,8 +144,7 @@ class AutoscalerEventLogger:
             List[ClusterResourceConstraint]
         ] = None,
     ) -> None:
-        """
-        Log updates to the autoscaler scheduling state.
+        """Log updates to the autoscaler scheduling state.
 
         Emits:
         - info logs for node launches and terminations (counts grouped by node type).

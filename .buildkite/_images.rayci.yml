@@ -14,6 +14,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -65,7 +66,6 @@ steps:
         - "3.13"
         - "3.14"
       cuda:
-        - "11.7.1-cudnn8"
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
         - "12.3.2-cudnn9"
@@ -75,6 +75,7 @@ steps:
         - "12.8.1-cudnn"
         - "12.9.1-cudnn"
         - "13.0.0-cudnn"
+        - "13.3.1-cudnn"
     env:
       PYTHON_VERSION: "{{array.python}}"
       CUDA_VERSION: "{{array.cuda}}"
@@ -91,7 +92,6 @@ steps:
         - "3.13"
         - "3.14"
       cuda:
-        - "11.7.1-cudnn8"
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
         - "12.3.2-cudnn9"
@@ -101,6 +101,7 @@ steps:
         - "12.8.1-cudnn"
         - "12.9.1-cudnn"
         - "13.0.0-cudnn"
+        - "13.3.1-cudnn"
     env:
       PYTHON_VERSION: "{{array.python}}"
       CUDA_VERSION: "{{array.cuda}}"
@@ -233,7 +234,6 @@ steps:
         - "3.13"
         - "3.14"
       cuda:
-        - "11.7.1"
         - "11.8.0"
         - "12.1.1"
         - "12.3.2"
@@ -243,6 +243,7 @@ steps:
         - "12.8.1"
         - "12.9.1"
         - "13.0.0"
+        - "13.3.1"
     env:
       PYTHON_VERSION: "{{array.python}}"
       CUDA_VERSION: "{{array.cuda}}"

@@ -274,9 +274,15 @@ def test_empty_dataset(ray_start_regular_shared):
     ds = ray.data.range(1)
     ds = ds.filter(lambda x: x["id"] > 1)
     ds = ds.materialize()
-    assert (
-        str(ds)
-        == "MaterializedDataset(num_blocks=1, num_rows=0, schema=Unknown schema)"
+    # The filter drops every row, but the block keeps the input schema.
+    assert str(ds) == (
+        "shape: (0, 1)\n"
+        "╭───────╮\n"
+        "│ id    │\n"
+        "│ ---   │\n"
+        "│ int64 │\n"
+        "╰───────╯\n"
+        "(Showing 0 of 0 rows)"
     )
 
     # Test map on empty dataset.
@@ -439,7 +445,11 @@ def test_dataset_repr_gap(ray_start_regular_shared, restore_data_context):
     )
 
 
-def test_dataset_explain(ray_start_regular_shared, capsys):
+def test_dataset_explain(ray_start_regular_shared, restore_data_context, capsys):
+    # The disk-based random shuffle (the default) names its partition count,
+    # which depends on the cluster size, so pin the object-store path to keep
+    # the expected plan text deterministic.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.range(10, override_num_blocks=10)
     ds = ds.map(lambda x: x)
 
