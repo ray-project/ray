@@ -1,5 +1,5 @@
-"""Phase 3: resolve each delta to nodes -- where new actors land, and which
-nodes a downscale removes actors from.
+"""Phase 3: resolve each downscale to the nodes it removes actors from.
+Upscales don't come through here: the ledger places them when it grants them.
 
 Nothing here keeps state between ticks: placement is re-derived from current
 state every time, so a failed placement or a slow drain simply retries when
@@ -21,7 +21,6 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
     DrainReason,
     PlacedScalingRequest,
     ScaleDownRequest,
-    ScaleUpRequest,
 )
 from ray.data._internal.experimental.execution.sizer import placement_view
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
@@ -38,7 +37,6 @@ from ray.data._internal.experimental.execution.sizer.common import (
 )
 from ray.data._internal.experimental.execution.sizer.models import ClusterStateSnapshot
 from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
-from ray.data._internal.experimental.execution.sizer.telemetry import SizerTelemetry
 
 if TYPE_CHECKING:
     pass
@@ -283,6 +281,28 @@ def _upscale_view(
     )
 
 
+def upscale_placement_view(
+    op: ExperimentalActorPoolMapOperator,
+    capacity: ClusterStateSnapshot,
+    *,
+    num_to_reclaim: int,
+) -> OpPlacementView:
+    """The placement view for an upscale of ``op`` that reclaims
+    ``num_to_reclaim`` draining actors.
+
+    The view leaves out draining actors, so the reclaimed ones are counted
+    back in on their nodes. They serve the locality demand there, and the new
+    actors shouldn't serve it again.
+    """
+    view = _upscale_view(op, capacity)
+    if num_to_reclaim == 0:
+        return view
+    actors_by_node = dict(view.actors_by_node)
+    for node_id in op.actor_pool.reclaimable_node_ids(limit=num_to_reclaim):
+        actors_by_node[node_id] = actors_by_node.get(node_id, 0) + 1
+    return replace(view, actors_by_node=actors_by_node)
+
+
 def place_downscales(
     *,
     placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
@@ -331,87 +351,12 @@ def place_downscales(
             nodes, pending_ids=pending_ids, force=True, reason=req.reason
         )
         # Refund the capacity of the pendings this removes (the pool cancels
-        # them first): they never landed, so this tick's upscales can reuse
-        # it. Running victims hold their capacity until dead.
+        # them first) for the placement telemetry: they never landed. Running
+        # victims hold their capacity until dead. This tick's upscales were
+        # placed before it, so they don't use it; the next tick does.
         for node_id, count in Counter(nodes).items():
             if node_id not in free:
                 continue
             cancelled = min(count, len(view.pending_ids_by_node.get(node_id, [])))
             if cancelled:
                 free[node_id] = free[node_id].add(view.per_actor_usage.scale(cancelled))
-
-
-def place_upscales(
-    *,
-    placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
-    request: ScalingRequests,
-    views: Dict[ExperimentalActorPoolMapOperator, OpPlacementView],
-    free: ExecutionResourcesByNode,
-    placement: ActorPlacementStrategy,
-    profiles: OpProfiles,
-    ordered_ops: Sequence[ExperimentalActorPoolMapOperator],
-    evicted_ops: Set[ExperimentalActorPoolMapOperator],
-    telemetry: SizerTelemetry,
-) -> None:
-    """Resolve each upscale delta to target nodes, in ``ordered_ops`` order
-    (the policy's priority order, so the op it granted first gets first pick
-    of remaining capacity). A pin is just a size-1 constraint-match set, so
-    pinned ops go through the normal targeted placement."""
-    upscale_ops = [
-        op
-        for op in ordered_ops
-        if (req := request.get(op)) is not None
-        and req.delta > 0
-        and op not in evicted_ops
-    ]
-
-    for op in upscale_ops:
-        req = request[op]
-        # PG-managed op: capacity was already capped in the how-many pass (PG
-        # bundle count or user concurrency), and the op's placement group
-        # picks the node. Emit untargeted -- no free-map math, no strategy --
-        # reclaiming draining actors first as usual.
-        if profiles.is_pg_managed(op):
-            placed[op] = ScaleUpRequest.untargeted(
-                req.delta,
-                num_to_reclaim=min(
-                    req.delta, op.actor_pool.num_reclaimable_draining_actors()
-                ),
-                reason=req.reason,
-            )
-            continue
-        # Reclaim still-draining actors from a prior (unfinished) downscale
-        # first: they already hold their node's resources and need no
-        # startup, so reclaiming them is free and avoids the kill+recreate
-        # churn of an oscillating op. Only the remainder needs new actors
-        # (which consume free capacity via place_upscale).
-        reclaim_n = min(req.delta, op.actor_pool.num_reclaimable_draining_actors())
-        new_n = req.delta - reclaim_n
-        view = views[op]
-        if reclaim_n > 0:
-            # Reclaimed actors reappear on their nodes alongside the new
-            # actors, but the view excludes draining actors: count them back
-            # in so placement doesn't double-serve the locality demand they
-            # already satisfy.
-            actors_by_node = dict(view.actors_by_node)
-            for node_id in op.actor_pool.reclaimable_node_ids(limit=reclaim_n):
-                actors_by_node[node_id] = actors_by_node.get(node_id, 0) + 1
-            view = replace(view, actors_by_node=actors_by_node)
-        nodes = placement.place_upscale(view, free=free, count=new_n)
-        if len(nodes) < new_n:
-            # The free map has no room for the remainder: drop it and let
-            # the how-many pass request it again next tick. Every placement stays
-            # under the locality strategy -- no untargeted fallback.
-            telemetry.log_placement_shortfall(
-                op=op,
-                num_placed=len(nodes),
-                num_new=new_n,
-                num_reclaimed=reclaim_n,
-                free=free,
-                per_actor=view.per_actor_usage,
-            )
-        if reclaim_n == 0 and not nodes:
-            continue
-        placed[op] = ScaleUpRequest.on_nodes(
-            nodes, num_to_reclaim=reclaim_n, reason=req.reason
-        )

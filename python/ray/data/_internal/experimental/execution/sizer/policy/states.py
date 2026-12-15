@@ -71,8 +71,9 @@ STEP_RULE_DIRECTION: Dict[OpRule, Direction] = {
 
 @dataclass(frozen=True)
 class OpDecision:
-    """One op's rule this tick, and its request: a count that WHERE places,
-    or None for no change."""
+    """One op's rule this tick, and its request, or None for no change. A
+    downscale is a count that WHERE places. An upscale is a
+    ``ScaleUpRequest`` the ledger already placed."""
 
     rule: OpRule
     request: Optional["ActorPoolScalingRequest"] = None

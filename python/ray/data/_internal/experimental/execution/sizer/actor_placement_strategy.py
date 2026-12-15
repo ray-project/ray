@@ -63,6 +63,7 @@ SlotT = TypeVar("SlotT", bound=Hashable)
 
 
 def pack_actors(
+    *,
     free: Dict[SlotT, ExecutionResources],
     slots: Iterable[SlotT],
     per_actor: ExecutionResources,

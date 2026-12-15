@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
+    UpscalePlacer,
 )
 from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
 from ray.data._internal.experimental.execution.sizer.policy.states import SizerPhase
@@ -53,14 +54,18 @@ class DecisionContext:
         apmo_profiles: OpProfiles,
         now: float,
         bottleneck_snapshot: Optional["Snapshot[EAPMO]"],
+        place_upscale: UpscalePlacer,
     ) -> "DecisionContext":
         """This tick's context over ``snapshot`` plus the sizer's own state,
-        with a fresh ledger over the snapshot's free capacity."""
+        with a fresh ledger over the snapshot's free capacity that places
+        non-PG upscales with ``place_upscale``."""
         return cls(
             topology=topology,
             phase=phase,
             capacity=ConstraintAwareCapacityLedger(
-                snapshot, pg_ops=frozenset(apmo_profiles.pg_ops)
+                snapshot,
+                place_upscale=place_upscale,
+                pg_ops=frozenset(apmo_profiles.pg_ops),
             ),
             apmo_profiles=apmo_profiles,
             snapshot=snapshot,

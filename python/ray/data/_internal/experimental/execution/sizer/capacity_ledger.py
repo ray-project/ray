@@ -4,7 +4,7 @@ its blocked downscales for the upscales that did not fit."""
 from __future__ import annotations
 
 import math
-from typing import AbstractSet, Dict, Hashable, List, Optional, Tuple
+from typing import AbstractSet, Callable, Dict, Hashable, List, Optional, Tuple
 
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
@@ -14,10 +14,12 @@ from ray.data._internal.experimental.execution.actor_only_resource_reporter impo
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
     ExperimentalActorPoolMapOperator,
 )
+from ray.data._internal.experimental.execution.operators.actor_pool_models import (
+    ScaleUpRequest,
+)
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
     PLACEMENT_RESOURCE_DIMS,
-    max_placeable_actors,
     pack_actors,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -26,22 +28,30 @@ from ray.data._internal.experimental.execution.sizer.common import (
 )
 from ray.data._internal.experimental.execution.sizer.models import ClusterStateSnapshot
 
-# Placeable count for an actor that requests no cpu/gpu/memory (fits anywhere).
-_UNBOUNDED_PLACEABLE = 1 << 30
+# Places new actors of a non-PG op: (op, free, num_new, num_to_reclaim) -> one
+# node per placed actor. Deducts the placed actors from ``free`` and may place
+# fewer than ``num_new``. ``num_to_reclaim`` draining actors come back too,
+# which locality placement counts on their nodes.
+UpscalePlacer = Callable[
+    [ExperimentalActorPoolMapOperator, ExecutionResourcesByNode, int, int],
+    List[NodeIdStr],
+]
 
 
 class ConstraintAwareCapacityLedger:
     """Free capacity for one tick's decisions, in two phases:
 
-    1. Upscales (``grant_up_to``) spend free capacity in priority order, so
+    1. Upscales (``grant_op_up_to``) spend free capacity in priority order, so
        no upscale this tick takes capacity another one was granted. The part
        of an upscale that does not fit is its shortfall.
     2. Blocked downscales (``make_room``) remove actors where the
        shortfalls would then fit. The first call ends phase 1.
 
-    The ledger only decides counts: its per-node debits check that actors
-    fit, not where they go. SCALE_WHERE then picks the nodes, from the snapshot's
-    free capacity.
+    A non-PG op's grant also decides where its new actors go: the ledger
+    places them with ``place_upscale``, the placement strategy, and grants only
+    what it placed. SCALE_WHERE requests actors on those nodes and doesn't
+    place them again, so a grant can't fail to place. A PG op's grant packs
+    first-fit into its bundles, and its placement group picks the node.
 
     Tracked per slot -- a node, or a placement-group bundle for PG ops --
     because an actor must fit inside one slot: two 3-CPU nodes hold two 2-CPU
@@ -52,9 +62,11 @@ class ConstraintAwareCapacityLedger:
         self,
         capacity: ClusterStateSnapshot,
         *,
+        place_upscale: UpscalePlacer,
         pg_ops: AbstractSet[ExperimentalActorPoolMapOperator] = frozenset(),
     ):
         self._capacity = capacity
+        self._place_upscale = place_upscale
         # PG ops' room is their placement group: removing other ops' actors
         # does not make room for them.
         self._pg_ops = pg_ops
@@ -71,6 +83,12 @@ class ConstraintAwareCapacityLedger:
         # Non-PG op -> actors of its upscale that found no room, in the order
         # the upscales were granted.
         self._num_unmet_actors_by_op: Dict[ExperimentalActorPoolMapOperator, int] = {}
+        # Op -> its last grant: (actors granted, draining actors reclaimed,
+        # the node of each new actor, or None when its placement group picks).
+        self._grants_by_op: Dict[
+            ExperimentalActorPoolMapOperator,
+            Tuple[int, int, Optional[List[NodeIdStr]]],
+        ] = {}
         # Set by the first ``make_room`` call: no upscale is granted after it.
         self._upscales_done = False
         # Per node: room held by draining actors this tick's upscales reclaim.
@@ -99,62 +117,84 @@ class ConstraintAwareCapacityLedger:
             key=lambda node_id: (pressure.get(node_id, 0), node_id),
         )
 
-    def placeable_new(self, op: ExperimentalActorPoolMapOperator) -> int:
-        """New ``op`` actors that fit in its free slots, or in its PG
-        headroom when its PG capacity is unknown. Counted per slot, so
-        fragmented CPU/GPU/memory is not mistaken for placeable actors."""
-        if op in self.unknown_pg_headroom:
-            return max(0, self.unknown_pg_headroom[op])
-        per = op.actor_pool.per_actor_resource_usage()
-        free, slots = self._schedulable_slots(op)
-        total = 0.0
-        for slot in slots:
-            count = max_placeable_actors(free[slot], per)
-            if math.isinf(count):
-                return _UNBOUNDED_PLACEABLE
-            total += count
-        return int(total)
-
-    def max_upscale_delta(self, op: ExperimentalActorPoolMapOperator) -> int:
-        """Max additional actors of ``op`` that currently fit. Draining actors
-        it can reclaim count too: they still hold their slot, so they need no
-        free capacity."""
-        return self.placeable_new(op) + op.actor_pool.num_reclaimable_draining_actors()
+    def get_granted_request_for_op(
+        self, op: ExperimentalActorPoolMapOperator, *, reason: Optional[str]
+    ) -> ScaleUpRequest:
+        """The request for ``op``'s last grant: its new actors on the nodes the
+        ledger placed them on, or untargeted for a PG op, whose placement group
+        picks them, plus the draining actors it reclaims."""
+        count, num_reclaimed, nodes = self._grants_by_op[op]
+        if nodes is None:
+            return ScaleUpRequest.untargeted(
+                count, num_to_reclaim=num_reclaimed, reason=reason
+            )
+        return ScaleUpRequest.on_nodes(
+            nodes, num_to_reclaim=num_reclaimed, reason=reason
+        )
 
     # --- spending -------------------------------------------------------------
 
-    def grant_up_to(self, op: ExperimentalActorPoolMapOperator, want: int) -> int:
-        """Grant as many of ``want`` new actors as fit, and return that count.
-        The rest is ``op``'s shortfall, which ``make_room`` makes room for."""
-        assert not self._upscales_done, "upscale granted after room making began"
-        granted = min(want, self.max_upscale_delta(op))
-        if granted > 0:
-            self._grant(op, granted)
-        if granted < want and op not in self._pg_ops:
-            self._num_unmet_actors_by_op[op] = want - granted
-        return granted
+    def grant_op_up_to(self, op: ExperimentalActorPoolMapOperator, want: int) -> int:
+        """Grant as many of ``want`` actors as fit, and return that count.
+        Debits the grant so later decisions see less room, and records it for
+        ``get_granted_request_for_op``. The rest is ``op``'s shortfall, which
+        ``make_room`` makes room for.
 
-    def _grant(self, op: ExperimentalActorPoolMapOperator, count: int) -> None:
-        """Debit a grant of ``count`` actors so later decisions see less room.
-
-        ``count`` is the full delta; only the new actors beyond the op's
-        reclaimable draining ones use free capacity.
+        Reclaimable draining actors come first and use no free capacity. The
+        new actors beyond them are taken from the op's unknown PG headroom,
+        packed into its PG bundles or slots, or placed on nodes, and the grant
+        is cut to the ones that fit.
         """
         assert not self._upscales_done, "upscale granted after room making began"
+        if want <= 0:
+            return 0
         pool = op.actor_pool
-        num_reclaimed = min(count, pool.num_reclaimable_draining_actors())
-        num_new = max(0, count - num_reclaimed)
-        if op in self.unknown_pg_headroom:
-            self.unknown_pg_headroom[op] -= min(num_new, self.unknown_pg_headroom[op])
-            return
-        free, slots = self._schedulable_slots(op)
+        num_reclaimed = min(want, pool.num_reclaimable_draining_actors())
+        num_new = want - num_reclaimed
         per_actor = pool.per_actor_resource_usage()
-        pack_actors(free, slots, per_actor, num_new)
-        if free is self.free and num_reclaimed > 0:
+        bundles = self._capacity.pg_slots.static_bundles_by_op.get(op)
+        nodes: Optional[List[NodeIdStr]] = None
+        if op in self.unknown_pg_headroom:
+            num_new = min(num_new, max(0, self.unknown_pg_headroom[op]))
+            self.unknown_pg_headroom[op] -= num_new
+        elif bundles is not None:
+            slots = [key for key in bundles if key in self.pg_free]
+            num_new = len(
+                pack_actors(
+                    free=self.pg_free,
+                    slots=slots,
+                    per_actor=per_actor,
+                    count=num_new,
+                )
+            )
+        elif op in self._pg_ops:
+            free, slots = self._schedulable_slots(op)
+            num_new = len(
+                pack_actors(
+                    free=free,
+                    slots=slots,
+                    per_actor=per_actor,
+                    count=num_new,
+                )
+            )
+        else:
+            nodes = (
+                self._place_upscale(op, self.free, num_new, num_reclaimed)
+                if num_new > 0
+                else []
+            )
+            assert len(nodes) <= num_new, f"placed {len(nodes)} of {num_new} actors"
+            num_new = len(nodes)
+        if num_reclaimed > 0 and bundles is None and op not in self.unknown_pg_headroom:
             room_by_node = self._reclaimed_drain_room_by_node
             for node_id in pool.reclaimable_node_ids(limit=num_reclaimed):
                 room = room_by_node.get(node_id, ExecutionResources.zero())
                 room_by_node[node_id] = room.add(per_actor)
+        granted = num_reclaimed + num_new
+        self._grants_by_op[op] = (granted, num_reclaimed, nodes)
+        if granted < want and op not in self._pg_ops:
+            self._num_unmet_actors_by_op[op] = want - granted
+        return granted
 
     # --- making room ----------------------------------------------------------
 

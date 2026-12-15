@@ -33,6 +33,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     PlacedScalingRequest,
+    ScaleUpRequest,
 )
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     ActorPlacementStrategy,
@@ -44,6 +45,7 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
 )
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
+    ExecutionResourcesByNode,
     ScalingRequests,
 )
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
@@ -79,7 +81,7 @@ from ray.data._internal.experimental.execution.sizer.scale_where import (
     compute_favored_nodes,
     evict_from_reclaimed_nodes,
     place_downscales,
-    place_upscales,
+    upscale_placement_view,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,
@@ -277,9 +279,20 @@ class OperatorSizer:
     ) -> OpDecisions:
         """Step 1: pick one rule and count per op. Upscales take capacity
         from the tick's ledger in priority order, which is also the order
-        the decisions come back in and WHERE places them in, so step 2 can
-        place every count.
+        the decisions come back in. The ledger places each upscale's new
+        actors as it grants them, so an upscale decision's request is a
+        ``ScaleUpRequest`` naming its nodes.
         """
+
+        def place_upscale(
+            op: ExperimentalActorPoolMapOperator,
+            free: ExecutionResourcesByNode,
+            num_new: int,
+            num_to_reclaim: int,
+        ) -> List[NodeIdStr]:
+            view = upscale_placement_view(op, snapshot, num_to_reclaim=num_to_reclaim)
+            return self._placement.place_upscale(view, free=free, count=num_new)
+
         decision_ctx = DecisionContext.from_snapshot(
             snapshot=snapshot,
             topology=self._topology,
@@ -287,6 +300,7 @@ class OperatorSizer:
             apmo_profiles=self._profiles,
             now=self._clock(),
             bottleneck_snapshot=bottleneck_snapshot,
+            place_upscale=place_upscale,
         )
         decisions = self._policy.decide(ctx=decision_ctx)
         self._telemetry.warn_unplaceable_ops(topology=self._topology, snapshot=snapshot)
@@ -309,7 +323,7 @@ class OperatorSizer:
 
         1. downscale off nodes being removed from the dataset's allocation
         2. resolve downscales to the nodes they remove actors from
-        3. resolve upscales to the nodes new actors land on
+        3. hand on upscales, which the ledger already placed
 
         Stateless across ticks: placement is re-derived from current state
         every time, so a failed placement or a slow drain retries when the
@@ -334,13 +348,15 @@ class OperatorSizer:
     ) -> Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest]:
         """Nodes for each count, in its order, plus the downscales off nodes
         being reclaimed. ``unmet`` is each upscale's part that free capacity
-        could not hold; downscales free room on the nodes where it would."""
+        could not hold; downscales free room on the nodes where it would.
+        Upscales arrive already placed by the ledger."""
         unmet = unmet or {}
         if not request and not snapshot.nodes_to_reclaim:
             return {}
 
         reserved = dict(snapshot.reserved_by_node)
-        # Copy: place_upscales spends from this map; the snapshot stays intact.
+        # Copy: place_downscales refunds into this map; the snapshot stays
+        # intact.
         free = {node_id: res.copy() for node_id, res in snapshot.free_by_node.items()}
         placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest] = {}
 
@@ -364,8 +380,6 @@ class OperatorSizer:
             profiles=self._profiles,
             ordered_ops=list(snapshot.ordered_ops),
         )
-        # Downscales first: cancelling a pending refunds capacity this tick's
-        # upscales can immediately reuse.
         place_downscales(
             placed=placed,
             request=request,
@@ -375,17 +389,15 @@ class OperatorSizer:
             placement=self._placement,
             evicted_ops=evicted_ops,
         )
-        place_upscales(
-            placed=placed,
-            request=request,
-            views=views,
-            free=free,
-            placement=self._placement,
-            profiles=self._profiles,
-            ordered_ops=list(request),
-            evicted_ops=evicted_ops,
-            telemetry=self._telemetry,
-        )
+        # The ledger placed each upscale when it granted it, so its request
+        # names its nodes already (untargeted for a PG op). Hand it on.
+        for op, req in request.items():
+            if req.delta <= 0 or op in evicted_ops:
+                continue
+            assert isinstance(
+                req, ScaleUpRequest
+            ), f"{op.name}: upscale {req} wasn't placed by the ledger"
+            placed[op] = req
 
         self._telemetry.log_placement(reserved, free, placed, self._placement)
         return placed
@@ -531,7 +543,12 @@ class OperatorSizer:
             for node_id in sorted(by_node):
                 if node_id not in free:
                     continue
-                kept = pack_actors(free, [node_id], per_actor, by_node[node_id])
+                kept = pack_actors(
+                    free=free,
+                    slots=[node_id],
+                    per_actor=per_actor,
+                    count=by_node[node_id],
+                )
                 if kept:
                     shielded.append((node_id, per_actor.scale(len(kept))))
 
@@ -556,7 +573,12 @@ class OperatorSizer:
                 key=lambda n: (contention.get(n, 0.0), n),
             )
             per_actor = pool.per_actor_resource_usage()
-            for node_id in pack_actors(free, nodes, per_actor, below_min):
+            for node_id in pack_actors(
+                free=free,
+                slots=nodes,
+                per_actor=per_actor,
+                count=below_min,
+            ):
                 shielded.append((node_id, per_actor))
 
         # How many actors' worth each held op holds this tick, scarcest op
@@ -598,7 +620,12 @@ class OperatorSizer:
                     break
                 if node_id not in free or node_id not in schedulable:
                     continue
-                kept = pack_actors(free, [node_id], per_actor, wanted)
+                kept = pack_actors(
+                    free=free,
+                    slots=[node_id],
+                    per_actor=per_actor,
+                    count=wanted,
+                )
                 if kept:
                     held[node_id] = len(kept)
             held_by_op[op] = held
@@ -613,7 +640,12 @@ class OperatorSizer:
                     key=lambda n: (contention.get(n, 0.0), n),
                 )
                 per_actor = op.actor_pool.per_actor_resource_usage()
-                for node_id in pack_actors(free, nodes, per_actor, lacking):
+                for node_id in pack_actors(
+                    free=free,
+                    slots=nodes,
+                    per_actor=per_actor,
+                    count=lacking,
+                ):
                     held[node_id] = held.get(node_id, 0) + 1
             num_held = sum(held.values())
             self._statuses.set_reserved(

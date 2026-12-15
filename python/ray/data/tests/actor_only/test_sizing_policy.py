@@ -23,7 +23,6 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
     Snapshot,
 )
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
-    ConstraintAwareCapacityLedger,
     _actors_to_fit,
 )
 from ray.data._internal.experimental.execution.sizer.common import SizeChange
@@ -52,6 +51,7 @@ from ray.data._internal.experimental.execution.sizer.policy.steps import (
     StepSizes,
 )
 from ray.data._internal.util import GiB, MiB
+from ray.data.tests.actor_only.actor_only_test_utils import first_fit_ledger
 
 # --- doubles -------------------------------------------------------------------
 
@@ -214,7 +214,7 @@ def _decision_ctx(
     return DecisionContext(
         topology=cast(Any, {op: SimpleNamespace() for op in ops}),
         phase=phase,
-        capacity=ConstraintAwareCapacityLedger(snapshot),
+        capacity=first_fit_ledger(snapshot),
         apmo_profiles=cast(Any, _profiles(ops)),
         snapshot=snapshot,
         now=0.0,

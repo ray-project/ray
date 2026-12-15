@@ -567,20 +567,19 @@ def _clamp_decision_to_within_capacity(
     decision: OpDecision,
     ctx: DecisionContext,
 ) -> OpDecision:
-    """``decision`` with its upscale cut to what still fits, granted in the
-    ledger, and the part that did not fit kept as ``unmet``. Downscales pass
-    through. An upscale with no room left keeps its rule but drops its
+    """``decision`` with its upscale cut to what still fits and granted in the
+    ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
+    actors on, and the part that did not fit kept as ``unmet``. Downscales
+    pass through. An upscale with no room left keeps its rule but drops its
     request."""
     want = decision.request
     if want is None or want.delta <= 0:
         return decision
-    delta = ctx.capacity.grant_up_to(op, want.delta)
+    delta = ctx.capacity.grant_op_up_to(op, want.delta)
     if delta <= 0:
         return OpDecision(decision.rule, unmet=want.delta)
-    if delta == want.delta:
-        return decision
     return OpDecision(
         decision.rule,
-        request=ActorPoolScalingRequest.upscale(delta=delta, reason=want.reason),
+        request=ctx.capacity.get_granted_request_for_op(op, reason=want.reason),
         unmet=want.delta - delta,
     )
