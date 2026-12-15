@@ -32,6 +32,7 @@ def _run(code: str) -> None:
     """Run code in a new interpreter, where neither path is imported yet."""
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code)],
+        timeout=45,
         capture_output=True,
         text=True,
     )
@@ -84,6 +85,69 @@ def test_alias_without_executable_code():
                 assert loader.get_code(name) is None
         """
     )
+
+
+def test_concurrent_first_imports_use_the_same_package():
+    _run(
+        """
+        import importlib
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        import ray.experimental
+
+        barrier = threading.Barrier(4)
+
+        def load(name):
+            barrier.wait(timeout=15)
+            if name == "Sandbox":
+                from ray.experimental.sandbox import Sandbox
+                return Sandbox
+            if name == "SandboxRuntime":
+                from ray.experimental.sandbox import SandboxRuntime
+                return SandboxRuntime
+            return importlib.import_module("ray.experimental.sandbox." + name)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            loaded = list(pool.map(load, ["config", "exceptions", "Sandbox", "SandboxRuntime"]))
+
+        import ray.sandbox as public
+        assert loaded == [public.config, public.exceptions, public.Sandbox, public.SandboxRuntime]
+        """
+    )
+
+
+def test_alias_preserves_package_specs_and_registers_only_once():
+    _run(
+        """
+        import importlib.util
+        import sys
+        import ray.experimental
+
+        old = "ray.experimental.sandbox"
+        for suffix in ("", ".http", ".http._proto", ".backend"):
+            alias = importlib.util.find_spec(old + suffix)
+            real = importlib.util.find_spec("ray.sandbox" + suffix)
+            assert alias.submodule_search_locations is not None
+            assert alias.submodule_search_locations == real.submodule_search_locations
+
+        before = sys.meta_path.copy()
+        del sys.modules[old]
+        assert importlib.import_module(old) is ray.sandbox
+        assert sys.meta_path == before
+        """
+    )
+
+
+@pytest.mark.parametrize("name", [OLD, OLD + ".http"])
+def test_python_m_rejects_alias_packages(name):
+    result = subprocess.run(
+        [sys.executable, "-m", name],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "package and cannot be directly executed" in result.stderr
 
 
 def test_old_path_first_warns_once_and_reloads():

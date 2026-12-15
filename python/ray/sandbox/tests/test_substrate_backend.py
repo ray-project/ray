@@ -1292,6 +1292,18 @@ def test_append_fails_rather_than_truncate(fake, monkeypatch):
     assert rt.read_file(sid, "/tmp/data") == b"keep"
 
 
+@pytest.mark.parametrize("limit", [-1, -2])
+def test_substrate_rejects_negative_byte_limits_before_rpc(fake, monkeypatch, limit):
+    rt = SandboxRuntime()
+    monkeypatch.setattr(
+        rt._backend, "_check_live", lambda *_: pytest.fail("unexpected lookup")
+    )
+    with pytest.raises(ValueError, match="max_output_bytes"):
+        rt.exec("sandbox", ["true"], max_output_bytes=limit)
+    with pytest.raises(ValueError, match="max_bytes"):
+        rt.read_file("sandbox", "/tmp/output", max_bytes=limit)
+
+
 @pytest.mark.parametrize("combine_output", [False, True])
 def test_exec_keeps_at_most_max_output_bytes(fake, combine_output):
     """Output over the cap is dropped as it streams in, past one byte that

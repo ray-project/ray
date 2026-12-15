@@ -13,9 +13,6 @@ import importlib.util
 import sys
 import warnings
 
-import ray.sandbox
-from ray.util.annotations import RayDeprecationWarning
-
 _OLD = "ray.experimental.sandbox"
 _NEW = "ray.sandbox"
 
@@ -25,6 +22,14 @@ class _AliasLoader(importlib.abc.Loader):
         self._target = target
 
     def create_module(self, spec):
+        if self._target == _NEW:
+            from ray.util.annotations import RayDeprecationWarning
+
+            warnings.warn(
+                f"{_OLD} has moved to {_NEW}. Import {_NEW} instead.",
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
         module = importlib.import_module(self._target)
         self._target_spec = module.__spec__
         return module
@@ -43,23 +48,26 @@ class _AliasLoader(importlib.abc.Loader):
 
 class _AliasFinder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
-        if not fullname.startswith(_OLD + "."):
+        if fullname != _OLD and not fullname.startswith(_OLD + "."):
             return None
         new_name = _NEW + fullname[len(_OLD) :]
         new_spec = importlib.util.find_spec(new_name)
         if new_spec is None:
             return None
-        return importlib.util.spec_from_loader(
-            fullname, _AliasLoader(new_name), origin=new_spec.origin
+        locations = new_spec.submodule_search_locations
+        spec = importlib.util.spec_from_loader(
+            fullname,
+            _AliasLoader(new_name),
+            origin=new_spec.origin,
+            is_package=locations is not None,
         )
+        if locations is not None:
+            spec.submodule_search_locations = locations
+        return spec
 
 
-# This module runs once per process: it replaces itself in sys.modules below.
-warnings.warn(
-    f"{_OLD} has moved to {_NEW}. Import {_NEW} instead: a future Ray release "
-    f"removes the {_OLD} alias.",
-    RayDeprecationWarning,
-    stacklevel=2,
-)
-sys.meta_path.insert(0, _AliasFinder())
-sys.modules[_OLD] = ray.sandbox
+def install() -> None:
+    # Intercept the package itself before importlib publishes a temporary
+    # module. Concurrent imports then see the same fully initialized package.
+    if not any(isinstance(finder, _AliasFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _AliasFinder())

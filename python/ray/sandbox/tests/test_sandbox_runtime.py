@@ -286,6 +286,20 @@ def test_runtime_forwards_output_and_read_limits(asynchronous: bool) -> None:
     assert runtime._backend.read_max_bytes == 7
 
 
+@pytest.mark.parametrize("limit", [-1, -2])
+def test_gvisor_rejects_negative_byte_limits_before_launch(
+    tmp_path, monkeypatch, limit
+):
+    backend = _fake_running_backend(tmp_path)
+    launch = Mock(side_effect=AssertionError("unexpected launch"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(ValueError, match="max_output_bytes"):
+        backend.exec_command("sandbox", ["true"], max_output_bytes=limit)
+    with pytest.raises(ValueError, match="max_bytes"):
+        backend.read_file("sandbox", "/tmp/output", max_bytes=limit)
+    launch.assert_not_called()
+
+
 def _exec_locally(monkeypatch) -> List[subprocess.Popen]:
     """Run each `runsc exec` command on this host; returns their processes."""
     popen = subprocess.Popen
