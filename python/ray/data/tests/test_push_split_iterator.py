@@ -5,6 +5,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
+import numpy as np
 import pytest
 
 import ray
@@ -20,6 +21,7 @@ from ray.data._internal.iterator.push_split_iterator import (
     _PushReceiver,
     streaming_split_push_based,
 )
+from ray.data.tests.util import Counter
 from ray.exceptions import ObjectLostError
 from ray.job_config import JobConfig
 
@@ -137,24 +139,30 @@ class _Consumer(PushSplitReceiverMixin):
         delay_s: float = 0.0,
         max_rows: Optional[int] = None,
         prefetch_batches: int = 4,
+        shuffle_seed: Optional[int] = None,
     ) -> None:
         assert self._thread is None or not self._thread.is_alive()
         self._result = None
 
         def _run():
             try:
+                batches = []
                 rows = 0
-                ids = []
                 for batch in self._it.iter_batches(
-                    batch_size=batch_size, prefetch_batches=prefetch_batches
+                    batch_size=batch_size,
+                    prefetch_batches=prefetch_batches,
+                    local_shuffle_buffer_size=2 * batch_size
+                    if shuffle_seed is not None
+                    else None,
+                    local_shuffle_seed=shuffle_seed,
                 ):
                     rows += len(batch["id"])
-                    ids.extend(batch["id"].tolist())
+                    batches.append(batch["id"].tolist())
                     if delay_s:
                         time.sleep(delay_s)
                     if max_rows is not None and rows >= max_rows:
                         break
-                self._result = {"rows": rows, "ids": ids}
+                self._result = {"rows": rows, "batches": batches}
             except BaseException as e:  # noqa: BLE001 - surfaced via epoch_result
                 self._result = e
 
@@ -218,6 +226,86 @@ def test_push_split_equal_across_epochs(ray_start_regular_shared):
         assert [r["rows"] for r in results] == [500, 500]
 
 
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+def test_tensor_parallel_shards(ray_start_regular_shared, push):
+    # pyrefly: ignore[missing-attribute]  # @ray.remote adds ActorClass.options
+    counter = Counter.options(num_cpus=0).remote()
+
+    def preprocess(row):
+        ray.get(counter.increment.remote())
+        return row
+
+    ds = ray.data.range(32, override_num_blocks=8).map(preprocess)
+    consumers_per_split = np.int64(2)
+    if push:
+        readers = streaming_split_push_based(
+            ds, 2, equal=True, consumers_per_split=consumers_per_split
+        )
+    else:
+        readers = ds.streaming_split(
+            2, equal=True, consumers_per_split=consumers_per_split
+        )
+    consumers = _make_consumers(readers)
+
+    for epoch in (1, 2):
+        # One rank exits early, then rejoins for the next full epoch.
+        options = [{"batch_size": 3, "shuffle_seed": 42} for _ in readers]
+        if epoch == 1:
+            options[0]["max_rows"] = 3
+        a, b, c, d = [r["batches"] for r in _run_epochs(consumers, options)]
+        assert a == (b[:1] if epoch == 1 else b)
+        assert c == d
+        assert sum(map(len, b)) == sum(map(len, c)) == 16
+        assert sorted(i for batch in b + c for i in batch) == list(range(32))
+        assert ray.get(counter.get.remote()) == 32 * epoch
+
+
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("at_barrier", [False, True])
+def test_replicated_owner_shutdown_wakes_readers(
+    ray_start_regular_shared, push, at_barrier
+):
+    # pyrefly: ignore[no-matching-overload]  # Actor concurrency is a supported option.
+    @ray.remote(num_cpus=0, max_concurrency=2)
+    class Reader(PushSplitReceiverMixin):
+        def first(self, shard):
+            self.batches = iter(shard.iter_batches(batch_size=1, prefetch_batches=0))
+            return len(next(self.batches)["id"])
+
+        def drain(self):
+            return sum(len(batch["id"]) for batch in self.batches)
+
+    ds = ray.data.range(1000, override_num_blocks=20)
+    shards = (
+        streaming_split_push_based(ds, 1, consumers_per_split=2)
+        if push
+        else ds.streaming_split(1, consumers_per_split=2)
+    )
+    # Both concrete split iterators expose their coordinator internally.
+    shard: Any = shards[0]
+    coord = shard._coord_actor
+    # pyrefly: ignore[missing-attribute]  # @ray.remote adds ActorClass.remote
+    ranks = [Reader.remote() for _ in shards]
+    first = ranks[0].first.remote(shards[0])
+    if at_barrier:
+
+        def waiting(c):
+            return bool(c._next_consumers) if push else 0 not in c._unarrived_splits
+
+        wait_for_condition(
+            lambda: ray.get(coord.__ray_call__.remote(waiting)), timeout=30
+        )
+    else:
+        assert ray.get([first, ranks[1].first.remote(shards[1])], timeout=30) == [1, 1]
+        ray.kill(ranks[1])
+    ray.get(coord.shutdown_executor.remote(), timeout=15)
+    with pytest.raises(RuntimeError, match="Owner closed"):
+        ray.get(first if at_barrier else ranks[0].drain.remote(), timeout=15)
+    if push and not at_barrier:
+        state: Any = ray.get(coord.debug_state.remote(), timeout=15)
+        assert not any(state["unconsumed_refs"].values())
+
+
 def test_push_split_early_exit_then_full_epoch(ray_start_regular_shared):
     ds = ray.data.range(1000, override_num_blocks=20)
     iterators = streaming_split_push_based(ds, 2, equal=True)
@@ -277,19 +365,20 @@ def test_push_split_flow_control_bounds_buffering(ray_start_regular_shared):
     deadline = time.monotonic() + 120
     while sampled < 5 and time.monotonic() < deadline:
         state: Any = ray.get(coordinator.debug_state.remote())
-        for split in state["rows_pushed"]:
-            outstanding = state["rows_pushed"][split] - state["rows_consumed"][split]
+        pushed_by_split = state.get("rows_pushed", {})
+        for split, pushed in pushed_by_split.items():
+            outstanding = pushed - state["rows_consumed"][split]
             assert outstanding <= target_rows + block_rows, state
             # Refs to sent-but-unconsumed blocks are held (so Ray Data counts
             # them), but never more than the window's worth.
             assert state["unconsumed_refs"][split] <= max_held_blocks, state
             held_refs_seen |= state["unconsumed_refs"][split] > 0
-        if any(pushed > 0 for pushed in state["rows_pushed"].values()):
+        if any(pushed_by_split.values()):
             sampled += 1
         time.sleep(0.5)
     assert sampled == 5, "producer never started pushing"
     assert held_refs_seen, "no refs held for in-flight blocks"
-    _run_epochs(consumers)
+    _wait_for_epoch_results(consumers)
 
 
 def test_push_split_materialize_not_supported(ray_start_regular_shared):
@@ -336,7 +425,9 @@ def test_push_split_checkpointing_records_yielded_row_ids(ray_start_regular_shar
         events, recorded_ids = ray.get(consumer.checkpointer_calls.remote())
         assert events == ["start_epoch", "end_epoch"]
         # Each split records exactly the row IDs it yielded, in order.
-        assert recorded_ids == result["ids"]
+        assert recorded_ids == [
+            row_id for batch in result["batches"] for row_id in batch
+        ]
         all_ids.extend(recorded_ids)
     assert sorted(all_ids) == list(range(1000))
 
@@ -386,13 +477,15 @@ def test_push_split_dead_consumer_does_not_block_other_splits(
 
     def dying_split_parked_with_rows_left() -> bool:
         state: Any = ray.get(coordinator.debug_state.remote())
+        if not state:  # The consumer threads have not joined the epoch yet.
+            return False
         target = state["target_rows"][1]
         in_flight = state["rows_pushed"][1] - state["rows_consumed"][1]
         return 0 < target <= in_flight and state["rows_pushed"][1] < 2000
 
     # Its pusher is parked and its split still has output in the executor, so
     # nothing but the consumer's death can finish the split.
-    wait_for_condition(dying_split_parked_with_rows_left)
+    wait_for_condition(dying_split_parked_with_rows_left, timeout=60)
     ray.kill(dying)
 
     (result,) = _wait_for_epoch_results([healthy], timeout_s=60)
@@ -428,6 +521,27 @@ def test_push_split_lost_block_fails_unsupported_plan(ray_start_regular_shared):
     indirect=True,
     ids=["data_reconstruction_on"],
 )
+def test_replicated_push_loss_fails_all_readers(ray_start_regular_shared):
+    ds = ray.data.range(1000, override_num_blocks=20)
+    # Even a nonzero error budget must not skip a block on only one rank.
+    ds.context.max_errored_blocks = 1
+    readers = streaming_split_push_based(ds, 1, consumers_per_split=2)
+    consumers = [
+        *_make_consumers(readers[:1], lose_first_block=True),
+        *_make_consumers(readers[1:]),
+    ]
+    ray.get([c.start_epoch.remote() for c in consumers])
+    for consumer in consumers:
+        with pytest.raises(ObjectLostError):
+            _wait_for_epoch_results([consumer], timeout_s=60)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
 def test_push_split_equal_reconstructs_lost_block_on_its_split(
     ray_start_regular_shared,
 ):
@@ -444,7 +558,9 @@ def test_push_split_equal_reconstructs_lost_block_on_its_split(
 
     results = _run_epochs(consumers)
     assert [r["rows"] for r in results] == [500, 500]
-    assert sorted(results[0]["ids"] + results[1]["ids"]) == list(range(1000))
+    assert sorted(i for r in results for batch in r["batches"] for i in batch) == list(
+        range(1000)
+    )
 
 
 @pytest.mark.parametrize(

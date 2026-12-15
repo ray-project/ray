@@ -49,17 +49,18 @@ def iter_threaded(
     fn: Callable[[Iterator[T]], Iterator[U]],
     num_workers: int = 1,
     output_buffer_size: int = 1,
+    *,
+    reorder: Optional[Callable[[Iterator[U]], Iterator[U]]] = None,
 ) -> Generator[U, None, None]:
     """Apply ``fn`` to ``base_iterator`` across ``num_workers`` background
     threads, yielding results through a bounded queue.
 
     Workers share ``base_iterator`` under a lock (so it may be a stateful,
     non-thread-safe generator) and run ``fn`` concurrently. With
-    ``num_workers > 1`` the output order is not preserved and must be restored
-    downstream by the consumer.
+    ``num_workers > 1`` the output order is not preserved unless ``reorder`` is set.
 
-    Invariant: the number of output-queue items + items in-flight in workers is
-    bounded by ``output_buffer_size``.
+    Items in flight across workers, the queue, and reordering share the same
+    ``output_buffer_size`` slots.
     Workers reserve an output buffer slot before pulling from ``fn``, ensuring
     they don't run ``fn`` (and hold the result) while waiting for queue space.
 
@@ -73,8 +74,10 @@ def iter_threaded(
         base_iterator: Iterator consumed (under a lock) by the workers.
         fn: Transform applied by each worker to its view of ``base_iterator``.
         num_workers: Number of background worker threads.
-        output_buffer_size: Max number of items held by the output-queue
-            + in-flight in the workers.
+        output_buffer_size: Max number of items in flight before yield.
+        reorder: Optional iterator transform that reorders results without adding
+            or dropping items. It must be able to yield within the available slots.
+            A slot is released when the reordered item is yielded.
     """
     if num_workers < 1:
         raise ValueError("num_workers must be at least 1.")
@@ -120,7 +123,7 @@ def iter_threaded(
                     break
                 item = next(fn_iter)
                 result_queue.put(item)
-                # The consumer pulling from the result_queue will release the slot.
+                # The consumer yielding the result will release the slot.
                 # Resetting here prevents the finally block from double-releasing.
                 slot_acquired = False
         except StopIteration:
@@ -146,14 +149,20 @@ def iter_threaded(
     for t in worker_threads:
         t.start()
 
-    try:
+    def _results() -> Iterator[U]:
         while True:
             item = result_queue.get()
             if item is _SENTINEL:
-                break
+                return
             if isinstance(item, Exception):
                 raise item
-            # Release one slot at yield time so a worker can run `fn` for the next item.
+            yield item
+
+    try:
+        results = _results()
+        if reorder is not None:
+            results = reorder(results)
+        for item in results:
             slots.release()
             yield item
     finally:

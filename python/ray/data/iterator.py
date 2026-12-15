@@ -1,4 +1,5 @@
 import abc
+import copy
 import time
 import warnings
 from typing import (
@@ -19,7 +20,7 @@ from typing import (
 
 import numpy as np
 
-from ray.data._internal.block_batching.iter_batches import BatchIterator
+from ray.data._internal.block_batching.iter_batches import BatchIterator, BatchProgress
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import InputData
@@ -117,6 +118,8 @@ class DataIterator(abc.ABC):
     # Set by `_enable_checkpointing`. Declared at the class level so that
     # every subclass has it.
     _checkpointer: Optional["DataIteratorCheckpointer"] = None
+    # Replicas must yield batches in shard order even when formatting is parallel.
+    _is_replicated: bool = False
 
     @abc.abstractmethod
     def _to_ref_bundle_iterator(
@@ -276,9 +279,14 @@ class DataIterator(abc.ABC):
 
         return BatchIterator(
             ref_bundles_iter,
+            prefetch_ready_batches=self._is_replicated,
             prefetch_bytes_callback=prefetch_bytes_callback,
             **kwargs,
         )
+
+    def _to_batch_ref_bundle_iterator(self, progress: Optional[BatchProgress]):
+        """Return blocks for batching; subclasses can omit empty deliveries."""
+        return self._to_ref_bundle_iterator()
 
     def _create_batch_source(self, **batch_iterator_kwargs) -> _BatchSource:
         """Start a pass over this iterator's data and wrap it in a
@@ -288,7 +296,9 @@ class DataIterator(abc.ABC):
         Iterators whose data doesn't arrive as RefBundles override this
         instead.
         """
-        ref_bundles_iterator, stats, executor = self._to_ref_bundle_iterator()
+        ref_bundles_iterator, stats, executor = self._to_batch_ref_bundle_iterator(
+            batch_iterator_kwargs.get("progress")
+        )
 
         dataset_tags = self._get_dataset_tag()
 
@@ -346,7 +356,9 @@ class DataIterator(abc.ABC):
                 shuffle_buffer_min_size=local_shuffle_buffer_size,
                 shuffle_seed=local_shuffle_seed,
                 prefetch_batches=prefetch_batches,
-                preserve_order=self.get_context().execution_options.preserve_order,
+                progress=BatchProgress() if self._is_replicated else None,
+                preserve_order=self._is_replicated
+                or self.get_context().execution_options.preserve_order,
             )
 
             if stats:
@@ -1372,7 +1384,8 @@ class DataIterator(abc.ABC):
             InputData(input_data=ref_bundles),
             context,
         )
-        return MaterializedDataset(logical_plan, context, stats)
+        # Reads of this dataset can overlap the source iterator's next epoch.
+        return MaterializedDataset(logical_plan, context, copy.copy(stats))
 
 
 # Backwards compatibility alias.

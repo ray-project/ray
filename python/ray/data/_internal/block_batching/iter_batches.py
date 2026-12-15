@@ -1,6 +1,7 @@
 import collections
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import ray
@@ -56,6 +57,17 @@ def _merged_duration(
         else:
             merged.append((lo, hi))
     return sum(hi - lo for lo, hi in merged)
+
+
+@dataclass
+class BatchProgress:
+    """Rows handed to the application in this epoch, excluding prefetched batches.
+
+    Only the consumer thread writes this counter. A prefetch thread may observe
+    an earlier value, but can never report rows from a different epoch.
+    """
+
+    rows_yielded: int = 0
 
 
 class BatchIterator:
@@ -131,6 +143,9 @@ class BatchIterator:
             This only takes effect in the case that the format/collate threadpool
             has more than one thread and the output batches have non-deterministic
             order.
+        prefetch_ready_batches: Buffer formatted batches asynchronously so a
+            replicated reader can reach its collective as soon as a batch is ready.
+        progress: Per-epoch progress shared with a replicated split reader.
     """
 
     UPDATE_METRICS_INTERVAL_S: float = 5.0
@@ -152,7 +167,10 @@ class BatchIterator:
         prefetch_batches: int = 1,
         prefetch_bytes_callback: Optional[Callable[[int], None]] = None,
         preserve_order: bool = False,
+        prefetch_ready_batches: bool = False,
+        progress: Optional[BatchProgress] = None,
     ):
+        self._progress = progress
         self._ref_bundles = ref_bundles
         self._stats = stats
         self._dataset_tags = dataset_tags
@@ -164,13 +182,18 @@ class BatchIterator:
         self._shuffle_buffer_min_size = shuffle_buffer_min_size
         self._shuffle_seed = shuffle_seed
         self._ensure_copy = ensure_copy
-        self._prefetch_batches = prefetch_batches
+        self._ref_prefetch_batches = 0 if prefetch_ready_batches else prefetch_batches
+        self._format_buffer_size = (
+            prefetch_batches
+            if prefetch_ready_batches
+            else min(DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, prefetch_batches)
+        )
         self._prefetch_bytes_callback = prefetch_bytes_callback
         self._preserve_order = preserve_order
 
         self._prefetcher: BlockPrefetcher
-        if prefetch_batches <= 0:
-            # Nothing is prefetched, so don't start a prefetcher thread.
+        if self._ref_prefetch_batches <= 0:
+            # No block references to prefetch.
             self._prefetcher = DisabledBlockPrefetcher()
         elif (
             DataContext.get_current().actor_prefetcher_enabled
@@ -192,7 +215,7 @@ class BatchIterator:
         return prefetch_batches_locally(
             ref_bundles=ref_bundles,
             prefetcher=self._prefetcher,
-            num_batches_to_prefetch=self._prefetch_batches,
+            num_batches_to_prefetch=self._ref_prefetch_batches,
             batch_size=self._batch_size,
             stats=self._stats,
         )
@@ -214,17 +237,23 @@ class BatchIterator:
         )
 
     def _format_batches(self, batches: Iterator[Batch]) -> Iterator[Batch]:
-        num_threadpool_workers = min(
-            DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, self._prefetch_batches
-        )
+        """Format and, when requested, reorder batches within the prefetch window."""
         return _format_in_threadpool(
             batch_iter=batches,
             stats=self._stats,
             batch_format=self._batch_format,
             collate_fn=self._collate_fn,
-            num_threadpool_workers=num_threadpool_workers,
+            buffer_size=self._format_buffer_size,
             ensure_copy=self._ensure_copy,
+            reorder=self._restore_original_batch_order
+            if self._preserve_order
+            else None,
         )
+
+    def _restore_original_batch_order(
+        self, batches: Iterator[Batch]
+    ) -> Iterator[Batch]:
+        return restore_original_order(batches)
 
     def _finalize_batches(
         self,
@@ -233,11 +262,6 @@ class BatchIterator:
         return finalize_batches(
             batch_iter, finalize_fn=self._finalize_fn, stats=self._stats
         )
-
-    def _restore_original_batch_order(
-        self, batches: Iterator[Batch]
-    ) -> Iterator[Batch]:
-        return restore_original_order(batches)
 
     def _pipeline(self, ref_bundles: Iterator[RefBundle]) -> Iterator[FinalizedBatch]:
         # Step 1: Prefetch logical batches locally.
@@ -249,16 +273,8 @@ class BatchIterator:
         # Step 3: Batch and shuffle the resolved blocks.
         batch_iter = self._blocks_to_batches(block_iter)
 
-        # Step 4: Format and collate the batches in a threadpool.
+        # Steps 4 and 5: Format, collate, and optionally reorder CPU batches.
         batch_iter = self._format_batches(batch_iter)
-
-        # Step 5 (optional): Restore the original order of the batches
-        # if preserve_order is True, in the case that the format/collate threadpool
-        # shuffles around the batches non-deterministically.
-        # NOTE: This should happen before finalize_fn so the reorder buffer
-        # holds CPU batches rather than finalize_fn outputs (e.g., GPU tensors).
-        if self._preserve_order:
-            batch_iter = self._restore_original_batch_order(batch_iter)
 
         # Step 6: Finalize the batches (e.g., move to GPU).
         batch_iter = self._finalize_batches(batch_iter)
@@ -287,6 +303,8 @@ class BatchIterator:
                     blocked_end_s = time.perf_counter()
                 self._attribute_blocked_time(batch, blocked_start_s, blocked_end_s)
                 with self.yield_batch_context(batch):
+                    if self._progress is not None:
+                        self._progress.rows_yielded += batch.metadata.num_rows
                     yield batch.data
         finally:
             # A consumer that stops early (``break``, ``close()``, or dropping
@@ -410,8 +428,9 @@ def _format_in_threadpool(
     stats: DatasetStats,
     batch_format: Optional[str],
     collate_fn: Optional[Callable[[DataBatch], Any]],
-    num_threadpool_workers: int,
+    buffer_size: int,
     ensure_copy: bool = False,
+    reorder: Optional[Callable[[Iterator[Batch]], Iterator[Batch]]] = None,
 ) -> Iterator[Batch]:
     """Executes the batching, formatting, and collation logic in a threadpool.
 
@@ -425,9 +444,10 @@ def _format_in_threadpool(
             ``pyarrow.Table``, or None to use entire blocks
             as batches.
         collate_fn: A function to apply to each data batch before returning it.
-        num_threadpool_workers: The number of threads to use in the threadpool.
+        buffer_size: Maximum number of batches in flight, including reordering.
         ensure_copy: Whether batches are always copied from the underlying base
             blocks (not zero-copy views).
+        reorder: Optional transform to apply before releasing formatting capacity.
 
     Returns:
         An iterator over batches with formatting and collation applied.
@@ -449,17 +469,19 @@ def _format_in_threadpool(
 
         return formatted_batch_iter
 
-    if num_threadpool_workers > 0:
-        # Output order is non-deterministic across workers and is restored
-        # downstream by `restore_original_order`.
+    num_workers = min(DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, buffer_size)
+    if num_workers > 0:
         collated_iter = iter_threaded(
             base_iterator=batch_iter,
             fn=threadpool_computations_format_collate,
-            num_workers=num_threadpool_workers,
-            output_buffer_size=num_threadpool_workers,
+            num_workers=num_workers,
+            output_buffer_size=buffer_size,
+            reorder=reorder,
         )
     else:
         collated_iter = threadpool_computations_format_collate(batch_iter)
+        if reorder is not None:
+            collated_iter = reorder(collated_iter)
 
     return collated_iter
 

@@ -272,6 +272,18 @@ if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
 
 
+def test_replicas_submit_the_same_block_independently():
+    tasks = ExternalConsumerTasks()
+    ref = _ref("shared")
+    tasks.track_output_awaiting_submission(_bundle([ref]), 0)
+    tasks.track_output_awaiting_submission(_bundle([ref]), 1)
+    tasks.report_completion(tasks.report_submission(ref, None, output_split_idx=0))
+    tasks.update_lineage(None)
+    assert tasks.has_unresolved()
+    tasks.finish_split(1)
+    assert not tasks.has_unresolved()
+
+
 def test_finished_split_releases_outputs_it_never_submitted():
     """A split that stops early can take an output and never submit a task for
     it. Finishing the split stops that output from holding the executor, without
@@ -286,7 +298,7 @@ def test_finished_split_releases_outputs_it_never_submitted():
 
     external_tasks.update_lineage(None)
     external_tasks.report_completion(
-        external_tasks.report_submission(running_ref, None)
+        external_tasks.report_submission(running_ref, None, output_split_idx=1)
     )
     external_tasks.update_lineage(None)
     assert not external_tasks.has_unresolved()

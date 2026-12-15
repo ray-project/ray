@@ -25,6 +25,7 @@ from typing import (
     NamedTuple,
     Optional,
     Set,
+    Tuple,
 )
 
 from ray.data._internal.execution.interfaces import RefBundle
@@ -100,9 +101,8 @@ class ExternalConsumerTasks:
     def __init__(self):
         self._lock = threading.Lock()
         self._next_handle = itertools.count()
-        # Blocks the executor handed out that no external task was submitted
-        # for yet, mapped to the output split that took them.
-        self._outputs_awaiting_submission: Dict[ObjectRef, Optional[int]] = {}
+        # Each replica submits its own delivery of the same block reference.
+        self._outputs_awaiting_submission: Set[Tuple[ObjectRef, Optional[int]]] = set()
         # Events the executor hasn't applied yet, in the order they were
         # reported. A task's submission is always reported before its outcome.
         self._events: List[_ExternalTaskEvent] = []
@@ -139,7 +139,7 @@ class ExternalConsumerTasks:
             if output_split_idx in self._finished_splits:
                 return
             for entry in bundle.blocks:
-                self._outputs_awaiting_submission[entry.ref] = output_split_idx
+                self._outputs_awaiting_submission.add((entry.ref, output_split_idx))
 
     def report_submission(
         self,
@@ -165,7 +165,7 @@ class ExternalConsumerTasks:
         with self._lock:
             # Already dropped if its split finished while the task was being
             # submitted.
-            self._outputs_awaiting_submission.pop(block_ref, None)
+            self._outputs_awaiting_submission.discard((block_ref, output_split_idx))
             handle = next(self._next_handle)
             self._events.append(
                 _ExternalTaskEvent(
@@ -219,9 +219,9 @@ class ExternalConsumerTasks:
             # Its consumer stopped, so the outputs it took but never submitted a
             # task for won't be consumed.
             self._outputs_awaiting_submission = {
-                block_ref: split_idx
-                for block_ref, split_idx in self._outputs_awaiting_submission.items()
-                if split_idx != output_split_idx
+                delivery
+                for delivery in self._outputs_awaiting_submission
+                if delivery[1] != output_split_idx
             }
 
     def finished_splits(self) -> Set[int]:

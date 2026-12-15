@@ -150,9 +150,7 @@ class DataConfig:
 
             if name in datasets_to_split:
                 for i, split in enumerate(
-                    ds.streaming_split(
-                        world_size, equal=True, locality_hints=locality_hints
-                    )
+                    self._streaming_split(ds, world_size, locality_hints)
                 ):
                     output[i][name] = split
             else:
@@ -160,6 +158,15 @@ class DataConfig:
                     output[i][name] = ds.iterator()
 
         return output
+
+    def _streaming_split(
+        self,
+        ds: "Dataset",
+        world_size: int,
+        locality_hints: Optional[List["NodeIdStr"]],
+    ) -> List["DataIterator"]:
+        """Assign one iterator to each Train worker."""
+        return ds.streaming_split(world_size, equal=True, locality_hints=locality_hints)
 
     @staticmethod
     def default_ingest_options() -> "ExecutionOptions":
