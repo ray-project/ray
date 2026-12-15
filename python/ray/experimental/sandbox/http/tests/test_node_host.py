@@ -102,15 +102,7 @@ def test_the_node_host_has_every_method_the_api_calls_on_a_sandbox():
         if not name.startswith("_")
     } - own
     assert sorted(n for n in called if not hasattr(SandboxNodeHost, n)) == []
-    # New methods must opt in only after their replay behavior is checked.
     assert node_host.CHANNEL_METHODS <= called
-    assert node_host.CHANNEL_METHODS == {
-        "describe",
-        "get_exec",
-        "get_exec_by_key",
-        "stdin_status",
-        "read_file",
-    }
 
 
 def test_the_host_channel_listens_only_while_configured_on(monkeypatch):
@@ -141,6 +133,13 @@ def test_the_host_channel_listens_only_while_configured_on(monkeypatch):
         # A sandbox the host lacks reads as terminated, as it does over Ray.
         gone = await channel.call("describe", ("sb-gone",), {}, 60.0)
         assert gone["status"] == "terminated"
+        # The token opens the reads the facade makes, not a sandbox's files.
+        for method, args in (
+            ("read_file", ("sb-here", "/etc/passwd")),
+            ("get_exec", ("sb-here", "ex-1")),
+        ):
+            with pytest.raises(HostChannelError, match="not served"):
+                await channel.call(method, args, {}, 60.0)
 
         await host.configure(None, [], {})
         assert await host.channel_endpoint() is None

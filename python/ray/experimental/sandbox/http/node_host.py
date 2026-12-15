@@ -64,11 +64,9 @@ _WARM_RETRY_SECONDS = 30.0
 # refill boots one sandbox at a time: right after a burst drained the pool,
 # full-speed refills cost the new sandboxes' execs ~30 % of their throughput.
 _BUSY_EXECS_PER_SECOND = 50
-# Include only reads that are safe to repeat after a lost response.
-# A command key can be evicted, so even keyed commands stay on Ray.
-CHANNEL_METHODS = frozenset(
-    {"describe", "get_exec", "get_exec_by_key", "stdin_status", "read_file"}
-)
+# The reads the gRPC facade makes, which are safe to repeat after a lost
+# response. A command key can be evicted, so even keyed commands stay on Ray.
+CHANNEL_METHODS = frozenset({"describe", "get_exec_by_key", "stdin_status"})
 
 
 def warm_key(spec: SandboxSpec) -> Optional[tuple]:
