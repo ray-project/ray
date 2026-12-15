@@ -14,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given, strategies as st
 from pyiceberg import (
     catalog as pyi_catalog,
     expressions as pyi_expr,
@@ -3469,6 +3470,44 @@ def _walk(op):
         yield from _walk(child)
 
 
+_DATA_FILES = 4
+_ROWS_PER_DATA_FILE = 40
+
+
+@pytest.fixture(scope="module")
+def numbered_data_files(tmp_path_factory):
+    """Four data files whose rows hold their file's number and their position.
+
+    Yields ``(table, tasks)``, the tasks ordered by file number.
+    """
+    warehouse = tmp_path_factory.mktemp("numbered_data_files")
+    catalog = SqlCatalog(
+        "numbered_data_files",
+        uri=f"sqlite:///{warehouse}/catalog.db",
+        warehouse=f"file://{warehouse}",
+    )
+    catalog.create_namespace("ns")
+    table = catalog.create_table(
+        "ns.rows", schema=pa.schema([("file", pa.int64()), ("x", pa.int64())])
+    )
+    for number in range(_DATA_FILES):
+        table.append(
+            pa.table(
+                {
+                    "file": pa.array([number] * _ROWS_PER_DATA_FILE, pa.int64()),
+                    "x": pa.array(range(_ROWS_PER_DATA_FILE), pa.int64()),
+                }
+            )
+        )
+    tasks = sorted(
+        table.scan().plan_files(),
+        key=lambda task: pq.read_table(
+            task.file.file_path.removeprefix("file://"), columns=["file"]
+        )["file"][0].as_py(),
+    )
+    yield table, tasks
+
+
 class TestIcebergDatasourceV2:
     """Tests for the V2-only machinery, which has no V1 counterpart.
 
@@ -4681,6 +4720,108 @@ class TestIcebergDatasourceV2:
         assert second_listed.delete_files == frozenset()
         assert second_listed.deleted_rows is None
         assert second_listed.deletion_vectors == ()
+
+    @given(
+        deletes=st.lists(
+            st.dictionaries(
+                keys=st.integers(0, _DATA_FILES - 1),
+                values=st.lists(st.integers(0, _ROWS_PER_DATA_FILE - 1), max_size=10),
+                min_size=1,
+            ).filter(lambda named: any(named.values())),
+            min_size=1,
+            max_size=3,
+        ),
+        budget_rows=st.integers(0, 3 * _DATA_FILES * 10),
+    )
+    def test_shared_deletes_drop_the_rows_they_name(
+        self, numbered_data_files, deletes, budget_rows
+    ):
+        """Each delete file is decoded once, and the read drops exactly the rows
+        the delete files name, whether the listing or the read task decodes them.
+
+        Each dict in ``deletes`` is one position delete file: data file number
+        to the positions it names there. It is attached to every data file it
+        has a key for, even one it names no position in, as a planner may.
+        ``budget_rows`` sets the listing's budget, so the listing decodes some
+        shared delete files and leaves the rest to the read task.
+        """
+        import collections
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_delete_files,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        table, tasks = numbered_data_files
+        decoded = []
+        decode = iceberg_delete_files.decode_delete_file
+
+        def recording_decode(**kwargs):
+            decoded.append(kwargs["delete_file"].file_path)
+            return decode(**kwargs)
+
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            iceberg_delete_files, "decode_delete_file", recording_decode
+        ), mock.patch.object(
+            iceberg_delete_files,
+            "_MAX_LISTING_DECODE_BYTES",
+            budget_rows * iceberg_delete_files.BYTES_PER_POSITION,
+        ):
+            delete_files = [
+                self._position_delete_file(
+                    path=Path(directory) / f"{i}.parquet",
+                    rows=[
+                        (tasks[number].file.file_path, position)
+                        for number, positions in named.items()
+                        for position in positions
+                    ],
+                )
+                for i, named in enumerate(deletes)
+            ]
+            scan_tasks = [
+                FileScanTask(
+                    task.file,
+                    delete_files={
+                        delete_file
+                        for delete_file, named in zip(delete_files, deletes)
+                        if number in named
+                    },
+                )
+                for number, task in enumerate(tasks)
+            ]
+            listed = iceberg_delete_files.decode_listed_deletes(
+                io=table.io, tasks=scan_tasks
+            )
+            manifest = manifest_from_scan_tasks(tasks=scan_tasks, listed_deletes=listed)
+            result = pa.concat_tables(reader.read(manifest))
+
+        assert collections.Counter(decoded) == {d.file_path: 1 for d in delete_files}
+        named_rows = {
+            (number, position)
+            for named in deletes
+            for number, positions in named.items()
+            for position in positions
+        }
+        assert sorted(zip(result["file"].to_pylist(), result["x"].to_pylist())) == [
+            (number, x)
+            for number in range(_DATA_FILES)
+            for x in range(_ROWS_PER_DATA_FILE)
+            if (number, x) not in named_rows
+        ]
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
