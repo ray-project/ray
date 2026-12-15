@@ -62,6 +62,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware import (
     token_channel,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
+    get_kv_router_application_name,
     is_kv_aware,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
@@ -648,7 +649,13 @@ class VLLMEngine(LLMEngine):
         # resolving it per request would block the engine's event loop.
         engine_cls = AsyncLLM
         if is_kv_aware(self.llm_config):
-            engine_cls = enable_token_tracking(AsyncLLM)
+            engine_cls = enable_token_tracking(
+                AsyncLLM,
+                model_id=self.llm_config.model_id,
+                kv_router_application_name=get_kv_router_application_name(
+                    self.llm_config.deployment_config.get("request_router_config")
+                ),
+            )
         engine_client = engine_cls(
             vllm_config=vllm_engine_config,
             executor_class=executor_class,
