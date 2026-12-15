@@ -226,6 +226,25 @@ def _can_fit_any_request(
     return False
 
 
+# Keep equal-valued but distinct request objects separate for placement.
+_RequestRun = Tuple[ResourceRequest, bytes, int]
+
+
+def _request_runs(
+    requests: List[ResourceRequest], shape_keys: Optional[Dict[int, bytes]]
+) -> List[_RequestRun]:
+    runs = []
+    start = 0
+    while start < len(requests):
+        request = requests[start]
+        end = start + 1
+        while end < len(requests) and requests[end] is request:
+            end += 1
+        runs.append((request, _shape_key(request, shape_keys), end - start))
+        start = end
+    return runs
+
+
 class NodeStateCache:
     """Caches the scheduling states of nodes to avoid redundant try_schedule calls
     for identical nodes.
@@ -299,7 +318,7 @@ class SchedulingNode:
         .... do something with the score ....
 
     NOTE:
-        One could also extend the scheduling behavior by overriding `try_schedule`
+        One could also extend the scheduling behavior by overriding `_try_schedule_runs`
     """
 
     # Node type name.
@@ -641,8 +660,26 @@ class SchedulingNode:
                   selector was scheduled in this call.
         """
 
-        pending = [(r, _shape_key(r, shape_keys)) for r in requests]
-        sample_by_key = {sk: r for r, sk in pending}
+        remaining, score, constrained = self._try_schedule_runs(
+            _request_runs(requests, shape_keys),
+            resource_request_source,
+            active_selectors,
+            precomputed_matches,
+        )
+        return (
+            [r for r, _, count in remaining for _ in range(count)],
+            score,
+            constrained,
+        )
+
+    def _try_schedule_runs(
+        self,
+        pending: List[_RequestRun],
+        resource_request_source: ResourceRequestSource,
+        active_selectors: Optional[Dict[bytes, int]],
+        precomputed_matches: Optional[Dict[bytes, Tuple[int, bool]]],
+    ) -> Tuple[List[_RequestRun], UtilizationScore, bool]:
+        sample_by_key = {sk: r for r, sk, _ in pending}
         available_resources = self.get_available_resources(resource_request_source)
         initial_num_labels = len(self.labels)
         scheduled_constrained = False
@@ -664,7 +701,7 @@ class SchedulingNode:
                 precomputed_matches if len(self.labels) == initial_num_labels else None
             )
             out: Dict[bytes, Optional[int]] = {}
-            for r, sk in pending:
+            for r, sk, _ in pending:
                 if sk not in out:
                     ms = (
                         precomputed.get(sk)
@@ -683,18 +720,26 @@ class SchedulingNode:
             eligible = {sk for sk, r_role in roles.items() if r_role == target_role}
             num_labels = len(self.labels)
             kept = []
-            for idx, (r, sk) in enumerate(pending):
+            for idx, (r, sk, count) in enumerate(pending):
                 if sk in eligible:
                     if self._try_schedule_one(
                         r, resource_request_source, available_resources
                     ):
                         scheduled_constrained |= target_role == _CONSTRAINED
+                        count -= 1
                         if len(self.labels) > num_labels:
+                            if count:
+                                kept.append((r, sk, count))
                             pending = kept + pending[idx + 1 :]
                             return True
-                        continue
+                        if count:
+                            count -= self._schedule_more_copies(
+                                r, count, resource_request_source, available_resources
+                            )
+                        if not count:
+                            continue
                     eligible.remove(sk)
-                kept.append((r, sk))
+                kept.append((r, sk, count))
             pending = kept
             return False
 
@@ -711,12 +756,31 @@ class SchedulingNode:
             if not place(_UNCONSTRAINED):
                 break
 
-        unschedulable_requests = [r for r, _ in pending]
         return (
-            unschedulable_requests,
+            pending,
             self._compute_score(resource_request_source),
             scheduled_constrained,
         )
+
+    def _schedule_more_copies(
+        self,
+        request: ResourceRequest,
+        count: int,
+        source: ResourceRequestSource,
+        available: Dict[str, float],
+    ) -> int:
+        """Place identical copies after one succeeded without changing any labels."""
+        resources = dict(request.resources_bundle)
+        if any(resources.values()):
+            placed = 0
+            while placed < count and _fits(available, resources):
+                _inplace_subtract(available, resources)
+                placed += 1
+        else:
+            # Subtracting zero leaves capacity unchanged, so all copies fit.
+            placed = count
+        self.get_sched_requests(source).extend([request] * placed)
+        return placed
 
     def _compute_score(
         self,
@@ -2289,12 +2353,12 @@ class ResourceDemandScheduler(IResourceScheduler):
             nodes: Remaining nodes after the best node is removed.
         """
 
-        keys = [_shape_key(r, shape_keys) for r in requests]
-        runs = _coalesce_runs((k, 1) for k in keys)
+        request_runs = _request_runs(requests, shape_keys)
+        runs = _coalesce_runs((k, count) for _, k, count in request_runs)
         runs_by_key: Dict[bytes, List[Tuple[int, int]]] = defaultdict(list)
         for pos, (k, c) in enumerate(runs):
             runs_by_key[k].append((pos, c))
-        requests_by_key = dict(zip(keys, requests))
+        requests_by_key = {k: r for r, k, _ in request_runs}
         results: List[_ScheduleResult] = []
 
         node_cache = NodeStateCache(resource_request_source)
@@ -2376,9 +2440,9 @@ class ResourceDemandScheduler(IResourceScheduler):
                     continue
 
             node_requests = (
-                [r for r, k in zip(requests, keys) if k in result.matched]
+                [run for run in request_runs if run[1] in result.matched]
                 if use_attempt_cache
-                else requests
+                else request_runs
             )
             if not node_requests:
                 if use_attempt_cache:
@@ -2389,10 +2453,9 @@ class ResourceDemandScheduler(IResourceScheduler):
 
             node_copy = copy.deepcopy(node)
             num_sched = len(node_copy.get_sched_requests(resource_request_source))
-            _, score, scheduled_constrained = node_copy.try_schedule(
+            _, score, scheduled_constrained = node_copy._try_schedule_runs(
                 node_requests,
                 resource_request_source,
-                shape_keys,
                 active_selectors,
                 result.matched,
             )
@@ -2449,11 +2512,10 @@ class ResourceDemandScheduler(IResourceScheduler):
             _shape_key(r, shape_keys) for r in best_result.scheduled_requests
         )
         infeasible = []
-        for r, k in zip(requests, keys):
-            if to_drop[k] > 0:
-                to_drop[k] -= 1
-            else:
-                infeasible.append(r)
+        for r, k, count in request_runs:
+            dropped = min(count, to_drop[k])
+            to_drop[k] -= dropped
+            infeasible.extend([r] * (count - dropped))
         assert not +to_drop, "cached attempt scheduled requests that are gone"
 
         if logger.isEnabledFor(logging.DEBUG):
