@@ -1609,13 +1609,21 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         assert sb._used_handles.cap == big_cap
         assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
 
-        # Setting a smaller explicit cap must NOT evict already-tracked live
-        # sandboxes belonging to another backend in the same process.
-        sb._meta.clear()
+        # A second explicit backend with a smaller map_cap must NOT shrink the
+        # process-wide cap below an earlier backend's explicit map_cap (neither
+        # before nor after sandboxes are created).
+        small_settings = sb.SubstrateSettings(map_cap=2, client_factory=cf)
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == big_cap
+        assert sb._used_handles.cap == big_cap
+        assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
+
+        # Reset process state to test first-explicit shrink, non-eviction of
+        # already-tracked entries, and subsequent explicit expansion.
+        sb._init_process_state()
         sb._meta["a"] = {"x": 1}
         sb._meta["b"] = {"x": 2}
         sb._meta["c"] = {"x": 3}
-        small_settings = sb.SubstrateSettings(map_cap=2, client_factory=cf)
         sb.SubstrateSandboxBackend(settings=small_settings)
         assert sb._meta.cap == 3  # clamped to len(_meta), no eviction
         assert len(sb._meta) == 3
@@ -1624,9 +1632,42 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         # _retired never shrinks below _RETIRED_CAP.
         assert sb._retired.cap == sb._RETIRED_CAP
 
+        # Subsequent explicit backend with a larger cap expands the shared cap.
+        sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=100, client_factory=cf)
+        )
+        assert sb._meta.cap == 100
+        assert sb._used_handles.cap == 100
+        # And another smaller explicit backend afterward does not shrink it back.
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 100
+        assert sb._used_handles.cap == 100
+
+        # End-to-end multi-backend check: Backend A (map_cap=100) creates 4
+        # live sandboxes, Backend B (map_cap=2) is instantiated, and Backend A's
+        # 5th sandbox must NOT evict Backend A's oldest sandbox.
+        sb._init_process_state()
+        be_a = sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=100, client_factory=cf)
+        )
+        rt_a = SandboxRuntime(backend=be_a)
+        created = [
+            rt_a.create(
+                image=IMAGE, env={"OWNER": f"a{i}"}, workdir=f"/tmp/w_a{i}"
+            )
+            for i in range(4)
+        ]
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 100
+        created.append(rt_a.create(image=IMAGE, env={"OWNER": "a4"}))
+        assert be_a.get_config(created[0]).env == {"OWNER": "a0"}
+        assert be_a.get_config(created[0]).workdir == "/tmp/w_a0"
+        for sid in created:
+            rt_a.delete(sid)
+
         # Creating a default backend (map_cap=None) must NOT undo an earlier
         # explicit small cap.
-        sb._meta.clear()
+        sb._init_process_state()
         sb.SubstrateSandboxBackend(settings=small_settings)
         assert sb._meta.cap == 2
         sb.SubstrateSandboxBackend(settings=sb.SubstrateSettings(client_factory=cf))

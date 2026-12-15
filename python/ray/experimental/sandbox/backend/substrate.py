@@ -1035,10 +1035,16 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         if self.settings._explicit_map_cap:
             global _map_cap_explicit
             with _lock:
+                first_explicit = not _map_cap_explicit
                 _map_cap_explicit = True
-            _meta.set_cap(self.settings.map_cap)
-            _used_handles.set_cap(self.settings.map_cap)
-            _retired.set_cap(max(_RETIRED_CAP, self.settings.map_cap))
+                if first_explicit:
+                    _meta.set_cap(self.settings.map_cap)
+                    _used_handles.set_cap(self.settings.map_cap)
+                    _retired.set_cap(max(_RETIRED_CAP, self.settings.map_cap))
+                else:
+                    _meta.expand_cap(self.settings.map_cap)
+                    _used_handles.expand_cap(self.settings.map_cap)
+                    _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)
