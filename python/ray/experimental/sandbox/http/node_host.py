@@ -19,7 +19,6 @@ layers a proxy with the ``SandboxHost`` method surface, so they don't change.
 
 import asyncio
 import logging
-import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Coroutine, Dict, Optional, Set
 
@@ -41,9 +40,7 @@ _SLAB_IDLE_SECONDS = 60.0
 # full. Room on its own node places it at once; a slab still pending after
 # this would only wait for a node to free up or join (and show the
 # autoscaler demand nobody has), so it is released instead.
-# The core worker accepts whole seconds. A fractional value below one
-# becomes a zero-length poll, even on an idle cluster.
-_SLAB_PLACEMENT_SECONDS = 1
+_SLAB_PLACEMENT_SECONDS = 1.0
 # After a failed growth the host answers "full" at once for this long (or
 # until a sandbox leaves), so a burst on a full cluster doesn't wait out a
 # placement per admit.
@@ -267,7 +264,7 @@ class SandboxNodeHost:
         )
         keep = False
         try:
-            if await asyncio.to_thread(group.wait, math.ceil(timeout)):
+            if await asyncio.to_thread(group.wait, timeout):
                 table = await asyncio.to_thread(placement_group_table, group)
                 keep = table["bundles_to_node_id"].get(0) == node_id
             return group if keep else None
@@ -412,8 +409,38 @@ class SandboxNodeHost:
 
     async def _grow_one(self, shape: Dict[str, float]) -> Optional[_Slab]:
         """Reserve a slab on this node before accounting it as usable."""
-        group = await self._reserve_here(shape, _SLAB_PLACEMENT_SECONDS)
+        group = await self._reserve_slab(shape)
         return self._add_slab(group, shape) if group is not None else None
+
+    async def _reserve_slab(self, shape: Dict[str, float]) -> Any:
+        """A placed group of ``shape`` on this node, or None.
+
+        This node is only the group's soft target: Ray puts a group that
+        doesn't fit here on another node, or leaves it pending. Either is
+        removed.
+        """
+        from ray.util.placement_group import placement_group, placement_group_table
+
+        node_id = self._local_node()
+        group = await asyncio.to_thread(
+            placement_group,
+            [shape],
+            strategy="STRICT_PACK",
+            _soft_target_node_id=node_id,
+        )
+        keep = False
+        try:
+            # Resolved by the core worker when the GCS reports the group
+            # placed, so no thread waits with it.
+            await asyncio.wait_for(group.ready(), _SLAB_PLACEMENT_SECONDS)
+            table = await asyncio.to_thread(placement_group_table, group)
+            keep = table["bundles_to_node_id"].get(0) == node_id
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if not keep:
+                await self._remove_group(group, "a misplaced or timed-out slab")
+        return group if keep else None
 
     def _add_slab(self, reservation: Any, shape: Dict[str, float]) -> _Slab:
         slab = _Slab(reservation, shape)

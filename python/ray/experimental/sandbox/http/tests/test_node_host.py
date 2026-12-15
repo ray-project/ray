@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import inspect
 import sys
 from types import SimpleNamespace
@@ -245,12 +246,12 @@ def test_admit_waits_for_a_placed_slab_and_releases_a_late_share(monkeypatch):
         pending = asyncio.Event()
         release = asyncio.Event()
 
-        async def reserve(shape, timeout):
+        async def reserve(shape):
             pending.set()
             await release.wait()
             return "pg"
 
-        monkeypatch.setattr(host, "_reserve_here", reserve)
+        monkeypatch.setattr(host, "_reserve_slab", reserve)
         task = asyncio.create_task(host.admit("sb", "token", {"CPU": 0.5}))
         await asyncio.wait_for(pending.wait(), timeout=2)
         assert not task.done() and not host._sandboxes
@@ -274,19 +275,72 @@ def test_busy_cluster_never_admits_without_a_reservation():
         host._node_total = {"CPU": 8}
         attempts = []
 
-        async def unavailable(shape, timeout):
-            attempts.append(timeout)
+        async def unavailable(shape):
+            attempts.append(shape)
             return None
 
-        host._reserve_here = unavailable
+        host._reserve_slab = unavailable
         for i in range(3):
             result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5})
             assert result["error_code"] == "full"
         assert not host._sandboxes and not host._tickets and not host._slabs
-        assert attempts == [node_host._SLAB_PLACEMENT_SECONDS]
-        assert int(attempts[0]) > 0  # CoreWorker accepts whole seconds.
+        assert attempts == [{"CPU": 0.5}]
 
     asyncio.run(scenario())
+
+
+class _Group:
+    """A placement group handle whose placement the test decides."""
+
+    def __init__(self, node):
+        self.node = node
+
+    def ready(self):
+        placed = asyncio.get_running_loop().create_future()
+        if self.node is not None:
+            placed.set_result(self)
+        return placed
+
+
+@pytest.mark.parametrize(
+    "placed_on, kept", [("node", True), ("another", False), (None, False)]
+)
+def test_a_slab_ray_places_elsewhere_or_not_in_time_is_removed(
+    monkeypatch, placed_on, kept
+):
+    """The host's node is only a slab's preferred one. A group Ray put on
+    another node, or didn't place in time, is removed, not shared out."""
+    # ``ray.util.placement_group`` itself names the function.
+    pg_module = importlib.import_module("ray.util.placement_group")
+    monkeypatch.setattr(node_host, "_SLAB_PLACEMENT_SECONDS", 0.05)
+    requests = []
+
+    def placement_group(bundles, strategy, _soft_target_node_id):
+        requests.append((bundles, strategy, _soft_target_node_id))
+        return _Group(placed_on)
+
+    monkeypatch.setattr(pg_module, "placement_group", placement_group)
+    monkeypatch.setattr(
+        pg_module,
+        "placement_group_table",
+        lambda group: {"bundles_to_node_id": {0: group.node}},
+    )
+
+    async def scenario():
+        host = _host()
+        removed = []
+
+        async def remove_group(reservation, what):
+            removed.append(reservation)
+
+        host._remove_group = remove_group
+        group = await host._reserve_slab({"CPU": 4.0})
+        return group, removed
+
+    group, removed = asyncio.run(scenario())
+    assert requests == [([{"CPU": 4.0}], "STRICT_PACK", "node")]
+    assert (group is not None) == kept
+    assert [g.node for g in removed] == ([] if kept else [placed_on])
 
 
 class _FakeHost:
