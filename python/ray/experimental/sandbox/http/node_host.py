@@ -41,10 +41,13 @@ _SLAB_IDLE_SECONDS = 60.0
 # this would only wait for a node to free up or join (and show the
 # autoscaler demand nobody has), so it is released instead.
 _SLAB_PLACEMENT_SECONDS = 1.0
-# After a failed growth the host answers "full" at once for this long (or
-# until a sandbox leaves), so a burst on a full cluster doesn't wait out a
-# placement per admit.
+# After a failed growth the host answers "full" at once for this long, so a
+# burst on a full cluster doesn't wait out a placement per admit. Each
+# growth in a row that fails doubles the time, up to the maximum: a node
+# that stays full is asked what it has free, and Ray for a group it cannot
+# place, ever less often.
 _FULL_SECONDS = 1.0
+_FULL_MAX_SECONDS = 30.0
 _EPSILON = 1e-9
 
 
@@ -146,15 +149,12 @@ class SandboxNodeHost:
         slab: The smallest reservation the host makes at a time and shares
             among its sandboxes, such as ``{"CPU": 4}`` (see ``admit``).
             None reserves each sandbox on its own.
-        node_resources: This node's total resources, such as ``{"CPU": 32}``.
-            These cap growth. Only a placed group grants capacity.
     """
 
     def __init__(
         self,
         host_class: type = SandboxHost,
         slab: Optional[Dict[str, float]] = None,
-        node_resources: Optional[Dict[str, float]] = None,
     ) -> None:
         self._host_class = host_class
         self._sandboxes: Dict[str, SandboxHost] = {}
@@ -171,17 +171,16 @@ class SandboxNodeHost:
         # The demands of the admits waiting for a growth, each under its own
         # key: two admits may ask for the same amount.
         self._waiting: Dict[object, Dict[str, float]] = {}
+        # Until _full_until, an admit no slab has room for gets "full"
+        # without a growth. The next growth that fails sets that for
+        # _full_seconds.
         self._full_until = 0.0
-        self._node_total = dict(node_resources or {})
+        self._full_seconds = _FULL_SECONDS
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
         self._background: Set[asyncio.Task] = set()
 
-    async def configure(
-        self,
-        slab: Optional[Dict[str, float]],
-        node_resources: Optional[Dict[str, float]] = None,
-    ) -> None:
+    async def configure(self, slab: Optional[Dict[str, float]]) -> None:
         """Take the settings of the facade that calls this host.
 
         A host is detached and found by name, so it outlives the deployment
@@ -191,11 +190,8 @@ class SandboxNodeHost:
 
         Args:
             slab: As in the constructor.
-            node_resources: As in the constructor.
         """
         self._slab_shape = dict(slab or {})
-        if node_resources:
-            self._node_total = dict(node_resources)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -313,11 +309,11 @@ class SandboxNodeHost:
         another host can be tried safely. An unconfirmed share expires.
         """
         self._use_executor()
-        slab = self._fitting_slab(demand)
         loop = asyncio.get_running_loop()
-        if slab is None and loop.time() < self._full_until:
-            return self._full()
+        slab = self._fitting_slab(demand)
         if slab is None:
+            if loop.time() < self._full_until:
+                return self._full()
             waiting = object()
             self._waiting[waiting] = demand
             try:
@@ -326,7 +322,12 @@ class SandboxNodeHost:
                     if slab is None and loop.time() >= self._full_until:
                         slab = await self._grow(demand)
                         if slab is None:
-                            self._full_until = loop.time() + _FULL_SECONDS
+                            self._full_until = loop.time() + self._full_seconds
+                            self._full_seconds = min(
+                                2 * self._full_seconds, _FULL_MAX_SECONDS
+                            )
+                        else:
+                            self._full_seconds = _FULL_SECONDS
             finally:
                 del self._waiting[waiting]
         if slab is None:
@@ -358,32 +359,27 @@ class SandboxNodeHost:
                 need[k] += waiting.get(k, 0.0)
         # Never reserve past what the node has free: slabs that don't fit go
         # to other nodes (or pend), and capacity reserved but unused here is
-        # capacity other hosts can't use.
-        if self._node_total:
-            # The host's own count, which costs the GCS nothing: listing
-            # every node's resources from each host doesn't scale.
-            free: Optional[Dict[str, float]] = {
-                k: v - self._held(k) for k, v in self._node_total.items()
-            }
-        else:
-            free = await asyncio.to_thread(self._node_free)
+        # capacity other hosts can't use. Ray's own count is the one that
+        # includes what this host's slabs don't hold: each sandbox's own
+        # group, and every other task and actor on the node.
+        free = await asyncio.to_thread(self._node_free)
+        if free is None:
+            # Ray would put a group that doesn't fit here on another node.
+            return None
         shapes = []
         while True:
-            shape = {}
-            for k, v in demand.items():
-                want = max(v, self._slab_shape.get(k, 0.0))
-                if free is not None:
-                    # Ray leaves a resource with nothing left out of a node's
-                    # available ones, so a missing one has none free.
-                    want = min(want, free.get(k, 0.0))
-                shape[k] = want
+            # Ray leaves a resource with nothing left out of a node's
+            # available ones, so a missing one has none free.
+            shape = {
+                k: min(max(v, self._slab_shape.get(k, 0.0)), free.get(k, 0.0))
+                for k, v in demand.items()
+            }
             if any(shape[k] + _EPSILON < demand[k] for k in demand):
                 break  # no room left for even this sandbox
             shapes.append(shape)
             for k in demand:
                 need[k] -= shape[k]
-                if free is not None:
-                    free[k] = free.get(k, 0.0) - shape[k]
+                free[k] = free.get(k, 0.0) - shape[k]
             if all(need[k] <= _EPSILON for k in demand) or len(shapes) >= 64:
                 break
         if not shapes:
@@ -400,7 +396,8 @@ class SandboxNodeHost:
             return dict(
                 ray._private.state.available_resources_per_node()[self._local_node()]
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Can't read this node's free resources: %s", exc)
             return None
 
     async def _grow_one(self, shape: Dict[str, float]) -> Optional[_Slab]:
@@ -454,15 +451,10 @@ class SandboxNodeHost:
         if slab is None:
             return
         slab.give_back(sandbox_id)
-        self._full_until = 0.0  # room again
         if not slab.sandboxes and slab.idle_timer is None:
             slab.idle_timer = asyncio.get_running_loop().call_later(
                 _SLAB_IDLE_SECONDS, self._drop_slab, slab
             )
-
-    def _held(self, k: str) -> float:
-        """How much of resource ``k`` this host's slabs hold."""
-        return sum(s.capacity.get(k, 0.0) for s in self._slabs)
 
     def _drop_slab(self, slab: _Slab) -> None:
         slab.idle_timer = None

@@ -164,51 +164,91 @@ def test_host_resolves_its_node_only_when_reserving(monkeypatch):
     assert calls == [1]
 
 
-def test_growth_counts_all_existing_reservations():
+def _slab_host(monkeypatch, free, slab=4.0):
+    """A host whose node has ``free`` CPUs left and whose slabs always place."""
+    host = _host()
+    host._slab_shape = {"CPU": slab}
+    host.asked = []
+    host.reserved = []
+
+    def node_free():
+        host.asked.append(1)
+        return {"CPU": free - sum(host.reserved)} if free else {"memory": 1e9}
+
+    async def reserve(shape):
+        host.reserved.append(shape["CPU"])
+        return f"pg-{len(host.reserved)}"
+
+    async def remove_group(reservation, what):
+        pass
+
+    monkeypatch.setattr(host, "_node_free", node_free)
+    monkeypatch.setattr(host, "_reserve_slab", reserve)
+    monkeypatch.setattr(host, "_remove_group", remove_group)
+    return host
+
+
+def test_growth_reserves_only_what_ray_reports_free(monkeypatch):
+    """Whatever else holds CPUs on the node (a sandbox's own group, another
+    actor), a slab is sized by what Ray has left there, which the host's own
+    slabs alone don't tell."""
+
     async def scenario():
-        host = _host()
-        host._node_total = {"CPU": 1.0}
-        host._slab_shape = {"CPU": 4.0}
-        host._add_slab("first", {"CPU": 0.75})
-        grown = []
+        # A 32-CPU node: 28 in this host's slabs, 2 held by something else.
+        host = _slab_host(monkeypatch, free=2.0)
+        for i in range(7):
+            host._add_slab(f"full-{i}", {"CPU": 4.0}).take(f"sb-{i}", {"CPU": 4.0})
+        assert await host.admit("sb", "ticket", {"CPU": 0.25}) == {"ok": True}
+        return host.reserved
 
-        async def grow_one(shape):
-            grown.append(shape)
-
-        host._grow_one = grow_one
-        await host._grow({"CPU": 0.25})
-        return grown
-
-    assert asyncio.run(scenario()) == [{"CPU": 0.25}]
+    assert asyncio.run(scenario()) == [2.0]
 
 
-def test_a_full_node_grows_no_slab():
+def test_a_full_node_grows_no_slab(monkeypatch):
     """Ray omits a resource with nothing left from a node's available ones;
     the host reads that as none free rather than as unknown, and reserves
     nothing (a slab there could never be placed)."""
 
     async def scenario():
-        host = _host()
-        host._slab_shape = {"CPU": 4.0}
-        host._node_free = lambda: {"memory": 1e9}  # CPU fully reserved
-        grown = []
+        host = _slab_host(monkeypatch, free=0)
+        return await host.admit("sb", "ticket", {"CPU": 0.25}), host.reserved
 
-        async def grow_one(shape):
-            grown.append(shape)
-            return None
-
-        host._grow_one = grow_one
-        demand = {"CPU": 0.25}
-        host._waiting[object()] = demand
-        return await host._grow(demand), grown
-
-    assert asyncio.run(scenario()) == (None, [])
+    result, reserved = asyncio.run(scenario())
+    assert result["error_code"] == "full" and reserved == []
 
 
-def test_admit_waits_for_a_placed_slab_and_releases_a_late_share(monkeypatch):
+@pytest.mark.parametrize(
+    "free, slab, waiting, shapes",
+    [
+        # The last slab is what the node has left.
+        (10.0, 4.0, [2.0] * 5, [4.0, 4.0, 2.0]),
+        # What one slab doesn't cover gets a whole slab of its own.
+        (32.0, 4.0, [0.5] * 9, [4.0, 4.0]),
+        # A slab is never smaller than the sandbox it is reserved for.
+        (32.0, 4.0, [6.0], [6.0]),
+        # One round reserves a bounded number of groups.
+        (1000.0, 1.0, [1.0] * 100, [1.0] * 64),
+    ],
+)
+def test_growth_reserves_for_every_waiting_admit(
+    monkeypatch, free, slab, waiting, shapes
+):
     async def scenario():
-        host = _host()
-        host._node_total = {"CPU": 1.0}
+        host = _slab_host(monkeypatch, free, slab)
+        for demand in waiting:
+            host._waiting[object()] = {"CPU": demand}
+        grown = await host._grow({"CPU": waiting[0]})
+        return host.reserved, grown, host.asked
+
+    reserved, grown, asked = asyncio.run(scenario())
+    assert reserved == shapes
+    assert grown is not None and grown.fits({"CPU": waiting[0]})
+    assert asked == [1]
+
+
+def test_admit_waits_for_a_placed_slab_and_abort_returns_its_share(monkeypatch):
+    async def scenario():
+        host = _slab_host(monkeypatch, free=1.0)
         pending = asyncio.Event()
         release = asyncio.Event()
 
@@ -235,24 +275,60 @@ def test_admit_waits_for_a_placed_slab_and_releases_a_late_share(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_busy_cluster_never_admits_without_a_reservation():
+def test_busy_cluster_never_admits_without_a_reservation(monkeypatch):
+    # No "full" answer expires while the test runs.
+    monkeypatch.setattr(node_host, "_FULL_SECONDS", 3600.0)
+    monkeypatch.setattr(node_host, "_FULL_MAX_SECONDS", 3600.0)
+
     async def scenario():
-        host = _host()
-        host._node_total = {"CPU": 8}
+        host = _slab_host(monkeypatch, free=8.0)
         attempts = []
 
         async def unavailable(shape):
             attempts.append(shape)
             return None
 
-        host._reserve_slab = unavailable
+        monkeypatch.setattr(host, "_reserve_slab", unavailable)
         for i in range(3):
             result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5})
             assert result["error_code"] == "full"
         assert not host._sandboxes and not host._tickets and not host._slabs
-        assert attempts == [{"CPU": 0.5}]
+        # One group was tried; the admits after it were refused at once.
+        assert attempts == [{"CPU": 4.0}]
+        assert host.asked == [1]
 
     asyncio.run(scenario())
+
+
+def test_failed_growths_in_a_row_are_retried_ever_less_often(monkeypatch):
+    """A node that stays full, or a group Ray keeps placing elsewhere, costs
+    a look at the node (and a group created and removed) per try, so each
+    failure doubles the time until the next one, and a success resets it."""
+    monkeypatch.setattr(node_host, "_FULL_MAX_SECONDS", 8.0)
+
+    async def scenario():
+        host = _slab_host(monkeypatch, free=4.0)
+        loop = asyncio.get_running_loop()
+        placed = []
+
+        async def reserve(shape):
+            return placed.pop() if placed else None
+
+        monkeypatch.setattr(host, "_reserve_slab", reserve)
+        waits = []
+        for i in range(5):
+            result = await host.admit(f"sb-{i}", "ticket", {"CPU": 0.5})
+            assert result["error_code"] == "full"
+            waits.append(round(host._full_until - loop.time()))
+            host._full_until = 0.0  # as if that time had passed
+        placed.append("pg")
+        assert await host.admit("sb", "ticket", {"CPU": 4.0}) == {"ok": True}
+        again = await host.admit("sb-next", "ticket", {"CPU": 0.5})
+        assert again["error_code"] == "full"
+        waits.append(round(host._full_until - loop.time()))
+        return waits
+
+    assert asyncio.run(scenario()) == [1, 2, 4, 8, 8, 1]
 
 
 class _Group:
@@ -307,6 +383,48 @@ def test_a_slab_ray_places_elsewhere_or_not_in_time_is_removed(
     assert requests == [([{"CPU": 4.0}], "STRICT_PACK", "node")]
     assert (group is not None) == kept
     assert [g.node for g in removed] == ([] if kept else [placed_on])
+
+
+def test_slabs_on_real_placement_groups(monkeypatch):
+    """Grow, share and release against Ray itself: a slab is cut to what the
+    node has left beside a group the host knows nothing of, sandboxes share
+    it, and the node has its CPUs back once the last one goes."""
+    import ray
+    from ray.util.placement_group import placement_group, remove_placement_group
+
+    monkeypatch.setattr(node_host, "_SLAB_IDLE_SECONDS", 0.1)
+
+    def free_cpus():
+        node = ray.get_runtime_context().get_node_id()
+        return ray._private.state.available_resources_per_node()[node].get("CPU", 0)
+
+    async def scenario():
+        host = SandboxNodeHost(_Sandbox, slab={"CPU": 4.0})
+        host._executor_set = True
+        assert await host.admit("sb-1", "t1", {"CPU": 0.5}) == {"ok": True}
+        assert await host.admit("sb-2", "t2", {"CPU": 0.5}) == {"ok": True}
+        assert [slab.capacity for slab in host._slabs] == [{"CPU": 3.0}]
+        assert sorted(host._slabs[0].sandboxes) == ["sb-1", "sb-2"]
+        assert free_cpus() == 0
+        # Nothing is left on the node, so a slab for this one has no room.
+        full = await host.admit("sb-3", "t3", {"CPU": 2.5})
+        assert full["error_code"] == "full" and len(host._slabs) == 1
+        await host.abort("sb-1", "t1")
+        await host.abort("sb-2", "t2")
+        for _ in range(100):
+            if not host._slabs and free_cpus() == 3:
+                break
+            await asyncio.sleep(0.1)
+        return host._slabs, free_cpus()
+
+    ray.init(num_cpus=4, include_dashboard=False)
+    try:
+        other = placement_group([{"CPU": 1}])
+        ray.get(other.ready(), timeout=30)
+        assert asyncio.run(scenario()) == ([], 3)
+        remove_placement_group(other)
+    finally:
+        ray.shutdown()
 
 
 class _FakeHost:

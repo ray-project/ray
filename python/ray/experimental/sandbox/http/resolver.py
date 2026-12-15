@@ -260,8 +260,6 @@ class RayActorHandleResolver:
         # Sandbox-id prefix -> the alive nodes whose ids start with it: one,
         # but for two nodes in about 2**40 pairs (see _hosted).
         self._node_prefixes: Dict[str, Tuple[str, ...]] = {}
-        # Each node's total resources, which its host admits against.
-        self._node_resources: Dict[str, Dict[str, float]] = {}
         self._prefix_misses: Dict[str, float] = {}
         self._nodes_at = 0.0
         self._refreshing_nodes = False
@@ -309,12 +307,6 @@ class RayActorHandleResolver:
             {"CPU": self._settings.reservation_slab_cpus}
             if self._settings.reservation_slab_cpus
             else None,
-            # What the host admits against without asking Ray each time.
-            {
-                k: float(v)
-                for k, v in self._node_resources.get(node_id, {}).items()
-                if k == "CPU"
-            },
         )
         handle = actor_class.options(
             name=name,
@@ -488,12 +480,13 @@ class RayActorHandleResolver:
                 return self._nodes
             self._refreshing_nodes = True
         try:
-            resources = {
-                n["NodeID"]: n.get("Resources", {})
-                for n in ray.nodes()
-                if n.get("Alive") and n.get("Resources", {}).get("CPU", 0) > 0
-            }
-            nodes = tuple(sorted(resources))
+            nodes = tuple(
+                sorted(
+                    n["NodeID"]
+                    for n in ray.nodes()
+                    if n.get("Alive") and n.get("Resources", {}).get("CPU", 0) > 0
+                )
+            )
             prefixes: Dict[str, Tuple[str, ...]] = {}
             for node_id in nodes:
                 prefix = node_id[:_NODE_PREFIX_CHARS]
@@ -501,7 +494,6 @@ class RayActorHandleResolver:
             with self._lock:
                 self._nodes, self._nodes_at = nodes, time.monotonic()
                 self._node_prefixes = prefixes
-                self._node_resources = resources
         finally:
             with self._lock:
                 self._refreshing_nodes = False
