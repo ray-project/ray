@@ -15,6 +15,11 @@ it when the sandbox goes.
 The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
 the host on the node Ray chose and hands the API
 layers a proxy with the ``SandboxHost`` method surface, so they don't change.
+
+A host can also keep sandboxes booted ahead of the creates that will use
+them: a warm pool per template spec. A create whose spec matches a template
+adopts one of its sandboxes instead of booting (see ``SandboxNodeHost.add``
+and ``warm_key``), and the host boots a replacement in the background.
 """
 
 import asyncio
@@ -779,13 +784,6 @@ class SandboxNodeHost:
         self._release(sandbox_id)
 
     async def sandbox_ids(self) -> list:
-        """The sandboxes hosted here; also starts filling the warm pool."""
+        """The sandboxes hosted here."""
         self._use_executor()
-        self._refill()
         return list(self._sandboxes)
-
-    def warm_status(self) -> Dict[str, Any]:
-        return {
-            "ready": {str(k[:2]): len(v) for k, v in self._warm.items()},
-            "booting": {str(k[:2]): n for k, n in self._warm_booting.items()},
-        }

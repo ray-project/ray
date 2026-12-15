@@ -242,16 +242,18 @@ def test_warm_pool_reserve_needs_slabs(monkeypatch, slab, reserved):
 def test_a_cold_create_starts_filling_the_warm_pool():
     """A host whose pool is empty (its node joined after prestart, or its fill
     failed) starts filling it on the next create, though that create can't
-    use the pool."""
+    use the pool. A listing boots nothing."""
 
     async def scenario():
         host = _pool_host(2)
+        await host.sandbox_ids()
+        booting_after_listing = host._warm_booting[_KEY]
         await host.reserve("sb-cold", "ticket", {}, 1)
         await host.add("sb-cold", {"image": "img", "workdir": "/w"}, {}, "ticket")
         await _settled(host)
-        return len(host._warm[_KEY])
+        return booting_after_listing, len(host._warm[_KEY])
 
-    assert asyncio.run(scenario()) == 2
+    assert asyncio.run(scenario()) == (0, 2)
 
 
 def test_slabs_reserved_for_a_pool_are_released_once_idle(monkeypatch):
