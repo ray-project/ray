@@ -153,7 +153,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
         failed_plan_ids,
         lost_error,
         abort_failed_task,
-        reusable_inputs=None,
+        failed_task_inputs=None,
     ):
         reconstructed.append(lineage_task_id)
         abort_failed_task()
@@ -449,14 +449,14 @@ def _reuse_setup(
         task_input_reuse,
         "_chargeable_inputs",
         MagicMock(
-            side_effect=lambda alive, consumer_op, producer_op, task_index: [
+            side_effect=lambda alive, producer_op: [
                 candidate
                 for candidate in alive
                 if deps.index(candidate.dependency) in claim
             ]
         ),
     )
-    consumer.commit_kept_inputs.side_effect = lambda *args: calls.append("commit")
+    consumer.commit_reused_inputs.side_effect = lambda *args: calls.append("commit")
     consumer.join_queued_reconstruction_task.return_value = False
     producer = MagicMock(spec=ExperimentalActorPoolMapOperator)
     producer.owns_data_task.side_effect = lambda tid: tid.startswith("seed:")
@@ -511,9 +511,9 @@ def _recover(topology, tracker, state, task, error) -> bool:
     return started
 
 
-def test_lost_input_reuses_the_kept_ones(monkeypatch):
-    """Input 1 is lost; the consumer keeps input 0 only. The plan owes inputs 1
-    and 2, and the kept input is withheld for the re-run after the abort."""
+def test_lost_input_reuses_the_chargeable_ones(monkeypatch):
+    """Input 1 is lost; only input 0 can stay charged. The plan owes inputs 1
+    and 2, and the reused input is withheld for the re-run after the abort."""
     (
         deps,
         inputs,
@@ -531,14 +531,16 @@ def test_lost_input_reuses_the_kept_ones(monkeypatch):
     kwargs = tracker.register_task_failed.call_args.kwargs
     assert kwargs["reused_inputs"] == frozenset({deps[0]})
     consumer.running_task_input.assert_called_once_with(5)
-    alive, _, producer_op, task_index = _chargeable_call_args()
-    assert task_index == 5 and producer_op is producer
+    alive, producer_op = _chargeable_call_args()
+    assert producer_op is producer
     assert [s.dependency for s in alive] == [deps[0], deps[2]]
-    # The claim is committed before the abort releases the task's inputs.
+    # Committed under the failed attempt's index, before the abort releases
+    # the task's inputs.
+    assert consumer.commit_reused_inputs.call_args.args[0] == 5
     assert calls == ["commit", "abort"]
-    plan, (kept,) = producer.withhold_kept_inputs.call_args.args
-    assert (plan, kept.dependency) == ("plan_a", deps[0])
-    assert kept.bundle.block_refs == [inputs.blocks[0].ref]
+    plan, (reused,) = producer.withhold_reused_inputs.call_args.args
+    assert (plan, reused.dependency) == ("plan_a", deps[0])
+    assert reused.bundle.block_refs == [inputs.blocks[0].ref]
 
 
 @pytest.mark.parametrize("how", ["only_secondary_copy", "named_by_error"])
@@ -611,8 +613,8 @@ def test_reconstructs_every_input_without_reuse(monkeypatch, case):
     )
     if case != "no_claim":
         _chargeable_inputs_mock().assert_not_called()
-    consumer.commit_kept_inputs.assert_not_called()
-    producer.withhold_kept_inputs.assert_not_called()
+    consumer.commit_reused_inputs.assert_not_called()
+    producer.withhold_reused_inputs.assert_not_called()
     assert calls == ["abort"]
 
 
@@ -641,7 +643,7 @@ def test_own_actor_death_reruns_the_task_on_its_own_input(monkeypatch):
     topology[producer].add_output.assert_called_once_with(
         consumer.stamp_rerun_input.return_value
     )
-    producer.withhold_kept_inputs.assert_not_called()
+    producer.withhold_reused_inputs.assert_not_called()
 
 
 def test_own_actor_death_rebuilds_inputs_it_cannot_keep(monkeypatch):
@@ -656,8 +658,8 @@ def test_own_actor_death_rebuilds_inputs_it_cannot_keep(monkeypatch):
     kwargs = tracker.register_task_failed.call_args.kwargs
     assert kwargs["reused_inputs"] == frozenset(deps[:2])
     assert calls == ["commit", "abort"]
-    _, kept = producer.withhold_kept_inputs.call_args.args
-    assert [k.dependency for k in kept] == deps[:2]
+    _, reused = producer.withhold_reused_inputs.call_args.args
+    assert [r.dependency for r in reused] == deps[:2]
     consumer.stamp_rerun_input.assert_not_called()
 
 
@@ -696,11 +698,11 @@ def test_own_actor_death_joins_a_queued_rerun(monkeypatch):
         "child:0", {"plan_a"}
     )
     consumer.queued_rerun_block_ids.assert_called_once_with("child:0")
-    task_index, kept = consumer.commit_kept_inputs.call_args.args
+    task_index, reused = consumer.commit_reused_inputs.call_args.args
     assert task_index == 5
-    assert [claim.block_id for claim in kept] == [shared]
+    assert [r.block_id for r in reused] == [shared]
     consumer.stamp_rerun_input.assert_not_called()
-    producer.withhold_kept_inputs.assert_not_called()
+    producer.withhold_reused_inputs.assert_not_called()
     assert calls == ["commit", "abort"]
 
 
@@ -712,7 +714,7 @@ def test_reuse_claim_not_committed_when_reconstruction_cannot_start(monkeypatch)
 
     assert not _recover(topology, tracker, state, task, _lost_error())
 
-    consumer.commit_kept_inputs.assert_not_called()
+    consumer.commit_reused_inputs.assert_not_called()
 
 
 if __name__ == "__main__":

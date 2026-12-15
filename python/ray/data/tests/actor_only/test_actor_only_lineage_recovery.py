@@ -151,7 +151,7 @@ def test_lost_input_reuses_the_surviving_ones(
     expected_seed_reruns,
 ):
     """A consumer task on three producer blocks loses the first one. With reuse,
-    only that block's seed re-runs and the other two are kept; without it, all
+    only that block's seed re-runs and the other two are reused; without it, all
     three seeds re-run."""
     from ray.data._internal.execution import execution_flags
 
@@ -197,7 +197,7 @@ def test_lost_input_reuses_the_surviving_ones(
 
     assert lost == [0]
     assert caplog.text.count("Re-injected seed task") == expected_seed_reruns
-    assert ("keeps 2 input block(s) for its re-run" in caplog.text) == reuse
+    assert ("reuses 2 input block(s) and rebuilds" in caplog.text) == reuse
 
 
 class _DieOnce:

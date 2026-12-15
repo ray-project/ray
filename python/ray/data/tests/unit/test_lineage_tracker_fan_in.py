@@ -1181,7 +1181,7 @@ def test_parent_with_one_lost_output_is_traced():
 
 
 def test_reusing_every_input_reruns_only_the_failed_task():
-    """With every input kept, nothing is traced: the plan's only re-run is the
+    """With every input reused, nothing is traced: the plan's only re-run is the
     failed task itself, on its own input."""
     tracker = LineageTracker()
     deps = _fan_in_three_seeds(tracker)

@@ -1120,7 +1120,6 @@ class ResourceBankBase(ABC):
     def adopt_orphan_block(
         self,
         *,
-        op: PhysicalOperator,
         ref: ObjectRef[Block],
         bm: BlockMetadata,
         actor_id: ActorId,
@@ -1451,14 +1450,13 @@ class ResourceBank(ResourceBankBase):
     def adopt_orphan_block(
         self,
         *,
-        op: PhysicalOperator,
         ref: ObjectRef[Block],
         bm: BlockMetadata,
         actor_id: ActorId,
     ) -> None:
         """Charge an orphan block (a live block no actor is charged for) to
-        ``actor_id``, an actor of ``op`` on the block's node, as if the actor
-        had produced it.
+        ``actor_id`` as if the actor had produced it. The caller decides which
+        actor may adopt which block.
 
         A failed task's same-node inputs are orphans: the bank stopped charging
         them when the task was submitted. Lineage reconstruction keeps one for
@@ -1478,9 +1476,8 @@ class ResourceBank(ResourceBankBase):
             raise NotImplementedError
 
         op_stats = self.stats.actor_to_operator.get(actor_id)
-        assert op_stats is not None and op_stats.op is op, (actor_id, op)
-        actor_info = op_stats.actors.actor_info_map[actor_id]
-        assert actor_info.node_id == bm.node_id, (actor_info.node_id, bm.node_id)
+        assert op_stats is not None, actor_id
+        op = op_stats.op
         ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
         assert ref_key not in self.live_block_refs, ref_key
         placeholder_task_id: Any = f"adopted:{ref_key}"

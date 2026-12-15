@@ -134,7 +134,7 @@ if TYPE_CHECKING:
         ParentBlockOutput,
         ReconstructionPlanId,
     )
-    from ray.data._internal.experimental.execution.task_input_reuse import KeptInput
+    from ray.data._internal.experimental.execution.task_input_reuse import ReusedInput
     from ray.data.block import BlockMetadata
     from ray.types import ObjectRef as BlockRef
 
@@ -281,11 +281,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._last_synced_draining_generation: int = -1
         # Ray task ids by task index, for ResourceBank attribution.
         self._task_ray_id: Dict[int, ray.TaskID] = {}
-        # Block ids of a failed task's inputs to keep charged for its re-run,
-        # by the failed attempt's task index. Set by ``commit_kept_inputs``
-        # just before the abort; read and cleared by that attempt's
+        # Block ids of a failed task's inputs that its re-run reuses, by the
+        # failed attempt's task index. Set by ``commit_reused_inputs`` just
+        # before the abort; read and cleared by that attempt's
         # ``_on_task_done``.
-        self._kept_input_block_ids: Dict[int, Set[BlockId]] = {}
+        self._reused_input_block_ids: Dict[int, Set[BlockId]] = {}
         # Actor-only metrics, injected by the streaming executor (see
         # ``set_actor_only_metrics``); the operator runs without them.
         self._actor_only_metrics: Optional[_ActorOnlyOpMetrics] = None
@@ -1295,11 +1295,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
-        kept = self._kept_input_block_ids.pop(task_index, ())
+        reused = self._reused_input_block_ids.pop(task_index, ())
         still_needed = self._input_block_ids_still_needed()
         for entry in inputs.blocks:
             block_id = _ref_hex(entry.ref)
-            if block_id in kept:
+            if block_id in reused:
                 # Reused by the task's reconstruction, which releases it.
                 continue
             if block_id in still_needed:
@@ -1338,12 +1338,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         running."""
         return self._metrics.running_task_inputs(task_index)
 
-    def assign_adopters(
-        self,
-        blocks: List[BlockMetadata],
-        *,
-        failed_task_index: Optional[int] = None,
-    ) -> List[Optional[ActorId]]:
+    def assign_adopters(self, blocks: List[BlockMetadata]) -> List[Optional[ActorId]]:
         """For each orphan block (a live block no actor is charged for), an
         actor of this operator on the block's node that can be charged for it,
         or None.
@@ -1351,15 +1346,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         An adopted block counts against the actor's output budget until a
         consumer takes it, so an actor adopts only while it can still pull one
         more block afterwards. Blocks earlier in ``blocks`` count against the
-        budget of the actor they are assigned to. Draining actors and the actor
-        that ran ``failed_task_index`` (it may be the one that died) never
-        adopt.
+        budget of the actor they are assigned to. Draining actors never adopt.
         """
-        excluded = (
-            self._actor_id_for_task(failed_task_index)
-            if failed_task_index is not None
-            else None
-        )
         assigned_bytes: Counter = Counter()
         assigned_blocks: Counter = Counter()
         adopters: List[Optional[ActorId]] = []
@@ -1373,8 +1361,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                         if bm.node_id is not None
                         else []
                     )
-                    if actor_id != excluded
-                    and self.resource_bank.can_charge_actor(actor_id=actor_id)
+                    if self.resource_bank.can_charge_actor(actor_id=actor_id)
                     and self._has_room_for(
                         actor_id,
                         bytes_=assigned_bytes[actor_id] + size_bytes,
@@ -1395,25 +1382,24 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         budget = self._actor_pull_budget(actor_id)
         return budget.bytes_to_read > bytes_ and budget.blocks_to_read > blocks
 
-    def commit_kept_inputs(
+    def commit_reused_inputs(
         self,
         task_index: int,
-        kept: List[KeptInput],
+        reused_inputs: List[ReusedInput],
     ) -> None:
-        """Keep the failed task ``task_index``'s ``kept`` inputs charged
-        through its abort, adopting the orphans. Call right before the abort."""
-        for kept_input in kept:
-            if kept_input.adopter is None:
+        """Keep the inputs that the re-run of failed task ``task_index``
+        reuses charged through its abort, adopting the orphans. Call right
+        before the abort."""
+        for reused in reused_inputs:
+            if reused.adopter is None:
                 continue
-            assert kept_input.adopter_op is not None, kept_input
-            (entry,) = kept_input.bundle.blocks
+            (entry,) = reused.bundle.blocks
             self.resource_bank.adopt_orphan_block(
-                op=kept_input.adopter_op,
-                ref=entry.ref,
-                bm=entry.metadata,
-                actor_id=kept_input.adopter,
+                ref=entry.ref, bm=entry.metadata, actor_id=reused.adopter
             )
-        self._kept_input_block_ids[task_index] = {k.block_id for k in kept}
+        self._reused_input_block_ids[task_index] = {
+            reused.block_id for reused in reused_inputs
+        }
 
     def queued_rerun_block_ids(
         self, lineage_task_id: LineageTaskId
@@ -1453,27 +1439,28 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         held = self._reconstruction_outputs.get(reconstruction_plan_id, {})
         return any(slot in held for slot in slots)
 
-    def withhold_kept_inputs(
-        self, reconstruction_plan_id: ReconstructionPlanId, kept: List[KeptInput]
+    def withhold_reused_inputs(
+        self,
+        reconstruction_plan_id: ReconstructionPlanId,
+        reused_inputs: List[ReusedInput],
     ) -> None:
-        """Withhold a failed task's kept inputs for ``reconstruction_plan_id``
-        as if this operator had re-produced them, so they are released to the
-        task together with the rebuilt ones."""
+        """Withhold the inputs a failed task's re-run reuses for
+        ``reconstruction_plan_id`` as if this operator had re-produced them, so
+        they are released to the task together with the rebuilt ones."""
         held = self._reconstruction_outputs.setdefault(reconstruction_plan_id, {})
-        for kept_input in kept:
-            slot = kept_input.dependency
+        for reused in reused_inputs:
+            slot = reused.dependency
             assert self.owns_data_task(slot.parent_lineage_task_id), slot
             assert slot not in held, slot
-            held[slot] = kept_input.bundle
-            (entry,) = kept_input.bundle.blocks
+            held[slot] = reused.bundle
+            (entry,) = reused.bundle.blocks
             actor_id = self.resource_bank.producer_actor_id(ref=entry.ref)
-            assert actor_id is not None, kept_input.block_id
-            # A block charged to an actor of the consumer operator stays an
-            # ordinary output of that actor: this operator's deadlock check
-            # only reasons about its own actors.
-            if self.actor_pool.has_actor(actor_id):
-                self.resource_bank.on_output_withheld(ref=entry.ref)
-                self._withheld_producer[kept_input.block_id] = actor_id
+            assert actor_id is not None and self.actor_pool.has_actor(actor_id), (
+                reused.block_id,
+                actor_id,
+            )
+            self.resource_bank.on_output_withheld(ref=entry.ref)
+            self._withheld_producer[reused.block_id] = actor_id
 
     def max_output_bytes_for_actor(self, actor_id: ActorId) -> float:
         """The (soft) maximum number of bytes that we can pull for this actor.
@@ -1585,8 +1572,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for bundle in held.values():
                 for entry in bundle.blocks:
                     # A withheld block's producer is recorded when the block
-                    # is withheld and dropped when it is released. A kept
-                    # input charged to the consumer operator has none here.
+                    # is withheld and dropped when it is released.
                     producer = self._withheld_producer.get(_ref_hex(entry.ref))
                     if producer is not None:
                         withheld_plans[producer].add(plan_id)

@@ -126,9 +126,9 @@ def _seed_and_consumer_ops():
     return producer, consumer, seed_input, tracker
 
 
-def _withhold_kept_input(producer, plan, slot, bundle) -> None:
-    """Withhold a failed task's kept input in ``producer`` for ``plan``, as the
-    actor-only operator does (``withhold_kept_inputs``)."""
+def _withhold_reused_input(producer, plan, slot, bundle) -> None:
+    """Withhold a failed task's reused input in ``producer`` for ``plan``, as the
+    actor-only operator does (``withhold_reused_inputs``)."""
     producer._reconstruction_outputs.setdefault(plan, {})[slot] = bundle
 
 
@@ -639,7 +639,7 @@ def test_reused_input_is_released_with_the_rebuilt_one_in_input_order(
     reused = deps[reused_index]
     seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={reused})
     assert seeds == [seed_task_ids[1 - reused_index]]
-    _withhold_kept_input(producer, plan, reused, first_run[reused_index])
+    _withhold_reused_input(producer, plan, reused, first_run[reused_index])
     assert not producer.has_next()
 
     stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
@@ -693,7 +693,7 @@ def test_retrace_through_a_task_reusing_an_input_does_not_rerun_its_parent(
     # The child loses B and keeps A.
     seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={deps[0]})
     assert seeds == [seed_task_ids[1]]
-    _withhold_kept_input(producer, plan, deps[0], first_run[0])
+    _withhold_reused_input(producer, plan, deps[0], first_run[0])
 
     # A failure in the same plan traces through the child: it stops there.
     retrace_seeds, retrace_plan = tracker.register_task_failed(leaf_task_id, plan)
@@ -711,7 +711,7 @@ def test_retrace_through_a_task_reusing_an_input_does_not_rerun_its_parent(
         assert tracker.get_pending_children(seed_task_id, plan) == {}
 
 
-def test_kept_input_lost_while_withheld_is_rebuilt_in_a_second_round(
+def test_reused_input_lost_while_withheld_is_rebuilt_in_a_second_round(
     ray_start_regular_shared,  # noqa: F405
 ):
     """A child loses input B and keeps A. While A waits for the rebuilt B', A
@@ -734,10 +734,10 @@ def test_kept_input_lost_while_withheld_is_rebuilt_in_a_second_round(
     )
     tracker.register_task_submission(child_task_id, deps)
 
-    # Round 1: B is lost, A is kept. B' is rebuilt and the child is released.
+    # Round 1: B is lost, A is reused. B' is rebuilt and the child is released.
     seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={deps[0]})
     assert seeds == [seed_task_ids[1]]
-    _withhold_kept_input(producer, plan, deps[0], first_run[0])
+    _withhold_reused_input(producer, plan, deps[0], first_run[0])
     stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
     (rebuilt_b,) = _produced_bundles([[2]])
     _run_to_completion(producer, stamped, [rebuilt_b])
@@ -750,7 +750,7 @@ def test_kept_input_lost_while_withheld_is_rebuilt_in_a_second_round(
         child_task_id, plan, reused_inputs={deps[1]}
     )
     assert (seeds, second_plan) == ([seed_task_ids[0]], plan)
-    _withhold_kept_input(producer, plan, deps[1], rebuilt_b)
+    _withhold_reused_input(producer, plan, deps[1], rebuilt_b)
     assert not producer.has_next()
     stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
     (rebuilt_a,) = _produced_bundles([[1]])
@@ -891,7 +891,7 @@ def test_failed_reconstruction_aborts_the_lost_task_once(
         failed_plan_ids,
         lost_error,
         abort_failed_task=None,
-        reusable_inputs=None,
+        failed_task_inputs=None,
     ):
         _, task_index = parse_lineage_task_id(lineage_task_id)
         reconstruction_attempts.append(task_index)

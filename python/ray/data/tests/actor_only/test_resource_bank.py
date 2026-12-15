@@ -389,11 +389,9 @@ def test_adopted_block_is_charged_to_the_adopting_actor_until_consumed():
     assert bank.can_charge_actor(actor_id=ACTOR)
     assert not bank.can_charge_actor(actor_id="unknown")
     with pytest.raises(AssertionError):
-        bank.adopt_orphan_block(
-            op=producer_op, ref=ref, bm=_bm(node=NODE_B), actor_id=ACTOR
-        )
+        bank.adopt_orphan_block(ref=ref, bm=_bm(node=NODE), actor_id="unknown")
 
-    bank.adopt_orphan_block(op=producer_op, ref=ref, bm=_bm(node=NODE), actor_id=ACTOR)
+    bank.adopt_orphan_block(ref=ref, bm=_bm(node=NODE), actor_id=ACTOR)
     bank.on_output_withheld(ref=ref)
 
     assert bank.producer_actor_id(ref=ref) == ACTOR

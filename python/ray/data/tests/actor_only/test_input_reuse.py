@@ -1,5 +1,5 @@
-"""Which live inputs of a failed task are kept for its re-run, and how the
-actor-only operator keeps them charged meanwhile."""
+"""Which live inputs of a failed task its re-run reuses, and how the
+actor-only operators keep them charged meanwhile."""
 import sys
 from typing import Any, Optional, cast
 from unittest.mock import MagicMock
@@ -21,15 +21,13 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
     ExperimentalActorPoolMapOperator,
 )
 from ray.data._internal.experimental.execution.task_input_reuse import (
-    KeptInput,
+    ReusedInput,
     _chargeable_inputs,
 )
 from ray.data.block import BlockMetadata
 
 NODE = "node-A"
 PRODUCER = "producer-actor"
-CONSUMER = "consumer-actor"
-FAILED_ACTOR = "failed-task-actor"
 
 
 def _budget(bytes_to_read: float, blocks_to_read: float) -> TaskPullRequest:
@@ -42,10 +40,9 @@ def _op(bank: Any) -> Any:
     op._resource_bank = bank
     op._name = "op"
     op._additional_split_factor = None
-    # Task 7, the failed task in these tests, ran on FAILED_ACTOR.
+    # Task 7 is the failed task in these tests.
     op._task_ray_id = {7: "task-7"}
-    op._actor_id_for_task = lambda task_index: FAILED_ACTOR
-    op._kept_input_block_ids = {}
+    op._reused_input_block_ids = {}
     op._actor_pull_budget = MagicMock(return_value=_budget(1000, 100))
     op._withheld_producer = {}
     op._queued_input_block_ids = {}
@@ -54,7 +51,7 @@ def _op(bank: Any) -> Any:
     return op
 
 
-def _alive_input(index: int, *, node: Optional[str] = NODE) -> KeptInput:
+def _alive_input(index: int, *, node: Optional[str] = NODE) -> ReusedInput:
     meta = BlockMetadata(
         num_rows=1,
         size_bytes=8,
@@ -62,7 +59,7 @@ def _alive_input(index: int, *, node: Optional[str] = NODE) -> KeptInput:
         input_files=None,
         node_id=cast(str, node),
     )
-    return KeptInput(
+    return ReusedInput(
         dependency=ParentBlockOutput(f"seed:{index}", 0),
         bundle=RefBundle(
             blocks=(BlockEntry(cast(Any, ray.ObjectRef.from_random()), meta),),
@@ -72,84 +69,63 @@ def _alive_input(index: int, *, node: Optional[str] = NODE) -> KeptInput:
     )
 
 
-def _ops(*, charged_to=None, producer_actors=(), consumer_actors=()):
-    """A producer and a consumer sharing a bank. Each input is charged to
-    ``charged_to``; each operator has the given running actors on NODE."""
+def _producer(*, charged_to=None, actors=()):
+    """A producer operator whose bank charges each input to ``charged_to``,
+    with the given running actors on NODE."""
     bank = MagicMock()
     bank.producer_actor_id.return_value = charged_to
     bank.can_charge_actor.return_value = True
-    producer, consumer = _op(bank), _op(bank)
-    for op, actors in ((producer, producer_actors), (consumer, consumer_actors)):
-        op.actor_pool.running_actor_ids_on_node.return_value = list(actors)
-        op.actor_pool.has_actor.side_effect = lambda actor_id, a=actors: (actor_id in a)
-    return bank, producer, consumer
+    producer = _op(bank)
+    producer.actor_pool.running_actor_ids_on_node.return_value = list(actors)
+    producer.actor_pool.has_actor.side_effect = lambda actor_id: actor_id in actors
+    return bank, producer
 
 
 @pytest.mark.parametrize(
-    "case, expected_adopter",
+    "charged_to, expected_adopter",
     [
-        # Cross-node: still charged to its producer, which is alive.
-        ("cross_node", None),
-        # Charged to a consumer actor that adopted it for an earlier re-run.
-        ("cross_node_adopted_by_consumer", None),
+        # Cross-node: still charged to its producer actor, which is alive.
+        (PRODUCER, None),
         # Orphan: a producer actor on its node adopts it.
-        ("orphan_producer_on_node", PRODUCER),
-        # Orphan with no producer actor on its node: a consumer actor adopts.
-        ("orphan_consumer_on_node", CONSUMER),
+        (None, PRODUCER),
     ],
 )
-def test_kept_inputs(case, expected_adopter):
-    bank, producer, consumer = _ops(
-        charged_to={
-            "cross_node": PRODUCER,
-            "cross_node_adopted_by_consumer": CONSUMER,
-        }.get(case),
-        producer_actors=[PRODUCER] if case != "orphan_consumer_on_node" else [],
-        consumer_actors=[CONSUMER],
-    )
+def test_reused_inputs(charged_to, expected_adopter):
+    _, producer = _producer(charged_to=charged_to, actors=[PRODUCER])
     alive = _alive_input(0)
 
-    (kept,) = _chargeable_inputs([alive], consumer, producer, 7)
+    (reused,) = _chargeable_inputs([alive], producer)
 
-    assert (kept.dependency, kept.bundle, kept.adopter) == (
+    assert (reused.dependency, reused.bundle, reused.adopter) == (
         alive.dependency,
         alive.bundle,
         expected_adopter,
-    )
-    assert kept.adopter_op is {PRODUCER: producer, CONSUMER: consumer}.get(
-        expected_adopter
     )
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        # Charged to an actor that is gone from both pools.
+        # Charged to an actor that is not in the producer's pool.
         "charged_actor_gone",
-        # Orphan with no actor on its node.
+        # Orphan with no producer actor on its node.
         "orphan_nobody",
         # Orphan with no node recorded.
         "orphan_no_node_id",
-        # Only the actor that ran the failed task could adopt: it may be dead.
-        "orphan_only_failed_tasks_actor",
     ],
 )
-def test_inputs_not_kept(case):
-    _, producer, consumer = _ops(
+def test_inputs_not_reused(case):
+    _, producer = _producer(
         charged_to="gone-actor" if case == "charged_actor_gone" else None,
-        producer_actors=[],
-        consumer_actors=(
-            [FAILED_ACTOR] if case == "orphan_only_failed_tasks_actor" else []
-        ),
+        actors=[] if case == "orphan_nobody" else [PRODUCER],
     )
     alive = _alive_input(0, node=None if case == "orphan_no_node_id" else NODE)
 
-    assert _chargeable_inputs([alive], consumer, producer, 7) == []
+    assert _chargeable_inputs([alive], producer) == []
 
 
-@pytest.mark.parametrize("adopter_side", ["producer", "consumer"])
 @pytest.mark.parametrize(
-    "bytes_to_read, blocks_to_read, num_kept",
+    "bytes_to_read, blocks_to_read, num_reused",
     [
         # Each block is 8 bytes. The actor must still be able to pull after
         # adopting: strictly more budget than what it adopts.
@@ -162,68 +138,53 @@ def test_inputs_not_kept(case):
     ],
 )
 def test_adopters_keep_output_budget_to_spare(
-    adopter_side, bytes_to_read, blocks_to_read, num_kept
+    bytes_to_read, blocks_to_read, num_reused
 ):
-    """The same budget rule applies to producer and consumer actors. Blocks
-    assigned earlier in the same call count against the budget too."""
-    _, producer, consumer = _ops(
-        producer_actors=[PRODUCER] if adopter_side == "producer" else [],
-        consumer_actors=[CONSUMER],
-    )
-    adopter_op = producer if adopter_side == "producer" else consumer
-    adopter_op._actor_pull_budget.return_value = _budget(bytes_to_read, blocks_to_read)
-    if adopter_side == "producer":
-        # Leave the consumer no room, so only producer adoption is measured.
-        consumer._actor_pull_budget.return_value = _budget(0, 0)
+    """Blocks assigned earlier in the same call count against the budget."""
+    _, producer = _producer(actors=[PRODUCER])
+    producer._actor_pull_budget.return_value = _budget(bytes_to_read, blocks_to_read)
 
-    kept = _chargeable_inputs(
-        [_alive_input(index) for index in range(3)], consumer, producer, 7
-    )
+    reused = _chargeable_inputs([_alive_input(index) for index in range(3)], producer)
 
-    assert len(kept) == num_kept
+    assert len(reused) == num_reused
 
 
-def test_kept_inputs_stay_in_input_order():
-    """Inputs charged to a live actor and adopted orphans come back in the
-    order of the task's input."""
-    bank, producer, consumer = _ops(
-        producer_actors=[PRODUCER], consumer_actors=[CONSUMER]
-    )
+def test_reused_inputs_stay_in_input_order():
+    """Inputs still charged to a producer actor and adopted orphans come back
+    in the order of the task's input."""
+    bank, producer = _producer(actors=[PRODUCER])
     alive = [_alive_input(index) for index in range(3)]
     bank.producer_actor_id.side_effect = lambda ref: (
         PRODUCER if ref is alive[1].bundle.blocks[0].ref else None
     )
 
-    kept = _chargeable_inputs(alive, consumer, producer, 7)
+    reused = _chargeable_inputs(alive, producer)
 
-    assert [k.dependency for k in kept] == [a.dependency for a in alive]
+    assert [r.dependency for r in reused] == [a.dependency for a in alive]
 
 
-def test_choosing_kept_inputs_changes_nothing():
-    """Nothing is charged until the kept inputs are committed."""
-    bank, producer, consumer = _ops(producer_actors=[PRODUCER])
+def test_choosing_reused_inputs_changes_nothing():
+    """Nothing is charged until the reused inputs are committed."""
+    bank, producer = _producer(actors=[PRODUCER])
 
-    _chargeable_inputs([_alive_input(0)], consumer, producer, 7)
+    _chargeable_inputs([_alive_input(0)], producer)
 
-    assert consumer._kept_input_block_ids == {}
     bank.adopt_orphan_block.assert_not_called()
 
 
-def test_commit_adopts_orphans_and_records_kept_inputs():
-    bank, producer, consumer = _ops(producer_actors=[PRODUCER])
+def test_commit_adopts_orphans_and_records_reused_inputs():
+    bank = MagicMock()
+    consumer = _op(bank)
     orphan, charged = _alive_input(0), _alive_input(1)
-    kept = [
-        KeptInput(orphan.dependency, orphan.bundle, PRODUCER, producer),
-        charged,
-    ]
+    reused = [ReusedInput(orphan.dependency, orphan.bundle, PRODUCER), charged]
 
-    consumer.commit_kept_inputs(7, kept)
+    consumer.commit_reused_inputs(7, reused)
 
     (entry,) = orphan.bundle.blocks
     bank.adopt_orphan_block.assert_called_once_with(
-        op=producer, ref=entry.ref, bm=entry.metadata, actor_id=PRODUCER
+        ref=entry.ref, bm=entry.metadata, actor_id=PRODUCER
     )
-    assert consumer._kept_input_block_ids[7] == {k.block_id for k in kept}
+    assert consumer._reused_input_block_ids[7] == {r.block_id for r in reused}
 
 
 def test_stamped_rerun_input_is_recorded_as_queued():
@@ -245,26 +206,26 @@ def test_stamped_rerun_input_is_recorded_as_queued():
     assert consumer.join_queued_reconstruction_task("child:0", {"plan_b"})
 
 
-def test_aborted_task_leaves_kept_inputs_charged():
-    """The abort of a task whose claim was committed releases only the inputs
-    it doesn't keep."""
+def test_aborted_task_leaves_reused_inputs_charged():
+    """The abort of a task whose reused inputs were committed releases only
+    the other inputs."""
     bank = MagicMock()
     consumer = _op(bank)
-    kept, released = _alive_input(0), _alive_input(1)
+    reused, released = _alive_input(0), _alive_input(1)
     inputs = RefBundle(
-        blocks=kept.bundle.blocks + released.bundle.blocks,
+        blocks=reused.bundle.blocks + released.bundle.blocks,
         schema=None,
         owns_blocks=True,
     )
     consumer._task_ray_id[7] = "task-7"
-    consumer._kept_input_block_ids[7] = {kept.block_id}
+    consumer._reused_input_block_ids[7] = {reused.block_id}
 
     consumer._on_task_done(inputs, 7, None, actor_to_return=MagicMock())
 
     assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
         released.bundle.blocks[0].ref
     ]
-    assert consumer._kept_input_block_ids == {}
+    assert consumer._reused_input_block_ids == {}
 
 
 def test_finished_task_leaves_inputs_another_reader_needs_charged():
@@ -293,38 +254,19 @@ def test_finished_task_leaves_inputs_another_reader_needs_charged():
     ]
 
 
-def test_kept_input_charged_to_a_consumer_actor_is_not_marked_withheld():
-    """The producer's deadlock check reasons about its own actors only, so a
-    block charged to an actor of the consumer stays an ordinary output of it."""
-    bank = MagicMock()
-    bank.producer_actor_id.return_value = CONSUMER
-    producer = _op(bank)
-    producer.actor_pool.has_actor.return_value = False
-    producer.owns_data_task = lambda lineage_task_id: True
-    kept = _alive_input(0)
-
-    producer.withhold_kept_inputs("plan_a", [kept])
-
-    assert producer._reconstruction_outputs == {
-        "plan_a": {kept.dependency: kept.bundle}
-    }
-    bank.on_output_withheld.assert_not_called()
-    assert producer._withheld_producer == {}
-
-
-def test_withheld_kept_inputs_are_marked_in_the_bank():
+def test_withheld_reused_inputs_are_marked_in_the_bank():
     bank = MagicMock()
     bank.producer_actor_id.return_value = PRODUCER
     producer = _op(bank)
     producer.actor_pool.has_actor.return_value = True
     producer.owns_data_task = lambda lineage_task_id: True
-    kept = [_alive_input(0), _alive_input(1)]
+    reused = [_alive_input(0), _alive_input(1)]
 
-    producer.withhold_kept_inputs("plan_a", kept)
+    producer.withhold_reused_inputs("plan_a", reused)
 
-    assert producer.withholds_any("plan_a", [kept[1].dependency])
-    assert not producer.withholds_any("plan_b", [kept[1].dependency])
-    refs = [k.bundle.blocks[0].ref for k in kept]
+    assert producer.withholds_any("plan_a", [reused[1].dependency])
+    assert not producer.withholds_any("plan_b", [reused[1].dependency])
+    refs = [r.bundle.blocks[0].ref for r in reused]
     assert [c.kwargs["ref"] for c in bank.on_output_withheld.call_args_list] == refs
     # The withheld-deadlock check finds the actor each one is charged to.
     assert producer._withheld_producer == {
@@ -332,8 +274,8 @@ def test_withheld_kept_inputs_are_marked_in_the_bank():
     }
 
 
-def test_deadlock_check_sees_the_rebuild_a_kept_input_waits_on():
-    """A plan that holds only a kept input still waits on the lost input's
+def test_deadlock_check_sees_the_rebuild_a_reused_input_waits_on():
+    """A plan that holds only a reused input still waits on the lost input's
     producer task, so the withheld-deadlock check counts it as unstarted."""
     from ray.data._internal.execution.lineage_tracker import LineageTracker
 
