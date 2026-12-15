@@ -2,8 +2,14 @@
 
 A replica normally sends one Ray task per call to a node host. The opt-in
 channel multiplexes the reads in CHANNEL_METHODS over one TCP connection per
-replica and host. Calls that can change state always travel via Ray. A broken
-connection can lose a reply after execution, so only reads may be replayed.
+replica event loop and host. Calls that can change state always travel via
+Ray.
+
+The channel answers a call with its result or not at all. When the method
+raises, the reply is too large, the host stops answering or the connection
+breaks, the caller gets ``HostChannelError`` and repeats the call through
+Ray, so results, errors and timeouts are those of a Ray call. Only reads are
+served, so the repeat is safe.
 
 Enable this only on a trusted, isolated node network. The endpoint listens on
 the node IP. The client obtains a token from the actor and sends it before
@@ -12,31 +18,43 @@ A network observer could read them and reuse the token.
 """
 
 import asyncio
-import builtins
 import hmac
 import logging
 import secrets
+import socket
 import struct
-from typing import Any, Dict, FrozenSet, Optional, Set
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
 import msgpack
 
 logger = logging.getLogger(__name__)
 
 _HEADER = struct.Struct("!I")
-# Maximum frame size for a request or file-read response.
-_MAX_FRAME_BYTES = 1 << 30
+# A request is a method name, ids and a wait time. A reply above its limit
+# isn't sent: its caller gets the result through Ray.
+_MAX_REQUEST_BYTES = 1 << 20
+_MAX_REPLY_BYTES = 16 << 20
 # Largest first frame (the token) a connection may send.
 _MAX_HELLO_BYTES = 256
-# How long a new connection may take to present its token.
-_HELLO_SECONDS = 10.0
-# Above this much unsent data, a call's reply waits for the connection to
-# drain first, so a burst of large calls can't buffer without bound.
-_DRAIN_ABOVE_BYTES = 4 << 20
+# How long a new connection may take to present its token, and how many may
+# be doing so at once: the server's process hosts every sandbox on its node.
+_HELLO_SECONDS = 2.0
+_MAX_UNAUTHENTICATED = 16
+# Calls one connection may have running; a replica's calls beyond this use Ray.
+_MAX_CALLS_PER_CONNECTION = 10_000
+# A peer that vanished without closing its connection is noticed in about
+# 30 s: by probes while the connection is idle and, on Linux, by a bound on
+# how long sent data may stay unacknowledged (milliseconds).
+_KEEPALIVE = (
+    ("TCP_KEEPIDLE", 10),
+    ("TCP_KEEPINTVL", 5),
+    ("TCP_KEEPCNT", 4),
+    ("TCP_USER_TIMEOUT", 30_000),
+)
 
 
 class HostChannelError(ConnectionError):
-    """The connection to a node host's channel failed; retry through Ray."""
+    """The channel did not answer a call; repeat it through Ray."""
 
 
 def _frame(data: bytes) -> bytes:
@@ -54,22 +72,39 @@ async def _read_bytes(reader: asyncio.StreamReader, limit: int) -> bytes:
     return await reader.readexactly(size)
 
 
-async def _read_frame(reader: asyncio.StreamReader) -> Any:
-    data = await _read_bytes(reader, _MAX_FRAME_BYTES)
+async def _read_frame(reader: asyncio.StreamReader, limit: int) -> Any:
+    data = await _read_bytes(reader, limit)
     return msgpack.unpackb(data, raw=False, strict_map_key=False)
 
 
-def _error(exc: BaseException) -> Dict[str, str]:
-    return {"type": type(exc).__name__, "message": str(exc)}
+def _keep_alive(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in _KEEPALIVE:
+        option = getattr(socket, name, None)  # None where the platform lacks it
+        if option is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
 
 
-def _exception(error: Dict[str, str]) -> Exception:
-    """The exception a host raised: a builtin type as itself, else RuntimeError."""
-    kind = getattr(builtins, error.get("type", ""), None)
-    message = error.get("message", "")
-    if isinstance(kind, type) and issubclass(kind, Exception):
-        return kind(message)
-    return RuntimeError(f"{error.get('type')}: {message}")
+def _use_ray(call_id: Any, reason: str) -> bytes:
+    """The reply that makes the caller repeat its call through Ray."""
+    return _pack([call_id, False, reason])
+
+
+def _reply(call_id: Any, result: Any) -> bytes:
+    """The reply that carries ``result``, or ``_use_ray`` if it can't be sent."""
+    # Measured before packing, so a large file or output isn't copied on the
+    # host's event loop only to be refused.
+    values = result.values() if isinstance(result, dict) else (result,)
+    if sum(len(v) for v in values if isinstance(v, (bytes, str))) <= _MAX_REPLY_BYTES:
+        try:
+            data = _pack([call_id, True, result])
+        except Exception as exc:  # noqa: BLE001 - a result msgpack can't carry
+            return _use_ray(call_id, repr(exc))
+        # Text beyond ASCII packs to more bytes than the characters counted.
+        if len(data) <= _MAX_REPLY_BYTES:
+            return data
+    return _use_ray(call_id, "the reply exceeds the channel's limit")
 
 
 class HostChannelServer:
@@ -83,54 +118,80 @@ class HostChannelServer:
     def __init__(self, target: Any, methods: FrozenSet[str]) -> None:
         self._target = target
         self._methods = methods
-        self._token = secrets.token_hex(32)
         self._server: Optional[asyncio.AbstractServer] = None
-        self._start_lock = asyncio.Lock()
-        self._address = ""
+        # How to connect, token included, while listening.
+        self._endpoint: Optional[Dict[str, Any]] = None
+        # Starts and closes take turns, so the last one decides.
+        self._lock = asyncio.Lock()
         self._writers: Set[asyncio.StreamWriter] = set()
+        self._unauthenticated = 0
         # The loop keeps only weak references to tasks.
         self._calls: Set[asyncio.Task] = set()
 
     async def start(self, address: str) -> Dict[str, Any]:
-        """Listen on ``address`` (once) and return how to connect."""
-        async with self._start_lock:  # concurrent first calls share one server
+        """Listen on ``address`` unless already listening; return how to connect."""
+        async with self._lock:
             if self._server is None:
                 self._server = await asyncio.start_server(
                     self._serve, host=address, port=0
                 )
-                self._address = address
-        port = self._server.sockets[0].getsockname()[1]
-        return {"address": self._address, "port": port, "token": self._token}
+                self._endpoint = {
+                    "address": address,
+                    "port": self._server.sockets[0].getsockname()[1],
+                    "token": secrets.token_hex(32),
+                }
+            return dict(self._endpoint)
 
-    def close(self) -> None:
-        """Stop listening and drop every connection (callers fall back to Ray)."""
-        if self._server is not None:
-            self._server.close()
-        for writer in list(self._writers):
-            writer.close()
+    async def close(self) -> None:
+        """Stop listening, drop every connection and forget the token.
+
+        Callers fall back to Ray. A later ``start`` listens on a new port
+        with a new token.
+        """
+        async with self._lock:
+            if self._server is not None:
+                self._server.close()
+            self._server = self._endpoint = None
+            for writer in list(self._writers):
+                writer.close()
+
+    async def _has_token(self, reader: asyncio.StreamReader) -> bool:
+        if self._unauthenticated >= _MAX_UNAUTHENTICATED:
+            return False
+        self._unauthenticated += 1
+        try:
+            # Raw bytes, compared before this peer's input is decoded at all.
+            hello = await asyncio.wait_for(
+                _read_bytes(reader, _MAX_HELLO_BYTES), _HELLO_SECONDS
+            )
+        finally:
+            self._unauthenticated -= 1
+        endpoint = self._endpoint
+        return endpoint is not None and hmac.compare_digest(
+            hello, endpoint["token"].encode()
+        )
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         self._writers.add(writer)
         try:
-            # Raw bytes, compared before this peer's input is decoded at all.
-            token = await asyncio.wait_for(
-                _read_bytes(reader, _MAX_HELLO_BYTES), _HELLO_SECONDS
-            )
-            if not hmac.compare_digest(token, self._token.encode()):
+            if not await self._has_token(reader):
                 return
+            _keep_alive(writer)
+            write_lock = asyncio.Lock()
+            slots = asyncio.Semaphore(_MAX_CALLS_PER_CONNECTION)
             while True:
-                call_id, method, args, kwargs = await _read_frame(reader)
+                request = await _read_frame(reader, _MAX_REQUEST_BYTES)
                 task = asyncio.ensure_future(
-                    self._call(writer, call_id, method, args, kwargs)
+                    self._call(writer, write_lock, slots, *request)
                 )
                 self._calls.add(task)
                 task.add_done_callback(self._calls.discard)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
             pass
         except Exception as exc:  # noqa: BLE001 - a bad peer must not kill the host
-            logger.warning("Closing a host channel connection: %s", exc)
+            logger.warning("Closing a host channel connection: %r", exc)
         finally:
             self._writers.discard(writer)
             writer.close()
@@ -138,32 +199,42 @@ class HostChannelServer:
     async def _call(
         self,
         writer: asyncio.StreamWriter,
-        call_id: int,
+        write_lock: asyncio.Lock,
+        slots: asyncio.Semaphore,
+        call_id: Any,
         method: str,
         args: list,
         kwargs: dict,
     ) -> None:
+        result: Any = None
+        refusal: Optional[str] = None
         try:
             if method not in self._methods:
-                raise AttributeError(f"{method!r} is not served over the host channel")
-            result = getattr(self._target, method)(*args, **kwargs)
-            if asyncio.iscoroutine(result):
-                result = await result
-            reply = [call_id, True, result]
-        except Exception as exc:  # noqa: BLE001 - sent to the caller
-            reply = [call_id, False, _error(exc)]
-        try:
-            data = _pack(reply)
-        except Exception as exc:  # noqa: BLE001 - a result msgpack can't carry
-            # The caller repeats the call through Ray, which can.
-            data = _pack([call_id, False, _error(HostChannelError(repr(exc)))])
-        if writer.is_closing():
-            return
-        writer.write(data)
-        try:
-            await writer.drain()
-        except ConnectionError:
-            pass
+                refusal = f"{method!r} is not served over the host channel"
+            elif slots.locked():
+                refusal = "too many calls in flight on this connection"
+            else:
+                async with slots:
+                    result = getattr(self._target, method)(*args, **kwargs)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+        except BaseException:  # noqa: BLE001 - the caller's Ray call reports it
+            # Logged here with its traceback; a cancellation is answered too,
+            # so no caller waits for a reply that will never come.
+            logger.exception("Host channel call %r failed", method)
+            refusal = "the call failed on the host"
+        # One reply at a time is packed and waits in the connection's buffer.
+        async with write_lock:
+            if writer.is_closing():
+                return
+            if refusal is None:
+                writer.write(_reply(call_id, result))
+            else:
+                writer.write(_use_ray(call_id, refusal))
+            try:
+                await writer.drain()
+            except OSError:
+                pass
 
 
 class HostChannel:
@@ -176,28 +247,35 @@ class HostChannel:
         self._endpoint = endpoint
         self._writer: Optional[asyncio.StreamWriter] = None
         self._reader_task: Optional[asyncio.Task] = None
-        self._pending: Dict[int, asyncio.Future] = {}
+        # Call id -> the call's future and the timer of its deadline.
+        self._pending: Dict[int, Tuple[asyncio.Future, asyncio.TimerHandle]] = {}
         self._next_id = 0
-        self._drain_lock = asyncio.Lock()
-        self.closed = False
+        # Why the channel stopped working, once it has.
+        self.error: Optional[HostChannelError] = None
 
     async def connect(self) -> None:
         reader, writer = await asyncio.open_connection(
             self._endpoint["address"], self._endpoint["port"]
         )
+        _keep_alive(writer)
         writer.write(_frame(self._endpoint["token"].encode()))
         self._writer = writer
         self._reader_task = asyncio.ensure_future(self._read_replies(reader))
 
     @property
     def ready(self) -> bool:
-        return self._writer is not None and not self.closed
+        return self._writer is not None and self.error is None
 
-    def call(self, method: str, args: tuple, kwargs: dict) -> "asyncio.Future[Any]":
-        """Send a call now; the future resolves to its result or exception.
+    def call(
+        self, method: str, args: tuple, kwargs: dict, timeout: float
+    ) -> "asyncio.Future[Any]":
+        """Send a call now; the future resolves to its result.
 
-        Arguments must be plain data (msgpack); others raise
-        ``HostChannelError``, so the caller uses Ray instead.
+        The future fails with ``HostChannelError`` when the channel can't
+        answer the call, and so does sending arguments msgpack can't carry:
+        the caller uses Ray instead. A call still unanswered after
+        ``timeout`` seconds, awaited or not, means the host has stopped
+        answering: it closes the channel, which fails every unanswered call.
         """
         if not self.ready:
             raise HostChannelError("the host channel is not connected")
@@ -207,54 +285,54 @@ class HostChannel:
             data = _pack([call_id, method, list(args), kwargs])
         except Exception as exc:
             raise HostChannelError(f"arguments msgpack can't carry: {exc}") from exc
-        future = asyncio.get_running_loop().create_future()
-        self._pending[call_id] = future
+        if len(data) > _MAX_REQUEST_BYTES:
+            raise HostChannelError("the arguments exceed the channel's limit")
+        loop = asyncio.get_running_loop()
         try:
             self._writer.write(data)
         except Exception as exc:
-            self._pending.pop(call_id, None)
-            self._fail(HostChannelError(f"host channel write failed: {exc}"))
-            raise HostChannelError(str(exc)) from exc
-        if self._writer.transport.get_write_buffer_size() > _DRAIN_ABOVE_BYTES:
-            return asyncio.ensure_future(self._drained(future))
+            error = HostChannelError(f"host channel write failed: {exc!r}")
+            self._fail(error)
+            raise error from exc
+        future = loop.create_future()
+        timer = loop.call_later(
+            timeout,
+            self._fail,
+            HostChannelError(f"no reply to a {method} call in {timeout:g} s"),
+        )
+        self._pending[call_id] = (future, timer)
         return future
 
-    async def _drained(self, future: "asyncio.Future[Any]") -> Any:
-        try:
-            async with self._drain_lock:
-                await self._writer.drain()
-        except ConnectionError as exc:
-            self._fail(HostChannelError(f"host channel lost: {exc!r}"))
-        return await future
-
     async def _read_replies(self, reader: asyncio.StreamReader) -> None:
-        error: BaseException = HostChannelError("the host closed the channel")
+        error = HostChannelError("the host closed the channel")
         try:
             while True:
-                call_id, ok, value = await _read_frame(reader)
-                future = self._pending.pop(call_id, None)
-                if future is None or future.done():
+                call_id, ok, value = await _read_frame(reader, _MAX_REPLY_BYTES)
+                future, timer = self._pending.pop(call_id, (None, None))
+                if future is None:
                     continue
-                if ok:
+                timer.cancel()
+                if future.done():
+                    continue  # its caller stopped waiting
+                if ok is True:
                     future.set_result(value)
-                elif value.get("type") == HostChannelError.__name__:
-                    future.set_exception(HostChannelError(value.get("message", "")))
                 else:
-                    future.set_exception(_exception(value))
-        except (asyncio.IncompleteReadError, ConnectionError) as exc:
-            error = HostChannelError(f"host channel lost: {exc!r}")
+                    future.set_exception(HostChannelError(str(value)))
         except asyncio.CancelledError:
             error = HostChannelError("host channel closed")
             raise
-        except Exception as exc:  # noqa: BLE001
-            error = HostChannelError(f"host channel failed: {exc!r}")
+        except Exception as exc:  # noqa: BLE001 - a lost or garbled connection
+            error = HostChannelError(f"host channel lost: {exc!r}")
         finally:
             self._fail(error)
 
-    def _fail(self, error: BaseException) -> None:
-        self.closed = True
+    def _fail(self, error: HostChannelError) -> None:
+        """Close the channel; every unanswered call fails with ``error``."""
+        if self.error is None:
+            self.error = error
         pending, self._pending = self._pending, {}
-        for future in pending.values():
+        for future, timer in pending.values():
+            timer.cancel()
             if not future.done():
                 future.set_exception(error)
         if self._writer is not None:

@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ray.experimental.sandbox.http.host import SandboxHost
 from ray.experimental.sandbox.http.host_channel import HostChannel, HostChannelError
@@ -51,10 +51,15 @@ _FULL_HOST_SECONDS = 1.0
 _LIST_HOSTS_SECONDS = 10.0
 # How long prestart waits for the hosts it started to answer.
 _PRESTART_SECONDS = 300.0
-# After a host channel fails to connect or breaks, calls to that host go
-# through Ray for this long before the next attempt.
+# The least time between two attempts to connect a host's channel. Calls to
+# that host go through Ray until an attempt succeeds.
 _CHANNEL_RETRY_SECONDS = 30.0
 _CHANNEL_CONNECT_SECONDS = 10.0
+# A channel call still unanswered this long after its own wait_seconds closes
+# the channel, and calls to that host use Ray, which notices a dead node.
+# Longer than the facade waits for any call, so a call never fails over the
+# channel sooner than it would over Ray.
+_CHANNEL_REPLY_SECONDS = 15.0
 # A hosted sandbox's id names its node, so any resolver finds the sandbox
 # without a registry: "sb-", then the first _NODE_PREFIX_CHARS hex characters
 # of the node id, a marker that hex never contains, and random hex, 22
@@ -77,14 +82,27 @@ def _hosted_sandbox_id(node_id: str) -> str:
 class _ChannelSlot:
     """One event loop's channel to one node host (see host_channel)."""
 
-    __slots__ = ("channel", "connecting", "retry_at", "task")
+    __slots__ = ("channel", "name", "retry_at", "task", "warned")
 
-    def __init__(self) -> None:
+    def __init__(self, name: str) -> None:
+        # The host actor's name, which ends with its node's id.
+        self.name = name
         self.channel: Optional[HostChannel] = None
-        self.connecting = False
         self.retry_at = 0.0
-        # The connect task (the loop keeps only weak references to tasks).
+        # The connect task while one runs (the loop keeps only weak
+        # references to tasks).
         self.task: Optional[asyncio.Task] = None
+        self.warned = False
+
+    def unusable(self, reason: Any) -> None:
+        """Log why the host's calls use Ray: one warning until a channel connects."""
+        logger.log(
+            logging.DEBUG if self.warned else logging.WARNING,
+            "No channel to sandbox node host %s (its calls use Ray): %r",
+            self.name,
+            reason,
+        )
+        self.warned = True
 
     def close(self) -> None:
         """Run on the slot's event loop, including when evicted by a worker."""
@@ -117,13 +135,19 @@ class _HostedCall:
         resolver = handle._resolver
         # Only methods in the host's read-only allowlist can be replayed.
         channel = (
-            resolver.host_channel(handle.host)
+            resolver._channel_for(handle.host, handle.host_name)
             if resolver is not None and method in CHANNEL_METHODS
             else None
         )
         if channel is not None:
             try:
-                self._sent = channel.call(method, (handle.sandbox_id, *args), kwargs)
+                self._sent = channel.call(
+                    method,
+                    (handle.sandbox_id, *args),
+                    kwargs,
+                    # Every caller passes its long-poll budget by keyword.
+                    float(kwargs.get("wait_seconds") or 0.0) + _CHANNEL_REPLY_SECONDS,
+                )
             except HostChannelError:
                 self._sent = None
         if self._sent is None:
@@ -527,18 +551,12 @@ class RayActorHandleResolver:
         handle.host = host
         return host
 
-    def host_channel(self, host: Any) -> Optional[HostChannel]:
+    def _channel_for(self, host: Any, name: str) -> Optional[HostChannel]:
         """A connected channel to ``host`` for calls on this event loop, or None.
 
-        With ``host_channel`` set, the first call to a host from a loop starts
-        connecting in the background; calls go through Ray until it is up,
-        and for _CHANNEL_RETRY_SECONDS after it fails or breaks.
-
-        Args:
-            host: A ``SandboxNodeHost`` actor handle.
-
-        Returns:
-            The channel, or None while there is no usable one.
+        With ``host_channel`` set, a call that finds no usable channel to its
+        host starts connecting one in the background, at most once per
+        _CHANNEL_RETRY_SECONDS. Calls go through Ray until it is up.
         """
         if not self._settings.host_channel:
             return None
@@ -550,13 +568,15 @@ class RayActorHandleResolver:
         with self._lock:
             slot = self._channels.get(key)
             if slot is None:
-                slot = self._channels[key] = _ChannelSlot()
+                slot = self._channels[key] = _ChannelSlot(name)
         channel = slot.channel
-        if channel is not None and channel.ready:
-            return channel
+        if channel is not None:
+            if channel.ready:
+                return channel
+            slot.channel = None
+            slot.unusable(channel.error)
         now = time.monotonic()
-        if not slot.connecting and now >= slot.retry_at:
-            slot.connecting = True
+        if slot.task is None and now >= slot.retry_at:
             slot.retry_at = now + _CHANNEL_RETRY_SECONDS
             slot.task = loop.create_task(self._open_channel(slot, host))
         return None
@@ -569,33 +589,36 @@ class RayActorHandleResolver:
             )
             channel = HostChannel(endpoint)
             await asyncio.wait_for(channel.connect(), _CHANNEL_CONNECT_SECONDS)
-            if slot.channel is not None:
-                slot.channel.close()
             slot.channel = channel
+            slot.warned = False
+            logger.info("Connected a channel to sandbox node host %s", slot.name)
         except Exception as exc:  # noqa: BLE001 - Ray carries the calls meanwhile
-            logger.info("No channel to sandbox node host (using Ray calls): %s", exc)
+            slot.unusable(exc)
         finally:
             if channel is not None and channel is not slot.channel:
                 channel.close()
-            slot.connecting = False
             slot.task = None
 
-    def _discard_channels(self, host: Any) -> None:
-        """Forget all connections to a retired actor without touching its replacement."""
-        actor_id = host._actor_id.hex()
+    def _close_channels(self, retired: Callable[[str, "_ChannelSlot"], bool]) -> None:
+        """Forget and close the slots ``retired`` picks by actor id and slot."""
         with self._lock:
-            retired = [
+            slots = [
                 (key[1], self._channels.pop(key))
-                for key in list(self._channels)
-                if key[0] == actor_id
+                for key, slot in list(self._channels.items())
+                if retired(key[0], slot)
             ]
-        for loop, slot in retired:
+        for loop, slot in slots:
             try:
                 loop.call_soon_threadsafe(slot.close)
             except RuntimeError:
                 # A loop may already have shut down in another thread.
                 if not loop.is_closed():
                     raise
+
+    def _discard_channels(self, host: Any) -> None:
+        """Forget all connections to a retired actor without touching its replacement."""
+        actor_id = host._actor_id.hex()
+        self._close_channels(lambda slot_actor_id, _: slot_actor_id == actor_id)
 
     def _drop_node_host(self, node_id: str, handle: Any) -> None:
         """Forget a cached host that has died, so the next use starts another."""
@@ -633,6 +656,10 @@ class RayActorHandleResolver:
                 self._nodes, self._nodes_at = nodes, time.monotonic()
                 self._node_prefixes = prefixes
                 self._node_resources = resources
+            # No call may ever notice that the host on a node that left is gone.
+            self._close_channels(
+                lambda _, slot: slot.name[len(NODE_HOST_PREFIX) :] not in resources
+            )
         finally:
             with self._lock:
                 self._refreshing_nodes = False
