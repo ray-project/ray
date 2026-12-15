@@ -1305,9 +1305,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        info = self.get_actor_info()
-        if info.pending > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1691,7 +1688,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
+        if info.running == 0:
             return False
         if not self._data_tasks:
             return False

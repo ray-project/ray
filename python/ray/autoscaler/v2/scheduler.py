@@ -866,7 +866,12 @@ class SchedulingNode:
         # Compute the number of resource types being scheduled.
         num_matching_resource_types = 0
         sched_resource_types = set()
+        previous_request = None
         for req in sched_requests:
+            # Counted requests expand to consecutive references to one protobuf.
+            if req is previous_request:
+                continue
+            previous_request = req
             for resource_name, v in req.resources_bundle.items():
                 if v > 0:
                     sched_resource_types.add(resource_name)
@@ -893,9 +898,7 @@ class SchedulingNode:
             # TODO: we should also generalize this optimization for accelerators.
             # https://github.com/ray-project/ray/issues/43079
             is_gpu_node = self.total_resources.get("GPU", 0) > 0
-            any_gpu_requests = any(
-                r.resources_bundle.get("GPU", 0) > 0 for r in sched_requests
-            )
+            any_gpu_requests = "GPU" in sched_resource_types
             if is_gpu_node and not any_gpu_requests:
                 gpu_ok = False
 
