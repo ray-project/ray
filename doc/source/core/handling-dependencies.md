@@ -869,6 +869,28 @@ Remote URIs support `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz` archive formats. Su
 The `smart_open`, `boto3`, `google-cloud-storage`, `azure-storage-blob`, and `azure-identity` packages aren't installed by default, and specifying them in the `pip` section of your `runtime_env` isn't sufficient. The relevant packages must already be installed on all nodes of the cluster when Ray starts.
 :::
 
+### Verify remote archive integrity
+
+Append `#sha256=<64 hexadecimal characters>` to a remote `working_dir` URI or a remote archive in `py_modules` to check its SHA-256 before extraction:
+
+```python
+import hashlib
+from pathlib import Path
+
+digest = hashlib.sha256(Path("code.tar.gz").read_bytes()).hexdigest()
+runtime_env = {"working_dir": f"s3://example_bucket/code.tar.gz#sha256={digest}"}
+```
+
+Ray hashes the raw downloaded archive bytes, including compression. A mismatch fails runtime environment setup before extraction. Ray removes the fragment before fetching the archive and preserves any query parameters, including signed URLs. The URI and expected digest together identify the node-local cache entry, so requests with different digests don't share cached contents.
+
+Obtain the expected digest from a trusted source, such as the local archive you upload. Downloading both the archive and its digest from the same writable location doesn't protect against replacement of both. Verification checks new downloads; it doesn't check changes to an already extracted node-local cache. Overwriting or deleting the remote object can still cause jobs to fail.
+
+SHA-256 fragments support remote archive formats, including `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz`. They aren't supported for wheels, GCS-managed packages, or `local://` directories. URIs without a SHA-256 fragment keep their existing behavior.
+
+:::{warning}
+Upgrade all submitting clients and cluster nodes to a Ray version that supports SHA-256 fragments before relying on verification. Older Ray versions don't enforce the fragment.
+:::
+
 ## Hosting a dependency on a remote Git provider: Step-by-step guide
 
 You can store your dependencies in repositories on a remote Git provider, such as GitHub, Bitbucket, or GitLab, and periodically push changes to keep them updated. This section describes how to store a dependency on GitHub and use it in your runtime environment.

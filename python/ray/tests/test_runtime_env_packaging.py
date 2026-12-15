@@ -18,7 +18,7 @@ from shutil import copytree, make_archive, rmtree
 import pytest
 
 import ray
-from ray._common.runtime_env_uri import parse_uri
+from ray._common.runtime_env_uri import parse_uri, split_uri_sha256
 from ray._private.ray_constants import (
     KV_NAMESPACE_PACKAGE,
 )
@@ -1117,6 +1117,209 @@ def test_upload_working_dir_archive_with_upload_fn(tmp_path, extension, mode):
     # Verify the working_dir was replaced with a GCS URI
     expected_uri = get_uri_for_package(archive_path)
     assert result["working_dir"] == expected_uri
+
+
+class TestRemoteURIIntegrity:
+    @pytest.mark.parametrize(
+        "protocol", ["https", "s3", "gs", "azure", "abfss", "file"]
+    )
+    @pytest.mark.parametrize("extension", [".zip", ".tar.gz", ".tgz", ".tar.xz"])
+    def test_cache_identity(self, protocol, extension):
+        source = f"{protocol}://bucket/archive{extension}"
+        uri = source + "#sha256=" + "a" * 64
+        parsed_protocol, name = parse_uri(uri)
+        assert parsed_protocol.value == protocol
+        assert (
+            name == f"{protocol}_{hashlib.sha256(uri.encode()).hexdigest()}{extension}"
+        )
+        assert name != parse_uri(source)[1]
+        assert name != parse_uri(source + "#sha256=" + "b" * 64)[1]
+
+    @pytest.mark.parametrize(
+        "digest", ["", "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "&x=1"]
+    )
+    def test_invalid_digest(self, digest):
+        with pytest.raises(ValueError, match="SHA-256"):
+            parse_uri("https://example.com/archive.zip#sha256=" + digest)
+
+    @pytest.mark.parametrize(
+        "source",
+        ["gcs://archive.zip", "local:///app", "pip://environment", "s3://bucket/a.whl"],
+    )
+    def test_reject_unsupported_package(self, source):
+        with pytest.raises(ValueError, match="SHA-256"):
+            parse_uri(source + "#sha256=" + "a" * 64)
+
+    def test_preserve_query_and_other_fragments(self):
+        source = "https://example.com/archive.zip?token=a%2Fb%2B&key=x%20y"
+        assert split_uri_sha256(source + "#sha256=" + "A" * 64) == (source, "a" * 64)
+        assert split_uri_sha256(source + "#other-fragment") == (
+            source + "#other-fragment",
+            None,
+        )
+
+    @pytest.mark.parametrize("field", ["working_dir", "py_modules"])
+    def test_runtime_env_round_trip(self, field):
+        from ray.runtime_env import RuntimeEnv
+
+        uri = "https://example.com/archive.tar.gz#sha256=" + "a" * 64
+        value = [uri] if field == "py_modules" else uri
+        runtime_env = RuntimeEnv(**{field: value})
+        assert RuntimeEnv.deserialize(runtime_env.serialize())[field] == value
+        with pytest.raises(ValueError, match="not a valid URI"):
+            RuntimeEnv(**{field: [uri[:-1]] if field == "py_modules" else uri[:-1]})
+
+    def test_http_compressed_archive(self, tmp_path):
+        import gzip
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        payload = gzip.compress(b"stored archive bytes")
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            source = f"http://127.0.0.1:{server.server_port}/archive.tar.gz?token=a%2Fb"
+            digest = hashlib.sha256(payload).hexdigest()
+            destination = tmp_path / "archive.tar.gz"
+            ProtocolsProvider.download_remote_uri(
+                "http", source + "#sha256=" + digest, destination
+            )
+            assert destination.read_bytes() == payload
+            assert paths == ["/archive.tar.gz?token=a%2Fb"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    @pytest.mark.parametrize("protocol", ["http", "https"])
+    def test_http_raw_bytes_and_query(self, tmp_path, monkeypatch, protocol):
+        import gzip
+
+        import smart_open
+
+        payload = gzip.compress(b"raw archive bytes")
+        source = f"{protocol}://example.com/archive.tar.gz?token=a%2Fb&key=x%20y"
+        digest = hashlib.sha256(payload).hexdigest()
+        calls = []
+
+        def fake_open(uri, mode, **kwargs):
+            calls.append((uri, mode, kwargs))
+            return io.BytesIO(payload)
+
+        monkeypatch.setattr(smart_open, "open", fake_open)
+        destination = tmp_path / "archive.tar.gz"
+        ProtocolsProvider.download_remote_uri(
+            protocol, source + "#sha256=" + digest, destination
+        )
+        assert destination.read_bytes() == payload
+        assert len(calls) == 1
+        assert calls[0][0:2] == (source, "rb")
+        assert calls[0][2]["compression"] == "disable"
+        assert "headers" in calls[0][2]["transport_params"]
+        assert list(tmp_path.iterdir()) == [destination]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extension,mode",
+        [(".zip", None), (".tar.gz", "w:gz"), (".tgz", "w:gz"), (".tar.xz", "w:xz")],
+    )
+    async def test_verify_before_extract_and_cache(
+        self, tmp_path, monkeypatch, extension, mode
+    ):
+        source = tmp_path / ("source" + extension)
+        payload = b"verified code"
+        if mode is None:
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("top_level/result.txt", payload)
+        else:
+            with tarfile.open(source, mode) as archive:
+                info = tarfile.TarInfo("top_level/result.txt")
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+        original = source.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        uri = source.as_uri() + "#sha256=" + digest
+        cache = tmp_path / "cache"
+        cache.mkdir()
+
+        # Even an unpinned cache entry must not satisfy a pinned request.
+        unpinned = await download_and_unpack_package(source.as_uri(), str(cache))
+        source.write_bytes(b"overwritten object")
+        extracts = []
+
+        def reject_extraction(**kwargs):
+            extracts.append(kwargs)
+            raise AssertionError("unverified bytes reached extraction")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(packaging_module, "unzip_package", reject_extraction)
+            patch.setattr(packaging_module, "untar_package", reject_extraction)
+            with pytest.raises(ValueError, match="SHA-256 mismatch"):
+                await download_and_unpack_package(uri, str(cache))
+        assert not extracts
+        assert not get_local_dir_from_uri(uri, str(cache)).exists()
+        assert sorted(cache.iterdir()) == sorted(
+            [
+                Path(unpinned),
+                cache / (parse_uri(source.as_uri())[1] + ".lock"),
+                cache / (parse_uri(uri)[1] + ".lock"),
+            ]
+        )
+
+        # A failed verification leaves no cache entry and can be retried.
+        source.write_bytes(original)
+        result = await download_and_unpack_package(uri, str(cache))
+        assert Path(result, "result.txt").read_bytes() == payload
+        assert result != unpinned
+        source.unlink()
+        assert await download_and_unpack_package(uri, str(cache)) == result
+        with pytest.raises(FileNotFoundError):
+            await download_and_unpack_package(uri.replace(digest, "0" * 64), str(cache))
+
+    @pytest.mark.parametrize("failure", ["mismatch", "read_error"])
+    def test_download_failure_cleanup(self, tmp_path, monkeypatch, failure):
+        import smart_open
+
+        class FailingStream(io.BytesIO):
+            def read(self, size=-1):
+                assert size == 1024 * 1024
+                if self.tell():
+                    raise OSError("interrupted download")
+                return super().read(size)
+
+        def fake_open(*args, **kwargs):
+            return (
+                FailingStream(b"wrong bytes")
+                if failure == "read_error"
+                else io.BytesIO(b"wrong bytes")
+            )
+
+        monkeypatch.setattr(smart_open, "open", fake_open)
+        destination = tmp_path / "archive.zip"
+        destination.write_bytes(b"previous verified download")
+        error = OSError if failure == "read_error" else ValueError
+        with pytest.raises(error):
+            ProtocolsProvider.download_remote_uri(
+                "https",
+                "https://example.com/archive.zip#sha256=" + "0" * 64,
+                destination,
+            )
+        assert destination.read_bytes() == b"previous verified download"
+        assert list(tmp_path.iterdir()) == [destination]
 
 
 @pytest.mark.asyncio

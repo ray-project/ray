@@ -1,9 +1,12 @@
+import hashlib
 import os
 import shutil
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ray._common.runtime_env_uri import Protocol
+from ray._common.runtime_env_uri import Protocol, split_uri_sha256
 
 RAY_RUNTIME_ENV_HTTP_USER_AGENT_ENV_VAR = "RAY_RUNTIME_ENV_HTTP_USER_AGENT"
 RAY_RUNTIME_ENV_BEARER_TOKEN_ENV_VAR = "RAY_RUNTIME_ENV_BEARER_TOKEN"
@@ -235,14 +238,14 @@ class ProtocolsProvider:
                 + cls._MISSING_DEPENDENCIES_WARNING
             )
 
-        def open_file(uri, mode, *, transport_params=None):
+        def open_file(uri, mode, *, transport_params=None, **kwargs):
             params = {
                 "headers": cls._http_headers(),
                 "timeout": 60,
             }
             if transport_params:
                 params.update(transport_params)
-            return smart_open_open(uri, mode, transport_params=params)
+            return smart_open_open(uri, mode, transport_params=params, **kwargs)
 
         return open_file, None
 
@@ -257,8 +260,11 @@ class ProtocolsProvider:
 
         Raises:
             ImportError: If required dependencies for the protocol are not installed.
+            ValueError: If an optional URI SHA-256 pin is invalid or doesn't match
+                the downloaded archive bytes.
         """
         assert protocol in cls.get_remote_protocols()
+        source_uri, expected_sha256 = split_uri_sha256(source_uri)
 
         tp = None
         open_file = None
@@ -289,9 +295,33 @@ class ProtocolsProvider:
                     + cls._MISSING_DEPENDENCIES_WARNING
                 )
 
-        with open_file(source_uri, "rb", transport_params=tp) as fin:
-            with open(dest_file, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
+        with ExitStack() as stack:
+            download_file = dest_file
+            open_kwargs = {}
+            if expected_sha256 is not None:
+                staging = stack.enter_context(
+                    TemporaryDirectory(dir=os.path.dirname(dest_file))
+                )
+                download_file = os.path.join(staging, "archive")
+                if protocol not in ("file", "abfss"):
+                    # Hash the stored archive, not smart_open's decompressed stream.
+                    open_kwargs["compression"] = "disable"
+
+            with open_file(
+                source_uri, "rb", transport_params=tp, **open_kwargs
+            ) as fin, open(download_file, "wb") as fout:
+                if expected_sha256 is None:
+                    shutil.copyfileobj(fin, fout)
+                else:
+                    digest = hashlib.sha256()
+                    while chunk := fin.read(1024 * 1024):
+                        digest.update(chunk)
+                        fout.write(chunk)
+
+            if expected_sha256 is not None:
+                if digest.hexdigest() != expected_sha256:
+                    raise ValueError("Runtime environment archive SHA-256 mismatch")
+                os.replace(download_file, dest_file)
 
 
 def _download_remote_uri(self, source_uri, dest_file):
