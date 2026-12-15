@@ -89,9 +89,9 @@ def _build_gpu_cdi_devices_transform_fn(
 # A PID 1 that never waits, such as `sleep infinity`, leaves each of them a
 # zombie until the sandbox runs out of process IDs.
 #
-# gVisor delivers a signal to PID 1 as to any other process, so the shell
-# ignores the ones that would end it, and the sandbox with it: `kill 1` and
-# `pkill sh` leave the sandbox running. A sleep that a signal killed is
+# The shell ignores HUP, INT, QUIT, TERM, USR1 and USR2, so commands
+# such as `kill 1` and `pkill sh` leave the sandbox running. Other signals
+# can still terminate PID 1. A sleep that a signal killed is
 # started again. One that ends in any other way, such as one the image lacks
 # (exit status 127) or can't run (126), or one that rejects its argument,
 # ends the loop instead of spinning. So does a sleep that can't be started

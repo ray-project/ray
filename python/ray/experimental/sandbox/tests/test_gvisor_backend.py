@@ -759,7 +759,12 @@ def test_pid_1_outlives_the_signals_that_commands_send_it():
         runtime.delete(instance_id)
 
 
-def test_a_restored_sandbox_runs_the_first_process_of_its_checkpoint(monkeypatch):
+@pytest.mark.skipif(
+    os.geteuid() != 0, reason="checkpoints need rootless=False, which needs root"
+)
+def test_a_restored_sandbox_runs_the_first_process_of_its_checkpoint(
+    monkeypatch, tmp_path
+):
     """runsc refuses a restore whose first process isn't the checkpoint's. A
     checkpoint from before PID 1 became a reaping shell ran `sleep infinity`,
     as this one does, and it restores with that."""
@@ -774,7 +779,11 @@ def test_a_restored_sandbox_runs_the_first_process_of_its_checkpoint(monkeypatch
     restored = None
     try:
         runtime.exec(instance_id, "echo kept > /tmp/marker")
-        path = runtime.checkpoint(instance_id, leave_running=False)
+        path = runtime.checkpoint(
+            instance_id,
+            checkpoint_path=str(tmp_path / "checkpoint"),
+            leave_running=False,
+        )
         restored = runtime.restore(path)
         assert runtime.exec(restored, "cat /tmp/marker").stdout.strip() == "kept"
         first = runtime.exec(restored, "tr '\\0' ' ' < /proc/1/cmdline").stdout

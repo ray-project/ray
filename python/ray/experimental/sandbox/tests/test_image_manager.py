@@ -75,7 +75,7 @@ def test_sandbox_init_starts_sleep_again_after_a_kill(tmp_path):
         init.wait()
 
 
-def test_sandbox_init_ignores_the_signals_that_would_end_it(tmp_path):
+def test_sandbox_init_ignores_the_six_trapped_signals(tmp_path):
     """gVisor delivers a signal to PID 1 as to any process, and PID 1's exit
     stops the sandbox, so the init shell ignores what `kill 1` or `pkill sh`
     send."""
