@@ -29,7 +29,6 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
-        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       IMAGE_TYPE: "ray"
@@ -49,7 +48,6 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
-        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -67,7 +65,6 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
-        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"

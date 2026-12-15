@@ -28,7 +28,7 @@ VALID_TEST = {
     "name": "validation_test",
     "group": "validation_group",
     "working_dir": "validation_dir",
-    "python": "3.10",
+    "python": "3.11",
     "frequency": "nightly",
     "team": "release",
     "cluster": {
@@ -349,18 +349,7 @@ def test_schema_validation():
     # Faulty BYOD and Python version match
     invalid_test = Test(**copy.deepcopy(VALID_TEST))
     invalid_test["cluster"]["byod"]["type"] = "torch-cu128"
-    invalid_test["python"] = "3.10"
-    assert validate_test(invalid_test, schema)
-
-    # Python 3.15 only has the CPU release test image
-    valid_test = Test(**copy.deepcopy(VALID_TEST))
-    valid_test["cluster"]["byod"]["type"] = "cpu"
-    valid_test["python"] = "3.15"
-    assert not validate_test(valid_test, schema)
-
-    invalid_test = Test(**copy.deepcopy(VALID_TEST))
-    invalid_test["cluster"]["byod"]["type"] = "cu123"
-    invalid_test["python"] = "3.15"
+    invalid_test["python"] = "3.12"
     assert validate_test(invalid_test, schema)
 
 
