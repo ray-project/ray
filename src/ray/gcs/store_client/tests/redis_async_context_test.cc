@@ -14,6 +14,7 @@
 
 #include "ray/gcs/store_client/redis_async_context.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -42,6 +43,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/time/time.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
@@ -604,6 +606,51 @@ TEST_F(RedisAsyncContextTest, TestPutReportsAddedWhenItsReplyIsLost) {
   EXPECT_EQ(put("second"), std::optional<bool>(false));
   EXPECT_TRUE(proxy.dropped_hsetnx_reply());
 }
+
+// The same with fencing on: the HSETNX goes out inside the fencing script, and a
+// lost reply is still settled against the command the request was made with.
+TEST_F(RedisAsyncContextTest, TestFencedPutReportsAddedWhenItsReplyIsLost) {
+  ClosingProxy proxy(TEST_REDIS_SERVER_PORTS.front());
+  instrumented_io_context io;
+  auto work = boost::asio::make_work_guard(io.get_executor());
+  std::thread io_thread([&io] { io.run(); });
+  ray::Clock clock;
+  RedisClientOptions options{"127.0.0.1", proxy.port(), "", "", false};
+  auto store_client = std::make_unique<RedisStoreClient>(io, options, clock);
+  absl::Cleanup stop = [&] {
+    work.reset();
+    io.stop();
+    io_thread.join();
+    store_client.reset();
+  };
+  std::atomic<bool> fenced = false;
+  store_client->EnableFencing(
+      1, "head", [&fenced](const std::string &) { fenced = true; });
+  auto put = [&](const std::string &value) -> std::optional<bool> {
+    auto added = std::make_shared<std::promise<bool>>();
+    store_client->AsyncPut("lost_reply_table",
+                           "key",
+                           value,
+                           /*overwrite=*/false,
+                           {[added](bool a) { added->set_value(a); }, io});
+    auto future = added->get_future();
+    if (future.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      return std::nullopt;
+    }
+    return future.get();
+  };
+
+  proxy.DropNextHsetnxReply();
+  EXPECT_EQ(put("first"), std::optional<bool>(true));
+  EXPECT_TRUE(proxy.dropped_hsetnx_reply());
+
+  EXPECT_EQ(put("first"), std::optional<bool>(false));
+
+  proxy.DropNextHsetnxReply();
+  EXPECT_EQ(put("second"), std::optional<bool>(false));
+  EXPECT_TRUE(proxy.dropped_hsetnx_reply());
+  EXPECT_FALSE(fenced);
+}
 #endif
 
 // A server that answers -NOAUTH never ran the command: that is what commands
@@ -738,6 +785,7 @@ namespace {
 
 constexpr char kWatermarkKey[] = "test_write_watermark";
 constexpr char kWatermarkField[] = "test_client";
+constexpr char kEpochKey[] = "test_leader_epoch";
 
 // A RedisContext on its own io thread whose failed reconnect checks are
 // recorded instead of exiting, and an admin connection to the same Redis for
@@ -772,6 +820,31 @@ class ReconnectCheckHarness {
   RedisContext &ctx() { return *ctx_; }
 
   void EnableWatermark() { ctx_->EnableWriteWatermark(kWatermarkKey, kWatermarkField); }
+
+  // Write with leader epoch `epoch` as `owner` from now on, recording a fenced
+  // write instead of exiting.
+  void EnableFencing(int64_t epoch, const std::string &owner = "head") {
+    ctx_->async_context().EnableFencing(
+        RedisAsyncContext::Fencing{kEpochKey, epoch, owner},
+        [this](const std::string &error) {
+          std::lock_guard<std::mutex> lock(mu_);
+          fenced_errors_.push_back(error);
+          lost_cv_.notify_all();
+        });
+  }
+
+  std::optional<std::string> WaitForFenced(std::chrono::seconds timeout = 20s) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!lost_cv_.wait_for(lock, timeout, [this] { return !fenced_errors_.empty(); })) {
+      return std::nullopt;
+    }
+    return fenced_errors_.front();
+  }
+
+  size_t NumFenced() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return fenced_errors_.size();
+  }
 
   // Run a command through the context and wait for its reply; nullptr if none
   // comes within `timeout`.
@@ -846,7 +919,16 @@ class ReconnectCheckHarness {
   std::mutex mu_;
   std::condition_variable lost_cv_;
   std::vector<std::string> lost_reasons_;
+  std::vector<std::string> fenced_errors_;
 };
+
+// How many times Redis ran `command`, from INFO commandstats.
+int CommandCalls(ReconnectCheckHarness &h, const std::string &command) {
+  const std::string stats = h.Admin({"INFO", "commandstats"});
+  const std::string prefix = absl::StrCat("cmdstat_", command, ":calls=");
+  const size_t at = stats.find(prefix);
+  return at == std::string::npos ? 0 : std::stoi(stats.substr(at + prefix.size()));
+}
 
 // Split a watermark value, "<incarnation>:<n>".
 std::pair<std::string, uint64_t> SplitWatermark(const std::string &value) {
@@ -1097,6 +1179,322 @@ TEST_F(RedisAsyncContextTest, TestWriteWatermarkCanBeTurnedOff) {
   auto reply = h.Run({"SET", "after", "1"});
   ASSERT_NE(reply, nullptr);
   EXPECT_TRUE(reply->ReadAsStatus().ok());
+  EXPECT_EQ(h.NumWritesLost(), 0u);
+}
+
+// With fencing on, a write still does what it did and gets the reply it got, and
+// Redis records the writer's epoch. Reads are sent as they are.
+TEST_F(RedisAsyncContextTest, TestFencedWritesRunAndRecordTheEpoch) {
+  ReconnectCheckHarness h;
+  h.EnableFencing(5);
+  ASSERT_EQ(h.Admin({"CONFIG", "RESETSTAT"}), "OK");
+
+  auto reply = h.Run({"SET", "a", "1"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_TRUE(reply->ReadAsStatus().ok());
+  EXPECT_EQ(h.Admin({"GET", "a"}), "1");
+  EXPECT_EQ(h.Admin({"GET", kEpochKey}), "5:head");
+
+  reply = h.Run({"HSET", "h", "f", "v"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 1);
+  reply = h.Run({"HSETNX", "h", "f", "other"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 0);
+  EXPECT_EQ(h.Admin({"HGET", "h", "f"}), "v");
+  reply = h.Run({"HSET", "h", "g", std::string("a\0b", 3)});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(h.Admin({"HGET", "h", "g"}), std::string("a\0b", 3));
+  reply = h.Run({"HDEL", "h", "f", "g", "missing"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 2);
+  reply = h.Run({"INCRBY", "counter", "3"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 3);
+  // Six writes, each one script.
+  EXPECT_EQ(CommandCalls(h, "eval"), 6);
+
+  reply = h.Run({"GET", "a"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsString(), "1");
+  reply = h.Run({"HEXISTS", "h", "f"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 0);
+  EXPECT_EQ(CommandCalls(h, "eval"), 6);
+  EXPECT_EQ(h.NumFenced(), 0u);
+}
+
+// Without fencing, writes go out as plain commands and no epoch is recorded.
+TEST_F(RedisAsyncContextTest, TestWritesAreNotFencedByDefault) {
+  ReconnectCheckHarness h;
+  h.EnableWatermark();
+  ASSERT_NE(h.Run({"SET", "a", "1"}), nullptr);
+  ASSERT_NE(h.Run({"HSET", "h", "f", "v"}), nullptr);
+  h.Sync();
+  EXPECT_EQ(CommandCalls(h, "eval"), 0);
+  EXPECT_EQ(h.Admin({"EXISTS", kEpochKey}), "0");
+  EXPECT_FALSE(h.ctx().async_context().GetFencing().has_value());
+}
+
+// Once a writer with a higher epoch has written, Redis refuses the writes of a
+// lower one without running them. The refused write is not retried and gets no
+// callback, and the context sends nothing more.
+TEST_F(RedisAsyncContextTest, TestWriteWithAStaleEpochIsRejectedAndNotRetried) {
+  ReconnectCheckHarness old_leader;
+  ReconnectCheckHarness new_leader;
+  old_leader.EnableFencing(1);
+  new_leader.EnableFencing(2);
+
+  ASSERT_NE(old_leader.Run({"SET", "a", "old"}), nullptr);
+  ASSERT_NE(old_leader.Run({"HSET", "h", "f", "old"}), nullptr);
+  EXPECT_EQ(old_leader.Admin({"GET", kEpochKey}), "1:head");
+  // A writer with the same epoch is not fenced: both clients of one GCS use it.
+  ASSERT_NE(old_leader.Run({"INCRBY", "counter", "1"}), nullptr);
+
+  ASSERT_NE(new_leader.Run({"SET", "a", "new"}), nullptr);
+  EXPECT_EQ(new_leader.Admin({"GET", kEpochKey}), "2:head");
+
+  // Reads of the fenced-out writer still work until it tries to write.
+  auto read = old_leader.Run({"GET", "a"});
+  ASSERT_NE(read, nullptr);
+  EXPECT_EQ(read->ReadAsString(), "new");
+
+  ASSERT_EQ(new_leader.Admin({"CONFIG", "RESETSTAT"}), "OK");
+  EXPECT_EQ(old_leader.Run({"SET", "a", "stale"}, 2s), nullptr);
+  auto error = old_leader.WaitForFenced();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_TRUE(absl::StartsWith(*error, kFencedErrorPrefix)) << *error;
+  EXPECT_TRUE(absl::StrContains(*error, kEpochKey)) << *error;
+  EXPECT_TRUE(old_leader.ctx().async_context().IsFenced());
+
+  // Nothing changed, the epoch included, and Redis saw the write once: the two
+  // seconds above cover several retry intervals.
+  EXPECT_EQ(new_leader.Admin({"GET", "a"}), "new");
+  EXPECT_EQ(new_leader.Admin({"GET", kEpochKey}), "2:head");
+  EXPECT_EQ(CommandCalls(new_leader, "eval"), 1);
+
+  // Later commands of the fenced context are dropped, reads included, and the
+  // handler does not run again.
+  EXPECT_EQ(old_leader.Run({"HDEL", "h", "f"}, 1s), nullptr);
+  EXPECT_EQ(old_leader.Run({"GET", "a"}, 1s), nullptr);
+  EXPECT_EQ(new_leader.Admin({"HGET", "h", "f"}), "old");
+  EXPECT_EQ(CommandCalls(new_leader, "eval"), 1);
+  EXPECT_EQ(old_leader.NumFenced(), 1u);
+
+  // The new leader is unaffected.
+  ASSERT_NE(new_leader.Run({"HSET", "h", "f", "new"}), nullptr);
+  EXPECT_EQ(new_leader.Admin({"HGET", "h", "f"}), "new");
+  EXPECT_EQ(new_leader.NumFenced(), 0u);
+}
+
+// Every kind of write GCS sends is refused, and none of them changes anything.
+TEST_F(RedisAsyncContextTest, TestEveryWriteCommandIsFenced) {
+  ReconnectCheckHarness new_leader;
+  new_leader.EnableFencing(2);
+  ASSERT_NE(new_leader.Run({"HSET", "h", "f", "v"}), nullptr);
+  ASSERT_NE(new_leader.Run({"INCRBY", "counter", "7"}), nullptr);
+
+  const std::vector<std::vector<std::string>> writes = {
+      {"HSET", "h", "f", "stale"},
+      {"HSET", "h", "added", "stale"},
+      {"HSETNX", "h", "added", "stale"},
+      {"HDEL", "h", "f"},
+      {"HDEL", "h", "f", "other"},
+      {"INCRBY", "counter", "1"},
+  };
+  for (const auto &write : writes) {
+    ReconnectCheckHarness old_leader;
+    old_leader.EnableFencing(1);
+    EXPECT_EQ(old_leader.Run(write, 1s), nullptr) << absl::StrJoin(write, " ");
+    EXPECT_TRUE(old_leader.WaitForFenced().has_value()) << absl::StrJoin(write, " ");
+    EXPECT_EQ(new_leader.Admin({"HGET", "h", "f"}), "v");
+    EXPECT_EQ(new_leader.Admin({"HLEN", "h"}), "1");
+    EXPECT_EQ(new_leader.Admin({"GET", "counter"}), "7");
+    EXPECT_EQ(new_leader.Admin({"GET", kEpochKey}), "2:head");
+  }
+}
+
+// The write watermark markers are writes too. Were they sent unfenced, a GCS
+// that lost the lease would overwrite the marker of its successor, whose next
+// reconnect check would then find another incarnation's marker and exit.
+TEST_F(RedisAsyncContextTest, TestWatermarkMarkersAreFenced) {
+  ReconnectCheckHarness old_leader;
+  old_leader.EnableFencing(1);
+  old_leader.EnableWatermark();
+  ASSERT_NE(old_leader.Run({"SET", "a", "old"}), nullptr);
+  old_leader.Sync();
+  const std::string old_incarnation = SplitWatermark(old_leader.Watermark()).first;
+
+  ReconnectCheckHarness new_leader;
+  new_leader.EnableFencing(2);
+  new_leader.EnableWatermark();
+  ASSERT_NE(new_leader.Run({"SET", "a", "new"}), nullptr);
+  new_leader.Sync();
+  const std::string marker = new_leader.Watermark();
+  ASSERT_NE(SplitWatermark(marker).first, old_incarnation);
+
+  // A marker behind a write: both are refused.
+  EXPECT_EQ(old_leader.Run({"SET", "a", "stale"}, 1s), nullptr);
+  EXPECT_TRUE(old_leader.WaitForFenced().has_value());
+  EXPECT_EQ(new_leader.Watermark(), marker);
+  EXPECT_EQ(new_leader.Admin({"GET", "a"}), "new");
+
+  // The first marker, with no write at all: enabling the watermark is enough to
+  // send it.
+  ReconnectCheckHarness late_old_leader;
+  late_old_leader.EnableFencing(1);
+  late_old_leader.EnableWatermark();
+  auto error = late_old_leader.WaitForFenced();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_TRUE(absl::StartsWith(*error, kFencedErrorPrefix)) << *error;
+  EXPECT_EQ(late_old_leader.ctx().async_context().LastAckedWrite(), 0u);
+  EXPECT_EQ(new_leader.Watermark(), marker);
+
+  // The successor's reconnect check still passes.
+  new_leader.DropConnection();
+  ASSERT_NE(new_leader.Run({"SET", "after", "1"}), nullptr);
+  new_leader.Sync();
+  EXPECT_EQ(new_leader.NumWritesLost(), 0u);
+  EXPECT_EQ(new_leader.NumFenced(), 0u);
+}
+
+// Fenced writes and markers keep the reconnect check working: the markers land,
+// and writes after a reconnect carry the epoch as before.
+TEST_F(RedisAsyncContextTest, TestFencedWritesSurviveAReconnect) {
+  ReconnectCheckHarness h;
+  h.EnableFencing(3);
+  h.EnableWatermark();
+  ASSERT_NE(h.Run({"SET", "before", "1"}), nullptr);
+  h.Sync();
+  const auto [incarnation, number] = SplitWatermark(h.Watermark());
+  EXPECT_EQ(number, 2u);
+
+  h.DropConnection();
+  ASSERT_NE(h.Run({"SET", "after", "1"}), nullptr);
+  h.Sync();
+  EXPECT_EQ(h.NumWritesLost(), 0u);
+  EXPECT_EQ(h.Admin({"GET", "after"}), "1");
+  // The write after the reconnect is marked by the same incarnation. Its number
+  // is 3, or more if an attempt went into the closing connection first.
+  const auto [incarnation_after, number_after] = SplitWatermark(h.Watermark());
+  EXPECT_EQ(incarnation_after, incarnation);
+  EXPECT_GE(number_after, 3u);
+
+  // A Redis that came back without the data is still caught.
+  ASSERT_EQ(h.Admin({"FLUSHALL"}), "OK");
+  h.DropConnection();
+  EXPECT_TRUE(h.WaitForWritesLost().has_value());
+}
+
+// Epochs start over when the lease that hands them out is deleted and created
+// again, so two leaders can hold the same one. The owner recorded with the epoch
+// tells them apart: the second is refused, on its first write, without changing
+// anything, while every context of the first keeps writing.
+TEST_F(RedisAsyncContextTest, TestSameEpochUnderAnotherOwnerIsFenced) {
+  ReconnectCheckHarness leader;
+  leader.EnableFencing(1, "head-a");
+  ASSERT_NE(leader.Run({"HSET", "h", "f", "v"}), nullptr);
+  EXPECT_EQ(leader.Admin({"GET", kEpochKey}), "1:head-a");
+
+  ReconnectCheckHarness other;
+  other.EnableFencing(1, "head-b");
+  EXPECT_EQ(other.Run({"HSET", "h", "f", "other"}, 1s), nullptr);
+  auto error = other.WaitForFenced();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_TRUE(absl::StartsWith(*error, kFencedErrorPrefix)) << *error;
+  EXPECT_TRUE(absl::StrContains(*error, "1:head-a")) << *error;
+  EXPECT_EQ(leader.Admin({"HGET", "h", "f"}), "v");
+  EXPECT_EQ(leader.Admin({"GET", kEpochKey}), "1:head-a");
+
+  // Another context of the same leader, as its second Redis client is, writes with
+  // the same epoch and owner. Neither is fenced, and neither rewrites the record.
+  ReconnectCheckHarness same;
+  same.EnableFencing(1, "head-a");
+  ASSERT_EQ(leader.Admin({"CONFIG", "RESETSTAT"}), "OK");
+  auto reply = same.Run({"HSET", "h", "f", "same"});
+  ASSERT_NE(reply, nullptr);
+  EXPECT_EQ(reply->ReadAsInteger(), 0);
+  ASSERT_NE(leader.Run({"HSET", "h", "g", "v"}), nullptr);
+  EXPECT_EQ(leader.Admin({"HGET", "h", "f"}), "same");
+  EXPECT_EQ(CommandCalls(leader, "eval"), 2);
+  EXPECT_EQ(CommandCalls(leader, "set"), 0);
+  EXPECT_EQ(leader.NumFenced(), 0u);
+  EXPECT_EQ(same.NumFenced(), 0u);
+
+  // A higher epoch takes over whoever owns it.
+  ReconnectCheckHarness next;
+  next.EnableFencing(2, "head-b");
+  ASSERT_NE(next.Run({"HSET", "h", "f", "next"}), nullptr);
+  EXPECT_EQ(leader.Admin({"GET", kEpochKey}), "2:head-b");
+  EXPECT_EQ(leader.Run({"HSET", "h", "f", "stale"}, 1s), nullptr);
+  EXPECT_TRUE(leader.WaitForFenced().has_value());
+  EXPECT_EQ(next.Admin({"HGET", "h", "f"}), "next");
+}
+
+// The owner is a lease holder ID and may contain the ':' that separates it from the
+// epoch in the record.
+TEST_F(RedisAsyncContextTest, TestFencingOwnerMayContainTheSeparator) {
+  ReconnectCheckHarness leader;
+  leader.EnableFencing(3, "host:6379_a");
+  ASSERT_NE(leader.Run({"SET", "a", "1"}), nullptr);
+  EXPECT_EQ(leader.Admin({"GET", kEpochKey}), "3:host:6379_a");
+  ASSERT_NE(leader.Run({"SET", "a", "2"}), nullptr);
+  EXPECT_EQ(leader.NumFenced(), 0u);
+
+  // Neither a prefix of the owner nor the owner with more appended is the owner.
+  for (const std::string owner : {"host", "host:6379_a:b", "host:6379_b"}) {
+    ReconnectCheckHarness other;
+    other.EnableFencing(3, owner);
+    EXPECT_EQ(other.Run({"SET", "a", "other"}, 1s), nullptr) << owner;
+    EXPECT_TRUE(other.WaitForFenced().has_value()) << owner;
+  }
+  EXPECT_EQ(leader.Admin({"GET", "a"}), "2");
+  EXPECT_EQ(leader.Admin({"GET", kEpochKey}), "3:host:6379_a");
+}
+
+// A record that is a bare epoch has no owner to compare with: a writer with that
+// epoch takes it over, a writer with a lower one is fenced. A record that is not an
+// epoch at all counts as missing.
+TEST_F(RedisAsyncContextTest, TestFencingRecordWithoutAnOwner) {
+  ReconnectCheckHarness h;
+  ASSERT_EQ(h.Admin({"SET", kEpochKey, "4"}), "OK");
+  h.EnableFencing(4);
+  ASSERT_NE(h.Run({"SET", "a", "1"}), nullptr);
+  EXPECT_EQ(h.Admin({"GET", kEpochKey}), "4:head");
+
+  ASSERT_EQ(h.Admin({"SET", kEpochKey, "not an epoch"}), "OK");
+  ASSERT_NE(h.Run({"SET", "a", "2"}), nullptr);
+  EXPECT_EQ(h.Admin({"GET", kEpochKey}), "4:head");
+  EXPECT_EQ(h.NumFenced(), 0u);
+
+  ASSERT_EQ(h.Admin({"SET", kEpochKey, "5"}), "OK");
+  EXPECT_EQ(h.Run({"SET", "a", "3"}, 1s), nullptr);
+  EXPECT_TRUE(h.WaitForFenced().has_value());
+  EXPECT_EQ(h.Admin({"GET", "a"}), "2");
+  EXPECT_EQ(h.Admin({"GET", kEpochKey}), "5");
+}
+
+// A fenced context is done: it does not reconnect when its connection drops, and a
+// command that fails on it is dropped instead of waiting out an outage.
+TEST_F(RedisAsyncContextTest, TestFencedContextDoesNotReconnect) {
+  ReconnectCheckHarness h;
+  auto connections = [&h] {
+    const std::string clients = h.Admin({"CLIENT", "LIST"});
+    return std::count(clients.begin(), clients.end(), '\n');
+  };
+  ASSERT_EQ(h.Admin({"SET", kEpochKey, "9:another-head"}), "OK");
+  h.EnableFencing(1);
+  EXPECT_EQ(h.Run({"SET", "a", "1"}, 1s), nullptr);
+  ASSERT_TRUE(h.WaitForFenced().has_value());
+
+  // Closes every connection but the admin one.
+  h.DropConnection();
+  // A reconnect starts at once and takes a few milliseconds.
+  std::this_thread::sleep_for(2s);
+  EXPECT_EQ(connections(), 1);
+  EXPECT_EQ(h.Run({"GET", "a"}, 1s), nullptr);
+  EXPECT_EQ(connections(), 1);
+  EXPECT_EQ(h.NumFenced(), 1u);
   EXPECT_EQ(h.NumWritesLost(), 0u);
 }
 

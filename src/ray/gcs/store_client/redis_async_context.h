@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "absl/functional/function_ref.h"
 #include "absl/time/time.h"
@@ -46,6 +47,10 @@ typedef void redisCallbackFn(struct redisAsyncContext *, void *, void *);
 
 namespace ray {
 namespace gcs {
+/// What the error reply of a write rejected by fencing starts with; see
+/// RedisAsyncContext::EnableFencing.
+inline constexpr std::string_view kFencedErrorPrefix = "FENCED";
+
 // Adaptor callback functions for hiredis redis_async_context->ev
 void CallbackAddRead(void *);
 void CallbackDelRead(void *);
@@ -187,6 +192,62 @@ class RedisAsyncContext {
   /// The highest write number Redis replied to, 0 if none. Thread-safe.
   uint64_t LastAckedWrite() const;
 
+  /// The Redis key recording the leader that last wrote, as "<epoch>:<owner>",
+  /// and the epoch and owner this process writes with.
+  struct Fencing {
+    std::string epoch_key;
+    int64_t epoch;
+    /// Who holds `epoch`. Every context of one leader uses the same owner, and
+    /// no other leader does. It may contain ':'.
+    std::string owner;
+  };
+
+  /// The most arguments a fenced write may have after its key: the script
+  /// passes them on with Lua's unpack(), which fails beyond about 8000 values.
+  static constexpr int kMaxFencedWriteArguments = 7000;
+
+  /// From now on, send every write, write watermark markers included, as a Lua
+  /// script that runs it only if no other leader with the same or a higher
+  /// epoch has written before: Redis compares `fencing.epoch` and
+  /// `fencing.owner` with the record at `fencing.epoch_key`, replaces the
+  /// record if its epoch is lower or it is missing, and runs the write, all in
+  /// one atomic step. If the recorded epoch is higher, or the same under
+  /// another owner, it changes nothing and replies with an error starting with
+  /// kFencedErrorPrefix. That is how a GCS that lost the leader lease without
+  /// noticing is kept from writing over the state of its successor. Epochs
+  /// alone do not tell two leaders apart when the lease that hands them out is
+  /// deleted and created again, which starts them over; the owner does. A
+  /// leader whose record is the current one only costs Redis the read of it.
+  /// Reads are sent as they are. Thread-safe.
+  ///
+  /// The script declares the written key as its only key and gets the epoch key
+  /// as an argument: Ray's keys carry no hash tag, so a Redis Cluster, which
+  /// Ray supports with one shard, would refuse two declared keys as CROSSSLOT.
+  ///
+  /// \param fencing Where the record lives, and the epoch and owner to write
+  /// with.
+  /// \param on_fenced Called once, with the error, when Redis rejects a write
+  /// of this context; see NotifyFenced(). It runs on the io_service thread with
+  /// the context lock held, so it must not submit commands. If null, the
+  /// process exits.
+  void EnableFencing(Fencing fencing,
+                     std::function<void(const std::string &)> on_fenced = nullptr);
+
+  /// The fencing set by EnableFencing(), if any. Thread-safe.
+  std::optional<Fencing> GetFencing();
+
+  /// Redis rejected a write of this context as fenced: another leader with the
+  /// same or a higher epoch has taken over. Stops sending commands for good,
+  /// reconnects included, then calls the
+  /// handler given to EnableFencing(), the first time only. Must be called from
+  /// a hiredis reply callback, which runs with the context lock held.
+  ///
+  /// \param error The error reply.
+  void NotifyFenced(const std::string &error);
+
+  /// Whether NotifyFenced() was called. Thread-safe.
+  bool IsFenced() const { return fenced_; }
+
   /// Turn commands away, as if the connection were down, until called again
   /// with false. RedisContext pauses a reconnected context until Redis has
   /// passed its reconnect check, so no retried write lands on a server that
@@ -220,7 +281,10 @@ class RedisAsyncContext {
   /// \param write_number Non-null for a command that changes data. Once the
   /// command is accepted and a write watermark is enabled, the marker write is
   /// queued right behind it and the write's number is stored here, before the
-  /// reply can arrive. Left untouched otherwise.
+  /// reply can arrive. Left untouched otherwise. With fencing enabled, such a
+  /// command must have its key as argv[1], argvlen, and at most
+  /// kMaxFencedWriteArguments arguments after the key, and is sent wrapped in
+  /// the fencing script; its reply is that of the command, or the fencing error.
   /// \return Status
   Status RedisAsyncCommandArgv(
       redisCallbackFn *fn,
@@ -298,6 +362,15 @@ class RedisAsyncContext {
   std::atomic<uint64_t> last_acked_write_{0};
   /// See PauseCommands(). Read under `mutex_` at submission.
   std::atomic<bool> commands_paused_{false};
+  /// See EnableFencing(). Guarded by `mutex_`.
+  std::optional<Fencing> fencing_;
+  /// `fencing_->epoch` as text, the form every fenced write sends it in, so the
+  /// write path does not convert it each time. Guarded by `mutex_`.
+  std::string fencing_epoch_str_;
+  /// Guarded by `mutex_`.
+  std::function<void(const std::string &)> on_fenced_;
+  /// See NotifyFenced(). Unlike commands_paused_, never cleared.
+  std::atomic<bool> fenced_{false};
   /// Sentinel letting a queued socket operation notice that this object was
   /// destroyed before its handler ran. Registering a hiredis connect callback
   /// arms a write wait immediately, and RedisContext::Connect tears the
@@ -339,6 +412,16 @@ class RedisAsyncContext {
   friend void CallbackAddWrite(void *);
   friend void CallbackDelWrite(void *);
   friend void CallbackCleanup(void *);
+
+  /// Queue the write `argv` on the raw context, wrapped in the fencing script
+  /// if fencing is enabled. `mutex_` must be held and the connection up.
+  ///
+  /// \return What redisAsyncCommandArgv returned.
+  int QueueWriteLocked(redisCallbackFn *fn,
+                       void *privdata,
+                       int argc,
+                       const char **argv,
+                       const size_t *argvlen);
 
   /// Queue a marker for the writes submitted since the last one, before hiredis
   /// may flush the output buffer. `about_to_flush` is set on the write path,
