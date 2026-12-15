@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import functools
 import importlib
 import inspect
 import sys
@@ -20,7 +21,11 @@ from ray.experimental.sandbox.http.resolver import (
     _hosted_sandbox_id,
 )
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
-from ray.experimental.sandbox.http.tests.conftest import FakeActor
+from ray.experimental.sandbox.http.tests.conftest import (
+    FakeActor,
+    FakeSandboxRuntime,
+    _sandbox_test_enabled,
+)
 
 
 class _Sandbox:
@@ -705,6 +710,57 @@ def test_a_create_cancelled_while_registering_cancels_only_its_ticket(
         assert [reply["error_code"] for reply in late] == ["reservation_expired"]
     assert not host._sandboxes and not resolver._handles
     assert list(host._tickets) == ["sb-other"]
+
+
+@pytest.mark.skipif(
+    not _sandbox_test_enabled(),
+    reason="Starts a Ray cluster; runs when TEST_SANDBOX=1",
+)
+def test_a_hosted_sandboxs_reservation_goes_with_it_and_with_its_host():
+    """On a real cluster, the placement group that reserves a hosted
+    sandbox's resources is removed when the sandbox is, while its host
+    lives on, and when the host dies, which Ray does for the group's owner."""
+    import ray
+    from ray._private.test_utils import wait_for_condition
+    from ray.util.placement_group import placement_group_table
+
+    def state(group_id):
+        return placement_group_table()[group_id]["state"]
+
+    def created():
+        return {
+            group_id
+            for group_id, group in placement_group_table().items()
+            if group["state"] == "CREATED"
+        }
+
+    ray.init(num_cpus=4)
+    try:
+        resolver = RayActorHandleResolver(SandboxAPISettings(host_mode="node"))
+        resolver._sandbox_host_class = functools.partial(
+            SandboxHost, runtime_factory=FakeSandboxRuntime
+        )
+
+        def create():
+            before = created()
+            handle = asyncio.run(
+                resolver.acreate(
+                    "", {"num_cpus": 1}, {"spec": {"image": "x"}, "settings": {}}, False
+                )
+            )
+            (group_id,) = created() - before
+            return handle, group_id
+
+        removed, removed_group = create()
+        kept, kept_group = create()
+        resolver.kill(removed)
+        wait_for_condition(lambda: state(removed_group) == "REMOVED")
+        assert ray.get(kept.host.sandbox_ids.remote()) == [kept.sandbox_id]
+        assert state(kept_group) == "CREATED"
+        ray.kill(kept.host)
+        wait_for_condition(lambda: state(kept_group) == "REMOVED")
+    finally:
+        ray.shutdown()
 
 
 if __name__ == "__main__":
