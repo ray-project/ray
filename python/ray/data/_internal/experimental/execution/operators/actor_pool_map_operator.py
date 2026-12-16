@@ -1343,9 +1343,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        info = self.get_actor_info()
-        if info.pending > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1727,8 +1724,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         to physically produce more outputs, but because Ray Data wants to avoid
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
-        if self.get_actor_info().pending > 0:
-            return False
+        # A starting actor brings no output budget until it's ready, so it
+        # doesn't switch the hatch off.
         if not self._data_tasks:
             return False
         # TASK denomination, deliberately: this is the deadlock hatch's trigger,

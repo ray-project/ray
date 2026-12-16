@@ -209,6 +209,13 @@ class SizingTicker:
             and not op.has_completed()
             and op not in waiting_on
         ]
+        waiting_on += [
+            op
+            for op in self._profiles.actor_pool_ops
+            if op.awaiting_first_input()
+            and not op.has_completed()
+            and op not in waiting_on
+        ]
         if waiting_on:
             if now - self._warmup_started_t < self._warmup_timeout_s:
                 return
