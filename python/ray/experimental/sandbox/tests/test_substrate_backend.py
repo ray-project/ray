@@ -1671,6 +1671,7 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
 
         # Default backend (map_cap=None, relying on 65536 default) locks the
         # cap against shrinking by a later explicit smaller map_cap backend.
+        sb.shutdown()
         sb._init_process_state()
         be_default = sb.SubstrateSandboxBackend(
             settings=sb.SubstrateSettings(client_factory=cf)
@@ -1689,6 +1690,7 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
 
         # Creating a default backend (map_cap=None) must NOT undo an earlier
         # explicit small cap.
+        sb.shutdown()
         sb._init_process_state()
         sb.SubstrateSandboxBackend(settings=small_settings)
         assert sb._meta.cap == 2
