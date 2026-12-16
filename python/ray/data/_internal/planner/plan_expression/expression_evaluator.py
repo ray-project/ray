@@ -30,6 +30,7 @@ from ray.data.expressions import (
     UDFExpr,
     UnaryExpr,
     UUIDExpr,
+    _arrow_selection_names,
     _ExprVisitor,
     col,
     is_rename_expr,
@@ -981,11 +982,10 @@ def _eval_projection_without_cse(projection_exprs: List[Expr], block: Block) -> 
     if len(projection_exprs) == 0:
         return block_accessor.select([])
 
-    if isinstance(block, pa.Table) and all(
-        isinstance(e, ColumnExpr) and block.schema.get_field_index(e.name) >= 0
-        for e in projection_exprs
-    ):
-        return block.select([e.name for e in projection_exprs])
+    if isinstance(block, pa.Table):
+        names = _arrow_selection_names(projection_exprs, block.schema)
+        if names is not None:
+            return block.select(names)
 
     input_column_names = list(block_accessor.column_names())
     # Collect input column rename map from the projection list

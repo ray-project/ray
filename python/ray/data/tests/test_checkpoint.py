@@ -3128,8 +3128,7 @@ def test_clean_pending_checkpoints_no_pending(ray_start_10_cpus_shared, fs, base
 
 
 @pytest.fixture
-def projected_source(tmp_path):
-    DataContext.get_current().use_datasource_v2 = True
+def projected_source(tmp_path, datasource_v2):
     path = str(tmp_path / "input.parquet")
     schema = pa.schema(
         [
@@ -3160,6 +3159,7 @@ def _late_checkpoint(ds, tmp_path, ids, **options):
 
 
 @pytest.mark.parametrize("ids", [[], [1, 3], [0, 1, 2, 3]])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_streaming_restore(
     ray_start_10_cpus_shared, tmp_path, projected_source, ids
 ):
@@ -3183,6 +3183,7 @@ def test_v2_projected_streaming_restore(
     assert sorted(ds.take_all(), key=lambda x: x["score"]) == expected.to_pylist()
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_write_restore(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3200,6 +3201,7 @@ def test_v2_projected_write_restore(
     }
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_write_requires_id(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3210,6 +3212,7 @@ def test_v2_projected_write_requires_id(
         ds.write_parquet(str(tmp_path / "out"))
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_custom_filter(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3228,6 +3231,7 @@ def test_v2_projected_custom_filter(
     assert sorted(row["score"] for row in split.iter_rows()) == [10, 12, 13]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_explicit_columns_exclude_id(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3238,6 +3242,7 @@ def test_v2_projected_explicit_columns_exclude_id(
         ds.write_parquet(str(tmp_path / "out"))
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_min_max_restore(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3250,6 +3255,7 @@ def test_v2_projected_min_max_restore(
     assert list(split.iter_rows()) == [{"min(score)": 11, "max(score)": 12}]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_limit_restore(
     ray_start_10_cpus_shared, tmp_path, projected_source
 ):
@@ -3261,6 +3267,7 @@ def test_v2_projected_limit_restore(
 
 
 @pytest.mark.parametrize("options", [{"num_cpus": 0.5}, {"concurrency": 1}])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_scheduling(ray_start_10_cpus_shared, projected_source, options):
     from ray.data._internal.logical.operators import Project, ReadFiles
     from ray.data._internal.logical.optimizers import LogicalOptimizer
@@ -3283,6 +3290,7 @@ def test_v2_projected_scheduling(ray_start_10_cpus_shared, projected_source, opt
 @pytest.mark.parametrize(
     "restore,has_ids", [(False, True), (True, False), (True, True)]
 )
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_v2_projected_read_spec(
     ray_start_10_cpus_shared, projected_source, tmp_path, monkeypatch, restore, has_ids
 ):
