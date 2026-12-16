@@ -126,8 +126,57 @@ describe("Nodes accelerator columns", () => {
 
     if (hbmIcon) {
       await user.hover(hbmIcon);
-      expect(await screen.findByText(/BW %/)).toBeInTheDocument();
-      expect(screen.getByText(/\[rt-N\]/)).toBeInTheDocument();
+      expect(await screen.findByText(/Bandwidth %/)).toBeInTheDocument();
+      expect(screen.getByText(/unbracketed ID N rows/)).toBeInTheDocument();
+      expect(screen.getByText(/slice collective/)).toBeInTheDocument();
+      expect(screen.queryByText(/BW %/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/\[rt-N\]/)).not.toBeInTheDocument();
+    }
+  });
+
+  it("shows updated Accelerator Memory header tooltip on mixed GPU and TPU clusters", async () => {
+    const user = userEvent.setup();
+    const gpuNode = makeNode("gpu-0", {
+      gpus: [
+        {
+          uuid: "gpu-0",
+          name: "A100",
+          index: 0,
+          memoryUsed: 100,
+          memoryTotal: 1000,
+        },
+      ],
+    });
+    const tpuNode = makeNode("tpu-0", {
+      tpus: [
+        {
+          name: "123-0",
+          index: 0,
+          tpuType: "v6e",
+          tpuTopology: "2x2",
+          memoryUsed: 0,
+          memoryTotal: 0,
+        },
+      ],
+    });
+
+    mockUseNodeList.mockReturnValue({
+      ...baseHookState,
+      nodeList: [gpuNode, tpuNode],
+      originalNodes: [gpuNode, tpuNode],
+    });
+
+    render(<Nodes />, { wrapper: TEST_APP_WRAPPER });
+
+    const memHeader = screen.getByText("Accelerator Memory").closest("th");
+    const memIcon = memHeader?.querySelector("svg");
+    expect(memIcon).not.toBeNull();
+
+    if (memIcon) {
+      await user.hover(memIcon);
+      expect(await screen.findByText(/Bandwidth %/)).toBeInTheDocument();
+      expect(screen.getByText(/unbracketed ID N rows/)).toBeInTheDocument();
+      expect(screen.getByText(/slice collective/)).toBeInTheDocument();
     }
   });
 

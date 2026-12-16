@@ -87,7 +87,7 @@ describe("AcceleratorMemoryColumn", () => {
     expect(screen.getByText("HBM Bandwidth: 33.4%")).toBeInTheDocument();
   });
 
-  it("renders separate [rt-N] rows for unaligned tpuRuntime without duplicating host BW rows", async () => {
+  it("renders separate ID N rows for unaligned tpuRuntime without duplicating host Bandwidth rows", async () => {
     const user = userEvent.setup();
     const tpus: TPUStats[] = [
       {
@@ -127,17 +127,21 @@ describe("AcceleratorMemoryColumn", () => {
       { wrapper: TEST_APP_WRAPPER },
     );
 
-    expect(screen.getByText("[rt-4]:")).toBeInTheDocument();
+    expect(screen.getByText("ID 4:")).toBeInTheDocument();
     expect(screen.getByText("11.50GB/189.48GB")).toBeInTheDocument();
-    expect(screen.getByText("[rt-7]:")).toBeInTheDocument();
+    expect(screen.getByText("ID 7:")).toBeInTheDocument();
     expect(screen.getByText("N/A")).toBeInTheDocument();
+    expect(screen.queryByText(/Bandwidth /)).not.toBeInTheDocument();
     expect(screen.queryByText(/BW /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\[rt-/)).not.toBeInTheDocument();
     expect(screen.queryByText("[0]:")).not.toBeInTheDocument();
 
     await user.hover(screen.getByText("11.50GB/189.48GB"));
     expect(await screen.findByText("Name: 12345-4")).toBeInTheDocument();
     expect(
-      screen.getByText("Runtime ID: 4 (may not match host TPU index)"),
+      screen.getByText(
+        "ID: 4 (reported by the workload runtime and indexed within the slice collective; may not match host [0..N-1] TPU order)",
+      ),
     ).toBeInTheDocument();
     expect(screen.getByText("Type: tpu7x")).toBeInTheDocument();
     expect(screen.getByText("Topology: 2x2x2")).toBeInTheDocument();
@@ -149,7 +153,9 @@ describe("AcceleratorMemoryColumn", () => {
     await user.hover(screen.getByText("N/A"));
     expect(await screen.findByText("Name: 12345-7")).toBeInTheDocument();
     expect(
-      screen.getByText("Runtime ID: 7 (may not match host TPU index)"),
+      screen.getByText(
+        "ID: 7 (reported by the workload runtime and indexed within the slice collective; may not match host [0..N-1] TPU order)",
+      ),
     ).toBeInTheDocument();
     expect(screen.getByText("Duty Cycle: 12.5%")).toBeInTheDocument();
     expect(screen.queryByText(/^HBM:/)).not.toBeInTheDocument();
@@ -213,9 +219,9 @@ describe("AcceleratorMemoryColumn", () => {
 
       expect(screen.getByText("1.00GB/4.00GB")).toBeInTheDocument();
       expect(screen.getByText("2.00GB/8.00GB")).toBeInTheDocument();
-      expect(screen.getByText("[rt-0]:")).toBeInTheDocument();
+      expect(screen.getByText("ID 0:")).toBeInTheDocument();
       expect(screen.getByText("4.00GB/32.00GB")).toBeInTheDocument();
-      expect(screen.queryByText(/BW /)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Bandwidth /)).not.toBeInTheDocument();
       const keyWarnings = errorSpy.mock.calls.filter(([msg]) =>
         String(msg).includes("same key"),
       );
@@ -246,13 +252,13 @@ describe("AcceleratorMemoryColumn", () => {
       { wrapper: TEST_APP_WRAPPER },
     );
 
-    expect(screen.getByText("[rt-2]:")).toBeInTheDocument();
+    expect(screen.getByText("ID 2:")).toBeInTheDocument();
     await user.hover(screen.getByText("8.00GB/32.00GB"));
     expect(await screen.findByText("Name: 12345-2")).toBeInTheDocument();
     expect(screen.queryByText(/Duty Cycle/)).not.toBeInTheDocument();
   });
 
-  it("renders labeled BW fallback and tooltip when tpuRuntime is empty and memoryTotal is 0", async () => {
+  it("renders labeled Bandwidth fallback and tooltip when tpuRuntime is empty and memoryTotal is 0", async () => {
     const user = userEvent.setup();
     const tpus: TPUStats[] = [
       {
@@ -278,13 +284,15 @@ describe("AcceleratorMemoryColumn", () => {
       wrapper: TEST_APP_WRAPPER,
     });
 
-    await user.hover(screen.getByText("BW 67.2%"));
+    expect(screen.getByText("[0]:")).toBeInTheDocument();
+    expect(screen.getByText("[1]:")).toBeInTheDocument();
+    await user.hover(screen.getByText("Bandwidth 67.2%"));
     expect(await screen.findByText("Name: 12345-0")).toBeInTheDocument();
     expect(
       screen.getByText("HBM Bandwidth: 67.2% (HBM capacity unavailable)"),
     ).toBeInTheDocument();
 
-    await user.unhover(screen.getByText("BW 67.2%"));
+    await user.unhover(screen.getByText("Bandwidth 67.2%"));
     await user.hover(screen.getByText("N/A"));
     expect(await screen.findByText("Name: 12345-1")).toBeInTheDocument();
     expect(
@@ -328,7 +336,7 @@ describe("AcceleratorMemoryColumn", () => {
       );
 
       expect(screen.getByText("512.00MB/1.00GB")).toBeInTheDocument();
-      expect(screen.getByText("BW 10.0%")).toBeInTheDocument();
+      expect(screen.getByText("Bandwidth 10.0%")).toBeInTheDocument();
       const keyWarnings = errorSpy.mock.calls.filter(([msg]) =>
         String(msg).includes("same key"),
       );

@@ -120,9 +120,10 @@ const getColumns = (acceleratorType: keyof typeof acceleratorColumnLabels) => [
           helpInfo: (
             <Typography>
               High-bandwidth memory (HBM) for each TPU. Shows used/total
-              capacity when available, BW % when only memory bandwidth is
-              available, and [rt-N] rows when runtime IDs are not aligned with
-              host [0..N-1] TPU indices.
+              capacity when available, Bandwidth % when only memory bandwidth is
+              available, and unbracketed ID N rows when capacity cannot be
+              aligned to host [0..N-1] TPU slots (ID N is reported by the
+              workload runtime and indexed within the slice collective).
             </Typography>
           ),
         }
@@ -131,9 +132,11 @@ const getColumns = (acceleratorType: keyof typeof acceleratorColumnLabels) => [
           helpInfo: (
             <Typography>
               Memory usage for each accelerator device. For TPUs, shows
-              used/total HBM capacity when available, BW % when only memory
-              bandwidth is available, and [rt-N] rows when runtime IDs are not
-              aligned with host [0..N-1] TPU indices.
+              used/total HBM capacity when available, Bandwidth % when only
+              memory bandwidth is available, and unbracketed ID N rows when
+              capacity cannot be aligned to host [0..N-1] TPU slots (ID N is
+              reported by the workload runtime and indexed within the slice
+              collective).
             </Typography>
           ),
         }

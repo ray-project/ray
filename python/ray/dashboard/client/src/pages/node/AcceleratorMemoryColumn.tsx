@@ -82,7 +82,8 @@ const TpuRuntimeMemoryTooltip = ({
     <Box>
       <Typography variant="body2">Name: {tpuRuntime.name}</Typography>
       <Typography variant="body2">
-        Runtime ID: {tpuRuntime.index} (may not match host TPU index)
+        ID: {tpuRuntime.index} (reported by the workload runtime and indexed
+        within the slice collective; may not match host [0..N-1] TPU order)
       </Typography>
       {tpuRuntime.tpuType && (
         <Typography variant="body2">Type: {tpuRuntime.tpuType}</Typography>
@@ -143,7 +144,8 @@ export const NodeAcceleratorMemory = ({
     <AcceleratorMemoryEntry
       key={`TPURuntime-${rt.name}-${rt.index}`}
       gpuName={rt.name}
-      slot={`rt-${rt.index}`}
+      slot={rt.index}
+      label={`ID ${rt.index}`}
       utilization={rt.memoryUsed / (1024 * 1024)}
       total={rt.memoryTotal / (1024 * 1024)}
       tooltip={<TpuRuntimeMemoryTooltip tpuRuntime={rt} />}
@@ -249,7 +251,8 @@ const getMemDisplayRatioNoPercent = (used: number, total: number) => {
 
 type AcceleratorMemoryEntryProps = {
   gpuName: string;
-  slot: number | string;
+  slot: number;
+  label?: string;
   utilization: number;
   total: number;
   utilPercent?: number;
@@ -260,6 +263,7 @@ type AcceleratorMemoryEntryProps = {
 const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
   gpuName,
   slot,
+  label,
   utilization,
   total,
   utilPercent,
@@ -276,7 +280,7 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
     utilPercent >= 0 &&
     (total === 0 || !Number.isFinite(total))
   ) {
-    ratioOverride = `BW ${utilPercent.toFixed(1)}%`;
+    ratioOverride = `Bandwidth ${utilPercent.toFixed(1)}%`;
     utilization = utilPercent;
     total = 100;
   }
@@ -308,7 +312,7 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
             variant="body1"
             sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
           >
-            [{slot}]:{" "}
+            {label ?? `[${slot}]`}:{" "}
           </RightPaddedTypography>
           {memoryDisplay}
         </Box>
