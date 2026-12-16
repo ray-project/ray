@@ -76,17 +76,19 @@ If a GPU can't decode a video, the read raises an error that names the cause and
 If your model runs on a GPU, decode each video on that GPU inside {meth}`~ray.data.Dataset.map_batches` with {func}`~ray.data.util.video.decode_video`. The frames go from the hardware decoder to your model without a copy through host memory. `decode_video` takes the encoded video as bytes, a local path, or a seekable file object, and returns the columns `read_videos` returns, as tensors on the GPU.
 
 ```python
+import threading
+
 import numpy as np
 import ray
+import torch
 from ray.data.util.video import decode_video
 
 
 class EmbedVideos:
     def __init__(self):
-        import torch
-
         # Replace this with your model.
         self.model = torch.nn.Identity()
+        self.model_lock = threading.Lock()
 
     def __call__(self, batch):
         embeddings = []
@@ -94,7 +96,9 @@ class EmbedVideos:
             frames = decode_video(video, fps=2, resize=(224, 224))
             # Frames are (N, H, W, 3) uint8 tensors on the GPU.
             x = frames["frame"].permute(0, 3, 1, 2).float() / 255
-            embeddings.append(self.model(x).mean(dim=(0, 2, 3)).cpu())
+            # Calls decode in parallel, but run the model one at a time.
+            with self.model_lock, torch.inference_mode():
+                embeddings.append(self.model(x).mean(dim=(0, 2, 3)).cpu())
         return {"embedding": np.stack(embeddings)}
 
 
@@ -104,9 +108,17 @@ ds = ray.data.read_binary_files(
     EmbedVideos,
     batch_size=8,
     num_gpus=1,
-    compute=ray.data.ActorPoolStrategy(size=1),
+    compute=ray.data.ActorPoolStrategy(
+        size=1,
+        max_concurrent_calls_per_actor=4,
+        enable_true_multi_threading=True,
+    ),
 )
 ```
+
+Decoding one video at a time leaves most of the GPU's video decoding capacity idle. This example runs four calls at once in one actor, so four videos decode in parallel and share one copy of the model. Four actors per GPU also decode in parallel, but each one loads its own copy of the model. The calls run in threads, so hold a lock around the model and any other state they share.
+
+Ray Data merges small blocks to fill a batch, and runs the batches within a block in order. To keep all four calls busy, give each actor at least four full batches, spread over at least four blocks. Each extra call also uses GPU memory for its decoder and frames, so lower `max_concurrent_calls_per_actor` if the GPU runs out of memory.
 
 `decode_video` returns every frame it keeps at once, so bound its memory with `fps`, `resize`, or a time window, `start_seconds` and `end_seconds`. Windows that share an edge never share a frame, so you can split a long recording into windows and decode them in parallel.
 
