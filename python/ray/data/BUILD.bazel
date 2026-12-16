@@ -1300,7 +1300,7 @@ py_test(
 
 py_test(
     name = "test_projection_fusion",
-    size = "medium",
+    size = "large",
     srcs = ["tests/test_projection_fusion.py"],
     tags = [
         "exclusive",

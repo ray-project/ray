@@ -607,6 +607,7 @@ def get_compute_strategy(
     fn_constructor_args: Optional[Iterable[Any]] = None,
     compute: Optional[Union[str, "ComputeStrategy"]] = None,
     concurrency: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
+    data_context: Optional[DataContext] = None,
 ) -> "ComputeStrategy":
     """Get `ComputeStrategy` based on the function or class, and concurrency
     information.
@@ -618,6 +619,8 @@ def get_compute_strategy(
         compute: Either "tasks" (default) to use Ray Tasks or an
                 :class:`~ray.data.ActorPoolStrategy` to use an autoscaling actor pool.
         concurrency: The number of Ray workers to use concurrently.
+        data_context: The dataset context used to resolve the actor-only backend
+            override. If omitted, backend selection uses the environment.
 
     Returns:
        The `ComputeStrategy` for execution.
@@ -658,7 +661,7 @@ def get_compute_strategy(
             # Under the actor-only backend, all map ops run on actors regardless of
             # UDF type, so an explicit ActorPoolStrategy must be passable downstream
             # (e.g. to control pool size or prevent operator fusion).
-            if not actor_only_backend_enabled():
+            if not actor_only_backend_enabled(data_context):
                 raise ValueError(
                     f"You specified the function {fn} as your UDF with the compute "
                     f"{compute}, but Ray Data can't schedule regular functions with the actor "

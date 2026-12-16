@@ -4,6 +4,7 @@ import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field as dataclass_field
+from enum import Enum, auto
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -63,6 +64,11 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
     _row_group_uncompressed_size,
     read_format_kwargs,
+)
+from ray.data._internal.datasource_v2.formats.parquet.row_group_match_counts import (
+    RowCount,
+    RowGroupId,
+    count_matching_rows,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
@@ -283,12 +289,69 @@ def _read_schema_matches_physical_schema(
     )
 
 
+def _cast_keeps_values(file_type: pa.DataType, read_type: pa.DataType) -> bool:
+    """Whether the read's cast to ``read_type`` keeps every value or raises."""
+    if pa.types.is_integer(file_type) and pa.types.is_integer(read_type):
+        return True
+    if pa.types.is_floating(file_type) and pa.types.is_floating(read_type):
+        return read_type.bit_width >= file_type.bit_width
+    return file_type == read_type
+
+
+def _columns_changed_by_cast(
+    names: Iterable[str], physical_schema: pa.Schema, read_schema: pa.Schema | None
+) -> set[str]:
+    """Columns whose file statistics may not bound the values the read sees.
+
+    The read casts each file to ``read_schema``, and some casts change values
+    without raising: float64 2.50000001 becomes float32 2.5.
+    """
+    if read_schema is None:
+        return set()
+    return {
+        name
+        for name in names
+        if physical_schema.get_field_index(name) != -1
+        and (
+            read_schema.get_field_index(name) == -1
+            or not _cast_keeps_values(
+                physical_schema.field(name).type, read_schema.field(name).type
+            )
+        )
+    }
+
+
 def _is_float_leaf(column: ColumnSchema) -> bool:
     """Whether a Parquet leaf holds floating-point values, and so maybe NaN."""
     if column.physical_type in _FLOAT_PHYSICAL_TYPES:
         return True
     logical_type = column.logical_type
     return logical_type is not None and logical_type.type == _FLOAT16_LOGICAL_TYPE
+
+
+class _FilterNullState(Enum):
+    """What a row group's footer says about nulls in the filter columns."""
+
+    HAS_NULLS = auto()
+    NULL_FREE = auto()
+    UNKNOWN = auto()
+
+
+def _filter_null_state(
+    row_group: RowGroupMetaData, indices: list[int]
+) -> _FilterNullState:
+    """What the footer records about nulls in these leaves of the row group.
+
+    A null recorded in one leaf wins over a missing null count in another.
+    """
+    unknown = False
+    for j in indices:
+        stats = row_group.column(j).statistics
+        if stats is None or not stats.has_null_count:
+            unknown = True
+        elif stats.null_count > 0:
+            return _FilterNullState.HAS_NULLS
+    return _FilterNullState.UNKNOWN if unknown else _FilterNullState.NULL_FREE
 
 
 def _bind_partition_values(
@@ -317,6 +380,8 @@ class _FilterLeaves(NamedTuple):
     indices: list[int]
     all_filter_columns_found: bool
     has_float_leaf: bool = False
+    # Each predicate column the file has, as its leaf indices.
+    by_name: Mapping[str, list[int]] = {}
 
 
 class FooterReader:
@@ -411,9 +476,7 @@ class FooterReader:
             if filter_expr is not None and not has_arithmetic(expr=filter_expr)
             else None
         )
-        # Top-level columns the predicate reads. A row group whose value in any
-        # of them may be a null or a NaN cannot be an exact-survivor count --
-        # see ``_rg_can_fully_match``.
+        # Top-level columns the predicate reads.
         self.filter_columns: list[str] = (
             list(dict.fromkeys(get_column_references(filter_expr)))
             if filter_expr is not None
@@ -726,26 +789,36 @@ class FooterReader:
         leaves = _column_leaves(columns=leaf_columns, names=wanted)
         indices = sorted(j for found in leaves.values() for j in found)
         has_float_leaf = any(_is_float_leaf(leaf_columns[j]) for j in indices)
-        return _FilterLeaves(indices, len(leaves) == len(wanted), has_float_leaf)
+        return _FilterLeaves(
+            indices=indices,
+            all_filter_columns_found=len(leaves) == len(wanted),
+            has_float_leaf=has_float_leaf,
+            by_name=leaves,
+        )
 
     def _filter_for_file(
         self,
         path: str,
-        schema: ParquetSchema,
+        physical_schema: pa.Schema,
         partition_values: Mapping[str, Any] | None = None,
-    ) -> tuple[pc.Expression | None, set[str], bool]:
-        """Select safe physical conditions and whether they cover the full filter.
+    ) -> tuple[pc.Expression | None, Expr | None, bool]:
+        """The conditions footer statistics can prune on, as a PyArrow and a Ray
+        expression, and whether they cover the full filter.
 
-        ``partition_values`` are the file's when the listing brought them;
-        ``None`` parses them from ``path``.
+        Conditions on a column the read's cast can change are left out (see
+        ``_columns_changed_by_cast``). ``partition_values`` are the file's when the
+        listing brought them; ``None`` parses them from ``path``.
         """
         if self._predicate is None or (
             self.partitioning is None
             and self.logical_schema is None
             and partition_values is None
             and self.filter is not None
+            and not _columns_changed_by_cast(
+                self.filter_columns, physical_schema, self.read_schema
+            )
         ):
-            return self.filter, set(self.filter_columns), True
+            return self.filter, self._predicate, True
         values = (
             self._partition_values(path)
             if partition_values is None
@@ -768,7 +841,6 @@ class FooterReader:
                     is True
                 )
         logical_schema = self.logical_schema
-        physical_schema = schema.to_arrow_schema()
         # The read types partition values and arithmetic with this schema.
         reader_schema = (
             logical_schema if logical_schema is not None else self.read_schema
@@ -802,48 +874,22 @@ class FooterReader:
             ]
             complete = complete and len(typed) == len(conjuncts)
             physical = _combine_predicate_chain(typed, Operation.AND)
-        if physical is not None and logical_schema is not None:
-            unsafe = {
-                name
-                for name in get_column_references(physical)
-                if physical_schema.get_field_index(name) != -1
-                and (
-                    logical_schema.get_field_index(name) == -1
-                    or physical_schema.field(name).type
-                    != logical_schema.field(name).type
-                )
-            }
+        if physical is not None:
+            unsafe = _columns_changed_by_cast(
+                get_column_references(physical), physical_schema, reader_schema
+            )
             if unsafe:
                 safe = _split_predicate_by_columns(physical, unsafe)
                 physical = safe.data_predicate
                 complete = False
         if physical is None:
-            return None, set(), complete
+            return None, None, complete
         expression = (
             self.filter
             if physical is self._predicate and self.filter is not None
             else physical.to_pyarrow(schema=physical_schema)
         )
-        return expression, set(get_column_references(physical)), complete
-
-    def _has_filter_nulls(
-        self, row_group: RowGroupMetaData, indices: list[int]
-    ) -> bool:
-        """Whether any predicate column may have a null in this row group.
-
-        Parquet min/max statistics are computed over non-null values only, so
-        bounds alone can never rule out nulls. A null in a predicate column
-        means that row satisfies neither the filter nor its negation, so the
-        group's ``num_rows`` is not an exact survivor count.
-
-        Missing or null-count-less statistics are treated as "may contain
-        nulls", i.e. not fully matched -- the safe direction.
-        """
-        for j in indices:
-            stats = row_group.column(j).statistics
-            if stats is None or not stats.has_null_count or stats.null_count > 0:
-                return True
-        return False
+        return expression, physical, complete
 
     def _rg_can_fully_match(
         self, row_group: RowGroupMetaData, filter_leaves: _FilterLeaves
@@ -865,7 +911,12 @@ class FooterReader:
         """
         if not filter_leaves.all_filter_columns_found or filter_leaves.has_float_leaf:
             return False
-        return not self._has_filter_nulls(row_group, filter_leaves.indices)
+        # A null satisfies neither the filter nor its negation, and min/max skip
+        # nulls; a missing null count may hide one.
+        return (
+            _filter_null_state(row_group, filter_leaves.indices)
+            == _FilterNullState.NULL_FREE
+        )
 
     def _try_split_by_row_group(
         self, fragment, expr: "pc.Expression", path: str
@@ -936,15 +987,23 @@ class FooterReader:
         # The predicate's leaves are schema-derived, and a Parquet file has a
         # single schema, so resolve them once rather than rescanning every leaf
         # for each group.
-        file_filter, filter_columns, complete_filter = self._filter_for_file(
-            path, metadata.schema, partition_values
+        file_filter, physical_filter, complete_filter = self._filter_for_file(
+            path, fragment.physical_schema, partition_values
         )
-        filter_leaves = self._locate_filter_columns(metadata.schema, filter_columns)
+        filter_leaves = self._locate_filter_columns(
+            metadata.schema,
+            get_column_references(physical_filter)
+            if physical_filter is not None
+            else [],
+        )
         unprocessed_rg_ids = [
             i
             for i in range(metadata.num_row_groups)
             if _row_group_unit_id(path, i) not in self.excluded_read_unit_ids
         ]
+        # Rows the predicate keeps in partly matched row groups the footer counted.
+        # A count read answers these from the footer too.
+        partial_counts: dict[RowGroupId, RowCount] = {}
         if len(unprocessed_rg_ids) < metadata.num_row_groups:
             # Some row groups of this file are already checkpointed. Narrow the
             # fragment to the rest now, so that (1) the predicate split below
@@ -992,6 +1051,35 @@ class FooterReader:
                 and self._rg_can_fully_match(metadata.row_group(i), filter_leaves)
                 for i in rg_indices
             }
+            # PyArrow keeps a row group with a null in a filter column unless
+            # the column is all null or its min equals its max, so the footer
+            # decides those.
+            with_nulls = [
+                i
+                for i in rg_indices
+                if _filter_null_state(
+                    row_group=metadata.row_group(i), indices=filter_leaves.indices
+                )
+                == _FilterNullState.HAS_NULLS
+            ]
+            counts = (
+                count_matching_rows(
+                    predicate=physical_filter,
+                    metadata=metadata,
+                    physical_schema=fragment.physical_schema,
+                    leaf_indices=filter_leaves.by_name,
+                    row_group_ids=with_nulls,
+                )
+                if with_nulls and physical_filter is not None
+                else {}
+            )
+            rg_indices = [i for i in rg_indices if counts.get(i) != 0]
+            if complete_filter:
+                for i, count in counts.items():
+                    if count == metadata.row_group(i).num_rows:
+                        fully_by_idx[i] = True
+                    elif count:
+                        partial_counts[i] = count
         elif file_filter is not None:
             # A predicate column is absent from this file's schema. PyArrow's
             # split_by_row_group raises ArrowInvalid ("No match for FieldRef.Name")
@@ -1005,10 +1093,10 @@ class FooterReader:
             # No physical predicate does not prove a missing path condition.
             fully_by_idx = dict.fromkeys(rg_indices, complete_filter)
 
-        # A count read answers fully matched row groups from their row counts
-        # (see ``FileChunk.matched_rows``), so it sizes only the others.
+        # A count read answers fully matched and footer-counted row groups from
+        # metadata (see ``FileChunk.matched_rows``), so it sizes only the others.
         stubbed_ids = (
-            {i for i in rg_indices if fully_by_idx.get(i, True)}
+            {i for i in rg_indices if fully_by_idx.get(i, True) or i in partial_counts}
             if self._stub_fully_matched
             else set()
         )
@@ -1066,7 +1154,11 @@ class FooterReader:
                     size_bytes=decoded,
                     peak_decoded_memory_bytes=peak,
                     fully_matched=fully_by_idx.get(rg_idx, True),
-                    matched_rows=row_group.num_rows if stubbed else None,
+                    matched_rows=(
+                        partial_counts.get(rg_idx, row_group.num_rows)
+                        if stubbed
+                        else None
+                    ),
                 )
             )
         # Coalesce contiguous row groups into ~coalesce_bytes chunks (no-op when
