@@ -3,6 +3,7 @@ import random
 from typing import List
 from unittest import mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -929,6 +930,23 @@ def test_merge_sorted_runs_balances_blocks_across_uneven_runs():
     blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
 
     assert max(block.nbytes for block in blocks) <= 2 * target_bytes
+
+
+@pytest.mark.parametrize("num_runs", [50, 90])
+def test_merge_sorted_runs_balances_blocks_across_similar_runs(num_runs):
+    sort_key = SortKey("a")
+    # Runs with the same key distribution: sampled at the same quantiles they
+    # would offer too few distinct cut keys for even blocks.
+    rng = np.random.default_rng(0)
+    runs = [
+        pa.table({"a": np.sort(rng.integers(0, 1 << 40, 2000))})
+        for _ in range(num_runs)
+    ]
+    target_bytes = sum(run.nbytes for run in runs) // 8
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
+    assert max(block.nbytes for block in blocks) <= 1.15 * target_bytes
 
 
 def test_merge_sorted_runs_cuts_only_between_distinct_keys():

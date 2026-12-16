@@ -159,6 +159,8 @@ def make_range_partition_fn(
 # and the cap per input run that keeps the pooled sample small for tiny targets.
 _MERGE_SAMPLES_PER_BLOCK = 100
 _MERGE_MAX_SAMPLES_PER_RUN = 4096
+# Golden ratio fraction: successive multiples spread evenly over [0, 1).
+_SAMPLE_OFFSET_STEP = 0.6180339887498949
 
 
 def merge_sorted_runs(
@@ -188,17 +190,23 @@ def merge_sorted_runs(
         yield concat_and_sort(runs, sort_key, promote_types=True)
         return
 
-    # The rows at a sorted run's interior quantiles sample its distribution. The
-    # per-run minimum and cap skew the sample counts, so weight each by its rows.
+    # Evenly spaced rows of a sorted run sample its distribution. The per-run
+    # minimum and cap skew the sample counts, so weight each by its rows.
     columns = sort_key.get_columns()
     samples = []
-    for run in runs:
+    for run_index, run in enumerate(runs):
         n = max(
             num_blocks - 1,
             round(_MERGE_SAMPLES_PER_BLOCK * num_blocks * run.num_rows / total_rows),
         )
         n = min(n, _MERGE_MAX_SAMPLES_PER_RUN, run.num_rows)
-        positions = (np.arange(1, n + 1) * run.num_rows // (n + 1)).astype(np.int64)
+        # Similar runs sampled at the same quantiles would pool into only n
+        # distinct cut candidates, so each run starts at a different offset.
+        offset = (run_index * _SAMPLE_OFFSET_STEP + 0.5) % 1.0
+        positions = np.minimum(
+            ((np.arange(n) + offset) * run.num_rows / n).astype(np.int64),
+            run.num_rows - 1,
+        )
         samples.append(transform_pyarrow.take_table(run.select(columns), positions))
     cuts, _, _ = plan_range_partitions(
         samples,
