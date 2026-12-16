@@ -257,17 +257,17 @@ class SubstrateSettings:
 # ---------------------------------------------------------------------------
 
 
-def _configured_map_cap() -> int:
-    """Return ``RAY_SUBSTRATE_MAP_CAP`` from the environment if valid, else ``_MAP_CAP``."""
+def _configured_map_cap() -> Tuple[int, bool]:
+    """Return ``(cap, from_env)`` from ``RAY_SUBSTRATE_MAP_CAP`` if valid."""
     raw = (os.environ.get("RAY_SUBSTRATE_MAP_CAP") or "").strip()
     if raw:
         try:
             val = int(raw)
             if val >= 1:
-                return val
+                return val, True
         except ValueError:
             pass
-    return _MAP_CAP
+    return _MAP_CAP, False
 
 
 class _BoundedDict:
@@ -337,15 +337,32 @@ class _BoundedDict:
 
 
 def _init_process_state(
-    map_cap: Optional[int] = None, *, explicit_map_cap: bool = False
+    map_cap: Optional[int] = None,
+    *,
+    used_handles_cap: Optional[int] = None,
+    retired_cap: Optional[int] = None,
+    lock_map_cap: Optional[bool] = None,
 ) -> None:
     """Set (or, in a forked child, reset) every piece of per-process state."""
     global _lock, _loop, _loop_thread, _clients, _client_locks, _warned
     global _meta, _retired, _used_handles, _handle_locks, _path_locks
     global _server_features, _forked_with_clients, _background, _drain_events
-    global _epoch, _map_cap_explicit
-    cap = map_cap if map_cap is not None else _configured_map_cap()
-    _map_cap_explicit = explicit_map_cap
+    global _epoch, _map_cap_locked
+    if map_cap is not None:
+        meta_cap = map_cap
+        handles_cap = map_cap if used_handles_cap is None else used_handles_cap
+        ret_cap = (
+            max(_RETIRED_CAP, meta_cap, handles_cap)
+            if retired_cap is None
+            else max(_RETIRED_CAP, retired_cap)
+        )
+        _map_cap_locked = True if lock_map_cap is None else lock_map_cap
+    else:
+        env_cap, from_env = _configured_map_cap()
+        meta_cap = env_cap
+        handles_cap = env_cap
+        ret_cap = max(_RETIRED_CAP, env_cap)
+        _map_cap_locked = from_env if lock_map_cap is None else lock_map_cap
     _lock = threading.Lock()
     _loop = None
     _loop_thread = None
@@ -363,17 +380,17 @@ def _init_process_state(
     _forked_with_clients = False
     # Config of the sandboxes this process knows, for execs and checkpoints.
     _meta = _BoundedDict(
-        cap=cap,
+        cap=meta_cap,
         name="sandbox configs (later commands on those sandboxes use defaults)",
     )
     # Ids checkpointed with leave_running=False: their checkpoint owns them.
     _retired = _BoundedDict(
-        max(_RETIRED_CAP, cap),
+        ret_cap,
         name="checkpointed sandboxes (delete() of one now deletes it)",
     )
     # substrate:// handles used up in this process: "resumed" or "deleted".
     _used_handles = _BoundedDict(
-        cap=cap,
+        cap=handles_cap,
         name="used-up substrate:// handles (they could be restored again)",
     )
     # The GetServerInfo features of each client's server, asked once.
@@ -398,15 +415,24 @@ def _after_fork_in_child() -> None:
     # refuses to make calls (see _shared_client); a child of a process that
     # had no client yet starts over with its own.
     had_clients = bool(_clients)
-    prev_cap = _meta.cap
-    prev_explicit = _map_cap_explicit
+    # Read _cap directly without acquiring _BoundedDict._lock: another thread
+    # may have held that lock across os.fork(), which would deadlock the child.
+    prev_meta_cap = _meta._cap
+    prev_handles_cap = _used_handles._cap
+    prev_retired_cap = _retired._cap
+    prev_locked = _map_cap_locked
     _abandoned_after_fork.append(
         (_clients, _loop, _loop_thread, _server_features, _background, _drain_events)
     )
-    _init_process_state(
-        map_cap=prev_cap if prev_explicit else None,
-        explicit_map_cap=prev_explicit,
-    )
+    if prev_locked:
+        _init_process_state(
+            map_cap=prev_meta_cap,
+            used_handles_cap=prev_handles_cap,
+            retired_cap=prev_retired_cap,
+            lock_map_cap=True,
+        )
+    else:
+        _init_process_state()
     global _forked_with_clients
     _forked_with_clients = had_clients
 
@@ -714,7 +740,16 @@ def _sandbox_status(status: Any) -> SandboxStatus:
 
 
 def _carried(config: Mapping[str, Any]) -> Dict[str, Any]:
-    return {k: config[k] for k in _CARRIED if config.get(k) not in (None, {}, "")}
+    out: Dict[str, Any] = {}
+    for k in _CARRIED:
+        v = config.get(k)
+        if k == "worker_selector":
+            # {} ("unpinned") is distinct from None ("unset / unknown").
+            if v is not None:
+                out[k] = dict(v)
+        elif v not in (None, {}, ""):
+            out[k] = v
+    return out
 
 
 def _make_handle(
@@ -755,6 +790,13 @@ def _parse_handle(handle: str) -> Dict[str, Any]:
             raise malformed from None
     if not isinstance(config, dict) or not isinstance(config.get("env") or {}, dict):
         raise malformed
+    if config.get("worker_selector") is not None:
+        try:
+            config["worker_selector"] = validate_worker_selector(
+                config["worker_selector"]
+            )
+        except (TypeError, ValueError):
+            raise malformed from None
     return {
         "env_id": env_id,
         "atespace": atespace,
@@ -1032,12 +1074,15 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     ):
         super().__init__(image_manager=image_manager or _NoopImageManager())
         self.settings = settings or SubstrateSettings.from_env()
-        if self.settings._explicit_map_cap:
-            global _map_cap_explicit
-            with _lock:
-                first_explicit = not _map_cap_explicit
-                _map_cap_explicit = True
-                if first_explicit:
+        if not self.settings.client_factory:
+            if importlib.util.find_spec("ate_env_rl") is None:
+                raise ImportError(SDK_MISSING_MESSAGE)
+        global _map_cap_locked
+        with _lock:
+            can_shrink = not _map_cap_locked
+            _map_cap_locked = True
+            if self.settings._explicit_map_cap:
+                if can_shrink:
                     _meta.set_cap(self.settings.map_cap)
                     _used_handles.set_cap(self.settings.map_cap)
                     _retired.set_cap(max(_RETIRED_CAP, self.settings.map_cap))
@@ -1045,9 +1090,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     _meta.expand_cap(self.settings.map_cap)
                     _used_handles.expand_cap(self.settings.map_cap)
                     _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
-        if not self.settings.client_factory:
-            if importlib.util.find_spec("ate_env_rl") is None:
-                raise ImportError(SDK_MISSING_MESSAGE)
 
     # --- plumbing ---
 
@@ -1902,6 +1944,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         # manifest would make a racing checkpoint refuse the path.
         _make_checkpoint_dir(checkpoint_path)
         manifest_file = os.path.join(checkpoint_path, MANIFEST)
+        ws = config.get("worker_selector")
         manifest = create_manifest(
             sandbox_id=record["source"],
             config=SandboxConfig(
@@ -1911,6 +1954,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 env=dict(config.get("env") or {}),
                 workdir=config.get("workdir"),
                 shell=config.get("shell") or DEFAULT_SHELL,
+                worker_selector=dict(ws) if ws is not None else None,
             ),
             cwd=config.get("workdir") or "/",
             leave_running=leave_running,
@@ -2133,10 +2177,10 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 config["worker_selector"] = dict(worker_selector)
             elif worker_selector is None and self.settings.worker_selector:
                 config["worker_selector"] = dict(self.settings.worker_selector)
-            elif src_selector:
+            elif src_selector is not None:
                 config["worker_selector"] = dict(src_selector)
-            elif worker_selector is not None:
-                config["worker_selector"] = {}
+            else:
+                config["worker_selector"] = None
         elif config.get("worker_selector") is not None:
             config["worker_selector"] = dict(config["worker_selector"])
         # The checkpoint's atespace, where a copy is made too.
