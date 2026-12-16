@@ -815,7 +815,7 @@ def test_report_gpu_collection_errors(tmp_path):
     agent._is_head_node = True
     agent._gpu_metric_provider = MagicMock()
     agent._gpu_metric_provider.drain_collection_errors.return_value = {
-        ("utilization", "NVMLError_NotSupported"): 2,
+        ("utilization", "NVMLError_GpuIsLost"): 2,
         ("power", "NVMLError_Unknown"): 1,
     }
 
@@ -827,7 +827,7 @@ def test_report_gpu_collection_errors(tmp_path):
         if r.gauge.name == "node_gpu_collection_errors_total"
     }
     assert error_records == {
-        ("utilization", "NVMLError_NotSupported"): 2,
+        ("utilization", "NVMLError_GpuIsLost"): 2,
         ("power", "NVMLError_Unknown"): 1,
     }
     error_record = next(

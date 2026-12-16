@@ -142,7 +142,7 @@ def jsonify_asdict(o) -> str:
     return json.dumps(dashboard_utils.to_google_style(recursive_asdict(o)))
 
 
-# A list of gauges to record and export metrics.
+# Metrics the reporter records, keyed by name.
 METRICS = {
     # GPU collection health
     # GPU activity through GPM (Hopper and newer)
