@@ -28,7 +28,7 @@ from ray.data.checkpoint.generated_id import (
     _checkpoint_from_compacted,
     _compact_file_ids,
 )
-from ray.data.checkpoint.util import build_pending_checkpoint_trie
+from ray.data.checkpoint.util import PrefixTrie
 from ray.data.context import DataContext
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.types import ObjectRef
@@ -100,44 +100,46 @@ def _clean_pending_checkpoints_task(
         )
         committed_suffix = ".parquet"
         pending_suffix = f"{PENDING_CHECKPOINT_SUFFIX}{committed_suffix}"
-        pending_paths = []
-        committed_paths = set()
+        pending_entries: List[Tuple[str, str]] = []
+        committed_stems = set()
         for f in ckpt_files:
             if f.type != FileType.File or not f.path.endswith(committed_suffix):
                 continue
-            if f.path.endswith(pending_suffix):
-                pending_paths.append(f.path)
+            basename = posixpath.basename(f.path)
+            if basename.endswith(pending_suffix):
+                pending_entries.append((basename[: -len(pending_suffix)], f.path))
             else:
-                committed_paths.add(f.path)
+                committed_stems.add(basename[: -len(committed_suffix)])
 
-        if not pending_paths:
+        if not pending_entries:
             return None, 0
 
-        uncommitted_pending = [
-            path
-            for path in pending_paths
-            if f"{path[: -len(pending_suffix)]}{committed_suffix}"
-            not in committed_paths
-        ]
-        empty_stem_paths = [
-            path
-            for path in uncommitted_pending
-            if not posixpath.basename(path)[: -len(pending_suffix)]
-        ]
-        if empty_stem_paths:
+        if any(stem.endswith(PENDING_CHECKPOINT_SUFFIX) for stem, _ in pending_entries):
             return (
-                "Cannot safely clean pending checkpoints because uncommitted "
-                f"pending checkpoint(s) have empty filename stems: {empty_stem_paths}",
+                "Cannot safely clean pending checkpoints because checkpoint "
+                f"directory {checkpoint_path_unwrapped!r} contains a "
+                f"{PENDING_CHECKPOINT_SUFFIX}-suffixed checkpoint stem",
                 0,
             )
 
+        uncommitted_stems = {
+            stem for stem, _ in pending_entries if stem not in committed_stems
+        }
+
         files_to_delete: List[str] = []
         ambiguous_files: List[str] = []
-        if uncommitted_pending:
-            uncommitted_trie = build_pending_checkpoint_trie(
-                uncommitted_pending,
-                pending_suffix,
-            )
+        if uncommitted_stems:
+            if "" in uncommitted_stems or "" in committed_stems:
+                return (
+                    "Cannot safely clean pending checkpoints because checkpoint "
+                    f"directory {checkpoint_path_unwrapped!r} contains an "
+                    "empty-stem checkpoint file",
+                    0,
+                )
+
+            uncommitted_trie = PrefixTrie()
+            for stem in uncommitted_stems:
+                uncommitted_trie.insert(stem)
             committed_trie = None
 
             data_files = data_file_filesystem.get_file_info(
@@ -153,9 +155,9 @@ def _clean_pending_checkpoints_task(
                 if not uncommitted_trie.has_prefix_of(basename):
                     continue
                 if committed_trie is None:
-                    committed_trie = build_pending_checkpoint_trie(
-                        committed_paths, committed_suffix
-                    )
+                    committed_trie = PrefixTrie()
+                    for stem in committed_stems:
+                        committed_trie.insert(stem)
                 if not committed_trie.has_prefix_of(basename):
                     files_to_delete.append(f.path)
                 else:
@@ -181,10 +183,10 @@ def _clean_pending_checkpoints_task(
         for path in files_to_delete:
             data_file_filesystem.delete_file(path)
 
-        for path in pending_paths:
+        for _, path in pending_entries:
             checkpoint_filesystem.delete_file(path)
 
-        return None, len(pending_paths)
+        return None, len(pending_entries)
 
     error_msg, cleaned_count = call_with_retry(
         _clean,

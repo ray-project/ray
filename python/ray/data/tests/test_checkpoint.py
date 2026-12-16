@@ -51,11 +51,12 @@ from ray.data.checkpoint.interfaces import (
     InvalidCheckpointingConfig,
 )
 from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
-from ray.data.checkpoint.util import PrefixTrie, build_pending_checkpoint_trie
+from ray.data.checkpoint.util import PrefixTrie
 from ray.data.context import DataContext
 from ray.data.datasource import (
     BlockBasedFileDatasink,
     Datasink,
+    FilenameProvider,
     RowBasedFileDatasink,
 )
 from ray.data.datasource.path_util import _unwrap_protocol
@@ -2000,10 +2001,10 @@ def _make_pending_cleanup_dirs(tmp_path):
 def test_clean_pending_prefix_overlap_preserves_committed(
     ray_start_10_cpus_shared, tmp_path
 ):
-    """Committed prefixes protect overlapping outputs and empty stems never match."""
+    """Committed prefixes protect overlapping outputs and committed empty-stem pairs clean up."""
     ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
 
-    for name in ("task_1.pending.parquet", "task_10.parquet", ".parquet"):
+    for name in ("task_1.pending.parquet", "task_10.parquet"):
         (ckpt_dir / name).touch()
 
     for name in (
@@ -2023,9 +2024,10 @@ def test_clean_pending_prefix_overlap_preserves_committed(
 
     manager._clean_pending_checkpoints(str(data_dir))
     assert {p.name for p in data_dir.iterdir()} == expected_data
-    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet", ".parquet"}
+    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet"}
 
     # Committed empty-stem pair removes stale pending marker while preserving data.
+    (ckpt_dir / ".parquet").touch()
     (ckpt_dir / ".pending.parquet").touch()
     manager._clean_pending_checkpoints(str(data_dir))
     assert {p.name for p in data_dir.iterdir()} == expected_data
@@ -2094,26 +2096,71 @@ def test_clean_pending_ambiguous_prefix_overlap_raises(
     }
 
 
-def test_clean_pending_empty_stem_raises(ray_start_10_cpus_shared, tmp_path):
-    """Uncommitted empty-stem pending checkpoints fail closed without deleting anything."""
+@pytest.mark.parametrize(
+    "ckpt_names,data_names,match",
+    [
+        (
+            (".pending.parquet", "other.pending.parquet"),
+            ("_000000_000000.uuid_0", "other.parquet"),
+            "empty-stem checkpoint file",
+        ),
+        (
+            (".parquet", "_000000.pending.parquet"),
+            ("_000000_000000.uuid_0",),
+            "empty-stem checkpoint file",
+        ),
+        (
+            ("x.pending.pending.parquet", "x.pending.parquet"),
+            ("x.pending.csv",),
+            r"\.pending-suffixed checkpoint stem",
+        ),
+    ],
+    ids=["uncommitted_empty_stem", "committed_empty_stem", "double_pending_suffix"],
+)
+def test_clean_pending_invalid_stem_raises(
+    ray_start_10_cpus_shared, tmp_path, ckpt_names, data_names, match
+):
+    """Invalid checkpoint stems fail closed without deleting any data or markers."""
     ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
 
-    for name in (".pending.parquet", "other.pending.parquet"):
+    for name in ckpt_names:
         (ckpt_dir / name).touch()
-    for name in ("_000000_000000.uuid_0", "other.parquet"):
+    for name in data_names:
         (data_dir / name).touch()
 
-    with pytest.raises(RuntimeError, match="empty filename stems"):
+    with pytest.raises(RuntimeError, match=match):
         manager._clean_pending_checkpoints(str(data_dir))
 
-    assert {p.name for p in data_dir.iterdir()} == {
-        "_000000_000000.uuid_0",
-        "other.parquet",
-    }
-    assert {p.name for p in ckpt_dir.iterdir()} == {
+    assert {p.name for p in data_dir.iterdir()} == set(data_names)
+    assert {p.name for p in ckpt_dir.iterdir()} == set(ckpt_names)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        ".test-write-uuid_0",
+        "",
         ".pending.parquet",
-        "other.pending.parquet",
-    }
+        "task_0.pending.parquet",
+    ],
+    ids=["leading_dot", "empty", "dot_pending", "pending_suffix"],
+)
+def test_generate_base_filename_rejects_invalid_stems(tmp_path, filename):
+    """_generate_base_filename rejects empty and .pending-suffixed base stems."""
+
+    class CustomFilenameProvider(FilenameProvider):
+        def get_filename_for_task(self, write_uuid: str, task_index: int) -> str:
+            return filename
+
+    datasink = ParquetDatasink(
+        str(tmp_path),
+        filename_provider=CustomFilenameProvider(),
+    )
+    ctx_task = TaskContext(task_idx=0, op_name="test")
+    ctx_task.kwargs[WRITE_UUID_KWARG_NAME] = "test-write-uuid"
+
+    with pytest.raises(ValueError, match="invalid checkpoint base stem"):
+        _generate_base_filename(datasink, ctx_task)
 
 
 def test_clean_pending_checkpoints_nonexistent_path(ray_start_10_cpus_shared, tmp_path):
@@ -3230,21 +3277,6 @@ def test_prefix_trie_empty():
     assert not trie.has_prefix_of("anything")
     assert not trie.has_prefix_of("", delimiters=".-_")
     assert not trie.has_prefix_of("abc.parquet", delimiters=".-_")
-
-    empty_only = build_pending_checkpoint_trie(
-        ["/ckpt/.pending.parquet"], ".pending.parquet"
-    )
-    assert not empty_only.children
-    assert not empty_only.is_end
-    assert not empty_only.has_prefix_of("anything")
-
-    mixed = build_pending_checkpoint_trie(
-        ["/ckpt/.pending.parquet", "/ckpt/task_1.pending.parquet"],
-        ".pending.parquet",
-    )
-    assert not mixed.is_end
-    assert not mixed.has_prefix_of("unrelated.parquet")
-    assert mixed.has_prefix_of("task_1.parquet")
 
 
 @pytest.mark.parametrize(

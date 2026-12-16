@@ -1,6 +1,5 @@
 import logging
-import posixpath
-from typing import Iterable, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,20 +33,3 @@ class PrefixTrie:
                 return False
             node = node.children[ch]
         return node.is_end
-
-
-def build_pending_checkpoint_trie(
-    file_paths: Iterable[str], pending_suffix: str
-) -> PrefixTrie:
-    """Build a PrefixTrie from checkpoint file paths.
-
-    Strips the given suffix to get the data file prefix.
-    """
-    trie = PrefixTrie()
-    for path in file_paths:
-        basename = posixpath.basename(path)
-        if basename.endswith(pending_suffix):
-            prefix = basename[: -len(pending_suffix)]
-            if prefix:
-                trie.insert(prefix)
-    return trie
