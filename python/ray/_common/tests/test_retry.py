@@ -132,8 +132,19 @@ def test_call_with_retry_regex_matching(pattern, should_retry):
     assert call_count == (3 if should_retry else 1)
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main(["-sv", __file__]))
+def test_backoff_saturates_after_many_attempts(monkeypatch):
+    delays = []
+    monkeypatch.setattr("time.sleep", delays.append)
+    monkeypatch.setattr("random.uniform", lambda a, b: 0.8)
+
+    def func():
+        if len(delays) == 1025:
+            return "ok"
+        raise ValueError("retry")
+
+    assert call_with_retry(func, "func", None, 1026, 2.0) == "ok"
+    assert delays[:2] == pytest.approx([0.8, 1.6])
+    assert delays[2:] == [2.0] * 1023
 
 
 @pytest.mark.parametrize(
@@ -160,3 +171,7 @@ def test_backoff_respects_max_backoff_s_after_jitter(
         call_with_retry(func, "func", None, len(expected_delays) + 1, 2)
 
     assert delays == pytest.approx(expected_delays)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-sv", __file__]))

@@ -1,5 +1,6 @@
 import functools
 import logging
+import math
 import random
 import re
 import time
@@ -116,7 +117,12 @@ def call_with_retry(
                 # Retry with binary exponential backoff with 20% random jitter.
                 # Cap after jitter so that max_backoff_s is a real upper bound;
                 # capping first let the jitter multiplier exceed it by up to 20%.
-                backoff = min(2**i * random.uniform(0.8, 1.2), max_backoff_s)
+                try:
+                    jittered_backoff = math.ldexp(random.uniform(0.8, 1.2), i)
+                except OverflowError:
+                    # The exponential delay exceeds any finite float cap.
+                    jittered_backoff = math.inf
+                backoff = min(jittered_backoff, max_backoff_s)
                 logger.debug(
                     f"Retrying {i+1} attempts to {description} after {backoff} seconds."
                 )
