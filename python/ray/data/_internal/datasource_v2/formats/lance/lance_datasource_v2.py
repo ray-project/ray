@@ -214,6 +214,23 @@ class LanceScanner(
         return LanceReader(self)
 
 
+def _projection_indices(actual: pa.Schema, expected: pa.Schema) -> Optional[List[int]]:
+    """Validate the shared schema once per native reader and plan any reordering."""
+    if actual.equals(expected, check_metadata=True):
+        return None
+    indices = []
+    for expected_field in expected:
+        index = actual.get_field_index(expected_field.name)
+        if index < 0 or not expected_field.equals(
+            actual.field(index), check_metadata=True
+        ):
+            raise ValueError(f"Unexpected Lance field {expected_field.name!r}")
+        indices.append(index)
+    if actual.metadata != expected.metadata:
+        raise ValueError("Unexpected Lance schema metadata")
+    return indices
+
+
 class LanceReader(Reader[FileManifest]):
     """Resolve a complete group against the same version before yielding any rows."""
 
@@ -241,7 +258,13 @@ class LanceReader(Reader[FileManifest]):
                 filter=spec.filter,
                 batch_size=spec.batch_size,
             )
-            for batch in scanner.to_reader():
+            reader = scanner.to_reader()
+            indices = (
+                None
+                if spec.columns == ()
+                else _projection_indices(reader.schema, schema)
+            )
+            for batch in reader:
                 if spec.columns == ():
                     # Concatenating Arrow tables with zero columns loses rows.
                     yield pa.table(
@@ -250,16 +273,8 @@ class LanceReader(Reader[FileManifest]):
                     continue
                 table = pa.Table.from_batches([batch])
                 raise_on_pickle_object_columns(table)
-                if table.schema.names != schema.names:
-                    table = table.select(schema.names)
-                if not table.schema.equals(schema, check_metadata=True):
-                    changed = [
-                        field.name
-                        for field, actual in zip(schema, table.schema)
-                        if not field.equals(actual, check_metadata=True)
-                    ]
-                    detail = f"fields {changed}" if changed else "schema metadata"
-                    raise ValueError(f"Unexpected Lance {detail}")
+                if indices is not None:
+                    table = table.select(indices)
                 yield table
         except Exception as exc:
             ids = [f.metadata.id for f in fragments]

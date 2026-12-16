@@ -71,6 +71,7 @@ class LanceFileIndexer(FileIndexer):
                 if label in excluded:
                     continue
                 metadata = fragment.metadata
+                # The Lance manifest encodes an unknown file size as zero.
                 sizes = [
                     getattr(f, "file_size_bytes", None) or 0 for f in metadata.files
                 ]
