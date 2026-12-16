@@ -1,5 +1,6 @@
 """Tests for benchmark smoke mode."""
 
+import logging
 import sys
 import types
 
@@ -43,6 +44,20 @@ def test_run_smoke(mock_server: str) -> None:
     )
     exit_code = run_smoke(args)
     assert exit_code == 0
+
+
+def test_run_smoke_stream_error(mock_server: str, caplog, capsys, monkeypatch) -> None:
+    """An error after partial output must not produce a successful report."""
+    # Ray disables propagation to the root logger where pytest 7 captures logs.
+    monkeypatch.setattr(logging.getLogger("ray"), "propagate", True)
+    args = types.SimpleNamespace(
+        base_url=mock_server,
+        model="stream-error",
+        first_chunk_threshold=2,
+    )
+    assert run_smoke(args) == 1
+    assert "generation failed" in caplog.text
+    assert not capsys.readouterr().out
 
 
 def test_run_smoke_connection_error(free_port: int) -> None:
