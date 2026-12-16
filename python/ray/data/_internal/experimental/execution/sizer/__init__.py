@@ -60,7 +60,7 @@ status (``OpStatus``)
     after the policy resized it, or completed.
 
 rule (``OpRule``)
-    What sized an op this tick (``SizingPolicy.decide_op``): RELEASE_POOL,
+    What sized an op this tick (``SizingPolicy.wanted_change``): RELEASE_POOL,
     UPSCALE_TO_MIN, UPSCALE_TO_WARMUP_SHARE, UPSCALE_RELEASED_HOLD,
     UPSCALE_BOTTLENECK, UPSCALE_BUSY, DOWNSCALE_BLOCKED, DOWNSCALE_IDLE, or
     NONE.
