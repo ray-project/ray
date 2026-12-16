@@ -111,7 +111,7 @@ def split_into_line_chunks(
 
 def read_line_aligned(
     file: "pyarrow.NativeFile", *, start: int, end: int, file_size: NumBytes
-) -> memoryview:
+) -> Tuple[memoryview, bool]:
     """Read the whole lines that begin in ``[start, end)``.
 
     1. The first line starts at byte 0, or else just after the first ``\\n``
@@ -128,8 +128,8 @@ def read_line_aligned(
         file_size: Size of the file in bytes.
 
     Returns:
-        The chunk's lines; empty when no line begins in the range, which
-        happens when a line is longer than a chunk.
+        The chunk's lines and whether they include the file's last byte.
+        If no line begins in the range, returns an empty view and False.
     """
     # One request covers the byte before the range, the range itself, and
     # usually the rest of the line that crosses ``end``.
@@ -146,7 +146,7 @@ def read_line_aligned(
         first_line_start = len(data) if previous_newline == -1 else previous_newline + 1
     if fetch_start + first_line_start >= end:
         logger.debug("Line chunk [%d, %d) holds no line start", start, end)
-        return memoryview(b"")
+        return memoryview(b""), False
 
     last_newline = data.find(b"\n", end - 1 - fetch_start)
     if last_newline != -1:
@@ -158,14 +158,15 @@ def read_line_aligned(
         tail = _read_through_newline(file=file, offset=fetch_end, file_size=file_size)
         lines = memoryview(b"".join((memoryview(data)[first_line_start:], tail)))
     aligned_start = fetch_start + first_line_start
+    aligned_end = aligned_start + len(lines)
     logger.debug(
         "Line chunk [%d, %d) aligned to [%d, %d)",
         start,
         end,
         aligned_start,
-        aligned_start + len(lines),
+        aligned_end,
     )
-    return lines
+    return lines, bool(lines) and aligned_end == file_size
 
 
 def iter_line_pieces(

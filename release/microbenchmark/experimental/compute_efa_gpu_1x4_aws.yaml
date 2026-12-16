@@ -1,0 +1,52 @@
+cloud: {{env["ANYSCALE_CLOUD_NAME"]}}
+
+head_node:
+    instance_type: m5.2xlarge
+
+# One 4-GPU node with EFA attached. Anyscale launches the first group in
+# `group_order` and moves to the next group when a launch fails for lack of
+# capacity. Every group has the same `resources`, so Ray treats them as
+# interchangeable, and `max_resources` keeps the cluster at one worker.
+worker_nodes:
+    # 4x T4. Preferred type.
+    - name: worker-g4dn
+      instance_type: g4dn.12xlarge
+      min_nodes: 0
+      max_nodes: 1
+      market_type: ON_DEMAND
+      resources:
+        CPU: 48
+        GPU: 4
+    # Fallbacks, used only when the groups above cannot launch.
+    # 4x A10G
+    - name: worker-g5
+      instance_type: g5.12xlarge
+      min_nodes: 0
+      max_nodes: 1
+      market_type: ON_DEMAND
+      resources:
+        CPU: 48
+        GPU: 4
+    # 4x L4
+    - name: worker-g6
+      instance_type: g6.12xlarge
+      min_nodes: 0
+      max_nodes: 1
+      market_type: ON_DEMAND
+      resources:
+        CPU: 48
+        GPU: 4
+
+max_resources:
+    GPU: 4
+
+flags:
+    # Attach one EFA interface to every node type that supports it (the
+    # worker; the head node type does not). Anyscale fills in the subnet and
+    # the security group of the cluster.
+    efa_config:
+        device_count: 1
+    instance_ranking_strategy:
+        - ranker_type: custom_group_order
+          ranker_config:
+              group_order: [worker-g4dn, worker-g5, worker-g6]

@@ -10,6 +10,7 @@ import pytest
 import ray.cloudpickle as cloudpickle
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
+    DeltaTableInfo,
     delta_datasource_v2_unsupported_reason,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
@@ -19,6 +20,9 @@ from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_scanner import (
     DeltaScanner,
+)
+from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
+    DEFAULT_BIN_PACKING_BYTES,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
@@ -42,7 +46,11 @@ def _open(path: str, version: Optional[int] = None) -> "deltalake.DeltaTable":
 
 
 def _datasource(path: str, **kwargs) -> DeltaDatasourceV2:
-    return DeltaDatasourceV2(_open(path, kwargs.pop("version", None)), **kwargs)
+    table_info = DeltaTableInfo.from_table(
+        _open(path, kwargs.pop("version", None)),
+        include_paths=kwargs.get("include_paths", False),
+    )
+    return DeltaDatasourceV2(table_info, **kwargs)
 
 
 def _listed_paths(indexer, **kwargs) -> List[str]:
@@ -194,16 +202,18 @@ def test_indexer_and_scanner_survive_worker_serialization(
     assert unsized_opens == []
 
 
-def test_file_partitioner_bins_fill_to_the_block_target(partitioned_table):
-    """Bins close at the read's block target, as for Parquet."""
+def test_file_partitioner_bins_ignore_the_block_target(partitioned_table):
+    """Bins close at ``DEFAULT_BIN_PACKING_BYTES`` whatever the block target, as for
+    Parquet."""
+    half = DEFAULT_BIN_PACKING_BYTES // 2
     hints = PartitionHints(min_bucket_size=1, max_bucket_size=2, num_buckets=7)
     partitioner = _datasource(partitioned_table).get_file_partitioner(hints=hints)
     partitioner.add_input(
         FileManifest.construct_manifest(
             paths=["f"] * 4,
-            sizes=[4] * 4,
+            sizes=[4 * half] * 4,
             chunk_metadatas=[
-                FileChunk(unit_ids=(i,), num_rows=1, size_bytes=1).to_metadata()
+                FileChunk(unit_ids=(i,), num_rows=1, size_bytes=half).to_metadata()
                 for i in range(4)
             ],
         )
@@ -213,7 +223,7 @@ def test_file_partitioner_bins_fill_to_the_block_target(partitioned_table):
     while partitioner.has_partition():
         chunks = partitioner.next_partition().file_chunk_metadatas
         bins.append(sum(chunk["size_bytes"] for chunk in chunks))
-    assert bins == [2, 2]
+    assert bins == [DEFAULT_BIN_PACKING_BYTES] * 2
 
 
 def _stub_table(
@@ -244,7 +254,6 @@ def _stub_table(
     "table, kwargs, expected",
     [
         (_stub_table(reader_version=3, reader_features=["timestampNtz"]), {}, None),
-        (_stub_table(), {"arrow_parquet_args": {"batch_size": 10}}, "PyArrow"),
         (_stub_table(reader_version=2), {}, "reader version 2"),
         # Only the unsupported features are named.
         (
@@ -274,9 +283,7 @@ def _stub_table(
 )
 def test_delta_datasource_v2_unsupported_reason(table, kwargs, expected):
     reason = delta_datasource_v2_unsupported_reason(
-        table,
-        include_paths=kwargs.get("include_paths", False),
-        arrow_parquet_args=kwargs.get("arrow_parquet_args", {}),
+        table, include_paths=kwargs.get("include_paths", False)
     )
 
     if expected is None:
@@ -288,12 +295,11 @@ def test_delta_datasource_v2_unsupported_reason(table, kwargs, expected):
 def test_delta_datasource_v2_supports_a_real_table(partitioned_table):
     """Catches a ``deltalake`` whose ``protocol()``, ``metadata()`` or
     ``schema()`` changed, which would send every table to the V1 reader."""
-    assert (
-        delta_datasource_v2_unsupported_reason(
-            _open(partitioned_table), include_paths=False, arrow_parquet_args={}
-        )
-        is None
-    )
+    info = DeltaTableInfo.from_table(_open(partitioned_table))
+
+    assert info.unsupported_reason is None
+    assert info.schema.names == ["id", "grp", "value"]
+    assert info.partition_columns == ("grp",)
 
 
 def _bind_generated_id_column(datasource: DeltaDatasourceV2, tmp_path) -> LogicalPlan:
@@ -330,8 +336,9 @@ def test_generated_id_column_is_bound(partitioned_table, tmp_path, monkeypatch, 
         "warning",
         lambda message, *args: warnings.append(message),
     )
-    datasource = DeltaDatasourceV2(
-        _open(partitioned_table, version=0 if pinned else None),
+    datasource = _datasource(
+        partitioned_table,
+        version=0 if pinned else None,
         version_pinned_by_caller=pinned,
     )
 

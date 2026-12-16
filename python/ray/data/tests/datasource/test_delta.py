@@ -8,13 +8,16 @@ import pyarrow.parquet as pq
 import pytest
 
 import ray
-from ray.data import Schema
+from ray.data import DataContext, Schema
 from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectArray,
 )
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
-from ray.data.tests.delta_test_utils import write_column_mapped_table
+from ray.data.tests.delta_test_utils import (
+    write_column_mapped_table,
+    write_deletion_vector_table,
+)
 from ray.data.tests.mock_http_server import *  # noqa
 from ray.tests.conftest import *  # noqa
 
@@ -250,31 +253,15 @@ def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
     deleted rows, and no deltalake version changes that. The message therefore
     has to point at the table property, not at a library upgrade.
 
-    deltalake cannot *write* a table declaring the feature either, so the
-    feature and the protocol error are injected rather than provoked; what is
-    under test is Ray's translation of it. The DataSourceV2 reader leaves such
-    a table to the V1 reader, so both readers fail the same way.
+    deltalake cannot *write* a table declaring the feature either, so the log
+    is written by hand. The DataSourceV2 reader leaves such a table to the V1
+    reader, so both readers fail the same way.
     """
-    from deltalake import write_deltalake
-    from deltalake.exceptions import DeltaProtocolError
-    from deltalake.table import ProtocolVersions
-
     path = os.path.join(tmp_path, "tmp_test_delta_dv_message")
-    write_deltalake(path, pa.table({"id": [1, 2, 3]}))
+    write_deletion_vector_table(path)
 
-    protocol_error = DeltaProtocolError(
-        "The table has set these reader features: {'deletionVectors'} but these "
-        "are not yet supported by the deltalake reader."
-    )
-    dv_protocol = ProtocolVersions(3, 7, ["deletionVectors"], ["deletionVectors"])
-
-    with mock.patch(
-        "deltalake.DeltaTable.protocol", return_value=dv_protocol
-    ), mock.patch(
-        "deltalake.DeltaTable.to_pyarrow_dataset", side_effect=protocol_error
-    ):
-        with pytest.raises(RuntimeError) as excinfo:
-            ray.data.read_delta(path)
+    with pytest.raises(RuntimeError) as excinfo:
+        ray.data.read_delta(path)
 
     message = str(excinfo.value)
     # Names the cause and the reader path, so the reason is understandable.
@@ -343,9 +330,23 @@ def _write_partitioned_table(path: str) -> None:
 
 def _input_dates(ds) -> list:
     """The partition dates of the files the read lists, without running it."""
+    if DataContext.get_current().use_datasource_v2:
+        # The V2 reader lists in a Ray task when the read runs, so
+        # ``input_files()`` is empty here: run its listing instead.
+        (list_files,) = ds._logical_plan.dag.input_dependencies
+        indexer = list_files.file_indexer.as_whole_file_indexer()
+        files = [
+            path
+            for manifest in indexer.list_files(
+                pa.array(list_files.paths), filesystem=None
+            )
+            for path in manifest.paths.tolist()
+        ]
+    else:
+        files = ds.input_files()
     return sorted(
         part.split("=", 1)[1]
-        for file in ds.input_files()
+        for file in files
         for part in file.split("/")
         if part.startswith("date=")
     )
@@ -370,7 +371,6 @@ def _supports_file_pruning_predicate() -> bool:
     ],
     ids=["eq", "in", "range", "and"],
 )
-@_V1_ONLY
 def test_delta_read_partition_filters(tmp_path, partition_filters, dates):
     """Only the matching partitions' files are listed, and the rows are exact."""
     path = os.path.join(tmp_path, "partitioned")
@@ -382,7 +382,6 @@ def test_delta_read_partition_filters(tmp_path, partition_filters, dates):
     assert sorted(row["date"] for row in ds.take_all()) == sorted(dates * 2)
 
 
-@_V1_ONLY
 def test_delta_read_partition_filters_or_groups(tmp_path):
     """An OR of AND groups needs deltalake's ``file_pruning_predicate`` (1.6.6+)."""
     path = os.path.join(tmp_path, "partitioned")
@@ -409,7 +408,6 @@ def test_delta_read_partition_filters_or_groups(tmp_path):
     ],
     ids=["data-column", "empty", "short-tuple", "empty-group"],
 )
-@_V1_ONLY
 def test_delta_read_partition_filters_rejects_invalid(
     tmp_path, partition_filters, match
 ):
@@ -420,7 +418,6 @@ def test_delta_read_partition_filters_rejects_invalid(
         ray.data.read_delta(path, partition_filters=partition_filters)
 
 
-@_V1_ONLY
 def test_read_unity_catalog_partition_filters(tmp_path):
     """``partition_filters`` reaches ``read_delta`` through ``reader_kwargs``."""
     from ray.data.catalog import DatabricksUnityCatalog, ResolvedSource
