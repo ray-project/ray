@@ -6,7 +6,7 @@ import pytest
 
 from ray.dashboard.modules.job.common import JobSubmitRequest
 from ray.dashboard.modules.job.utils import (
-    MAX_LINE_CHAR_LENGTH,
+    MAX_CHUNK_CHAR_LENGTH,
     fast_tail_last_n_lines,
     file_tail_iterator,
     parse_and_validate_request,
@@ -190,8 +190,12 @@ class TestIterLine:
             f.write(f"{'1234567890' * 500}\n")
         f.flush()
 
-        # First line will come in a batch of its own
-        assert await anext(it) == [f"{'1234567890' * 6000}\n"]
+        # The 60k line is longer than MAX_CHUNK_CHAR_LENGTH, so it arrives in pieces of at most
+        # that many characters, which the docstring already allows for.
+        long_line = f"{'1234567890' * 6000}\n"
+        n = MAX_CHUNK_CHAR_LENGTH
+        assert await anext(it) == [long_line[0:n], long_line[n : 2 * n]]
+        assert await anext(it) == [long_line[2 * n : 3 * n], long_line[3 * n :]]
         # Other 4 lines will be batched together
         assert (
             await anext(it)
@@ -204,17 +208,17 @@ class TestIterLine:
 
     @pytest.mark.asyncio
     async def test_long_line_is_split(self, tmp):
-        """A single line longer than MAX_LINE_CHAR_LENGTH is yielded in pieces.
+        """A single line longer than MAX_CHUNK_CHAR_LENGTH is yielded in pieces.
 
         Without this, one long line becomes one WebSocket message, which the clients that
         forward the log reject at aiohttp's 4 MiB default max_msg_size, silently ending the
-        stream (see the `curr_line = f.readline(MAX_LINE_CHAR_LENGTH)` call).
+        stream (see the `curr_line = f.readline(MAX_CHUNK_CHAR_LENGTH)` call).
         """
         it = file_tail_iterator(tmp)
         assert await anext(it) is None
 
         f = open(tmp, "w")
-        line_length = 5 * MAX_LINE_CHAR_LENGTH + 1234
+        line_length = 5 * MAX_CHUNK_CHAR_LENGTH + 1234
         f.write(f"{'x' * line_length}\n")
         f.flush()
 
@@ -223,7 +227,7 @@ class TestIterLine:
             batch = await anext(it)
             assert batch is not None
             for piece in batch:
-                assert len(piece) <= MAX_LINE_CHAR_LENGTH
+                assert len(piece) <= MAX_CHUNK_CHAR_LENGTH
                 received += piece
 
         # The line arrives whole, just in pieces, and nothing is added or lost.

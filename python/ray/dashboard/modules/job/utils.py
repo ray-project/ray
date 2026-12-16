@@ -31,10 +31,6 @@ logger = logging.getLogger(__name__)
 
 MAX_CHUNK_LINE_LENGTH = 10
 MAX_CHUNK_CHAR_LENGTH = 20000
-# Cap on how much of a single line is read at once. Without it, one very long line becomes a
-# single WebSocket message, which the clients forwarding it reject at aiohttp's 4 MiB default
-# `max_msg_size`, silently ending the log stream.
-MAX_LINE_CHAR_LENGTH = 1024 * 1024
 
 
 def strip_keys_with_value_none(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -57,8 +53,9 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
     Returns lines in batches of up to 10 lines or 20000 characters,
     whichever comes first. If it's a chunk of 20000 characters, then
     the last line that is yielded could be an incomplete line.
-    A single line longer than MAX_LINE_CHAR_LENGTH is yielded in pieces
-    of at most that many characters.
+    A single line longer than that is yielded in pieces of at most
+    MAX_CHUNK_CHAR_LENGTH characters, so that one long line cannot
+    become one oversized message downstream.
     New line characters are kept in the line string.
 
     Returns None until the file exists or if no new line has been written.
@@ -96,7 +93,7 @@ async def file_tail_iterator(path: str) -> AsyncIterator[Optional[List[str]]]:
                 chunk_char_count = 0
 
             # Read next line
-            curr_line = f.readline(MAX_LINE_CHAR_LENGTH)
+            curr_line = f.readline(MAX_CHUNK_CHAR_LENGTH)
 
             # `readline` will return
             #   - '' for EOF
