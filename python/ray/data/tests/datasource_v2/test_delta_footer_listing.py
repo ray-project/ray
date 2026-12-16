@@ -15,6 +15,7 @@ import pytest
 
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
+    DeltaTableInfo,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     PARTITION_VALUES_COLUMN,
@@ -42,7 +43,9 @@ def row_group_table(tmp_path) -> str:
 
 
 def _list_files(path: str, **kwargs) -> List[Dict[str, Any]]:
-    datasource = DeltaDatasourceV2(deltalake.DeltaTable(path))
+    datasource = DeltaDatasourceV2(
+        DeltaTableInfo.from_table(deltalake.DeltaTable(path))
+    )
     # As ``read_delta`` does: the listing sizes files as cast to the table's schema.
     indexer = datasource._get_file_indexer().with_read_schema(
         datasource.infer_schema(None)

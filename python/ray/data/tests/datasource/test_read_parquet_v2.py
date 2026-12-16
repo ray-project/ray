@@ -7,9 +7,12 @@ triggers Ray auto-init, so they live alongside the other datasource
 integration tests rather than under ``tests/unit/``.
 """
 
+import copy
+import dataclasses
 import datetime
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -44,7 +47,11 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import SupportsLimitPu
 from ray.data._internal.execution.operators.map_operator import (
     get_safe_default_logical_memory,
 )
+from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
+    ExperimentalActorPoolMapOperator,
+)
 from ray.data._internal.logical.operators import ListFiles, ReadFiles
+from ray.data._internal.planner.plan_list_files_op import plan_list_files_op
 from ray.data.aggregate import Max, Min, Sum
 from ray.data.context import DataContext
 from ray.data.datasource import FileShuffleConfig
@@ -408,6 +415,57 @@ def test_read_parquet_builds_list_files_read_files_chain(tmp_path, restore_ctx):
     assert schema is not None
     assert "a" in schema.names
     assert "b" in schema.names
+
+
+@pytest.mark.parametrize(
+    "actor_only,count_pushdown,num_files,expected_num_blocks",
+    [
+        # Parquet's bin packer needs the whole listing: one block.
+        (False, False, 20, 1),
+        (True, False, 20, 1),
+        # The count pushdown drops the partitioner. Classic: one block per
+        # path, up to 200. Actor-only: at least 256 paths per block.
+        (False, True, 20, 20),
+        (False, True, 300, 200),
+        (True, True, 20, 1),
+        (True, True, 300, 2),
+    ],
+)
+def test_read_parquet_v2_list_files_workers_follow_listing_blocks(
+    tmp_path, restore_ctx, actor_only, count_pushdown, num_files, expected_num_blocks
+):
+    # Tasks: one per block, unsized. Actor-only: a pool of 1 up to one actor
+    # per block.
+    paths = []
+    for i in range(num_files):
+        path = tmp_path / f"{i}.parquet"
+        _write(path, pa.table({"a": [i]}))
+        paths.append(str(path))
+    restore_ctx.use_datasource_v2 = True
+    list_files = ray.data.read_parquet(paths)._logical_plan.dag.input_dependencies[0]
+    assert isinstance(list_files, ListFiles)
+    if count_pushdown:
+        # The listing ``PushdownCountFiles`` builds for ``count()``.
+        whole_file_indexer = list_files.file_indexer.as_whole_file_indexer()
+        assert whole_file_indexer is not None
+        list_files = dataclasses.replace(
+            list_files, file_partitioner=None, file_indexer=whole_file_indexer
+        )
+    data_context = copy.copy(DataContext.get_current())
+    data_context._actor_only_backend_override = actor_only
+
+    list_files_op = plan_list_files_op(list_files, [], data_context)
+
+    assert (
+        list_files_op.input_dependencies[0].num_outputs_total() == expected_num_blocks
+    )
+    if actor_only:
+        assert isinstance(list_files_op, ExperimentalActorPoolMapOperator)
+        assert list_files_op.actor_pool.min_size() == 1
+        assert list_files_op.actor_pool.max_size() == expected_num_blocks
+    else:
+        assert not isinstance(list_files_op, ExperimentalActorPoolMapOperator)
+        assert list_files_op.get_max_concurrency_limit() is None
 
 
 @pytest.mark.parametrize("as_list", [False, True])
@@ -1087,7 +1145,7 @@ def test_count_matches_rows(
 
 
 def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypatch):
-    """Fully matched runs come from footers; only unsettled runs are read."""
+    """Runs the footers settle, nulls included, are not read; only the rest are."""
     # f000..f003 hold ids 0..399, 100 per file in row groups of 50. The same
     # files sit in folders too: half=0 holds f000 and f001, half=1 the rest.
     flat = tmp_path / "flat"
@@ -1183,6 +1241,65 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
     assert [row for record in records for row in record] == [
         {"path": str(hive / "half=0" / "f000.parquet"), "unit_ids": [0]}
     ]
+
+    # Ids 0..99 in row groups of 50, with ids 0 and 50 null. PyArrow prunes no
+    # row group with a null unless its min equals its max.
+    nulls = tmp_path / "nulls"
+    nulls.mkdir()
+    ids = pa.array([None if i % 50 == 0 else i for i in range(100)], pa.int64())
+    pq.write_table(pa.table({"id": ids}), str(nulls / "f.parquet"), row_group_size=50)
+    trace_path.unlink()
+    with_nulls = ray.data.read_parquet(str(nulls))
+    assert with_nulls.filter(expr=col("id") >= 50).count() == 49
+    assert with_nulls.filter(expr=col("id").is_null()).count() == 2
+    assert not trace_path.exists()
+
+    # A normal read skips row group 0: none of its rows match.
+    assert len(with_nulls.filter(expr=col("id") >= 50).take_all()) == 49
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert [row for record in records for row in record] == [
+        {"path": str(nulls / "f.parquet"), "unit_ids": [1]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("x").is_in([5, None]),
+        col("x").not_in([5]),
+        ~(col("x") >= 60),
+        (col("x") >= 0) & col("s").is_not_null(),
+        col("f") >= 0,
+    ],
+    ids=["is_in_keeps_null", "not_in_keeps_null", "not", "two_null_columns", "nan"],
+)
+def test_footer_decisions_on_nulls_and_nan_match_the_filter(
+    tmp_path, restore_ctx, predicate
+):
+    """Row groups with nulls are pruned and counted from footers. Which rows a
+    null or NaN keeps depends on the predicate, so compare with the filter run
+    in memory."""
+    rows = range(100)
+    table = pa.table(
+        {
+            "x": pa.array(
+                [None if i % 10 == 3 or 40 <= i < 60 else i for i in rows], pa.int64()
+            ),
+            "s": [None if i % 7 == 0 else f"s{i:03d}" for i in rows],
+            "f": [
+                None if i % 9 == 0 else math.nan if i % 11 == 0 else float(i)
+                for i in rows
+            ],
+        }
+    )
+    pq.write_table(table, str(tmp_path / "data.parquet"), row_group_size=20)
+    restore_ctx.use_datasource_v2 = True
+
+    expected = ray.data.from_arrow(table).filter(expr=predicate)
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate)
+
+    assert ds.count() == expected.count()
+    assert sorted(map(repr, ds.take_all())) == sorted(map(repr, expected.take_all()))
 
 
 def test_count_pushdown_honors_skip_paths(tmp_path, restore_ctx):
