@@ -368,7 +368,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         # (blocked, active) tasks / (blocked, running) actors for the two
         # backpressure reads; tests set the actor pair when it matters.
         self.out_backpressure = (0, 0)
-        self.out_backpressure_actors = None
         self.actor_counts: Dict[str, Counter] = {}
         self._input_dependencies = list(inputs)
         self._output_dependencies = []
@@ -457,12 +456,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def has_execution_finished(self):
         return self._execution_finished
 
-    def output_backpressured_fraction(self):
-        return self.out_backpressure
-
-    def productive_task_slots(self):
-        return max(0, self._pool.num_tasks_in_flight() - self.out_backpressure[0])
-
     def slot_usage(self):
         # From the same knobs the other accessors read: blocked actors are
         # output-backpressured; the fake keeps no slot integrals.
@@ -478,15 +471,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
             busy_slots=0,
             busy_slot_seconds=0.0,
         )
-
-    def output_backpressured_actors(self):
-        # Mirror the real contract: a pool with no running actors or with
-        # pending (mid-resize) actors reports (0, 0).
-        if self._pool.num_running_actors() == 0 or self._pool.num_pending_actors() > 0:
-            return 0, 0
-        if self.out_backpressure_actors is not None:
-            return self.out_backpressure_actors
-        return self.out_backpressure
 
     def min_max_resource_requirements(self):
         per = self._pool.per_actor_resource_usage()
@@ -516,9 +500,6 @@ class _FakeReporter(ActorOnlyResourceReporter):
         self.view = view
         self.topology = topology or {}
         self.pg_bundles_by_id = dict(pg_bundles_by_id or {})
-
-    def get_reserved_resources_by_node(self):
-        return dict(self.view.reserved_by_node)
 
     def get_cluster_view(self, *, recompute: bool = False):
         return replace(

@@ -283,12 +283,6 @@ class ActorOnlyResourceReporter:
 
     # --- END The resource reporter protocol ---
 
-    def get_reserved_resources_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
-        """This dataset's coordinator allocation keyed by node id -- the view
-        actors are placed against. Sums to ``get_global_limits``."""
-        reserved_by_node, _ = self._get_split_reserved_by_node()
-        return reserved_by_node
-
     def _get_split_reserved_by_node(
         self,
     ) -> Tuple[

@@ -1628,28 +1628,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         active = pool.num_active_actors()
         return active > 0 and pool.num_output_backpressured_active_actors() == active
 
-    def productive_task_slots(self) -> int:
-        """Tasks that are running and able to emit, summed over serving actors.
-
-        Only ACTIVE actors count: IDLE ones have nothing in flight, and
-        DRAINING / RESTARTING ones are not serving. Each contributes its
-        in-flight tasks capped at its concurrency: tasks already sent to the
-        actor but queued behind those are waiting, not working. An
-        output-backpressured actor contributes nothing: its running tasks
-        can't emit their outputs, and the tasks queued behind them can't start
-        or move to another actor.
-        """
-        conc = self.actor_pool.slots_per_actor()
-        slots = 0
-        for states in self.actor_pool.alive_actor_states_by_node().values():
-            for actor_id, state in states.items():
-                if state.status != ActorStatus.ACTIVE:
-                    continue
-                if self.actor_pool.is_output_backpressured(actor_id):
-                    continue
-                slots += min(state.num_tasks_in_flight, conc)
-        return slots
-
     def slot_usage(self) -> SlotUsage:
         """Serving task slots, split for the bottleneck observer, from one
         scan. Busy time and capacity come from the pool's event-driven
