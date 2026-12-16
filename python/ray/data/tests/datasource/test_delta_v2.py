@@ -149,6 +149,29 @@ def test_checkpoint_respects_source_columns(partitioned_table, tmp_path):
         _restore_read(read.apply_projection({"num": "num"}), config)
 
 
+def test_min_max_restore_retains_delta_scanner(partitioned_table, tmp_path):
+    from ray.data._internal.datasource_v2.formats.delta.delta_scanner import (
+        DeltaScanner,
+    )
+    from ray.data._internal.logical.operators import ReadFiles
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+    from ray.data._internal.planner.checkpoint.plan_read_files_op import _restore_read
+
+    ds = _read(partitioned_table).groupby(None).aggregate(Min("value"))
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (read,) = [op for op in plan.dag.post_order_iter() if isinstance(op, ReadFiles)]
+    assert read.min_max_pushdown_applied
+    config = CheckpointConfig(id_column="id", checkpoint_path=str(tmp_path / "ckpt"))
+    restored, output = _restore_read(read, config)
+    assert output == ["value"]
+    assert isinstance(read.scanner, DeltaScanner)
+    assert isinstance(restored.scanner, DeltaScanner)
+    assert restored.scanner.pruned_column_names() == ("value", "id")
+    assert restored.scanner.min_max_columns == ()
+    assert not restored.min_max_pushdown_applied
+    assert read.scanner.min_max_columns == ("value",)
+
+
 def test_columns_match_v1(partitioned_table):
     _assert_matches_v1(partitioned_table, columns=["num", "id"])
 
