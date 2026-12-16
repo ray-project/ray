@@ -1,5 +1,6 @@
 """Unit tests for GPU providers."""
 
+import enum
 import os
 import time
 import unittest
@@ -1299,11 +1300,12 @@ class TestAmdGpuProvider(unittest.TestCase):
 
     @patch("ray._private.thirdparty.pyamdsmi", create=True)
     def test_get_gpu_utilization_failure_reports_none(self, mock_pyamdsmi):
-        """The shim's -1 (query failed) becomes None, not a utilization value."""
+        """A failed utilization query becomes None, not a utilization value."""
         mock_pyamdsmi.smi_initialize.return_value = None
         mock_pyamdsmi.smi_get_device_count.return_value = 1
         mock_pyamdsmi.smi_get_device_id.return_value = "device_0"
-        mock_pyamdsmi.smi_get_device_utilization.return_value = -1
+        mock_pyamdsmi.smi_get_device_utilization.side_effect = RuntimeError("failed")
+        mock_pyamdsmi.smi_get_error_name.return_value = "AMDSMI_STATUS_API_FAILED"
         mock_pyamdsmi.smi_get_device_compute_process.return_value = []
         mock_pyamdsmi.smi_get_compute_process_info_by_device.return_value = []
         mock_pyamdsmi.smi_get_device_name.return_value = b"AMD Instinct MI300X"
@@ -1322,12 +1324,11 @@ class TestAmdGpuProvider(unittest.TestCase):
         self.assertIsNone(result[0]["utilization_gpu"])
         self.assertEqual(result[0]["memory_used"], 6 * 1024)
 
-    @patch("ray._private.thirdparty.pyamdsmi", create=True)
-    def test_collection_errors_count_failed_utilization_query(self, mock_pyamdsmi):
-        """The shim signals a failed utilization query by value; count it."""
-        mock_pyamdsmi.smi_initialize.return_value = None
+    def _run_with_utilization_error(self, mock_pyamdsmi, error_name):
+        mock_pyamdsmi.reset_mock()
         mock_pyamdsmi.smi_get_device_count.return_value = 1
-        mock_pyamdsmi.smi_get_device_utilization.return_value = -1
+        mock_pyamdsmi.smi_get_device_utilization.side_effect = RuntimeError(error_name)
+        mock_pyamdsmi.smi_get_error_name.return_value = error_name
         mock_pyamdsmi.smi_get_device_compute_process.return_value = []
         mock_pyamdsmi.smi_get_compute_process_info_by_device.return_value = []
         mock_pyamdsmi.smi_get_device_name.return_value = b"AMD Instinct MI300X"
@@ -1335,16 +1336,89 @@ class TestAmdGpuProvider(unittest.TestCase):
         mock_pyamdsmi.smi_get_device_memory_used.return_value = MB
         mock_pyamdsmi.smi_get_device_memory_total.return_value = 2 * MB
         mock_pyamdsmi.smi_get_device_average_power.return_value = 100.0
-        mock_pyamdsmi.smi_shutdown.return_value = None
         self.provider._pyamdsmi = mock_pyamdsmi
         self.provider._initialized = True
 
-        self.provider.get_gpu_utilization()
+        result = self.provider.get_gpu_utilization()
 
-        self.assertEqual(
-            self.provider.drain_collection_errors(),
-            {("utilization", "query_failed"): 1},
+        mock_pyamdsmi.smi_get_device_utilization.assert_called_once_with(
+            0, raise_errors=True
         )
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["utilization_gpu"])
+        return self.provider.drain_collection_errors()
+
+    @patch("ray._private.thirdparty.pyamdsmi", create=True)
+    def test_collection_errors_count_failed_utilization_query(self, mock_pyamdsmi):
+        """A failed utilization query is counted under its amd-smi status."""
+        errors = self._run_with_utilization_error(
+            mock_pyamdsmi, "AMDSMI_STATUS_API_FAILED"
+        )
+        self.assertEqual(errors, {("utilization", "AMDSMI_STATUS_API_FAILED"): 1})
+
+    @patch("ray._private.thirdparty.pyamdsmi", create=True)
+    def test_collection_errors_skip_unsupported_utilization_query(self, mock_pyamdsmi):
+        """A device without the utilization API isn't counted on every poll."""
+        for name in (
+            "AMDSMI_STATUS_NOT_SUPPORTED",
+            "AMDSMI_STATUS_NOT_YET_IMPLEMENTED",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._run_with_utilization_error(mock_pyamdsmi, name), {}
+                )
+
+
+class TestPyAmdSmiShim(unittest.TestCase):
+    """Test the amd-smi shim's error handling, with a stand-in amdsmi module."""
+
+    class _Status(enum.IntEnum):
+        NOT_SUPPORTED = 2
+        API_FAILED = 7
+
+    class _LibraryError(Exception):
+        def __init__(self, err_code):
+            super().__init__(err_code)
+            self.err_code = err_code
+
+        def get_error_code(self):
+            return self.err_code
+
+    def setUp(self):
+        from ray._private.thirdparty.pyamdsmi import pyamdsmi
+
+        self.shim = pyamdsmi
+        amdsmi = Mock(AmdSmiStatus=self._Status)
+        amdsmi.amdsmi_get_gpu_busy_percent.side_effect = self._LibraryError(2)
+        for target, value in (
+            ("amdsmi", amdsmi),
+            ("AmdSmiLibraryException", self._LibraryError),
+            ("_handles", ["handle-0"]),
+        ):
+            patcher = patch.object(pyamdsmi, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_utilization_error_returns_minus_one_by_default(self):
+        self.assertEqual(self.shim.smi_get_device_utilization(0), -1)
+
+    def test_utilization_error_raises_when_asked(self):
+        with self.assertRaises(self._LibraryError) as ctx:
+            self.shim.smi_get_device_utilization(0, raise_errors=True)
+        self.assertEqual(
+            self.shim.smi_get_error_name(ctx.exception), "AMDSMI_STATUS_NOT_SUPPORTED"
+        )
+
+    def test_error_name(self):
+        self.assertEqual(
+            self.shim.smi_get_error_name(self._LibraryError(7)),
+            "AMDSMI_STATUS_API_FAILED",
+        )
+        # An unknown status or a non-amd-smi error falls back to the class name.
+        self.assertEqual(
+            self.shim.smi_get_error_name(self._LibraryError(999)), "_LibraryError"
+        )
+        self.assertEqual(self.shim.smi_get_error_name(IndexError()), "IndexError")
 
 
 class TestGpuMetricProvider(unittest.TestCase):

@@ -19,6 +19,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+from prometheus_client import generate_latest
 from prometheus_client.core import REGISTRY
 
 from ray._private.metrics_agent import Counter, Gauge, Record
@@ -126,29 +127,33 @@ def test_gauge_refresh_extends_ttl(
 @patch("opentelemetry.metrics.set_meter_provider")
 @patch("opentelemetry.metrics.get_meter")
 def test_record_and_export_counter_sums_deltas(mock_get_meter, mock_set_meter_provider):
-    """A `Counter` record sums deltas; a `Gauge` keeps the last value."""
-    mock_meter = MagicMock()
-    mock_get_meter.return_value = mock_meter
+    """A `Counter` record exports as a Prometheus counter summing the deltas; a
+    `Gauge` keeps the last value."""
+    mock_get_meter.return_value = MagicMock()
     recorder = OpenTelemetryMetricRecorder()
     counter = Counter("test_events_total", "desc", "1", ["tag"])
     gauge = Gauge("test_level", "desc", "1", ["tag"])
 
-    for value in (3, 4):
-        recorder.record_and_export(
-            [
-                Record(gauge=counter, value=value, tags={"tag": "a"}),
-                Record(gauge=gauge, value=value, tags={"tag": "a"}),
-            ],
-            global_tags={"Version": "x"},
-        )
+    with _serving_reader() as (_, provider):
+        recorder.meter = provider.get_meter(__name__)
+        for value in (3, 4):
+            recorder.record_and_export(
+                [
+                    Record(gauge=counter, value=value, tags={"tag": "a"}),
+                    Record(gauge=gauge, value=value, tags={"tag": "a"}),
+                ],
+                global_tags={"Version": "x"},
+            )
 
-    mock_meter.create_observable_counter.assert_called_once()
-    assert mock_meter.create_observable_counter.call_args.kwargs["name"] == (
-        "ray_test_events_total"
-    )
-    tag_key = frozenset({("tag", "a"), ("Version", "x")})
-    assert recorder._counter_observations_by_name["test_events_total"] == {tag_key: 7.0}
-    assert _gauge_values(recorder) == {"test_level": {tag_key: 4.0}}
+        labels = {"tag": "a", "Version": "x"}
+        [family] = _families("ray_test_events")
+        assert family.type == "counter"
+        assert (
+            _sample_value_without_otel_scope_labels("ray_test_events_total", labels)
+            == 7
+        )
+        assert "ray_test_events_total_total" not in generate_latest(REGISTRY).decode()
+        assert _sample_value_without_otel_scope_labels("ray_test_level", labels) == 4
 
 
 @patch("ray._private.telemetry.open_telemetry_metric_recorder.logger.warning")
