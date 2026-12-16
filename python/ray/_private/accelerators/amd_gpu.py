@@ -146,7 +146,7 @@ class AMDGPUAcceleratorManager(AcceleratorManager):
             return None
         finally:
             try:
-                pyamdsmi.pyamdsmi_shutdown()
+                pyamdsmi.smi_shutdown()
             except Exception:
                 pass
 
