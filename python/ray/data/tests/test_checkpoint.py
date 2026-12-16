@@ -1964,28 +1964,27 @@ def test_clean_pending_preserves_committed_output(ray_start_10_cpus_shared, tmp_
         (data_dir / rel).write_bytes(b"data")
 
     manager = IdColumnCheckpointManager(ctx.checkpoint_config, ctx)
-    ckpt_ref, ckpt_size = manager.load_checkpoint(str(data_dir))
-    assert {
-        p.relative_to(data_dir).as_posix() for p in data_dir.rglob("*") if p.is_file()
-    } == {"committed_id.parquet", "part=a/committed_id-0.parquet"}
-    assert {p.name for p in ckpt_dir.iterdir()} == {"committed_id.parquet"}
-    assert ckpt_ref is not None and ckpt_size > 0
-    assert ray.get(ckpt_ref).tolist() == [10, 20]
+    expected_data = {"committed_id.parquet", "part=a/committed_id-0.parquet"}
+
+    def _assert_recovered():
+        ckpt_ref, ckpt_size = manager.load_checkpoint(str(data_dir))
+        assert {
+            p.relative_to(data_dir).as_posix()
+            for p in data_dir.rglob("*")
+            if p.is_file()
+        } == expected_data
+        assert {p.name for p in ckpt_dir.iterdir()} == {"committed_id.parquet"}
+        assert ckpt_ref is not None and ckpt_size > 0
+        assert ray.get(ckpt_ref).tolist() == [10, 20]
+
+    _assert_recovered()
 
     # All-committed-pending fast path: no uncommitted pending files.
     (ckpt_dir / "committed_id.pending.parquet").write_bytes(b"stale")
-    ckpt_ref2, _ = manager.load_checkpoint(str(data_dir))
-    assert {
-        p.relative_to(data_dir).as_posix() for p in data_dir.rglob("*") if p.is_file()
-    } == {"committed_id.parquet", "part=a/committed_id-0.parquet"}
-    assert {p.name for p in ckpt_dir.iterdir()} == {"committed_id.parquet"}
-    assert ray.get(ckpt_ref2).tolist() == [10, 20]
+    _assert_recovered()
 
 
-def test_clean_pending_prefix_overlap_preserves_committed(
-    ray_start_10_cpus_shared, tmp_path
-):
-    """Committed prefixes protect overlapping outputs and empty stems never match."""
+def _make_pending_cleanup_dirs(tmp_path):
     ctx = ray.data.DataContext.get_current()
     ckpt_dir, data_dir = tmp_path / "checkpoint", tmp_path / "data"
     ckpt_dir.mkdir()
@@ -1995,6 +1994,14 @@ def test_clean_pending_prefix_overlap_preserves_committed(
         checkpoint_path=str(ckpt_dir),
         delete_checkpoint_on_success=False,
     )
+    return ckpt_dir, data_dir, IdColumnCheckpointManager(ctx.checkpoint_config, ctx)
+
+
+def test_clean_pending_prefix_overlap_preserves_committed(
+    ray_start_10_cpus_shared, tmp_path
+):
+    """Committed prefixes protect overlapping outputs and empty stems never match."""
+    ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
 
     for name in ("task_1.pending.parquet", "task_10.parquet", ".parquet"):
         (ckpt_dir / name).touch()
@@ -2008,25 +2015,84 @@ def test_clean_pending_prefix_overlap_preserves_committed(
     ):
         (data_dir / name).touch()
 
-    manager = IdColumnCheckpointManager(ctx.checkpoint_config, ctx)
-    manager._clean_pending_checkpoints(str(data_dir))
-    assert {p.name for p in data_dir.iterdir()} == {
+    expected_data = {
         "task_10.parquet",
         "task_10-0.parquet",
         "unrelated.parquet",
     }
+
+    manager._clean_pending_checkpoints(str(data_dir))
+    assert {p.name for p in data_dir.iterdir()} == expected_data
     assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet", ".parquet"}
 
     # Verify an unpaired empty-stem pending file also cannot match unrelated data.
     (ckpt_dir / ".parquet").unlink()
     (ckpt_dir / ".pending.parquet").touch()
     manager._clean_pending_checkpoints(str(data_dir))
-    assert {p.name for p in data_dir.iterdir()} == {
-        "task_10.parquet",
-        "task_10-0.parquet",
-        "unrelated.parquet",
-    }
+    assert {p.name for p in data_dir.iterdir()} == expected_data
     assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet"}
+
+
+def test_clean_pending_reverse_prefix_overlap_deletes_uncommitted(
+    ray_start_10_cpus_shared, tmp_path
+):
+    """Longer uncommitted pending prefixes still delete their outputs when a shorter prefix is committed."""
+    ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
+
+    run_uuid = "a1b2c3d4"
+    for name in (
+        "w_1.parquet",
+        "w_10.pending.parquet",
+        f"{run_uuid}_100000.parquet",
+        f"{run_uuid}_1000000.pending.parquet",
+    ):
+        (ckpt_dir / name).touch()
+
+    for name in (
+        "w_1.parquet",
+        "w_1-0.parquet",
+        "w_10-0.parquet",
+        f"{run_uuid}_100000-0.parquet",
+        f"{run_uuid}_1000000-0.parquet",
+    ):
+        (data_dir / name).touch()
+
+    manager._clean_pending_checkpoints(str(data_dir))
+    assert {p.name for p in data_dir.iterdir()} == {
+        "w_1.parquet",
+        "w_1-0.parquet",
+        f"{run_uuid}_100000-0.parquet",
+    }
+    assert {p.name for p in ckpt_dir.iterdir()} == {
+        "w_1.parquet",
+        f"{run_uuid}_100000.parquet",
+    }
+
+
+def test_clean_pending_ambiguous_prefix_overlap_raises(
+    ray_start_10_cpus_shared, tmp_path
+):
+    """Boundary-ambiguous overlap between committed and pending prefixes fails without deleting anything."""
+    ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
+
+    for name in ("w.parquet", "w-0.pending.parquet", "other.pending.parquet"):
+        (ckpt_dir / name).touch()
+    for name in ("w-0.parquet", "w-0-0.parquet", "other.parquet"):
+        (data_dir / name).touch()
+
+    with pytest.raises(RuntimeError, match="Cannot safely clean pending checkpoints"):
+        manager._clean_pending_checkpoints(str(data_dir))
+
+    assert {p.name for p in data_dir.iterdir()} == {
+        "w-0.parquet",
+        "w-0-0.parquet",
+        "other.parquet",
+    }
+    assert {p.name for p in ckpt_dir.iterdir()} == {
+        "w.parquet",
+        "w-0.pending.parquet",
+        "other.pending.parquet",
+    }
 
 
 def test_clean_pending_checkpoints_nonexistent_path(ray_start_10_cpus_shared, tmp_path):
@@ -3125,6 +3191,15 @@ def test_prefix_trie():
     assert not trie.has_prefix_of("de")
     assert not trie.has_prefix_of("")
 
+    # Boundary-delimited matching
+    assert trie.has_prefix_of("ab", delimiters=".-_")
+    assert trie.has_prefix_of("ab-0.parquet", delimiters=".-_")
+    assert trie.has_prefix_of("abc.parquet", delimiters=".-_")
+    assert trie.has_prefix_of("abc_1", delimiters=".-_")
+    assert not trie.has_prefix_of("abcd", delimiters=".-_")
+    assert not trie.has_prefix_of("abxyz", delimiters=".-_")
+    assert not trie.has_prefix_of("", delimiters=".-_")
+
 
 def test_prefix_trie_empty():
     """Test that an empty PrefixTrie returns False for all queries."""
@@ -3132,6 +3207,8 @@ def test_prefix_trie_empty():
     assert not trie.has_prefix_of("")
     assert not trie.has_prefix_of("abc")
     assert not trie.has_prefix_of("anything")
+    assert not trie.has_prefix_of("", delimiters=".-_")
+    assert not trie.has_prefix_of("abc.parquet", delimiters=".-_")
 
 
 @pytest.mark.parametrize(
