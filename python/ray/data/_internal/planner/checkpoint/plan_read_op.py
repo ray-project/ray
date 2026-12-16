@@ -1,4 +1,4 @@
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 import numpy
 import pyarrow
@@ -48,16 +48,31 @@ def create_checkpoint_filter_op(
         ``physical_input_op``, or ``physical_input_op`` itself if there is no
         checkpoint data to restore from.
     """
+    checkpoint = load_id_checkpoint(data_context, data_file_dir, data_file_filesystem)
+    if checkpoint is None:
+        return physical_input_op
+    return apply_checkpoint_filter(physical_input_op, data_context, checkpoint)
+
+
+IdCheckpoint = Tuple[ObjectRef[numpy.ndarray], int]
+
+
+def load_id_checkpoint(
+    data_context: DataContext,
+    data_file_dir: Optional[str],
+    data_file_filesystem: Optional["pyarrow.fs.FileSystem"],
+) -> Optional[IdCheckpoint]:
+    """Load the IDs before deciding which columns this execution must read."""
     checkpoint_config = data_context.checkpoint_config
 
-    # Return the input op directly if:
+    # Nothing to restore if:
     # 1. the checkpoint directory does not exist.
     # 2. no valid files under checkpoint_path (for example, it is an empty directory).
     info = checkpoint_config.filesystem.get_file_info(
         _unwrap_protocol(checkpoint_config.checkpoint_path)
     )
     if info.type == fs.FileType.NotFound:
-        return physical_input_op
+        return None
 
     manager_cls = checkpoint_config.checkpoint_manager_cls or IdColumnCheckpointManager
     checkpoint_manager = manager_cls(
@@ -69,8 +84,17 @@ def create_checkpoint_filter_op(
         data_file_dir, data_file_filesystem
     )
     if not checkpointed_ids_ref:
-        return physical_input_op
+        return None
+    return checkpointed_ids_ref, checkpointed_ids_size
 
+
+def apply_checkpoint_filter(
+    physical_input_op: PhysicalOperator,
+    data_context: DataContext,
+    checkpoint: IdCheckpoint,
+) -> PhysicalOperator:
+    checkpoint_config = data_context.checkpoint_config
+    checkpointed_ids_ref, checkpointed_ids_size = checkpoint
     map_transformer = _get_checkpoint_map_transformer(
         data_context, checkpointed_ids_ref
     )

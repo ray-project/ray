@@ -13,18 +13,38 @@ plan is a ``Write`` or ``StreamingSplit`` with a ``ReadFiles`` at the
 leaf. V2's plain ``plan_read_files_op`` stays checkpoint-unaware; this
 file is the only place V2 reads pick up a checkpoint filter.
 """
+from dataclasses import replace
 from typing import List, Optional
 
 import pyarrow
 import pyarrow.fs
 
+from ray.data._internal.datasource_v2.interfaces.pushdown import SupportsMinMaxPushdown
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.logical.operators import ReadFiles
 from ray.data._internal.planner.checkpoint.plan_read_op import (
-    create_checkpoint_filter_op,
+    apply_checkpoint_filter,
+    load_id_checkpoint,
 )
 from ray.data._internal.planner.plan_read_files_op import plan_read_files_op
+from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.context import DataContext
+
+
+def _without_min_max(op: ReadFiles) -> ReadFiles:
+    """A checkpoint must filter real rows, including non-extremal IDs."""
+    if not op.min_max_pushdown_applied:
+        return op
+    scanner = op.scanner
+    assert isinstance(scanner, SupportsMinMaxPushdown)
+    try:
+        scanner = scanner.without_min_max()
+    except NotImplementedError as exc:
+        raise InvalidCheckpointingConfig(
+            f"{type(scanner).__name__} must implement without_min_max() to "
+            "restore a checkpoint after min/max pushdown."
+        ) from exc
+    return replace(op, scanner=scanner, min_max_pushdown_applied=False)
 
 
 def plan_read_files_op_with_checkpoint_filter(
@@ -34,14 +54,9 @@ def plan_read_files_op_with_checkpoint_filter(
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
 ) -> PhysicalOperator:
-    """Wrap a V2 ``ReadFiles`` physical op with a ``CheckpointFilter``.
-
-    Defers all wrapping behavior to V1's :func:`create_checkpoint_filter_op`
-    so the not-found short-circuit, ``IdColumnCheckpointManager.load_checkpoint``
-    invocation, actor-pool sizing, and ``supports_fusion=False`` placement stay
-    in one place across the V1 and V2 read paths.
-    """
-    physical_read_op = plan_read_files_op(op, physical_children, data_context)
-    return create_checkpoint_filter_op(
-        physical_read_op, data_context, data_file_dir, data_file_filesystem
-    )
+    """Restore real rows before constructing the physical read."""
+    checkpoint = load_id_checkpoint(data_context, data_file_dir, data_file_filesystem)
+    if checkpoint is None:
+        return plan_read_files_op(op, physical_children, data_context)
+    read = plan_read_files_op(_without_min_max(op), physical_children, data_context)
+    return apply_checkpoint_filter(read, data_context, checkpoint)
