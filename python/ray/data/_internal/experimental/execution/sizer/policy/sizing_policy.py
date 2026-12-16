@@ -199,7 +199,7 @@ class SizingPolicy:
         """
         self._reset_steps_on_allocation_change(ctx=ctx)
         order = {op: i for i, op in enumerate(ctx.snapshot.ordered_ops)}
-        wanted = {
+        wanted: OpDecisions = {
             op: self.decide_op(op=op, ctx=ctx)
             for op in ctx.snapshot.ordered_ops
             if op not in ctx.evicted_ops

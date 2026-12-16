@@ -279,6 +279,13 @@ def test_bottleneck_observer_samples_after_tasks_launch():
         max_errored_blocks=0,
         num_errored_blocks=0,
         topology={},
+        # No consumer waits, so the step keeps taken outputs.
+        output_node=(
+            object(),
+            SimpleNamespace(
+                num_waiting_consumers=0, has_pending_output_bundles=lambda: False
+            ),
+        ),
         # Not due: the escape hatch returns at once.
         last_detection_timestamp=float("inf"),
         idle_detection_interval_s=0.0,
