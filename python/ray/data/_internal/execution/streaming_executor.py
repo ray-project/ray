@@ -294,7 +294,10 @@ class StreamingExecutor(Executor, threading.Thread):
         # Live object-store accounting. Only the actor-only backend feeds it, so
         # it stays None (and every ResourceBank method is unreachable) otherwise.
         self._resource_bank: Optional[ResourceBankBase] = (
-            ResourceBank(has_external_consumer=self._has_external_consumer)
+            ResourceBank(
+                data_context=data_context,
+                has_external_consumer=self._has_external_consumer,
+            )
             if self._actor_only_backend
             else None
         )
