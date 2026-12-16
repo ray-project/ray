@@ -1271,8 +1271,9 @@ TEST_F(RedisStoreClientFencingTest, ClaimRecordsTheEpochAndRejectsALowerOne) {
   ASSERT_TRUE(Claim(MakeLeader(5)));
   EXPECT_EQ(StoredEpoch(), "5:head");
 
-  // A lease that was deleted and created again starts over at 1, while Redis
-  // remembers the last leader: the new holder must not become the leader.
+  // A holder with a lower epoch than the one Redis remembers must not become the
+  // leader. That is a head that won the lease before the recorded leader did, or
+  // a lease created again after a deletion by a head whose clock is far behind.
   Client &stale = MakeLeader(1);
   EXPECT_FALSE(Claim(stale, 1s));
   ASSERT_TRUE(stale.WaitUntilFenced());
@@ -1356,8 +1357,9 @@ TEST_F(RedisStoreClientFencingTest, StaleLeaderWritesAreRejectedWithoutMutation)
   EXPECT_EQ(new_leader.times_fenced, 0);
 }
 
-// Two GCS can hold the same epoch: the lease that hands epochs out starts over when
-// it is deleted and created again, and the first leader may still be running. Redis
+// Two GCS can hold the same epoch: a lease that is deleted and created again takes
+// the current time as its epoch, which can equal the epoch the deleted one had
+// reached, and the first leader may still be running. Redis
 // records the owner with the epoch, so the second one is fenced when it claims, and
 // so is its write should it not claim, without changing anything. Both clients of
 // the first GCS, which share its owner, keep working.

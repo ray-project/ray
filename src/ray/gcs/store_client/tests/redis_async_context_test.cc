@@ -1386,8 +1386,9 @@ TEST_F(RedisAsyncContextTest, TestFencedWritesSurviveAReconnect) {
   EXPECT_TRUE(h.WaitForWritesLost().has_value());
 }
 
-// Epochs start over when the lease that hands them out is deleted and created
-// again, so two leaders can hold the same one. The owner recorded with the epoch
+// A lease that is deleted and created again takes the current time as its epoch,
+// which can equal the epoch the deleted one had reached, so two leaders can hold
+// the same one. The owner recorded with the epoch
 // tells them apart: the second is refused, on its first write, without changing
 // anything, while every context of the first keeps writing.
 TEST_F(RedisAsyncContextTest, TestSameEpochUnderAnotherOwnerIsFenced) {

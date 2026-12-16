@@ -215,9 +215,10 @@ class RedisAsyncContext {
   /// another owner, it changes nothing and replies with an error starting with
   /// kFencedErrorPrefix. That is how a GCS that lost the leader lease without
   /// noticing is kept from writing over the state of its successor. Epochs
-  /// alone do not tell two leaders apart when the lease that hands them out is
-  /// deleted and created again, which starts them over; the owner does. A
-  /// leader whose record is the current one only costs Redis the read of it.
+  /// alone do not always tell two leaders apart: a lease that is deleted and
+  /// created again takes the current time as its epoch, which can equal the
+  /// epoch the deleted one had reached. The owner does. A leader whose record
+  /// is the current one only costs Redis the read of it.
   /// Reads are sent as they are. Thread-safe.
   ///
   /// The script declares the written key as its only key and gets the epoch key
