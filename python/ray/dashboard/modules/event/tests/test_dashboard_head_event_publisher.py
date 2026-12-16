@@ -115,8 +115,14 @@ def test_buffer_overflow_drops_oldest_and_warns(monkeypatch, caplog):
     publisher = _make_publisher(session)
     publisher.publish(_make_event("a"))
     publisher.publish(_make_event("b"))
-    with caplog.at_level(logging.WARNING):
-        publisher.publish(_make_event("c"))
+    # Ray's "ray" logger doesn't propagate to root, so caplog's root handler
+    # never sees the module's records; attach it to the module logger directly.
+    mod.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+            publisher.publish(_make_event("c"))
+    finally:
+        mod.logger.removeHandler(caplog.handler)
     assert "dropping the 1 oldest" in caplog.text
     # The next successful publish sends only the retained (newest) events.
     publisher.publish_batch([])
