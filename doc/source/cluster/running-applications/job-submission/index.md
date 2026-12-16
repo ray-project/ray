@@ -27,6 +27,25 @@ After a job is submitted, it runs once to completion or failure, regardless of t
 
 To get started with the Ray Jobs API, check out the [quickstart](jobs-quickstart) guide, which walks you through the CLI tools for submitting and interacting with a Ray Job. This is suitable for any client that can communicate over HTTP to the Ray Cluster. If needed, the Ray Jobs API also provides APIs for [programmatic job submission](ray-job-sdk) and [job submission using REST](ray-job-rest-api).
 
+(ray-jobs-entrypoint-resources)=
+
+## How does Ray allocate resources to a job entrypoint?
+
+By default, Ray runs the entrypoint on the head node and reserves zero CPUs and zero GPUs for it. Run heavy computation in Ray tasks, actors, or Ray libraries, and configure their resources separately.
+
+If the entrypoint itself needs resources, specify them when you submit the job. Ray can then schedule the entrypoint on any node that meets those requirements, including the head node. The reservation applies only to the entrypoint. For example, if the entrypoint reserves one GPU and then launches a task that needs one GPU, the task needs a separate GPU.
+
+| Resource | Jobs CLI flag | Python SDK argument or REST request field |
+|---|---|---|
+| CPU | `--entrypoint-num-cpus` | `entrypoint_num_cpus` |
+| GPU | `--entrypoint-num-gpus` | `entrypoint_num_gpus` |
+| Memory in bytes | `--entrypoint-memory` | `entrypoint_memory` |
+| Custom resources | `--entrypoint-resources` | `entrypoint_resources` |
+
+The CPU, GPU, memory, and custom resource values are {ref}`logical scheduling resources <resource-requirements>`, not limits on actual utilization. If you don't request any entrypoint resources, Ray doesn't set `CUDA_VISIBLE_DEVICES` for it to isolate devices.
+
+See the {ref}`Jobs CLI quickstart <jobs-quickstart>` for a complete example of submitting a job.
+
 ## Running Jobs Interactively
 
 If you would like to run an application *interactively* and see the output in real time (for example, during development or debugging), you can:
