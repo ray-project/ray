@@ -371,7 +371,7 @@ class FreeLogStdMLPHeadConfig(_MLPConfig):
     def _validate(self, framework: str = "torch"):
         if len(self.output_dims) > 1 or self.output_dims[0] % 2 == 1:
             raise ValueError(
-                f"`output_layer_dim` ({self.ouput_layer_dim}) or the last value in "
+                f"`output_layer_dim` ({self.output_layer_dim}) or the last value in "
                 f"`hidden_layer_dims` ({self.hidden_layer_dims}) of a "
                 "FreeLogStdMLPHeadConfig must be an even int (dividable by 2), "
                 "e.g. `output_layer_dim=8` or `hidden_layer_dims=[133, 128]`!"
