@@ -44,14 +44,12 @@ Overview::
 
 This module holds the coordinator; the consumer side lives in
 ``push_split_iterator.py``.
-
-In the next PRs: stats/metrics export, locality-aware pushing, mid-epoch
-consumer replacement.
 """
 
 import collections
 import logging
 import queue as queue_module
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -71,6 +69,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BLOCKED_CLIENT_WARN_TIMEOUT = 30
+
+# The flow window of a consumer that takes blocks as fast as they are
+# produced, e.g. ``materialize()``.
+UNBOUNDED_WINDOW_ROWS = sys.maxsize
+
+
+def _rows_to_charge(num_rows: Optional[int], target_rows: int) -> int:
+    """The rows that a pushed block takes from a split's flow window.
+
+    A block of unknown size takes the full window, so flow control still sends
+    one block at a time. An unbounded window paces nothing, so such a block
+    takes one row and doesn't hold back the blocks after it.
+    """
+    if num_rows is not None:
+        return num_rows
+    if target_rows >= UNBOUNDED_WINDOW_ROWS:
+        return 1
+    return max(1, target_rows)
+
 
 # Identifies one split's receive state (its ``_PushReceiver``) inside the
 # consumer actor's process: "<coordinator actor id hex>:<split index>". The
@@ -654,6 +671,9 @@ class PushSplitCoordinator:
         flow = self._flows[split_idx]
         # Deliveries carry a sequence number; the receiver reorders them.
         seq = 0
+        # The rows sent to this split. ``flow.rows_pushed`` is not this count:
+        # it holds the rows charged to the flow window.
+        rows_dispatched = 0
         # Checks whether the consumer is alive while this thread is parked.
         liveness_probe: Optional[ray.ObjectRef] = None
         try:
@@ -708,15 +728,14 @@ class PushSplitCoordinator:
                     return
                 for entry in bundle.blocks:
                     size_bytes = entry.metadata.size_bytes or 0
-                    num_rows = entry.metadata.num_rows
-                    if num_rows is None:
-                        # Unknown size: charge a full window so flow control
-                        # still sends one block at a time. The consumer
-                        # reports back this same count.
-                        num_rows = max(1, flow.target_rows)
+                    # The consumer reports back this same count.
+                    num_rows = _rows_to_charge(
+                        entry.metadata.num_rows, flow.target_rows
+                    )
                     # Record before sending, so a fast consumer's report can
                     # never make consumed exceed pushed.
                     flow.record_push(num_rows, size_bytes, entry.ref)
+                    rows_dispatched += entry.metadata.num_rows or 0
                     # entry.ref is a top-level arg, so Ray resolves it and
                     # the consumer receives the Block by value — no
                     # ObjectRef crosses the wire. The return ref resolves
@@ -752,7 +771,8 @@ class PushSplitCoordinator:
         except StopIteration:
             if not stop.is_set():
                 logger.debug(
-                    f"Split {split_idx} epoch {epoch_id} exhausted; sending EOF."
+                    f"Split {split_idx} epoch {epoch_id} finished, dispatched "
+                    f"{rows_dispatched} rows; sending EOF."
                 )
                 # EOF is sequenced too, so it cannot overtake blocks that
                 # are still fetching their args.
@@ -762,7 +782,10 @@ class PushSplitCoordinator:
             return
         except Exception as e:
             if not stop.is_set():
-                logger.warning(f"Split {split_idx} epoch {epoch_id} pusher failed: {e}")
+                logger.warning(
+                    f"Split {split_idx} epoch {epoch_id} pusher failed after "
+                    f"{rows_dispatched} rows: {e}"
+                )
                 try:
                     error = _ExecutorError(e)
                     consumer._push_split_deliver_error.remote(key, epoch_id, error)
