@@ -2,6 +2,7 @@ import io
 import pathlib
 import sys
 from fractions import Fraction
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -268,6 +269,23 @@ def test_get_frames_in_runs_matches_get_frames_at(video_path, seek_mode):
         torch.equal(getattr(actual, name), getattr(expected, name))
         for name in ("data", "pts_seconds", "duration_seconds")
     )
+
+
+def test_get_frames_in_runs_decodes_once_without_the_last_duration(video_path):
+    decoder = video_decode.open_decoder(video_path, device="cpu")
+    # What torchcodec reports on FFmpeg 5.1 to 7.1 for a file that doesn't store
+    # the last frame's duration: the stream ends where that frame starts.
+    end = (NUM_FRAMES - 1) / FPS
+    decoder.metadata.end_stream_seconds_from_content = end
+    decoder.metadata.average_fps = NUM_FRAMES / end
+
+    with mock.patch.object(
+        decoder, "get_frames_in_range", wraps=decoder.get_frames_in_range
+    ) as get_frames_in_range:
+        frames = video_decode.get_frames_in_runs(decoder, list(range(20, NUM_FRAMES)))
+
+    assert torch.equal(_identify(frames.data), torch.arange(20, NUM_FRAMES))
+    get_frames_in_range.assert_called_once()
 
 
 def test_iter_frames_batches_fit_target_block_size(video_path, restore_data_context):
