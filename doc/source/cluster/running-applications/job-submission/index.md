@@ -42,7 +42,7 @@ If the entrypoint itself needs resources, specify them when you submit the job. 
 | Memory in bytes | `--entrypoint-memory` | `entrypoint_memory` |
 | Custom resources | `--entrypoint-resources` | `entrypoint_resources` |
 
-The CPU, GPU, memory, and custom resource values are {ref}`logical scheduling resources <resource-requirements>`, not limits on actual utilization. If you don't request any entrypoint resources, Ray doesn't set `CUDA_VISIBLE_DEVICES` for it to isolate devices.
+The CPU, GPU, memory, and custom resource values are {ref}`logical scheduling resources <resource-requirements>`, not limits on actual utilization. If you don't request any entrypoint resources, Ray doesn't restrict which GPUs the entrypoint can see.
 
 See the {ref}`Jobs CLI quickstart <jobs-quickstart>` for a complete example of submitting a job.
 
