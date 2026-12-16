@@ -23,7 +23,7 @@ def _try_import_debugpy():
         ) < Version("1.8.0"):
             raise ImportError()
         return debugpy
-    except (ModuleNotFoundError, ImportError, InvalidVersion):
+    except (ModuleNotFoundError, ImportError, InvalidVersion, TypeError):
         log.error(
             "Module 'debugpy>=1.8.0' cannot be loaded. "
             "Ray Debugpy Debugger will not work without 'debugpy>=1.8.0' installed. "

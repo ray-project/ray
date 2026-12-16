@@ -386,6 +386,12 @@ def test_debugpy_version_uses_numeric_comparison():
     ):
         assert ray_debugpy._try_import_debugpy() is fake_debugpy
 
+    fake_invalid = unittest.mock.MagicMock(__version__=1)
+    with unittest.mock.patch.object(
+        ray_debugpy.importlib, "import_module", return_value=fake_invalid
+    ):
+        assert ray_debugpy._try_import_debugpy() is None
+
 
 def test_env_var_enables_ray_debugger():
     with unittest.mock.patch.dict(os.environ):
