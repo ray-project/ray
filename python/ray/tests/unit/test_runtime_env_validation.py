@@ -833,10 +833,10 @@ class TestGetPipHash:
 
 class TestValidateEnvVars:
     def test_non_dict_rejected_before_length_check(self):
-        with pytest.raises(TypeError, match=".*Dict\\[str, str\\]*"):
+        with pytest.raises(TypeError, match=r"Dict\[str, str\]"):
             validation.parse_and_validate_env_vars([])
 
-        with pytest.raises(TypeError, match=".*Dict\\[str, str\\]*"):
+        with pytest.raises(TypeError, match=r"Dict\[str, str\]"):
             validation.parse_and_validate_env_vars(123)
 
     def test_type_validation(self):
