@@ -1207,6 +1207,7 @@ bool TaskManager::HandleReportGeneratorItemReturns(
         // before its first completion records them on the task spec. Inline
         // reports live in the owner's memory store and are not lost this way.
         stream_it->second.MarkReportedInPlasma(object_id);
+        AddReconstructableStreamingReturn(object_id);
       }
     }
   }
@@ -1241,6 +1242,30 @@ bool TaskManager::HandleReportGeneratorItemReturns(
 
   execution_signal_callback(Status::OK());
   return num_objects_written != 0;
+}
+
+void TaskManager::AddReconstructableStreamingReturn(const ObjectID &object_id) {
+  const TaskID task_id = object_id.TaskId();
+  {
+    absl::MutexLock lock(&mu_);
+    auto it = submissible_tasks_.find(task_id);
+    if (it == submissible_tasks_.end() || it->second.num_successful_executions_ > 0) {
+      return;
+    }
+    it->second.reconstructable_return_ids_.insert(object_id);
+  }
+
+  // The caller may have dropped the ref already, e.g. when a retry re-reports it,
+  // and then RemoveLineageReference never runs for it again. Checking after the
+  // insert also covers a ref that is dropped concurrently. mu_ must not be held
+  // because the ReferenceCounter calls RemoveLineageReference under its own lock.
+  if (!reference_counter_.HasReference(object_id)) {
+    absl::MutexLock lock(&mu_);
+    auto it = submissible_tasks_.find(task_id);
+    if (it != submissible_tasks_.end()) {
+      it->second.reconstructable_return_ids_.erase(object_id);
+    }
+  }
 }
 
 bool TaskManager::TemporarilyOwnGeneratorReturnRefIfNeeded(const ObjectID &object_id,
@@ -1412,15 +1437,7 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
           RAY_LOG(DEBUG) << "Completed streaming generator task " << spec.TaskId()
                          << " has " << spec.NumStreamingGeneratorReturns()
                          << " return objects.";
-          for (const auto &return_id_info : reply.streaming_generator_return_ids()) {
-            const auto return_id = ObjectID::FromBinary(return_id_info.object_id());
-            if (return_id_info.is_plasma_object() &&
-                !it->second.released_streaming_generator_returns_.contains(return_id)) {
-              it->second.reconstructable_return_ids_.insert(return_id);
-            }
-          }
         }
-        it->second.released_streaming_generator_returns_.clear();
       }
     }
 
@@ -1861,10 +1878,6 @@ int64_t TaskManager::RemoveLineageReference(const ObjectID &object_id,
     RAY_LOG(DEBUG) << "Task " << task_id << " has " << plasma_id << " in scope";
   }
   it->second.reconstructable_return_ids_.erase(object_id);
-  if (it->second.num_successful_executions_ == 0 &&
-      it->second.spec_.IsStreamingGenerator()) {
-    it->second.released_streaming_generator_returns_.insert(object_id);
-  }
   RAY_LOG(DEBUG) << "Task " << task_id << " now has "
                  << it->second.reconstructable_return_ids_.size()
                  << " plasma returns in scope";
