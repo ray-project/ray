@@ -185,6 +185,21 @@ class SupportsMinMaxPushdown(ABC):
         """
         ...
 
+    def without_min_max(self) -> "Scanner":
+        """Return a scanner that reads real rows instead of statistics.
+
+        Called only after min/max pushdown was accepted and an ID checkpoint
+        must filter the rows before aggregation. Preserve the scan's current
+        projection, predicates and other options. Repeated calls must be safe.
+
+        Returns:
+            A scanner that reads rows without min/max substitution.
+
+        Raises:
+            NotImplementedError: If the scanner cannot undo this optimization.
+        """
+        raise NotImplementedError
+
 
 @DeveloperAPI
 class SupportsPartitionPruning(ABC):

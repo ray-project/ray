@@ -7,7 +7,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
     SupportsLimitPushdown,
+    SupportsMinMaxPushdown,
 )
+from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
 from ray.data._internal.logical.operators import ReadFiles
@@ -25,19 +27,29 @@ from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.context import DataContext
 
 
+def _without_min_max(op: ReadFiles) -> ReadFiles:
+    """A checkpoint must filter real rows, including non-extremal IDs."""
+    if not op.min_max_pushdown_applied:
+        return op
+    scanner = op.scanner
+    assert isinstance(scanner, SupportsMinMaxPushdown)
+    try:
+        scanner = scanner.without_min_max()
+    except NotImplementedError as exc:
+        raise InvalidCheckpointingConfig(
+            f"{type(scanner).__name__} must implement without_min_max() to "
+            "restore a checkpoint after min/max pushdown."
+        ) from exc
+    return replace(op, scanner=scanner, min_max_pushdown_applied=False)
+
+
 def _restore_read(op: ReadFiles, config) -> Tuple[ReadFiles, Optional[List[str]]]:
     """Read extra filter inputs only until the checkpoint actor has run."""
-    from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
-        ParquetScanner,
-    )
-
+    op = _without_min_max(op)
     scanner = op.scanner
-    # Neither an early stop nor statistics can stand in for rows when some of
-    # those rows will be removed by the checkpoint. Keep the logical operators.
+    # The logical Limit must run after checkpoint filtering.
     if isinstance(scanner, SupportsLimitPushdown) and scanner.limit is not None:
         scanner = replace(scanner, limit=None)
-    if isinstance(scanner, ParquetScanner) and scanner.min_max_columns:
-        scanner = replace(scanner, min_max_columns=())
 
     output = None
     if isinstance(scanner, SupportsColumnPruning):
@@ -65,6 +77,7 @@ def _restore_read(op: ReadFiles, config) -> Tuple[ReadFiles, Optional[List[str]]
                 scanner = source.prune_columns([*projected, key])
         if projected is not None and scanner.pruned_column_names() != projected:
             output = list(projected)
+    assert isinstance(scanner, Scanner)
     return replace(op, scanner=scanner), output
 
 

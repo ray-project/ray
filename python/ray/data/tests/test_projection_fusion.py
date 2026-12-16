@@ -33,6 +33,31 @@ from ray.data.expressions import DataType, StarExpr, col, lit, star, udf
 from ray.exceptions import RayTaskError
 
 
+@pytest.mark.parametrize(
+    "exprs, expected",
+    [
+        pytest.param([col("b"), col("a")], ["b", "a"], id="reordered"),
+        pytest.param([col("a"), col("a")], None, id="duplicate"),
+        pytest.param([col("a").alias("b")], None, id="alias"),
+        pytest.param([(col("a") + 1).alias("b")], None, id="computed"),
+        pytest.param([col("c")], None, id="unknown"),
+        pytest.param([], None, id="empty"),
+    ],
+)
+def test_arrow_selection_names(exprs, expected):
+    from ray.data.expressions import _arrow_selection_names
+
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    assert _arrow_selection_names(exprs, schema) == expected
+
+
+def test_arrow_selection_rejects_ambiguous_schema():
+    from ray.data.expressions import _arrow_selection_names
+
+    schema = pa.schema([("a", pa.int64()), ("a", pa.string())])
+    assert _arrow_selection_names([col("a")], schema) is None
+
+
 @dataclass
 class FusionTestCase:
     """Test case for projection fusion scenarios."""

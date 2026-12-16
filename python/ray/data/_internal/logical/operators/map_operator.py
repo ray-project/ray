@@ -33,6 +33,7 @@ from ray.data.expressions import (
     ColumnExpr,
     Expr,
     StarExpr,
+    _arrow_selection_names,
     expand_projection_exprs,
     expand_star_exprs,
     exprlist_to_fields,
@@ -659,12 +660,10 @@ class Project(
             return None
         # Selecting existing Arrow fields preserves nullability, field metadata
         # and schema metadata, just like Table.select at execution time.
-        if self.exprs and all(
-            isinstance(e, ColumnExpr) and input_schema.get_field_index(e.name) >= 0
-            for e in self.exprs
-        ):
+        names = _arrow_selection_names(self.exprs, input_schema)
+        if names is not None:
             return pa.schema(
-                [input_schema.field(e.name) for e in self.exprs],
+                [input_schema.field(name) for name in names],
                 metadata=input_schema.metadata,
             )
         working_schema = input_schema
