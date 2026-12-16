@@ -70,6 +70,7 @@ class LanceFileIndexer(FileIndexer):
                 if label in excluded:
                     continue
                 metadata = fragment.metadata
+                # The Lance manifest encodes an unknown file size as zero.
                 sizes = [
                     getattr(f, "file_size_bytes", None) or 0 for f in metadata.files
                 ]
@@ -173,6 +174,7 @@ class LanceFragmentPartitioner(FilePartitioner):
             input_manifest = FileManifest.concat([self._tail, input_manifest])
             self._tail = None
         table = input_manifest.as_block()
+        assert isinstance(table, pa.Table)
         total = table["fragment_count"][0].as_py()
         buckets = max(1, self._hints.num_buckets)
         target = (total + buckets - 1) // buckets

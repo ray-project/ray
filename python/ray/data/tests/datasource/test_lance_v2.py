@@ -178,6 +178,40 @@ def test_completed_units_are_snapshot_scoped(vectors):
     ]
 
 
+def test_reader_reorders_batches(vectors, monkeypatch):
+    source = LanceDatasourceV2(vectors.uri, columns=["score", "id"], batch_size=1)
+    expected = vectors.to_table(columns=["score", "id"])
+    scan = lance.LanceDataset.scanner
+
+    def reorder(dataset, **kwargs):
+        kwargs["columns"] = ["id", "score"]
+        return scan(dataset, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", reorder)
+    actual = pa.concat_tables(_reader(source).read(next(_list(source))))
+    assert actual.equals(expected, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "columns, error",
+    [
+        pytest.param(["id"], "score", id="missing"),
+        pytest.param(["id", "score"], "schema metadata", id="metadata"),
+    ],
+)
+def test_reader_rejects_inconsistent_schema(vectors, monkeypatch, columns, error):
+    source = LanceDatasourceV2(vectors.uri, columns=["id", "score"])
+    schema = vectors.to_table(columns=columns).schema.remove_metadata()
+
+    class EmptyScan:
+        def to_reader(self):
+            return pa.RecordBatchReader.from_batches(schema, [])
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", lambda *a, **kw: EmptyScan())
+    with pytest.raises(ValueError, match=error):
+        next(_reader(source).read(next(_list(source))))
+
+
 def test_version_and_read_schema(vectors):
     version = vectors.version
     expected = vectors.to_table()
@@ -262,7 +296,12 @@ def transient_read(restore_data_context, vectors, monkeypatch):
             versions.append(ds.version)
 
             class InterruptOnce:
+                schema = batches.schema
+
                 def to_reader(self):
+                    return self
+
+                def __iter__(self):
                     for i, batch in enumerate(batches):
                         if len(versions) == 1 and i == fail_at:
                             raise OSError("transient Lance error")
@@ -339,7 +378,12 @@ def test_streaming_releases_first_batch(vectors, monkeypatch):
         batches = scan(ds, **kwargs).to_reader()
 
         class TrackBatches:
+            schema = batches.schema
+
             def to_reader(self):
+                return self
+
+            def __iter__(self):
                 for batch in batches:
                     refs.append(weakref.ref(batch))
                     yield batch
