@@ -6,6 +6,7 @@ import pytest
 
 from ray.dashboard.modules.job.common import JobSubmitRequest
 from ray.dashboard.modules.job.utils import (
+    MAX_LINE_CHAR_LENGTH,
     fast_tail_last_n_lines,
     file_tail_iterator,
     parse_and_validate_request,
@@ -199,6 +200,34 @@ class TestIterLine:
             ]
             * 4
         )
+        assert await anext(it) is None
+
+    @pytest.mark.asyncio
+    async def test_long_line_is_split(self, tmp):
+        """A single line longer than MAX_LINE_CHAR_LENGTH is yielded in pieces.
+
+        Without this, one long line becomes one WebSocket message, which the clients that
+        forward the log reject at aiohttp's 4 MiB default max_msg_size, silently ending the
+        stream (see the `curr_line = f.readline(MAX_LINE_CHAR_LENGTH)` call).
+        """
+        it = file_tail_iterator(tmp)
+        assert await anext(it) is None
+
+        f = open(tmp, "w")
+        line_length = 5 * MAX_LINE_CHAR_LENGTH + 1234
+        f.write(f"{'x' * line_length}\n")
+        f.flush()
+
+        received = ""
+        while len(received) < line_length + 1:
+            batch = await anext(it)
+            assert batch is not None
+            for piece in batch:
+                assert len(piece) <= MAX_LINE_CHAR_LENGTH
+                received += piece
+
+        # The line arrives whole, just in pieces, and nothing is added or lost.
+        assert received == f"{'x' * line_length}\n"
         assert await anext(it) is None
 
     @pytest.mark.asyncio
