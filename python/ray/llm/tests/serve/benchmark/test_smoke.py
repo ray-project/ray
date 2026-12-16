@@ -56,7 +56,7 @@ def test_run_smoke_stream_error(mock_server: str, caplog, capsys, monkeypatch) -
         first_chunk_threshold=2,
     )
     assert run_smoke(args) == 1
-    assert "generation failed" in caplog.text
+    assert "Smoke test failed: Streaming error: generation failed" in caplog.messages
     assert not capsys.readouterr().out
 
 
