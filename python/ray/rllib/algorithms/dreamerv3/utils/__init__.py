@@ -5,6 +5,13 @@ D. Hafner, J. Pasukonis, J. Ba, T. Lillicrap
 https://arxiv.org/pdf/2301.04104v1.pdf
 """
 
+from typing import TYPE_CHECKING, Sequence, Union
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from ray.rllib.utils.typing import TensorType
+
 _ALLOWED_MODEL_DIMS = [
     # RLlib debug sizes (not mentioned in [1]).
     "nano",
@@ -165,3 +172,24 @@ def do_symlog_obs(observation_space, symlog_obs_user_setting):
         if symlog_obs_user_setting == "auto"
         else symlog_obs_user_setting
     )
+
+
+def multidiscrete_onehot_to_ints(
+    actions_onehot: "TensorType", nvec: Union[Sequence[int], "np.ndarray"]
+) -> "TensorType":
+    """Convert concatenated one-hot actions to integer actions for MultiDiscrete.
+
+    Args:
+        actions_onehot: Tensor of concatenated one-hot actions [..., sum(nvec)].
+        nvec: List or array of action dimensions for each sub-action.
+
+    Returns:
+        Tensor of integer actions [..., len(nvec)].
+    """
+    # Import here to avoid framework dependency at module load time.
+    from ray.rllib.utils.framework import try_import_torch
+
+    torch, _ = try_import_torch()
+    split_sizes = list(nvec)
+    split_actions = torch.split(actions_onehot, split_sizes, dim=-1)
+    return torch.stack([torch.argmax(a, dim=-1) for a in split_actions], dim=-1)
