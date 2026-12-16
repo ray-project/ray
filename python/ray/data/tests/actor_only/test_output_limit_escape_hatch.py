@@ -101,7 +101,7 @@ class _FakeActorPoolOp(_FakeQueueOp, ExperimentalActorPoolMapOperator):
         self._active_tasks = active_tasks
 
     @override
-    def is_output_backpressured(self) -> bool:
+    def all_active_actors_output_backpressured(self) -> bool:
         self.bp_checks += 1
         return self._output_backpressured
 

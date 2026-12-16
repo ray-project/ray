@@ -1607,11 +1607,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             return ""
         return f"[{', '.join(parts)}]"
 
-    def is_output_backpressured(self) -> bool:
-        """Output backpressured means that the actor has the means
-        to physically produce more outputs, but because Ray Data wants to avoid
-        spilling, we intentionally do not pull outputs from the actor's
-        streaming generators."""
+    def all_active_actors_output_backpressured(self) -> bool:
+        """Whether every actor with tasks in flight has used up its output pull
+        budget, so none of the op's running tasks can hand off output until
+        some is consumed. This triggers the output-deadlock escape hatch.
+
+        ``_ExperimentalActorPool.is_output_backpressured`` answers for one
+        actor, idle or not; this answers for the op's in-flight work.
+        """
         if not self._data_tasks:
             return False
         pool = self.actor_pool

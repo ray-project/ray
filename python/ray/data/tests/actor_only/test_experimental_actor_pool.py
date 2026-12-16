@@ -2255,18 +2255,20 @@ def _patch_actor_pool(pool):
         pytest.param(1, False, id="one-active-actor-can-still-emit"),
     ],
 )
-def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
-    # is_output_backpressured() is the deadlock hatch's trigger: is every task
-    # in flight blocked on its output budget? Tasks on an actor share its
-    # budget, so that is every actor with tasks in flight being blocked. At the
-    # pipeline tail 2 actors hold blocked tasks on a 38-actor pool that is
-    # otherwise idle: counting the idle actors would read 2/38 and switch the
-    # hatch off in exactly the state it exists for.
+def test_all_active_actors_output_backpressured_counts_active_actors(
+    blocked_active, expected
+):
+    # all_active_actors_output_backpressured() is the deadlock hatch's
+    # trigger: is every task in flight blocked on its output budget? Tasks on
+    # an actor share its budget, so that is every actor with tasks in flight
+    # being blocked. At the pipeline tail 2 actors hold blocked tasks on a
+    # 38-actor pool that is otherwise idle: counting the idle actors would read
+    # 2/38 and switch the hatch off in exactly the state it exists for.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object(), 1: object()}
     pool = _fake_pool_counts(serving=38, active=2, blocked_active=blocked_active)
     with _patch_actor_pool(pool):
-        assert op.is_output_backpressured() is expected
+        assert op.all_active_actors_output_backpressured() is expected
 
 
 @pytest.mark.parametrize(
@@ -2281,7 +2283,7 @@ def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
         pytest.param(0, 2, 1, True, id="pending"),
     ],
 )
-def test_is_output_backpressured_counts_draining_actors(
+def test_all_active_actors_output_backpressured_counts_draining_actors(
     serving, draining, pending, expected
 ):
     # The two actors holding the blocked tasks may be draining.
@@ -2295,15 +2297,15 @@ def test_is_output_backpressured_counts_draining_actors(
         blocked_active=2,
     )
     with _patch_actor_pool(pool):
-        assert op.is_output_backpressured() is expected
+        assert op.all_active_actors_output_backpressured() is expected
 
 
-def test_is_output_backpressured_needs_a_live_task():
+def test_all_active_actors_output_backpressured_needs_a_live_task():
     # Every task's actor was released: no actor has a task in flight.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object()}
     with _patch_actor_pool(_fake_pool_counts(draining=1)):
-        assert op.is_output_backpressured() is False
+        assert op.all_active_actors_output_backpressured() is False
 
 
 def test_slot_usage_counts_output_backpressured_actors_whole():
