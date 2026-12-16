@@ -245,11 +245,13 @@ def _get_tpu_metadata(key: str) -> Optional[str]:
     return None
 
 
-def _accelerator_type_check(accelerator_type: str):
-    if not accelerator_type.startswith(VALID_TPU_TYPES):
+def _accelerator_type_check(accelerator_type: str) -> str:
+    normalized = normalize_tpu_accelerator_type(accelerator_type)
+    if not normalized.startswith(VALID_TPU_TYPES):
         raise ValueError(
             f"Invalid accelerator type: {accelerator_type}. Must start with one of: {VALID_TPU_TYPES}"
         )
+    return normalized
 
 
 def normalize_torchtpu_topology(
@@ -289,25 +291,25 @@ def normalize_torchtpu_topology(
 
 def get_total_chips_from_accelerator_type(accelerator_type: str) -> int:
     """Calculates total chips from a GCP accelerator ("pod") type string (e.g. "v6e-16")."""
-    _accelerator_type_check(accelerator_type)
+    normalized = _accelerator_type_check(accelerator_type)
 
-    parts = accelerator_type.split("-")
+    parts = normalized.split("-")
     if len(parts) < 2:
         raise ValueError(
             f"Accelerator type must include size (e.g. 'v6e-8'), got: {accelerator_type}"
         )
 
     num_cores = int(parts[1])
-    cores_per_chip = get_tpu_cores_per_chip(accelerator_type)
+    cores_per_chip = get_tpu_cores_per_chip(normalized)
 
     return num_cores // cores_per_chip
 
 
 def get_num_tpu_visible_chips_per_host(accelerator_type: str) -> int:
-    _accelerator_type_check(accelerator_type)
+    normalized = _accelerator_type_check(accelerator_type)
 
-    if accelerator_type.startswith(TPU_8_CHIPS_PER_HOST_TYPES):
-        total_chips = get_total_chips_from_accelerator_type(accelerator_type)
+    if normalized.startswith(TPU_8_CHIPS_PER_HOST_TYPES):
+        total_chips = get_total_chips_from_accelerator_type(normalized)
 
         # Sub/single-host topologies return their exact chip count
         if total_chips <= 8:
@@ -318,8 +320,8 @@ def get_num_tpu_visible_chips_per_host(accelerator_type: str) -> int:
 
 
 def get_tpu_cores_per_chip(accelerator_type: str) -> int:
-    _accelerator_type_check(accelerator_type)
-    if accelerator_type.startswith(SINGLE_CORE_TPU_TYPES):
+    normalized = _accelerator_type_check(accelerator_type)
+    if normalized.startswith(SINGLE_CORE_TPU_TYPES):
         return 1
 
     return DEFAULT_TPU_NUM_CORES_PER_CHIP
@@ -343,7 +345,7 @@ def infer_tpu_pod_type_from_topology(
         return None
     try:
         num_chips = get_num_chips_from_topology(topology)
-        generation = accelerator_type.lower().replace("tpu-", "")
+        generation = normalize_tpu_accelerator_type(accelerator_type).split("-")[0]
         num_cores = num_chips * get_tpu_cores_per_chip(generation)
 
         return f"{generation}-{num_cores}"
@@ -659,33 +661,14 @@ def reserve_tpu_slice(
     return (slice_name, head_placement_group)
 
 
-def _is_vfio_group_a_tpu(group: int) -> bool:
-    """Return True iff the VFIO group is backed by a Google TPU PCI device.
-
-    The VFIO framework exposes any device bound to ``vfio-pci`` as
-    ``/dev/vfio/<iommu_group>``. The directory entry alone does not identify
-    the underlying device — for example, NVIDIA BlueField-3's SoC Management
-    Interface is bound to ``vfio-pci`` by RShim and surfaces as
-    ``/dev/vfio/96`` even though the device is not a TPU.
-
-    To distinguish TPU groups from non-TPU groups we inspect
-    ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` and look for
-    Google's PCI vendor ID (``0x1ae0``).
-
-    Args:
-        group: The numeric IOMMU group id found under ``/dev/vfio``.
-
-    Returns:
-        True if the group is backed by a Google TPU PCI device. If the
-        sysfs entry is missing or unreadable, returns False — we fail
-        closed because a false positive here would prevent the actual
-        accelerators (e.g. NVIDIA GPUs) from being registered.
-    """
-    return _tpu_vfio_bdf(group) is not None
-
-
 def _tpu_vfio_bdf(group: int) -> Optional[str]:
-    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None."""
+    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None.
+
+    Inspects ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` for Google's
+    PCI vendor ID (``0x1ae0``) so non-TPU VFIO devices (such as NVIDIA
+    BlueField-3 RShim interfaces) are ignored. Fails closed (returns None) if
+    sysfs entries are missing or unreadable.
+    """
     sysfs_root = f"/sys/kernel/iommu_groups/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
@@ -746,16 +729,22 @@ def get_current_process_tpu_vfio_devices(
 
     Args:
         visible_devices: Comma-separated device indices, counted over all TPU
-            PCI functions on the host in PCI address order. If None, selects
-            every function on the chips listed in ``TPU_VISIBLE_CHIPS``, or on
-            all chips if the variable is unset.
+            PCI functions on the host in PCI address order. If None and
+            ``get_tpu_resource_per_chip() > 1``, defaults to
+            ``TPU_VISIBLE_DEVICES``. Otherwise selects every function on the
+            chips listed in ``TPU_VISIBLE_CHIPS``, or on all chips if the
+            variable is unset.
 
     Returns:
         The selected paths. Hosts without TPU VFIO groups, such as TPU v4 hosts
         that expose ``/dev/accel*``, return an empty list.
     """
     chips = _discover_tpu_vfio_devices()
+    if not chips:
+        return []
     all_paths = [path for chip in chips for path in chip]
+    if visible_devices is None and get_tpu_resource_per_chip() > 1:
+        visible_devices = os.environ.get(TPU_VISIBLE_DEVICES_ENV_VAR)
     if visible_devices is not None:
         indices = _parse_indices(visible_devices)
         return [all_paths[i] for i in indices if i < len(all_paths)]
@@ -780,7 +769,7 @@ def _vfio_group_busy(path: str) -> bool:
 def wait_for_tpu_vfio_ready(
     timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
     visible_devices: Optional[str] = None,
-) -> None:
+) -> List[str]:
     """Wait until the kernel releases the TPU VFIO groups this process will open.
 
     When ``ray.kill`` sends SIGKILL to a TPU worker, the Raylet releases the
@@ -799,6 +788,10 @@ def wait_for_tpu_vfio_ready(
             finishes, and the timeout doesn't interrupt a blocked probe.
         visible_devices: Forwarded to
             :func:`get_current_process_tpu_vfio_devices`.
+
+    Returns:
+        VFIO device paths that remained busy after ``timeout_s``, or an empty
+        list once all target devices are ready.
     """
     start_time = time.monotonic()
     busy_devs = [
@@ -815,7 +808,7 @@ def wait_for_tpu_vfio_ready(
                 timeout_s,
                 pending,
             )
-            return
+            return pending
         time.sleep(_TPU_VFIO_POLL_INTERVAL_S)
         pending = [dev for dev in pending if _vfio_group_busy(dev)]
 
@@ -825,6 +818,7 @@ def wait_for_tpu_vfio_ready(
             busy_devs,
             time.monotonic() - start_time,
         )
+    return []
 
 
 def normalize_tpu_accelerator_type(accelerator_type: Optional[str]) -> str:
@@ -907,6 +901,15 @@ def _get_str_from_mapping(mapping: Any, key: str, strip: bool = False) -> str:
     return val.strip() if strip else val
 
 
+def _is_positive_finite(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val > 0
+    )
+
+
 def _resolve_gke_tpu_node_group(
     resources: Dict[str, Any],
     node_selector: Dict[str, str],
@@ -920,12 +923,7 @@ def _resolve_gke_tpu_node_group(
     (`cloud.google.com/gke-tpu-slice-topology` on pod annotations).
     """
     tpu_val = resources.get("TPU", 0) if isinstance(resources, dict) else 0
-    if not (
-        isinstance(tpu_val, (int, float))
-        and not isinstance(tpu_val, bool)
-        and math.isfinite(tpu_val)
-        and tpu_val > 0
-    ):
+    if not _is_positive_finite(tpu_val):
         return None
 
     accelerator = _get_str_from_mapping(node_selector, GKE_TPU_ACCELERATOR_LABEL)
@@ -1038,7 +1036,8 @@ class TPUAcceleratorManager(AcceleratorManager):
         TPU chips are represented as devices within `/dev/`, either as
         `/dev/accel*` or `/dev/vfio/*`.
 
-        Assumes each TPU-backed IOMMU group contains exactly one TPU device.
+        On VFIO-backed hosts, TPU IOMMU groups are grouped by physical PCI
+        device and scaled by `get_tpu_resource_per_chip()`.
 
         Returns:
             The number of TPUs if any were detected, otherwise 0.
@@ -1054,22 +1053,10 @@ class TPUAcceleratorManager(AcceleratorManager):
         if accel_chips:
             return len(accel_chips)
 
-        try:
-            vfio_entries = os.listdir("/dev/vfio")
-            numeric_entries = [int(entry) for entry in vfio_entries if entry.isdigit()]
-        except OSError as e:
-            logger.debug("Failed to detect number of TPUs: %s", e)
+        vfio_chips = _discover_tpu_vfio_devices()
+        if not vfio_chips:
             return 0
-
-        # Preserve the existing VFIO fallback accounting: each validated
-        # IOMMU group contributes one TPU resource. Some hardware may expose
-        # multiple VFIO groups per physical chip; callers should configure the
-        # TPU resource count explicitly when group count and chip count differ.
-        tpu_count = 0
-        for group in numeric_entries:
-            if _is_vfio_group_a_tpu(group):
-                tpu_count += 1
-        return tpu_count
+        return len(vfio_chips) * get_tpu_resource_per_chip()
 
     @staticmethod
     def is_valid_tpu_accelerator_type(tpu_accelerator_type: str) -> bool:
@@ -1198,8 +1185,16 @@ class TPUAcceleratorManager(AcceleratorManager):
         os.environ[TPU_VISIBLE_CHIPS_ENV_VAR] = ",".join(
             str(chip) for chip in physical_chips
         )
+        accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+        devices_per_chip = (
+            1
+            if accel_chips
+            else max((len(chip) for chip in _discover_tpu_vfio_devices()), default=1)
+        )
+        scale = max(1, devices_per_chip // resource_per_chip)
         os.environ[TPU_VISIBLE_DEVICES_ENV_VAR] = ",".join(
-            sorted(visible_tpu_chips, key=int)
+            str(int(device_id) * scale)
+            for device_id in sorted(visible_tpu_chips, key=int)
         )
         if len(physical_chips) in (1, 2):
             expected_chip_bounds = (
@@ -1300,19 +1295,27 @@ class TPUAcceleratorManager(AcceleratorManager):
     def get_num_workers_in_current_tpu_pod() -> Optional[int]:
         """Return the total number of workers in a TPU pod."""
         tpu_pod_type = TPUAcceleratorManager.get_current_node_tpu_pod_type()
-        chips_per_host = TPUAcceleratorManager.get_current_node_num_accelerators()
-        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
-        cores_per_host = chips_per_host * cores_per_chip
-        if tpu_pod_type and cores_per_host > 0:
-            num_cores = int(tpu_pod_type.split("-")[1])
-            num_workers = num_cores // cores_per_host
-            # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
-            if num_cores % cores_per_host != 0:
-                num_workers += 1
-            return num_workers
-        else:
+        chips_per_host = (
+            TPUAcceleratorManager.get_current_node_num_accelerators()
+            // get_tpu_resource_per_chip()
+            if tpu_pod_type
+            else 0
+        )
+        if chips_per_host <= 0:
             logging.debug("Could not get num workers in TPU pod.")
             return None
+        if not normalize_tpu_accelerator_type(tpu_pod_type).startswith(
+            TPU_8_CHIPS_PER_HOST_TYPES
+        ):
+            chips_per_host = DEFAULT_TPU_NUM_CHIPS_PER_HOST
+        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
+        cores_per_host = chips_per_host * cores_per_chip
+        num_cores = int(tpu_pod_type.split("-")[1])
+        num_workers = num_cores // cores_per_host
+        # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
+        if num_cores % cores_per_host != 0:
+            num_workers += 1
+        return num_workers
 
     @staticmethod
     def get_current_node_tpu_topology() -> Optional[str]:
@@ -1495,3 +1498,28 @@ class TPUAcceleratorManager(AcceleratorManager):
             return None
         _, _, pod_type = resolved
         return {f"TPU-{pod_type}-head": 1}
+
+    @staticmethod
+    def get_node_group_replica_metadata(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return runtime replica metadata for GKE TPU node groups."""
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        _, _, pod_type = resolved
+        head_resource = f"TPU-{pod_type}-head"
+        # Omitted head_resource defaults to 1 because get_node_group_additional_resources
+        # injects it; explicit <= 0 or non-finite values disable head-resource tracking.
+        head_val = resources.get(head_resource, 1)
+        head_resources = [head_resource] if _is_positive_finite(head_val) else []
+        return {
+            "domain_label_key": ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY,
+            "worker_index_label_key": ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
+            "head_resources": head_resources,
+        }

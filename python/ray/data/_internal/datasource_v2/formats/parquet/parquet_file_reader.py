@@ -1,6 +1,7 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -12,6 +13,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 import pyarrow as pa
@@ -222,6 +224,63 @@ def _estimate_batch_size_from_chunk_stats(
     return min(math.ceil(target_block_size / estimated_in_mem_row_size), num_rows)
 
 
+# Physical types whose statistics pyarrow converts to exact values. INT96 and
+# byte arrays (decimals, strings, float16) are left out.
+_EXACT_STATISTICS_PHYSICAL_TYPES = frozenset(
+    {"BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE"}
+)
+
+
+# A statistics value of one of ``_EXACT_STATISTICS_PHYSICAL_TYPES``.
+_StatValue = Optional[Union[bool, int, float]]
+
+
+@dataclass(frozen=True)
+class _MinMaxNulls:
+    """A column's min, max and whether it has nulls in one row group.
+
+    ``min`` and ``max`` are ``None`` when every row is null.
+    """
+
+    min: _StatValue
+    max: _StatValue
+    has_nulls: bool
+
+
+def _min_max_nulls_from_stats(
+    row_group: pq.RowGroupMetaData,
+    leaves: Dict[str, int],
+    raw: Dict[str, pa.DataType],
+) -> Optional[Dict[str, _MinMaxNulls]]:
+    """The min, max and nulls of each column in ``leaves`` from the row group's
+    statistics.
+
+    Returns ``None`` if a column's statistics can't give them. Columns in
+    ``raw`` take the statistics' physical values.
+    """
+    result = {}
+    for column, leaf in leaves.items():
+        stats = row_group.column(leaf).statistics
+        if stats is None or not stats.has_null_count:
+            return None
+        if stats.has_min_max:
+            if column in raw:
+                lo, hi = stats.min_raw, stats.max_raw
+            else:
+                lo, hi = stats.min, stats.max
+            if isinstance(lo, float):
+                if math.isnan(lo) or math.isnan(hi):
+                    return None
+                # Writers store a zero min as -0.0 whichever zero the rows hold.
+                lo += 0.0
+        elif stats.null_count == row_group.num_rows:
+            lo = hi = None
+        else:
+            return None
+        result[column] = _MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
+    return result
+
+
 @DeveloperAPI
 class ParquetFileReader(FileReader, SupportsMetadata):
     """Parquet-specific file reader with adaptive batch sizing.
@@ -256,6 +315,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         synthesized_columns: Sequence[SynthesizedColumn] = (),
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[Dict[str, Any]] = None,
+        min_max_columns: Sequence[str] = (),
     ):
         """Initialize the Parquet reader.
 
@@ -283,6 +343,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 ``coerce_int96_timestamp_unit``, ``pre_buffer``,
                 ``dictionary_columns``). Used to forward the deprecated
                 ``dataset_kwargs`` arg on the V2 path.
+            min_max_columns: Columns that only a ``min()`` or ``max()`` reads.
+                Row groups whose statistics give them are answered with
+                stand-in rows instead of being read.
         """
         super().__init__(
             format=FileFormat.PARQUET,
@@ -308,6 +371,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         self._partition_parser = None
         self._target_block_size = target_block_size
         self._parquet_format_kwargs: Dict[str, Any] = parquet_format_kwargs or {}
+        self._min_max_columns = tuple(min_max_columns)
         # ``None`` until the first read sizes batches. Not an ``object()``
         # sentinel: a reader pickled before its first read would get a copy
         # that no longer compares identical to it.
@@ -477,6 +541,16 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         )
 
         values = self._get_partition_values(fragment.path)
+        # The read takes a pushed column from the file's folders when they set
+        # it, so the file's statistics don't apply.
+        if self._min_max_columns and values.keys().isdisjoint(self._min_max_columns):
+            stand_ins, remaining = self._answer_min_max(fragment=fragment)
+            if stand_ins is not None:
+                yield stand_ins
+            if remaining is None:
+                return
+            fragment = remaining
+
         file_dataset_schema = self._file_dataset_schema
         schema = (
             file_dataset_schema
@@ -549,6 +623,86 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             if residual_predicate is not None:
                 table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
+
+    def _answer_min_max(
+        self, fragment: pds.ParquetFileFragment
+    ) -> Tuple[Optional[pa.Table], Optional[pds.ParquetFileFragment]]:
+        """Answer ``min_max_columns`` from the statistics of the fragment's row
+        groups where they can.
+
+        Args:
+            fragment: The file, or the row groups of it, this task reads.
+
+        Returns:
+            Stand-in rows for the row groups answered, and a fragment of the row
+            groups left to read. Either is ``None`` when it would be empty.
+        """
+        parquet_schema = fragment.metadata.schema
+        leaves = _column_leaves(
+            columns=[parquet_schema.column(i) for i in range(len(parquet_schema))],
+            names=self._min_max_columns,
+        )
+        file_schema = fragment.physical_schema
+        leaf_by_column = {}
+        # Python's date and datetime stop at year 9999, and pyarrow converts
+        # TIME(NANOS) statistics to microseconds, so date and time statistics
+        # are read as the integers the file stores.
+        raw_types = {}
+        for column in self._min_max_columns:
+            found = leaves.get(column, [])
+            if len(found) != 1 or file_schema.get_field_index(column) == -1:
+                return None, fragment
+            leaf = parquet_schema.column(found[0])
+            # A struct field of this name, or a list, isn't a plain column.
+            if (
+                leaf.path != column
+                or leaf.max_repetition_level > 0
+                or leaf.physical_type not in _EXACT_STATISTICS_PHYSICAL_TYPES
+            ):
+                return None, fragment
+            leaf_by_column[column] = found[0]
+            if pa.types.is_temporal(file_schema.field(column).type):
+                raw_types[column] = (
+                    pa.int32() if leaf.physical_type == "INT32" else pa.int64()
+                )
+
+        values: Dict[str, List[_StatValue]] = {column: [] for column in leaf_by_column}
+        to_read = []
+        for row_group in fragment.row_groups:
+            if row_group.metadata.num_rows == 0:
+                continue
+            column_stats = _min_max_nulls_from_stats(
+                row_group=row_group.metadata, leaves=leaf_by_column, raw=raw_types
+            )
+            if column_stats is None:
+                to_read.append(row_group.id)
+                continue
+            for column, stats in column_stats.items():
+                # Min and max over these three rows equal min and max over the
+                # row group's rows: its min, its max, and a null if it has nulls.
+                values[column].extend(
+                    [stats.min, stats.max, None if stats.has_nulls else stats.min]
+                )
+
+        stand_ins = None
+        if values[self._min_max_columns[0]]:
+            # Use the fields the read would give, as the scan does, so the
+            # blocks keep `not null` and field metadata.
+            target_schema = self._file_dataset_schema or file_schema
+            stand_ins = pa.Table.from_arrays(
+                [
+                    pa.array(
+                        column_values,
+                        type=raw_types.get(column, file_schema.field(column).type),
+                    )
+                    .cast(file_schema.field(column).type)
+                    .cast(target_schema.field(column).type)
+                    for column, column_values in values.items()
+                ],
+                schema=pa.schema([target_schema.field(column) for column in values]),
+            )
+        remaining = fragment.subset(row_group_ids=to_read) if to_read else None
+        return stand_ins, remaining
 
     def _iter_physical_fragment_tables(
         self,

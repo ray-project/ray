@@ -47,6 +47,16 @@ from typing import (
 
 from typing_extensions import override
 
+if TYPE_CHECKING:
+    from ray.data._internal.execution.lineage_tracker import (
+        LineageTaskId,
+        LineageTracker,
+        ParentBlockOutput,
+        ReconstructionPlanId,
+    )
+    from ray.types import ObjectRef as BlockRef
+    from ray.util.placement_group import PlacementGroup
+
 import ray
 from ray import ObjectRef
 from ray._private.runtime_env.redaction import redact_runtime_env
@@ -75,7 +85,11 @@ from ray.data._internal.execution.interfaces import (
     RefBundle,
     TaskContext,
 )
-from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
+from ray.data._internal.execution.interfaces.common import (
+    ActorId,
+    ActorStatus,
+    PlacementGroupIdStr,
+)
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
@@ -265,9 +279,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._user_set_ray_remote_args_fn = (
             user_args.get("ray_remote_args_fn") is not None
         )
+        # Placement groups the ``ray_remote_args_fn`` created, one per actor.
+        self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
+        # Set when the first bundle is queued for dispatch (the same point
+        # ``on_start`` runs). Until then the sizer starts no actors for this op.
+        self._first_bundle_queued: bool = False
         # Pool draining-generation last reconciled into the output queue's
         # prioritized set. -1 forces the first sync. See _sync_draining_priorities.
         self._last_synced_draining_generation: int = -1
@@ -453,6 +472,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             or self.data_context.target_max_block_size
         )
 
+    def awaiting_first_input(self) -> bool:
+        """Whether no bundle has been queued for dispatch yet.
+
+        The sizer starts no actors for an op until then: there is nothing for
+        them to run, and an ``on_start`` callback (e.g. Iceberg's
+        ``on_write_start``) runs on that first bundle and must run before the
+        first actor is created, since the actor ships the MapTransformer with
+        the state ``on_start`` sets.
+        """
+        return not self._first_bundle_queued
+
     @override
     def start(
         self,
@@ -632,6 +662,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         remote_args = super()._merge_ray_remote_args()
         if self._user_set_ray_remote_args_fn:
             self.validate_ray_remote_args(fn_resolved_args=remote_args)
+            # Validation guarantees a PlacementGroupSchedulingStrategy here.
+            pg = remote_args["scheduling_strategy"].placement_group
+            self._fn_placement_groups[pg.id.hex()] = pg
         if scheduling_strategy is not None:
             # Placement-resolved creation supersedes the op's default
             # scheduling_strategy (a string). Self-placed (PG /
@@ -640,6 +673,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # placement intent.
             remote_args["scheduling_strategy"] = scheduling_strategy
         return remote_args
+
+    def fn_placement_groups(self) -> List["PlacementGroup"]:
+        """Placement groups this op's ``ray_remote_args_fn`` created so far,
+        one per actor it started. Empty without a fn."""
+        return list(self._fn_placement_groups.values())
 
     def _raise_unsupported(self, reason: str) -> NoReturn:
         """Reject an operator configuration this backend cannot honor. Shared by
@@ -1006,6 +1044,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Notify first input for deferred initialization (e.g., Iceberg schema
         # evolution).
         self._notify_first_input(bundled_input)
+        self._first_bundle_queued = True
 
     def has_queued_bundle(self) -> bool:
         """Whether a bundle is ready to dispatch (it may still wait on an
@@ -1305,9 +1344,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        info = self.get_actor_info()
-        if info.pending > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1691,7 +1727,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
+        if info.running == 0:
             return False
         if not self._data_tasks:
             return False
