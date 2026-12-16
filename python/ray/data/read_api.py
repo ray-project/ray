@@ -6556,11 +6556,19 @@ def read_lance(
         data during planning. ``count()`` executes the read. Non-stratified
         ``train_test_split()`` uses materialized rows to determine split sizes.
         With ``DataContext.use_datasource_v2`` enabled, ordinary single-URI
-        scans pin a snapshot and push column selection and supported integer
-        comparisons into Lance. A count without a filter uses live fragment
-        counts. Filtered counts may still read filter columns. V2 lists
-        fragments during execution, so ``Dataset.input_files()`` returns
-        an empty list.
+        scans pin a snapshot. V2 groups fragments by estimated decoded size
+        and parallelism, falling back to fragment counts for unknown sizes.
+        It pushes column selections, signed integer comparisons, string and
+        boolean equality and inequality, and supported null and membership
+        checks into Lance. Ray evaluates remaining expressions, including
+        timestamp comparisons and floating-point comparisons where Lance
+        can order NaNs differently. An explicit SQL filter uses Lance semantics.
+
+        V2 lists fragments at execution time, so ``Dataset.input_files()``
+        returns an empty list. Even an unfiltered ``count()`` runs Ray tasks
+        to sum live fragment counts. Filtered counts may read filter columns.
+        For checkpoint recovery, use an existing unique ID column. Generated
+        checkpoint IDs are unsupported for Lance.
 
         Multiple URIs, string tags, nested or computed selections, and scanner
         options other than ``batch_size`` use the legacy reader. That reader

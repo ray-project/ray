@@ -5,6 +5,7 @@ import weakref
 from pathlib import Path
 
 import lance
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -18,10 +19,11 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
 from ray.data._internal.logical.operators import ListFiles, Read, ReadFiles
 from ray.data._internal.logical.optimizers import LogicalOptimizer
+from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
 from ray.data.block import BlockAccessor
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_writer import BatchBasedCheckpointWriter
-from ray.data.expressions import col
+from ray.data.expressions import col, lit
 from ray.data.read_api import _read_datasource_v2
 
 
@@ -502,7 +504,7 @@ def test_computed_projection_and_native_filter(
         col("score") > 2**31,
         col("id") == -(2**63),
         col("id") > col("score"),
-        col("id").is_null(),
+        col("vector").is_null(),
         (col("id") == 1) | (col("score") < 1),
         col("vector") == 0,
         col("missing") == 1,
@@ -620,6 +622,10 @@ def test_projected_snapshot_and_schema(
     result = pa.concat_tables(ray.get(ds.to_arrow_refs())).sort_by("id")
     assert result.equals(expected, check_metadata=True)
     assert result["added"].null_count == 10
+    # Older fragments lack the physical column. Null tests must use the
+    # pinned schema and retain the rows Lance pads with nulls.
+    filtered = ds.filter(expr=col("added").is_null()).select_columns(["id"])
+    assert sorted(row["id"] for row in filtered.take_all()) == list(range(10))
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
@@ -636,3 +642,208 @@ def test_integer_boundaries(ray_start_regular_shared, datasource_v2, tmp_path):
     ]:
         query = ds.filter(expr=predicate).select_columns(["id"])
         assert sorted(row["id"] for row in query.take_all()) == ids
+
+
+@pytest.fixture
+def labels(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata={b"key": b"source"}),
+            pa.field("Order", pa.string()),
+            pa.field("large", pa.large_string()),
+            pa.field("flag", pa.bool_()),
+            pa.field("x", pa.float64()),
+        ],
+        metadata={b"test": b"labels"},
+    )
+    values = ["cat", "O'Reilly", None, 'a"b', "猫", "cat"]
+    table = pa.Table.from_arrays(
+        [
+            range(6),
+            values,
+            values,
+            [True, None, False, True, False, False],
+            [2.0, 3.0, None, 1.0, 0.0, float("nan")],
+        ],
+        schema=schema,
+    )
+    return lance.write_dataset(
+        table, str(tmp_path / "labels.lance"), max_rows_per_file=3, max_rows_per_group=3
+    )
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        pytest.param(
+            col("Order") == "O'Reilly", "`Order` = 'O''Reilly'", [1], id="quote"
+        ),
+        pytest.param(
+            col("large").is_in(["猫", 'a"b']),
+            """`large` IN ('猫', 'a"b')""",
+            [3, 4],
+            id="large",
+        ),
+        pytest.param(col("flag") == lit(True), "`flag` = TRUE", [0, 3], id="bool"),
+        pytest.param(
+            col("flag") != lit(True), "`flag` <> TRUE", [2, 4, 5], id="bool-ne"
+        ),
+        pytest.param(
+            col("flag").is_in([True]), "`flag` IN (TRUE)", [0, 3], id="bool-in"
+        ),
+        pytest.param(col("Order").is_null(), "`Order` IS NULL", [2], id="null"),
+        pytest.param(
+            col("x").is_not_null(), "`x` IS NOT NULL", [0, 1, 3, 4, 5], id="nan"
+        ),
+        pytest.param(lit(3) < col("id"), "`id` > 3", [4, 5], id="reverse"),
+        pytest.param(col("id") >= np.int32(4), "`id` >= 4", [4, 5], id="numpy"),
+        pytest.param(
+            col("id").is_in([0, 4]), "`id` IN (0, 4)", [0, 4], id="integer-in"
+        ),
+    ],
+)
+def test_scalar_filter_scanner(labels, expr, sql, ids, monkeypatch):
+    source = LanceDatasourceV2(labels.uri)
+    scanner, residual = source.create_scanner(labels.schema).push_filters(expr)
+    assert residual is None
+    table = labels.to_table()
+    expected = table.filter(eval_expr(expr, table)).select(["id"])
+    assert expected["id"].to_pylist() == ids
+    scan = lance.LanceDataset.scanner
+    calls = []
+
+    def record(dataset, **kwargs):
+        assert kwargs["columns"] == ["id"]
+        assert kwargs["filter"] == f"({sql})"
+        calls.extend(f.metadata.id for f in kwargs["fragments"])
+        return scan(dataset, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", record)
+    reader = scanner.prune_columns(["id"]).create_reader()
+    manifest = next(_list(source, projected_columns=["id"], predicate=expr))
+    actual = pa.concat_tables(reader.read(manifest))
+    assert actual.equals(expected, check_metadata=True)
+    assert calls == [f.metadata.id for f in labels.get_fragments()]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_scalar_filter_residual(ray_start_regular_shared, datasource_v2, labels):
+    ds = ray.data.read_lance(labels.uri)
+    match = col("Order") == "cat"
+    threshold = col("x") > 1.0
+    selected = ds.filter(expr=match).select_columns(["id"])
+    scanner, _ = _optimized_read(selected)
+    assert scanner.columns == ("id",)
+    assert scanner.filter == "(`Order` = 'cat')"
+    assert sorted(row["id"] for row in selected.take_all()) == [0, 5]
+
+    mixed = ds.filter(expr=match & threshold).select_columns(["id"])
+    scanner, _ = _optimized_read(mixed)
+    assert scanner.filter == "(`Order` = 'cat')"
+    assert scanner.columns is not None
+    assert set(scanner.columns) == {"id", "x"}
+    # Lance would also return the NaN in row 5 for x > 1.
+    actual = pa.concat_tables(ray.get(mixed.to_arrow_refs()))
+    assert actual.equals(
+        labels.to_table(columns=["id"]).slice(0, 1), check_metadata=True
+    )
+    either = ds.filter(expr=match | threshold).select_columns(["id"])
+    scanner, _ = _optimized_read(either)
+    assert scanner.filter is None
+    assert scanner.columns is not None
+    assert set(scanner.columns) == {"id", "Order", "x"}
+    assert sorted(row["id"] for row in either.take_all()) == [0, 1, 5]
+
+
+def test_sql_budget_and_scanner_identity(labels):
+    source = LanceDatasourceV2(labels.uri)
+    initial = source.create_scanner(labels.schema)
+    small, residual = initial.push_filters(col("id").is_in(list(range(64))))
+    assert residual is None
+    labels.delete("id = 0")
+    newer = LanceDatasourceV2(labels.uri).create_scanner(labels.schema)
+    assert len({initial, small, newer}) == 3
+    assert small != initial
+    short = col("Order") == ""
+    template, _ = initial.push_filters(short)
+    # Count UTF-8 bytes after SQL escaping and preserve the previous push.
+    assert template.filter is not None
+    padding = 4096 - len(template.filter.encode()) - len("猫''".encode())
+    value = "猫'" + "x" * padding
+    full, residual = initial.push_filters(col("Order") == value)
+    assert residual is None
+    assert full.filter is not None
+    assert len(full.filter.encode()) == 4096
+    extra = col("id") > 1
+    same, residual = full.push_filters(extra)
+    assert same is full and residual is extra
+    overflow = col("Order") == value + "x"
+    same, residual = initial.push_filters(overflow)
+    assert same is initial and residual is overflow
+    combined, residual = initial.push_filters(overflow & extra)
+    assert combined.filter == "(`id` > 1)" and residual is overflow
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(col("Order").is_in([]), id="empty"),
+        pytest.param(col("Order").is_in(["cat", None]), id="null-in-set"),
+        pytest.param(col("Order").is_in(["foo", 1]), id="mixed"),
+        pytest.param(col("Order").not_in(["cat"]), id="not-in"),
+        pytest.param(col("Order") == "cat\x00", id="nul"),
+        pytest.param(col("Order") == "cat\n", id="control"),
+        pytest.param(col("id").is_in(list(range(65))), id="oversized"),
+        pytest.param(col("x") > 0.5, id="floating"),
+        pytest.param(col("id") == np.timedelta64(1, "D"), id="duration-days"),
+        pytest.param(col("id") == np.timedelta64(1, "ns"), id="duration-ns"),
+        pytest.param(col("id") > np.uint64(2**63), id="uint-overflow"),
+    ],
+)
+def test_unsupported_scalar_filters(labels, expr):
+    initial = LanceDatasourceV2(labels.uri).create_scanner(labels.schema)
+    same, residual = initial.push_filters(expr)
+    assert same is initial and residual is expr
+
+
+def test_count_partitioning_and_unknown_estimates(tmp_path, monkeypatch):
+    table = pa.table({"id": range(16)})
+    ds = lance.write_dataset(
+        table, str(tmp_path / "count.lance"), max_rows_per_file=2, max_rows_per_group=2
+    )
+    source = LanceDatasourceV2(ds.uri)
+    groups = list(_partitions(source, PartitionHints(1, 4096, 4), projected_columns=[]))
+    assert [len(group) for group in groups] == [2, 2, 2, 2]
+    reader = source.create_scanner(ds.schema).prune_columns([]).create_reader()
+    calls = []
+    scan = reader._scan
+
+    def record(fragments):
+        calls.append(len(fragments))
+        yield from scan(fragments)
+
+    monkeypatch.setattr(reader, "_scan", record)
+    assert sum(t.num_rows for g in groups for t in reader.read(g)) == 16
+    assert calls == [2, 2, 2, 2]
+    filtered = next(_list(source, projected_columns=[], predicate=col("id") > 1))
+    assert filtered.extra_columns["decoded_bytes"].to_pylist() == [18] * 8
+    unknown = next(_list(source, projected_columns=["missing"]))
+    assert unknown.extra_columns["decoded_bytes"].null_count == 8
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_reject_generated_ids(
+    ray_start_regular_shared, datasource_v2, vectors, tmp_path
+):
+    from ray.data._internal.logical.interfaces import LogicalPlan
+    from ray.data._internal.logical.operators import StreamingSplit
+    from ray.data._internal.planner.planner import Planner
+    from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
+
+    ds = ray.data.read_lance(vectors.uri)
+    ds.context.checkpoint_config = CheckpointConfig(
+        generated_id_column="row_id", checkpoint_path=str(tmp_path / "ckpt")
+    )
+    root = StreamingSplit(1, False, input_dependencies=[ds._logical_plan.dag])
+    with pytest.raises(InvalidCheckpointingConfig, match="only Parquet"):
+        Planner().plan(LogicalPlan(root, ds.context))

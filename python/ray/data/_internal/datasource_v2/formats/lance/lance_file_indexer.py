@@ -110,9 +110,15 @@ class LanceFileIndexer(FileIndexer):
             names = set(projected_columns)
             if predicate is not None:
                 names.update(get_column_references(predicate))
-            width = estimate_row_width(
-                pa.schema([self.projection_schema.field(name) for name in names])
-            )
+            # An empty selection has no byte-based scheduling signal. Unknown
+            # fields disable the estimate, leaving validation to the reader.
+            schema = self.projection_schema
+            indices = [schema.get_field_index(name) for name in names]
+            width = None
+            if indices and min(indices) >= 0:
+                width = estimate_row_width(
+                    pa.schema([schema.field(i) for i in indices])
+                )
         excluded = excluded_read_unit_ids or ()
         batch = []
         for info, metadata, total in self._fragments(paths, excluded):

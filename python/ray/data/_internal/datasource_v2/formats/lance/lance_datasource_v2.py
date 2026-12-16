@@ -1,7 +1,6 @@
-"""Single-table Lance scans with column pruning and integer predicate pushdown."""
+"""Single-table Lance scans with column pruning and selective predicate pushdown."""
 
 import os
-import re
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple, Union
@@ -19,6 +18,10 @@ from ray.data._internal.datasource_v2.formats.lance.lance_file_indexer import (
     LanceSnapshot,
     estimate_row_width,
 )
+from ray.data._internal.datasource_v2.formats.lance.lance_predicate import (
+    MAX_SQL_BYTES,
+    translate_lance_predicate,
+)
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
     DataSourceWithMetadata,
@@ -35,7 +38,7 @@ from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_co
 from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import _check_import
 from ray.data.context import DataContext
-from ray.data.expressions import BinaryExpr, ColumnExpr, Expr, LiteralExpr, Operation
+from ray.data.expressions import Expr, Operation
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -143,57 +146,23 @@ class LanceDatasourceV2(DataSourceWithMetadata[FileManifest]):
         return LanceScanner(self._snapshot, schema, self._filter, self._batch_size)
 
 
-_COMPARISONS = {
-    Operation.EQ: "=",
-    Operation.NE: "<>",
-    Operation.LT: "<",
-    Operation.LE: "<=",
-    Operation.GT: ">",
-    Operation.GE: ">=",
-}
-
-
-def _integer_comparison(expr: Expr, schema: pa.Schema) -> Optional[str]:
-    """Translate only lossless comparisons on signed integer fields."""
-    if (
-        not isinstance(expr, BinaryExpr)
-        or expr.op not in _COMPARISONS
-        or not isinstance(expr.left, ColumnExpr)
-        or not isinstance(expr.right, LiteralExpr)
-    ):
-        return None
-    name, value = expr.left.name, expr.right.value
-    # An integral float like 1.0 compares exactly like 1 against an integer
-    # column. At 2**53 adjacent integers can round to the same double.
-    if type(value) is float and value.is_integer() and abs(value) < 2**53:
-        value = int(value)
-    if (
-        type(value) is not int
-        or not re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", name)
-        or schema.get_field_index(name) < 0
-    ):
-        return None
-    dtype = schema.field(name).type
-    if not pa.types.is_signed_integer(dtype):
-        return None
-    bound = 1 << (dtype.bit_width - 1)
-    # Lance parses the magnitude of -2**63 as a float before negation.
-    if value == -(1 << 63) or not -bound <= value < bound:
-        return None
-    return f"`{name}` {_COMPARISONS[expr.op]} {value}"
-
-
 @dataclass(frozen=True, eq=False)
 class LanceScanner(
     Scanner[FileManifest], SupportsColumnPruning, SupportsFilterPushdown
 ):
-    """Keep the visible source schema separate from the optimizer selection."""
+    """Prune columns and push exact filters, without limit or partition pruning."""
+
+    # SupportsColumnPruning is a dataclass whose equality only sees columns.
+    # Expr.__eq__ builds an expression, so use identity for the entire scan.
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
 
     snapshot: LanceSnapshot
     schema: pa.Schema
     filter: Optional[str] = field(repr=False)
     batch_size: Optional[int]
     predicate: Optional[Expr] = field(default=None, repr=False)
+    _sql_bytes: int = field(default=0, repr=False)
 
     def read_schema(self) -> pa.Schema:
         if self.columns is None:
@@ -205,13 +174,25 @@ class LanceScanner(
 
     def push_filters(self, predicate: Expr) -> Tuple["LanceScanner", Optional[Expr]]:
         accepted, residual, clauses = [], [], []
+        used = self._sql_bytes
         for expr in _flatten_and_split_predicate_chain(predicate, Operation.AND):
-            clause = _integer_comparison(expr, self.schema)
+            clause = translate_lance_predicate(expr, self.schema)
             if clause is None:
                 residual.append(expr)
-            else:
-                clauses.append(f"({clause})")
-                accepted.append(expr)
+                continue
+            # Count the parentheses and separators we add, including the
+            # wrapper around an earlier filter, but not user-supplied SQL.
+            size = len(clause.encode("utf-8")) + 2
+            if clauses:
+                size += len(" AND ")
+            elif self.filter is not None:
+                size += len("() AND ")
+            if used + size > MAX_SQL_BYTES:
+                residual.append(expr)
+                continue
+            used += size
+            clauses.append(f"({clause})")
+            accepted.append(expr)
         if not accepted:
             return self, predicate
         if self.filter is not None:
@@ -220,7 +201,9 @@ class LanceScanner(
             self.predicate, _combine_predicate_chain(accepted, Operation.AND)
         )
         return (
-            replace(self, predicate=pushed, filter=" AND ".join(clauses)),
+            replace(
+                self, predicate=pushed, filter=" AND ".join(clauses), _sql_bytes=used
+            ),
             _combine_predicate_chain(residual, Operation.AND),
         )
 
@@ -317,7 +300,10 @@ class LanceReader(Reader[FileManifest]):
         for path, fid in zip(input_split.paths, ids):
             if fid is None or path != self._scanner.snapshot.fragment_path(fid):
                 raise ValueError("Lance fragment does not belong to this snapshot")
-        sequential = extra["decoded_bytes"].null_count > 0
+        # A metadata-only count needs no decoded-size estimate and can
+        # handle the whole group in one pass without creating a scanner.
+        count_only = self._scanner.columns == () and self._scanner.filter is None
+        sequential = not count_only and extra["decoded_bytes"].null_count > 0
 
         def start():
             tables = self._read_group(ids, sequential)
