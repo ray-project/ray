@@ -181,13 +181,13 @@ def _relief_op(deadlocks, grants):
     op._actor_pool = pool
     bank = MagicMock()
     bank.live_object_store.return_value = LiveObjStore()
+    bank.bytes_per_output_estimate.return_value = 100.0
     op._resource_bank = bank
     remaining = list(deadlocks)
     op.withheld_deadlock = lambda: (
         remaining.pop(0) if len(remaining) > 1 else remaining[0]
     )
     op._withheld_bytes_by_producer = lambda plan_ids: {}
-    op._mean_output_bytes = lambda node_id: 100.0
     op.max_output_bytes_for_actor = lambda actor_id: 0.0
     op.max_outputs_for_actor = lambda actor_id: 0.0
     return op, pool

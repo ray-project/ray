@@ -103,6 +103,11 @@ class ActorPoolAccounting(Protocol):
     def max_actor_concurrency(self) -> int:
         ...
 
+    def estimate_bytes_per_output(self, node_id: NodeIdStr) -> float | None:
+        """Expected bytes per output block from the pool's actors on
+        ``node_id``, before any output is measured; None if unknown."""
+        ...
+
 
 @runtime_checkable
 class ActorPoolOperator(Protocol):
@@ -411,6 +416,8 @@ class TaskInfo:
     # only safe to drop once the task has completed AND every output block it
     # produced has been consumed downstream.
     completed: bool = False
+    # Output blocks this task has produced so far, consumed or not.
+    num_outputs_generated: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
@@ -419,23 +426,30 @@ class TaskInfo:
 class ActorInfo:
     node_id: NodeIdStr
     # NOTE: This is supposed to act like a immutable
-    # reference, so don't update it in this class
-    op_stats: "PerOpStats"
+    # reference, so don't update it in this class. Scoped to the actor's
+    # operator on its node, because output block sizes differ by node.
+    op_node_stats: "PerOpNodeStats"
 
     downscaled: bool
 
     # Number of tasks currently running on this actor.
     num_tasks_in_flight: int = 0
+    # Output blocks produced so far by the tasks in flight on this actor:
+    #   num_outputs_from_tasks_in_flight
+    #       == sum(t.num_outputs_generated for t in this actor's tasks
+    #              if not t.completed)
+    num_outputs_from_tasks_in_flight: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
     def clone(self) -> "ActorInfo":
-        """A copy of this entry for another scope, sharing `op_stats`."""
+        """A copy of this entry for another scope, sharing `op_node_stats`."""
         return ActorInfo(
             node_id=self.node_id,
-            op_stats=self.op_stats,
+            op_node_stats=self.op_node_stats,
             downscaled=self.downscaled,
             num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
             live=self.live.clone(),
         )
 
@@ -458,9 +472,12 @@ class ActorInfo:
         if self.num_tasks_in_flight == 0:
             return LiveObjStore()
 
-        prebuffered = self.op_stats.estimate_npo_per_actor()
-        bpo = self.op_stats.bytes_per_output_estimate()
-        rpo = self.op_stats.average_rows_per_output() or 1
+        prebuffered = self.op_node_stats.estimate_npo_per_actor(
+            num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
+        )
+        bpo = self.op_node_stats.bytes_per_output_estimate()
+        rpo = self.op_node_stats.average_rows_per_output() or 1
         return LiveObjStore(
             num_prebuffered_output_blocks=prebuffered,
             num_prebuffered_output_bytes=int(prebuffered * bpo),
@@ -546,9 +563,16 @@ class ActorRegistry(TracksObjStore):
     def on_new_output(self, *, bm: BlockMetadata, task_id: ray.TaskID | None):
         task_info = self.task_info_map[task_id]
         task_info.live.on_new_output(bm=bm)
+        task_info.num_outputs_generated += 1
         actor_info = self._actor_for_task(task_info=task_info)
         if actor_info is not None:
+            # A task reports every output before it completes; completion then
+            # takes all of them back out of the actor's in-flight count.
+            assert (
+                not task_info.completed
+            ), f"Task {task_id} reported an output after it completed"
             actor_info.live.on_new_output(bm=bm)
+            actor_info.num_outputs_from_tasks_in_flight += 1
 
     @override
     def on_task_completed(self, *, task_id: ray.TaskID):
@@ -563,6 +587,11 @@ class ActorRegistry(TracksObjStore):
                 # drained must not drive it negative.
                 actor_info.num_tasks_in_flight = max(
                     0, actor_info.num_tasks_in_flight - 1
+                )
+                actor_info.num_outputs_from_tasks_in_flight = max(
+                    0,
+                    actor_info.num_outputs_from_tasks_in_flight
+                    - task_info.num_outputs_generated,
                 )
             else:
                 # else: the actor was released before its last task reported in
@@ -756,21 +785,36 @@ class PerOpStats(PerScopeStats):
     # Num_Prebuffered_Objects, static
     npo: int
 
-    def estimate_npo_per_actor(self) -> int:
-        """Estimating the number of prebuffered objects (npo), by assuming
-        worst case its filled with objects"""
+    def estimate_npo_per_actor(
+        self, *, num_tasks_in_flight: int, num_outputs_from_tasks_in_flight: int
+    ) -> int:
+        """Estimate an actor's prebuffered objects (npo), assuming its
+        generator buffer is full.
+
+        With a generator backpressure cap, that is the cap. Without one, it is
+        what the actor's tasks in flight have left to produce: the average
+        outputs of a finished task, times the tasks in flight, minus what they
+        have already produced, and at least 1. The average excludes tasks in
+        flight, whose outputs so far are partly pulled already; counting them
+        would charge a long uncapped task's whole output as prebuffered.
+
+        Args:
+            num_tasks_in_flight: Tasks running on the actor.
+            num_outputs_from_tasks_in_flight: Outputs those tasks have produced.
+
+        Returns:
+            The estimated number of prebuffered output blocks on the actor.
+        """
         if self.npo >= 0:
             return self.npo
-        # TODO(Justin): Probably can unify parts of OpRuntimeMetrics
-        num_blocks = self.op.metrics.num_task_outputs_generated
-        num_tasks_submitted = self.op.metrics.num_tasks_submitted
-        if num_tasks_submitted > 0:
-            return max(1, math.ceil(num_blocks / num_tasks_submitted))
-        return 1
-
-    def bytes_per_output_estimate(self) -> float:
-        """Average bytes one output block of this operator produces"""
-        return self.average_bytes_per_output() or DEFAULT_BYTES_PER_OUTPUT
+        outputs_per_task = self.op.metrics.average_num_outputs_per_task
+        if outputs_per_task is None:
+            return 1
+        remaining = (
+            math.ceil(outputs_per_task * num_tasks_in_flight)
+            - num_outputs_from_tasks_in_flight
+        )
+        return max(1, remaining)
 
 
 @dataclass(kw_only=True)
@@ -783,6 +827,16 @@ class PerOpNodeStats(PerOpStats):
     """
 
     node_id: NodeIdStr
+
+    def bytes_per_output_estimate(self) -> float:
+        """Expected bytes of one output block of this operator on this node.
+
+        Uses the mean measured on this node. Before the first output, see
+        ``cold_bytes_per_output``.
+        """
+        return self.average_bytes_per_output() or cold_bytes_per_output(
+            op=self.op, node_id=self.node_id
+        )
 
 
 @dataclass(kw_only=True)
@@ -851,7 +905,7 @@ class ClusterStats:
         # First sighting -> register the actor on its node.
         actor_info = ActorInfo(
             node_id=node_id,
-            op_stats=op_stats,
+            op_node_stats=op_node_stats,
             downscaled=False,
         )
         op_stats.actors.on_register_actor(actor_id=actor_id, actor_info=actor_info)
@@ -1030,7 +1084,7 @@ class ClusterStats:
             # is nothing tracked to deregister.
             return
 
-        assert op_stats is not None and op_stats is actor_info.op_stats
+        assert op_stats is not None and op_stats.op is actor_info.op_node_stats.op
         node_id = actor_info.node_id
         for scope in (
             op_stats,
@@ -1150,6 +1204,11 @@ class ResourceBankBase(ABC):
         op: PhysicalOperator | None = None,
         node_id: NodeIdStr | None = None,
     ) -> CumulativeObjStore:
+        raise NotImplementedError
+
+    def bytes_per_output_estimate(
+        self, *, op: PhysicalOperator, node_id: NodeIdStr
+    ) -> float:
         raise NotImplementedError
 
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
@@ -1634,6 +1693,17 @@ class ResourceBank(ResourceBankBase):
             return bytes_output
 
     @override
+    def bytes_per_output_estimate(
+        self, *, op: PhysicalOperator, node_id: NodeIdStr
+    ) -> float:
+        """Expected bytes of one output block of ``op`` on ``node_id``. See
+        ``PerOpNodeStats.bytes_per_output_estimate``."""
+        op_node_stats = self.stats.per_op_node.get((op, node_id))
+        if op_node_stats is None:
+            return cold_bytes_per_output(op=op, node_id=node_id)
+        return op_node_stats.bytes_per_output_estimate()
+
+    @override
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
         """Clear the space in the ResourceBank"""
         if not actor_only_backend_enabled(self._data_context):
@@ -1707,6 +1777,25 @@ def _prebuffer_blocks_from_object_cap(*, raw: Any) -> int:
             "block. Rounding up to the next whole block."
         )
     return math.ceil(raw / objects_per_yield)
+
+
+def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
+    """Expected bytes of one output block of ``op`` on ``node_id`` before any
+    output is measured.
+
+    Uses the actor pool's estimate for that node, then the operator's target
+    block size, then ``DEFAULT_BYTES_PER_OUTPUT``. The pool has no estimate
+    when every actor on the node has an unlimited output budget.
+    """
+    estimate = None
+    if isinstance(op, ActorPoolOperator):
+        estimate = op.actor_pool.estimate_bytes_per_output(node_id=node_id)
+    return (
+        estimate
+        or op.target_max_block_size_override
+        or op.data_context.target_max_block_size
+        or DEFAULT_BYTES_PER_OUTPUT
+    )
 
 
 def num_prebuffered_objects(*, op: PhysicalOperator) -> int:

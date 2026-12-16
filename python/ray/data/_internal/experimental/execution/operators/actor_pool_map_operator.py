@@ -96,7 +96,6 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
-    DEFAULT_BYTES_PER_OUTPUT,
     ResourceBankBase,
     _prebuffer_blocks_from_object_cap,
 )
@@ -1374,7 +1373,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
         delta_bytes = max(
             _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES,
-            int(math.ceil(self._mean_output_bytes(best_node))),
+            int(
+                math.ceil(
+                    self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=best_node
+                    )
+                )
+            ),
         )
         granted = self.actor_pool.grant_backpressure_deadlock_headroom(
             node_id=best_node,
@@ -1385,18 +1390,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             assert self._metrics_op_tag is not None
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
-
-    def _mean_output_bytes(self, node_id: NodeIdStr) -> float:
-        """Expected size of one output block on ``node_id``. Block size is
-        derived per node (a CPU share of that node's object store): the node's
-        observed mean output first, then the pool's per-node estimate."""
-        return (
-            self.resource_bank.cumulative_object_store(
-                op=self, node_id=node_id
-            ).output_bytes.mean
-            or self.actor_pool.estimate_bytes_per_output(node_id=node_id)
-            or DEFAULT_BYTES_PER_OUTPUT
-        )
 
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
@@ -1558,7 +1551,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id,
             reason=HeadroomReason.WITHHELD_DEADLOCK,
             num_bytes=int(
-                math.ceil(max(0.0, stuck_bytes) + self._mean_output_bytes(node_id))
+                math.ceil(
+                    max(0.0, stuck_bytes)
+                    + self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=node_id
+                    )
+                )
             ),
             num_outputs=max(0.0, stuck_blocks) + 1,
             funding=funding,
@@ -1726,18 +1724,19 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         to physically produce more outputs, but because Ray Data wants to avoid
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
-        info = self.get_actor_info()
-        if info.running == 0:
-            return False
+        # A starting actor brings no output budget until it's ready, so it
+        # doesn't switch the hatch off.
         if not self._data_tasks:
             return False
         # TASK denomination, deliberately: this is the deadlock hatch's trigger,
         # which asks "is every ACTIVE task blocked on output budget?". At the
         # pipeline tail that is a couple of blocked tasks on a mostly-idle
         # pool; the actor-denominated pair reads blocked < running there and
-        # would disable the hatch at exactly the state it exists for.
+        # would disable the hatch at exactly the state it exists for. Tasks on
+        # draining actors count: a draining actor still runs its tasks, and if
+        # it holds the only ones, nothing else frees their output budget.
         blocked, active = self.output_backpressured_fraction()
-        return blocked == active
+        return active > 0 and blocked == active
 
     def output_backpressured_fraction(self) -> Tuple[int, int]:
         """(blocked, active) data-task counts for output backpressure.
