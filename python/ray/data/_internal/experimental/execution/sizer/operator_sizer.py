@@ -46,6 +46,9 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
 )
+from ray.data._internal.experimental.execution.sizer.eviction import (
+    evict_from_reclaimed_nodes,
+)
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
 )
@@ -64,6 +67,9 @@ from ray.data._internal.experimental.execution.sizer.op_status import (
     OpStatusKind,
     OpStatusMachine,
 )
+from ray.data._internal.experimental.execution.sizer.placement_view import (
+    SnapshotPlacement,
+)
 from ray.data._internal.experimental.execution.sizer.policy.context import (
     DecisionContext,
 )
@@ -73,10 +79,6 @@ from ray.data._internal.experimental.execution.sizer.policy.sizing_policy import
 )
 from ray.data._internal.experimental.execution.sizer.policy.states import (
     SizerPhase,
-)
-from ray.data._internal.experimental.execution.sizer.scale_where import (
-    SnapshotPlacement,
-    evict_from_reclaimed_nodes,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,

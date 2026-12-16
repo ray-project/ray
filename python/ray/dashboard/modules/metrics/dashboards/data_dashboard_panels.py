@@ -2205,8 +2205,8 @@ SIZER_WHERE_UP_DOWN_PANEL = Panel(
     id=_ids.next(),
     title="Sizer Where Up/Down",
     description=(
-        "Cumulative actors the OperatorSizer's scale_where placed (up, positive "
-        "bars) and removed (down, negative bars), per operator."
+        "Cumulative actors the OperatorSizer placed (up, positive bars) and "
+        "removed (down, negative bars), per operator."
     ),
     unit="short",
     targets=_sizer_up_down_targets("per_op_where", per_interval=False),
@@ -2218,8 +2218,8 @@ SIZER_WHERE_UP_DOWN_PER_INTERVAL_PANEL = Panel(
     id=_ids.next(),
     title="Sizer Where Up/Down (change per interval)",
     description=(
-        "Actors the OperatorSizer's scale_where placed (up, positive bars) and "
-        "removed (down, negative bars) in each interval, per operator."
+        "Actors the OperatorSizer placed (up, positive bars) and removed (down, "
+        "negative bars) in each interval, per operator."
     ),
     unit="short",
     targets=_sizer_up_down_targets("per_op_where", per_interval=True),

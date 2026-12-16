@@ -64,6 +64,9 @@ from ray.data._internal.experimental.execution.sizer.capacity import (
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
 )
+from ray.data._internal.experimental.execution.sizer.eviction import (
+    resolve_evictions,
+)
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
 )
@@ -87,6 +90,10 @@ from ray.data._internal.experimental.execution.sizer.operator_ordering import (
     ordered_actor_pool_ops,
 )
 from ray.data._internal.experimental.execution.sizer.operator_sizer import OperatorSizer
+from ray.data._internal.experimental.execution.sizer.placement_view import (
+    SnapshotPlacement,
+    pick_downscale,
+)
 from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
     backlog_actor_target,
     upscale_ceiling,
@@ -98,11 +105,6 @@ from ray.data._internal.experimental.execution.sizer.policy.states import (
 )
 from ray.data._internal.experimental.execution.sizer.policy.warmup import (
     WarmupShares,
-)
-from ray.data._internal.experimental.execution.sizer.scale_where import (
-    SnapshotPlacement,
-    pick_downscale,
-    resolve_evictions,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,

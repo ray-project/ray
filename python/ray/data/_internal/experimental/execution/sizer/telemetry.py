@@ -164,7 +164,7 @@ class SizerTelemetry:
                 op.actor_pool.per_actor_resource_usage(),
             )
 
-    # --- scale_where ---------------------------------------------------------
+    # --- placement -----------------------------------------------------------
 
     def log_placement(
         self,
