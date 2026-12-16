@@ -26,6 +26,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
 )
 from ray.data._internal.execution.util import make_ref_bundles
+from ray.data._internal.stats import Timer
 from ray.data.context import DataContext
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import noop_counter
@@ -36,8 +37,24 @@ from ray.data.tests.test_resource_manager import (
 )
 
 
+# Big enough for the GPU actor pools the tests build: their actors must start,
+# since starting an actor-pool operator waits for its min actors.
+@pytest.mark.parametrize(
+    "ray_start_regular_shared", [{"num_cpus": 16, "num_gpus": 8}], indirect=True
+)
+@pytest.mark.usefixtures("ray_start_regular_shared")
 class TestReservationOpResourceAllocator:
     """Tests for ReservationOpResourceAllocator."""
+
+    @pytest.fixture
+    def shutdown_after(self):
+        """Shut down the topologies a test appends, so their actors free the
+        cluster's GPUs for the next test."""
+        topologies = []
+        yield topologies
+        for topo in topologies:
+            for op in topo:
+                op.shutdown(Timer(), force=True)
 
     @pytest.fixture(scope="class", autouse=True)
     def enable_reservation_based_resource_allocator(self):
@@ -282,7 +299,9 @@ class TestReservationOpResourceAllocator:
         for op in [o2, o3, o4]:
             assert allocator._reserved_for_op_outputs[op] == 50
 
-    def test_reserve_min_resources_for_gpu_ops(self, restore_data_context):
+    def test_reserve_min_resources_for_gpu_ops(
+        self, restore_data_context, shutdown_after
+    ):
         """Test that we'll reserve enough resources for ActorPoolMapOperator
         that uses GPU."""
         global_limits = ExecutionResources(cpu=6, gpu=8, object_store_memory=1600)
@@ -303,6 +322,7 @@ class TestReservationOpResourceAllocator:
         )
 
         topo = build_streaming_topology(o2, ExecutionOptions(), noop_counter())
+        shutdown_after.append(topo)
 
         resource_manager = ResourceManager(
             topo,
@@ -748,7 +768,7 @@ class TestReservationOpResourceAllocator:
         )
 
     def test_actor_pool_gpu_operator_gets_gpu_budget_in_cpu_pipeline(
-        self, restore_data_context
+        self, restore_data_context, shutdown_after
     ):
         """Test GPU ActorPool gets budget in a pipeline with multiple CPU operators.
 
@@ -780,6 +800,7 @@ class TestReservationOpResourceAllocator:
         o5 = mock_map_op(o4, ray_remote_args={"num_cpus": 1}, name="Write")
 
         topo = build_streaming_topology(o5, ExecutionOptions(), noop_counter())
+        shutdown_after.append(topo)
 
         # Cluster with 2 GPUs available
         global_limits = ExecutionResources(
