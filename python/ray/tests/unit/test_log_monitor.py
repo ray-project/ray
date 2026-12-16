@@ -126,6 +126,22 @@ def test_read_error_reports_file_position(log_monitor, monitor_logs, tmp_path):
     assert _count_logged(monitor_logs, "position: 123 failed") == 1
 
 
+def test_read_error_does_not_mask_exception_when_tell_fails(
+    log_monitor, monitor_logs, tmp_path
+):
+    file_info = _create_file_info(tmp_path / "worker.log")
+    file_info.file_handle = MagicMock()
+    file_info.file_handle.closed = False
+    file_info.file_handle.tell.side_effect = ValueError("tell failed")
+    file_info.file_handle.readline.side_effect = OSError("read failed")
+    log_monitor.open_file_infos.append(file_info)
+
+    with pytest.raises(OSError, match="read failed"):
+        log_monitor.check_log_files_and_publish_updates()
+
+    assert _count_logged(monitor_logs, "position: unknown failed") == 1
+
+
 def test_reopen_same_inode_growth_keeps_size_when_last_opened(tmp_path):
     """Growing a file in place should not hide unread data after a close/reopen cycle."""
 
