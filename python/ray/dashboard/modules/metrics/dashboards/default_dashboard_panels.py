@@ -863,6 +863,97 @@ NODE_TPU_UTILIZATION_PANELS = [
     ),
 ]
 
+_TASK_RESOURCE_USAGE_NOTE = (
+    "Covers the successful normal tasks, not actor methods, that the cluster's nodes "
+    "submitted so far. Only available if RAY_enable_task_resource_usage=1 is set on every "
+    "node. "
+    "https://docs.ray.io/en/master/ray-observability/user-guides/task-resource-usage.html"
+)
+
+
+def _task_usage_mean(metric: str) -> str:
+    return (
+        f"sum(ray_{metric}_sum{{{{{{global_filters}}}}}}) by (Name) / "
+        f"sum(ray_{metric}_count{{{{{{global_filters}}}}}}) by (Name)"
+    )
+
+
+def _task_usage_quantile(quantile: float, metric: str) -> str:
+    # The buckets aren't wrapped in rate() because that would miss tasks that finished
+    # before the first scrape, which can be all the tasks of a short job.
+    return (
+        f"histogram_quantile({quantile}, "
+        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le))"
+    )
+
+
+TASK_RESOURCE_USAGE_PANELS = [
+    Panel(
+        id=73,
+        title="Task CPU Cores Used",
+        description="The CPU cores that each task used, by task name. A task might need anything between its average and its busiest second. This is what the task got, so a value close to num_cpus can mean that num_cpus limited it. "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="cores",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_cpu_cores_avg"),
+                legend="Mean: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_quantile(0.95, "task_cpu_cores_avg"),
+                legend="p95: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_quantile(0.95, "task_cpu_cores_peak"),
+                legend="p95 of the busiest second: {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=74,
+        title="Task Memory Used",
+        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Tasks Killed by the OOM Killer. "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="bytes",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_memory_peak_bytes"),
+                legend="Mean peak: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_quantile(0.95, "task_memory_peak_bytes"),
+                legend="p95 peak: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_quantile(1, "task_memory_peak_bytes"),
+                legend="Max peak, rounded up: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_quantile(0.95, "task_memory_growth_bytes"),
+                legend="p95 growth: {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=75,
+        title="Tasks Killed by the OOM Killer",
+        description="The number of tasks that the Ray Out of Memory killer killed, by task name. Their memory isn't part of Task Memory Used.",
+        unit="tasks",
+        targets=[
+            Target(
+                expr='sum(ray_memory_manager_worker_eviction_total{{Type="MemoryManager.TaskEviction.Total",{global_filters}}}) by (Name)',
+                legend="{{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+]
+
 DEFAULT_GRAFANA_ROWS = [
     Row(
         title="Overview and Health",
@@ -898,6 +989,12 @@ DEFAULT_GRAFANA_ROWS = [
         title="TPU Utilization by Node",
         id=1006,
         panels=NODE_TPU_UTILIZATION_PANELS,
+        collapsed=True,
+    ),
+    Row(
+        title="Task Resource Usage",
+        id=1007,
+        panels=TASK_RESOURCE_USAGE_PANELS,
         collapsed=True,
     ),
 ]

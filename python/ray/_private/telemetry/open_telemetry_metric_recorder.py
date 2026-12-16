@@ -439,6 +439,7 @@ class OpenTelemetryMetricRecorder:
                 histogram = _AggregatedHistogram(
                     description=description,
                     bounds=tuple(data_points[0]["explicit_bounds"]),
+                    max_series=MetricCardinality.get_max_histogram_series(name),
                 )
                 self._aggregated_histograms[name] = histogram
 

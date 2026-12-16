@@ -24,6 +24,7 @@ from prometheus_client.core import REGISTRY
 from ray._private.metrics_agent import Gauge, Record
 from ray._private.telemetry import open_telemetry_metric_recorder
 from ray._private.telemetry.aggregated_histogram import _PrometheusMetricReader
+from ray._private.telemetry.metric_cardinality import MetricCardinality
 from ray._private.telemetry.metric_types import MetricType
 from ray._private.telemetry.open_telemetry_metric_recorder import (
     OpenTelemetryMetricRecorder,
@@ -453,6 +454,34 @@ def test_record_histogram_aggregated_batch_mixed_label_sets(
             )
             == 2
         )
+
+
+@patch("opentelemetry.metrics.set_meter_provider")
+@patch("opentelemetry.metrics.get_meter")
+def test_record_histogram_aggregated_batch_max_series(
+    mock_get_meter, mock_set_meter_provider, monkeypatch
+):
+    """A histogram with a limit drops the series that was updated least recently."""
+    monkeypatch.setattr(
+        MetricCardinality,
+        "get_max_histogram_series",
+        lambda name: 2 if name == "limited" else None,
+    )
+    recorder = OpenTelemetryMetricRecorder()
+    for name in ("limited", "unlimited"):
+        for task in ("a", "b", "a", "c"):
+            recorder.record_histogram_aggregated_batch(
+                name, "", [_histogram_dp({"Name": task}, [1, 0, 0, 0], 0.5)]
+            )
+    (scope_metrics,) = recorder.aggregated_histogram_producer.produce()
+    counts = {
+        metric.name: {p.attributes["Name"]: p.count for p in metric.data.data_points}
+        for metric in scope_metrics.metrics
+    }
+    assert counts == {
+        "ray_limited": {"a": 2, "c": 1},
+        "ray_unlimited": {"a": 2, "b": 1, "c": 1},
+    }
 
 
 @patch("ray._private.telemetry.open_telemetry_metric_recorder.logger.warning")

@@ -34,6 +34,7 @@
 #include "ray/core_worker/store_provider/memory_store/memory_store.h"
 #include "ray/core_worker/task_event_buffer.h"
 #include "ray/core_worker/task_manager_interface.h"
+#include "ray/core_worker/task_resource_usage_metrics.h"
 #include "ray/core_worker_rpc_client/core_worker_client_interface.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
 #include "ray/observability/metric_interface.h"
@@ -320,6 +321,7 @@ class TaskManager : public TaskManagerInterface {
       ray::observability::MetricInterface &task_by_state_counter,
       ray::observability::MetricInterface &total_lineage_bytes_gauge,
       ray::observability::MetricInterface &task_retry_submissions_counter,
+      TaskResourceUsageMetrics &task_resource_usage_metrics,
       FreeActorObjectCallback free_actor_object_callback,
       SetDirectTransportMetadata set_direct_transport_metadata,
       FreeObjectOnNodesCallback free_stale_unconsumed_generator_objects_async,
@@ -338,6 +340,7 @@ class TaskManager : public TaskManagerInterface {
         task_by_state_counter_(task_by_state_counter),
         total_lineage_bytes_gauge_(total_lineage_bytes_gauge),
         task_retry_submissions_counter_(task_retry_submissions_counter),
+        task_resource_usage_metrics_(task_resource_usage_metrics),
         free_actor_object_callback_(std::move(free_actor_object_callback)),
         set_direct_transport_metadata_(std::move(set_direct_transport_metadata)),
         free_stale_unconsumed_generator_objects_async_(
@@ -1230,6 +1233,9 @@ class TaskManager : public TaskManagerInterface {
 
   /// Counts task resubmissions, tagged by Reason and Name.
   observability::MetricInterface &task_retry_submissions_counter_;
+
+  /// Records the resources that successful tasks used.
+  TaskResourceUsageMetrics &task_resource_usage_metrics_;
 
   /// Callback to free GPU object from the in-actor RDT store.
   FreeActorObjectCallback free_actor_object_callback_;

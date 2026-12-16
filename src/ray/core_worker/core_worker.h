@@ -51,6 +51,7 @@
 #include "ray/core_worker/store_provider/plasma_store_provider.h"
 #include "ray/core_worker/task_event_buffer.h"
 #include "ray/core_worker/task_execution/task_receiver.h"
+#include "ray/core_worker/task_execution/task_resource_usage_tracker.h"
 #include "ray/core_worker/task_submission/normal_task_submitter.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
 #include "ray/observability/ray_event_recorder_interface.h"
@@ -2281,6 +2282,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Used to wait for actor task arguments to be ready before executing the task.
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
+
+  /// Measures the resources that normal tasks use. Null if that's disabled.
+  std::unique_ptr<TaskResourceUsageTracker> task_resource_usage_tracker_;
 
   // Interface that receives tasks from direct actor calls.
   std::unique_ptr<TaskReceiver> task_receiver_;

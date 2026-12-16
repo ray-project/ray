@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
 from ray._private.ray_constants import RAY_METRIC_CARDINALITY_LEVEL
 from ray._private.telemetry.metric_types import MetricType
@@ -19,6 +19,17 @@ HIGH_CARDINALITY_COUNTER_METRICS: List[str] = [
     "task_retry_submissions",
     "object_recovery_attempts",
 ]
+# High-cardinality histogram metrics. The metrics agent adds up their buckets. Keep the
+# names in sync with src/ray/core_worker/task_resource_usage_metrics.cc.
+TASK_RESOURCE_USAGE_METRICS: List[str] = [
+    "task_cpu_cores_avg",
+    "task_cpu_cores_peak",
+    "task_memory_growth_bytes",
+    "task_memory_peak_bytes",
+]
+# How many task names the metrics agent keeps for each of these metrics. Every process
+# that submits tasks can report names of its own, so a node could collect any number.
+MAX_TASK_RESOURCE_USAGE_SERIES = 500
 
 _CARDINALITY_LEVEL = None
 _HIGH_CARDINALITY_LABELS: Dict[str, List[str]] = {}
@@ -34,8 +45,8 @@ class MetricCardinality(str, Enum):
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
     behavior. Currently, this includes the following labels: WorkerId
-    - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors and
-    task retries.
+    - LOW: Same as RECOMMENDED, but also drop the Name label for tasks, actors, task
+    retries and task resource usage.
     """
 
     LEGACY = "legacy"
@@ -83,6 +94,7 @@ class MetricCardinality(str, Enum):
         return (
             list(HIGH_CARDINALITY_GAUGE_AGGREGATION.keys())
             + HIGH_CARDINALITY_COUNTER_METRICS
+            + TASK_RESOURCE_USAGE_METRICS
         )
 
     @staticmethod
@@ -104,6 +116,19 @@ class MetricCardinality(str, Enum):
             "tasks",
             "actors",
             "task_retry_submissions",
+            *TASK_RESOURCE_USAGE_METRICS,
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
         return _HIGH_CARDINALITY_LABELS[metric_name]
+
+    @staticmethod
+    def get_max_histogram_series(metric_name: str) -> Optional[int]:
+        """Get the number of series to keep for a histogram. None means no limit."""
+        # At the legacy level, every worker has its own series, so a limit could drop
+        # series that are in use.
+        if (
+            metric_name in TASK_RESOURCE_USAGE_METRICS
+            and MetricCardinality.get_cardinality_level() != MetricCardinality.LEGACY
+        ):
+            return MAX_TASK_RESOURCE_USAGE_SERIES
+        return None

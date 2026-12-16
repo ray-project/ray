@@ -3,7 +3,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from math import inf
-from typing import Callable, Dict, FrozenSet, List, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from opentelemetry.exporter.prometheus import PrometheusMetricReader
 from opentelemetry.sdk.metrics.export import (
@@ -46,7 +46,10 @@ class _AggregatedHistogram:
     description: str
     # Upper bounds of the buckets, excluding the implicit +Inf bucket.
     bounds: Tuple[float, ...]
+    # Ordered by the time of the latest add().
     series: Dict[TagKey, _HistogramSeries] = field(default_factory=dict)
+    # The number of series to keep, or None for no limit.
+    max_series: Optional[int] = None
 
     def accepts(self, bounds: Sequence[float], bucket_counts: Sequence[int]) -> bool:
         """Whether a data point's counts can be added to this histogram.
@@ -66,6 +69,9 @@ class _AggregatedHistogram:
     def add(self, tag_key: TagKey, bucket_counts: Sequence[int], total: float) -> None:
         """Adds a delta data point to the series of its label set.
 
+        If that's a new series and there are max_series already, this drops the one
+        that was added to least recently.
+
         Args:
             tag_key: The labels of the series to add to. A new series starts with
                 all counts at zero.
@@ -73,10 +79,12 @@ class _AggregatedHistogram:
                 accepts() first.
             total: Sum of the observed values to add.
         """
-        series = self.series.get(tag_key)
+        series = self.series.pop(tag_key, None)
         if series is None:
             series = _HistogramSeries(bucket_counts=[0] * (len(self.bounds) + 1))
-            self.series[tag_key] = series
+            if self.max_series is not None and len(self.series) >= self.max_series:
+                del self.series[next(iter(self.series))]
+        self.series[tag_key] = series
         for i, count in enumerate(bucket_counts):
             series.bucket_counts[i] += count
         series.sum += total

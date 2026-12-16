@@ -24,6 +24,7 @@
 #include "ray/core_worker/core_worker_options.h"
 #include "ray/core_worker/grpc_service.h"
 #include "ray/core_worker/metrics.h"
+#include "ray/core_worker/task_resource_usage_metrics.h"
 #include "ray/observability/ray_task_event_recorder.h"
 #include "ray/rpc/event_aggregator_client.h"
 #include "ray/util/clock.h"
@@ -227,6 +228,7 @@ class CoreWorkerProcessImpl {
   std::unique_ptr<ray::stats::Gauge> owned_objects_size_counter_;
   std::unique_ptr<ray::stats::Count> object_recovery_attempts_counter_;
   std::unique_ptr<ray::stats::Count> task_retry_submissions_counter_;
+  std::unique_ptr<TaskResourceUsageMetrics> task_resource_usage_metrics_;
   std::unique_ptr<ray::stats::PercentileMetric> scheduler_placement_time_percentile_ms_;
 };
 }  // namespace core
