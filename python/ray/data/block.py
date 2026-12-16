@@ -1064,13 +1064,10 @@ def _get_group_boundaries_sorted_numpy(columns: list[np.ndarray]) -> np.ndarray:
     for arr in columns:
         prev = arr[:-1]
         curr = arr[1:]
-        if np.issubdtype(arr.dtype, np.inexact):
-            # Treat adjacent NaNs as one group while separating -inf, +inf, and NaN.
-            col_diff = (curr != prev) & ~(np.isnan(curr) & np.isnan(prev))
-        elif np.issubdtype(arr.dtype, np.datetime64) or np.issubdtype(
-            arr.dtype, np.timedelta64
-        ):
-            col_diff = (curr != prev) & ~(np.isnat(curr) & np.isnat(prev))
+        if arr.dtype.kind in "fcmM":
+            # Treat adjacent NaNs/NaTs as one group while separating -inf, +inf, and NaN.
+            is_na = np.isnan(arr)
+            col_diff = (curr != prev) & ~(is_na[:-1] & is_na[1:])
         elif arr.dtype == object:
             import pandas as pd
 

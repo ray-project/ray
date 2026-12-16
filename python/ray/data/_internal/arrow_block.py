@@ -685,12 +685,12 @@ class ArrowBlockAccessor(TableBlockAccessor):
 
             col_diff = pac.not_equal(prev, curr)
             if pyarrow.types.is_floating(target_type):
-                col_diff = pac.and_not(
-                    col_diff, pac.and_(pac.is_nan(prev), pac.is_nan(curr))
-                )
+                is_nan = pac.is_nan(col)
+                col_diff = pac.and_not(col_diff, pac.and_(is_nan[:-1], is_nan[1:]))
             if col.null_count > 0:
+                is_null = pac.is_null(col)
                 col_diff = pac.coalesce(
-                    col_diff, pac.not_equal(pac.is_null(prev), pac.is_null(curr))
+                    col_diff, pac.not_equal(is_null[:-1], is_null[1:])
                 )
 
             any_diff = col_diff if any_diff is None else pac.or_(any_diff, col_diff)

@@ -118,8 +118,9 @@ def test_pandas_group_boundaries_missing_values():
 @pytest.mark.parametrize(
     "column,expected",
     [
-        # fixed-width numeric
+        # fixed-width numeric (ascending and descending)
         (pa.array([1, 1, 2, 2, 3]), [0, 2, 4, 5]),
+        (pa.array([3, 3, 2, 1, 1]), [0, 2, 3, 5]),
         (pa.array([1, 2, 3]), [0, 1, 2, 3]),
         (pa.array([7, 7, 7]), [0, 3]),
         # nulls sort last and form one group
@@ -147,8 +148,10 @@ def test_arrow_group_boundaries_special_types_and_chunks():
     fvals = [-np.inf, -0.0, 0.0, -0.0, 1.0, np.inf, np.nan, np.nan, None, None]
     assert arrow_b(pa.array(fvals, type=pa.float64())) == [0, 1, 4, 5, 6, 8, 10]
     assert arrow_b(pa.array(fvals, type=pa.float32())) == [0, 1, 4, 5, 6, 8, 10]
-    f16 = np.array([-np.inf, -0.0, 0.0, np.inf, np.nan, np.nan], dtype=np.float16)
-    assert arrow_b(pa.array(f16, type=pa.float16())) == [0, 1, 3, 4, 6]
+    f16 = pa.array(
+        [-np.inf, -0.0, 0.0, np.inf, np.nan, np.nan, None, None], type=pa.float16()
+    )
+    assert arrow_b(f16) == [0, 1, 3, 4, 6, 8]
     lstr = pa.array(["a", "a", "b", None, None], type=pa.large_string())
     assert arrow_b(lstr) == [0, 2, 3, 5]
     t0, t1 = datetime.datetime(2024, 1, 1), datetime.datetime(2024, 1, 2)
@@ -198,27 +201,22 @@ def test_arrow_group_boundaries_special_types_and_chunks():
     assert arrow_b(pa.chunked_array(chunks)) == [0, 3, 5, 7, 9]
 
 
-def test_arrow_group_boundaries_multiple_keys():
-    def arrow_multi(cols):
-        acc = ArrowBlockAccessor(pa.table(cols))
-        return list(acc._get_group_boundaries_sorted(list(cols)))
-
-    assert arrow_multi({"k1": [1, 1, 1, 2, 2], "k2": ["a", "a", "b", "a", "a"]}) == [
-        0,
-        2,
-        3,
-        5,
-    ]
-    k1, k2 = [-0.0, 0.0, -0.0, 0.0, 1.0, 1.0], ["a", "a", "b", "b", "a", "a"]
-    assert arrow_multi({"k1": k1, "k2": k2}) == [0, 2, 4, 6]
-    assert arrow_multi({"k1": [1, 1, 2, 2], "k2": [np.nan, np.nan, 1.0, 2.0]}) == [
-        0,
-        2,
-        3,
-        4,
-    ]
-    nulls = pa.array([None, None, None], type=pa.null())
-    assert arrow_multi({"k1": nulls, "k2": pa.array([1, 1, 2])}) == [0, 2, 3]
+@pytest.mark.parametrize(
+    "k1,k2,expected",
+    [
+        ([1, 1, 1, 2, 2], ["a", "a", "b", "a", "a"], [0, 2, 3, 5]),
+        (
+            [-0.0, 0.0, -0.0, 0.0, 1.0, 1.0],
+            ["a", "a", "b", "b", "a", "a"],
+            [0, 2, 4, 6],
+        ),
+        ([1, 1, 2, 2], [np.nan, np.nan, 1.0, 2.0], [0, 2, 3, 4]),
+        (pa.array([None, None, None], type=pa.null()), pa.array([1, 1, 2]), [0, 2, 3]),
+    ],
+)
+def test_arrow_group_boundaries_multiple_keys(k1, k2, expected):
+    acc = ArrowBlockAccessor(pa.table({"k1": k1, "k2": k2}))
+    assert list(acc._get_group_boundaries_sorted(["k1", "k2"])) == expected
 
 
 def test_arrow_group_boundaries_edge_cases():
