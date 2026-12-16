@@ -15,7 +15,8 @@ orbax-checkpoint>=0.12.9
 ml-collections
 
 # TPU profiling & telemetry
-cloud-tpu-diagnostics
+# Exclude 1.1.14, which is yanked on PyPI
+cloud-tpu-diagnostics!=1.1.14
 tensorboard-plugin-profile>=2.24.2
 ml-goodput-measurement>=0.2.3
 tpu-info>=0.14.2

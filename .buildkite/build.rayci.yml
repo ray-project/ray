@@ -150,6 +150,41 @@ steps:
           exit 1
         fi
         pip check
+        # The Ray wheel is installed with --no-deps and pip check skips extras, so
+        # check that the image satisfies every non-CUDA ray[all] extra.
+        python - <<'PYEOF'
+        import importlib.metadata as md
+        from packaging.requirements import Requirement
+
+        # cgraph and adag need cupy-cuda12x, all and all-cpp include them, and
+        # ray[all] leaves out cpp and llm.
+        skipped = {"all", "all-cpp", "cpp", "llm", "cgraph", "adag"}
+        unmet = set()
+
+
+        def check(dist, extra):
+            for req in map(Requirement, md.requires(dist) or []):
+                if req.marker and not req.marker.evaluate({"extra": extra}):
+                    continue
+                try:
+                    installed = md.version(req.name)
+                except md.PackageNotFoundError:
+                    unmet.add(f"{dist}[{extra}] requires {req}: not installed")
+                    continue
+                # Match pip check: accept installed pre-releases even on packaging < 26.
+                if not req.specifier.contains(installed, prereleases=True):
+                    unmet.add(f"{dist}[{extra}] requires {req}: found {installed}")
+                # For example uvicorn[standard], whose extra pulls in uvloop.
+                for sub_extra in req.extras:
+                    check(req.name, sub_extra)
+
+
+        extras = sorted(set(md.metadata("ray").get_all("Provides-Extra")) - skipped)
+        for extra in extras:
+            check("ray", extra)
+        assert not unmet, "\n".join(sorted(unmet))
+        print("ray extras satisfied:", ",".join(extras))
+        PYEOF
         case "{{array.tpu}}" in
           tpu-jax)
             if pip show torch torchvision torch-tpu >/dev/null 2>&1; then
@@ -160,7 +195,6 @@ steps:
         import importlib.metadata as md
         import flax, jax, libtpu, optax, orbax.checkpoint, ray, tpu_info
         from packaging.requirements import Requirement
-        from packaging.version import Version
 
         reqs = [
             r
@@ -172,7 +206,7 @@ steps:
         bad = [
             f"{r} (installed {md.version(r.name)})"
             for r in reqs
-            if not r.specifier.contains(Version(md.version(r.name)), prereleases=True)
+            if not r.specifier.contains(md.version(r.name), prereleases=True)
         ]
         assert not bad, f"jax[tpu] extra mismatch: {bad}"
         print(
@@ -196,22 +230,7 @@ steps:
             LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 python -W "error::UserWarning:torch_tpu" - <<'PYEOF'
         import importlib.metadata as md
         import libtpu, ray, torch, torch_tpu, torchvision, tpu_info
-        from packaging.requirements import Requirement
-        from packaging.version import Version
 
-        reqs = [
-            r
-            for s in (md.requires("torch-tpu") or [])
-            for r in [Requirement(s)]
-            if not r.marker or r.marker.evaluate()
-        ]
-        assert reqs, "torch-tpu requirement metadata missing"
-        bad = [
-            f"{r} (installed {md.version(r.name)})"
-            for r in reqs
-            if not r.specifier.contains(Version(md.version(r.name)), prereleases=True)
-        ]
-        assert not bad, f"torch-tpu requirement mismatch: {bad}"
         print(
             "ray",
             ray.__version__,

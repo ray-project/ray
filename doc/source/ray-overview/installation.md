@@ -309,7 +309,7 @@ The optional `Platform` tag specifies the platform where the image is intended f
 * - -tpu-jax
   - Based on an Ubuntu image with Google Cloud TPU dependencies for JAX, including JAX, `libtpu`, Flax, Optax, and Orbax. Ray publishes TPU images for `nightly` builds. When pairing a CPU head node with TPU worker nodes, use a matching Python version such as `-py312-cpu`.
 * - -tpu-torch
-  - Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch, including PyTorch, `torchvision`, TorchTPU, and `libtpu`. Ray publishes TPU images for `nightly` builds. Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. When pairing a CPU head node with TPU worker nodes, use a matching Python version such as `-py312-cpu`.
+  - Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch, including PyTorch, `torchvision`, TorchTPU, and `libtpu`. Ray publishes TPU images for `nightly` builds. Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. On CPU-only nodes without a TPU, `torch.compile()` requires `backend="aot_eager"` or `g++`, while TPU workers use `backend="tpu"` without a C++ compiler. When pairing a CPU head node with TPU worker nodes, use a matching Python version such as `-py312-cpu`.
 * - -tpu
   - Aliases to `-tpu-jax` tagged images.
 * - -cuXX

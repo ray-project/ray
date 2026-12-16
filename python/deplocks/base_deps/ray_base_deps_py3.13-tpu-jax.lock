@@ -563,9 +563,9 @@ click-repl==0.3.0 \
     # via
     #   -r python/deplocks/ray_img/ray_img_tpu_py313.lock
     #   celery
-cloud-tpu-diagnostics==1.1.14 \
-    --hash=sha256:58142910274f2d45fb02fe3157063c57e75868046e018f67a82df48379dc115c \
-    --hash=sha256:c1bcabe044dcb7a5f351a333e433fb5ff8b238c77a187bb8936d4f80c4a406dc
+cloud-tpu-diagnostics==0.1.5 \
+    --hash=sha256:77d0842c803bc30361d9314399927f1076971b684512ac47d9ca0f1c9848217d \
+    --hash=sha256:a75d32fd1bb6c3a4ab694a0a416fb08f431362302a3b296f881536305d4b85cb
     # via -r docker/base-deps/requirements_tpu_jax.in
 cloudpickle==3.1.1 \
     --hash=sha256:b216fa8ae4019d5482a8ac3c95d8f6346115d8835911fd4aefd1a445e4242c64 \

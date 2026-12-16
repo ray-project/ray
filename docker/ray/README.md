@@ -37,7 +37,7 @@ for:
 | --------------- | ----------- |
 | `-cpu`          | Based off of an Ubuntu image. |
 | `-tpu-jax`      | Based on an Ubuntu image with Google Cloud TPU dependencies for JAX (`jax`, `libtpu`, Flax, Optax, and Orbax). Published for `nightly` builds (`x86_64` only). |
-| `-tpu-torch`    | Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch (`torch`, `torchvision`, TorchTPU, and `libtpu`). Published for `nightly` builds (`x86_64` only). Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. |
+| `-tpu-torch`    | Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch (`torch`, `torchvision`, TorchTPU, and `libtpu`). Published for `nightly` builds (`x86_64` only). Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. On CPU-only nodes without a TPU, `torch.compile()` requires `backend="aot_eager"` or `g++`, while TPU workers use `backend="tpu"` without a C++ compiler. |
 | `-tpu`          | Aliases to `-tpu-jax` tagged images. |
 | `-cuXX`         | Based off of an NVIDIA CUDA image with the specified CUDA version `xx`. They require the NVIDIA Docker Runtime. |
 | `-gpu`          | Aliases to a specific `-cuXX` tagged image. |

@@ -155,8 +155,8 @@ if [[ "${PYTHON_DEPSET}" == *tpu-torch* ]]; then
     sudo apt-get install -y --no-install-recommends libtcmalloc-minimal4
 fi
 
-# We keep g++ on GPU and TPU images
-if [[ ! -d /usr/local/cuda && "${PYTHON_DEPSET}" != *tpu* ]]; then
+# We keep g++ on GPU images, because uninstalling removes CUDA Devel tooling
+if [[ ! -d /usr/local/cuda ]]; then
     sudo apt-get autoremove -y g++
 fi
 
