@@ -163,10 +163,10 @@ class CoreWorkerProcessImpl {
 
  private:
   /// Initialize RayConfig and resolve local task event settings for the worker.
-  void InitializeSystemConfig(CoreWorkerOptions &worker_options);
+  void InitializeSystemConfig();
 
-  /// The various options.
-  const CoreWorkerOptions options_;
+  /// Process options, updated only during construction.
+  CoreWorkerOptions options_;
 
   /// Real-time clock used by the core worker and its subcomponents.
   Clock clock_;

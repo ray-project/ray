@@ -29,6 +29,8 @@ public class JobSubmissionConfigTest {
   @Test
   public void testMalformedConfig() {
     Assert.assertTrue(JobSubmissionConfig.parseMetadata("{").isEmpty());
+    Assert.assertTrue(
+        JobSubmissionConfig.parseMetadata("{\"metadata\":{\"team\":\"data\"}} {}").isEmpty());
     Assert.assertTrue(JobSubmissionConfig.parseMetadata("{\"metadata\":null}").isEmpty());
     Assert.assertTrue(JobSubmissionConfig.parseMetadata("{\"metadata\":[]}").isEmpty());
     Assert.assertEquals(

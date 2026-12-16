@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory;
 final class JobSubmissionConfig {
   private static final Logger LOGGER = LoggerFactory.getLogger(JobSubmissionConfig.class);
   private static final String JOB_CONFIG_ENV = "RAY_JOB_CONFIG_JSON_ENV_VAR";
+  private static final ObjectMapper MAPPER =
+      new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
   private JobSubmissionConfig() {}
 
@@ -27,10 +29,7 @@ final class JobSubmissionConfig {
     }
     JsonNode root;
     try {
-      root =
-          new ObjectMapper()
-              .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-              .readTree(config);
+      root = MAPPER.readTree(config);
     } catch (IOException e) {
       // The JSON and the parser exception may contain credentials from runtime_env.
       LOGGER.warn("Ignoring invalid JSON in {}", JOB_CONFIG_ENV);
