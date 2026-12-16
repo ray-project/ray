@@ -21,6 +21,18 @@ def test_get_current_timezone_info_negative_sub_hour_offset():
         }
 
 
+def test_get_current_timezone_info_missing_offset():
+    fake_tz = MagicMock()
+    fake_tz.utcoffset.return_value = None
+    fake_datetime = MagicMock()
+    fake_datetime.now.return_value.astimezone.return_value.tzinfo = fake_tz
+    with patch.object(timezone_utils, "datetime", fake_datetime):
+        assert timezone_utils.get_current_timezone_info() == {
+            "offset": None,
+            "value": None,
+        }
+
+
 def test_close_logger_file_descriptor():
     logger_format = "%(message)s"
     logger = logging.getLogger("test_job_id")

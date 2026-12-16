@@ -43,6 +43,8 @@ timezones = [
 def get_current_timezone_info():
     current_tz = datetime.now().astimezone().tzinfo
     offset = current_tz.utcoffset(None)
+    if offset is None:
+        return {"offset": None, "value": None}
     total_minutes = round(offset.total_seconds() / 60)
     sign = "-" if total_minutes < 0 else "+"
     hours, minutes = divmod(abs(total_minutes), 60)
