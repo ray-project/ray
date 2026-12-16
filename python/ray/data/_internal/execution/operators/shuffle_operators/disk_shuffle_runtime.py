@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -656,7 +657,7 @@ class ShuffleFileServer:
         # this changes on restart. Reducers compare it to detect a restart.
         self._incarnation = uuid.uuid4().hex
         # Run file name -> its chunk index, read from disk on first use.
-        self._run_indexes: Dict[str, Tuple["np.ndarray", pa.Table]] = {}
+        self._run_indexes: Dict[str, _RunIndex] = {}
 
     def endpoint(self) -> _Endpoint:
         return _Endpoint(self._host, self._port, self._incarnation)
@@ -674,7 +675,7 @@ class ShuffleFileServer:
             if index is None:
                 index = _read_run_index(os.path.join(self.base_dir, name))
                 self._run_indexes[name] = index
-            ranges.append(key_range.chunk_range(*index))
+            ranges.append(key_range.chunk_range(index))
         return ranges
 
 
@@ -1050,17 +1051,108 @@ def _write_run_index(
         f.write(_encode_shard(index, None))
 
 
-def _read_run_index(run_path: str) -> Tuple["np.ndarray", pa.Table]:
-    """Read back ``_write_run_index``: the ``[C, 2]`` ``(offset, length)`` of
-    the run's chunk records in file order, and each chunk's first key."""
+class _RunIndex(NamedTuple):
+    """A sorted run's chunk index, in the form ``_KeyRange.chunk_range``
+    searches: the ``(offset, length)`` of each chunk record in file order,
+    and each chunk's first key, one array per key column.
+
+    A key column is a NumPy array when Arrow converts it to a native dtype,
+    else (strings, for one) the Arrow array itself, since a NumPy array of
+    Python objects takes several times the memory.
+    """
+
+    offsets: "np.ndarray"
+    lengths: "np.ndarray"
+    key_columns: Dict[str, Union["np.ndarray", pa.Array]]
+    has_nulls: Dict[str, bool]
+
+
+def _read_run_index(run_path: str) -> _RunIndex:
+    """Read back ``_write_run_index``."""
+    from ray.data.block import BlockColumnAccessor
+
     with open(run_path + _RUN_INDEX_SUFFIX, "rb") as f:
         index = _read_ipc(f.read(), None)
     num_key_columns = index.num_columns - 2
-    chunk_index = np.stack(
-        [index.column(i).to_numpy() for i in (num_key_columns, num_key_columns + 1)],
-        axis=1,
+    key_columns, has_nulls = {}, {}
+    for name in index.column_names[:num_key_columns]:
+        column = index.column(name)
+        column = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
+        values = BlockColumnAccessor.for_column(column).to_numpy()
+        key_columns[name] = column if values.dtype == object else values
+        has_nulls[name] = column.null_count > 0 or (
+            values.dtype.kind == "f" and bool(np.isnan(values).any())
+        )
+    return _RunIndex(
+        offsets=index.column(num_key_columns).to_numpy(),
+        lengths=index.column(num_key_columns + 1).to_numpy(),
+        key_columns=key_columns,
+        has_nulls=has_nulls,
     )
-    return chunk_index, index.select(list(range(num_key_columns)))
+
+
+def _first_index(start: int, end: int, predicate: Callable[[int], bool]) -> int:
+    """The first index in ``[start, end)`` where ``predicate`` holds, or
+    ``end``; ``predicate`` must hold from that index on."""
+    while start < end:
+        mid = (start + end) // 2
+        if predicate(mid):
+            end = mid
+        else:
+            start = mid + 1
+    return start
+
+
+def _first_keys_before(
+    key_columns: List[Union["np.ndarray", pa.Array]],
+    has_nulls: List[bool],
+    bound: Tuple,
+    descending: List[bool],
+) -> int:
+    """How many of a run's chunk first keys sort before ``bound``.
+
+    The same answer as ``find_insertion_index``, which ``_KeyRange.trim``
+    splits by, but an Arrow key column is read one value per binary search
+    step instead of being converted whole on every call.
+    """
+    import pandas as pd
+
+    from ray.data._internal.util import find_insertion_index
+
+    if all(isinstance(column, np.ndarray) for column in key_columns):
+        return find_insertion_index(key_columns, bound, descending, has_nulls=has_nulls)
+    left, right = 0, len(key_columns[0])
+    for column, has_null, value, desc in zip(key_columns, has_nulls, bound, descending):
+        if left == right:
+            return right
+        if isinstance(column, np.ndarray):
+            # The steps of ``find_insertion_index`` for one column.
+            view = column[left:right]
+            if has_null:
+                view = view[~pd.isna(view)]
+            if value is None:
+                return left + len(view)
+            if desc:
+                first = len(view) - np.searchsorted(view[::-1], value, side="right")
+                last = len(view) - np.searchsorted(view[::-1], value, side="left")
+            else:
+                first = np.searchsorted(view, value, side="left")
+                last = np.searchsorted(view, value, side="right")
+            left, right = left + int(first), left + int(last)
+            continue
+        # Nulls sort last within the keys that tie on the columns before.
+        end = right
+        if has_null:
+            end = _first_index(left, right, lambda i: not column[i].is_valid)
+        if value is None:
+            return end
+        if desc:
+            left = _first_index(left, end, lambda i: column[i].as_py() <= value)
+            right = _first_index(left, end, lambda i: column[i].as_py() < value)
+        else:
+            left = _first_index(left, end, lambda i: column[i].as_py() >= value)
+            right = _first_index(left, end, lambda i: column[i].as_py() > value)
+    return right if descending[0] else left
 
 
 class _RunFile(NamedTuple):
@@ -1127,50 +1219,6 @@ def _run_partition_input(table: _RunTable, partition_id: int) -> _PartitionInput
     )
 
 
-def _run_chunk_ranges(
-    chunk_index: "np.ndarray",
-    chunk_first_keys: pa.Table,
-    boundaries: List[Tuple],
-    sort_key: "SortKey",
-) -> "np.ndarray":
-    """Cut a run's chunk index into one byte range per partition.
-
-    ``chunk_index`` is ``[C, 2]`` ``(offset, length)`` of the run's chunk
-    records in file order and ``chunk_first_keys`` the first key of each.
-    Partition ``p`` may hold rows of the chunks whose first key is below
-    its upper boundary, from the last chunk whose first key is below its
-    lower boundary on (the lower boundary falls inside it), so its range
-    spans those chunks; the first and last of them straddle a boundary and
-    are trimmed by the reducer (``_KeyRange``). A repeated boundary makes
-    an empty partition, which reads nothing.
-    """
-    from ray.data.block import BlockAccessor
-
-    num_partitions = len(boundaries) + 1
-    out = np.zeros((num_partitions, 2), dtype=np.int64)
-    num_chunks = len(chunk_index)
-    if num_chunks == 0:
-        return out
-    if boundaries:
-        pieces = BlockAccessor.for_block(chunk_first_keys)._find_partitions_sorted(
-            boundaries, sort_key
-        )
-        # Number of chunks whose first key precedes each boundary.
-        cuts = np.cumsum([piece.num_rows for piece in pieces[:-1]])
-    else:
-        cuts = np.zeros(0, dtype=np.int64)
-    ends = np.append(cuts, num_chunks)
-    starts = np.concatenate(([0], np.maximum(0, cuts - 1)))
-    for p in range(num_partitions):
-        if 0 < p < num_partitions - 1 and boundaries[p - 1] == boundaries[p]:
-            continue
-        start, end = int(starts[p]), int(ends[p])
-        if start < end:
-            offset = int(chunk_index[start, 0])
-            out[p] = (offset, int(chunk_index[end - 1].sum()) - offset)
-    return out
-
-
 class _KeyRange:
     """Trims decoded chunks of sorted runs to ``[lower, upper)`` (either end
     ``None`` for an open range) with the same key comparison the mapper
@@ -1187,17 +1235,33 @@ class _KeyRange:
         self._lower = lower
         self._upper = upper
 
-    def chunk_range(
-        self, chunk_index: "np.ndarray", chunk_first_keys: pa.Table
-    ) -> Tuple[int, int]:
+    def chunk_range(self, index: _RunIndex) -> Tuple[int, int]:
         """The ``(offset, length)`` of the chunk records of one run that can
-        hold rows of the range, given the run's index (``_read_run_index``)."""
-        boundaries = [b for b in (self._lower, self._upper) if b is not None]
-        ranges = _run_chunk_ranges(
-            chunk_index, chunk_first_keys, boundaries, self._sort_key
-        )
-        offset, length = ranges[1 if self._lower is not None else 0]
-        return int(offset), int(length)
+        hold rows of the range; length 0 when none can.
+
+        Those are the chunks whose first key is below ``upper``, from the last
+        chunk whose first key is below ``lower`` on (``lower`` falls inside
+        it). The first and last of them straddle a bound and are trimmed by
+        the reducer (``trim``). ``lower == upper`` is an empty range.
+        """
+        num_chunks = len(index.offsets)
+        if num_chunks == 0 or (self._lower is not None and self._lower == self._upper):
+            return 0, 0
+        columns = self._sort_key.get_columns()
+        key_columns = [index.key_columns[column] for column in columns]
+        has_nulls = [index.has_nulls[column] for column in columns]
+
+        def chunks_before(bound: Tuple) -> int:
+            return _first_keys_before(
+                key_columns, has_nulls, bound, self._sort_key.get_descending()
+            )
+
+        start = 0 if self._lower is None else max(0, chunks_before(self._lower) - 1)
+        end = num_chunks if self._upper is None else chunks_before(self._upper)
+        if start >= end:
+            return 0, 0
+        offset = int(index.offsets[start])
+        return offset, int(index.offsets[end - 1] + index.lengths[end - 1]) - offset
 
     def trim(self, tables: List[pa.Table]) -> List[pa.Table]:
         """Drop the rows outside the range from one run's consecutive chunks."""
