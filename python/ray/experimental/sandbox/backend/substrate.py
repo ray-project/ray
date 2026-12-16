@@ -327,7 +327,8 @@ def _init_process_state() -> None:
     _used_handles = _BoundedDict(
         name="used-up substrate:// handles (they could be restored again)"
     )
-    # The GetServerInfo features of each client's server, asked once.
+    # Cached (monotonic_ts, features) from GetServerInfo per client,
+    # refreshed after _SERVER_FEATURES_TTL_S.
     _server_features = weakref.WeakKeyDictionary()
     # Locks of the substrate:// handles of this process, while in use.
     _handle_locks = weakref.WeakValueDictionary()
@@ -1017,8 +1018,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         empty policy avoids per-sandbox Postgres writes at scale. ``_features()``
         refreshes ``GetServerInfo`` every ``_SERVER_FEATURES_TTL_S`` seconds so
         enabling ``-default-egress-policy-file`` on a live server is picked up
-        automatically (restart workers or call ``shutdown()`` first if a zero-
-        window rollout is required). If the server advertises
+        automatically (for a zero fail-open rollout, pause sandbox creates
+        until all ``ate-env-api`` replicas advertise ``default_egress_policy``,
+        then restart workers or call ``shutdown()``). If the server advertises
         ``default_egress_policy`` and the SDK can't send an ``EgressPolicy``,
         creation is refused.
         """
@@ -1046,7 +1048,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         return {}
 
     def _require_fork(self) -> None:
-        """Check, once per client, that the SDK and the server can fork."""
+        """Check via TTL-cached server features that SDK and server can fork."""
         client = self.client
         need = (
             "(ForkEnvironment), which copy restores and "

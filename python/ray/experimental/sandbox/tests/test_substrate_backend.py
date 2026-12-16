@@ -1421,7 +1421,7 @@ def test_create_denies_egress_when_the_server_can_be_told(fake, monkeypatch):
     rt.create(image=IMAGE)
     rt.create(image=IMAGE)
     assert [o["egress"] for o in fake.ops("create")] == [None, None]
-    assert len(fake.ops("server_info")) == 1  # asked once per client
+    assert len(fake.ops("server_info")) == 1  # cached within _SERVER_FEATURES_TTL_S
     # A server with default_egress_policy: explicit deny-all is sent.
     sb.shutdown()
     monkeypatch.setenv("SUBSTRATE_FAKE_FEATURES", "egress_policy,default_egress_policy")
