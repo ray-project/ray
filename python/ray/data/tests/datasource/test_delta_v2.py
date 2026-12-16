@@ -138,6 +138,17 @@ def test_filters_match_v1(partitioned_table, predicate):
     _assert_matches_v1(partitioned_table, lambda ds: ds.filter(expr=predicate))
 
 
+def test_checkpoint_respects_source_columns(partitioned_table, tmp_path):
+    from ray.data._internal.logical.operators import ReadFiles
+    from ray.data._internal.planner.checkpoint.plan_read_files_op import _restore_read
+
+    read = _read(partitioned_table, columns=["num", "value"])._logical_plan.dag
+    assert isinstance(read, ReadFiles)
+    config = CheckpointConfig(id_column="id", checkpoint_path=str(tmp_path / "ckpt"))
+    with pytest.raises(InvalidCheckpointingConfig, match="ID column 'id'"):
+        _restore_read(read.apply_projection({"num": "num"}), config)
+
+
 def test_columns_match_v1(partitioned_table):
     _assert_matches_v1(partitioned_table, columns=["num", "id"])
 

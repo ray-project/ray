@@ -516,6 +516,7 @@ def _read_datasource_v2(
     block_udf: Optional[Callable[[Any], Any]] = None,
     block_udf_modified_columns: Optional[Set[str]] = None,
     sample_all_files_for_schema: bool = False,
+    source_columns: Optional[List[str]] = None,
     # Advanced Ray remote parameters
     label_selector: Optional[Dict[str, str]] = None,
     fallback_strategy: Optional[List[Dict[str, Any]]] = None,
@@ -563,6 +564,9 @@ def _read_datasource_v2(
     )
     from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
         PartitionHints,
+    )
+    from ray.data._internal.datasource_v2.interfaces.pushdown import (
+        SupportsColumnPruning,
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
@@ -769,12 +773,18 @@ def _read_datasource_v2(
 
     compute_strategy = get_compute_strategy_for_read_api(compute, concurrency)
 
+    # A source may already restrict its scanner (Delta), or express the
+    # selection as a Project above the read (Parquet). Preserve both forms.
+    selection = tuple(source_columns) if source_columns is not None else None
+    if isinstance(scanner, SupportsColumnPruning) and selection is None:
+        selection = scanner.pruned_column_names()
     read_op = ReadFiles(
         datasource_name=datasource.name,
         scanner=scanner,
         schema=schema,
         parallelism=parallelism,
         planned_num_rows=planning_num_rows,
+        source_columns=selection,
         ray_remote_args=ray_remote_args,
         compute=compute_strategy,
         block_udf=block_udf,
@@ -2090,6 +2100,7 @@ def read_parquet(
             block_udf=_block_udf,
             block_udf_modified_columns=block_udf_modified_columns,
             sample_all_files_for_schema=merge_schema,
+            source_columns=select_columns_after_read,
         )
         if select_columns_after_read is not None:
             ds = ds.select_columns(select_columns_after_read)

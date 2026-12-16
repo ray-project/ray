@@ -59,10 +59,12 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.planner.checkpoint import (
     plan_list_files_op_with_done_read_units,
-    plan_read_files_op_with_checkpoint_filter,
     plan_read_files_op_with_done_rows,
     plan_read_op_with_checkpoint_filter,
     plan_write_op_with_checkpoint_writer,
+)
+from ray.data._internal.planner.checkpoint.plan_read_files_op import (
+    prepare_checkpoint_reads,
 )
 from ray.data._internal.planner.plan_all_to_all_op import (
     LEGACY_HASH_SHUFFLE_PATH,
@@ -357,6 +359,8 @@ class Planner:
         self, logical_plan: LogicalPlan
     ) -> Tuple[PhysicalPlan, List["ExecutionCallback"]]:
         """Convert logical to physical operators recursively in post-order."""
+        self._supports_checkpointing = False
+        self._plan_fns_for_checkpointing = {}
         checkpoint_config = logical_plan.context.checkpoint_config
 
         callbacks = [cls() for cls in logical_plan.context.execution_callback_classes]
@@ -399,11 +403,13 @@ class Planner:
                     checkpoint_callback.load_checkpoint
                 )
             else:
-                # Dynamically set the plan functions for checkpointing because they
-                # need to a reference to the checkpoint ref.
+                logical_plan, plan_files = prepare_checkpoint_reads(
+                    logical_plan, data_file_dir, data_file_fs
+                )
                 self._plan_fns_for_checkpointing = self._get_plan_fns_for_checkpointing(
                     data_file_dir, data_file_fs
                 )
+                self._plan_fns_for_checkpointing[ReadFiles] = plan_files
 
         elif checkpoint_config is not None:
             assert not self._check_supports_checkpointing(logical_plan)
@@ -614,11 +620,6 @@ class Planner:
         plan_fns = {
             Read: partial(
                 plan_read_op_with_checkpoint_filter, data_file_dir, data_file_filesystem
-            ),
-            ReadFiles: partial(
-                plan_read_files_op_with_checkpoint_filter,
-                data_file_dir,
-                data_file_filesystem,
             ),
             Write: plan_write_op_with_checkpoint_writer,
         }
