@@ -28,7 +28,9 @@ Images are `tagged` with the format
 The optional `Python version` tag specifies the Python version in the image.
 All Python versions that Ray publishes images for are available, e.g. `py311`,
 `py312`, and `py313`. If unspecified, non-TPU tags point to `Python 3.11` and
-TPU tags point to `Python 3.12`.
+TPU tags point to `Python 3.12`. When pairing a CPU head node with TPU worker
+nodes, match Python versions (for example, `-py312-cpu` with `-py312-tpu-jax`),
+or use the same TPU image on both.
 
 The optional `Platform` tag specifies the platform where the image is intended
 for:
@@ -37,7 +39,7 @@ for:
 | --------------- | ----------- |
 | `-cpu`          | Based off of an Ubuntu image. |
 | `-tpu-jax`      | Based on an Ubuntu image with Google Cloud TPU dependencies for JAX (`jax`, `libtpu`, Flax, Optax, and Orbax). Published for `nightly` builds (`x86_64` only). |
-| `-tpu-torch`    | Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch (`torch`, `torchvision`, TorchTPU, and `libtpu`). Published for `nightly` builds (`x86_64` only). Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. On CPU-only nodes without a TPU, `torch.compile()` requires `backend="aot_eager"` or `g++`, while TPU workers use `backend="tpu"` without a C++ compiler. |
+| `-tpu-torch`    | Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch (`torch`, `torchvision`, TorchTPU, and `libtpu`). Published for `nightly` builds (`x86_64` only). Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU workers to enable tcmalloc. |
 | `-tpu`          | Aliases to `-tpu-jax` tagged images. |
 | `-cuXX`         | Based off of an NVIDIA CUDA image with the specified CUDA version `xx`. They require the NVIDIA Docker Runtime. |
 | `-gpu`          | Aliases to a specific `-cuXX` tagged image. |
