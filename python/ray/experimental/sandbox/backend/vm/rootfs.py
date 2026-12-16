@@ -14,7 +14,9 @@ disk as block devices instead.
 Files in a layout's layers that only a user namespace can remove, such as an
 overlay's mounted in one, go under ``virtiofs.LAYERS_DIR`` in the bundle,
 which a bundle's removal clears through one (``overlayfs.remove_layers``),
-even from a process that didn't make the layout.
+even from a process that didn't make the layout. A layout's helper holds the
+lock on the pid file next to its socket (``virtiofs.SOCKET``) while it runs,
+which such a process waits on too (``wait_for_helper``).
 """
 
 import fcntl
@@ -179,25 +181,7 @@ class VirtioFsRootfs(RootfsLayout):
         bundle can't take, and its namespace keeps the overlay mounted, which
         a new mount of the same layers can't share.
         """
-        try:
-            fd = os.open(f"{self.socket}.pid", os.O_RDONLY)
-        except FileNotFoundError:
-            return
-        deadline = time.monotonic() + timeout
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise SandboxError(
-                            f"The VM's virtiofsd didn't exit within {timeout:g} "
-                            "seconds."
-                        ) from None
-                    time.sleep(0.01)
-        finally:
-            os.close(fd)
+        wait_for_helper(self.root_dir, timeout)
 
     def guest_storages(self) -> List[GuestStorage]:
         # As Kata's runtime mounts its kataShared share.
@@ -264,6 +248,39 @@ class VirtioFsRootfs(RootfsLayout):
     def remove(self) -> None:
         """Remove the layers, once nothing has the overlay mounted."""
         overlayfs.remove_layers(self.layers)
+
+
+def wait_for_helper(root_dir: str, timeout: float = 10.0) -> None:
+    """Wait until the helper of a bundle's stopped VM is gone, by the lock it
+    holds on its pid file while it runs. It needs no layout, so a process
+    that didn't make the bundle's, such as one reclaiming a dead owner's
+    bundle, can wait too.
+
+    Args:
+        root_dir: The sandbox's bundle directory.
+        timeout: Seconds to wait.
+
+    Raises:
+        SandboxError: If it's still there after ``timeout`` seconds.
+    """
+    try:
+        fd = os.open(os.path.join(root_dir, f"{virtiofs.SOCKET}.pid"), os.O_RDONLY)
+    except FileNotFoundError:
+        return
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SandboxError(
+                        f"The VM's virtiofsd didn't exit within {timeout:g} " "seconds."
+                    ) from None
+                time.sleep(0.01)
+    finally:
+        os.close(fd)
 
 
 def _maps_only_root(overlay: overlayfs.RootfsOverlay) -> bool:

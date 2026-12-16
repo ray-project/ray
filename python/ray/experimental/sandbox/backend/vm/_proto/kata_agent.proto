@@ -257,6 +257,10 @@ message SetGuestDateTimeRequest {
   int64 Usec = 2;
 }
 
+message ReseedRandomDevRequest {
+  bytes data = 2;
+}
+
 message GetOOMEventRequest {}
 
 message OOMEvent {

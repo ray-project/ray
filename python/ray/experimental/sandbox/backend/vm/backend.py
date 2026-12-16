@@ -51,8 +51,10 @@ Refused when the config is built: network="host", which a VM can't share;
 whatever else the backend's ``supported_features`` leaves out.
 """
 
+import concurrent.futures
 import copy
 import fcntl
+import functools
 import glob
 import json
 import logging
@@ -65,8 +67,20 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import IO, Any, ClassVar, Dict, List, Optional, Set, Tuple, Type, Union
+from dataclasses import dataclass, field
+from typing import (
+    IO,
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+    Union,
+)
 
 from ray.experimental.sandbox._internal import overlayfs
 from ray.experimental.sandbox._internal.cgroup import (
@@ -129,7 +143,11 @@ from ray.experimental.sandbox.backend.vm.assets import (
 from ray.experimental.sandbox.backend.vm.kata_agent import (
     KataAgentClient,
 )
-from ray.experimental.sandbox.backend.vm.rootfs import RootfsLayout, VirtioFsRootfs
+from ray.experimental.sandbox.backend.vm.rootfs import (
+    RootfsLayout,
+    VirtioFsRootfs,
+    wait_for_helper,
+)
 from ray.experimental.sandbox.backend.vm.ttrpc import (
     TtrpcConnectionError,
     TtrpcError,
@@ -253,6 +271,10 @@ _THAW_RETRY_SECONDS = 0.1
 _THAW_RETRY_MAX_SECONDS = 5.0
 # How long an export waits for the guest to write its cached writes out.
 _SYNC_SECONDS = 60.0
+# How many bytes from the host's generator reseed a restored guest's.
+_RESEED_BYTES = 512
+# How long a reclaim pass waits for a dead owner's VM helper to exit.
+_RECLAIM_HELPER_SECONDS = 5.0
 # How long a checkpoint waits, after a save that outlasted its request ends,
 # for the hypervisor to show the snapshot written (Vmm.snapshots_written).
 _SNAPSHOT_EVENT_SECONDS = 2.0
@@ -443,6 +465,33 @@ class _RestoreFrom:
         return os.path.join(self.path, "fs", _CHECKPOINT_FILES)
 
 
+@dataclass
+class _NewSandbox:
+    """A sandbox being created or restored, with what it has so far.
+
+    ``_provision`` makes it with the sandbox's bundle, owner file and cgroup,
+    its start step (``_boot_new_vm`` or ``_restore_new_vm``) fills in the
+    rest, and ``_provision`` then registers it, or stops and deletes whatever
+    of it there is if the start fails.
+    """
+
+    config: SandboxConfig
+    assets: VmAssets
+    sandbox_id: str
+    root_dir: str
+    owner_file: Optional[IO[str]] = None
+    cgroup: Optional[SandboxCgroup] = None
+    cpus: List[int] = field(default_factory=list)
+    image_dir: Optional[str] = None
+    cwd: str = "/"
+    spec: Dict[str, Any] = field(default_factory=dict)
+    rootfs: Optional[RootfsLayout] = None
+    egress_allowlist: Optional[List[str]] = None
+    serial: Optional[_SerialLog] = None
+    proc: Optional[subprocess.Popen] = None
+    agent: Optional[GuestAgent] = None
+
+
 class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
     """Runs each sandbox as a microVM with a kernel of its own, under the
     hypervisor that ``vmm`` drives.
@@ -518,151 +567,102 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             config = copy.copy(config)
             config.backend = self.name
             type(self).validate_config(config)
-        return self._provision(config)
+        assets = self._check_host_requirements(config)
+        sandbox_id = self._provision(config, assets, self._boot_new_vm)
+        self._check_dns_reachable(config, sandbox_id)
+        return sandbox_id
 
-    def _provision(
-        self, config: SandboxConfig, restore: Optional["_RestoreFrom"] = None
-    ) -> str:
-        """Make a new sandbox's bundle, owner file and cgroup, then boot its
-        VM, or restore it from ``restore``'s checkpoint.
+    def _check_host_requirements(self, config: SandboxConfig) -> VmAssets:
+        """Fail early when the node lacks what the sandbox needs: the
+        binaries network="public" runs, the hypervisor and its guest assets,
+        and KVM.
 
-        Shared by create and restore, so a restored sandbox is owned, limited
-        and reclaimed the same way as a created one.
+        Args:
+            config: The sandbox's configuration.
+
+        Returns:
+            The node's assets.
         """
-        action = "create" if restore is None else "restore"
         _check_public_network_host(config, network.HOST_BINARIES, ("iproute2",))
         assets = self.node_assets()
         check_kvm(self.name)
-        if restore is not None and restore.vm.get("assets") != (
-            self.vmm.fingerprint(assets)
-        ):
-            raise SandboxError(
-                f"Checkpoint at '{restore.path}' was taken with another "
-                f"{self.vmm.name}, guest kernel or guest image than this node "
-                "has now, and its saved state depends on them."
-            )
+        return assets
+
+    def _provision(
+        self,
+        config: SandboxConfig,
+        assets: VmAssets,
+        start: Callable[[_NewSandbox], None],
+        action: str = "create",
+    ) -> str:
+        """Make a new sandbox's bundle, owner file and cgroup, start its VM
+        in them with ``start``, and register it.
+
+        Shared by create and restore, as in the gVisor backend, so that a
+        restored sandbox is owned, limited and reclaimed the same way as a
+        created one. If the start fails, this stops and deletes whatever it
+        made of the sandbox.
+
+        Args:
+            config: The sandbox's configuration.
+            assets: The node's assets, from ``_check_host_requirements``.
+            start: Boots the VM (``_boot_new_vm``) or restores it
+                (``_restore_new_vm``), filling in the ``_NewSandbox``.
+            action: What the caller does, for error messages.
+
+        Returns:
+            The new sandbox's ID.
+        """
         cgroups = self._cgroup_manager_for(config)
         self._maybe_reclaim_unowned_bundles()
 
         sandbox_id = f"ray-sandbox-{uuid.uuid4().hex[:12]}"
         root_dir = os.path.join(_VM_DIR, sandbox_id)
+        new = _NewSandbox(config, assets, sandbox_id, root_dir)
         memory_bytes = parse_memory_bytes(config.memory) or 0
-        owner_file: Optional[IO[str]] = None
-        cgroup: Optional[SandboxCgroup] = None
-        proc: Optional[subprocess.Popen] = None
-        agent: Optional[GuestAgent] = None
-        serial: Optional[_SerialLog] = None
-        rootfs: Optional[RootfsLayout] = None
         try:
             os.makedirs(_VM_DIR, mode=0o755, exist_ok=True)
             os.makedirs(root_dir, mode=0o700)
-            cpus: List[int] = []
             if cgroups is not None:
                 with open(_CPUS_LOCK_FILE, "a", encoding="utf-8") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    cpus = cgroups.choose_cpus(config.cpu, _cpus_in_use())
-                    owner_file = _own_bundle(config, root_dir, cpus)
-                cgroup = cgroups.allocate(
+                    new.cpus = cgroups.choose_cpus(config.cpu, _cpus_in_use())
+                    new.owner_file = _own_bundle(config, root_dir, new.cpus)
+                new.cgroup = cgroups.allocate(
                     sandbox_id,
                     config.cpu,
                     memory_bytes + self.vmm.memory_overhead_bytes
                     if memory_bytes
                     else 0,
-                    cpus,
+                    new.cpus,
                 )
             else:
-                owner_file = _own_bundle(config, root_dir, cpus)
-
-            # The instance id pins the image in the cache while this sandbox
-            # lives: its EROFS image is the root filesystem's lower layer.
-            image_dir = self._image_manager.pull_image(
-                config.image,
-                timeout_seconds=config.timeout_seconds,
-                instance_id=sandbox_id,
-            )
-            if restore is not None:
-                _check_image_fingerprint(config, image_dir, restore.manifest)
-            cwd = config.workdir or self._image_manager.get_workdir(config.image) or "/"
-            spec = self._container_spec(config, root_dir, cwd)
-            rootfs = self.rootfs_class(
-                root_dir, os.path.join(image_dir, ROOTFS_IMAGE), spec
-            )
-            if restore is not None:
-                rootfs.restore_upper(restore.saved_upper)
-                # As a gVisor restore does, keep /etc/hosts, which the sandbox
-                # can write. resolv.conf, which it can't, comes from the
-                # restored config, whose dns may differ.
-                saved_hosts = os.path.join(restore.saved_files, "hosts")
-                if os.path.isfile(saved_hosts):
-                    shutil.copy2(saved_hosts, os.path.join(rootfs.files_dir, "hosts"))
-            egress_allowlist = None
-            if config.network == "public":
-                egress_allowlist = list(
-                    config.cidr_allowlist
-                    if config.cidr_allowlist is not None
-                    else DEFAULT_PUBLIC_ALLOWLIST
-                )
-                # Loaded by the launch script inside the sandbox's network
-                # namespace, before the VM starts.
-                _write_egress_ruleset(
-                    root_dir, egress_allowlist, config.dns, network.TAP
-                )
-
-            serial = _SerialLog(root_dir)
-            staged = (
-                self._stage_snapshot(restore, root_dir, assets, rootfs)
-                if restore is not None
-                else None
-            )
-            # From the launch, so unpacking a big checkpoint's files and
-            # memory beforehand doesn't eat into the VM's time to come up.
-            deadline = time.monotonic() + config.timeout_seconds
-            proc, api = self._launch(
-                assets,
-                config,
-                root_dir,
-                cgroup,
-                cpus,
-                rootfs,
-                restore=staged,
-            )
-            _record_vmm(owner_file, proc.pid)
-            if restore is None:
-                agent = self._boot_workload(
-                    config, sandbox_id, root_dir, proc, api, spec, rootfs, deadline
-                )
-            else:
-                agent = self._connect_restored(config, root_dir, proc, api, deadline)
-                _drop_staged_snapshot(staged)
-                if restore.vm.get("frozen") or restore.vm.get("paused"):
-                    # Its container was frozen when it was saved, by a pause
-                    # or a command's kill; the copy runs, as a gVisor sandbox
-                    # restored from a paused one does.
-                    agent.resume_container(_CONTAINER_ID)
-            if cgroup is not None:
-                cgroup.verify(proc.pid)
+                new.owner_file = _own_bundle(config, root_dir, new.cpus)
+            start(new)
+            if new.cgroup is not None:
+                new.cgroup.verify(new.proc.pid)
             # The namespaces set_egress_allowlist must find behind netns.pid,
             # read while the holder is known to run the sandbox's network.
             netns_ids = (
                 _holder_namespace_ids(root_dir) if config.network == "public" else None
             )
         except BaseException as err:
-            if agent is not None:
-                agent.close()
-            if proc is not None:
-                _stop_vmm(proc, self.vmm.control(VmPaths(root_dir)))
+            if new.agent is not None:
+                new.agent.close()
+            if new.proc is not None:
+                _stop_vmm(new.proc, self.vmm.control(VmPaths(root_dir)))
                 # As a delete does, so nothing writes in the bundle while
                 # it's removed.
-                _ignore_errors(rootfs.wait_helper_exit)
-            if serial is not None:
-                serial.close()
-            if _release_cgroup(sandbox_id, cgroup):
+                _ignore_errors(new.rootfs.wait_helper_exit)
+            if new.serial is not None:
+                new.serial.close()
+            if _release_cgroup(sandbox_id, new.cgroup):
                 # As the gVisor backend does: a pull that failed may have
                 # pinned the image already.
                 self._image_manager.release_image(config.image, sandbox_id)
                 _remove_bundle(root_dir)
-            if owner_file is not None:
-                owner_file.close()
+            if new.owner_file is not None:
+                new.owner_file.close()
             if isinstance(err, SandboxError) or not isinstance(err, Exception):
                 raise
             raise SandboxCreationError(
@@ -671,31 +671,108 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
 
         self._sandbox_metadata[sandbox_id] = {
             "root_dir": root_dir,
-            "cwd": cwd,
+            "cwd": new.cwd,
             "config": config,
-            "spec": spec,
-            "proc": proc,
-            "agent": agent,
-            "cgroup": cgroup,
-            "owner_file": owner_file,
-            "serial": serial,
-            "rootfs": rootfs,
+            "spec": new.spec,
+            "proc": new.proc,
+            "agent": new.agent,
+            "cgroup": new.cgroup,
+            "owner_file": new.owner_file,
+            "serial": new.serial,
+            "rootfs": new.rootfs,
             "status": SandboxStatus.RUNNING,
-            "image_dir": image_dir,
+            "image_dir": new.image_dir,
             # What a restore in place launches the VM with again.
             "assets": assets,
-            "cpus": cpus,
+            "cpus": new.cpus,
             # As for a gVisor sandbox (see PublicNetworkMixin). The holder
             # always makes the namespace's user namespace too.
-            "egress_allowlist": egress_allowlist,
+            "egress_allowlist": new.egress_allowlist,
             "egress_lock": threading.Lock(),
             "egress_device": network.TAP,
             "netns_ids": netns_ids,
             "enter_userns": netns_ids is None
             or netns_ids[0] != _namespace_ids(os.getpid())[0],
         }
-        self._check_dns_reachable(config, sandbox_id)
         return sandbox_id
+
+    def _boot_new_vm(self, new: _NewSandbox) -> None:
+        """Boot a created sandbox's VM and start its workload's containers."""
+        self._pull_image(new)
+        self._prepare_bundle(new)
+        api, deadline = self._launch_vm(new)
+        new.agent = self._boot_workload(
+            new.config,
+            new.sandbox_id,
+            new.root_dir,
+            new.proc,
+            api,
+            new.spec,
+            new.rootfs,
+            deadline,
+        )
+
+    def _pull_image(self, new: _NewSandbox) -> str:
+        """Pull a new sandbox's image, pinned in the cache by the sandbox's
+        ID while it lives: its EROFS image is the root filesystem's lower
+        layer."""
+        new.image_dir = self._image_manager.pull_image(
+            new.config.image,
+            timeout_seconds=new.config.timeout_seconds,
+            instance_id=new.sandbox_id,
+        )
+        return new.image_dir
+
+    def _prepare_bundle(self, new: _NewSandbox) -> None:
+        """Lay out a new sandbox's bundle for its VM, on its pulled image:
+        the container's spec, its root filesystem, and for network="public",
+        the egress ruleset."""
+        config = new.config
+        new.cwd = config.workdir or self._image_manager.get_workdir(config.image) or "/"
+        new.spec = self._container_spec(config, new.root_dir, new.cwd)
+        new.rootfs = self.rootfs_class(
+            new.root_dir, os.path.join(new.image_dir, ROOTFS_IMAGE), new.spec
+        )
+        if config.network == "public":
+            new.egress_allowlist = list(
+                config.cidr_allowlist
+                if config.cidr_allowlist is not None
+                else DEFAULT_PUBLIC_ALLOWLIST
+            )
+            # Loaded by the launch script inside the sandbox's network
+            # namespace, before the VM starts.
+            _write_egress_ruleset(
+                new.root_dir, new.egress_allowlist, config.dns, network.TAP
+            )
+
+    def _launch_vm(
+        self, new: _NewSandbox, staged: Optional[str] = None
+    ) -> Tuple[VmmControl, float]:
+        """Start a new sandbox's VM, booted, or restored from the snapshot
+        staged at ``staged``, with its serial log.
+
+        Args:
+            new: The sandbox, with its bundle laid out.
+            staged: A snapshot staged by ``_stage_snapshot``, or None to boot.
+
+        Returns:
+            The VM's control channel, and the ``time.monotonic()`` deadline
+            for it to come up: from the launch, so unpacking a big
+            checkpoint's files and memory beforehand doesn't eat into it.
+        """
+        new.serial = _SerialLog(new.root_dir)
+        deadline = time.monotonic() + new.config.timeout_seconds
+        new.proc, api = self._launch(
+            new.assets,
+            new.config,
+            new.root_dir,
+            new.cgroup,
+            new.cpus,
+            new.rootfs,
+            restore=staged,
+        )
+        _record_vmm(new.owner_file, new.proc.pid)
+        return api, deadline
 
     def _cgroup_manager_for(
         self, config: SandboxConfig
@@ -956,11 +1033,23 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         api: VmmControl,
         deadline: float,
     ) -> GuestAgent:
-        """Reconnect to a restored guest's agent, and set its wall clock,
-        which stopped when the VM was saved."""
+        """Reconnect to a restored guest's agent, set its wall clock, which
+        stopped when the VM was saved, and reseed its kernel's random number
+        generator.
+
+        Every copy restored from one snapshot starts with the generator state
+        saved in it, and the guest kernel, which has no VM generation ID
+        driver, reseeds on its own only on a timer, up to a minute later.
+        Until then the copies would draw the same random numbers. The guest
+        runs from its restore until the reseed, so what it draws in that
+        moment can still repeat; what processes seeded from the kernel before
+        the save, such as a language runtime's generator, is theirs to
+        reseed, as for a gVisor sandbox.
+        """
         agent = self._connect_agent(config, root_dir, proc, api, deadline)
         try:
             agent.set_time(time.time())
+            agent.reseed_random(os.urandom(_RESEED_BYTES))
         except (TtrpcError, TtrpcConnectionError) as err:
             agent.close()
             raise SandboxCreationError(
@@ -1097,6 +1186,10 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 self.get_termination_reason(sandbox_id) or f"{err}"
             ) from err
         except TimeoutError as err:
+            # The agent may still start it after this gives up: kill whatever
+            # of it runs, so nothing is left that no one reads or waits for.
+            self._kill_command(meta, exec_id)
+            self._reap(agent, exec_id)
             raise SandboxExecError(
                 f"{self.name} exec failed: the sandbox VM's agent didn't "
                 f"start the command ({err})"
@@ -1813,16 +1906,19 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             resumed = False
             try:
                 with stage:
-                    self._snapshot_vm(
-                        sandbox_id, meta["root_dir"], api, stage, timeout_seconds
-                    )
                     rootfs: RootfsLayout = meta["rootfs"]
-                    # With no timeout, as a gVisor checkpoint copies its
-                    # bundle's filesystems.
-                    with open(
-                        os.path.join(stage.fs_dir, _CHECKPOINT_UPPER), "wb"
-                    ) as out:
-                        rootfs.export_upper(out, None, sparse=True)
+                    # The upper layer is tarred while the hypervisor writes the
+                    # snapshot, as both only read what the paused VM left. A
+                    # failed snapshot still waits for the tar, which writes in
+                    # the stage, before the stage is removed or the VM runs.
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="vm-checkpoint-upper"
+                    ) as pool:
+                        upper = pool.submit(_export_checkpoint_upper, rootfs, stage)
+                        self._snapshot_vm(
+                            sandbox_id, meta["root_dir"], api, stage, timeout_seconds
+                        )
+                        upper.result()
                     shutil.copytree(
                         rootfs.files_dir,
                         os.path.join(stage.fs_dir, _CHECKPOINT_FILES),
@@ -2213,8 +2309,47 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 "uncompressed checkpoint, as on gVisor. Restore it with "
                 "background=False, or checkpoint with compression='none'."
             )
-        sandbox_id = self._provision(config, _RestoreFrom(checkpoint_path, manifest))
+        checkpoint = _RestoreFrom(checkpoint_path, manifest)
+        assets = self._check_host_requirements(config)
+        if checkpoint.vm.get("assets") != self.vmm.fingerprint(assets):
+            raise SandboxError(
+                f"Checkpoint at '{checkpoint_path}' was taken with another "
+                f"{self.vmm.name}, guest kernel or guest image than this node "
+                "has now, and its saved state depends on them."
+            )
+        sandbox_id = self._provision(
+            config,
+            assets,
+            functools.partial(self._restore_new_vm, checkpoint),
+            action="restore",
+        )
+        self._check_dns_reachable(config, sandbox_id)
         return sandbox_id
+
+    def _restore_new_vm(self, checkpoint: _RestoreFrom, new: _NewSandbox) -> None:
+        """Restore a restored sandbox's VM from ``checkpoint``, in its new
+        bundle, with the files and memory it was saved with."""
+        image_dir = self._pull_image(new)
+        _check_image_fingerprint(new.config, image_dir, checkpoint.manifest)
+        self._prepare_bundle(new)
+        new.rootfs.restore_upper(checkpoint.saved_upper)
+        # As a gVisor restore does, keep /etc/hosts, which the sandbox can
+        # write. resolv.conf, which it can't, comes from the restored config,
+        # whose dns may differ.
+        saved_hosts = os.path.join(checkpoint.saved_files, "hosts")
+        if os.path.isfile(saved_hosts):
+            shutil.copy2(saved_hosts, os.path.join(new.rootfs.files_dir, "hosts"))
+        staged = self._stage_snapshot(checkpoint, new.root_dir, new.assets, new.rootfs)
+        api, deadline = self._launch_vm(new, staged)
+        new.agent = self._connect_restored(
+            new.config, new.root_dir, new.proc, api, deadline
+        )
+        _drop_staged_snapshot(staged)
+        if checkpoint.vm.get("frozen") or checkpoint.vm.get("paused"):
+            # Its container was frozen when it was saved, by a pause or a
+            # command's kill; the copy runs, as a gVisor sandbox restored from
+            # a paused one does.
+            new.agent.resume_container(_CONTAINER_ID)
 
     # --- Reclaim ----------------------------------------------------------
 
@@ -2272,11 +2407,19 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+            # Its virtiofsd, and the overlay mounted in its namespaces, end a
+            # moment after the launch process: wait for that, as a delete
+            # does, so nothing writes in the bundle while it's removed. One
+            # still there leaves the bundle to a later pass.
+            try:
+                wait_for_helper(root_dir, _RECLAIM_HELPER_SECONDS)
+            except SandboxError as err:
+                logger.warning("Not reclaiming sandbox %s yet: %s", sandbox_id, err)
+                return False
             SandboxCgroupManager().remove(sandbox_id)
             if isinstance(owner.get("image"), str):
                 self._image_manager.release_image(owner["image"], sandbox_id)
-            _remove_bundle(root_dir)
-        return True
+            return _remove_bundle(root_dir)
 
 
 def _default_vcpus() -> int:
@@ -2333,17 +2476,33 @@ def _vm_failure(root_dir: str, what: str) -> str:
     return f"{what}. VM log:\n{logs}" if logs else what
 
 
-def _remove_bundle(root_dir: str) -> None:
+def _export_checkpoint_upper(rootfs: RootfsLayout, stage: StagedCheckpoint) -> None:
+    """Tar a paused sandbox's upper layer into its checkpoint's stage, with
+    no timeout, as a gVisor checkpoint copies its bundle's filesystems."""
+    with open(os.path.join(stage.fs_dir, _CHECKPOINT_UPPER), "wb") as out:
+        rootfs.export_upper(out, None, sparse=True)
+
+
+def _remove_bundle(root_dir: str) -> bool:
     """Delete a stopped sandbox's bundle: the overlay's layers first, whose
-    files are owned by the overlay's ids, and the owner file last. A removal
-    that's cut short, say with the process that runs it, leaves the owner
-    file, so a later reclaim pass finds the bundle and finishes, as for a
-    gVisor bundle."""
+    files are owned by the overlay's ids, and the owner file last, once
+    nothing else is left. A removal that's cut short, say with the process
+    that runs it, or that leaves files behind, keeps the owner file, so a
+    later reclaim pass finds the bundle and finishes, as for a gVisor bundle.
+    Without the owner file, a pass would take what's left for a bundle still
+    being created, and leave it for good.
+
+    Args:
+        root_dir: The sandbox's bundle directory.
+
+    Returns:
+        Whether the bundle is gone.
+    """
     overlayfs.remove_layers(os.path.join(root_dir, virtiofs.LAYERS_DIR))
     try:
         entries = list(os.scandir(root_dir))
     except FileNotFoundError:
-        return
+        return True
     for entry in entries:
         if entry.name == _OWNER_FILE:
             continue
@@ -2354,7 +2513,20 @@ def _remove_bundle(root_dir: str) -> None:
                 os.unlink(entry.path)
             except OSError:
                 pass
+    try:
+        left = sorted(name for name in os.listdir(root_dir) if name != _OWNER_FILE)
+    except FileNotFoundError:
+        return True
+    if left:
+        logger.warning(
+            "Couldn't remove all of sandbox bundle %s, which a later reclaim "
+            "pass retries; left: %s",
+            root_dir,
+            ", ".join(left),
+        )
+        return False
     shutil.rmtree(root_dir, ignore_errors=True)
+    return not os.path.lexists(root_dir)
 
 
 def _check_image_fingerprint(

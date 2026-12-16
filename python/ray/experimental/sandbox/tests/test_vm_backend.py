@@ -150,6 +150,9 @@ class _FakeAgent(GuestAgent):
     def set_time(self, seconds):
         self.calls.append(("set_time",))
 
+    def reseed_random(self, data):
+        self.calls.append(("reseed_random", data))
+
     def configure_network(self, network):
         self.calls.append(("configure_network",))
 
@@ -356,9 +359,14 @@ def test_a_checkpoint_restores_through_the_hypervisors_driver(backend, tmp_path)
         assert vmm.calls[-2:] == ["restore", "ping"]
         assert _FakeRootfs.restored == [b"the sandbox's writes"]
         agent = _FakeAgent.connected_agents[-1]
-        # Its clock is set, and the copy of a paused sandbox runs.
+        # Its clock is set, its random number generator reseeded from the
+        # host before anything in it runs, and the copy of a paused sandbox
+        # runs.
         assert ("set_time",) in agent.calls
-        assert ("resume", "sandbox") in agent.calls
+        seeds = [call[1] for call in agent.calls if call[0] == "reseed_random"]
+        assert len(seeds) == 1 and len(seeds[0]) >= 32
+        reseeded = agent.calls.index(("reseed_random", seeds[0]))
+        assert reseeded < agent.calls.index(("resume", "sandbox"))
         assert backend.get_status(restored) == SandboxStatus.RUNNING
         assert backend.exec_command(restored, ["true"]).exit_code == 0
     finally:

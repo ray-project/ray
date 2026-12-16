@@ -1,4 +1,4 @@
-"""``GuestAgent`` for kata-agent, the init of Kata Containers' guest initrd.
+"""``GuestAgent`` for kata-agent, the init of Kata Containers' guest image.
 
 kata-agent serves ttRPC on vsock port 1024. It builds containers inside the
 guest from OCI specs (protobuf ``Spec`` messages, converted here from the
@@ -265,6 +265,11 @@ class KataAgentClient(GuestAgent):
             ),
             timeout=10,
         )
+
+    def reseed_random(self, data: bytes) -> None:
+        # The agent writes the bytes to /dev/random, credits them, and
+        # reseeds the kernel's generator (RNDRESEEDCRNG).
+        self._call("ReseedRandomDev", pb.ReseedRandomDevRequest(data=data), timeout=10)
 
     def configure_network(self, network: GuestNetwork) -> None:
         # The agent finds the link by its MAC, sets its address, MTU and name,

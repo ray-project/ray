@@ -98,6 +98,35 @@ def test_leave_running_keeps_the_source(checkpoint_backend, tmp_path):
         runtime.delete(sid)
 
 
+def test_restored_copies_draw_different_random_numbers(checkpoint_backend, tmp_path):
+    """Two sandboxes restored from one checkpoint draw different random numbers
+    from the kernel, not the ones a guest kernel saved with its memory hands
+    out in both until it next reseeds."""
+    runtime = SandboxRuntime(backend=checkpoint_backend)
+    sid = _create(runtime, checkpoint_backend)
+    # A guest kernel reseeds on a timer, every half its uptime early on: saved
+    # 10 s after boot, the copies draw seconds before the next reseed.
+    runtime.exec(
+        sid, "while [ $(cut -d. -f1 /proc/uptime) -lt 10 ]; do sleep 0.1; done"
+    )
+    path = runtime.checkpoint(
+        sid, checkpoint_path=str(tmp_path / "ckpt"), leave_running=False
+    )
+    # 64 reads on one CPU, each a step of that CPU's generator: copies of one
+    # saved generator share most of their draws, whatever step each starts at.
+    draw = "taskset 1 dd if=/dev/urandom bs=8 count=64 2>/dev/null | od -An -v -tx8"
+    restored, draws = [], []
+    try:
+        for _ in range(2):
+            restored.append(runtime.restore(path, timeout_seconds=120))
+            draws.append(set(runtime.exec(restored[-1], draw).stdout.split()))
+    finally:
+        for copy in restored:
+            runtime.delete(copy)
+    assert len(draws[0]) == len(draws[1]) == 64
+    assert not draws[0] & draws[1]
+
+
 def test_checkpointing_a_paused_sandbox_keeps_it_paused(checkpoint_backend, tmp_path):
     """A sandbox paused when it's checkpointed stays paused, and the copy
     restored from it runs."""

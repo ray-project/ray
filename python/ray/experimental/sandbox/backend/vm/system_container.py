@@ -134,8 +134,8 @@ def kill_process(exec_id: str) -> Dict[str, Any]:
 
 
 def sync_process() -> Dict[str, Any]:
-    """The OCI process that writes the writes the guest caches for the
-    sandbox's root filesystem out to the share.
+    """The OCI process that flushes the writes the guest caches for the
+    sandbox's root filesystem to the share.
 
     Only that filesystem, through the root of the sandbox container's init:
     a plain sync reaches every filesystem of the share, and virtiofsd syncs

@@ -1,10 +1,11 @@
-"""The interface a Cloud Hypervisor sandbox's backend drives its guest through.
+"""The interface a VM sandbox's backend drives its guest through.
 
 Everything that happens inside the VM -- the container, its commands and their
 streams -- goes through a ``GuestAgent``. The first implementation is
-``KataAgentClient``, for the kata-agent that Kata Containers' initrd runs as
-init. Another agent, such as one Ray builds for itself, replaces it by
-implementing this interface; the backend's host side doesn't change.
+``KataAgentClient``, for kata-agent, which Kata Containers' guest image (or
+initrd) runs as init. Another agent, such as one Ray builds for itself,
+replaces it by implementing this interface; the backend's host side doesn't
+change.
 
 Containers and processes are described in OCI runtime-spec form (the dicts
 ``ImageManager`` writes to config.json), which is what every container agent
@@ -120,6 +121,17 @@ class GuestAgent(ABC):
     @abstractmethod
     def set_time(self, seconds: float) -> None:
         """Set the guest's wall clock, as seconds since the epoch."""
+
+    @abstractmethod
+    def reseed_random(self, data: bytes) -> None:
+        """Mix ``data``, random bytes from the host, into the guest kernel's
+        random number generator, and reseed it from them at once.
+
+        A VM restored from a snapshot starts with the generator state saved in
+        it, the same in every copy, and the guest reseeds on its own only
+        later: without this, copies of one snapshot would draw the same
+        numbers until then.
+        """
 
     @abstractmethod
     def configure_network(self, network: GuestNetwork) -> None:

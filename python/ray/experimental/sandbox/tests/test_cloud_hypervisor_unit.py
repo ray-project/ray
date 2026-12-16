@@ -1,5 +1,7 @@
 """Unit tests for the Cloud Hypervisor backend that need no KVM or VM."""
 
+import fcntl
+import functools
 import json
 import os
 import pathlib
@@ -1432,6 +1434,74 @@ def _checkpointable(tmp_path, monkeypatch, api):
     return backend, sid, gone
 
 
+def test_checkpoint_tars_the_upper_layer_while_the_snapshot_is_written(
+    tmp_path, monkeypatch
+):
+    """Both only read what the paused VM left, so its pause lasts the longer
+    of the two rather than their sum. The VM runs on once both are done."""
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    tarring = threading.Event()
+    events = []
+
+    def export_upper(out, timeout, sparse=False):
+        tarring.set()
+        time.sleep(0.2)
+        out.write(b"upper")
+        events.append("tarred")
+
+    backend._sandbox_metadata[sid]["rootfs"].export_upper = export_upper
+    snapshot, resume = api.snapshot, api.resume
+
+    def snapshot_during_the_tar(directory, timeout=30.0):
+        events.append(("tar started first", tarring.wait(5)))
+        snapshot(directory, timeout)
+
+    def resume_after_both(timeout=10.0):
+        events.append("resumed")
+        resume(timeout)
+
+    api.snapshot, api.resume = snapshot_during_the_tar, resume_after_both
+    path = str(tmp_path / "ckpt")
+    backend.checkpoint_sandbox(sid, checkpoint_path=path)
+    assert events == [("tar started first", True), "tarred", "resumed"]
+    with open(os.path.join(path, "fs", "upper.tar"), "rb") as f:
+        assert f.read() == b"upper"
+
+
+@pytest.mark.parametrize("fails", ["tar", "snapshot"])
+def test_a_failed_tar_or_snapshot_makes_no_checkpoint(tmp_path, monkeypatch, fails):
+    """Either one failing fails the checkpoint, leaves no checkpoint behind,
+    and the VM runs on, only once the other is done too."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    monkeypatch.setattr(vmb, "_SNAPSHOT_EVENT_SECONDS", 0.05)
+    api = _FakeAPI(save_fails=fails == "snapshot")
+    if fails == "snapshot":
+        api.snapshot_error = TimeoutError("timed out")
+        api.done = threading.Event()
+        api.done.set()
+    backend, sid, gone = _checkpointable(tmp_path, monkeypatch, api)
+    events = []
+
+    def export_upper(out, timeout, sparse=False):
+        time.sleep(0.2)
+        events.append("tar ended")
+        if fails == "tar":
+            raise SandboxError("tar failed")
+
+    backend._sandbox_metadata[sid]["rootfs"].export_upper = export_upper
+    resume = api.resume
+    api.resume = lambda timeout=10.0: (events.append("resumed"), resume(timeout))
+    path = tmp_path / "ckpt"
+    with pytest.raises(SandboxError):
+        backend.checkpoint_sandbox(sid, checkpoint_path=str(path), timeout_seconds=1)
+    assert not path.exists()
+    assert events == ["tar ended", "resumed"]
+    assert not gone
+
+
 def test_checkpoint_timeout_waits_for_the_save_to_finish(tmp_path, monkeypatch):
     """A snapshot call that times out leaves the save going: it gets as long
     again, and a save done by then makes the checkpoint, as on gVisor."""
@@ -1684,6 +1754,61 @@ def test_reclaim_deletes_the_owner_file_last(vm_bundles, monkeypatch):
     assert backend._reclaim_unowned_bundles() == [root.name]
     assert not root.exists()
     assert ("busybox:latest", root.name) in images.released
+
+
+def test_reclaim_keeps_the_owner_file_until_the_rest_is_gone(vm_bundles, monkeypatch):
+    """Files a removal can't delete keep the owner file, so a later pass
+    retries the bundle, rather than taking what's left for a bundle still
+    being created and leaving it for good."""
+    backend = CloudHypervisorSandboxBackend(image_manager=_RecordingImageManager())
+    root = vm_bundles / "ray-sandbox-00000000000f"
+    _bundle(vm_bundles, root.name, "busybox:latest").close()
+    stuck = root / "stuck"
+    stuck.mkdir()
+    (stuck / "file").write_text("a file the overlay's ids own")
+    rmtree = shutil.rmtree
+
+    def keeps_stuck(path, *args, **kwargs):
+        if os.path.abspath(path) != str(stuck):
+            rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", keeps_stuck)
+    assert backend._reclaim_unowned_bundles() == []
+    assert sorted(os.listdir(root)) == [".owner", "stuck"]
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    assert backend._reclaim_unowned_bundles() == [root.name]
+    assert not root.exists()
+
+
+def test_reclaim_waits_for_a_dead_owners_helper(vm_bundles, monkeypatch):
+    """A dead owner's virtiofsd outlives its launch process for a moment, and
+    writes in the bundle while it does. A pass waits for it, by the lock it
+    holds on its pid file, and leaves the bundle whole to a later pass if it
+    doesn't exit in time."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb, virtiofs
+
+    monkeypatch.setattr(vmb, "_RECLAIM_HELPER_SECONDS", 0.2)
+    backend = CloudHypervisorSandboxBackend(image_manager=_RecordingImageManager())
+    root = vm_bundles / "ray-sandbox-000000000010"
+    _bundle(vm_bundles, root.name, "busybox:latest").close()
+    helper = open(root / f"{virtiofs.SOCKET}.pid", "w")
+    fcntl.flock(helper, fcntl.LOCK_EX)
+    try:
+        assert backend._reclaim_unowned_bundles() == []
+        assert sorted(os.listdir(root)) == [
+            ".owner",
+            "share",
+            "virtiofs.sock.pid",
+            "vmm.log",
+        ]
+        # It exits during the next pass's wait.
+        monkeypatch.setattr(vmb, "_RECLAIM_HELPER_SECONDS", 10.0)
+        threading.Timer(0.2, helper.close).start()
+        assert backend._reclaim_unowned_bundles() == [root.name]
+        assert not root.exists()
+    finally:
+        helper.close()
 
 
 @pytest.mark.parametrize("failure", ["pull", "owner file", "vm"])
@@ -2013,6 +2138,26 @@ def test_an_exec_too_big_for_the_agent_is_an_exec_error():
     backend, sid, meta = _running(_Agent())
     with pytest.raises(SandboxExecError, match="over ttRPC's limit"):
         backend._run(sid, meta, {"args": ["true"], "env": []})
+
+
+def test_a_command_whose_start_timed_out_is_killed():
+    """The agent may start a command after the call to start it timed out:
+    it's killed then, by its marker and through the agent, so nothing of it
+    runs on unread."""
+    from ray.experimental.sandbox.exceptions import SandboxExecError
+
+    class _Agent(_FakeAgent):
+        def exec_process(self, container_id, exec_id, process):
+            super().exec_process(container_id, exec_id, process)
+            if container_id == "sandbox":
+                raise TimeoutError("ttRPC call ExecProcess timed out")
+
+    agent = _Agent()
+    backend, sid, meta = _running(agent)
+    with pytest.raises(SandboxExecError, match="didn't start the command"):
+        backend._run(sid, meta, {"args": ["sleep"], "env": []})
+    assert ("exec", "ray-system", "/usr/bin/bash") in agent.calls
+    assert ("signal", "sandbox") in agent.calls
 
 
 def test_a_pause_during_a_kill_outlasts_the_kill():
@@ -2483,7 +2628,12 @@ def test_a_checkpoint_during_a_kill_is_restored_thawed(tmp_path, monkeypatch):
     vmm = types.SimpleNamespace(pid=0, poll=lambda: None)
     monkeypatch.setattr(backend, "_launch", lambda *a, **k: (vmm, api))
     monkeypatch.setattr(backend, "_connect_restored", lambda *a: copy)
-    restored = backend._provision(meta["config"], vmb._RestoreFrom(path, manifest))
+    restored = backend._provision(
+        meta["config"],
+        None,
+        functools.partial(backend._restore_new_vm, vmb._RestoreFrom(path, manifest)),
+        action="restore",
+    )
     backend._sandbox_metadata[restored]["owner_file"].close()
     assert copy.calls == [("resume", "sandbox")]
     # Its guest runs, so its staged copy is gone, and the checkpoint stays
@@ -2523,8 +2673,10 @@ def test_a_config_built_for_another_backend_is_checked_and_relabeled(monkeypatch
     name this backend, which restores them."""
     backend = CloudHypervisorSandboxBackend(image_manager=_RecordingImageManager())
     provisioned = []
+    monkeypatch.setattr(backend, "_check_host_requirements", lambda config: None)
+    monkeypatch.setattr(backend, "_check_dns_reachable", lambda *a: None)
     monkeypatch.setattr(
-        backend, "_provision", lambda config: provisioned.append(config)
+        backend, "_provision", lambda config, *a, **k: provisioned.append(config)
     )
     config = SandboxConfig(image="busybox:latest")
     backend.create_sandbox(config)
