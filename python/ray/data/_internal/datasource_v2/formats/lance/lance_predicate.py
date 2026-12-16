@@ -16,7 +16,7 @@ from ray.data.expressions import (
 )
 
 # Bound SQL generation and planning work, including across repeated pushes.
-MAX_SQL_BYTES = 4096
+MAX_GENERATED_SQL_BYTES = 4096
 _MAX_IN_VALUES = 64
 
 _COMPARISONS = {
@@ -31,7 +31,7 @@ _COMPARISONS = {
 
 def _literal(value: Any, dtype: pa.DataType) -> Optional[str]:
     if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
-        if type(value) is not str or len(value) > MAX_SQL_BYTES:
+        if type(value) is not str or len(value) > MAX_GENERATED_SQL_BYTES:
             return None
         if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", value):
             return None
@@ -52,6 +52,14 @@ def _literal(value: Any, dtype: pa.DataType) -> Optional[str]:
     if value == -(1 << 63) or not -bound <= value < bound:
         return None
     return str(value)
+
+
+def _in_literal_type(value: Any) -> type:
+    # Arrow accepts Python and NumPy signed integers together. Mixed signed
+    # and unsigned NumPy types can fail when Ray builds the value set.
+    if isinstance(value, np.integer) and value.dtype.kind == "i":
+        return int
+    return type(value)
 
 
 def _field(expr: Expr, schema: pa.Schema) -> Optional[pa.Field]:
@@ -97,8 +105,9 @@ def translate_lance_predicate(expr: Expr, schema: pa.Schema) -> Optional[str]:
         if not isinstance(value, list) or not 0 < len(value) <= _MAX_IN_VALUES:
             return None
         items = []
+        first_type = _in_literal_type(value[0])
         for item in value:
-            if type(item) is not type(value[0]):
+            if _in_literal_type(item) is not first_type:
                 return None
             sql = _literal(item, field.type)
             if sql is None:

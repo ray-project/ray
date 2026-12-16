@@ -19,7 +19,7 @@ from ray.data._internal.datasource_v2.formats.lance.lance_file_indexer import (
     estimate_row_width,
 )
 from ray.data._internal.datasource_v2.formats.lance.lance_predicate import (
-    MAX_SQL_BYTES,
+    MAX_GENERATED_SQL_BYTES,
     translate_lance_predicate,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
@@ -162,7 +162,7 @@ class LanceScanner(
     filter: Optional[str] = field(repr=False)
     batch_size: Optional[int]
     predicate: Optional[Expr] = field(default=None, repr=False)
-    _sql_bytes: int = field(default=0, repr=False)
+    _generated_sql_bytes: int = field(default=0, repr=False)
 
     def read_schema(self) -> pa.Schema:
         if self.columns is None:
@@ -174,7 +174,7 @@ class LanceScanner(
 
     def push_filters(self, predicate: Expr) -> Tuple["LanceScanner", Optional[Expr]]:
         accepted, residual, clauses = [], [], []
-        used = self._sql_bytes
+        used = self._generated_sql_bytes
         for expr in _flatten_and_split_predicate_chain(predicate, Operation.AND):
             clause = translate_lance_predicate(expr, self.schema)
             if clause is None:
@@ -187,7 +187,7 @@ class LanceScanner(
                 size += len(" AND ")
             elif self.filter is not None:
                 size += len("() AND ")
-            if used + size > MAX_SQL_BYTES:
+            if used + size > MAX_GENERATED_SQL_BYTES:
                 residual.append(expr)
                 continue
             used += size
@@ -202,7 +202,10 @@ class LanceScanner(
         )
         return (
             replace(
-                self, predicate=pushed, filter=" AND ".join(clauses), _sql_bytes=used
+                self,
+                predicate=pushed,
+                filter=" AND ".join(clauses),
+                _generated_sql_bytes=used,
             ),
             _combine_predicate_chain(residual, Operation.AND),
         )

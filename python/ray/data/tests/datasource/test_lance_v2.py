@@ -735,6 +735,18 @@ def labels(tmp_path):
         pytest.param(
             col("flag").is_in([True]), "`flag` IN (TRUE)", [0, 3], id="bool-in"
         ),
+        pytest.param(
+            col("id").is_in([1, np.int64(4)]),
+            "`id` IN (1, 4)",
+            [1, 4],
+            id="python-and-numpy",
+        ),
+        pytest.param(
+            col("id").is_in([np.int32(1), np.int64(4)]),
+            "`id` IN (1, 4)",
+            [1, 4],
+            id="signed-widths",
+        ),
         pytest.param(col("Order").is_null(), "`Order` IS NULL", [2], id="null"),
         pytest.param(
             col("x").is_not_null(), "`x` IS NOT NULL", [0, 1, 3, 4, 5], id="nan"
@@ -799,6 +811,20 @@ def test_scalar_filter_residual(ray_start_regular_shared, datasource_v2, labels)
     assert sorted(row["id"] for row in either.take_all()) == [0, 1, 5]
 
 
+def test_user_sql_excluded_from_generated_budget(labels):
+    native = "id = 0 OR `Order` = '" + "猫" * 1500 + "'"
+    source = LanceDatasourceV2(labels.uri, filter=native)
+    scanner = source.create_scanner(labels.schema)
+    once, residual = scanner.push_filters(col("id") >= 0)
+    assert residual is None
+    twice, residual = once.push_filters(col("id") < 2)
+    assert residual is None
+    assert twice.filter == f"(({native}) AND (`id` >= 0)) AND (`id` < 2)"
+    reader = twice.prune_columns(["id"]).create_reader()
+    actual = pa.concat_tables(reader.read(next(_list(source))))
+    assert actual["id"].to_pylist() == [0]
+
+
 def test_sql_budget_and_scanner_identity(labels):
     source = LanceDatasourceV2(labels.uri)
     initial = source.create_scanner(labels.schema)
@@ -831,6 +857,11 @@ def test_sql_budget_and_scanner_identity(labels):
 @pytest.mark.parametrize(
     "expr",
     [
+        pytest.param(col("id").is_in([np.int64(1), np.uint64(2)]), id="mixed-signs"),
+        pytest.param(col("id").is_in([True, 1]), id="bool-and-int"),
+        pytest.param(
+            col("id").is_in([np.timedelta64(1, "ns"), 1]), id="timedelta-and-int"
+        ),
         pytest.param(col("Order").is_in([]), id="empty"),
         pytest.param(col("Order").is_in(["cat", None]), id="null-in-set"),
         pytest.param(col("Order").is_in(["foo", 1]), id="mixed"),
