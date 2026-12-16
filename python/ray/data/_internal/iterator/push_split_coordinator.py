@@ -671,6 +671,9 @@ class PushSplitCoordinator:
         flow = self._flows[split_idx]
         # Deliveries carry a sequence number; the receiver reorders them.
         seq = 0
+        # The rows sent to this split. ``flow.rows_pushed`` is not this count:
+        # it holds the rows charged to the flow window.
+        rows_dispatched = 0
         # Checks whether the consumer is alive while this thread is parked.
         liveness_probe: Optional[ray.ObjectRef] = None
         try:
@@ -732,6 +735,7 @@ class PushSplitCoordinator:
                     # Record before sending, so a fast consumer's report can
                     # never make consumed exceed pushed.
                     flow.record_push(num_rows, size_bytes, entry.ref)
+                    rows_dispatched += entry.metadata.num_rows or 0
                     # entry.ref is a top-level arg, so Ray resolves it and
                     # the consumer receives the Block by value — no
                     # ObjectRef crosses the wire. The return ref resolves
@@ -768,7 +772,7 @@ class PushSplitCoordinator:
             if not stop.is_set():
                 logger.debug(
                     f"Split {split_idx} epoch {epoch_id} finished, dispatched "
-                    f"{flow.rows_pushed} rows; sending EOF."
+                    f"{rows_dispatched} rows; sending EOF."
                 )
                 # EOF is sequenced too, so it cannot overtake blocks that
                 # are still fetching their args.
@@ -780,7 +784,7 @@ class PushSplitCoordinator:
             if not stop.is_set():
                 logger.warning(
                     f"Split {split_idx} epoch {epoch_id} pusher failed after "
-                    f"{flow.rows_pushed} rows: {e}"
+                    f"{rows_dispatched} rows: {e}"
                 )
                 try:
                     error = _ExecutorError(e)

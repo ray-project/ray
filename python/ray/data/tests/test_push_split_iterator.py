@@ -348,6 +348,17 @@ def test_push_split_materialize(ray_start_regular_shared):
     assert [r["rows"] for r in results] == [500, 500]
 
 
+def test_push_split_materialize_empty_splits(ray_start_regular_shared):
+    ds = ray.data.range(100).filter(lambda row: False)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    consumers = _make_consumers(iterators)
+
+    ray.get([c.start_materialize.remote() for c in consumers])
+    results = _wait_for_epoch_results(consumers)
+    assert [r["rows"] for r in results] == [0, 0]
+    assert ray.get([c.num_receivers.remote() for c in consumers]) == [0, 0]
+
+
 def test_push_split_materialize_mixed_with_iter_batches(ray_start_regular_shared):
     # One split materializes while the other iterates batches in the same
     # epoch, as a train worker and a validation step may do.
@@ -386,20 +397,13 @@ def test_push_split_materialize_error_propagation(ray_start_regular_shared):
 
 
 def test_push_split_stats_match_pull_split(ray_start_regular_shared):
-    """The push split reports the iterator stats that the pull split
-    reports: prefetched bytes and the coordinator overhead time."""
-    num_rows, num_blocks = 2000, 40
-    ds = ray.data.range(num_rows, override_num_blocks=num_blocks)
+    """The push split reports the coordinator overhead time, like the pull
+    split, and no prefetched bytes after an epoch.
+    ``test_receiver_tracks_queued_bytes`` covers the prefetched bytes count."""
+    ds = ray.data.range(1000, override_num_blocks=20)
     iterators = streaming_split_push_based(ds, 2, equal=True)
     consumers = _make_consumers(iterators)
-
-    # A slow consumer lets the prefetch window fill the local queue.
-    ray.get([c.start_epoch.remote(delay_s=0.2) for c in consumers])
-    wait_for_condition(
-        lambda: all(ray.get([c.prefetched_bytes.remote() for c in consumers])),
-        timeout=120,
-    )
-    _wait_for_epoch_results(consumers)
+    _run_epochs(consumers)
 
     # Nothing is prefetched once the epoch ends.
     assert ray.get([c.prefetched_bytes.remote() for c in consumers]) == [0, 0]
