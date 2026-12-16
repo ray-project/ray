@@ -1462,15 +1462,18 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
     it->second.num_successful_executions_++;
     is_canceled = it->second.is_canceled_;
 
+    worker::TaskStatusEvent::TaskStateUpdate state_update;
     if (is_application_error) {
-      SetTaskStatus(
-          it->second,
-          rpc::TaskStatus::FAILED,
-          worker::TaskStatusEvent::TaskStateUpdate(gcs::GetRayErrorInfo(
-              rpc::ErrorType::TASK_EXECUTION_EXCEPTION, reply.task_execution_error())));
-    } else {
-      SetTaskStatus(it->second, rpc::TaskStatus::FINISHED);
+      state_update.error_info = gcs::GetRayErrorInfo(
+          rpc::ErrorType::TASK_EXECUTION_EXCEPTION, reply.task_execution_error());
     }
+    if (reply.has_resource_usage()) {
+      state_update.resource_usage = reply.resource_usage();
+    }
+    SetTaskStatus(
+        it->second,
+        is_application_error ? rpc::TaskStatus::FAILED : rpc::TaskStatus::FINISHED,
+        std::move(state_update));
     num_pending_tasks_--;
 
     // A finished task can only be re-executed if it has some number of

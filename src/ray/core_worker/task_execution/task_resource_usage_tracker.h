@@ -39,7 +39,10 @@ struct ProcessUsage {
   /// Minor page faults of the same child processes. Every process has some, so a
   /// change means that a child ran, even one too short to register CPU time.
   int64_t exited_children_page_faults = 0;
-  /// Whether there are children whose CPU time isn't in exited_children_cpu.
+  /// Bytes read from and written to disk, by this process and the same child processes.
+  int64_t disk_read_bytes = 0;
+  int64_t disk_write_bytes = 0;
+  /// Whether there are children whose usage isn't in the fields above.
   bool has_unaccounted_children = false;
   /// Resident memory that isn't shared, so without the object store.
   int64_t memory_bytes = 0;
@@ -53,7 +56,7 @@ struct ProcessUsage {
 std::optional<ProcessUsage> ReadProcessUsage();
 
 /**
-  Measures the CPU and memory that a normal task uses.
+  Measures the CPU, memory and disk that a normal task uses.
 
   Usage is only available for the whole worker process. That's the task's usage because
   a worker runs one normal task at a time. Anything that can't be attributed to the task

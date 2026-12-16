@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "Measure the CPU cores and memory that Ray tasks use, and use the results to set num_cpus and memory. Covers how to turn on the metrics, how to read them, and what they leave out."
+    description: "Measure the CPU cores, memory, and disk that Ray tasks use, and use the results to set num_cpus and memory. Covers how to turn on the metrics, how to read them, and what they leave out."
 ---
 
 (task-resource-usage)=
@@ -48,6 +48,18 @@ For example, the following query returns the 95th percentile of peak memory for 
 histogram_quantile(0.95, sum by (Name, le) (ray_task_memory_peak_bytes_bucket))
 ```
 
+## Look at a single task
+
+To see what one task used, get its details from the state API or open its page in the Ray dashboard:
+
+```bash
+ray list tasks --filter "name=<task-name>" --detail
+```
+
+The `resource_usage` field shows what that attempt used, including the bytes that it read from and wrote to disk. Reads that the operating system served from memory don't count as disk reads, and the field doesn't include network traffic.
+
+Unlike the metrics, the field also covers a canceled task and a last attempt that failed with an exception. It's empty for an attempt that Ray retried or killed. Ray keeps the details of a limited number of tasks, so use the metrics for jobs with many tasks.
+
 ## Read the numbers correctly
 
 Keep the following in mind:
@@ -63,8 +75,8 @@ Keep the following in mind:
 Ray reports nothing when it can't measure a task correctly:
 
 - A task that's shorter than 100 ms has no values, because Ray needs a sample from while the task ran. If most runs of a task are shorter, the metrics describe only its longest runs, such as the first run in each worker, which might also import modules.
-- A task that fails or that you cancel has no values, because it might have stopped early.
-- A task that starts child processes and waits for them has only an average CPU value, because Ray doesn't measure the memory of child processes.
+- The metrics leave out a task that fails or that you cancel, because it might have stopped early.
+- A task that starts child processes and waits for them has no memory or busiest-second values, because Ray doesn't sample child processes.
 - A task that starts or ends while child processes are running has no values.
 - If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has values, because Ray can't tell whether child processes are running.
 

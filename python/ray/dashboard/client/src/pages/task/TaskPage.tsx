@@ -88,6 +88,7 @@ const TaskPageContents = ({
     node_id,
     placement_group_id,
     required_resources,
+    resource_usage,
     state,
     type,
     worker_id,
@@ -201,6 +202,21 @@ const TaskPageContents = ({
                 }
               ),
           },
+          ...(resource_usage
+            ? [
+                {
+                  label: "Resources used",
+                  content: (
+                    <Box display="inline-block">
+                      <CodeDialogButtonWithPreview
+                        title="Resources used"
+                        code={JSON.stringify(resource_usage, undefined, 2)}
+                      />
+                    </Box>
+                  ),
+                },
+              ]
+            : []),
           {
             label: "Label Selector",
             content: (

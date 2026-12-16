@@ -44,6 +44,7 @@ export type Task = {
   profiling_data: ProfilingData;
   error_type: string | null;
   error_message: string | null;
+  resource_usage: { [key: string]: number } | null;
   task_log_info: { [key: string]: string | null | number };
   call_site: string | null;
   label_selector: { [key: string]: string } | null;

@@ -57,6 +57,8 @@ class TaskResourceUsageTrackerTest : public ::testing::Test {
       /*cpu=*/absl::Seconds(50),
       /*exited_children_cpu=*/absl::Seconds(7),
       /*exited_children_page_faults=*/1234,
+      /*disk_read_bytes=*/10'000,
+      /*disk_write_bytes=*/20'000,
       /*has_unaccounted_children=*/false,
       /*memory_bytes=*/100,
   };
@@ -67,6 +69,8 @@ TEST_F(TaskResourceUsageTrackerTest, ReportsCpuAndMemory) {
   tracker_.StartTask();
   RunFor(absl::Milliseconds(100), /*cores=*/2, /*memory_bytes=*/500);
   RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/300);
+  usage_->disk_read_bytes += 512;
+  usage_->disk_write_bytes += 1024;
   const auto usage = tracker_.FinishTask();
   ASSERT_TRUE(usage.has_value());
   EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1.5);
@@ -74,6 +78,8 @@ TEST_F(TaskResourceUsageTrackerTest, ReportsCpuAndMemory) {
   EXPECT_DOUBLE_EQ(usage->peak_cpu_cores(), 1.5);
   EXPECT_EQ(usage->start_memory_bytes(), 100);
   EXPECT_EQ(usage->peak_memory_bytes(), 500);
+  EXPECT_EQ(usage->disk_read_bytes(), 512);
+  EXPECT_EQ(usage->disk_write_bytes(), 1024);
 }
 
 TEST_F(TaskResourceUsageTrackerTest, PeakCpuIsTheBusiestSecond) {

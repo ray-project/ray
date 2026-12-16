@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import pytest
@@ -21,6 +21,7 @@ from ray._private.telemetry.metric_cardinality import (
     TASK_RESOURCE_USAGE_METRICS,
     MetricCardinality,
 )
+from ray.util.state import list_tasks
 
 MB = 1024 * 1024
 
@@ -279,6 +280,56 @@ ray.get([in_short_job.remote() for _ in range(8)])
         lambda: _samples("count")["task_cpu_cores_avg"].get("in_short_job") == 8,
         timeout=30,
     )
+
+
+def _task_usage(name: str, num_tasks: int = 1) -> List[Optional[dict]]:
+    """Return the usage of each task called ``name`` from the state API."""
+    tasks = []
+
+    def finished():
+        nonlocal tasks
+        tasks = list_tasks(filters=[("name", "=", name)], detail=True)
+        return len(tasks) == num_tasks and all(
+            task.state in ("FINISHED", "FAILED") for task in tasks
+        )
+
+    wait_for_condition(finished, timeout=30)
+    return [task.resource_usage for task in tasks]
+
+
+def test_state_api(ray_with_usage, tmp_path):
+    @ray.remote(max_retries=0)
+    def writes_then_maybe_fails(path, fail):
+        with open(path, "wb") as f:
+            f.write(os.urandom(50 * MB))
+            f.flush()
+            os.fsync(f.fileno())
+        _use_cpu(1)
+        assert not fail
+
+    @ray.remote
+    def too_short():
+        pass
+
+    ref = writes_then_maybe_fails.options(name="writes").remote(
+        str(tmp_path / "ok"), False
+    )
+    failed = writes_then_maybe_fails.options(name="fails_late").remote(
+        str(tmp_path / "failed"), True
+    )
+    ray.get([ref, *[too_short.remote() for _ in range(20)]])
+    with pytest.raises(AssertionError):
+        ray.get(failed)
+
+    # Unlike the metrics, the state API shows the usage of a failed task.
+    for usage in _task_usage("writes") + _task_usage("fails_late"):
+        assert 0 < usage["avg_cpu_cores"] < 1.5
+        assert usage["peak_memory_bytes"] >= usage["start_memory_bytes"] > 0
+        assert usage["disk_read_bytes"] >= 0
+        assert 45 * MB < usage["disk_write_bytes"] < 100 * MB
+        assert all(isinstance(v, int) for k, v in usage.items() if "_bytes" in k)
+    # The first task in each worker can take longer, because it loads the function.
+    assert _task_usage("too_short", num_tasks=20).count(None) > 10
 
 
 def test_cardinality_levels(monkeypatch):

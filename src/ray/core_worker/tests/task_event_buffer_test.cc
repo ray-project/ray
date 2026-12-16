@@ -998,6 +998,25 @@ TEST_F(TaskEventBufferTest, TestTaskLogInfoInLifecycleEvent) {
   EXPECT_EQ(log_info.stderr_end(), 50);
 }
 
+TEST_F(TaskEventBufferTest, TestResourceUsageInBothEventFormats) {
+  TaskStatusEvent::TaskStateUpdate state_update;
+  state_update.resource_usage.emplace().set_avg_cpu_cores(1.5);
+  auto task_event = GenStatusTaskEvent(RandomTaskId(), 0, 1, state_update);
+
+  rpc::TaskEvents task_events;
+  task_event->ToRpcTaskEvents(&task_events);
+  EXPECT_EQ(task_events.state_updates().resource_usage().avg_cpu_cores(), 1.5);
+  EXPECT_FALSE(task_events.state_updates().resource_usage().has_peak_memory_bytes());
+
+  RayEventsTuple ray_events_tuple;
+  task_event->ToRpcRayEvents(ray_events_tuple);
+  ASSERT_TRUE(ray_events_tuple.task_lifecycle_event.has_value());
+  const auto &usage =
+      ray_events_tuple.task_lifecycle_event->task_lifecycle_event().resource_usage();
+  EXPECT_EQ(usage.avg_cpu_cores(), 1.5);
+  EXPECT_FALSE(usage.has_peak_memory_bytes());
+}
+
 // Tests that TaskLifecycleEvent.node_id is only set to the executor's node ID
 // (available at SUBMITTED_TO_WORKER), never the submitter's node ID.
 TEST_F(TaskEventBufferTest, TestTaskLifecycleEventNodeId) {

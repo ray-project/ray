@@ -133,6 +133,10 @@ void TaskStatusEvent::ToRpcTaskEvents(rpc::TaskEvents *rpc_task_events) {
   if (state_update_->is_debugger_paused.has_value()) {
     dst_state_update->set_is_debugger_paused(state_update_->is_debugger_paused.value());
   }
+
+  if (state_update_->resource_usage.has_value()) {
+    *dst_state_update->mutable_resource_usage() = *state_update_->resource_usage;
+  }
 }
 
 void TaskStatusEvent::ToRpcTaskExportEvents(

@@ -104,6 +104,9 @@ std::optional<ProcessUsage> ReadProcessUsage() {
   usage.cpu = CpuTime(self);
   usage.exited_children_cpu = CpuTime(exited_children);
   usage.exited_children_page_faults = exited_children.ru_minflt;
+  // Linux counts in units of 512 bytes, whatever the block size of the disk.
+  usage.disk_read_bytes = (self.ru_inblock + exited_children.ru_inblock) * 512;
+  usage.disk_write_bytes = (self.ru_oublock + exited_children.ru_oublock) * 512;
   usage.has_unaccounted_children = HasUnaccountedChildren();
   usage.memory_bytes = *memory_bytes;
   return usage;
@@ -164,6 +167,8 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
       end->cpu - start->cpu + end->exited_children_cpu - start->exited_children_cpu,
       end->time - start->time);
   result.set_avg_cpu_cores(avg_cpu_cores);
+  result.set_disk_read_bytes(end->disk_read_bytes - start->disk_read_bytes);
+  result.set_disk_write_bytes(end->disk_write_bytes - start->disk_write_bytes);
 
   const bool ran_children =
       end->exited_children_page_faults != start->exited_children_page_faults;
