@@ -88,8 +88,11 @@ logger = logging.getLogger(__name__)
 # actions, so the V2 reader sees every file. The V1 reader's
 # `to_pyarrow_dataset` refuses these tables, and Databricks turns v2
 # checkpoints on for new tables by default.
+#
+# `vacuumProtocolCheck` only changes how VACUUM checks the protocol; the Delta
+# protocol asks nothing of readers. The V1 reader refuses these tables too.
 _SUPPORTED_READER_FEATURES = frozenset(
-    {"timestampNtz", "columnMapping", "v2Checkpoint"}
+    {"timestampNtz", "columnMapping", "v2Checkpoint", "vacuumProtocolCheck"}
 )
 
 # PyArrow scan options that only tune how the V1 reader read; the V2 reader
