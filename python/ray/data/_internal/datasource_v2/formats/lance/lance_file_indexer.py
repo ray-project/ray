@@ -49,6 +49,7 @@ class LanceSnapshot:
 class LanceFileIndexer(FileIndexer):
     snapshot: LanceSnapshot
     row_width: Optional[int]
+    projection_schema: Optional[pa.Schema] = None
 
     def _fragments(self, paths, excluded=()):
         for path in paths:
@@ -98,15 +99,25 @@ class LanceFileIndexer(FileIndexer):
     ) -> Iterable[FileManifest]:
         if pruners or shuffle_config is not None:
             raise ValueError("Lance does not support file pruning or file shuffle")
+        width = self.row_width
+        if self.projection_schema is not None and projected_columns is not None:
+            from ray.data._internal.planner.plan_expression.expression_visitors import (
+                get_column_references,
+            )
+
+            names = set(projected_columns)
+            if predicate is not None:
+                names.update(get_column_references(predicate))
+            width = estimate_row_width(
+                pa.schema([self.projection_schema.field(name) for name in names])
+            )
         excluded = excluded_read_unit_ids or ()
         batch = []
         for info, metadata, total in self._fragments(paths, excluded):
             # physical_rows is a sizing bound, never a filtered row count.
             rows = metadata.physical_rows
             decoded_bytes = (
-                rows * self.row_width
-                if rows is not None and self.row_width is not None
-                else None
+                rows * width if rows is not None and width is not None else None
             )
             batch.append((info, metadata.id, decoded_bytes, total))
             if len(batch) == _LISTING_BATCH_SIZE:
@@ -171,6 +182,7 @@ class LanceFragmentPartitioner(FilePartitioner):
             input_manifest = FileManifest.concat([self._tail, input_manifest])
             self._tail = None
         table = input_manifest.as_block()
+        assert isinstance(table, pa.Table)
         total = table["fragment_count"][0].as_py()
         buckets = max(1, self._hints.num_buckets)
         target = (total + buckets - 1) // buckets

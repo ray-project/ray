@@ -1,4 +1,4 @@
-"""Reads through the internal Lance V2 entry point, before public routing."""
+"""Lance V2 reader, planning and public routing tests."""
 
 import sys
 import weakref
@@ -12,9 +12,16 @@ import ray
 from ray import cloudpickle
 from ray.data._internal.datasource_v2.formats.lance.lance_datasource_v2 import (
     LanceDatasourceV2,
+    LanceScanner,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
+from ray.data._internal.logical.operators import ListFiles, Read, ReadFiles
+from ray.data._internal.logical.optimizers import LogicalOptimizer
+from ray.data.block import BlockAccessor
+from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint.checkpoint_writer import BatchBasedCheckpointWriter
+from ray.data.expressions import col
 from ray.data.read_api import _read_datasource_v2
 
 
@@ -46,7 +53,14 @@ def test_snapshot_and_projection(ray_start_regular_shared, datasource_v2, vector
         vectors.uri, columns=["score", "id"], filter="score = 1", batch_size=1
     )
     ds = _read_datasource_v2(source, parallelism=2)
-    v1 = ray.data.read_lance(vectors.uri, columns=["score", "id"], filter="score = 1")
+    ctx = ray.data.DataContext.get_current()
+    ctx.use_datasource_v2 = False
+    try:
+        v1 = ray.data.read_lance(
+            vectors.uri, columns=["score", "id"], filter="score = 1"
+        )
+    finally:
+        ctx.use_datasource_v2 = True
     assert (
         pa.concat_tables(ray.get(v1.to_arrow_refs()))
         .sort_by("id")
@@ -366,3 +380,235 @@ def test_missing_fragment_ids(vectors):
     broken = FileManifest(manifest.as_block().drop(["fragment_id"]))
     with pytest.raises(ValueError, match="fragment IDs"):
         next(_reader(source).read(broken))
+
+
+def _optimized_read(ds):
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (read,) = [op for op in plan.dag.post_order_iter() if isinstance(op, ReadFiles)]
+    assert read.datasource_name == "LanceV2"
+    scanner = read.scanner
+    (listing,) = read.input_dependencies
+    assert isinstance(scanner, LanceScanner)
+    assert isinstance(listing, ListFiles)
+    return scanner, listing
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_public_projection(
+    ray_start_regular_shared, datasource_v2, vectors, monkeypatch
+):
+    ds = ray.data.read_lance(
+        vectors.uri,
+        columns=["score", "vector", "id"],
+        scanner_options={"batch_size": 1},
+    )
+    assert ds.input_files() == []
+    ids = ds.filter(expr=col("score") >= 1).select_columns(["id"])
+    expected = vectors.to_table(columns=["id"], filter="score >= 1")
+    scanner, listing = _optimized_read(ids)
+    assert scanner.read_schema().equals(expected.schema, check_metadata=True)
+    assert listing.projected_columns == ["id"]
+    assert _optimized_read(ds)[0].columns is None
+
+    calls = []
+    scan = lance.LanceDataset.scanner
+
+    def record(dataset, **kwargs):
+        calls.append((kwargs["columns"], kwargs["filter"], kwargs["batch_size"]))
+        return scan(dataset, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", record)
+    (manifest,) = listing.file_indexer.list_files(
+        pa.array(listing.paths),
+        filesystem=listing.filesystem,
+        projected_columns=listing.projected_columns,
+        predicate=listing.predicate,
+    )
+    # Both the returned ID and the condition consume memory, not the vector.
+    assert manifest.extra_columns is not None
+    assert manifest.extra_columns["decoded_bytes"].to_pylist() == [28] * 5
+    actual = pa.concat_tables(scanner.create_reader().read(manifest))
+    assert actual.equals(expected, check_metadata=True)
+    assert calls == [(["id"], "(`score` >= 1)", 1)]
+    blocks = ids.materialize()
+    assert "ReadFilesLanceV2" in blocks.stats()
+    assert (
+        pa.concat_tables(ray.get(blocks.to_arrow_refs()))
+        .sort_by("id")
+        .equals(expected, check_metadata=True)
+    )
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_residual_and_mixed_or(ray_start_regular_shared, datasource_v2, vectors):
+    ds = ray.data.read_lance(vectors.uri)
+    mixed = (col("score") == 1) | (col("id") + 1 < 4)
+    query = ds.filter(expr=(col("id") >= 1) & mixed).select_columns(["id"])
+    scanner, _ = _optimized_read(query)
+    assert scanner.filter == "(`id` >= 1)"
+    assert scanner.columns is not None
+    assert set(scanner.columns) == {"id", "score"}
+    assert sorted(row["id"] for row in query.take_all()) == [1, 2, 3, 5, 7, 9]
+    assert query.count() == 6
+    assert ds.filter(expr=mixed).count() == 7
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_computed_projection_and_native_filter(
+    ray_start_regular_shared, datasource_v2, vectors
+):
+    ds = ray.data.read_lance(vectors.uri, filter="id = 0 OR id = 3")
+    query = (
+        ds.filter(expr=col("score") == 1)
+        .with_column("next", col("id") + 1)
+        .select_columns(["next"])
+    )
+    scanner, _ = _optimized_read(query)
+    assert scanner.columns == ("id",)
+    assert scanner.filter == "(id = 0 OR id = 3) AND (`score` = 1)"
+    assert query.take_all() == [{"next": 4}]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        col("score") >= 1.5,
+        col("id") == float(2**53),
+        col("score") == True,  # noqa: E712
+        col("score") > 2**31,
+        col("id") == -(2**63),
+        col("id") > col("score"),
+        col("id").is_null(),
+        (col("id") == 1) | (col("score") < 1),
+        col("vector") == 0,
+        col("missing") == 1,
+    ],
+    ids=[
+        "float",
+        "rounded",
+        "bool",
+        "overflow",
+        "int64_min",
+        "columns",
+        "null",
+        "or",
+        "vector",
+        "unknown",
+    ],
+)
+def test_declines_unsafe_predicates(vectors, expr):
+    source = LanceDatasourceV2(vectors.uri)
+    scanner = source.create_scanner(source.infer_schema(None))
+    same, residual = scanner.push_filters(expr)
+    assert same is scanner and residual is expr
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zero_column_counts(
+    ray_start_regular_shared, datasource_v2, vectors, monkeypatch
+):
+    vectors.delete("id = 1")
+    ds = ray.data.read_lance(vectors.uri)
+    filtered = ds.filter(expr=col("score") >= 1)
+    scanner, listing = _optimized_read(ds.select_columns([]))
+    assert scanner.columns == ()
+    (manifest,) = listing.file_indexer.list_files(
+        pa.array(listing.paths), filesystem=listing.filesystem
+    )
+    scan = lance.LanceDataset.scanner
+    calls = []
+
+    def record(dataset, **kwargs):
+        calls.append(kwargs["columns"])
+        return scan(dataset, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", record)
+    tables = list(scanner.create_reader().read(manifest))
+    assert pa.concat_tables(tables).num_rows == 9
+    assert calls == []
+    filtered_scanner, _ = _optimized_read(filtered.select_columns([]))
+    tables = list(filtered_scanner.create_reader().read(manifest))
+    assert pa.concat_tables(tables).num_rows == 4
+    assert calls == [[]]
+    assert ds.count() == 9
+    assert filtered.count() == 4
+    assert ds.limit(3).count() == 3
+    assert filtered.limit(2).count() == 2
+    assert ds.filter(expr=col("id") >= 1000).count() == 0
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v1_fallback(ray_start_regular_shared, datasource_v2, vectors):
+    def legacy(uri, **options):
+        return isinstance(ray.data.read_lance(uri, **options)._logical_plan.dag, Read)
+
+    assert legacy([vectors.uri, vectors.uri])
+    assert legacy(vectors.uri, scanner_options={"with_row_id": True})
+    assert legacy(
+        vectors.uri, scanner_options={"fragments": vectors.get_fragments()[:1]}
+    )
+    assert legacy(vectors.uri, scanner_options={"limit": 1})
+    assert legacy(
+        vectors.uri,
+        scanner_options={"nearest": {"column": "vector", "q": [0.0, 1.0], "k": 1}},
+    )
+    assert legacy(vectors.uri, scanner_options={"columns": {"next": "id + 1"}})
+    ctx = ray.data.DataContext.get_current()
+    ctx.use_datasource_v2 = False
+    assert legacy(vectors.uri)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("ray_start_regular_shared", [{"num_cpus": 4}], indirect=True)
+def test_lance_checkpoint_partial_fragments(
+    ray_start_regular_shared, datasource_v2, vectors, tmp_path
+):
+    ds = ray.data.read_lance(vectors.uri).select_columns(["score"])
+    config = CheckpointConfig(
+        id_column="id",
+        checkpoint_path=str(tmp_path / "ckpt"),
+        delete_checkpoint_on_success=False,
+    )
+    ds.context.checkpoint_config = config
+    BatchBasedCheckpointWriter(config).write_block_checkpoint(
+        BlockAccessor.for_block(pa.table({"id": [1, 2, 4]}))
+    )
+    (split,) = ds.streaming_split(1)
+    batches = list(split.iter_batches(batch_format="pyarrow"))
+    result = pa.concat_tables(batches)
+    assert result.schema.equals(
+        vectors.to_table(columns=["score"]).schema, check_metadata=True
+    )
+    assert sorted(result["score"].to_pylist()) == [0, 0, 0, 1, 1, 1, 1]
+    assert _optimized_read(ds)[0].columns == ("score",)
+    assert len(ds.take_all()) == 10
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_projected_snapshot_and_schema(
+    ray_start_regular_shared, datasource_v2, vectors
+):
+    vectors.add_columns(pa.field("added", pa.int32()))
+    ds = ray.data.read_lance(vectors.uri).select_columns(["added", "id"], concurrency=1)
+    expected = vectors.to_table(columns=["added", "id"])
+    vectors.delete("id = 1")
+    assert ds.schema().base_schema.equals(expected.schema, check_metadata=True)
+    result = pa.concat_tables(ray.get(ds.to_arrow_refs())).sort_by("id")
+    assert result.equals(expected, check_metadata=True)
+    assert result["added"].null_count == 10
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_integer_boundaries(ray_start_regular_shared, datasource_v2, tmp_path):
+    values = [-(2**63), -1, 0, 2**63 - 1, None]
+    table = pa.table({"id": range(5), "Order": pa.array(values, type=pa.int64())})
+    uri = str(tmp_path / "ints.lance")
+    lance.write_dataset(table, uri)
+    ds = ray.data.read_lance(uri)
+    for predicate, ids in [
+        (col("Order") >= 2**63 - 1, [3]),
+        (col("Order") != -1, [0, 2, 3]),
+        (col("Order") == -(2**63), [0]),
+    ]:
+        query = ds.filter(expr=predicate).select_columns(["id"])
+        assert sorted(row["id"] for row in query.take_all()) == ids

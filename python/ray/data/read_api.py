@@ -6555,9 +6555,17 @@ def read_lance(
         Filtered reads leave row-count metadata unknown without scanning the
         data during planning. ``count()`` executes the read. Non-stratified
         ``train_test_split()`` uses materialized rows to determine split sizes.
-        Count-only reads may still read payload columns because this reader
-        does not support automatic projection pushdown. Use ``columns`` to
-        explicitly limit the columns read when appropriate.
+        With ``DataContext.use_datasource_v2`` enabled, ordinary single-URI
+        scans pin a snapshot and push column selection and supported integer
+        comparisons into Lance. A count without a filter uses live fragment
+        counts. Filtered counts may still read filter columns. V2 lists
+        fragments during execution, so ``Dataset.input_files()`` returns
+        an empty list.
+
+        Multiple URIs, string tags, nested or computed selections, and scanner
+        options other than ``batch_size`` use the legacy reader. That reader
+        may read payload columns for counts. Disable ``use_datasource_v2``
+        before creating the dataset to use it for all Lance reads.
 
     Examples:
         >>> import ray
@@ -6566,6 +6574,11 @@ def read_lance(
         ...     columns=["image", "label"],
         ...     filter="label = 2 AND text IS NOT NULL",
         ... )
+        >>> # Return only IDs. Lance evaluates the integer comparison on score.
+        >>> from ray.data.expressions import col
+        >>> ids = (ray.data.read_lance("./vectors.lance")  # doctest: +SKIP
+        ...        .filter(expr=col("score") >= 1)
+        ...        .select_columns(["id"]))
         >>> # Read from multiple Lance datasets:
         >>> ds = ray.data.read_lance( # doctest: +SKIP
         ...     uri=["./db1.lance", "./db2.lance"],
@@ -6631,6 +6644,56 @@ def read_lance(
 
     if isinstance(uri, list) and len(uri) == 0:
         raise ValueError("`uri` list must not be empty.")
+
+    options = scanner_options or {}
+    if (
+        DataContext.get_current().use_datasource_v2
+        and isinstance(uri, str)
+        and (version is None or type(version) is int)
+        and (filter is None or isinstance(filter, str))
+        and (
+            columns is None
+            or (
+                isinstance(columns, list)
+                and all(isinstance(name, str) for name in columns)
+            )
+        )
+        and set(options) <= {"batch_size"}
+    ):
+        from ray.data._internal.datasource_v2.formats.lance.lance_datasource_v2 import (
+            LanceDatasourceV2,
+            UnsupportedLanceSchema,
+        )
+
+        try:
+            source = LanceDatasourceV2(
+                uri,
+                version=version,
+                columns=columns,
+                filter=filter,
+                storage_options=storage_options,
+                batch_size=options.get("batch_size"),
+            )
+        except UnsupportedLanceSchema:
+            # Only a selection outside the V2 contract can fall back. Never
+            # reopen a failed snapshot or retry an execution error on V1.
+            pass
+        else:
+            return _read_datasource_v2(
+                source,
+                parallelism=_get_num_output_blocks(-1, override_num_blocks),
+                ray_remote_args=ray_remote_args,
+                label_selector=label_selector,
+                fallback_strategy=fallback_strategy,
+                max_calls=max_calls,
+                resources=resources,
+                accelerator_type=accelerator_type,
+                runtime_env=runtime_env,
+                num_cpus=num_cpus,
+                num_gpus=num_gpus,
+                memory=memory,
+                concurrency=concurrency,
+            )
 
     datasource = LanceDatasource(
         uri=uri,
