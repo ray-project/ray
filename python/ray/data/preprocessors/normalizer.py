@@ -152,8 +152,9 @@ class Normalizer(SerializablePreprocessorBase):
         }
         norm_inputs = columns.astype(promote) if promote else columns
         column_norms = self._norm_fns[self._norm](norm_inputs)
+        safe_norms = column_norms.where(column_norms != 0, 1)
 
-        df[self._output_columns] = columns.div(column_norms, axis=0)
+        df[self._output_columns] = columns.div(safe_norms, axis=0)
         return df
 
     def __repr__(self):

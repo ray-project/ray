@@ -1,4 +1,3 @@
-import threading
 from typing import TYPE_CHECKING, List, Tuple
 
 from ray.data._internal.planner import create_planner
@@ -29,6 +28,7 @@ from ray.data._internal.logical.rules import (
     PredicatePushdown,
     ProjectionPushdown,
     PushdownCountFiles,
+    PushdownMinMaxFiles,
     SetReadParallelismRule,
     TopNRewriteRule,
 )
@@ -45,6 +45,7 @@ _LOGICAL_RULESET = Ruleset(
         CombineShuffles,
         CombineDownloads,
         PushdownCountFiles,
+        PushdownMinMaxFiles,
         TopNRewriteRule,
     ]
 )
@@ -61,34 +62,23 @@ _PHYSICAL_RULESET = Ruleset(
 )
 
 
-_actor_only_rules_lock = threading.Lock()
+class _FuseOperatorsForPlan(Rule):
+    """Select fusion using the plan's context without mutating shared rules."""
 
+    def apply(self, plan: PhysicalPlan) -> PhysicalPlan:
+        from ray.data._internal.execution.execution_flags import (
+            actor_only_backend_enabled,
+        )
+        from ray.data._internal.experimental.logical.rules.operator_fusion import (
+            FuseOperators as ExperimentalFuseOperators,
+        )
 
-def _sync_actor_only_rules() -> None:
-    """Match the physical ruleset to whether the actor-only backend is enabled.
-
-    This is the ruleset-swap wiring seam for the actor-only backend: when
-    ``actor_only_backend_enabled()`` is true, the experimental ``FuseOperators``
-    (which additionally allows Actor->Actor fusion) replaces the default rule in
-    the physical ruleset; when it is false, the default rule is put back. The
-    flag is read on every call, so turning the backend off restores the
-    default ruleset.
-    """
-    from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
-    from ray.data._internal.experimental.logical.rules.operator_fusion import (
-        FuseOperators as ExperimentalFuseOperators,
-    )
-
-    if actor_only_backend_enabled():
-        old, new = FuseOperators, ExperimentalFuseOperators
-    else:
-        old, new = ExperimentalFuseOperators, FuseOperators
-
-    # The check and the swap must run together: ``Ruleset.replace`` raises if
-    # another thread already swapped ``old`` out.
-    with _actor_only_rules_lock:
-        if old in list(_PHYSICAL_RULESET):
-            _PHYSICAL_RULESET.replace(old, new)
+        rule_cls = (
+            ExperimentalFuseOperators
+            if actor_only_backend_enabled(plan.context)
+            else FuseOperators
+        )
+        return rule_cls().apply(plan)
 
 
 @DeveloperAPI
@@ -98,7 +88,11 @@ def get_logical_ruleset() -> Ruleset:
 
 @DeveloperAPI
 def get_physical_ruleset() -> Ruleset:
-    _sync_actor_only_rules()
+    """Return the shared, configurable physical ruleset.
+
+    The default fusion rule is dispatched by PhysicalOptimizer using each
+    plan's DataContext; backend selection does not mutate this ruleset.
+    """
     return _PHYSICAL_RULESET
 
 
@@ -130,7 +124,10 @@ class PhysicalOptimizer(Optimizer):
 
     @property
     def rules(self) -> List[Rule]:
-        return [rule_cls() for rule_cls in get_physical_ruleset()]
+        return [
+            _FuseOperatorsForPlan() if rule_cls is FuseOperators else rule_cls()
+            for rule_cls in get_physical_ruleset()
+        ]
 
 
 def get_execution_plan(
