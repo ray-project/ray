@@ -68,6 +68,7 @@ from ray.data._internal.execution.interfaces.distribution_tracker import (
     DistributionTracker,
 )
 from ray.data.block import Block, BlockMetadata
+from ray.data.context import DataContext
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
@@ -1171,6 +1172,7 @@ class ResourceBank(ResourceBankBase):
     def __init__(
         self,
         *,
+        data_context: Optional[DataContext] = None,
         has_external_consumer: bool = False,
         add_object_out_of_scope_callback: Optional[
             Callable[[ObjectRef[Block], Callable[[bytes], None]], bool]
@@ -1179,12 +1181,15 @@ class ResourceBank(ResourceBankBase):
         """Create a bank for one dataset execution.
 
         Args:
+            data_context: The dataset's context. Its actor-only backend
+                override, if set, decides whether the backend is on.
             has_external_consumer: Whether an iterator reads the executor's
                 output. If so, an output it takes stays unconsumed until Ray
                 Core frees it (see ``on_output_taken_from_sink_operator``).
             add_object_out_of_scope_callback: Registers a callback for when Ray
                 Core frees an object. Defaults to the core worker's.
         """
+        self._data_context = data_context
         self.stats: ClusterStats = ClusterStats()
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
@@ -1219,7 +1224,7 @@ class ResourceBank(ResourceBankBase):
     ) -> None:
         """Register ``actor_id`` on ``node_id`` on first sighting; later
         sightings do nothing (actors never change nodes)."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         self.stats.on_maybe_register_actor(
@@ -1237,7 +1242,7 @@ class ResourceBank(ResourceBankBase):
         input_bms: List[BlockMetadata],
     ) -> None:
         """Keep track of which task belongs to which actor."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         self.stats.on_task_submitted(
@@ -1256,7 +1261,7 @@ class ResourceBank(ResourceBankBase):
         task_id: ray.TaskID | None = None,
     ):
         """Called whenever there is new output from a task."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
@@ -1277,7 +1282,7 @@ class ResourceBank(ResourceBankBase):
     @override
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID):
         """Called whenever task_id is completed"""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         op_stats = self.stats.per_operator.get(op)
@@ -1298,7 +1303,7 @@ class ResourceBank(ResourceBankBase):
         an actor takes over a local input at submit time, and again when the
         task finishes. The second report is ignored.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         with self._consumed_refs_lock:
@@ -1316,7 +1321,7 @@ class ResourceBank(ResourceBankBase):
         a consumer waits (``release_taken_sink_outputs``). Otherwise, as with
         ``materialize``, which keeps every output, it is consumed at once.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
@@ -1343,7 +1348,7 @@ class ResourceBank(ResourceBankBase):
         further locking, which is safe because the executor thread is the only
         thing that writes `stats` and `live_block_refs`.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         with self._consumed_refs_lock:
@@ -1361,7 +1366,7 @@ class ResourceBank(ResourceBankBase):
         """Consume every output an iterator took. Call when a consumer waits
         for output: its caller may keep what it took (a list of batches), so no
         free would come. Executor thread ONLY."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         with self._consumed_refs_lock:
@@ -1407,7 +1412,7 @@ class ResourceBank(ResourceBankBase):
         reconstruction. It stays counted as pulled (the bytes are still in the
         object store), and is also counted as withheld, so callers can tell
         output a consumer can drain from output that waits on its siblings."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
         self._set_withheld(ref_key=ref.hex(), withheld=True)  # pyrefly: ignore
 
@@ -1417,7 +1422,7 @@ class ResourceBank(ResourceBankBase):
         an escape-hatch grant, so later grants don't count it as free again.
         Capped at the node's free bytes, so reservations never exceed the
         object store. Returns the bytes reserved."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
         free = max(0, int(self.free_object_store_bytes(node_id=node_id)))
         reserved = max(0, min(num_bytes, free))
@@ -1437,7 +1442,7 @@ class ResourceBank(ResourceBankBase):
 
     @override
     def release_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> None:
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
         remaining = self._reserved_headroom_bytes.get(node_id, 0) - num_bytes
         if remaining > 0:
@@ -1449,7 +1454,7 @@ class ResourceBank(ResourceBankBase):
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
         """Object store on ``node_id`` that neither holds Data blocks (pulled,
         prebuffered, or task inputs) nor is reserved by an escape hatch."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
         usage = self.live_object_store(node_id=node_id)
         return (
@@ -1464,7 +1469,7 @@ class ResourceBank(ResourceBankBase):
     def on_output_released(self, *, ref: ObjectRef[Block]) -> None:
         """Clear the withheld mark: the child's input set is complete and the
         block is queued for it."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
         self._set_withheld(ref_key=ref.hex(), withheld=False)  # pyrefly: ignore
 
@@ -1498,7 +1503,7 @@ class ResourceBank(ResourceBankBase):
     @override
     def deregister_actor(self, *, actor_id: ActorId) -> None:
         """Drop a downscaled actor from the live indexes."""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         self.stats.on_deregister_actor(actor_id=actor_id)
@@ -1508,7 +1513,7 @@ class ResourceBank(ResourceBankBase):
         self, *, op: PhysicalOperator, task_id: ray.TaskID | None
     ) -> ActorId | None:
         """Given a task_id, returns the actor_id that generated that task_id"""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         op_stats = self.stats.per_operator.get(op)
@@ -1523,14 +1528,14 @@ class ResourceBank(ResourceBankBase):
         Called once at the top of each scheduling step so the bank and the sizer
         agree on the node view for the whole tick.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         self._node_view = node_view
 
     @override
     def node_capacity(self, *, node_id: NodeIdStr) -> ExecutionResources:
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         if self._node_view is not None:
@@ -1554,7 +1559,7 @@ class ResourceBank(ResourceBankBase):
         """Returns the object store based on the scope.
         Will go from most scoped (actor_id) to least scoped (op).
         This function does not validate requests (ie actor_id on wrong node_id)"""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         if actor_id is not None:
@@ -1603,7 +1608,7 @@ class ResourceBank(ResourceBankBase):
         sketch per field and metrics export calls this once per (operator, node)
         on every scheduling tick.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         if node_id is not None and op is not None:
@@ -1631,7 +1636,7 @@ class ResourceBank(ResourceBankBase):
     @override
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
         """Clear the space in the ResourceBank"""
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         # Apply any buffered consumptions before tearing down. Runs on the
@@ -1653,7 +1658,7 @@ class ResourceBank(ResourceBankBase):
 
     @override
     def node_ids(self) -> Set[NodeIdStr]:
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         return set(self.stats.per_node.keys())
@@ -1665,7 +1670,7 @@ class ResourceBank(ResourceBankBase):
         Sparse: a pair appears once the operator first places an actor or lands
         an output on that node, and then stays for the rest of the execution.
         """
-        if not actor_only_backend_enabled():
+        if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
         return set(self.stats.per_op_node.keys())

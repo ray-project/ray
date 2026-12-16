@@ -1,5 +1,6 @@
 import pytest
 
+import ray
 from ray.data._internal.compute import ActorPoolStrategy, TaskPoolStrategy
 from ray.data._internal.execution.execution_flags import (
     actor_only_backend_enabled,
@@ -8,6 +9,7 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
     _pop_actor_task_remote_args,
 )
 from ray.data._internal.util import get_compute_strategy
+from ray.data.expressions import col
 
 
 def _identity(batch):
@@ -39,6 +41,39 @@ def test_plain_function_with_actor_pool_strategy_rejected_without_backend(
 def test_callable_class_with_task_pool_strategy_still_rejected():
     with pytest.raises(ValueError, match="callable classes with the task"):
         get_compute_strategy(_Identity, compute=TaskPoolStrategy())
+
+
+def test_function_actor_pool_honors_captured_dataset_context(
+    ray_start_2_cpus_shared, restore_data_context, monkeypatch
+):
+    monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_only_backend_override = True
+    ds = ray.data.range(4, override_num_blocks=1)
+    ctx._actor_only_backend_override = False
+    compute = ActorPoolStrategy(size=1)
+
+    ds = (
+        ds.map(lambda row: row, compute=compute)
+        .flat_map(lambda row: [row], compute=compute)
+        .filter(lambda row: True, compute=compute)
+        .filter(expr=col("id") >= 0, compute=compute)
+        .map_batches(lambda batch: batch, compute=compute)
+    )
+    assert ds.take_all() == [{"id": i} for i in range(4)]
+
+
+def test_function_actor_pool_rejected_when_dataset_disables_backend(
+    ray_start_2_cpus_shared, restore_data_context, monkeypatch
+):
+    monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_only_backend_override = False
+    ds = ray.data.range(4, override_num_blocks=1)
+    ctx._actor_only_backend_override = True
+
+    with pytest.raises(ValueError, match="regular functions with the actor"):
+        ds.map_batches(lambda batch: batch, compute=ActorPoolStrategy(size=1))
 
 
 def test_pop_actor_task_remote_args_translates_task_options():
