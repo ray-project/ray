@@ -157,8 +157,8 @@ def make_range_partition_fn(
 
 # Sample rows per output block when choosing the keys that cut the sorted inputs,
 # and the cap per input run that keeps the pooled sample small for tiny targets.
-_MERGE_SAMPLES_PER_BLOCK = 20
-_MERGE_MAX_SAMPLES_PER_RUN = 256
+_MERGE_SAMPLES_PER_BLOCK = 100
+_MERGE_MAX_SAMPLES_PER_RUN = 4096
 
 
 def merge_sorted_runs(
