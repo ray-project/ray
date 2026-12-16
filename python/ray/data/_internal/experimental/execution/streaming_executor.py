@@ -159,6 +159,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
+        if self._external_consumer_waiting():
+            self._resource_bank.release_taken_sink_outputs()
 
         # 2. Update running tasks state to completed.
         completed = process_completed_tasks(
@@ -275,7 +277,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # must not count those as still withheld.
         self._resource_bank.drain_consumed_blocks()
         relieved_op = relieve_output_deadlock(
-            output_operator=self._output_node[0], resource_bank=self._resource_bank
+            output_operator=self._output_node[0],
+            resource_bank=self._resource_bank,
+            external_consumer_waiting=self._external_consumer_waiting(),
         )
         # The operator records its own grant metric, by deadlock kind.
         if relieved_op is not None:
@@ -288,6 +292,16 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             )
         self._last_detection_timestamp = now
         return relieved_op is not None
+
+    def _external_consumer_waiting(self) -> bool:
+        assert self._output_node is not None
+        output_op_state = self._output_node[1]
+        # Outputs queued for a paused split are backpressure, not a stall, so a
+        # waiting consumer counts only when nothing is queued for anyone.
+        return (
+            output_op_state.num_waiting_consumers > 0
+            and not output_op_state.has_pending_output_bundles()
+        )
 
     def _launch_tasks(self) -> int:
         """Launch on every actor-pool operator until each declines. Returns

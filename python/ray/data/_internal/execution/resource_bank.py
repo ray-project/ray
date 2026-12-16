@@ -8,6 +8,7 @@ are safe anytime on the executor thread.
 
     set_node_view                  # once per scheduling tick
     drain_consumed_blocks          # once per tick; applies queued consumptions
+    release_taken_sink_outputs     # when a consumer waits for output
          |
          |  maybe_register_actor   # first sighting of an actor on a node
          |       |
@@ -16,6 +17,8 @@ are safe anytime on the executor thread.
          |       |       |-- on_new_output          # each pulled block
          |       |       |-- on_block_consumed      # consumer thread (queued)
          |       |       |                          # or submit-time input withdraw
+         |       |       |-- on_output_taken_from_sink_operator
+         |       |       |                          # consumer thread (queued)
          |       |       |
          |       |  on_task_completed               # drops in-flight inputs
          |       |
@@ -29,6 +32,7 @@ like a downscaled one.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import threading
@@ -49,6 +53,7 @@ from typing import (
 from typing_extensions import override
 
 import ray
+from ray._private.worker import global_worker
 from ray.data._internal.execution.execution_flags import (
     CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
     actor_only_backend_enabled,
@@ -1145,6 +1150,9 @@ class ResourceBankBase(ABC):
     def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
 
+    def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
+        raise NotImplementedError
+
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
@@ -1156,6 +1164,9 @@ class ResourceBankBase(ABC):
         whatever bank it gets, and a test double that never consumes a block
         has nothing to report.
         """
+
+    def release_taken_sink_outputs(self) -> None:
+        raise NotImplementedError
 
     def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
@@ -1225,21 +1236,43 @@ class ResourceBank(ResourceBankBase):
     Scoped to a single dataset execution, owned by the streaming executor.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        has_external_consumer: bool = False,
+        add_object_out_of_scope_callback: Optional[
+            Callable[[ObjectRef[Block], Callable[[bytes], None]], bool]
+        ] = None,
+    ):
+        """Create a bank for one dataset execution.
+
+        Args:
+            has_external_consumer: Whether an iterator reads the executor's
+                output. If so, an output it takes stays unconsumed until Ray
+                Core frees it (see ``on_output_taken_from_sink_operator``).
+            add_object_out_of_scope_callback: Registers a callback for when Ray
+                Core frees an object. Defaults to the core worker's.
+        """
         self.stats: ClusterStats = ClusterStats()
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
         self.live_block_refs: Dict[str, UniqueBlockMetadata] = {}
-        # This class should only be double-threaded, one thread for the
-        # streaming executor loop, the other is the consumer thread (get_output_blocking)
-        # Rather than creating a lock to guard each public method of the ResourceBank,
-        # I decided to only protect the consumed_refs, since it's the only method that
-        # should be called in the consumer thread.
-        self._consumed_refs: List[str] = []
+        # Only the executor thread writes `stats` and `live_block_refs`. Consumer
+        # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
         # Called with the producing actor's id when one of its outputs is
         # consumed (see ``add_output_consumed_listener``).
         self._output_consumed_listeners: List[Callable[[ActorId], None]] = []
+        # Refs to consume. A Ray Core free carries its UniqueBlockMetadata, so a free
+        # for an output since rebuilt under the same ref is skipped.
+        self._consumed_refs: List[Tuple[str, Optional[UniqueBlockMetadata]]] = []
+        self._has_external_consumer = has_external_consumer
+        self._add_object_out_of_scope_callback = add_object_out_of_scope_callback
+        # Set by ``finalize_dataset``; later reports are dropped.
+        self._finalized = False
+        # Outputs an iterator took, counted as pulled until Ray Core frees them or
+        # a consumer waits. Under the lock: consumer threads add to it.
+        self._taken_sink_refs: Set[str] = set()
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
         self._node_view: Optional[Dict[NodeIdStr, ExecutionResources]] = None
@@ -1341,8 +1374,37 @@ class ResourceBank(ResourceBankBase):
 
         with self._consumed_refs_lock:
             self._consumed_refs.append(
-                input_ref.hex()  # pyrefly: ignore[missing-attribute]
+                (input_ref.hex(), None)  # pyrefly: ignore[missing-attribute]
             )
+
+    @override
+    def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
+        """Report that the executor's consumer took ``ref`` from the output
+        queue. Called from consumer threads, so it only updates lock-guarded state.
+
+        An iterator drops each output once read, so if one reads the output,
+        ``ref`` stays unconsumed (counted as pulled) until Ray Core frees it or
+        a consumer waits (``release_taken_sink_outputs``). Otherwise, as with
+        ``materialize``, which keeps every output, it is consumed at once.
+        """
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+
+        ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
+        # A dict read, atomic under the GIL; only the executor thread writes it.
+        unique_bm = self.live_block_refs.get(ref_key)
+        # Registered here, while the consumer still holds ``ref``, so the free
+        # can't come before the callback exists or before the take is recorded.
+        watched = (
+            self._has_external_consumer
+            and unique_bm is not None
+            and self._register_freed_callback(ref=ref, unique_bm=unique_bm)
+        )
+        with self._consumed_refs_lock:
+            if watched:
+                self._taken_sink_refs.add(ref_key)
+            else:
+                self._consumed_refs.append((ref_key, None))
 
     @override
     def drain_consumed_blocks(self) -> None:
@@ -1358,11 +1420,57 @@ class ResourceBank(ResourceBankBase):
         with self._consumed_refs_lock:
             if not self._consumed_refs:
                 return
-            refs = self._consumed_refs
-            self._consumed_refs = []
+            refs, self._consumed_refs = self._consumed_refs, []
 
-        for ref_key in refs:
+        for ref_key, freed_bm in refs:
+            # Skip a free report for an output that a rebuilt one has replaced.
+            if freed_bm is None or self.live_block_refs.get(ref_key) is freed_bm:
+                self._apply_consumed_ref(ref_key=ref_key)
+
+    @override
+    def release_taken_sink_outputs(self) -> None:
+        """Consume every output an iterator took. Call when a consumer waits
+        for output: its caller may keep what it took (a list of batches), so no
+        free would come. Executor thread ONLY."""
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+
+        with self._consumed_refs_lock:
+            taken, self._taken_sink_refs = self._taken_sink_refs, set()
+        for ref_key in taken:
             self._apply_consumed_ref(ref_key=ref_key)
+
+    def _register_freed_callback(
+        self, *, ref: ObjectRef[Block], unique_bm: UniqueBlockMetadata
+    ) -> bool:
+        """Ask Ray Core to report when ``ref``'s object is freed. False when it
+        can't: no Ray runtime, a ref this process doesn't own, or an object
+        already freed."""
+        add_callback = self._add_object_out_of_scope_callback
+        if add_callback is None:
+            # Resolved on first use: the bank can be built before Ray starts
+            # (unit tests do), and the core worker only exists after.
+            if not ray.is_initialized():
+                return False
+            add_callback = (
+                global_worker.core_worker.add_object_out_of_scope_callback  # pyrefly: ignore[missing-attribute]
+            )
+            self._add_object_out_of_scope_callback = add_callback
+        try:
+            return add_callback(
+                ref, functools.partial(self._on_object_freed, unique_bm)
+            )
+        except ValueError:
+            # Core only reports frees to the object's owner and raises for
+            # other refs; such an output is consumed when taken.
+            return False
+
+    def _on_object_freed(self, unique_bm: UniqueBlockMetadata, id_bytes: bytes):
+        """Ray Core's callback thread. Must be O(1) and non-blocking, so it
+        only queues the report for the executor thread."""
+        with self._consumed_refs_lock:
+            if not self._finalized:
+                self._consumed_refs.append((id_bytes.hex(), unique_bm))
 
     @override
     def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
@@ -1449,6 +1557,8 @@ class ResourceBank(ResourceBankBase):
         if unique_bm is None:
             return
         self._set_withheld(ref_key=ref_key, withheld=False)
+        with self._consumed_refs_lock:
+            self._taken_sink_refs.discard(ref_key)
         del self.live_block_refs[ref_key]
         actor_id = self.get_actor_id_from_task_id(
             op=unique_bm.op, task_id=unique_bm.task_id
@@ -1628,9 +1738,12 @@ class ResourceBank(ResourceBankBase):
         self._reserved_headroom_bytes = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
-        # accumulate unbounded across executions.
+        # accumulate unbounded across executions. Ray Core keeps reporting frees
+        # for outputs a consumer still holds; those are dropped from now on.
         with self._consumed_refs_lock:
             self._consumed_refs = []
+            self._taken_sink_refs = set()
+            self._finalized = True
 
     @override
     def node_ids(self) -> Set[NodeIdStr]:

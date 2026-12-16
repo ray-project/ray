@@ -7,6 +7,7 @@ this backend until reads are planned as actor pools (a separate change), so a
 ``read_*`` / ``range`` source would stall here.
 """
 import logging
+import os
 import re
 import sys
 import threading
@@ -214,6 +215,58 @@ def test_output_backpressure_does_not_busy_spin(
 
     ids.extend(row["item"] for row in it)
     assert sorted(ids) == list(range(100))
+
+
+class StuckAfterFirst:
+    """The first actor starts normally. Every actor added after it never
+    finishes ``__init__``, so it stays pending."""
+
+    def __init__(self, marker: str):
+        if os.path.exists(marker):
+            time.sleep(3600)
+        open(marker, "w").close()
+
+    def __call__(self, batch: Batch) -> Batch:
+        time.sleep(0.5)
+        return batch
+
+
+def test_actor_stuck_in_pending_does_not_hang_the_pipeline(
+    ray_start_10_cpus_shared: "BaseContext", tmp_path
+) -> None:
+    ds = _items(20).map_batches(
+        StuckAfterFirst,
+        batch_size=1,
+        fn_constructor_kwargs={"marker": str(tmp_path / "first_actor_started")},
+        compute=ActorPoolStrategy(min_size=1, max_size=2),
+    )
+    assert len(ds.take_all()) == 20
+
+
+@pytest.mark.parametrize("consumer", ["iter_rows", "materialize"])
+def test_only_iterators_keep_taken_outputs_until_freed(
+    ray_start_10_cpus_shared: "BaseContext", restore_data_context, consumer: str
+) -> None:
+    """The executor tells the bank up front whether an iterator reads the
+    output. ``materialize`` may keep every output, so it doesn't."""
+    from ray.data._internal.execution.execution_callback import ExecutionCallback
+
+    seen = set()
+
+    class FlagRecorder(ExecutionCallback):
+        def on_execution_step(self, executor) -> None:
+            seen.add(executor._resource_bank._has_external_consumer)
+
+    ray.data.DataContext.get_current().custom_execution_callback_classes.append(
+        FlagRecorder
+    )
+    ds = _items(20).map_batches(Slow, batch_size=1, compute=ActorPoolStrategy(size=1))
+    if consumer == "iter_rows":
+        assert len(list(ds.iter_rows())) == 20
+        assert seen == {True}
+    else:
+        assert ds.materialize().count() == 20
+        assert seen == {False}
 
 
 if __name__ == "__main__":

@@ -1274,8 +1274,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        if self.actor_pool.num_pending_actors() > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1618,8 +1616,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # ``num_running_actors`` counts draining actors: once the op launches
         # no more tasks its whole pool drains, and the tasks still in flight
         # need their outputs pulled.
-        if pool.num_running_actors() == 0 or pool.num_pending_actors() > 0:
+        if pool.num_running_actors() == 0:
             return False
+        # A starting actor brings no output budget until it's ready, so it
+        # doesn't switch the hatch off.
         if not self._data_tasks:
             return False
         # Count ACTIVE actors (tasks in flight, DRAINING ones included), not

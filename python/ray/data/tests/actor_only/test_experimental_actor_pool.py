@@ -1391,7 +1391,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                     assert pool.block_bytes(limit) == pytest.approx(expected)
 
     def test_reset_output_limit_gives_back_only_upgrade_grants(self):
-        """The output-limit hatch's bumps reset when the op has pending actors;
+        """The output-limit hatch's bumps are given back on release;
         withheld-output grants stay until their withheld outputs are released."""
         pool = self._create_pool()
         cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
@@ -1418,6 +1418,30 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert self._cap(pool, actor) == default + 200
         assert pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
         assert not pool.holds_headroom(actor_id, HeadroomReason.BACKPRESSURE_DEADLOCK)
+
+    def test_hatch_grant_is_given_back_when_a_new_actor_is_ready(self):
+        """A starting actor brings its own output budget only once it is ready,
+        so the hatch's grant stays while it starts and is given back then."""
+        pool = self._create_pool()
+        cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
+            "node1"
+        ] = 10_000
+        actor = self._add_ready_actor(pool, node_id="node1")
+        actor_id = pool.get_actor_logical_id(actor)
+        default = self._cap(pool, actor)
+        pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=100,
+            num_outputs=1,
+        )
+
+        _, ready_ref = self._add_pending_actor(pool, node_id="node1")
+        assert self._cap(pool, actor) == default + 100
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._cap(pool, actor) == default
 
     def test_drain_metrics_cancelled_on_reclaim(self):
         metrics = self._drain_metrics()
@@ -2179,6 +2203,24 @@ def test_user_custom_scheduling_strategy_is_rejected():
         user_op.validate_ray_remote_args()
 
 
+def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
+    # A starting actor brings no output budget until it is ready, so refreshing
+    # the op must not give back the hatch's grants (pending_to_running does).
+    from ray.data._internal.execution.operators.actor_pool_map_operator import (
+        ActorPoolMapOperator,
+    )
+
+    monkeypatch.setattr(ActorPoolMapOperator, "refresh_state", lambda self: None)
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op._actor_pool = mock.MagicMock(spec=_ExperimentalActorPool)
+    op._actor_pool.num_pending_actors.return_value = 1
+    op._sync_draining_priorities = lambda: None
+
+    op.refresh_state()
+
+    op._actor_pool.release_backpressure_deadlock_headroom.assert_not_called()
+
+
 def _fake_pool_counts(
     *,
     serving: int = 0,
@@ -2235,8 +2277,9 @@ def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
         pytest.param(0, 2, 0, True, id="all_draining"),
         pytest.param(1, 1, 0, True, id="serving_and_draining"),
         pytest.param(0, 0, 0, False, id="no_actors"),
-        # A pending actor will come up and take the work.
-        pytest.param(0, 2, 1, False, id="pending"),
+        # A starting actor brings no output budget until it's ready, so it
+        # doesn't switch the hatch off.
+        pytest.param(0, 2, 1, True, id="pending"),
     ],
 )
 def test_is_output_backpressured_counts_draining_actors(

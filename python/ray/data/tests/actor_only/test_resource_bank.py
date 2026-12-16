@@ -199,6 +199,21 @@ def _consume(bank: ResourceBank, *refs: _FakeRef) -> None:
     bank.drain_consumed_blocks()
 
 
+class _FakeFreedCallbacks:
+    """Stands in for Ray Core's out-of-scope callbacks: records each one so a
+    test can report the free."""
+
+    def __init__(self):
+        self.callbacks: Dict[str, Any] = {}
+
+    def __call__(self, ref: Any, callback: Any) -> bool:
+        self.callbacks[ref.hex()] = callback
+        return True
+
+    def free(self, ref: _FakeRef) -> None:
+        self.callbacks.pop(ref.hex())(bytes.fromhex(ref.hex()))
+
+
 def _total_blocks_bytes(usage: LiveObjStore) -> Tuple[int, int]:
     blocks = (
         usage.num_pulled_output_blocks
@@ -1103,6 +1118,71 @@ def test_backpressure_cap_converts_objects_to_blocks(cap: int, expected_blocks: 
     op = _make_op()
     cast(Any, op)._ray_remote_args = {"_actor_generator_backpressure_num_objects": cap}
     assert num_prebuffered_objects(op=op) == expected_blocks
+
+
+@pytest.mark.parametrize(
+    "has_external_consumer, event, expected_pulled",
+    [
+        # materialize() may keep every output: consumed when taken.
+        (False, None, [100, 0, 0]),
+        # An iterator drops it: consumed when Core frees it.
+        (True, "free", [100, 100, 0]),
+        # An iterator whose caller keeps it: consumed once a consumer waits.
+        (True, "wait", [100, 100, 0]),
+    ],
+)
+def test_taken_output_stays_pulled_until_freed_only_for_iterators(
+    has_external_consumer: bool, event: Any, expected_pulled: Any
+):
+    freed = _FakeFreedCallbacks()
+    bank = ResourceBank(
+        has_external_consumer=has_external_consumer,
+        add_object_out_of_scope_callback=freed,
+    )
+    op = _make_op()
+    ref = _new_output(bank, op, "aa01")
+
+    def pulled() -> int:
+        return bank.live_object_store(op=op).num_pulled_output_bytes
+
+    observed = [pulled()]
+    bank.on_output_taken_from_sink_operator(ref=cast(ObjectRef[Block], ref))
+    bank.drain_consumed_blocks()
+    observed.append(pulled())
+    if event == "free":
+        freed.free(ref)
+        bank.drain_consumed_blocks()
+    elif event == "wait":
+        bank.release_taken_sink_outputs()
+        # The free that comes later releases nothing twice.
+        freed.free(ref)
+        bank.drain_consumed_blocks()
+    observed.append(pulled())
+    assert (observed, bank.live_block_refs, bank._taken_sink_refs) == (
+        expected_pulled,
+        {},
+        set(),
+    )
+
+
+def test_free_reported_before_the_take_is_applied_still_consumes():
+    """Core can report the free before the executor applies the take."""
+    freed = _FakeFreedCallbacks()
+    bank = ResourceBank(
+        has_external_consumer=True, add_object_out_of_scope_callback=freed
+    )
+    op = _make_op()
+    ref = _new_output(bank, op, "aa01")
+
+    bank.on_output_taken_from_sink_operator(ref=cast(ObjectRef[Block], ref))
+    freed.free(ref)
+    bank.drain_consumed_blocks()
+
+    assert (
+        bank.live_object_store(op=op).num_pulled_output_bytes,
+        bank.live_block_refs,
+        bank._taken_sink_refs,
+    ) == (0, {}, set())
 
 
 if __name__ == "__main__":

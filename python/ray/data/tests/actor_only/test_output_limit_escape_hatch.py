@@ -139,9 +139,11 @@ class _FakeResourceBank(ResourceBankBase):
         return LiveObjStore(num_pulled_output_rows=getattr(op, "pulled_output_rows", 0))
 
 
-def _detect(output_op):
+def _detect(output_op, *, consumer_waiting: bool = False):
     return relieve_output_deadlock(
-        output_operator=output_op, resource_bank=_FakeResourceBank()
+        output_operator=output_op,
+        resource_bank=_FakeResourceBank(),
+        external_consumer_waiting=consumer_waiting,
     )
 
 
@@ -248,6 +250,28 @@ def test_at_most_one_upgrade_per_call_and_detection_converges():
 
     assert producer.pulled_output_rows == 2  # settled at the requirement
     assert producer.upgrade_calls == 2  # 0 -> 1 -> 2, then no more
+
+
+def test_waiting_external_consumer_starves_the_producer_feeding_it():
+    """The output operator has no row requirement below it, so only a waiting
+    consumer can mark it starved; the signal also passes through a splitter."""
+    terminal = _FakeActorPoolOp("map", output_backpressured=True, pulled_output_rows=8)
+    assert _detect(terminal) is None
+    assert _detect(terminal, consumer_waiting=True) is terminal
+
+    # The split's 4 rows are pulled, e.g. sitting in another split's queue.
+    producer = _FakeActorPoolOp("map", output_backpressured=True, pulled_output_rows=8)
+    splitter = _FakeQueueOp("split", inputs=[producer], rows_needed=4)
+    assert _detect(splitter, consumer_waiting=True) is producer
+
+
+def test_waiting_external_consumer_stops_at_a_task_launcher():
+    """map2 launches tasks, so map2 is what the consumer waits on, not map1."""
+    map1 = _FakeActorPoolOp("map1", output_backpressured=True, pulled_output_rows=8)
+    map2 = _FakeActorPoolOp(
+        "map2", inputs=[map1], output_backpressured=False, pulled_output_rows=0
+    )
+    assert _detect(map2, consumer_waiting=True) is None
 
 
 def test_completed_operators_are_skipped():
