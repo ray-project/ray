@@ -334,6 +334,18 @@ def parse_memory_bytes(memory: Optional[Union[str, int, float]]) -> Optional[int
     raise TypeError(f"Invalid type for memory: {type(memory)}")
 
 
+def validate_worker_selector(selector: Dict[str, str]) -> Dict[str, str]:
+    """Validate and shallow-copy a ``worker_selector`` mapping."""
+    if not isinstance(selector, dict):
+        raise TypeError("worker_selector must be a dictionary of str -> str.")
+    for k, v in selector.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError("worker_selector keys and values must be strings.")
+        if not k.strip():
+            raise ValueError("worker_selector keys must be non-empty strings.")
+    return dict(selector)
+
+
 @dataclass
 class SandboxConfig:
     """Configuration for a Ray Sandbox instance.
@@ -430,6 +442,11 @@ class SandboxConfig:
             killed). None inherits the creating process's value. Set to 0
             to avoid inheriting a protected manager's OOM immunity.
             Lowering the value may require CAP_SYS_RESOURCE.
+        worker_selector: Optional label selector (``{key: value}``) used by
+            backends that schedule sandboxes remotely (such as Agent Substrate)
+            to place this sandbox on matching workers, overriding the backend
+            default. Pass ``{}`` to clear the backend default. Unsupported
+            backends (such as gVisor) reject non-None values.
     """
 
     image: str
@@ -453,6 +470,7 @@ class SandboxConfig:
     disk: Union[str, int, float] = 0
     mounts: Optional[Dict[str, str]] = None
     oom_score_adj: Optional[int] = None
+    worker_selector: Optional[Dict[str, str]] = None
 
     def __post_init__(self):
         self.cpu = 0.0 if self.cpu is None else float(self.cpu)
@@ -485,6 +503,8 @@ class SandboxConfig:
             or not -1000 <= self.oom_score_adj <= 1000
         ):
             raise ValueError("oom_score_adj must be an integer from -1000 to 1000.")
+        if self.worker_selector is not None:
+            self.worker_selector = validate_worker_selector(self.worker_selector)
         if self.network not in VALID_NETWORK_MODES:
             raise ValueError(
                 f"Invalid network mode '{self.network}'. "

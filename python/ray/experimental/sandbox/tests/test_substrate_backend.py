@@ -4,11 +4,14 @@ No cluster and no ate-env-rl SDK needed: ``substrate_fake.py`` (imported
 here and in the processes the tests start) stands in for ate-env-api.
 """
 
+import base64
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1580,6 +1583,300 @@ def test_settings_validation():
     for bad in ('{"a": null}', "=v"):
         with pytest.raises(ValueError):
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
+    for bad in ("0", "-5", "abc", "1.5"):
+        with pytest.raises(ValueError):
+            sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": bad})
+    for bad in (True, False, 1.9, "10", 0, -5):
+        with pytest.raises(ValueError, match="RAY_SUBSTRATE_MAP_CAP"):
+            sb.SubstrateSettings(map_cap=bad)
+    assert sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": " 128\n"}).map_cap == 128
+
+
+def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
+    orig_meta_cap = sb._meta.cap
+    orig_handles_cap = sb._used_handles.cap
+    orig_retired_cap = sb._retired.cap
+    orig_locked = sb._map_cap_locked
+    cf = sb.SubstrateSettings.from_env().client_factory
+    try:
+        # Expanding cap via RAY_SUBSTRATE_MAP_CAP.
+        big_cap = orig_meta_cap + 1024
+        settings = sb.SubstrateSettings.from_env(
+            {
+                "RAY_SUBSTRATE_MAP_CAP": str(big_cap),
+                sb._CLIENT_FACTORY_ENV: cf,
+            }
+        )
+        sb.SubstrateSandboxBackend(settings=settings)
+        assert sb._meta.cap == big_cap
+        assert sb._used_handles.cap == big_cap
+        assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
+
+        # A second explicit backend with a smaller map_cap must NOT shrink the
+        # process-wide cap below an earlier backend's explicit map_cap (neither
+        # before nor after sandboxes are created).
+        small_settings = sb.SubstrateSettings(map_cap=2, client_factory=cf)
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == big_cap
+        assert sb._used_handles.cap == big_cap
+        assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
+
+        # Reset process state to test first-explicit shrink, non-eviction of
+        # already-tracked entries, and subsequent explicit expansion.
+        monkeypatch.delenv("RAY_SUBSTRATE_MAP_CAP", raising=False)
+        sb._init_process_state()
+        sb._meta["a"] = {"x": 1}
+        sb._meta["b"] = {"x": 2}
+        sb._meta["c"] = {"x": 3}
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 3  # clamped to len(_meta), no eviction
+        assert len(sb._meta) == 3
+        assert "a" in sb._meta
+        assert sb._used_handles.cap == 2
+        # _retired never shrinks below _RETIRED_CAP.
+        assert sb._retired.cap == sb._RETIRED_CAP
+
+        # Subsequent explicit backend with a larger cap expands the shared cap.
+        sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=100, client_factory=cf)
+        )
+        assert sb._meta.cap == 100
+        assert sb._used_handles.cap == 100
+        # And another smaller explicit backend afterward does not shrink it back.
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 100
+        assert sb._used_handles.cap == 100
+
+        # End-to-end multi-backend check: Backend A (map_cap=100) creates 4
+        # live sandboxes, Backend B (map_cap=2) is instantiated, and Backend A's
+        # 5th sandbox must NOT evict Backend A's oldest sandbox.
+        sb._init_process_state()
+        be_a = sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=100, client_factory=cf)
+        )
+        rt_a = SandboxRuntime(backend=be_a)
+        created = [
+            rt_a.create(
+                image=IMAGE, env={"OWNER": f"a{i}"}, workdir=f"/tmp/w_a{i}"
+            )
+            for i in range(4)
+        ]
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 100
+        created.append(rt_a.create(image=IMAGE, env={"OWNER": "a4"}))
+        assert be_a.get_config(created[0]).env == {"OWNER": "a0"}
+        assert be_a.get_config(created[0]).workdir == "/tmp/w_a0"
+        for sid in created:
+            rt_a.delete(sid)
+
+        # Default backend (map_cap=None, relying on 65536 default) locks the
+        # cap against shrinking by a later explicit smaller map_cap backend.
+        sb.shutdown()
+        sb._init_process_state()
+        be_default = sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(client_factory=cf)
+        )
+        rt_default = SandboxRuntime(backend=be_default)
+        default_sids = [
+            rt_default.create(image=IMAGE, env={"OWNER": f"d{i}"}) for i in range(3)
+        ]
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == sb._MAP_CAP
+        assert sb._used_handles.cap == sb._MAP_CAP
+        default_sids.append(rt_default.create(image=IMAGE, env={"OWNER": "d3"}))
+        assert be_default.get_config(default_sids[0]).env == {"OWNER": "d0"}
+        for sid in default_sids:
+            rt_default.delete(sid)
+
+        # Creating a default backend (map_cap=None) must NOT undo an earlier
+        # explicit small cap.
+        sb.shutdown()
+        sb._init_process_state()
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 2
+        sb.SubstrateSandboxBackend(settings=sb.SubstrateSettings(client_factory=cf))
+        assert sb._meta.cap == 2
+        assert sb._used_handles.cap == 2
+
+        # RAY_SUBSTRATE_MAP_CAP locks caps from import/_init_process_state so
+        # an explicit smaller map_cap created before from_env() cannot shrink
+        # _meta, _used_handles, or _retired.
+        monkeypatch.setenv("RAY_SUBSTRATE_MAP_CAP", "1000")
+        sb._init_process_state()
+        assert sb._meta.cap == 1000
+        assert sb._used_handles.cap == 1000
+        assert sb._retired.cap == sb._RETIRED_CAP
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 1000
+        assert sb._used_handles.cap == 1000
+        assert sb._retired.cap == sb._RETIRED_CAP
+
+        big_env_cap = sb._RETIRED_CAP + 500000
+        monkeypatch.setenv("RAY_SUBSTRATE_MAP_CAP", str(big_env_cap))
+        sb._init_process_state()
+        assert sb._retired.cap == big_env_cap
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == big_env_cap
+        assert sb._used_handles.cap == big_env_cap
+        assert sb._retired.cap == big_env_cap
+
+        # _after_fork_in_child reads RAY_SUBSTRATE_MAP_CAP when unlocked, and
+        # preserves caps when locked.
+        monkeypatch.delenv("RAY_SUBSTRATE_MAP_CAP", raising=False)
+        sb._init_process_state()
+        monkeypatch.setenv("RAY_SUBSTRATE_MAP_CAP", "256")
+        sb._after_fork_in_child()
+        assert sb._meta.cap == 256
+        assert sb._used_handles.cap == 256
+
+        # An explicit map_cap == _MAP_CAP (65536) must survive os.fork() even
+        # when RAY_SUBSTRATE_MAP_CAP is set to a different value in the env.
+        sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=sb._MAP_CAP, client_factory=cf)
+        )
+        assert sb._meta.cap == sb._MAP_CAP
+        sb._after_fork_in_child()
+        assert sb._meta.cap == sb._MAP_CAP
+        assert sb._used_handles.cap == sb._MAP_CAP
+
+        # _after_fork_in_child must not acquire _meta._lock (avoiding fork
+        # deadlock) and must preserve _meta._cap and _used_handles._cap
+        # independently without spreading a clamped _meta._cap to _used_handles.
+        monkeypatch.delenv("RAY_SUBSTRATE_MAP_CAP", raising=False)
+        sb._init_process_state()
+        for i in range(4):
+            sb._meta[f"m{i}"] = {"x": i}
+        sb._used_handles[("ate-env", "env-1", "g1")] = "resumed"
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 4
+        assert sb._used_handles.cap == 2
+        old_meta_lock = sb._meta._lock
+        assert old_meta_lock.acquire(blocking=False)
+        try:
+            sb._after_fork_in_child()
+        finally:
+            old_meta_lock.release()
+        assert len(sb._meta) == 0
+        assert len(sb._used_handles) == 0
+        assert sb._meta.cap == 4
+        assert sb._used_handles.cap == 2
+        assert sb._retired.cap == sb._RETIRED_CAP
+    finally:
+        sb._meta.clear()
+        sb._meta.set_cap(orig_meta_cap)
+        sb._used_handles.set_cap(orig_handles_cap)
+        sb._retired.set_cap(orig_retired_cap)
+        sb._map_cap_locked = orig_locked
+
+
+def test_per_sandbox_worker_selector_overrides_backend_default(fake, tmp_path):
+    backend = sb.SubstrateSandboxBackend(
+        settings=sb.SubstrateSettings(
+            worker_selector={"pool": "default"},
+            client_factory=sb.SubstrateSettings.from_env().client_factory,
+        )
+    )
+    rt = SandboxRuntime(backend=backend)
+    sid = rt.create(image=IMAGE)
+    sid_override = rt.create(image=IMAGE, worker_selector={"domain": "dom-042"})
+    sid_cleared = rt.create(image=IMAGE, worker_selector={})
+    selectors = [o["selector"] for o in fake.ops("create")]
+    assert selectors == [{"pool": "default"}, {"domain": "dom-042"}, {}]
+    # get_config() reflects the effective worker_selector for every sandbox.
+    assert backend.get_config(sid).worker_selector == {"pool": "default"}
+    assert backend.get_config(sid_override).worker_selector == {"domain": "dom-042"}
+    assert backend.get_config(sid_cleared).worker_selector == {}
+
+    # Checkpoint restore also honors per-call worker_selector (including {})
+    # and records the effective selector in get_config().
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+    # Path checkpoint manifest records worker_selector in top-level config.
+    manifest = json.loads((tmp_path / "ck" / sb.MANIFEST).read_text())
+    assert manifest["config"]["worker_selector"] == {"pool": "default"}
+    assert manifest["substrate"]["config"]["worker_selector"] == {"pool": "default"}
+
+    r_default = rt.restore(ck)
+    r_override = rt.restore(ck, worker_selector={"domain": "dom-099"})
+    r_inherit = rt.restore(ck, worker_selector={})
+    fork_selectors = [o["selector"] for o in fake.ops("fork")]
+    assert fork_selectors == [{"pool": "default"}, {"domain": "dom-099"}, {}]
+    assert backend.get_config(r_default).worker_selector == {"pool": "default"}
+    assert backend.get_config(r_override).worker_selector == {"domain": "dom-099"}
+    # Pinned source ({"pool": "default"}) restored with {} inherits source selector.
+    assert backend.get_config(r_inherit).worker_selector == {"pool": "default"}
+
+    # Unpinned source (worker_selector={}) preserves {} in manifest, handle,
+    # copy restore, and resume_in_place restore.
+    ck_unpinned = rt.checkpoint(
+        sid_cleared, checkpoint_path=str(tmp_path / "ck-unpinned"), leave_running=False
+    )
+    manifest_unpinned = json.loads((tmp_path / "ck-unpinned" / sb.MANIFEST).read_text())
+    assert manifest_unpinned["config"]["worker_selector"] == {}
+    assert manifest_unpinned["substrate"]["config"]["worker_selector"] == {}
+    r_unpinned = rt.restore(ck_unpinned, worker_selector={})
+    assert backend.get_config(r_unpinned).worker_selector == {}
+
+    backend_no_default = sb.SubstrateSandboxBackend(
+        settings=sb.SubstrateSettings(
+            client_factory=sb.SubstrateSettings.from_env().client_factory,
+        )
+    )
+    rt_no_default = SandboxRuntime(backend=backend_no_default)
+    sid_empty = rt_no_default.create(image=IMAGE, worker_selector={})
+    handle_empty = rt_no_default.checkpoint(sid_empty, leave_running=False)
+    r_empty_copy = rt_no_default.restore(handle_empty)
+    assert backend_no_default.get_config(r_empty_copy).worker_selector == {}
+    r_empty_rip = rt_no_default.restore(handle_empty, resume_in_place=True)
+    assert backend_no_default.get_config(r_empty_rip).worker_selector == {}
+
+    # Cross-process checkpoint without _meta: restore(..., worker_selector={})
+    # leaves worker_selector None (unknown/inherited) rather than asserting {}.
+    sid_cross = rt.create(image=IMAGE, worker_selector={"domain": "d0"})
+    sb._meta.pop(sid_cross, None)
+    ck_cross = rt.checkpoint(sid_cross, leave_running=False)
+    r_cross = rt.restore(ck_cross, worker_selector={})
+    assert backend.get_config(r_cross).worker_selector is None
+
+    with pytest.raises(TypeError, match="worker_selector"):
+        rt.restore(ck, worker_selector="bad")
+    with pytest.raises(ValueError, match="worker_selector"):
+        rt.restore(ck, worker_selector={"  ": "v"})
+    with pytest.raises(SandboxError, match="resume_in_place"):
+        rt.restore(ck, resume_in_place=True, worker_selector={"domain": "dom-099"})
+
+
+def test_parse_handle_validates_worker_selector_before_use_or_fork(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    valid_handle = str(rt.checkpoint(sid, leave_running=False))
+    base, query = valid_handle.split("?", 1)
+    gen = urllib.parse.parse_qs(query)["g"][0]
+    forks_before = len(fake.ops("fork"))
+
+    for bad_ws in ("abc", 123, False, 0, "", ["ab"], [], {"k": 123}, {"": "v"}):
+        blob = (
+            base64.urlsafe_b64encode(
+                json.dumps({"image": IMAGE, "worker_selector": bad_ws}).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        bad_handle = f"{base}?g={gen}&c={blob}"
+        with pytest.raises(SandboxError, match="Malformed"):
+            rt.restore(bad_handle, resume_in_place=True)
+        with pytest.raises(SandboxError, match="Malformed"):
+            rt.restore(bad_handle)
+
+    # None of the malformed attempts forked or marked the checkpoint used.
+    assert len(fake.ops("fork")) == forks_before
+    assert rt.restore(valid_handle, resume_in_place=True) == sid
+
+
+def test_positional_substrate_settings_rejected():
+    with pytest.raises(TypeError):
+        sb.SubstrateSandboxBackend(sb.SubstrateSettings())
+    with pytest.raises(TypeError):
+        sb.SubstrateSandboxBackend(object())
 
 
 if __name__ == "__main__":
