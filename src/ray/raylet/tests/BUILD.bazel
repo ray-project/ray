@@ -78,6 +78,23 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "deferred_resource_releaser_test",
+    size = "small",
+    srcs = ["deferred_resource_releaser_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/asio:instrumented_io_context",
+        "//src/ray/asio:periodical_runner",
+        "//src/ray/common:ray_config",
+        "//src/ray/common/scheduling:placement_group_util",
+        "//src/ray/observability:fake_metric",
+        "//src/ray/raylet:deferred_resource_releaser",
+        "//src/ray/raylet:placement_group_resource_manager",
+        "//src/ray/util:clock",
+    ],
+)
+
+ray_cc_test(
     name = "placement_group_resource_manager_test",
     size = "small",
     srcs = ["placement_group_resource_manager_test.cc"],

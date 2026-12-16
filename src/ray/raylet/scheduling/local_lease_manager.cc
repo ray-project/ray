@@ -1035,7 +1035,11 @@ void LocalLeaseManager::Grant(
   } else {
     allocated_resources = worker->GetAllocatedInstances();
   }
+  bool has_tpu_resource = false;
   for (auto &resource_id : allocated_resources->ResourceIds()) {
+    if (!has_tpu_resource && IsTPUOrPlacementGroupTPUResource(resource_id)) {
+      has_tpu_resource = true;
+    }
     auto instances = allocated_resources->Get(resource_id);
     for (const auto &reply_callback : reply_callbacks) {
       ::ray::rpc::ResourceMapEntry *resource = nullptr;
@@ -1053,6 +1057,12 @@ void LocalLeaseManager::Grant(
         }
       }
     }
+  }
+  if (has_tpu_resource) {
+    // Capture a pidfd while the worker is definitely alive so we can safely
+    // wait for OS process exit (and synchronous kernel VFIO teardown) without
+    // PID-reuse races if the worker later crashes or is killed.
+    worker->CaptureProcessExitFd();
   }
 
   // Send the result back to the clients.

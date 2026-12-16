@@ -37,6 +37,7 @@ enum PredefinedResourcesEnum {
 
 inline constexpr char kCPU_ResourceLabel[] = "CPU";
 inline constexpr char kGPU_ResourceLabel[] = "GPU";
+inline constexpr char kTPU_ResourceLabel[] = "TPU";
 inline constexpr char kObjectStoreMemory_ResourceLabel[] = "object_store_memory";
 inline constexpr char kMemory_ResourceLabel[] = "memory";
 inline constexpr char kBundle_ResourceLabel[] = "bundle";

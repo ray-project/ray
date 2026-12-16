@@ -20,6 +20,11 @@
 #include <string>
 #include <utility>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include "ray/core_worker_rpc_client/core_worker_client.h"
 #include "ray/flatbuffers/node_manager_generated.h"
 #include "src/ray/protobuf/core_worker.grpc.pb.h"
@@ -53,6 +58,15 @@ Worker::Worker(const JobID &job_id,
       blocked_(false),
       client_call_manager_(client_call_manager),
       clock_(clock) {}
+
+Worker::~Worker() {
+#if defined(__linux__)
+  if (process_exit_fd_ >= 0) {
+    close(process_exit_fd_);
+    process_exit_fd_ = -1;
+  }
+#endif
+}
 
 rpc::WorkerType Worker::GetWorkerType() const { return worker_type_; }
 
@@ -183,6 +197,25 @@ void Worker::Connect(std::shared_ptr<rpc::CoreWorkerClientInterface> rpc_client)
 std::optional<pid_t> Worker::GetSavedProcessGroupId() const { return saved_pgid_; }
 
 void Worker::SetSavedProcessGroupId(pid_t pgid) { saved_pgid_ = pgid; }
+
+void Worker::CaptureProcessExitFd() {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+  if (process_exit_fd_ >= 0 || proc_ == nullptr || !proc_->IsValid()) {
+    return;
+  }
+  const pid_t pid = proc_->GetId();
+  if (pid <= 0) {
+    return;
+  }
+  // pidfd_open(2) sets O_CLOEXEC on the returned file descriptor.
+  const int fd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+  if (fd >= 0) {
+    process_exit_fd_ = fd;
+  }
+#endif
+}
+
+int Worker::TakeProcessExitFd() { return std::exchange(process_exit_fd_, -1); }
 
 void Worker::GrantLeaseId(const LeaseID &lease_id) {
   lease_id_ = lease_id;

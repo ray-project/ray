@@ -52,6 +52,7 @@ class Worker : public std::enable_shared_from_this<Worker>, public WorkerInterfa
          std::shared_ptr<ClientConnection> connection,
          rpc::ClientCallManager &client_call_manager,
          ClockInterface &clock);
+  ~Worker() override;
 
   rpc::WorkerType GetWorkerType() const override;
   void MarkDead() override;
@@ -96,6 +97,8 @@ class Worker : public std::enable_shared_from_this<Worker>, public WorkerInterfa
 
   std::optional<pid_t> GetSavedProcessGroupId() const override;
   void SetSavedProcessGroupId(pid_t pgid) override;
+  void CaptureProcessExitFd() override;
+  int TakeProcessExitFd() override;
 
   void ActorCallArgWaitComplete(const TaskID &task_id, int32_t attempt_number) override;
 
@@ -236,6 +239,10 @@ class Worker : public std::enable_shared_from_this<Worker>, public WorkerInterfa
   /// Saved process group id captured at registration time. Used for process-group
   /// cleanup validation at disconnect/stop.
   std::optional<pid_t> saved_pgid_ = std::nullopt;
+  /// Optional Linux pidfd captured when exclusive TPU resources are granted to
+  /// this worker, preventing PID-reuse races if the worker crashes before
+  /// disconnect handling runs.
+  int process_exit_fd_ = -1;
 };
 
 }  // namespace raylet

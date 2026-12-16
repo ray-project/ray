@@ -2457,5 +2457,470 @@ def test_get_node_group_replica_metadata_edge_cases(bad_head):
     }
 
 
+def _make_tpu_deferred_release_helpers():
+    """Return nested helpers so cloudpickle serializes them by value without
+    importing the test module on spawned Ray workers."""
+
+    def pid_is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def acquire_exclusive_lock(lock_path: str):
+        """Acquire a non-blocking exclusive flock simulating exclusive /dev/vfio/N ownership."""
+        import fcntl
+
+        lock_f = open(lock_path, "a+")
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            lock_f.close()
+            raise
+        return lock_f
+
+    return pid_is_alive, acquire_exclusive_lock
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_actor_exit_defers_release_until_process_exits(shutdown_only, tmp_path):
+    """Raylet defers TPU release on actor exit until the worker OS process exits,
+    so a replacement actor never races the dying worker's exclusive device lock."""
+    import atexit
+    import time
+
+    pid_is_alive, acquire_exclusive_lock = _make_tpu_deferred_release_helpers()
+
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 1},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 5000},
+    )
+    lock_path = str(tmp_path / "tpu_slot_0.lock")
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1})
+    class LockingTPUActor:
+        def __init__(self, path: str, prev_pid: int = 0):
+            self._prev_pid_alive = pid_is_alive(prev_pid) if prev_pid else False
+            self._lock_f = acquire_exclusive_lock(path)
+            self._pid = os.getpid()
+            self._slot = ray.get_runtime_context().get_accelerator_ids()["TPU"][0]
+
+        def info(self):
+            return {
+                "pid": self._pid,
+                "slot": self._slot,
+                "prev_pid_alive": self._prev_pid_alive,
+            }
+
+        def exit_with_delay(self, delay_s: float):
+            lock_f = self._lock_f
+
+            def _hold_lock_on_exit(_f=lock_f):
+                time.sleep(delay_s)
+
+            atexit.register(_hold_lock_on_exit)
+            ray.actor.exit_actor()
+
+    a1 = LockingTPUActor.remote(lock_path)
+    info1 = ray.get(a1.info.remote())
+
+    t0 = time.monotonic()
+    exit_ref = a1.exit_with_delay.remote(0.6)
+    try:
+        ray.get(exit_ref, timeout=10)
+    except ray.exceptions.RayActorError:
+        pass
+
+    # Immediately schedule replacement with zero sleep.
+    a2 = LockingTPUActor.remote(lock_path, prev_pid=info1["pid"])
+    info2 = ray.get(a2.info.remote(), timeout=15)
+    elapsed = time.monotonic() - t0
+
+    assert info2["pid"] != info1["pid"]
+    assert info2["slot"] == info1["slot"]
+    assert info2["prev_pid_alive"] is False
+    assert elapsed >= 0.5
+    ray.kill(a2, no_restart=True)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_deferred_release_per_slot_isolation(shutdown_only, tmp_path):
+    """Deferring a dying actor's TPU slot must not block peer TPU slots on the same host."""
+    import atexit
+    import time
+
+    pid_is_alive, acquire_exclusive_lock = _make_tpu_deferred_release_helpers()
+
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 2},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 8000},
+    )
+    lock_dir = str(tmp_path)
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1})
+    class SlotActor:
+        def __init__(self, directory: str, check_pid: int = 0):
+            self._slot = ray.get_runtime_context().get_accelerator_ids()["TPU"][0]
+            self._check_pid_alive = pid_is_alive(check_pid) if check_pid else False
+            self._lock_f = acquire_exclusive_lock(
+                os.path.join(directory, f"slot_{self._slot}.lock")
+            )
+            self._pid = os.getpid()
+
+        def info(self):
+            return {
+                "pid": self._pid,
+                "slot": self._slot,
+                "check_pid_alive": self._check_pid_alive,
+            }
+
+        def exit_with_delay(self, delay_s: float):
+            lock_f = self._lock_f
+
+            def _hold_lock_on_exit(_f=lock_f):
+                time.sleep(delay_s)
+
+            atexit.register(_hold_lock_on_exit)
+            ray.actor.exit_actor()
+
+    a1 = SlotActor.remote(lock_dir)
+    info1 = ray.get(a1.info.remote())
+
+    exit_ref = a1.exit_with_delay.remote(3.0)
+    try:
+        ray.get(exit_ref, timeout=10)
+    except ray.exceptions.RayActorError:
+        pass
+
+    # Peer actor must immediately acquire the other TPU slot without waiting on a1.
+    peer = SlotActor.remote(lock_dir, check_pid=info1["pid"])
+    peer_info = ray.get(peer.info.remote(), timeout=15)
+    assert peer_info["slot"] != info1["slot"]
+    assert peer_info["check_pid_alive"] is True
+
+    # Replacement for a1's slot must wait until a1's process exits and releases its lock.
+    repl = SlotActor.remote(lock_dir, check_pid=info1["pid"])
+    repl_info = ray.get(repl.info.remote(), timeout=15)
+    assert repl_info["slot"] == info1["slot"]
+    assert repl_info["check_pid_alive"] is False
+
+    ray.kill(peer, no_restart=True)
+    ray.kill(repl, no_restart=True)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_deferred_release_bounded_timeout_and_disable(shutdown_only):
+    """tpu_worker_exit_release_timeout_ms bounds wait duration and 0 disables deferral."""
+    import atexit
+    import signal
+    import time
+
+    pid_is_alive, _ = _make_tpu_deferred_release_helpers()
+
+    # 1. Bounded timeout releases TPU before a stuck worker finishes exiting.
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 1},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 500},
+    )
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1})
+    class SlowExitActor:
+        def __init__(self, prev_pid: int = 0):
+            self._pid = os.getpid()
+            self._prev_pid_alive = pid_is_alive(prev_pid) if prev_pid else False
+
+        def info(self):
+            return {"pid": self._pid, "prev_pid_alive": self._prev_pid_alive}
+
+        def exit_with_delay(self, delay_s: float):
+            atexit.register(lambda: time.sleep(delay_s))
+            ray.actor.exit_actor()
+
+    a1 = SlowExitActor.remote()
+    pid1 = ray.get(a1.info.remote())["pid"]
+    try:
+        t0 = time.monotonic()
+        try:
+            ray.get(a1.exit_with_delay.remote(5.0), timeout=10)
+        except ray.exceptions.RayActorError:
+            pass
+        a2 = SlowExitActor.remote(prev_pid=pid1)
+        info2 = ray.get(a2.info.remote(), timeout=10)
+        elapsed = time.monotonic() - t0
+        assert info2["prev_pid_alive"] is True
+        assert 0.35 <= elapsed < 3.5
+        ray.kill(a2, no_restart=True)
+    finally:
+        try:
+            os.kill(pid1, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        ray.shutdown()
+
+    # 2. Setting timeout to 0 disables deferred release immediately.
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 1},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 0},
+    )
+    b1 = SlowExitActor.remote()
+    pid_b1 = ray.get(b1.info.remote())["pid"]
+    try:
+        t0 = time.monotonic()
+        try:
+            ray.get(b1.exit_with_delay.remote(5.0), timeout=10)
+        except ray.exceptions.RayActorError:
+            pass
+        b2 = SlowExitActor.remote(prev_pid=pid_b1)
+        info_b2 = ray.get(b2.info.remote(), timeout=10)
+        elapsed = time.monotonic() - t0
+        assert info_b2["prev_pid_alive"] is True
+        assert elapsed < 3.5
+        ray.kill(b2, no_restart=True)
+    finally:
+        try:
+            os.kill(pid_b1, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_pg_remove_during_deferred_release(shutdown_only, tmp_path):
+    """Removing a placement group while a TPU actor's release is deferred must not
+    crash the Raylet and must still hold the node-level TPU until process exit."""
+    import atexit
+    import time
+
+    from ray.util.placement_group import placement_group, remove_placement_group
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+    pid_is_alive, acquire_exclusive_lock = _make_tpu_deferred_release_helpers()
+
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 1},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 5000},
+    )
+    lock_path = str(tmp_path / "pg_tpu_slot_0.lock")
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1})
+    class PGTPUActor:
+        def __init__(self, path: str, prev_pid: int = 0):
+            self._prev_pid_alive = pid_is_alive(prev_pid) if prev_pid else False
+            self._lock_f = acquire_exclusive_lock(path)
+            self._pid = os.getpid()
+
+        def info(self):
+            return {"pid": self._pid, "prev_pid_alive": self._prev_pid_alive}
+
+        def exit_with_delay(self, delay_s: float):
+            lock_f = self._lock_f
+
+            def _hold_lock_on_exit(_f=lock_f):
+                time.sleep(delay_s)
+
+            atexit.register(_hold_lock_on_exit)
+            ray.actor.exit_actor()
+
+    pg1 = placement_group([{"TPU": 1, "CPU": 0.5}], strategy="PACK")
+    ray.get(pg1.ready(), timeout=15)
+
+    a1 = PGTPUActor.options(
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pg1, placement_group_bundle_index=0
+        )
+    ).remote(lock_path)
+    info1 = ray.get(a1.info.remote())
+
+    # 1. In-place PG reuse: keep pg1 alive and immediately respawn on bundle 0.
+    t0 = time.monotonic()
+    try:
+        ray.get(a1.exit_with_delay.remote(0.6), timeout=10)
+    except ray.exceptions.RayActorError:
+        pass
+    a1_repl = PGTPUActor.options(
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pg1, placement_group_bundle_index=0
+        )
+    ).remote(lock_path, prev_pid=info1["pid"])
+    info1_repl = ray.get(a1_repl.info.remote(), timeout=15)
+    assert info1_repl["pid"] != info1["pid"]
+    assert info1_repl["prev_pid_alive"] is False
+    assert time.monotonic() - t0 >= 0.5
+
+    # 2. PG removal during pending deferred release: must not crash Raylet and
+    # must transfer wait onto node-level TPU before pg2 can acquire the slot.
+    t1 = time.monotonic()
+    try:
+        ray.get(a1_repl.exit_with_delay.remote(0.6), timeout=10)
+    except ray.exceptions.RayActorError:
+        pass
+    remove_placement_group(pg1)
+
+    pg2 = placement_group([{"TPU": 1, "CPU": 0.5}], strategy="PACK")
+    ray.get(pg2.ready(), timeout=15)
+    a2 = PGTPUActor.options(
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pg2, placement_group_bundle_index=0
+        )
+    ).remote(lock_path, prev_pid=info1_repl["pid"])
+    info2 = ray.get(a2.info.remote(), timeout=15)
+    elapsed = time.monotonic() - t1
+
+    assert info2["pid"] != info1_repl["pid"]
+    assert info2["prev_pid_alive"] is False
+    assert elapsed >= 0.5
+
+    ray.kill(a2, no_restart=True)
+    remove_placement_group(pg2)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_wildcard_pg_remove_during_deferred_release(shutdown_only, tmp_path):
+    """Removing a 2-bundle PG while wildcard (bundle_index=-1) TPU actors have
+    pending deferred releases must flush wildcard TPU_group_<pg_id> entries and
+    transfer each slot's wait onto the node-level TPU instances cleanly."""
+    import atexit
+    import time
+
+    from ray.util.placement_group import placement_group, remove_placement_group
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+    pid_is_alive, acquire_exclusive_lock = _make_tpu_deferred_release_helpers()
+
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 2},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 5000},
+    )
+    lock_dir = str(tmp_path)
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1})
+    class WildcardPGTPUActor:
+        def __init__(self, directory: str, prev_pids_by_slot: dict = None):
+            self._slot = ray.get_runtime_context().get_accelerator_ids()["TPU"][0]
+            prev_pid = (prev_pids_by_slot or {}).get(self._slot, 0)
+            self._prev_pid_alive = pid_is_alive(prev_pid) if prev_pid else False
+            self._lock_f = acquire_exclusive_lock(
+                os.path.join(directory, f"wildcard_slot_{self._slot}.lock")
+            )
+            self._pid = os.getpid()
+
+        def info(self):
+            return {
+                "pid": self._pid,
+                "slot": self._slot,
+                "prev_pid_alive": self._prev_pid_alive,
+            }
+
+        def exit_with_delay(self, delay_s: float):
+            lock_f = self._lock_f
+
+            def _hold_lock_on_exit(_f=lock_f):
+                time.sleep(delay_s)
+
+            atexit.register(_hold_lock_on_exit)
+            ray.actor.exit_actor()
+
+    pg1 = placement_group([{"TPU": 1, "CPU": 0.5}] * 2, strategy="PACK")
+    ray.get(pg1.ready(), timeout=15)
+
+    # Default placement_group_bundle_index=-1 (wildcard PG resource allocation).
+    actors1 = [
+        WildcardPGTPUActor.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg1)
+        ).remote(lock_dir)
+        for _ in range(2)
+    ]
+    infos1 = ray.get([a.info.remote() for a in actors1], timeout=15)
+    prev_pids_by_slot = {info["slot"]: info["pid"] for info in infos1}
+    assert len(prev_pids_by_slot) == 2
+
+    t0 = time.monotonic()
+    exit_refs = [a.exit_with_delay.remote(0.6) for a in actors1]
+    for ref in exit_refs:
+        try:
+            ray.get(ref, timeout=10)
+        except ray.exceptions.RayActorError:
+            pass
+    remove_placement_group(pg1)
+
+    pg2 = placement_group([{"TPU": 1, "CPU": 0.5}] * 2, strategy="PACK")
+    ray.get(pg2.ready(), timeout=15)
+    actors2 = [
+        WildcardPGTPUActor.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg2)
+        ).remote(lock_dir, prev_pids_by_slot=prev_pids_by_slot)
+        for _ in range(2)
+    ]
+    infos2 = ray.get([a.info.remote() for a in actors2], timeout=15)
+    elapsed = time.monotonic() - t0
+
+    assert {info["slot"] for info in infos2} == set(prev_pids_by_slot.keys())
+    for info in infos2:
+        assert info["pid"] != prev_pids_by_slot[info["slot"]]
+        assert info["prev_pid_alive"] is False
+    assert elapsed >= 0.5
+
+    for a in actors2:
+        ray.kill(a, no_restart=True)
+    remove_placement_group(pg2)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="TPU deferred resource release is Linux-only."
+)
+def test_tpu_stateless_task_max_calls_1_defers_release(shutdown_only, tmp_path):
+    """Exiting stateless TPU tasks (max_calls=1) defer TPU release until worker exit."""
+    import atexit
+    import time
+
+    pid_is_alive, acquire_exclusive_lock = _make_tpu_deferred_release_helpers()
+
+    ray.init(
+        num_cpus=4,
+        resources={"TPU": 1},
+        _system_config={"tpu_worker_exit_release_timeout_ms": 5000},
+    )
+    lock_path = str(tmp_path / "task_tpu_slot_0.lock")
+
+    @ray.remote(num_cpus=0.5, resources={"TPU": 1}, max_calls=1)
+    def tpu_task(path: str, delay_s: float, prev_pid: int = 0):
+        prev_alive = pid_is_alive(prev_pid) if prev_pid else False
+        lock_f = acquire_exclusive_lock(path)
+        if delay_s > 0:
+
+            def _hold_lock_on_exit(_f=lock_f):
+                time.sleep(delay_s)
+
+            atexit.register(_hold_lock_on_exit)
+        return {"pid": os.getpid(), "prev_pid_alive": prev_alive}
+
+    info1 = ray.get(tpu_task.remote(lock_path, 0.6), timeout=15)
+    t0 = time.monotonic()
+    info2 = ray.get(tpu_task.remote(lock_path, 0.0, info1["pid"]), timeout=15)
+    elapsed = time.monotonic() - t0
+
+    assert info2["pid"] != info1["pid"]
+    assert info2["prev_pid_alive"] is False
+    assert elapsed >= 0.5
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

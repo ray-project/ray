@@ -291,8 +291,13 @@ NodeManager::NodeManager(
       shutting_down_(shutting_down),
       clock_(clock),
       acceptor_(std::move(acceptor)),
-      socket_(std::move(socket)) {
+      socket_(std::move(socket)),
+      deferred_resource_releaser_(io_service_, cluster_resource_scheduler_, [this]() {
+        cluster_lease_manager_.ScheduleAndGrantLeases();
+      }) {
   RAY_LOG(INFO).WithField(kLogKeyNodeID, self_node_id_) << "Initializing NodeManager";
+  placement_group_resource_manager_.SetDeferredResourceReleaser(
+      &deferred_resource_releaser_);
 
   periodical_runner_->RunFnPeriodically(
       [this]() { cluster_lease_manager_.ScheduleAndGrantLeases(); },
@@ -346,6 +351,34 @@ NodeManager::NodeManager(
       [this]() { GCCancelledLeaseTombstones(); },
       RayConfig::instance().cancelled_lease_tombstone_ttl_ms(),
       "NodeManager.GCCancelledLeaseTombstones");
+}
+
+NodeManager::~NodeManager() {
+  placement_group_resource_manager_.SetDeferredResourceReleaser(nullptr);
+  deferred_resource_releaser_.CancelAll();
+}
+
+void NodeManager::DeferExitingWorkerTPUResources(
+    const std::shared_ptr<WorkerInterface> &worker) {
+  if (worker == nullptr) {
+    return;
+  }
+  auto allocated_instances = worker->GetAllocatedInstances()
+                                 ? worker->GetAllocatedInstances()
+                                 : worker->GetLifetimeAllocatedInstances();
+  if (allocated_instances == nullptr) {
+    return;
+  }
+  auto deferred_tpu =
+      DeferredResourceReleaser::ExtractDeferredTPUResources(*allocated_instances);
+  if (deferred_tpu == nullptr || deferred_tpu->IsEmpty()) {
+    return;
+  }
+  deferred_resource_releaser_.DeferReleaseUntilProcessExit(worker->GetProcess().GetId(),
+                                                           worker->TakeProcessExitFd(),
+                                                           worker->WorkerId(),
+                                                           worker->GetBundleId(),
+                                                           std::move(deferred_tpu));
 }
 
 void NodeManager::Start(rpc::GcsNodeInfo &&self_node_info) {
@@ -1529,6 +1562,10 @@ void NodeManager::DisconnectClient(const std::shared_ptr<ClientConnection> &clie
   gcs_client_.Workers().AsyncReportWorkerFailure(worker_failure_data_ptr, nullptr);
 
   if (is_worker) {
+    // Defer releasing exclusive TPU resources until the worker OS process exits
+    // (before CleanupLease / ReleaseWorkerResources release non-TPU resources).
+    DeferExitingWorkerTPUResources(worker);
+
     const ActorID &actor_id = worker->GetActorId();
     const LeaseID &lease_id = worker->GetGrantedLeaseId();
     // If the worker was granted a lease, clean up the lease and push an
@@ -2232,6 +2269,9 @@ void NodeManager::HandleReturnWorkerLease(rpc::ReturnWorkerLeaseRequest request,
       // Handle the edge case where the worker was returned before we got the
       // unblock RPC by unblocking it immediately (unblock is idempotent).
       HandleNotifyWorkerUnblocked(worker);
+    }
+    if (request.worker_exiting()) {
+      DeferExitingWorkerTPUResources(worker);
     }
     local_lease_manager_.ReleaseWorkerResources(worker);
     RAY_CHECK(!worker->GetGrantedLeaseId().IsNil());
@@ -3183,6 +3223,7 @@ void NodeManager::HandleGetAgentPIDs(rpc::GetAgentPIDsRequest request,
 }
 
 void NodeManager::Stop() {
+  deferred_resource_releaser_.CancelAll();
   store_client_->Disconnect();
 #if !defined(_WIN32)
   // Best-effort process-group cleanup for any remaining workers before shutdown.

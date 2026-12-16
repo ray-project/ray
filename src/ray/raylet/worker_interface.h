@@ -87,6 +87,16 @@ class WorkerInterface {
   virtual std::optional<pid_t> GetSavedProcessGroupId() const = 0;
   virtual void SetSavedProcessGroupId(pid_t pgid) = 0;
 
+  /// Capture an OS handle (Linux pidfd) to monitor this worker process's exit
+  /// without PID-reuse races. No-op on platforms without pidfd or if already
+  /// captured.
+  virtual void CaptureProcessExitFd() {}
+
+  /// Transfer ownership of the captured process-exit fd (Linux pidfd) to the
+  /// caller. Returns -1 if none was captured. The caller owns and must close
+  /// any non-negative descriptor returned.
+  virtual int TakeProcessExitFd() { return -1; }
+
   virtual void ActorCallArgWaitComplete(const TaskID &task_id,
                                         int32_t attempt_number) = 0;
 

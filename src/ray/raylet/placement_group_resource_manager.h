@@ -29,6 +29,8 @@ namespace ray {
 
 namespace raylet {
 
+class DeferredResourceReleaser;
+
 enum CommitState {
   /// Resources are prepared.
   PREPARED,
@@ -77,6 +79,11 @@ class PlacementGroupResourceManager {
   /// \param bundle_spec A set of bundles which in use.
   void ReturnUnusedBundle(const std::unordered_set<BundleID, pair_hash> &in_use_bundles);
 
+  /// Attach an optional DeferredResourceReleaser so ReturnBundle() can flush
+  /// pending PG-scoped deferred TPU releases and transfer their process-exit
+  /// waits onto the bundle's underlying node-level TPU resources.
+  virtual void SetDeferredResourceReleaser(DeferredResourceReleaser *releaser) {}
+
   virtual ~PlacementGroupResourceManager() {}
 
  protected:
@@ -107,12 +114,17 @@ class NewPlacementGroupResourceManager : public PlacementGroupResourceManager {
 
   Status ReturnBundle(const BundleSpecification &bundle_spec) override;
 
+  void SetDeferredResourceReleaser(DeferredResourceReleaser *releaser) override {
+    deferred_resource_releaser_ = releaser;
+  }
+
   const ClusterResourceScheduler &GetResourceScheduler() const {
     return cluster_resource_scheduler_;
   }
 
  private:
   ClusterResourceScheduler &cluster_resource_scheduler_;
+  DeferredResourceReleaser *deferred_resource_releaser_ = nullptr;
 
   /// Tracking placement group bundles and their states. This mapping is the source of
   /// truth for the new scheduler.

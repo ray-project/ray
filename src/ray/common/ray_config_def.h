@@ -1208,6 +1208,14 @@ RAY_CONFIG(bool, kill_child_processes_on_worker_exit_with_raylet_subreaper, fals
 // (kill_child_processes_on_worker_exit_with_raylet_subreaper).
 RAY_CONFIG(bool, process_group_cleanup_enabled, true)
 
+// Maximum time (in milliseconds) the raylet waits for an exiting TPU worker's
+// OS process to terminate before releasing its exclusive TPU resources. On
+// Linux TPU hosts, VFIO group teardown completes synchronously in do_exit()
+// before process exit; holding the TPU resource until process exit prevents
+// replacement workers from failing with EBUSY on /dev/vfio/<group>.
+// Set to 0 to disable deferred release.
+RAY_CONFIG(int64_t, tpu_worker_exit_release_timeout_ms, 10000)
+
 // If autoscaler v2 is enabled.
 RAY_CONFIG(bool, enable_autoscaler_v2, false)
 

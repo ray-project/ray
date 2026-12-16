@@ -38,6 +38,23 @@ bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id) {
   return false;
 }
 
+bool IsTPUOrPlacementGroupTPUResource(ResourceID resource_id) {
+  const std::string name = resource_id.Binary();
+  if (name == kTPU_ResourceLabel) {
+    return true;
+  }
+
+  auto possible_pg_resource = ParsePgFormattedResource(name,
+                                                       /*for_wildcard_resource*/ true,
+                                                       /*for_indexed_resource*/ true);
+  if (possible_pg_resource.has_value() &&
+      possible_pg_resource->original_resource == kTPU_ResourceLabel) {
+    return true;
+  }
+
+  return false;
+}
+
 std::optional<PgFormattedResourceData> ParsePgFormattedResource(
     const std::string &resource, bool for_wildcard_resource, bool for_indexed_resource) {
   // Check if it is a wildcard pg resource.

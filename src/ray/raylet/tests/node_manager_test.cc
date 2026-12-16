@@ -24,6 +24,13 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "gtest/gtest.h"
 #include "ray/asio/periodical_runner.h"
 #include "ray/common/buffer.h"
@@ -2137,5 +2144,472 @@ TEST_F(NodeManagerTest, TestExitingWorkerReleasesPinnedLeaseArgs) {
   EXPECT_EQ(leased_workers_.size(), 0u);
   EXPECT_EQ(local_lease_manager_->GetPinnedLeaseArgumentsBytes(), 0);
 }
+
+#if defined(__linux__)
+namespace {
+
+class ScopedTestChildProcess {
+ public:
+  ScopedTestChildProcess() {
+    int pipefds[2] = {-1, -1};
+    RAY_CHECK_EQ(pipe(pipefds), 0);
+    pid_t child = fork();
+    RAY_CHECK_GE(child, 0);
+    if (child == 0) {
+      close(pipefds[1]);
+      char buf[1];
+      while (read(pipefds[0], buf, sizeof(buf)) > 0) {
+      }
+      _exit(0);
+    }
+    close(pipefds[0]);
+    pid_ = child;
+    write_fd_ = pipefds[1];
+  }
+
+  ~ScopedTestChildProcess() {
+    if (write_fd_ >= 0) {
+      close(write_fd_);
+      write_fd_ = -1;
+    }
+    if (pid_ > 0 && !reaped_) {
+      kill(pid_, SIGKILL);
+      Reap();
+    }
+  }
+
+  pid_t Pid() const { return pid_; }
+
+  void SignalExit() {
+    if (write_fd_ >= 0) {
+      close(write_fd_);
+      write_fd_ = -1;
+    }
+  }
+
+  void Reap() {
+    if (pid_ > 0 && !reaped_) {
+      int status = 0;
+      while (waitpid(pid_, &status, 0) == -1 && errno == EINTR) {
+      }
+      reaped_ = true;
+    }
+  }
+
+ private:
+  pid_t pid_ = -1;
+  int write_fd_ = -1;
+  bool reaped_ = false;
+};
+
+class TpuTestWorker : public FakeWorker {
+ public:
+  TpuTestWorker(WorkerID worker_id, pid_t pid, instrumented_io_context &io_context)
+      : FakeWorker(worker_id, /*port=*/0, io_context),
+        real_proc_(std::make_unique<FakeProcess>(pid)) {}
+
+  const ProcessInterface &GetProcess() const override { return *real_proc_; }
+  void SetAllocatedInstances(
+      const std::shared_ptr<TaskResourceInstances> &allocated_instances) override {
+    allocated_instances_ = allocated_instances;
+  }
+  std::shared_ptr<TaskResourceInstances> GetAllocatedInstances() override {
+    return allocated_instances_;
+  }
+  void ClearAllocatedInstances() override { allocated_instances_ = nullptr; }
+
+  void SetLifetimeAllocatedInstances(
+      const std::shared_ptr<TaskResourceInstances> &allocated_instances) override {
+    lifetime_allocated_instances_ = allocated_instances;
+  }
+  std::shared_ptr<TaskResourceInstances> GetLifetimeAllocatedInstances() override {
+    return lifetime_allocated_instances_;
+  }
+  void ClearLifetimeAllocatedInstances() override {
+    lifetime_allocated_instances_ = nullptr;
+  }
+
+  void AssignActorId(const ActorID &actor_id) override { actor_id_ = actor_id; }
+  const ActorID &GetActorId() const override { return actor_id_; }
+
+  void KillAsync(instrumented_io_context &io_service, bool force) override {
+    kill_async_called_ = true;
+    kill_async_force_ = force;
+  }
+
+  bool kill_async_called_ = false;
+  bool kill_async_force_ = false;
+
+ private:
+  std::unique_ptr<ProcessInterface> real_proc_;
+  std::shared_ptr<TaskResourceInstances> allocated_instances_;
+  std::shared_ptr<TaskResourceInstances> lifetime_allocated_instances_;
+  ActorID actor_id_;
+};
+
+void PumpIoUntil(instrumented_io_context &io_service,
+                 const std::function<bool()> &predicate,
+                 std::chrono::milliseconds max_wait = std::chrono::milliseconds(3000)) {
+  const auto deadline = std::chrono::steady_clock::now() + max_wait;
+  while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+    io_service.run_for(std::chrono::milliseconds(5));
+    if (io_service.stopped()) {
+      io_service.restart();
+    }
+  }
+}
+
+}  // namespace
+
+TEST_F(NodeManagerTest, TestDestroyWorkerDefersTPUUntilProcessExit) {
+  RayConfig::instance().initialize(R"({"tpu_worker_exit_release_timeout_ms": 5000})");
+  cluster_resource_scheduler_->GetLocalResourceManager().AddLocalResourceInstances(
+      ResourceID("TPU"), {FixedPoint(1.0), FixedPoint(1.0)});
+
+  auto alloc = std::make_shared<TaskResourceInstances>();
+  ASSERT_TRUE(
+      cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+          {{"CPU", 2.0}, {"TPU", 1.0}}, alloc));
+
+  ScopedTestChildProcess child;
+  const WorkerID worker_id = WorkerID::FromRandom();
+  const LeaseID lease_id = LeaseID::FromRandom();
+  auto worker = std::make_shared<TpuTestWorker>(worker_id, child.Pid(), io_service_);
+  worker->AssignActorId(ActorID::Of(JobID::FromInt(1), TaskID::Nil(), 1));
+  worker->SetLifetimeAllocatedInstances(alloc);
+  worker->GrantLeaseId(lease_id);
+  leased_workers_.emplace(lease_id, worker);
+  fake_worker_pool_.registered_worker_by_connection = worker;
+
+  const int sched_before = cluster_lease_manager_->num_schedule_and_grant_leases;
+  node_manager_->DestroyWorker(
+      worker, rpc::WorkerExitType::INTENDED_SYSTEM_EXIT, "test kill", /*force=*/true);
+
+  // KillAsync must still be sent, CPU released immediately, and TPU deferred.
+  EXPECT_TRUE(worker->kill_async_called_);
+  EXPECT_TRUE(worker->kill_async_force_);
+  EXPECT_DOUBLE_EQ(
+      cluster_resource_scheduler_->GetLocalResourceManager().GetLocalAvailableCpus(),
+      kTestTotalCpuResource);
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   1.0);
+  EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 1u);
+
+  const int sched_after_destroy = cluster_lease_manager_->num_schedule_and_grant_leases;
+  EXPECT_GT(sched_after_destroy, sched_before);
+
+  // Once the OS process exits, TPU is released and scheduling runs again.
+  child.SignalExit();
+  PumpIoUntil(io_service_,
+              [&]() { return node_manager_->NumPendingDeferredReleasesForTest() == 0; });
+  child.Reap();
+
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   2.0);
+  EXPECT_GT(cluster_lease_manager_->num_schedule_and_grant_leases, sched_after_destroy);
+}
+
+TEST_F(NodeManagerTest, TestGracefulDisconnectDefersTPUWithoutDeadlock) {
+  RayConfig::instance().initialize(R"({"tpu_worker_exit_release_timeout_ms": 5000})");
+  cluster_resource_scheduler_->GetLocalResourceManager().AddLocalResourceInstances(
+      ResourceID("TPU"), {FixedPoint(1.0)});
+
+  auto alloc = std::make_shared<TaskResourceInstances>();
+  ASSERT_TRUE(
+      cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+          {{"CPU", 1.0}, {"TPU", 1.0}}, alloc));
+
+  ScopedTestChildProcess child;
+  auto worker =
+      std::make_shared<TpuTestWorker>(WorkerID::FromRandom(), child.Pid(), io_service_);
+  worker->AssignActorId(ActorID::Of(JobID::FromInt(1), TaskID::Nil(), 2));
+  worker->SetLifetimeAllocatedInstances(alloc);
+  fake_worker_pool_.registered_worker_by_connection = worker;
+
+  // Graceful disconnect (as sent by ray.kill / exit_actor) must return without
+  // blocking while still deferring TPU until the process exits.
+  node_manager_->DisconnectClient(worker->Connection(),
+                                  /*graceful=*/true,
+                                  rpc::WorkerExitType::INTENDED_USER_EXIT,
+                                  "graceful exit");
+
+  EXPECT_DOUBLE_EQ(
+      cluster_resource_scheduler_->GetLocalResourceManager().GetLocalAvailableCpus(),
+      kTestTotalCpuResource);
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   0.0);
+  EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 1u);
+
+  child.SignalExit();
+  PumpIoUntil(io_service_,
+              [&]() { return node_manager_->NumPendingDeferredReleasesForTest() == 0; });
+  child.Reap();
+
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   1.0);
+}
+
+TEST_F(NodeManagerTest, TestReturnWorkerLeaseExitingDefersTPU) {
+  RayConfig::instance().initialize(R"({"tpu_worker_exit_release_timeout_ms": 5000})");
+  cluster_resource_scheduler_->GetLocalResourceManager().AddLocalResourceInstances(
+      ResourceID("TPU"), {FixedPoint(1.0), FixedPoint(1.0)});
+
+  // Case 1: worker_exiting=true defers TPU until process exits.
+  {
+    auto alloc = std::make_shared<TaskResourceInstances>();
+    ASSERT_TRUE(
+        cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+            {{"CPU", 1.0}, {"TPU", 1.0}}, alloc));
+
+    ScopedTestChildProcess child;
+    const LeaseID lease_id = LeaseID::FromRandom();
+    auto worker =
+        std::make_shared<TpuTestWorker>(WorkerID::FromRandom(), child.Pid(), io_service_);
+    worker->SetAllocatedInstances(alloc);
+    rpc::LeaseSpec spec_msg;
+    spec_msg.set_lease_id(lease_id.Binary());
+    spec_msg.set_type(rpc::TaskType::NORMAL_TASK);
+    worker->GrantLease(RayLease(std::move(spec_msg)));
+    worker->GrantLeaseId(lease_id);
+    leased_workers_.emplace(lease_id, worker);
+
+    rpc::ReturnWorkerLeaseRequest request;
+    rpc::ReturnWorkerLeaseReply reply;
+    request.set_lease_id(lease_id.Binary());
+    request.set_worker_exiting(true);
+    request.set_disconnect_worker(false);
+    node_manager_->HandleReturnWorkerLease(
+        request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+          ASSERT_TRUE(s.ok());
+        });
+
+    EXPECT_DOUBLE_EQ(
+        cluster_resource_scheduler_->GetLocalResourceManager().GetLocalAvailableCpus(),
+        kTestTotalCpuResource);
+    EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                         .GetLocalResources()
+                         .GetAvailableResourceInstances()
+                         .Sum(ResourceID("TPU"))
+                         .Double(),
+                     1.0);
+    EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 1u);
+
+    child.SignalExit();
+    PumpIoUntil(io_service_, [&]() {
+      return node_manager_->NumPendingDeferredReleasesForTest() == 0;
+    });
+    child.Reap();
+    EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                         .GetLocalResources()
+                         .GetAvailableResourceInstances()
+                         .Sum(ResourceID("TPU"))
+                         .Double(),
+                     2.0);
+  }
+
+  // Case 2: worker_exiting=false (worker returning to idle pool) releases immediately.
+  {
+    auto alloc = std::make_shared<TaskResourceInstances>();
+    ASSERT_TRUE(
+        cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+            {{"TPU", 1.0}}, alloc));
+
+    ScopedTestChildProcess child;
+    const LeaseID lease_id = LeaseID::FromRandom();
+    auto worker =
+        std::make_shared<TpuTestWorker>(WorkerID::FromRandom(), child.Pid(), io_service_);
+    worker->SetAllocatedInstances(alloc);
+    rpc::LeaseSpec spec_msg;
+    spec_msg.set_lease_id(lease_id.Binary());
+    spec_msg.set_type(rpc::TaskType::NORMAL_TASK);
+    worker->GrantLease(RayLease(std::move(spec_msg)));
+    worker->GrantLeaseId(lease_id);
+    leased_workers_.emplace(lease_id, worker);
+
+    rpc::ReturnWorkerLeaseRequest request;
+    rpc::ReturnWorkerLeaseReply reply;
+    request.set_lease_id(lease_id.Binary());
+    request.set_worker_exiting(false);
+    request.set_disconnect_worker(false);
+    node_manager_->HandleReturnWorkerLease(
+        request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+          ASSERT_TRUE(s.ok());
+        });
+
+    EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 0u);
+    EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                         .GetLocalResources()
+                         .GetAvailableResourceInstances()
+                         .Sum(ResourceID("TPU"))
+                         .Double(),
+                     2.0);
+  }
+}
+
+TEST_F(NodeManagerTest, TestRemovePlacementGroupBundlesDefersNodeTPU) {
+  RayConfig::instance().initialize(R"({"tpu_worker_exit_release_timeout_ms": 5000})");
+  cluster_resource_scheduler_->GetLocalResourceManager().AddLocalResourceInstances(
+      ResourceID("TPU"), {FixedPoint(1.0), FixedPoint(1.0)});
+
+  const auto pg_id = PlacementGroupID::Of(JobID::FromInt(42));
+  const auto bundle_id = BundleID(pg_id, 0);
+  rpc::Bundle bundle_msg;
+  bundle_msg.mutable_bundle_id()->set_placement_group_id(pg_id.Binary());
+  bundle_msg.mutable_bundle_id()->set_bundle_index(0);
+  bundle_msg.mutable_unit_resources()->insert({"CPU", 2.0});
+  bundle_msg.mutable_unit_resources()->insert({"TPU", 1.0});
+  auto bundle_spec = std::make_shared<BundleSpecification>(bundle_msg);
+
+  ASSERT_TRUE(placement_group_resource_manager_->PrepareBundles({bundle_spec}));
+  placement_group_resource_manager_->CommitBundles({bundle_spec});
+
+  const std::string pg_hex = pg_id.Hex();
+  auto alloc = std::make_shared<TaskResourceInstances>();
+  ASSERT_TRUE(
+      cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+          {{"CPU_group_" + pg_hex, 2.0},
+           {"CPU_group_0_" + pg_hex, 2.0},
+           {"TPU_group_" + pg_hex, 1.0},
+           {"TPU_group_0_" + pg_hex, 1.0}},
+          alloc));
+
+  ScopedTestChildProcess child;
+  const LeaseID lease_id = LeaseID::FromRandom();
+  auto worker =
+      std::make_shared<TpuTestWorker>(WorkerID::FromRandom(), child.Pid(), io_service_);
+  worker->AssignActorId(ActorID::Of(JobID::FromInt(42), TaskID::Nil(), 1));
+  worker->SetBundleId(bundle_id);
+  worker->SetLifetimeAllocatedInstances(alloc);
+  worker->GrantLeaseId(lease_id);
+  leased_workers_.emplace(lease_id, worker);
+  fake_worker_pool_.registered_worker_by_connection = worker;
+
+  // HandleRemovePlacementGroupBundles destroys the worker and synchronously calls
+  // ReturnBundle(): must NOT crash RAY_CHECK_OK, must release CPU immediately, and
+  // must hold node-level TPU until child exits.
+  rpc::RemovePlacementGroupBundlesRequest request;
+  request.set_placement_group_id(pg_id.Binary());
+  *request.add_bundle_specs() = bundle_msg;
+  rpc::RemovePlacementGroupBundlesReply reply;
+  node_manager_->HandleRemovePlacementGroupBundles(
+      request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+        ASSERT_TRUE(s.ok());
+      });
+
+  EXPECT_FALSE(cluster_resource_scheduler_->GetLocalResourceManager()
+                   .GetLocalResources()
+                   .GetAvailableResourceInstances()
+                   .Has(ResourceID("TPU_group_0_" + pg_hex)));
+  EXPECT_DOUBLE_EQ(
+      cluster_resource_scheduler_->GetLocalResourceManager().GetLocalAvailableCpus(),
+      kTestTotalCpuResource);
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   1.0);
+  EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 1u);
+
+  child.SignalExit();
+  PumpIoUntil(io_service_,
+              [&]() { return node_manager_->NumPendingDeferredReleasesForTest() == 0; });
+  child.Reap();
+
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   2.0);
+}
+
+TEST_F(NodeManagerTest, TestRemovePlacementGroupAfterKillWhileTPUPending) {
+  RayConfig::instance().initialize(R"({"tpu_worker_exit_release_timeout_ms": 5000})");
+  cluster_resource_scheduler_->GetLocalResourceManager().AddLocalResourceInstances(
+      ResourceID("TPU"), {FixedPoint(1.0)});
+
+  const auto pg_id = PlacementGroupID::Of(JobID::FromInt(43));
+  rpc::Bundle bundle_msg;
+  bundle_msg.mutable_bundle_id()->set_placement_group_id(pg_id.Binary());
+  bundle_msg.mutable_bundle_id()->set_bundle_index(0);
+  bundle_msg.mutable_unit_resources()->insert({"TPU", 1.0});
+  auto bundle_spec = std::make_shared<BundleSpecification>(bundle_msg);
+
+  ASSERT_TRUE(placement_group_resource_manager_->PrepareBundles({bundle_spec}));
+  placement_group_resource_manager_->CommitBundles({bundle_spec});
+
+  const std::string pg_hex = pg_id.Hex();
+  auto alloc = std::make_shared<TaskResourceInstances>();
+  ASSERT_TRUE(
+      cluster_resource_scheduler_->GetLocalResourceManager().AllocateLocalTaskResources(
+          {{"TPU_group_" + pg_hex, 1.0}}, alloc));
+
+  ScopedTestChildProcess child;
+  auto worker =
+      std::make_shared<TpuTestWorker>(WorkerID::FromRandom(), child.Pid(), io_service_);
+  worker->AssignActorId(ActorID::Of(JobID::FromInt(43), TaskID::Nil(), 1));
+  worker->SetBundleId(BundleID(pg_id, -1));
+  worker->SetLifetimeAllocatedInstances(alloc);
+  fake_worker_pool_.registered_worker_by_connection = worker;
+
+  // Step 1: ray.kill() disconnects the PG actor while its process is still exiting.
+  node_manager_->DisconnectClient(worker->Connection(),
+                                  /*graceful=*/true,
+                                  rpc::WorkerExitType::INTENDED_SYSTEM_EXIT,
+                                  "killed by ray.kill");
+  EXPECT_EQ(node_manager_->NumPendingDeferredReleasesForTest(), 1u);
+
+  // Step 2: remove_placement_group() arrives while the deferred PG-scoped TPU release
+  // is still pending (worker already gone from leased_workers_).
+  rpc::RemovePlacementGroupBundlesRequest request;
+  request.set_placement_group_id(pg_id.Binary());
+  *request.add_bundle_specs() = bundle_msg;
+  rpc::RemovePlacementGroupBundlesReply reply;
+  node_manager_->HandleRemovePlacementGroupBundles(
+      request, &reply, [](Status s, std::function<void()>, std::function<void()>) {
+        ASSERT_TRUE(s.ok());
+      });
+
+  EXPECT_FALSE(cluster_resource_scheduler_->GetLocalResourceManager()
+                   .GetLocalResources()
+                   .GetAvailableResourceInstances()
+                   .Has(ResourceID("TPU_group_0_" + pg_hex)));
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   0.0);
+
+  child.SignalExit();
+  PumpIoUntil(io_service_,
+              [&]() { return node_manager_->NumPendingDeferredReleasesForTest() == 0; });
+  child.Reap();
+
+  EXPECT_DOUBLE_EQ(cluster_resource_scheduler_->GetLocalResourceManager()
+                       .GetLocalResources()
+                       .GetAvailableResourceInstances()
+                       .Sum(ResourceID("TPU"))
+                       .Double(),
+                   1.0);
+}
+#endif
 
 }  // namespace ray::raylet

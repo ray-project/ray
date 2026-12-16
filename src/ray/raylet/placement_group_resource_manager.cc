@@ -18,7 +18,11 @@
 #include <fstream>
 #include <memory>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "ray/common/scheduling/placement_group_util.h"
+#include "ray/raylet/deferred_resource_releaser.h"
 
 namespace ray {
 
@@ -169,6 +173,12 @@ Status NewPlacementGroupResourceManager::ReturnBundle(
     CommitBundle(bundle_spec);
   }
 
+  DeferredResourceReleaser::FlushedBundleReleases flushed_deferred;
+  if (deferred_resource_releaser_ != nullptr) {
+    flushed_deferred = deferred_resource_releaser_->FlushBundleScopedReleases(
+        bundle_spec.BundleId(), it->second->resources_.get());
+  }
+
   // Substract placement group resources from resource allocator
   // `ClusterResourceScheduler`.
   const auto &placement_group_resources = bundle_spec.GetFormattedResources();
@@ -178,11 +188,26 @@ Status NewPlacementGroupResourceManager::ReturnBundle(
           placement_group_resources, resource_instances);
 
   if (!allocated) {
+    if (!flushed_deferred.empty() && deferred_resource_releaser_ != nullptr) {
+      deferred_resource_releaser_->RollbackFlushedBundleReleases(
+          std::move(flushed_deferred));
+    }
     RAY_LOG(WARNING) << "Bundle resources are still in use. GCS should retry to release "
                         "a bundle. It only happens if a scheduler allocated resources, "
                         "but a worker hasn't been started. "
                      << bundle_spec.DebugString();
     return Status::Invalid("Bundle resources are still in use. Retry again.");
+  } else if (!flushed_deferred.empty()) {
+    // Transfer active TPU worker-exit waits onto the bundle's underlying
+    // node-level TPU resources while releasing non-TPU resources immediately.
+    auto remaining_resources =
+        std::make_shared<TaskResourceInstances>(*it->second->resources_);
+    auto deferred_tpu =
+        DeferredResourceReleaser::ExtractDeferredTPUResources(*remaining_resources);
+    cluster_resource_scheduler_.GetLocalResourceManager().ReleaseWorkerResources(
+        remaining_resources);
+    deferred_resource_releaser_->DeferUntilAllExited(
+        bundle_spec.BundleId(), std::move(flushed_deferred), std::move(deferred_tpu));
   } else {
     // Return original resources to resource allocator `ClusterResourceScheduler`.
     auto original_resources = it->second->resources_;
@@ -190,8 +215,24 @@ Status NewPlacementGroupResourceManager::ReturnBundle(
         original_resources);
   }
 
+  const bool has_other_pending_pg_tpu =
+      deferred_resource_releaser_ != nullptr &&
+      deferred_resource_releaser_->HasPendingBundleScopedReleasesForPg(
+          bundle_spec.PlacementGroupId());
+
   for (const auto &resource : placement_group_resources) {
     auto resource_id = scheduling::ResourceID{resource.first};
+    if (has_other_pending_pg_tpu && IsTPUOrPlacementGroupTPUResource(resource_id)) {
+      auto wildcard = ParsePgFormattedResource(resource.first,
+                                               /*for_wildcard_resource=*/true,
+                                               /*for_indexed_resource=*/false);
+      if (wildcard.has_value()) {
+        // Another bundle in this placement group still has a pending deferred
+        // TPU release referencing the shared wildcard key; keep it until that
+        // bundle is returned or its worker exits.
+        continue;
+      }
+    }
     if (cluster_resource_scheduler_.GetLocalResourceManager().IsAvailableResourceEmpty(
             resource_id)) {
       RAY_LOG(DEBUG) << "Available bundle resource:[" << resource.first

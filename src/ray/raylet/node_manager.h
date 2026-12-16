@@ -45,6 +45,7 @@
 #include "ray/pubsub/subscriber.h"
 #include "ray/ray_syncer/ray_syncer.h"
 #include "ray/raylet/agent_manager.h"
+#include "ray/raylet/deferred_resource_releaser.h"
 #include "ray/raylet/lease_dependency_manager.h"
 #include "ray/raylet/local_object_manager_interface.h"
 #include "ray/raylet/placement_group_resource_manager.h"
@@ -187,6 +188,8 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
           &node_manager_unexpected_worker_failure_total_count,
       ClockInterface &clock);
 
+  ~NodeManager() override;
+
   void Start(rpc::GcsNodeInfo &&self_node_info);
 
   /// Process a message from a client. This method is responsible for
@@ -259,6 +262,11 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
 
   /// Stop this node manager.
   void Stop();
+
+  /// Returns the number of currently pending deferred TPU resource releases.
+  size_t NumPendingDeferredReleasesForTest() const {
+    return deferred_resource_releaser_.NumPendingReleases();
+  }
 
   /// Query all of local core worker states.
   ///
@@ -389,6 +397,11 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgs);
   FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgsSkipsErrorObject);
   FRIEND_TEST(NodeManagerTest, TestPinAndReportMovedObject);
+  FRIEND_TEST(NodeManagerTest, TestDestroyWorkerDefersTPUUntilProcessExit);
+  FRIEND_TEST(NodeManagerTest, TestGracefulDisconnectDefersTPUWithoutDeadlock);
+  FRIEND_TEST(NodeManagerTest, TestReturnWorkerLeaseExitingDefersTPU);
+  FRIEND_TEST(NodeManagerTest, TestRemovePlacementGroupBundlesDefersNodeTPU);
+  FRIEND_TEST(NodeManagerTest, TestRemovePlacementGroupAfterKillWhileTPUPending);
 
   /// Handle an accepted client connection.
   void HandleAccept(const boost::system::error_code &error);
@@ -1072,11 +1085,22 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// Clock used for timing.
   ClockInterface &clock_;
 
+  /// Extract and defer exclusive TPU resources for a worker that is exiting,
+  /// so they are returned only after the worker OS process terminates (bounded
+  /// by `tpu_worker_exit_release_timeout_ms`). Non-TPU resources remain on the
+  /// worker for immediate release.
+  void DeferExitingWorkerTPUResources(const std::shared_ptr<WorkerInterface> &worker);
+
   /// An acceptor for new clients.
   boost::asio::basic_socket_acceptor<local_stream_protocol> acceptor_;
 
   /// The socket to listen on for new clients.
   local_stream_socket socket_;
+
+  /// Defers releasing exclusive TPU resources of exiting workers until their OS
+  /// processes terminate. Declared last so it is destroyed before the
+  /// scheduler, lease manager, and placement group resource manager references.
+  DeferredResourceReleaser deferred_resource_releaser_;
 };
 
 }  // namespace ray::raylet

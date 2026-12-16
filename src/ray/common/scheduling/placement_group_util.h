@@ -34,6 +34,10 @@ struct PgFormattedResourceData {
 /// or CPU resource inside a placement group.
 bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id);
 
+/// Return whether the resource specified by the resource_id is a TPU resource
+/// or TPU resource inside a placement group.
+bool IsTPUOrPlacementGroupTPUResource(ResourceID resource_id);
+
 /// Parse the given resource and get the pg related information.
 ///
 /// \param resource name of the resource.
