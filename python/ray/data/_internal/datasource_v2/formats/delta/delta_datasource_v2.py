@@ -126,11 +126,7 @@ def deletion_vectors_error(cause: str) -> RuntimeError:
     Returns:
         The error to raise.
     """
-    # The restriction is in reading the data files with pyarrow, which can't
-    # apply the deletion-vector bitmaps, so honouring them is impossible on
-    # that path, and reading would return deleted rows. Tables are rejected on
-    # the *declared* reader feature, so a table with deletion vectors enabled
-    # but none written is rejected too. Don't suggest upgrading: it won't help.
+    # The V1 reader's message, shared so both readers raise the same error.
     return RuntimeError(
         "This Delta table declares the `deletionVectors` reader feature, which "
         "`ray.data.read_delta` cannot honour: it reads the data files with "
