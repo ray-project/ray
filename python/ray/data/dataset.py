@@ -2341,7 +2341,10 @@ class Dataset:
 
              * When ``num_blocks`` and ``shuffle=True`` are specified Ray Data performs a full distributed shuffle producing exactly ``num_blocks`` blocks.
              * When ``num_blocks`` and ``shuffle=False`` are specified, Ray Data does NOT perform full shuffle, instead opting in for splitting and combining of the blocks attempting to minimize the necessary data movement (relative to full-blown shuffle). Exactly ``num_blocks`` will be produced.
-             * If ``target_num_rows_per_block`` is set (exclusive with ``num_blocks`` and ``shuffle``), streaming repartitioning will be executed, where blocks will be made to carry no more than ``target_num_rows_per_block`` rows. Smaller blocks will be combined into bigger ones up to ``target_num_rows_per_block`` as well.
+             * When ``target_num_rows_per_block`` is set (instead of ``num_blocks`` or ``shuffle=True``),
+               Ray Data repartitions in streaming mode. Output blocks contain at most the target number
+               of rows. By default, smaller blocks may stay separate. Set ``strict=True`` to let Ray Data
+               combine rows from multiple input blocks to reach the target.
 
             .. image:: /data/images/dataset-shuffle.svg
                 :align: center
@@ -2370,24 +2373,16 @@ class Dataset:
 
         Args:
             num_blocks: Number of blocks after repartitioning.
-            target_num_rows_per_block: [Experimental] The target number of rows per block to
-                repartition. Performs streaming repartitioning of the dataset (no shuffling).
-                Note that either `num_blocks` or
-                `target_num_rows_per_block` must be set, but not both. When
-                `target_num_rows_per_block` is set, it only repartitions
-                :class:`Dataset` :ref:`blocks <dataset_concept>` that are larger than
-                `target_num_rows_per_block`. Note that the system will internally
-                figure out the number of rows per :ref:`blocks <dataset_concept>` for
-                optimal execution, based on the `target_num_rows_per_block`. This is
-                the current behavior because of the implementation and may change in
-                the future.
-            strict: If ``True``, ``repartition`` guarantees that all output blocks,
-                except for the last one, will have exactly ``target_num_rows_per_block`` rows.
-                If ``False``, ``repartition`` uses best-effort bundling and may produce at most
-                one block smaller than ``target_num_rows_per_block`` per input block without
-                forcing exact sizes through block splitting.
-                This parameter is only used with ``target_num_rows_per_block``.
-                Defaults to ``False``.
+            target_num_rows_per_block: [Experimental] The target number of rows per
+                output block in streaming mode (no shuffling). Set either
+                ``num_blocks`` or ``target_num_rows_per_block``, but not both.
+            strict: If ``True``, Ray Data can combine rows from different input
+                blocks. Every output block except the last contains exactly
+                ``target_num_rows_per_block`` rows. If ``False`` (the default),
+                smaller blocks from different inputs may stay separate. Ray
+                Data may produce at most one output block below the target
+                per input block.
+                Applies only to ``target_num_rows_per_block``.
             shuffle: Whether to perform a distributed shuffle during the
                 repartition. When shuffle is enabled, each output block
                 contains a subset of data rows from each input block, which
