@@ -9,8 +9,13 @@ import pytest
 import ray
 from ray._common.test_utils import wait_for_condition
 from ray.data._internal.iterator.push_split_coordinator import (
+    UNBOUNDED_WINDOW_ROWS,
     PushSplitCoordinator,
+    _rows_to_charge,
     _SplitFlow,
+)
+from ray.data._internal.iterator.push_split_iterator import (
+    PushSplitReceiverMixin,
 )
 from ray.data._internal.util import create_streaming_split_dataset
 
@@ -36,6 +41,31 @@ def test_flow_window_math():
     flow.report(target_rows=100, consumed_rows=60, consumed_bytes=600)
     assert flow.rows_to_send() == 40
     assert flow.in_flight_bytes() == 600
+
+
+@pytest.mark.parametrize(
+    "num_rows,target_rows,expected",
+    [
+        # A block of known size takes its own rows.
+        (10, 100, 10),
+        (10, UNBOUNDED_WINDOW_ROWS, 10),
+        # A block of unknown size takes the full window.
+        (None, 100, 100),
+        (None, 0, 1),
+        # An unbounded window paces nothing, so the block takes one row and
+        # doesn't hold back the blocks after it.
+        (None, UNBOUNDED_WINDOW_ROWS, 1),
+    ],
+)
+def test_rows_to_charge(num_rows, target_rows, expected):
+    assert _rows_to_charge(num_rows, target_rows) == expected
+
+
+def test_flow_unbounded_window_keeps_room_after_unknown_size_block():
+    flow = _SplitFlow()
+    flow.report(UNBOUNDED_WINDOW_ROWS, 0, 0)
+    flow.record_push(_rows_to_charge(None, flow.target_rows), 100)
+    assert flow.rows_to_send() > 0
 
 
 def test_flow_finish_clears_contribution():
@@ -105,6 +135,13 @@ def test_flow_wait_for_room_wakes_on_report():
 # ---------------------------------------------------------------------------
 
 
+@ray.remote(num_cpus=0)
+class _Receiver(PushSplitReceiverMixin):
+    # No iterator creates receive state for these keys, so any deliveries
+    # are dropped.
+    pass
+
+
 def _get(ref: Any) -> Any:
     # Actor method results are untyped; keep type checkers from assuming the
     # list overload of ray.get.
@@ -116,7 +153,17 @@ def _make_coordinator(num_rows: int = 100, n: int = 2):
         ray.data.range(num_rows), n, equal=True
     )
     # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.options
-    return PushSplitCoordinator.options(max_concurrency=n + 2).remote(split_dataset, n)
+    coordinator = PushSplitCoordinator.options(max_concurrency=n + 2).remote(
+        split_dataset, n
+    )
+    ray.get(
+        [
+            # pyrefly: ignore[missing-attribute]  # @ray.remote hides .remote
+            coordinator.register_consumer.remote(i, _Receiver.remote(), key=f"test:{i}")
+            for i in range(n)
+        ]
+    )
+    return coordinator
 
 
 def test_barrier_starts_one_epoch_for_all_splits(ray_start_regular_shared):
@@ -173,6 +220,13 @@ def test_teardown_failure_fails_epoch_for_all_splits(ray_start_regular_shared):
     assert epochs[0] == epochs[1]
 
 
+def test_register_rejects_out_of_range_split(ray_start_regular_shared):
+    coordinator = _make_coordinator()
+    receiver = _Receiver.remote()  # pyrefly: ignore[missing-attribute]
+    with pytest.raises(ValueError, match="split_idx must be between"):
+        _get(coordinator.register_consumer.remote(2, receiver, key="test:2"))
+
+
 def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
     coordinator = _make_coordinator()
     ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
@@ -192,6 +246,21 @@ def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
     state = _get(coordinator.debug_state.remote())
     assert state["target_rows"] == {0: 0, 1: 0}
     assert state["rows_consumed"] == {0: 0, 1: 0}
+
+
+def test_shutdown_executor_stops_pushers(ray_start_regular_shared):
+    coordinator = _make_coordinator()
+    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+
+    def _num_live_pushers(self) -> int:
+        return sum(t.is_alive() for t in self._pusher_threads)
+
+    assert _get(coordinator.__ray_call__.remote(_num_live_pushers)) == 2
+
+    _get(coordinator.shutdown_executor.remote())
+    wait_for_condition(
+        lambda: _get(coordinator.__ray_call__.remote(_num_live_pushers)) == 0
+    )
 
 
 def test_executor_shuts_down_after_all_splits_finish(ray_start_regular_shared):

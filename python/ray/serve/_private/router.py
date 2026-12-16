@@ -222,14 +222,17 @@ class RouterMetricsManager:
             event_loop.call_soon_threadsafe(create_metrics_task)
 
     @contextmanager
-    def wrap_request_assignment(self, request_meta: RequestMetadata):
+    def wrap_request_assignment(
+        self, request_meta: RequestMetadata, enforce_queue_limit: bool = True
+    ):
         max_queued_requests = (
             self._deployment_config.max_queued_requests
             if self._deployment_config is not None
             else -1
         )
         if (
-            max_queued_requests != -1
+            enforce_queue_limit
+            and max_queued_requests != -1
             and self.num_queued_requests >= max_queued_requests
         ):
             # Due to the async nature of request handling, we may reject more requests
@@ -274,6 +277,7 @@ class RouterMetricsManager:
             if not is_retry and self.should_send_scaled_to_zero_optimized_push(
                 curr_num_replicas=num_curr_replicas
             ):
+                self._add_autoscaling_metrics_point()
                 self.push_autoscaling_metrics_to_controller()
 
             yield
@@ -328,6 +332,7 @@ class RouterMetricsManager:
             # least one queued request on this router, then immediately
             # push handle metric to the controller.
             if self.should_send_scaled_to_zero_optimized_push(curr_num_replicas):
+                self._add_autoscaling_metrics_point()
                 self.push_autoscaling_metrics_to_controller()
 
             # Record number of queued + ongoing requests at regular
@@ -955,12 +960,12 @@ class AsyncioRouter:
         if isinstance(result, ActorDiedError):
             return result
 
-        if isinstance(result, RayTaskError) and isinstance(
-            getattr(result, "cause", None), ActorDiedError
-        ):
-            # RayTaskError wrapping ActorDiedError (e.g., from failed object ref
-            # resolution in chained deployment calls).
-            return result.cause
+        if isinstance(result, RayTaskError):
+            cause = getattr(result, "cause", None)
+            if isinstance(cause, ActorDiedError):
+                # RayTaskError wrapping ActorDiedError (e.g., from failed object ref
+                # resolution in chained deployment calls).
+                return cause
 
         return None
 
@@ -1266,8 +1271,9 @@ class AsyncioRouter:
           1. Refuses immediately if the deployment is unavailable.
           2. Waits for the router to finish initial setup before routing.
           3. Refuses with backpressure if the queue limit is already
-             reached; otherwise the request counts against router-level
-             request and queue metrics for the duration of routing.
+             reached, unless ``_reserve=False``; otherwise the request counts
+             against router-level request and queue metrics for the duration
+             of routing.
           4. Resolves the request arguments (which may block on
              upstream responses).
           5. Picks a replica and asks it to hold capacity. Retries on
@@ -1290,7 +1296,12 @@ class AsyncioRouter:
 
         await self._request_router_initialized.wait()
 
-        with self._metrics_manager.wrap_request_assignment(request_meta):
+        # Pick-only callers send the request to the replica directly, and the
+        # replica enforces max_queued_requests on that path. Concurrent picks
+        # are not queued requests.
+        with self._metrics_manager.wrap_request_assignment(
+            request_meta, enforce_queue_limit=reserve
+        ):
             pr = PendingRequest(
                 args=list(request_args),
                 kwargs=request_kwargs,
@@ -1308,13 +1319,17 @@ class AsyncioRouter:
                 # retry loop with the same PendingRequest, without probing or
                 # reserving capacity on replicas. Close the generator to clean up
                 # its backoff accounting on success and cancellation.
-                candidates = self._active_request_router._choose_replicas_with_backoff(
-                    pr
-                )
-                try:
-                    replica = (await candidates.__anext__())[0]
-                finally:
-                    await candidates.aclose()
+                with self._metrics_manager.wrap_queued_request(
+                    is_retry=False,
+                    num_curr_replicas=len(self._active_request_router.curr_replicas),
+                ):
+                    candidates = (
+                        self._active_request_router._choose_replicas_with_backoff(pr)
+                    )
+                    try:
+                        replica = (await candidates.__anext__())[0]
+                    finally:
+                        await candidates.aclose()
                 slot_token = None
                 # Pick-only callers send the request themselves (e.g. the
                 # direct-streaming LLM ingress router through HAProxy), so this

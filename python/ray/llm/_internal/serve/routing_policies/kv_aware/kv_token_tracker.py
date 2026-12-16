@@ -1,19 +1,33 @@
 import asyncio
 import hashlib
 import logging
-import math
-import time
-from collections import OrderedDict
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    TypedDict,
+)
 
 import ray
 from ray import serve
+from ray._common.network_utils import find_free_port
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DEFAULT_KV_INDEXER_THREADS,
+    DEFAULT_SESSION_AFFINITY_TTL_S,
     KV_INDEXER_THREADS_KEY,
-    LIFECYCLE_EVENT_BROADCAST_TIMEOUT_S,
-    REQUEST_TRACKING_TTL_S,
+    KV_LIFECYCLE_METADATA_KEY,
+    KV_REPLICA_SYNC_METADATA_KEY,
+    KV_TOKEN_METADATA_KEY,
+    OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
+    RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S,
+    SELECTION_MODEL_NAME,
+    SELECTION_ROUTING_GROUP,
+    SESSION_AFFINITY_MODE,
 )
 from ray.serve._private.common import DeploymentTargetInfo
 from ray.serve._private.constants import (
@@ -22,28 +36,18 @@ from ray.serve._private.constants import (
     SERVE_NAMESPACE,
 )
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
-from ray.serve.exceptions import RayServeException
 
 if TYPE_CHECKING:
     from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
 
-# Dynamo's selection service keys all worker, indexer, and load state by
-# (model_name, tenant_id). KVTokenTracker instantiates a selection service and
-# serves exactly one model, so a single fixed key scopes all of its workers
-# together.
-_MODEL_NAME = "default"
-_TENANT_ID = "default"
+# Attempts to bind the replica mesh port before giving up.
+_REPLICA_SYNC_BIND_ATTEMPTS = 3
 
-# Hooks a replica may invoke through ``KVTokenTracker.on_lifecycle_events``.
-LIFECYCLE_HOOKS = frozenset(
-    {
-        "on_prefill_complete",
-        "on_decode_progress",
-        "on_request_completed",
-    }
-)
+# Backoff bounds for retrying a failed endpoint update.
+_ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
+_ENDPOINT_SYNC_RETRY_MAX_S = 30.0
 
 
 def get_worker_id(replica_unique_id: str) -> int:
@@ -53,28 +57,23 @@ def get_worker_id(replica_unique_id: str) -> int:
     )
 
 
-@dataclass
-class RequestLifecycle:
-    """In-flight request load state while the request is served by a replica."""
+def _get_endpoint(routing_stats: Dict[str, Any], key: str) -> Optional[str]:
+    """Return the endpoint a replica advertises under ``key`` in its routing stats."""
+    metadata = routing_stats.get(key)
+    if isinstance(metadata, dict):
+        return metadata.get("endpoint") or None
+    return None
 
-    worker_id: int
-    prompt_tokens: int = 0
-    # Client-provided output-length estimate (``sampling_params.max_tokens``);
-    # weights each decode block's load by how much generation remains.
-    expected_output_tokens: Optional[int] = None
-    prefill_completed: bool = False
-    output_tokens: int = 0
-    # Running count of KV blocks (prompt + output) the request occupies; the
-    # cursor for booking each newly crossed decode block.
-    total_blocks: int = 0
-    # Monotonic admission time, for the TTL eviction sweep.
-    created_at: float = field(default_factory=time.monotonic)
+
+def get_token_endpoint(routing_stats: Dict[str, Any]) -> Optional[str]:
+    """Return the prompt-token endpoint a replica advertises in its routing stats."""
+    return _get_endpoint(routing_stats, KV_TOKEN_METADATA_KEY)
 
 
 class WorkerSelection(TypedDict):
     """The worker chosen by ``KVTokenTracker.select_worker`` for a request."""
 
-    # The chosen worker.
+    # The chosen LLMServer worker.
     worker_id: int
     # Data-parallel rank within the worker.
     dp_rank: int
@@ -84,88 +83,97 @@ class WorkerSelection(TypedDict):
     effective_prefill_tokens: int
 
 
-class ReservationBroadcast(TypedDict):
-    """Selected-worker booking state replicated to peer ingress routers."""
+class _SubscriptionReconciler:
+    """Keeps one set of selection service subscriptions (LLMServer lifecycle
+    publishers, or other LLMRouters' replica mesh endpoints) equal to the
+    endpoints in the latest LongPoll snapshot passed to ``update``.
 
-    request_id: str
-    source_ingress_replica_rank: Optional[int]
-    worker_id: int
-    dp_rank: int
-    sequence_hashes: List[int]
-    isl_tokens: int
-    expected_output_tokens: Optional[int]
-    effective_prefill_tokens: int
-    # Must match the name vLLM stamped on the request's KV-cache events, so a
-    # peer's selection service books this reservation in the same LoRA
-    # namespace the selecting ingress scored it in.
-    lora_name: Optional[str]
+    Invariants:
+    - One background pass runs at a time.
+    - Each pass diffs the latest snapshot against the service's actual set, so
+      repeated or stale snapshots are idempotent.
+    - Failed calls are retried with backoff; a new snapshot ends the wait.
+    - The task exits only after a pass fully applies the latest snapshot.
 
-
-class ReservationBroadcastForwarder:
-    """Best-effort background replication of selected-worker reservations.
-
-    ``report`` only enqueues the selected-worker booking facts Dynamo already
-    returned. Sending the broadcast and waiting for its results happen on the
-    delivery task, off the request's selection and dispatch path.
+    ``kind`` names the set in log messages.
     """
 
-    def __init__(self, handle: Any):
-        self._handle = handle
-        if getattr(handle, "is_initialized", True) is False:
-            # Keep broadcast routing off the ingress replica's request loop.
-            handle._init(_run_router_in_separate_loop=True)
-        self._reservations: asyncio.Queue = asyncio.Queue()
-        self._delivery_task: Optional[asyncio.Task] = None
+    def __init__(
+        self,
+        kind: str,
+        list_endpoints: Callable[[], List[str]],
+        register: Callable[[str], Awaitable[bool]],
+        deregister: Callable[[str], Awaitable[bool]],
+    ):
+        self._kind = kind
+        self._list = list_endpoints
+        self._register = register
+        self._deregister = deregister
+        self._desired: Set[str] = set()
+        # Set when ``_desired`` changes; cleared at the start of each pass.
+        self._changed = asyncio.Event()
+        self._task: Optional[asyncio.Task] = None
 
-    def report(self, reservation: ReservationBroadcast) -> None:
-        if self._delivery_task is None or self._delivery_task.done():
-            self._delivery_task = asyncio.get_running_loop().create_task(
-                self._deliver()
-            )
-        self._reservations.put_nowait(reservation)
+    def update(self, desired: Set[str]) -> None:
+        """Converge on ``desired`` in the background."""
+        if desired == self._desired:
+            return
+        self._desired = desired
+        self._changed.set()
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._sync())
 
-    async def _deliver(self) -> None:
+    async def _sync(self) -> None:
+        delay = _ENDPOINT_SYNC_RETRY_INITIAL_S
         while True:
-            batch = [await self._reservations.get()]
-            while not self._reservations.empty():
-                batch.append(self._reservations.get_nowait())
+            self._changed.clear()
+            desired = self._desired
             try:
-                results = await self._handle.broadcast(
-                    "on_reservations_created", batch
-                ).results_async(
-                    timeout_s=LIFECYCLE_EVENT_BROADCAST_TIMEOUT_S,
+                actual = set(self._list())
+                removed, added = actual - desired, desired - actual
+                results = await asyncio.gather(
+                    *map(self._deregister, removed),
+                    *map(self._register, added),
                     return_exceptions=True,
                 )
-                errors = [r for r in results if isinstance(r, Exception)]
-                if errors:
-                    logger.warning(
-                        "KV reservation broadcasts dropped on %d/%d ingress "
-                        "replicas: %s",
-                        len(errors),
-                        len(results),
-                        errors[0],
-                    )
             except Exception as e:
-                logger.warning(
-                    "Dropping selection service reservation broadcast: %s", e
+                removed, added, results = set(), set(), [e]
+            if removed or added:
+                logger.info(
+                    "KV %ss updated: +%d -%d, %d expected.",
+                    self._kind,
+                    len(added),
+                    len(removed),
+                    len(desired),
                 )
-            finally:
-                for _ in batch:
-                    self._reservations.task_done()
+            errors = [result for result in results if isinstance(result, Exception)]
+            if errors:
+                logger.warning(
+                    "Failed to update %d KV %s(s); retrying in %.0fs: %s",
+                    len(errors),
+                    self._kind,
+                    delay,
+                    errors[0],
+                )
+                # Retry after the backoff, or as soon as membership changes.
+                try:
+                    await asyncio.wait_for(self._changed.wait(), delay)
+                except asyncio.TimeoutError:
+                    pass
+                delay = min(2 * delay, _ENDPOINT_SYNC_RETRY_MAX_S)
+            elif not self._changed.is_set():
+                return
 
-    async def flush(self) -> None:
-        """Wait until every reported reservation broadcast has been attempted."""
-        await self._reservations.join()
-
-    def close(self) -> None:
-        if self._delivery_task is not None:
-            self._delivery_task.cancel()
-            self._delivery_task = None
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
 
 
 class KVTokenTracker:
-    """Tracks per-replica KV-cache overlap and token load inside the LLMRouter
-    ingress replica.
+    """Tracks per-replica KV-cache overlap, token load, and session affinity
+    inside the LLMRouter ingress replica.
 
     Built by the LLMRouter ingress replica via ``build_kv_token_tracker``, so
     ``select_worker`` is a local call on the ingress event loop.
@@ -176,70 +184,113 @@ class KVTokenTracker:
     3. The ``SelectionService`` maintains a global KV index radix tree, fed by
        every replica's KV events; each node records which workers hold that KV block.
     4. Scoring (``select_worker``) atomically ranks candidate workers by
-       KV-cache overlap and current token load, reserves the chosen worker, and
-       records local lifecycle state. The selected reservation is replicated to
-       peer ingress replicas in the background so every selection service can
-       apply the engine's subsequent lifecycle events. A separate
+       KV-cache overlap and current token load, and reserves the chosen
+       worker. A request with a session id reuses its
+       session's bound worker while that worker remains a candidate; otherwise
+       the selected worker becomes the session's new binding. A separate
        select-then-reserve flow causes herding because concurrent requests can
        select the same worker from stale load state before any reservation is
        visible.
+    5. The selection service replicates bookings and session bindings to peer
+       LLMRouters over the replica mesh.
+    6. Every LLMServer publishes its requests' lifecycle events and every
+       router's selection service subscribes to all of them, so a request's
+       load is released on every router even if the one that selected it is gone.
+
+    Both run in the selection service, off the router's event loop. Only events
+    sent after a subscription connects are delivered; the selection service
+    expires a booking DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS (300 s by default)
+    after it's made.
     """
 
     def __init__(
         self,
         indexer_threads: int = DEFAULT_KV_INDEXER_THREADS,
         serve_deployment_id: Optional[Any] = None,
-        ingress_replica_rank: Optional[int] = None,
+        session_affinity_ttl_s: float = DEFAULT_SESSION_AFFINITY_TTL_S,
     ):
         # The tracked LLMServer deployment id, passed in by the LLMRouter
         # that builds the tracker.
         self._serve_deployment_id = serve_deployment_id
-        self._ingress_replica_rank = ingress_replica_rank
-        if self._ingress_replica_rank is None:
-            try:
-                replica_rank = serve.get_replica_context().rank
-            except RayServeException:
-                replica_rank = None
-            if replica_rank is not None:
-                self._ingress_replica_rank = replica_rank.rank
+        # The other replicas of this LLMRouter deployment are its mesh peers.
+        self._router_replica_id = serve.get_replica_context().replica_id
+        # Set with the selection service.
+        self._replica_peers: Optional[_SubscriptionReconciler] = None
+        self._lifecycle_sources: Optional[_SubscriptionReconciler] = None
         # KV-cache block size, learned once from the first replica's reported
         # engine config and passed to the selection service, which uses it to
         # track the worker's active load and index its KV blocks for overlap.
         self._block_size: Optional[int] = None
         self._indexer_threads = indexer_threads
+        self._session_affinity_ttl_s = session_affinity_ttl_s
         # _replica_id_by_worker maps a Dynamo worker id to the running replica's full
         # id string, kept in sync with the deployment's live replicas over LongPoll.
         # NOTE (jeffreywang): _replica_id_by_worker is later used by select_worker
         # to get candidate workers to route among.
         self._replica_id_by_worker: Dict[int, str] = {}
-        # Per-request state that the lifecycle hooks need, keyed by request id, serves
-        # the following purposes:
-        #   1. Block cursor: Turn cumulative decode tokens into add_output_block deltas.
-        #   2. expected_output_tokens for decode-block decay weighting.
-        #   3. In-flight request set: Free reservation exactly once.
-        # Ordered oldest-first so the TTL sweep pops stale entries off the front.
-        self._requests: "OrderedDict[str, RequestLifecycle]" = OrderedDict()
-        # Reverse index of in-flight request ids per worker, kept in lockstep with
-        # _requests, so remove_worker is O(k) in the worker's requests, not O(N).
-        self._request_ids_by_worker: Dict[int, Set[str]] = {}
-        # Request ids whose completion arrived before their reservation broadcast.
-        # Ordered oldest-first so the stale sweep can bound memory.
-        self._completed_request_ids: "OrderedDict[str, float]" = OrderedDict()
+        # Connects to the token endpoints of newly joined workers.
+        self._on_token_endpoints: Optional[Callable[[List[str]], None]] = None
+        self._autoscaling_metrics_callback: Optional[
+            Callable[[Dict[str, int]], None]
+        ] = None
+        self._autoscaling_metrics_task: Optional[asyncio.Task] = None
         self._pending_tasks: Set[asyncio.Task] = set()
-        self._reservation_forwarder: Optional[ReservationBroadcastForwarder] = None
-        self._reservation_updates: asyncio.Queue = asyncio.Queue()
-        self._reservation_apply_task: Optional[asyncio.Task] = None
         self._long_poll_client: Optional[LongPollClient] = None
+        self._stopping = False
         self._create_selection_service()
         self._start_replica_tracking()
 
-    def get_block_size(self) -> int:
-        """Return the KV-cache block size used for decode-block accounting."""
-        return self._block_size
+    def subscribe_token_endpoints(self, callback: Callable[[List[str]], None]) -> None:
+        """Call ``callback`` with the token endpoints of workers as they join.
 
-    def start_reservation_broadcast(self, handle: Any) -> None:
-        """Configure background reservation replication to this deployment."""
-        self._reservation_forwarder = ReservationBroadcastForwarder(handle)
+        Must be called before the event loop runs the first replica update.
+        """
+        self._on_token_endpoints = callback
+
+    def set_autoscaling_metrics_callback(
+        self, callback: Callable[[Dict[str, int]], None]
+    ) -> None:
+        """Set the local callback for router-owned autoscaling metrics.
+
+        Snapshots refresh at the configured interval and after local selections.
+        """
+        self._autoscaling_metrics_callback = callback
+        if self._autoscaling_metrics_task is None:
+            self._autoscaling_metrics_task = asyncio.create_task(
+                self._publish_autoscaling_snapshots()
+            )
+
+    async def get_autoscaling_snapshot(self) -> Dict[str, int]:
+        """Return the workload of all in-flight requests, as this router's
+        selection service sees it."""
+        return self._get_autoscaling_snapshot()
+
+    def _get_autoscaling_snapshot(self) -> Dict[str, int]:
+        # The selection service applies every router's bookings and every
+        # LLMServer's lifecycle events, so this covers all routers' requests.
+        outstanding_prefill_tokens = 0
+        if self._svc is not None:
+            for model in self._svc.loads(
+                model_name=SELECTION_MODEL_NAME, routing_group=SELECTION_ROUTING_GROUP
+            ):
+                for load in model["loads"]:
+                    outstanding_prefill_tokens += load["potential_prefill_tokens"]
+        return {OUTSTANDING_EFFECTIVE_PREFILL_TOKENS: outstanding_prefill_tokens}
+
+    def _publish_autoscaling_snapshot(self) -> None:
+        if self._autoscaling_metrics_callback is None:
+            return
+        # A raising callback must not fail the selection that triggered it.
+        try:
+            self._autoscaling_metrics_callback(self._get_autoscaling_snapshot())
+        except Exception:
+            logger.exception("Autoscaling metrics callback failed.")
+
+    async def _publish_autoscaling_snapshots(self) -> None:
+        # Dynamo applies worker and peer events without invoking Python hooks.
+        while True:
+            await asyncio.sleep(RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S)
+            self._publish_autoscaling_snapshot()
 
     def _create_selection_service(self) -> None:
         """Create the router-local Dynamo selection service for this deployment."""
@@ -255,24 +306,64 @@ class KVTokenTracker:
             )
             return
 
-        self._svc = SelectionService(indexer_threads=self._indexer_threads)
+        # The selection service rejects port 0, so probe a free port and retry if
+        # another process takes it first.
+        for attempt in range(1, _REPLICA_SYNC_BIND_ATTEMPTS + 1):
+            self._replica_sync_port = find_free_port()
+            try:
+                self._svc = SelectionService(
+                    indexer_threads=self._indexer_threads,
+                    replica_sync_port=self._replica_sync_port,
+                    session_affinity_ttl_secs=self._session_affinity_ttl_s or None,
+                    session_affinity_mode=SESSION_AFFINITY_MODE,
+                )
+                break
+            except Exception as e:
+                if attempt == _REPLICA_SYNC_BIND_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Failed to create the selection service on Dynamo mesh "
+                    "port %d; retrying on another port: %s",
+                    self._replica_sync_port,
+                    e,
+                )
         logger.info(
-            "Dynamo SelectionService created (indexer threads %d).",
+            "Selection service created (indexer threads %d, Dynamo mesh port %s).",
             self._indexer_threads,
+            self._replica_sync_port,
+        )
+        self._replica_peers = _SubscriptionReconciler(
+            "LLMRouter mesh peer",
+            self._svc.list_replica_peers,
+            self._svc.register_replica_peer,
+            self._svc.deregister_replica_peer,
+        )
+        self._lifecycle_sources = _SubscriptionReconciler(
+            "LLMServer -> LLMRouter lifecycle event source",
+            self._svc.list_worker_publishers,
+            self._svc.register_worker_publisher,
+            self._svc.deregister_worker_publisher,
         )
 
     def _start_replica_tracking(self) -> None:
         """Subscribe to this deployment's running replicas via LongPollClient."""
         deployment_id = self._serve_deployment_id
         controller = ray.get_actor(SERVE_CONTROLLER_NAME, namespace=SERVE_NAMESPACE)
+        key_listeners = {
+            # LLMServer replicas: the selectable workers.
+            (
+                LongPollNamespace.DEPLOYMENT_TARGETS,
+                deployment_id,
+            ): self._on_deployment_targets,
+            # LLMRouter replicas: the replica mesh peers.
+            (
+                LongPollNamespace.DEPLOYMENT_TARGETS,
+                self._router_replica_id.deployment_id,
+            ): self._on_router_targets,
+        }
         self._long_poll_client = LongPollClient(
             controller,
-            {
-                (
-                    LongPollNamespace.DEPLOYMENT_TARGETS,
-                    deployment_id,
-                ): self._on_deployment_targets,
-            },
+            key_listeners,
             # Built inside the LLMRouter ingress replica's async __init__, so this
             # binds LongPoll callbacks to that event loop.
             call_in_event_loop=asyncio.get_running_loop(),
@@ -320,9 +411,14 @@ class KVTokenTracker:
 
         Each replica advertises its KV-events endpoint via ``record_routing_stats``
         (carried in ``RunningReplicaInfo.routing_stats``); newly advertised replicas
-        are registered with the selection service and departed ones evicted.
+        are registered with the selection service and departed ones evicted, and
+        their lifecycle endpoints are subscribed to.
         """
+        if self._stopping:
+            return
         members: Dict[int, tuple] = {}
+        token_endpoints: Dict[int, str] = {}
+        lifecycle_sources: Set[str] = set()
         for replica in target_info.running_replicas:
             worker_id = get_worker_id(replica.replica_id.unique_id)
             kv_event_metadata = replica.routing_stats.get("kv_event_metadata")
@@ -331,6 +427,16 @@ class KVTokenTracker:
                     replica.replica_id.to_full_id_str(),
                     kv_event_metadata,
                 )
+                token_endpoint = get_token_endpoint(replica.routing_stats)
+                if token_endpoint:
+                    token_endpoints[worker_id] = token_endpoint
+                lifecycle_endpoint = _get_endpoint(
+                    replica.routing_stats, KV_LIFECYCLE_METADATA_KEY
+                )
+                if lifecycle_endpoint:
+                    lifecycle_sources.add(lifecycle_endpoint)
+        if self._lifecycle_sources is not None:
+            self._lifecycle_sources.update(lifecycle_sources)
 
         registered = set(self._replica_id_by_worker)
         added = members.keys() - registered
@@ -339,13 +445,18 @@ class KVTokenTracker:
         for worker_id in removed:
             self.remove_worker(worker_id)
             self._replica_id_by_worker.pop(worker_id, None)
+        new_token_endpoints = []
         for worker_id in added:
             replica_id, kv_event_metadata = members[worker_id]
             self._register_block_size(kv_event_metadata["block_size"], replica_id)
             self._replica_id_by_worker[worker_id] = replica_id
+            if worker_id in token_endpoints:
+                new_token_endpoints.append(token_endpoints[worker_id])
             self._schedule(
                 self._upsert_worker(worker_id, replica_id, kv_event_metadata)
             )
+        if new_token_endpoints and self._on_token_endpoints is not None:
+            self._on_token_endpoints(new_token_endpoints)
 
         if added or removed:
             logger.info(
@@ -355,15 +466,52 @@ class KVTokenTracker:
                 len(self._replica_id_by_worker),
             )
 
+    async def shutdown(self) -> None:
+        """Stop membership updates and release the selection service's sockets."""
+        # stop() does not cancel LongPoll callbacks already queued on this loop.
+        self._stopping = True
+        if self._long_poll_client is not None:
+            self._long_poll_client.stop()
+            self._long_poll_client = None
+        tasks = list(self._pending_tasks)
+        if self._autoscaling_metrics_task is not None:
+            tasks.append(self._autoscaling_metrics_task)
+            self._autoscaling_metrics_task = None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for endpoints in (self._replica_peers, self._lifecycle_sources):
+            if endpoints is not None:
+                await endpoints.stop()
+        if self._svc is not None:
+            await self._svc.shutdown_async()
+            self._svc = None
+
+    def replica_sync_routing_stats(self) -> Dict[str, Any]:
+        """Routing stats advertising this router's replica mesh endpoint."""
+        if self._svc is None:
+            return {}
+        endpoint = f"tcp://{ray.util.get_node_ip_address()}:{self._replica_sync_port}"
+        return {KV_REPLICA_SYNC_METADATA_KEY: {"endpoint": endpoint}}
+
+    def _on_router_targets(self, target_info: DeploymentTargetInfo) -> None:
+        """LongPoll listener: sync the replica mesh peers with the other running
+        LLMRouter replicas."""
+        if self._stopping or self._replica_peers is None:
+            return
+        peers: Set[str] = set()
+        for replica in target_info.running_replicas:
+            endpoint = _get_endpoint(
+                replica.routing_stats, KV_REPLICA_SYNC_METADATA_KEY
+            )
+            if endpoint and replica.replica_id != self._router_replica_id:
+                peers.add(endpoint)
+        self._replica_peers.update(peers)
+
     def remove_worker(self, worker_id: int) -> None:
-        """Evict a departed replica's worker and its KV blocks from the
-        selection service.
+        """Evict a departed replica's worker, its KV blocks and the load of its
+        in-flight requests from the selection service.
         """
-        # Drop the departed replica's in-flight requests; their completions can
-        # never arrive, so they would otherwise leak. delete_worker below frees
-        # their load in the service, so no per-request free_reservation is needed.
-        for request_id in self._request_ids_by_worker.pop(worker_id, set()):
-            self._requests.pop(request_id, None)
         if self._svc is None:
             return
         self._schedule(self._svc.delete_worker(worker_id))
@@ -382,8 +530,8 @@ class KVTokenTracker:
         await self._svc.upsert_worker(
             {
                 "worker_id": worker_id,
-                "model_name": _MODEL_NAME,
-                "tenant_id": _TENANT_ID,
+                "model_name": SELECTION_MODEL_NAME,
+                "routing_group": SELECTION_ROUTING_GROUP,
                 # NOTE: SelectionService requires endpoint to be non-empty although it's left
                 # unused under an external runtime like Ray Serve LLM.
                 # TODO (jeffreywang): Allow empty endpoints upstream.
@@ -416,21 +564,25 @@ class KVTokenTracker:
         allowed_worker_ids: List[int],
         expected_output_tokens: Optional[int] = None,
         lora_name: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> WorkerSelection:
         """Score the allowed workers for a request based on KV-cache overlap and
         load and pick the best one.
+
+        Session requests reuse their selected worker while it remains eligible
+        and session affinity hasn't expired. Every request still reserves load.
 
         Args:
             request_id: Unique identifier for the request being routed.
             token_ids: Prompt token ids used to compute KV-cache overlap.
             allowed_worker_ids: Candidate worker ids the router may select from.
-            expected_output_tokens: The request's output-token cap. With
-                select-time reservation this lets selection service decay decode
-                load without per-token progress events.
+            expected_output_tokens: The request's output-token cap, passed to
+                the selection service.
             lora_name: The adapter name vLLM stamps on the request's KV-cache
                 events. The selection service salts its KV hashes with it, so
                 omitting it on a LoRA request scores against the wrong
                 namespace and never matches.
+            session_id: The request's session, if any.
 
         Returns:
             The selected worker (see ``WorkerSelection``).
@@ -445,37 +597,26 @@ class KVTokenTracker:
                 "KV-aware routing is unavailable because ai-dynamo is not "
                 "installed in the deployment's environment."
             )
-        await self._evict_stale_requests()
         request = {
-            "model_name": _MODEL_NAME,
-            "tenant_id": _TENANT_ID,
+            "model_name": SELECTION_MODEL_NAME,
+            "routing_group": SELECTION_ROUTING_GROUP,
             "selection_id": request_id,
             "token_ids": token_ids,
             "allowed_worker_ids": allowed_worker_ids,
             "expected_output_tokens": expected_output_tokens,
             "lora_name": lora_name,
+            "session_id": session_id,
         }
-        selection = await self._svc.select_and_reserve(request)
-        self._track_request_state(
-            request_id,
-            selection["worker_id"],
-            len(token_ids),
-            expected_output_tokens,
-        )
-        if self._reservation_forwarder is not None:
-            self._reservation_forwarder.report(
-                {
-                    "request_id": request_id,
-                    "source_ingress_replica_rank": self._ingress_replica_rank,
-                    "worker_id": selection["worker_id"],
-                    "dp_rank": selection["dp_rank"],
-                    "sequence_hashes": selection["sequence_hashes"],
-                    "isl_tokens": selection["isl_tokens"],
-                    "expected_output_tokens": expected_output_tokens,
-                    "effective_prefill_tokens": selection["effective_prefill_tokens"],
-                    "lora_name": lora_name,
-                }
-            )
+        reserve = asyncio.ensure_future(self._svc.select_and_reserve(request))
+        try:
+            selection = await asyncio.shield(reserve)
+        except asyncio.CancelledError:
+            # The caller can give up (HAProxy times out a slow route) after the
+            # service booked the request but before this coroutine resumes. Free
+            # that booking, or it stays booked until the service's own expiry.
+            self._schedule(self._free_abandoned_reservation(request_id, reserve))
+            raise
+        self._publish_autoscaling_snapshot()
         return {
             "worker_id": selection["worker_id"],
             "dp_rank": selection["dp_rank"],
@@ -483,207 +624,24 @@ class KVTokenTracker:
             "effective_prefill_tokens": selection["effective_prefill_tokens"],
         }
 
-    def _track_request_state(
-        self,
-        request_id: str,
-        worker_id: int,
-        prompt_tokens: int,
-        expected_output_tokens: Optional[int],
+    async def _free_abandoned_reservation(
+        self, request_id: str, reserve: "asyncio.Future"
     ) -> None:
-        old = self._requests.pop(request_id, None)
-        if old is not None:
-            self._untrack_worker_request(request_id, old.worker_id)
-        self._completed_request_ids.pop(request_id, None)
-        if self._block_size is None:
-            raise RuntimeError(
-                "KV block size is unavailable before worker registration."
-            )
-        block_size = self._block_size
-        self._requests[request_id] = RequestLifecycle(
-            worker_id=worker_id,
-            prompt_tokens=prompt_tokens,
-            expected_output_tokens=expected_output_tokens,
-            total_blocks=math.ceil(prompt_tokens / block_size),
-        )
-        self._request_ids_by_worker.setdefault(worker_id, set()).add(request_id)
-
-    async def on_reservations_created(
-        self, reservations: List[ReservationBroadcast]
-    ) -> None:
-        """Queue already-selected requests for this ingress's selection service.
-
-        This method runs as a Serve RPC on LLMRouter replicas. Keep it short:
-        route handling shares the same replica, so the heavier Dynamo
-        ``create_reservation`` calls are applied by a background task.
-        """
-        if self._svc is None or self._block_size is None:
-            return
-        pending = []
-        for reservation in reservations:
-            # The selecting ingress receives its own broadcast after it has
-            # already booked the atomic reservation. It must skip even if the
-            # request already completed locally before the broadcast arrived.
-            if reservation["source_ingress_replica_rank"] == self._ingress_replica_rank:
-                continue
-            pending.append(reservation)
-        if not pending:
-            return
-        if self._reservation_apply_task is None or self._reservation_apply_task.done():
-            self._reservation_apply_task = asyncio.create_task(
-                self._apply_reservation_updates()
-            )
-        self._reservation_updates.put_nowait(pending)
-
-    async def _apply_reservation_updates(self) -> None:
-        while True:
-            batches = [await self._reservation_updates.get()]
-            while not self._reservation_updates.empty():
-                batches.append(self._reservation_updates.get_nowait())
-            reservations = [reservation for batch in batches for reservation in batch]
-            try:
-                await self._apply_reservations(reservations)
-            except Exception:
-                logger.exception("Failed to apply KV reservation broadcast batch.")
-            finally:
-                for _ in batches:
-                    self._reservation_updates.task_done()
-
-    async def _apply_reservations(
-        self, reservations: List[ReservationBroadcast]
-    ) -> None:
-        await self._evict_stale_requests()
-        for reservation in reservations:
-            request_id = reservation["request_id"]
-            if (
-                request_id in self._requests
-                or request_id in self._completed_request_ids
-            ):
-                continue
-            await self._svc.create_reservation(
-                {
-                    "model_name": _MODEL_NAME,
-                    "tenant_id": _TENANT_ID,
-                    "selection_id": request_id,
-                    "worker_id": reservation["worker_id"],
-                    "dp_rank": reservation["dp_rank"],
-                    "sequence_hashes": reservation["sequence_hashes"],
-                    "isl_tokens": reservation["isl_tokens"],
-                    "expected_output_tokens": reservation["expected_output_tokens"],
-                    "effective_prefill_tokens": reservation["effective_prefill_tokens"],
-                    "lora_name": reservation["lora_name"],
-                }
-            )
-            self._track_request_state(
-                request_id,
-                reservation["worker_id"],
-                reservation["isl_tokens"],
-                reservation["expected_output_tokens"],
-            )
-
-    async def on_lifecycle_events(self, events: List[tuple]) -> None:
-        """Apply a replica's ``(hook_name, args)`` lifecycle events in order.
-
-        The hooks are order-sensitive (e.g. a completion arriving before its
-        admission would resurrect an evicted request) so a replica sends its
-        events in submission order, batched into one call.
-        """
-        if self._svc is None or self._block_size is None:
-            return
-
-        for hook_name, args in events:
-            if hook_name not in LIFECYCLE_HOOKS:
-                logger.warning("Ignoring unknown lifecycle hook %s", hook_name)
-                continue
-            try:
-                await getattr(self, hook_name)(*args)
-            except Exception:
-                # One hook raising must not abort the batch and drop other events.
-                logger.exception(
-                    "KV lifecycle hook %s failed; skipping it and continuing.",
-                    hook_name,
-                )
-
-    async def on_prefill_complete(self, request_id: str) -> None:
-        """Record a request's prefill -> decode transition, dropping its prefill
-        load in the selection service."""
-        state = self._requests.get(request_id)
-        if state is None:
-            return
-        state.prefill_completed = True
-        await self._svc.prefill_complete(request_id)
-
-    async def on_decode_progress(
-        self, request_id: str, cumulative_output_tokens: int
-    ) -> None:
-        """Advance ``request_id`` to an exact cumulative output-token count,
-        booking one decode block in the selection service per crossed boundary.
-        """
-        state = self._requests.get(request_id)
-        if state is None:
-            return
-        state.output_tokens = cumulative_output_tokens
-        new_total_blocks = math.ceil(
-            (state.prompt_tokens + cumulative_output_tokens) / self._block_size
-        )
-        decay_fraction = self._get_decay_fraction(state)
-        while new_total_blocks > state.total_blocks:
-            state.total_blocks += 1
-            self._svc.add_output_block(request_id, decay_fraction=decay_fraction)
-
-    async def on_request_completed(self, request_id: str) -> None:
-        """Free ``request_id`` from the selection service's active load and the
-        local view."""
-        state = self._requests.pop(request_id, None)
-        self._mark_request_completed(request_id)
-        if state is None:
-            return
-        self._untrack_worker_request(request_id, state.worker_id)
-        await self._svc.free_reservation(request_id)
-
-    def _mark_request_completed(self, request_id: str) -> None:
-        """Remember completions that beat reservation admission on this ingress."""
-        self._completed_request_ids.pop(request_id, None)
-        self._completed_request_ids[request_id] = time.monotonic()
-
-    def _untrack_worker_request(self, request_id: str, worker_id: int) -> None:
-        """Drop a request from the per-worker reverse index, keeping it in
-        lockstep with ``_requests``."""
-        request_ids = self._request_ids_by_worker.get(worker_id)
-        if request_ids is not None:
-            request_ids.discard(request_id)
-            if not request_ids:
-                del self._request_ids_by_worker[worker_id]
-
-    async def _evict_stale_requests(self) -> None:
-        """Backstop for a lost completion on a live replica: evict requests tracked
-        past ``REQUEST_TRACKING_TTL_S``, freeing their reservations.
-        """
-        cutoff = time.monotonic() - REQUEST_TRACKING_TTL_S
-        while self._completed_request_ids:
-            request_id, completed_at = next(iter(self._completed_request_ids.items()))
-            if completed_at > cutoff:
-                break
-            self._completed_request_ids.pop(request_id, None)
-        while self._requests:
-            request_id, state = next(iter(self._requests.items()))
-            if state.created_at > cutoff:
-                break
-            self._requests.popitem(last=False)
-            self._untrack_worker_request(request_id, state.worker_id)
-            logger.warning(
-                "Evicting stale KV request %s (tracked > %ds without completion); "
-                "freeing its reservation.",
-                request_id,
-                REQUEST_TRACKING_TTL_S,
-            )
+        """Free the booking of a selection whose caller was cancelled."""
+        try:
+            await reserve
+        except Exception:
+            return  # The selection failed, so nothing was booked.
+        # Assumes request ids are unique among in-flight requests, so freeing by
+        # id can't release a later request's booking that reused this id.
+        try:
             await self._svc.free_reservation(request_id)
-
-    def _get_decay_fraction(self, state: RequestLifecycle) -> Optional[float]:
-        """Fraction of output still expected, or ``None`` without an estimate;
-        weights each decode block by how much generation remains."""
-        if not state.expected_output_tokens:
-            return None
-        return max(0.0, 1.0 - state.output_tokens / state.expected_output_tokens)
+        except Exception:
+            logger.warning(
+                "Failed to free the reservation of abandoned request %s.",
+                request_id,
+                exc_info=True,
+            )
 
 
 _KV_TOKEN_TRACKER: Optional["KVTokenTracker"] = None
@@ -698,20 +656,6 @@ def get_kv_token_tracker() -> Optional["KVTokenTracker"]:
     return _KV_TOKEN_TRACKER
 
 
-# The LLMRouter ingress deployment name (``serve.deployment(LLMRouter)`` with no
-# name override -> the class name). Engine replicas RPC its ``on_lifecycle_events``
-# handle method to book request load.
-LLM_ROUTER_DEPLOYMENT_NAME = "LLMRouter"
-
-
-def get_llm_router_handle():
-    """Handle to the in-app LLMRouter deployment, for engine replicas to reach
-    its ``on_lifecycle_events`` method. Resolved in the current Serve app.
-    """
-    app_name = serve.get_replica_context().app_name
-    return serve.get_deployment_handle(LLM_ROUTER_DEPLOYMENT_NAME, app_name=app_name)
-
-
 def build_kv_token_tracker(
     llm_config: "LLMConfig", serve_deployment_id: Any
 ) -> "KVTokenTracker":
@@ -719,7 +663,16 @@ def build_kv_token_tracker(
     so the same-process ``KVAwareRouter`` can reach it. Must be called from the
     ingress replica's event loop (the tracker binds a LongPollClient to it).
     """
+    router_config = llm_config.deployment_config.get("request_router_config") or {}
+    router_kwargs = (
+        router_config.get("request_router_kwargs", {})
+        if isinstance(router_config, dict)
+        else router_config.request_router_kwargs
+    )
     tracker = KVTokenTracker(
+        session_affinity_ttl_s=router_kwargs.get(
+            "session_affinity_ttl_s", DEFAULT_SESSION_AFFINITY_TTL_S
+        ),
         indexer_threads=llm_config.experimental_configs.get(
             KV_INDEXER_THREADS_KEY, DEFAULT_KV_INDEXER_THREADS
         ),

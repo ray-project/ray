@@ -3,9 +3,8 @@ from collections import deque
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import tree
-
 from ray._common.deprecation import deprecation_warning
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, PublicAPI, override
 from ray.rllib.utils.filter import Filter
 from ray.rllib.utils.filter_manager import FilterManager
@@ -68,8 +67,7 @@ def add_mixins(base, mixins, reversed=False):
 def force_list(
     elements: Optional[Any] = None, to_tuple: bool = False
 ) -> Union[List, Tuple]:
-    """
-    Makes sure `elements` is returned as a list, whether `elements` is a single
+    """Makes sure `elements` is returned as a list, whether `elements` is a single
     item, already a list, or a tuple.
 
     Args:
@@ -98,8 +96,7 @@ def force_list(
 def flatten_dict(
     nested: Dict[str, Any], sep: str = "/", env_steps: int = 0
 ) -> Dict[str, Any]:
-    """
-    Flattens a nested dict into a flat dict with joined keys.
+    """Flattens a nested dict into a flat dict with joined keys.
 
     Note, this is used for better serialization of nested dictionaries
     in `OfflinePreLearner.__call__` when called inside
@@ -118,7 +115,7 @@ def flatten_dict(
         A flat dictionary where each key is a path of keys in the nested dict.
     """
     flat = {}
-    # `dm_tree.flatten_with_path`` returns a list of `(path, leaf)` tuples.
+    # `tree.flatten_with_path` returns a list of `(path, leaf)` tuples.
     for path, leaf in tree.flatten_with_path(nested):
         # Create a single string key from the path.
         key = sep.join(map(str, path))
@@ -129,8 +126,7 @@ def flatten_dict(
 
 @DeveloperAPI
 def unflatten_dict(flat: Dict[str, Any], sep: str = "/") -> Dict[str, Any]:
-    """
-    Reconstructs a nested dict from a flat dict with joined keys.
+    """Reconstructs a nested dict from a flat dict with joined keys.
 
     Note, this is used for better deserialization ofr nested dictionaries
     in `Learner.update' calls in which a `ray.data.DataIterator` is used.

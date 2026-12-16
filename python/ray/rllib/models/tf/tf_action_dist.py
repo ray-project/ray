@@ -4,11 +4,10 @@ from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.models.action_dist import ActionDistribution
 from ray.rllib.models.modelv2 import ModelV2
-from ray.rllib.utils import MAX_LOG_NN_OUTPUT, MIN_LOG_NN_OUTPUT, SMALL_NUMBER
+from ray.rllib.utils import MAX_LOG_NN_OUTPUT, MIN_LOG_NN_OUTPUT, SMALL_NUMBER, tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.framework import try_import_tf, try_import_tfp
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space
@@ -498,8 +497,7 @@ class SquashedGaussian(TFActionDistribution):
 
 @OldAPIStack
 class Beta(TFActionDistribution):
-    """
-    A Beta distribution is defined on the interval [0, 1] and parameterized by
+    """A Beta distribution is defined on the interval [0, 1] and parameterized by
     shape parameters alpha and beta (also called concentration parameters).
 
     PDF(x; alpha, beta) = x**(alpha - 1) (1 - x)**(beta - 1) / Z
