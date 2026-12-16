@@ -286,6 +286,31 @@ def _raise_if_seeks_miss(decoder: "VideoDecoder") -> None:
         ) from cause
 
 
+def _frame_period(decoder: "VideoDecoder") -> Optional[float]:
+    """The average time between frames, in seconds.
+
+    That's the stream's length over its number of frames. But when a file
+    doesn't store its last frame's duration, FFmpeg 5.1 to 7.1 end the stream
+    where that frame starts, so its length covers one frame less. The header's
+    frame rate tells which, though it can be rounded, so it isn't used as is.
+    """
+    metadata = decoder.metadata
+    header_fps = metadata.average_fps_from_header
+    num_frames = metadata.num_frames_from_content
+    length = (metadata.end_stream_seconds_from_content or 0.0) - (
+        metadata.begin_stream_seconds or 0.0
+    )
+    if not num_frames or length <= 0:
+        return 1 / header_fps if header_fps else None
+    if not header_fps or num_frames == 1:
+        return length / num_frames
+    return min(
+        length / num_frames,
+        length / (num_frames - 1),
+        key=lambda period: abs(period * header_fps - 1),
+    )
+
+
 def iter_frames(
     decoder: "VideoDecoder",
     *,
@@ -317,14 +342,10 @@ def iter_frames(
     metadata = decoder.metadata
     if frames_per_batch is None:
         frames_per_batch = _default_frames_per_batch(metadata)
-    # Not `average_fps`: when a file doesn't store the last frame's duration,
-    # the exact seek mode's average comes out a little high. The header's
-    # rate is the one read_videos' decord path samples with.
-    source_fps = metadata.average_fps_from_header or metadata.average_fps
-    stride = frame_stride(source_fps, fps)
+    # The header's frame rate is the one read_videos' decord path samples with.
+    stride = frame_stride(metadata.average_fps_from_header or metadata.average_fps, fps)
 
-    begin = metadata.begin_stream_seconds or 0.0
-    period = 1 / source_fps if source_fps else None
+    begin, period = metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
     if start_seconds is None and end_seconds is None:
         indices = range(0, len(decoder), stride)
         for i in range(0, len(indices), frames_per_batch):
