@@ -9,13 +9,18 @@ import pytest
 
 import ray
 from ray.data import ActorPoolStrategy, Dataset
+from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
-from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTracker,
+    parse_lineage_task_id,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
 )
+from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
 from ray.data.tests.conftest import *  # noqa: F401, F403
@@ -137,15 +142,8 @@ def _lose(topology: Dict, tracker: LineageTracker, lost_task_id: str) -> None:
         tracker: The lineage tracker the operators share.
         lost_task_id: The lineage task ID of the task whose output was lost.
     """
-    task = DataOpTask(
-        0, MagicMock(), MagicMock(), "lost_op", lineage_task_id=lost_task_id
-    )
     _reconstruct_lost_object(
-        topology,
-        tracker,
-        MagicMock(),
-        task,
-        _lost_error(),
+        topology, tracker, lost_task_id, frozenset(), _lost_error()
     )
 
 
@@ -341,21 +339,13 @@ def test_seed_re_execution_is_stamped_only_with_plans_that_traced_to_it(
     }
 
     def lose(lost_task_id, plan_ids):
-        task = DataOpTask(
-            0,
-            MagicMock(),
-            MagicMock(),
-            "lost_op",
-            lineage_task_id=lost_task_id,
-            reconstruction_plan_ids=frozenset(plan_ids),
-        )
         calls = topology[source_op].add_output.call_args_list
         num_calls = len(calls)
         _reconstruct_lost_object(
             topology,
             tracker,
-            MagicMock(),
-            task,
+            lost_task_id,
+            frozenset(plan_ids),
             ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test"),
         )
         # The seed's re-injected input, or None if the loss joined a queued one.
@@ -468,7 +458,7 @@ def _run_to_completion(
 
 
 def test_shared_child_is_batched_until_it_is_submitted(
-    ray_start_regular_shared,  # noqa: F405
+    ray_start_regular_shared, monkeypatch  # noqa: F405
 ):
     """A child reads from two seeds, and two leaves under it are lost.
 
@@ -480,10 +470,18 @@ def test_shared_child_is_batched_until_it_is_submitted(
     That reconstruction task of the child is still queued when the second plan's
     input completes, so the second plan is batched into it and the child runs once
     for both plans.
+
+    The first seed's re-run output is shared by both plans and is in the child's
+    queued input, so it is never reported dropped: an operator that tracks block
+    memory (the actor-only backend) must keep charging it until the child consumes
+    it.
     """
     from ray.data._internal.execution.util import make_ref_bundles
 
     producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    dropped, released = [], []
+    monkeypatch.setattr(producer, "_on_withheld_outputs_dropped", dropped.extend)
+    monkeypatch.setattr(producer, "_on_withheld_outputs_released", released.extend)
 
     # First run: two seeds feed one child, which fans two blocks out to two leaves.
     seed_task_ids = [producer._lineage_task_id_for(index) for index in range(2)]
@@ -548,7 +546,14 @@ def test_shared_child_is_batched_until_it_is_submitted(
     assert not producer.has_next()
     assert consumer._batched_plans == {child_task_id: {plan_b}}
     consumer._submit_data_task(MagicMock(), released_a)
+    # The shared block is in the queued input: released, not dropped. The second
+    # plan's own re-run of the second seed is unused.
+    assert released == first_seed.block_refs
+    assert dropped == second_seed_b.block_refs
+    assert not set(first_seed.block_refs) & set(dropped)
+    # Submission clears the queued task's bookkeeping.
     assert consumer._batched_plans == {}
+    assert consumer._queued_input_block_ids == {}
     (child_task,) = consumer._data_tasks.values()
     assert child_task.reconstruction_plan_ids == frozenset({plan_a, plan_b})
 
@@ -600,6 +605,49 @@ def test_seed_targeted_by_one_plan_and_reused_by_another(
     assert _nodes(tracker)[seed_task_id].num_queued_outputs == 2
 
 
+@pytest.mark.parametrize("has_external_consumer", [True, False])
+def test_external_consumer_task_is_released_without_an_owning_operator(
+    ray_start_regular_shared, has_external_consumer  # noqa: F405
+):
+    """The seed's output went to an external consumer task, which lost it.
+
+    No operator owns an external consumer task, so the re-produced block is
+    released stamped for it without joining or queueing a reconstruction task in
+    a downstream operator. Without the flag the release looks for that operator
+    and fails.
+    """
+    producer, _, seed_input, tracker = _seed_and_consumer_ops()
+    if has_external_consumer:
+        producer.set_has_external_consumer()
+
+    seed_task_id = producer._lineage_task_id_for(0)
+    external_task_id = "consumer:0"
+    seed_block_id = "seed/0"
+    tracker.register_task_submission(seed_task_id, [])
+    tracker.register_block_output(seed_task_id, seed_block_id, 0)
+    tracker.register_block_queued(seed_task_id, 0)
+    tracker.register_task_submission(
+        external_task_id, tracker.resolve_dependencies([seed_block_id])
+    )
+    seed_task_ids, plan = tracker.register_task_failed(external_task_id)
+    assert seed_task_ids == [seed_task_id]
+
+    stamped = producer.stamp_seed_reconstruction_task(seed_task_id, {plan}, seed_input)
+    (output,) = _produced_bundles([[1]])
+    if not has_external_consumer:
+        with pytest.raises(ValueError, match="owns child reconstruction task"):
+            _run_to_completion(producer, stamped, [output])
+        return
+    _run_to_completion(producer, stamped, [output])
+
+    (released,) = _drain(producer)
+    assert released.block_refs == output.block_refs
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        external_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+
+
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     ray_start_regular_shared,  # noqa: F405
 ):
@@ -640,12 +688,16 @@ def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     assert consumer_task.reconstruction_plan_ids == frozenset({leaf_task_id})
 
     # The consumer's reconstruction task loses its input as well.
+    lost_error = _lost_error()
     _reconstruct_lost_object(
         topology,
         tracker,
-        MagicMock(),
-        consumer_task,
-        _lost_error(),
+        consumer_task_id,
+        consumer_task.reconstruction_plan_ids,
+        lost_error,
+        abort_failed_task=lambda: consumer_task.mark_aborted(
+            lost_error, aborted_for_reconstruction=True
+        ),
     )
 
     # The seed is re-injected again, under the leaf's plan.
@@ -670,11 +722,19 @@ def test_failed_reconstruction_aborts_the_lost_task_once(
     DataContext.get_current().max_errored_blocks = 1
     reconstruction_attempts = []
 
-    def fail_reconstruction(topology, lineage_tracker, state, task, lost_error):
-        reconstruction_attempts.append(task.task_index())
+    def fail_reconstruction(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task=None,
+    ):
+        _, task_index = parse_lineage_task_id(lineage_task_id)
+        reconstruction_attempts.append(task_index)
         raise LineageReconstructionError(lost_error, "failed by test")
 
-    def lost_output(self, max_bytes_to_read, metadata_fetcher):
+    def lost_output(self, max_to_read, metadata_fetcher):
         # A lost output stays lost: every read raises until the executor stops
         # polling the task.
         raise _lost_error()
@@ -937,6 +997,64 @@ def test_write_after_a_lost_block_writes_every_row_once(
     assert tracker._block_id_to_parent_output == {}
     rows = ray.data.read_parquet(str(tmp_path)).take_all()
     assert_every_row_once([row["id"] for row in rows])
+
+
+class _LoseAfterWriteSink(ParquetDatasink):
+    """Writes its file, then fails as if its node died before the task finished."""
+
+    def __init__(self, path: str, injector):
+        super().__init__(path)
+        self._injector = injector
+
+    def write(self, blocks, ctx):
+        blocks = list(blocks)
+        super().write(blocks, ctx)
+        ids = [
+            row_id
+            for block in blocks
+            for row_id in BlockAccessor.for_block(block).to_arrow()["id"].to_pylist()
+        ]
+        if ray.get(self._injector.should_lose.remote(ids)):
+            raise ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test")
+
+
+@reconstruction_enabled
+def test_re_run_write_overwrites_the_file_of_the_failed_attempt(
+    ray_start_regular_shared, raise_original_map_exception, tmp_path
+):
+    """The failed attempt's file already landed. The re-run writes under the same
+    task index, so it replaces that file instead of adding a second copy."""
+    injector = LossInjector.remote([45])  # pyrefly: ignore[missing-attribute]
+
+    ray.data.range(NUM_ROWS, override_num_blocks=10).write_datasink(
+        _LoseAfterWriteSink(str(tmp_path), injector)
+    )
+
+    assert ray.get(injector.fired.remote()) == [45]
+    rows = ray.data.read_parquet(str(tmp_path)).take_all()
+    assert_every_row_once([row["id"] for row in rows])
+
+
+@reconstruction_enabled
+def test_re_run_draws_the_same_seeded_random_sample(
+    ray_start_regular_shared, raise_original_map_exception
+):
+    """``random_sample(seed=...)`` seeds each task from its task index, so a re-run
+    must keep the index to pick the same rows."""
+
+    def sample(lost_rows: List[int]) -> List[int]:
+        injector = LossInjector.remote(lost_rows)  # pyrefly: ignore[missing-attribute]
+        ds = (
+            ray.data.range(NUM_ROWS, override_num_blocks=10)
+            .random_sample(0.5, seed=7)
+            .map_batches(lose_on(injector), batch_size=10, num_cpus=0.5)
+        )
+        ids = sorted(row["id"] for row in ds.take_all())
+        assert ray.get(injector.fired.remote()) == sorted(lost_rows)
+        return ids
+
+    expected = sample([])
+    assert sample([expected[len(expected) // 2]]) == expected
 
 
 @reconstruction_enabled

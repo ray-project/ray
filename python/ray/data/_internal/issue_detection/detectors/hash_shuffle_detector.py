@@ -29,6 +29,7 @@ class HashShuffleAggregatorIssueDetectorConfig:
     min_wait_time_s: float = 300.0
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class HashShuffleAggregatorIssueDetector(IssueDetector):
     """Detector for hash shuffle aggregator health issues."""
 

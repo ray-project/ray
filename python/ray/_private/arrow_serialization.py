@@ -29,8 +29,17 @@ _serialization_fallback_set = set()
 def _register_custom_datasets_serializers(serialization_context):
     try:
         import pyarrow as pa  # noqa: F401
-    except ModuleNotFoundError:
-        # No pyarrow installed so not using Arrow, so no need for custom serializers.
+    except ImportError as e:
+        if isinstance(e, ModuleNotFoundError) and e.name == "pyarrow":
+            # No pyarrow installed so not using Arrow, so no need for custom serializers.
+            return
+        # pyarrow is installed but broken (e.g. built for a newer NumPy, or missing a
+        # dependency). Raising would fail every serialization and retry an import
+        # that leaks memory each time.
+        logger.warning(
+            "pyarrow is installed but failed to import, so Ray will not register "
+            f"its custom Arrow serializers: {e!r}"
+        )
         return
 
     # Register all custom serializers required by Datasets.

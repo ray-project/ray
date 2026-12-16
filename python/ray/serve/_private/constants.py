@@ -932,6 +932,14 @@ RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = int(
     os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", "3600")
 )
 
+# HAProxy `timeout client-fin` on the gRPC frontend, in ms. After a reload the old
+# worker sends GOAWAY to idle gRPC connections but keeps them open; grpcio >= 1.83
+# then never sends a pending call. Closing them makes clients reconnect. Calls
+# still running are not affected. 0 omits it.
+RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS = get_env_int_non_negative(
+    "RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS", 100
+)
+
 # Number of consecutive failed server health checks that must occur
 # before haproxy marks the server as down.
 RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL = int(
