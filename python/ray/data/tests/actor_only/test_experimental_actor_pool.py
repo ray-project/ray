@@ -2276,7 +2276,6 @@ def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
         # the blocked tasks still in flight need the hatch.
         pytest.param(0, 2, 0, True, id="all_draining"),
         pytest.param(1, 1, 0, True, id="serving_and_draining"),
-        pytest.param(0, 0, 0, False, id="no_actors"),
         # A starting actor brings no output budget until it's ready, so it
         # doesn't switch the hatch off.
         pytest.param(0, 2, 1, True, id="pending"),

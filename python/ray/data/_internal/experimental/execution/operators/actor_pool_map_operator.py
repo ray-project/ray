@@ -1612,16 +1612,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         to physically produce more outputs, but because Ray Data wants to avoid
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
-        pool = self.actor_pool
-        # ``num_running_actors`` counts draining actors: once the op launches
-        # no more tasks its whole pool drains, and the tasks still in flight
-        # need their outputs pulled.
-        if pool.num_running_actors() == 0:
-            return False
-        # A starting actor brings no output budget until it's ready, so it
-        # doesn't switch the hatch off.
         if not self._data_tasks:
             return False
+        pool = self.actor_pool
         # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
         # all serving actors: this is the deadlock hatch's trigger, which asks
         # whether every task in flight is blocked on output budget. All tasks on
