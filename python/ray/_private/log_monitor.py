@@ -460,7 +460,7 @@ class LogMonitor:
                 except Exception:
                     logger.error(
                         f"Error: Reading file: {file_info.filename}, "
-                        f"position: {file_info.file_info.file_handle.tell()} "
+                        f"position: {file_info.file_handle.tell()} "
                         "failed."
                     )
                     raise
