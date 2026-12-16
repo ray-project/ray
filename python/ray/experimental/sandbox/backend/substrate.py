@@ -1082,7 +1082,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         global _map_cap_locked
         with _lock:
             can_shrink = not _map_cap_locked
-            _map_cap_locked = True
             if self.settings._explicit_map_cap:
                 if can_shrink:
                     _meta.set_cap(self.settings.map_cap)
@@ -1092,6 +1091,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     _meta.expand_cap(self.settings.map_cap)
                     _used_handles.expand_cap(self.settings.map_cap)
                     _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
+            _map_cap_locked = True
 
     # --- plumbing ---
 
