@@ -519,6 +519,14 @@ def test_checkpoint_and_restore_forward_to_backend():
         runtime.restore_many(checkpoint_path=ckpt_path, count=2, resume_in_place=True)
     with pytest.raises(SandboxTimeoutError):
         runtime.restore_many(checkpoint_path=ckpt_path, count=2, timeout_seconds=0)
+    assert (
+        len(
+            runtime.restore_many(
+                checkpoint_path=ckpt_path, count=2, timeout_seconds=None
+            )
+        )
+        == 2
+    )
 
 
 def test_restore_many_default_rolls_back_and_budgets_deadline():

@@ -1813,6 +1813,19 @@ def test_restore_many_chunked_deadline_rolls_back_earlier_chunks(
     assert fork_counts == []
     assert deleted_batches == []
 
+    # A mismatched ForkEnvironment response length must fail and schedule
+    # cleanup instead of returning fewer copies than requested.
+    async def _short_fork(env_id, count, **kwargs):
+        envs = await orig_fork(env_id, count, **kwargs)
+        return envs[:-1]
+
+    monkeypatch.setattr(sb.time, "monotonic", lambda: 300.0)
+    monkeypatch.setattr(client, "fork", _short_fork)
+    with pytest.raises(SandboxError, match="expected 3"):
+        rt.restore_many(ck, count=3, timeout_seconds=5.0)
+    assert len(deleted_batches) == 1
+    assert len(deleted_batches[0][0]) == 3
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

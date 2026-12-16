@@ -301,7 +301,7 @@ class BaseSandboxBackend(ABC):
         count: int,
         cpu: Optional[float] = None,
         memory: Optional[Union[str, int, float]] = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: Optional[float] = 30.0,
         remote: Optional[bool] = None,
         **kwargs,
     ) -> List[str]:
@@ -323,7 +323,9 @@ class BaseSandboxBackend(ABC):
             raise SandboxError(
                 "restore_many_sandboxes does not support resume_in_place=True"
             )
-        if (
+        if timeout_seconds is None:
+            timeout_seconds = 30.0
+        elif (
             not isinstance(timeout_seconds, (int, float))
             or isinstance(timeout_seconds, bool)
             or not math.isfinite(timeout_seconds)

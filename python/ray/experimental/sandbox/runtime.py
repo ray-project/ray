@@ -554,7 +554,11 @@ class SandboxRuntime:
 
         Backends supporting batched copy-restore (such as Agent Substrate's
         ``ForkEnvironment(count=N)``) execute this in a single RPC rather than
-        serializing ``count`` individual restores.
+        serializing ``count`` individual restores. On Substrate, requests with
+        ``count > 64`` are chunked into batches of at most 64 under the shared
+        ``timeout_seconds`` deadline. ``resume_in_place=True`` is rejected with
+        ``SandboxError``, and any failure (including timeout) rolls back
+        already-restored copies.
         """
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError(f"count must be a positive integer, got {count!r}")
