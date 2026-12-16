@@ -506,6 +506,42 @@ TEST_F(LocalObjectManagerTest, TestHoldsPrimaryCopy) {
   ASSERT_FALSE(manager.HoldsPrimaryCopy(spilled_id));
 }
 
+TEST_F(LocalObjectManagerTest, TestFreedObjectPendingDeletionWhileSpilling) {
+  rpc::Address owner_address;
+  owner_address.set_worker_id(WorkerID::FromRandom().Binary());
+  const ObjectID object_id = ObjectID::FromRandom();
+
+  std::vector<std::unique_ptr<RayObject>> objects;
+  auto data_buffer = std::make_shared<FakeObjectBuffer>(object_size, object_id, unpins);
+  objects.push_back(std::make_unique<RayObject>(
+      data_buffer, nullptr, std::vector<rpc::ObjectReference>()));
+  manager.PinObjectsAndWaitForFree({object_id}, std::move(objects), owner_address);
+  ASSERT_TRUE(manager.HoldsPrimaryCopy(object_id));
+
+  manager.SpillObjects({object_id}, [](const Status &status) {});
+  ASSERT_TRUE(worker_pool.FlushPopSpillWorkerCallbacks());
+  ASSERT_TRUE(manager.IsSpillingInProgress());
+
+  manager.ReleaseFreedLocalObject(object_id);
+  ASSERT_FALSE(manager.HoldsPrimaryCopy(object_id));
+
+  // Flushing clears objects_pending_deletion_, but the freed local_objects_ entry
+  // stays until the spill finishes. The object must still not be pinnable.
+  manager.FlushFreeObjects();
+  ASSERT_EQ(freed.count(object_id), 1);
+  EXPECT_TRUE(manager.ObjectPendingDeletion(object_id));
+
+  // Finishing the spill must not report a URL for the freed copy, and the spill
+  // cleanup removes the pending deletion.
+  ASSERT_TRUE(worker_pool.io_worker_client->ReplySpillObjects({BuildURL("url")}));
+  ASSERT_FALSE(owner_client->ReplyUpdateObjectLocationBatch());
+  manager.ProcessSpilledObjectsDeleteQueue(/*max_batch_size=*/30);
+  EXPECT_FALSE(manager.ObjectPendingDeletion(object_id));
+  int deleted_urls_size = worker_pool.io_worker_client->ReplyDeleteSpilledObjects();
+  ASSERT_EQ(deleted_urls_size, 1);
+  AssertNoLeaks();
+}
+
 TEST_F(LocalObjectManagerTest, TestReleaseFreedLocalObjectIdempotent) {
   // FreeLocalObjects rides the retryable gRPC client, which is at-least-once (a
   // succeeded-but-lost reply is retried and re-executed), so ReleaseFreedLocalObject
