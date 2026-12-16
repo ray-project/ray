@@ -240,6 +240,9 @@ class InstanceUtil:
         return {
             # This is the initial status of a new instance.
             Instance.QUEUED: {
+                # A previous launch can complete after a timed-out request was
+                # requeued. Reconcile the late allocation without relaunching.
+                Instance.ALLOCATED,
                 # Cloud provider requested to launch a node for the instance.
                 # This happens when the a launch request is made to the node provider.
                 Instance.REQUESTED,

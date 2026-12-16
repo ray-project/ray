@@ -211,14 +211,14 @@ _ECR = get_global_config()["byod_ecr"]
         ("anyscale/ray:abc123-custom", "anyscale/ray:abc123-base", "forge"),
         (
             "custom_ecr/ray-torch:abc123-custom",
-            "anyscale/ray:2.50.0-py310-cpu",
+            "anyscale/ray:2.50.0-py311-cpu",
             "forge",
         ),
         # ray cpu → anyscalecpubuild (python only)
         (
             "ray-project/ray:a-c",
-            "ray-project/ray:a-py310-cpu",
-            "anyscalecpubuild--python310",
+            "ray-project/ray:a-py311-cpu",
+            "anyscalecpubuild--python311",
         ),
         (
             "ray-project/ray:a-c",
@@ -249,9 +249,9 @@ _ECR = get_global_config()["byod_ecr"]
         ),
         # ECR-prefixed base_image (production format)
         (
-            f"{_ECR}/anyscale/ray:bid-py310-cpu-hash",
-            f"{_ECR}/anyscale/ray:bid-py310-cpu",
-            "anyscalecpubuild--python310",
+            f"{_ECR}/anyscale/ray:bid-py311-cpu-hash",
+            f"{_ECR}/anyscale/ray:bid-py311-cpu",
+            "anyscalecpubuild--python311",
         ),
         # Build ID with dashes
         (
@@ -262,8 +262,8 @@ _ECR = get_global_config()["byod_ecr"]
         # Unknown platform falls back to raw value
         (
             "ray-project/ray:a-c",
-            "ray-project/ray:a-py310-cu999",
-            "anyscalecudabuild--gpucu999-python310",
+            "ray-project/ray:a-py311-cu999",
+            "anyscalecudabuild--gpucu999-python311",
         ),
         # No python version → bare config key (cuda is default for ray without suffix)
         ("ray-project/ray:a-c", "ray-project/ray:a-base", "anyscalecudabuild"),
@@ -271,7 +271,7 @@ _ECR = get_global_config()["byod_ecr"]
     ids=[
         "forge-bare",
         "forge-versioned",
-        "ray-cpu-py310",
+        "ray-cpu-py311",
         "ray-cpu-py313",
         "ray-cuda-cu123",
         "ray-cuda-cu130",
