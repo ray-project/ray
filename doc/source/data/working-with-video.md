@@ -133,6 +133,8 @@ Ray Data decodes video on GPUs with [torchcodec](https://github.com/meta-pytorch
 1. In a container, set `NVIDIA_DRIVER_CAPABILITIES` to include `video`. Otherwise the process can't load NVIDIA's video decoding library, `libnvcuvid`.
 1. Check that your GPUs can decode your videos' codec, profile, bit depth, and chroma format in [NVIDIA's codec support matrix](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new). For example, the NVIDIA L4 decodes H.264 only with 4:2:0 chroma.
 
+If your recordings are MPEG-TS files, such as `.ts` or `.m2ts`, and use B-frames, decoding them on GPUs or with `decode_video` raises an error, because [torchcodec returns the wrong frames for them](https://github.com/meta-pytorch/torchcodec/issues/1893). Convert them to MP4 first, which doesn't need re-encoding: `ffmpeg -i video.ts -c copy video.mp4`.
+
 ## Handle bad files at scale
 
 By default, one video that fails to decode, such as a corrupt file or one your GPUs can't decode, fails the whole dataset. To let a bounded number of read tasks fail and keep going, set `max_errored_blocks` on the {class}`~ray.data.DataContext`. To learn more, see {ref}`execution_configurations`.
