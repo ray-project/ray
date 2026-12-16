@@ -1824,7 +1824,8 @@ class ActorClass(Generic[T]):
                   This is a dictionary mapping strings (resource names) to floats.
                 - ``label_selector``: If specified, requires that the actor run
                   on a node which meets the specified label conditions (equals,
-                  in, not in, etc.).
+                  in, not in, etc.). A value can be a list of expressions that a
+                  node must all match.
                 - ``fallback_strategy``: If specified, expresses soft constraints
                   through a list of decorator options to fall back on when
                   scheduling on a node.
