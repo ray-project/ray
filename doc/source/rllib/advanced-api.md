@@ -79,6 +79,10 @@ Access and visualize custom metrics as you do any other training result:
 
 ## Customizing exploration behavior
 
+The `Exploration` and `Policy` examples in this section apply only to the old API stack.
+On the new stack, configure exploration through `AlgorithmConfig.env_runners()` and customize action sampling in your `RLModule`'s `_forward_exploration()` method.
+See {ref}`the exploration migration instructions <rllib-algo-config-exploration-docs>`.
+
 RLlib offers a unified top-level API to configure and customize an agent's exploration behavior, including how and whether to sample actions from distributions, stochastically or deterministically. Set up the behavior with built-in Exploration classes from [this package](https://github.com/ray-project/ray/tree/master/python/ray/rllib/utils/exploration). You specify and configure them inside `AlgorithmConfig().env_runners(..)`. You can also sub-class any of these built-ins, add custom behavior, and use that new class in the config instead.
 
 Every policy has an Exploration object, which RLlib creates from the AlgorithmConfig's `.env_runners(exploration_config=...)` method. The method specifies the class through the special `type` key and constructor arguments through all other keys. For example:
@@ -295,6 +299,9 @@ Result for PG_SimpleCorridor_0de4e686:
 ```
 
 ## Rewriting trajectories
+
+The `on_postprocess_traj` and `RolloutWorker` examples in this section apply only to the old API stack.
+See the {ref}`new API stack migration guide <rllib-new-api-stack-migration-guide>` for the replacement APIs.
 
 In the `on_postprocess_traj` callback, you have full access to the trajectory batch `post_batch` and other training state. You can use this information to rewrite the trajectory. Rewriting the trajectory has two uses:
 
