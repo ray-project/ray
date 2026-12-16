@@ -413,14 +413,10 @@ def get_frames_at(decoder: "VideoDecoder", indices: List[int]) -> "FrameBatch":
     """``decoder.get_frames_at(indices)``, with the frames NVDEC lost
     re-decoded (see ``_redecode_lost_frames``)."""
     batch = decoder.get_frames_at(indices)
-    metadata = decoder.metadata
-    if metadata.average_fps:
+    begin, period = decoder.metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
+    if period:
         _redecode_lost_frames(
-            decoder,
-            batch,
-            indices=indices,
-            begin=metadata.begin_stream_seconds or 0.0,
-            period=1 / metadata.average_fps,
+            decoder, batch, indices=indices, begin=begin, period=period
         )
     return batch
 
@@ -437,10 +433,9 @@ def get_frames_in_runs(decoder: "VideoDecoder", indices: List[int]) -> "FrameBat
     import torch
     from torchcodec import FrameBatch
 
-    metadata = decoder.metadata
-    if not indices or not metadata.average_fps:
+    begin, period = decoder.metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
+    if not indices or not period:
         return decoder.get_frames_at(indices)
-    begin, period = metadata.begin_stream_seconds or 0.0, 1 / metadata.average_fps
     runs = list(_runs(sorted(set(indices))))
     if len(runs) == 1 and indices == list(range(runs[0][0], runs[0][1] + 1)):
         # One run, in order, as lerobot asks for a file's frames: no copy.
