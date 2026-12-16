@@ -238,7 +238,7 @@ def open_delta_table(
     if partition_filters is not None:
         # Rejects what the V1 reader rejects.
         _delta_partition_filter_kwargs(table, partition_filters)
-    add_actions = load_add_actions(table, partition_filters)
+    add_actions = load_add_actions(table, partition_filters=partition_filters)
     # Frees the log before the ``add`` actions are copied to the object store.
     del table
     return info, ray.put(add_actions)

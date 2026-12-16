@@ -150,7 +150,7 @@ class DeltaTableSnapshot:
                     return ray.get(self.loaded_add_actions)
             except ObjectLostError:
                 pass
-        return load_add_actions(self.open(), self.partition_filters)
+        return load_add_actions(self.open(), partition_filters=self.partition_filters)
 
 
 def load_add_actions(

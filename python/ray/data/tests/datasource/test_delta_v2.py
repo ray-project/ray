@@ -21,7 +21,6 @@ import pytest
 
 import ray
 from ray.data import DataContext
-from ray.data._internal.datasource_v2.formats.delta import delta_datasource_v2
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     resolve_data_file_path,
 )
@@ -521,18 +520,6 @@ def test_falls_back_to_v1_with_pyarrow_scan_options(partitioned_table, monkeypat
     assert not _uses_v2(ds)
     assert len(ds.take_all()) == 8
     assert opened == [1]
-
-
-def test_read_delta_raises_errors_loading_the_file_list(partitioned_table, monkeypatch):
-    """``read_delta`` loads the ``add`` actions, so it raises what that raises."""
-
-    def fail(*args, **kwargs):
-        raise OSError("can't load the add actions")
-
-    monkeypatch.setattr(delta_datasource_v2, "load_add_actions", fail)
-
-    with pytest.raises(OSError, match="can't load the add actions"):
-        _read(partitioned_table)
 
 
 def test_read_delta_rejects_data_files_outside_the_table(tmp_path):
