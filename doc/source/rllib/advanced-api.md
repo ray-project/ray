@@ -300,15 +300,15 @@ Result for PG_SimpleCorridor_0de4e686:
 
 ## Rewriting trajectories
 
-The `on_postprocess_traj` and `RolloutWorker` examples in this section apply only to the old API stack.
+The `on_postprocess_trajectory` and `RolloutWorker` examples in this section apply only to the old API stack.
 See the {ref}`new API stack migration guide <rllib-new-api-stack-migration-guide>` for the replacement APIs.
 
-In the `on_postprocess_traj` callback, you have full access to the trajectory batch `post_batch` and other training state. You can use this information to rewrite the trajectory. Rewriting the trajectory has two uses:
+In the `on_postprocess_trajectory` callback, you have full access to the trajectory batch `postprocessed_batch` and other training state. You can use this information to rewrite the trajectory. Rewriting the trajectory has two uses:
 
  * Backdating rewards to previous time steps, for example, based on values in `info`.
  * Adding model-based curiosity bonuses to rewards. You can train the model with a {doc}`custom model supervised loss </rllib/rl-modules>`.
 
-To access the policy or model `policy.model` in the callbacks, `info['pre_batch']` returns a tuple where the first element is the policy and the second is the batch itself. You can also access all the rollout worker state with the following call:
+Access the policy with `policies[policy_id]` and its model with `policies[policy_id].model`. You can also access all the rollout worker state with the following call:
 
 <!-- TODO move to doc_code and make it use algo configs. -->
 ```python
@@ -320,4 +320,4 @@ from ray.rllib.evaluation.rollout_worker import get_global_worker
 rollout_worker = get_global_worker()
 ```
 
-RLlib defines policy losses over the `post_batch` data, so you can mutate it in the callbacks to change what data the policy loss function sees.
+RLlib defines policy losses over the `postprocessed_batch` data, so you can mutate it in the callbacks to change what data the policy loss function sees.
