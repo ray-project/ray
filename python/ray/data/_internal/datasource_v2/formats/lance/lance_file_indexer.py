@@ -30,6 +30,8 @@ class LanceSnapshot:
     label: str
 
     def fragment_path(self, fragment_id: int) -> str:
+        # FileIndexer exclusions identify whole units within a pinned snapshot.
+        # A user-supplied checkpoint ID is filtered separately, row by row.
         return f"{self.label}/{fragment_id}"
 
     def open(self):

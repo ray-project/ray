@@ -171,6 +171,27 @@ def test_exclude_only_completed_units(vectors):
     ]
 
 
+def test_completed_units_are_snapshot_scoped(vectors):
+    first = LanceDatasourceV2(vectors.uri)
+    (before,) = _list(first)
+    completed = set(before.paths)
+    assert not list(_list(first, excluded_read_unit_ids=completed))
+
+    # A deletion leaves the numeric fragment IDs unchanged in a new version.
+    vectors.delete("id = 1")
+    second = LanceDatasourceV2(vectors.uri)
+    (after,) = _list(second, excluded_read_unit_ids=completed)
+    assert set(after.paths).isdisjoint(completed)
+    assert after.extra_columns["fragment_id"].equals(
+        before.extra_columns["fragment_id"]
+    )
+    assert after.extra_columns["fragment_count"].to_pylist() == [5] * 5
+    assert pa.concat_tables(_reader(second).read(after))["id"].to_pylist() == [
+        0,
+        *range(2, 10),
+    ]
+
+
 def test_version_and_read_schema(vectors):
     version = vectors.version
     expected = vectors.to_table()
@@ -213,6 +234,9 @@ def test_unknown_width_reuses_handle_but_scans_sequentially(
     )
     source = LanceDatasourceV2(ds.uri)
     (group,) = _partitions(source, PartitionHints(0, 128, 1))
+    assert group.extra_columns["decoded_bytes"].null_count == 3
+    groups = _partitions(source, PartitionHints(1, 128, 2))
+    assert [len(bucket) for bucket in groups] == [2, 1]
     scan = lance.LanceDataset.scanner
     calls = []
 
