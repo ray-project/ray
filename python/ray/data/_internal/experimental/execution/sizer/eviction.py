@@ -6,7 +6,7 @@ from the current allocation.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Set, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import NodeIdStr
@@ -104,29 +104,26 @@ def _frees_over_budget_dim(
 
 def evict_from_reclaimed_nodes(
     *,
-    placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
     nodes_to_reclaim: ExecutionResourcesByNode,
     profiles: OpProfiles,
-) -> Set[ExperimentalActorPoolMapOperator]:
-    """Downscale actors off nodes we're losing (a smaller reservation, or a
-    draining node). They drain gracefully and are never reclaimed. Eviction takes
-    precedence over this tick's normal sizing for the same op (which
-    re-requests next tick).
+) -> Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest]:
+    """Downscale requests that take actors off nodes we're losing (a smaller
+    reservation, or a draining node). The actors drain gracefully and are never
+    reclaimed. The policy doesn't size an evicted op the same tick; it decides
+    it again next tick.
 
     ``nodes_to_reclaim`` includes DRAINING (e.g. preempted) nodes, which the
     pool's own preemption hook also drains; whichever runs first stamps the
     drain-reason metric label (alloc_shrink here vs preemption there)."""
-    evicted_ops: Set[ExperimentalActorPoolMapOperator] = set()
-    for op, nodes in resolve_evictions(
-        nodes_to_reclaim=nodes_to_reclaim, profiles=profiles
-    ).items():
-        if not nodes:
-            continue
-        placed[op] = ScaleDownRequest.on_nodes(
+    return {
+        op: ScaleDownRequest.on_nodes(
             nodes,
             drain_reason=DrainReason.ALLOC_SHRINK,
             force=True,
             reason="allocation shrank",
         )
-        evicted_ops.add(op)
-    return evicted_ops
+        for op, nodes in resolve_evictions(
+            nodes_to_reclaim=nodes_to_reclaim, profiles=profiles
+        ).items()
+        if nodes
+    }

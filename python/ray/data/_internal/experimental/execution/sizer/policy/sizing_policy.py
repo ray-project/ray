@@ -168,7 +168,8 @@ class SizingPolicy:
         self._last_allocation_age_s: Optional[float] = None
 
     def decide(self, *, ctx: DecisionContext) -> OpDecisions:
-        """One tick: one ``OpDecision`` per op, in priority order.
+        """One tick: one ``OpDecision`` per op, in priority order. Ops evicted
+        this tick (``ctx.evicted_ops``) get none, so they take no capacity.
 
         1. ``decide_op`` picks each op's rule and request.
         2. Each op's request is placed by the ledger in priority order
@@ -198,7 +199,11 @@ class SizingPolicy:
         """
         self._reset_steps_on_allocation_change(ctx=ctx)
         order = {op: i for i, op in enumerate(ctx.snapshot.ordered_ops)}
-        wanted = {op: self.decide_op(op=op, ctx=ctx) for op in ctx.snapshot.ordered_ops}
+        wanted = {
+            op: self.decide_op(op=op, ctx=ctx)
+            for op in ctx.snapshot.ordered_ops
+            if op not in ctx.evicted_ops
+        }
         severity = (
             dict(ctx.bottleneck_snapshot.bottlenecks)
             if ctx.bottleneck_snapshot is not None

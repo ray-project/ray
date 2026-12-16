@@ -2173,56 +2173,55 @@ def _sizer_up_down_targets(phase: str, per_interval: bool) -> List[Target]:
     ]
 
 
-SIZER_HOW_MANY_UP_DOWN_PANEL = Panel(
+SIZER_DECIDE_UP_DOWN_PANEL = Panel(
     id=_ids.next(),
-    title="Sizer How Many Up/Down",
+    title="Sizer Decide Up/Down",
     description=(
-        "Cumulative actors the OperatorSizer's scale_how_many requested adding "
-        "(up, positive bars) and removing (down, negative bars), per operator."
+        "Cumulative actors the OperatorSizer's policy decided to add (up, "
+        "positive bars) and remove (down, negative bars), per operator."
     ),
     unit="short",
-    targets=_sizer_up_down_targets("per_op_how_many", per_interval=False),
+    targets=_sizer_up_down_targets("decide", per_interval=False),
     template=PanelTemplate.TIME_SERIES_BAR_CHART,
     field_config_overrides=SIZER_OPERATOR_COLOR_OVERRIDES,
 )
 
-SIZER_HOW_MANY_UP_DOWN_PER_INTERVAL_PANEL = Panel(
+SIZER_DECIDE_UP_DOWN_PER_INTERVAL_PANEL = Panel(
     id=_ids.next(),
-    title="Sizer How Many Up/Down (change per interval)",
+    title="Sizer Decide Up/Down (change per interval)",
     description=(
-        "Actors the OperatorSizer's scale_how_many requested adding (up, "
-        "positive bars) and removing (down, negative bars) in each interval, "
-        "per operator."
+        "Actors the OperatorSizer's policy decided to add (up, positive bars) "
+        "and remove (down, negative bars) in each interval, per operator."
     ),
     unit="short",
-    targets=_sizer_up_down_targets("per_op_how_many", per_interval=True),
+    targets=_sizer_up_down_targets("decide", per_interval=True),
     template=PanelTemplate.TIME_SERIES_BAR_CHART,
     field_config_overrides=SIZER_OPERATOR_COLOR_OVERRIDES,
     template_overrides=SIZER_PER_INTERVAL_TEMPLATE_OVERRIDES,
 )
 
-SIZER_WHERE_UP_DOWN_PANEL = Panel(
+SIZER_EVICT_UP_DOWN_PANEL = Panel(
     id=_ids.next(),
-    title="Sizer Where Up/Down",
+    title="Sizer Evict Down",
     description=(
-        "Cumulative actors the OperatorSizer placed (up, positive bars) and "
-        "removed (down, negative bars), per operator."
+        "Cumulative actors the OperatorSizer removed from nodes leaving the "
+        "dataset's allocation (negative bars), per operator."
     ),
     unit="short",
-    targets=_sizer_up_down_targets("per_op_where", per_interval=False),
+    targets=_sizer_up_down_targets("evict", per_interval=False),
     template=PanelTemplate.TIME_SERIES_BAR_CHART,
     field_config_overrides=SIZER_OPERATOR_COLOR_OVERRIDES,
 )
 
-SIZER_WHERE_UP_DOWN_PER_INTERVAL_PANEL = Panel(
+SIZER_EVICT_UP_DOWN_PER_INTERVAL_PANEL = Panel(
     id=_ids.next(),
-    title="Sizer Where Up/Down (change per interval)",
+    title="Sizer Evict Down (change per interval)",
     description=(
-        "Actors the OperatorSizer placed (up, positive bars) and removed (down, "
-        "negative bars) in each interval, per operator."
+        "Actors the OperatorSizer removed from nodes leaving the dataset's "
+        "allocation (negative bars) in each interval, per operator."
     ),
     unit="short",
-    targets=_sizer_up_down_targets("per_op_where", per_interval=True),
+    targets=_sizer_up_down_targets("evict", per_interval=True),
     template=PanelTemplate.TIME_SERIES_BAR_CHART,
     field_config_overrides=SIZER_OPERATOR_COLOR_OVERRIDES,
     template_overrides=SIZER_PER_INTERVAL_TEMPLATE_OVERRIDES,
@@ -2235,8 +2234,9 @@ SIZER_TICK_DURATION_PANEL = Panel(
         "OperatorSizer control-loop wall time per phase, as percentiles over "
         "the scrape window. build: the tick's cluster snapshot | prepare: "
         "status updates, room held for ops awaiting input, the bottleneck "
-        "model and the phase | how_many: one rule and count per op | "
-        "per_op_where: placement | apply: handing the requests to the pools | "
+        "model and the phase | evict: actors off nodes leaving the allocation | "
+        "decide: one rule and count per op, placed by the ledger | apply: "
+        "handing the requests to the pools | "
         "tick: one whole sizing decision (everything but build)."
     ),
     unit="s",
@@ -2258,10 +2258,10 @@ SIZER_TICK_DURATION_PANEL = Panel(
 # layout; the tick-duration panel is per-dataset (no operator tag), so it sits
 # on its own at the end rather than breaking a pair.
 ACTOR_ONLY_SIZER_PANELS = [
-    SIZER_HOW_MANY_UP_DOWN_PANEL,
-    SIZER_HOW_MANY_UP_DOWN_PER_INTERVAL_PANEL,
-    SIZER_WHERE_UP_DOWN_PANEL,
-    SIZER_WHERE_UP_DOWN_PER_INTERVAL_PANEL,
+    SIZER_DECIDE_UP_DOWN_PANEL,
+    SIZER_DECIDE_UP_DOWN_PER_INTERVAL_PANEL,
+    SIZER_EVICT_UP_DOWN_PANEL,
+    SIZER_EVICT_UP_DOWN_PER_INTERVAL_PANEL,
     SIZER_TICK_DURATION_PANEL,
 ]
 

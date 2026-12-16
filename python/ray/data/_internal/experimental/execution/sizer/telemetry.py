@@ -22,7 +22,6 @@ from ray.data._internal.experimental.execution.sizer.common import (
 from ray.data._internal.experimental.execution.sizer.metrics import SizerMetrics
 from ray.data._internal.experimental.execution.sizer.models import (
     ClusterStateSnapshot,
-    PlacedRequests,
 )
 
 if TYPE_CHECKING:
@@ -87,7 +86,7 @@ class SizerTelemetry:
         """Add ``seconds`` to ``phase``'s total for the current tick."""
         self._timings[phase] = self._timings.get(phase, 0.0) + seconds
 
-    # --- how-many pass -------------------------------------------------------
+    # --- decisions -----------------------------------------------------------
 
     def log_decisions(
         self,
@@ -244,11 +243,13 @@ class SizerTelemetry:
         self,
         *,
         topology: "Topology",
-        decisions: Dict[ExperimentalActorPoolMapOperator, "OpDecision"],
-        where: PlacedRequests,
+        evicted: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
+        applied: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
     ) -> None:
         """Close out one evaluation: emit and clear the phase timings
-        collected since the last tick, then the actor deltas.
+        collected since the last tick, then the actor deltas. ``applied`` is
+        every request the tick handed the pools, ``evicted`` included; the
+        rest came from the policy's decisions.
 
         The phase histograms observe every tick, including ones that sized
         nothing. The verbose roll-up is logged only when something actually
@@ -258,16 +259,13 @@ class SizerTelemetry:
         for phase, seconds in timings.items():
             self._metrics.record_tick_duration(phase, seconds)
 
-        decided = {
-            op: d.request.delta for op, d in decisions.items() if d.request is not None
-        }
-        placed = {op: req.delta for op, req in where.by_op.items()}
-        if not decided and not placed:
+        if not applied:
             return
 
+        decided = {op: req for op, req in applied.items() if op not in evicted}
         for phase, deltas in (
-            ("per_op_how_many", decided),
-            ("per_op_where", placed),
+            ("evict", {op: req.delta for op, req in evicted.items()}),
+            ("decide", {op: req.delta for op, req in decided.items()}),
         ):
             for op, delta in deltas.items():
                 self._metrics.record_actor_delta(
@@ -276,7 +274,8 @@ class SizerTelemetry:
 
         up = down = 0
         per_op = []
-        for op, delta in placed.items():
+        for op, req in applied.items():
+            delta = req.delta
             if not delta:
                 continue
             per_op.append(f"{op.name}:{delta:+d}")
@@ -285,7 +284,7 @@ class SizerTelemetry:
             else:
                 down -= delta
         nodes = {
-            node for req in where.by_op.values() if req.delta > 0 for node in req.nodes
+            node for req in applied.values() if req.delta > 0 for node in req.nodes
         }
         logger.debug(
             "OperatorSizer tick: (%s ms) | "
@@ -296,7 +295,7 @@ class SizerTelemetry:
             ),
             up,
             down,
-            len(where.by_op),
+            len(applied),
             ", ".join(per_op),
             len(nodes),
         )

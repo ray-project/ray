@@ -41,7 +41,10 @@ step
 tick
     A step on which the sizer decides, at most once per ``SIZER_CADENCE_S``
     (about a second or two). Every tick is a step; most steps are not ticks.
-    A tick runs: how many, where, apply.
+    A tick runs three steps. Evict: downscale actors off nodes leaving the
+    dataset's allocation (``eviction``). Decide: ``SizingPolicy.decide`` picks
+    one rule and count for every other op, and the ledger places each request
+    as it decides it. Apply: hand the requests to the pools.
 
 phase (``SizerPhase``)
     WARMUP until every op has received input, every critical op has
@@ -72,13 +75,9 @@ step size
     of its size (``policy/steps.py``). Each op's steps double while it keeps
     moving the same way and halve when it turns around.
 
-how_many
-    The tick's first step: ``SizingPolicy.decide`` picks one rule and count
-    per op. WHERE then places the counts.
-
 ledger
     The free capacity left during one tick (``ConstraintAwareCapacityLedger``).
-    Every upscale in the how-many step spends it; then every blocked
+    Every upscale in the decide step spends it; then every blocked
     downscale makes room in it for the upscales that did not fit.
 
 

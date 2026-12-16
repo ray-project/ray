@@ -1,8 +1,4 @@
-"""What the sizer's phases hand each other.
-
-The placed requests one tick hands the pools (``PlacedRequests``), and the
-capacity one tick decides against (``ClusterStateSnapshot``).
-"""
+"""The capacity one sizer tick decides against (``ClusterStateSnapshot``)."""
 
 from __future__ import annotations
 
@@ -37,17 +33,6 @@ if TYPE_CHECKING:
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
         ExperimentalActorPoolMapOperator,
     )
-    from ray.data._internal.experimental.execution.operators.actor_pool_models import (
-        PlacedScalingRequest,
-    )
-
-
-@dataclass(frozen=True)
-class PlacedRequests:
-    """What WHERE hands APPLY: each op's request of the tick, naming its
-    nodes."""
-
-    by_op: Dict["ExperimentalActorPoolMapOperator", "PlacedScalingRequest"]
 
 
 @dataclass
