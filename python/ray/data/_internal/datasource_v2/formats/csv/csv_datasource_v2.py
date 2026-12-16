@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -28,12 +28,13 @@ from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
 )
 from ray.data._internal.datasource_v2.common.line_chunkable_datasource_v2 import (
     LineChunkableDatasourceV2,
-)
-from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
-    open_buffered_stream,
-    read_snappy_buffer,
+    check_supported_args,
 )
 from ray.data._internal.datasource_v2.common.listing_utils import batch_file_infos
+from ray.data._internal.datasource_v2.common.open_stream import (
+    open_file_stream,
+    resolve_compression,
+)
 from ray.data._internal.datasource_v2.formats.csv.csv_file_reader import (
     COLUMN_NAMES_KEY,
     CsvFileReader,
@@ -57,7 +58,6 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
-from ray.data._internal.util import infer_compression
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
 
@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# ``read_csv`` keyword arguments this datasource takes; any other goes to V1.
+# ``read_csv`` keyword arguments this datasource takes; any other raises.
 CSV_V2_ARGS = frozenset({"read_options", "parse_options", "convert_options"})
 
 _DEFAULT_NUM_ACTORS = env_integer("RAY_DATA_CSV_HEADER_NUM_ACTORS", 8)
@@ -223,6 +223,7 @@ class CsvScanner(ArrowFileScanner):
     parse_options: Optional[pcsv.ParseOptions] = None
     convert_options: Optional[pcsv.ConvertOptions] = None
     validate_chunk_boundaries: bool = True
+    open_stream_args: Dict[str, Any] = field(default_factory=dict)
 
     @override
     def push_filters(
@@ -243,6 +244,7 @@ class CsvScanner(ArrowFileScanner):
             convert_options=self.convert_options,
             validate_chunk_boundaries=self.validate_chunk_boundaries,
             chunk_size=self.chunk_size,
+            open_stream_args=self.open_stream_args,
             batch_size=self.batch_size or _ARROW_DEFAULT_BATCH_SIZE,
             columns=list(self.columns) if self.columns is not None else None,
             predicate=self.predicate,
@@ -279,7 +281,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
         super().__init__(paths, name="CsvV2", **line_chunkable_kwargs)
         self._validate_chunk_boundaries = validate_chunk_boundaries
         arrow_csv_args = dict(arrow_csv_args or {})
-        assert set(arrow_csv_args) <= CSV_V2_ARGS, sorted(arrow_csv_args)
+        check_supported_args("arrow_csv_args", arrow_csv_args, CSV_V2_ARGS)
         self._read_options: pcsv.ReadOptions = arrow_csv_args.get(
             "read_options"
         ) or pcsv.ReadOptions(use_threads=False)
@@ -311,6 +313,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
             return CsvFileIndexer(
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
+                open_stream_args=self._open_stream_args,
                 filesystem=self._filesystem,
                 read_options=self._read_options,
                 parse_options=self._parse_options,
@@ -322,14 +325,14 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
         file_format = csv_file_format(
             self._read_options, self._parse_options, self._convert_options
         )
-        compression = infer_compression(path)
+        compression = resolve_compression(path, self._open_stream_args)
         try:
-            if compression == "snappy":
-                return file_format.inspect(read_snappy_buffer(path, self._filesystem))
             if compression is not None:
                 # The dataset format decodes by its own extension table, which
-                # lacks ".zst", ".br" and upper-case names.
-                with open_buffered_stream(path, self._filesystem) as file:
+                # lacks Snappy, ".zst", ".br" and upper-case names.
+                with open_file_stream(
+                    path, self._filesystem, self._open_stream_args
+                ) as file:
                     return pcsv.open_csv(
                         file,
                         read_options=self._read_options,
@@ -357,4 +360,5 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
             parse_options=self._parse_options,
             convert_options=self._convert_options,
             validate_chunk_boundaries=self._validate_chunk_boundaries,
+            open_stream_args=self._open_stream_args,
         )

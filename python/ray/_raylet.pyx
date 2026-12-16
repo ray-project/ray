@@ -880,7 +880,9 @@ cdef prepare_args_internal(
                 put_id = CObjectID.FromBinary(
                         (<CoreWorker>worker.core_worker).put_serialized_object_and_increment_local_ref(
                             serialized_arg, c_tensor_transport, pin_object=True,
-                            inline_small_object=False))
+                            inline_small_object=False,
+                            _is_experimental_channel=False,
+                            intended_put=False))
                 args_vector.push_back(unique_ptr[CTaskArg](
                     new CTaskArgByReference(
                             put_id,
@@ -1100,6 +1102,7 @@ cdef class StreamingGeneratorExecutionContext:
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns
         c_bool *is_retryable_error
         c_string *application_error
+        shared_ptr[CRayObject] completion_error
         shared_ptr[CTaskGeneratorBackpressureWaiter] waiter
         # Per-task accounting for the actor-wide cap. NULL when the actor
         # option `_actor_generator_backpressure_num_objects` is disabled
@@ -1251,6 +1254,28 @@ class StreamingGeneratorStats:
     object_creation_dur_s: float
 
 
+cdef shared_ptr[CRayObject] make_serialized_generator_error(
+        shared_ptr[CRayObject] return_obj):
+    """Return an owned, inlined copy of a serialized generator error.
+
+    A streamed exception may live in plasma, and the owner needs its serialized
+    cause to terminate the stream returns that a failed replay never produced,
+    without depending on another object fetch. `RayObject(copy_data=True)` alone
+    does not turn an owning plasma buffer into a local buffer, so the payload is
+    copied into a `LocalMemoryBuffer` explicitly.
+    """
+    assert return_obj.get() != NULL and return_obj.get().GetData().get() != NULL, (
+        "Serialized generator errors must contain data."
+    )
+    return make_shared[CRayObject](
+        dynamic_pointer_cast[CBuffer, LocalMemoryBuffer](
+            make_shared[LocalMemoryBuffer](
+                return_obj.get().GetData().get().Data(),
+                return_obj.get().GetData().get().Size(), True)),
+        return_obj.get().GetMetadata(),
+        return_obj.get().GetNestedRefs(), True)
+
+
 cdef report_streaming_generator_output(
     StreamingGeneratorExecutionContext context,
     output: object,
@@ -1310,6 +1335,8 @@ cdef report_streaming_generator_output(
             &return_objs,
             context.application_error)
         output_error_reported = True
+        context.completion_error = make_serialized_generator_error(
+            return_objs.back().second)
 
     # Del output here so that we can GC the memory
     # usage asap.
@@ -1386,6 +1413,10 @@ cdef report_streaming_generator_exception(
         context.is_retryable_error,
         context.application_error
     )
+
+    # Carry an owned, inlined copy for the dedicated reply field. The owner only acts
+    # on it for a lineage replay; a plain retry keeps the generator's None return.
+    context.completion_error = make_serialized_generator_error(return_objs[0].second)
 
     # Del exception here so that we can GC the memory
     # usage asap.
@@ -2077,6 +2108,7 @@ cdef void execute_task(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2292,7 +2324,17 @@ cdef void execute_task(
                         else:
                             execute_streaming_generator_sync(context)
 
-                        # Streaming generator output is not used, so set it to None.
+                        # Keep the static None completion value: the owner cannot
+                        # distinguish a plain retry from a lineage replay, and only
+                        # the latter should observe this error. Report it out of
+                        # band instead, so the owner can terminate the stream
+                        # returns that a failed replay never produced.
+                        if (is_reattempt and
+                                (<StreamingGeneratorExecutionContext>context)
+                                .completion_error.get() != NULL):
+                            streaming_generator_completion_error[0] = (
+                                <StreamingGeneratorExecutionContext>context
+                            ).completion_error
                         outputs = None
 
                     next_breakpoint = (
@@ -2453,6 +2495,19 @@ cdef void execute_task(
                         f"{returns[0].size()} return values already created. "
                         "This should only occur when using generator tasks.\n"
                         "See https://github.com/ray-project/ray/issues/28689.")
+            # A failure that reports no stream item (one before the generator
+            # executor starts, a BaseException, or a retryable error whose retries
+            # run out) still needs this error so the owner can terminate a replay's
+            # missing stream returns. A retryable error with retries left is
+            # resubmitted and never read as a completion, so carrying it here is
+            # harmless: the reply is discarded.
+            if (is_reattempt and is_streaming_generator
+                    and num_errors_stored > 0
+                    and returns[0].size() > 0
+                    and returns[0][0].second.get() != NULL):
+                streaming_generator_completion_error[0] = (
+                    make_serialized_generator_error(returns[0][0].second)
+                )
         finally:
             # exit_actor() sets a worker-wide flag that every task must check, so
             # that the worker exits even when exit_actor() is called from a
@@ -2481,6 +2536,7 @@ cdef execute_task_with_cancellation_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2531,6 +2587,18 @@ cdef execute_task_with_cancellation_handler(
         actor = actor_class.__new__(actor_class)
         worker.actors[actor_id] = actor
 
+        # `__on_object_freed__` is a private, experimental hook right now. It is not
+        # part of the public API and may change or be removed.
+        on_object_freed_hook = getattr(actor_class, "__on_object_freed__", None)
+        if on_object_freed_hook is not None:
+            # Read the group the way `_ActorClassMethodMetadata` does, so it is one
+            # the driver checked is declared.
+            hook_concurrency_group = getattr(
+                inspect.unwrap(on_object_freed_hook),
+                "__ray_concurrency_group__", None) or ""
+            CCoreWorkerProcess.GetCoreWorker().SetProducerFreedCallback(
+                True, hook_concurrency_group.encode("ascii"))
+
         # Record the actor class via :actor_name: magic token in the log.
         #
         # (Phase 1): this covers code run before __init__ finishes.
@@ -2578,6 +2646,7 @@ cdef execute_task_with_cancellation_handler(
                      returns,
                      dynamic_returns,
                      streaming_generator_returns,
+                     streaming_generator_completion_error,
                      is_retryable_error,
                      actor_repr_name,
                      application_error,
@@ -2652,6 +2721,48 @@ cdef void free_actor_object_callback(const CObjectID &c_object_id) nogil:
         rdt_manager = ray._private.worker.global_worker.rdt_manager
         rdt_manager.queue_or_free_object_primary_copy(object_id)
 
+cdef void on_object_freed_callback(const CObjectID &c_object_id) nogil:
+    # Runs on the executor of the hook's concurrency group (see
+    # TaskReceiver::RunOnActorExecutor).
+    with gil:
+        # On an asyncio actor this is a fresh fiber, so re-anchor CPython's stack
+        # protection to it before any Python call, as task_execution_handler does.
+        if CCoreWorkerProcess.GetCoreWorker().GetWorkerContext().CurrentActorIsAsync():
+            RayReanchorStackProtectionToCurrentFiberStack(32 * 1024)
+        run_on_object_freed_hook(c_object_id.Hex().decode())
+
+
+def run_on_object_freed_hook(object_id_hex: str):
+    """Run the actor's `__on_object_freed__` hook. An exception in the hook is logged
+    and the actor keeps running."""
+    try:
+        worker = ray._private.worker.global_worker
+        core_worker = worker.core_worker
+        actor = worker.actors[core_worker.get_actor_id()]
+        hook = actor.__on_object_freed__
+        if not core_worker.current_actor_is_asyncio():
+            hook(object_id_hex)
+            return
+        # Like an actor method, the hook runs on its concurrency group's event loop.
+        if is_async_func(hook):
+            coroutine = hook(object_id_hex)
+        else:
+            async def run_sync_hook():
+                return hook(object_id_hex)
+            coroutine = run_sync_hook()
+        actor_class = getattr(type(actor), "__ray_actor_class__", type(actor))
+        creation_descriptor = PythonFunctionDescriptor.from_class(actor_class)
+        hook_descriptor = PythonFunctionDescriptor(
+            creation_descriptor.module_name, "__on_object_freed__",
+            creation_descriptor.class_name)
+        _, concurrency_group = core_worker.get_producer_freed_callback()
+        core_worker.run_async_func_or_coro_in_event_loop(
+            coroutine, hook_descriptor, concurrency_group, is_actor_task=True)
+    except Exception:
+        logger.exception(
+            "Error running the __on_object_freed__ hook for object %s", object_id_hex)
+
+
 cdef void set_direct_transport_metadata(const CObjectID &c_object_id, const c_string &c_direct_transport_metadata) nogil:
     with gil:
         object_id = c_object_id.Hex().decode()
@@ -2700,6 +2811,7 @@ cdef CRayStatus task_execution_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         shared_ptr[LocalMemoryBuffer] &creation_task_exception_pb_bytes,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
@@ -2747,6 +2859,7 @@ cdef CRayStatus task_execution_handler(
                             returns,
                             dynamic_returns,
                             streaming_generator_returns,
+                            streaming_generator_completion_error,
                             is_retryable_error,
                             actor_repr_name,
                             application_error,
@@ -3338,6 +3451,7 @@ cdef class CoreWorker:
         options.initialize_thread_callback = initialize_pygilstate_for_thread
         options.task_execution_callback = task_execution_handler
         options.free_actor_object_callback = free_actor_object_callback
+        options.on_object_freed_callback = on_object_freed_callback
         options.set_direct_transport_metadata = set_direct_transport_metadata
         options.check_signals = check_signals
         options.gc_collect = gc_collect
@@ -3502,6 +3616,20 @@ cdef class CoreWorker:
     def get_actor_id(self):
         return ActorID(
             CCoreWorkerProcess.GetCoreWorker().GetActorId().Binary())
+
+    def _schedule_on_object_freed_hook_for_testing(self, object_id_hex):
+        """Run the actor's `__on_object_freed__` hook the way an OnObjectFreed RPC
+        does. Testing only."""
+        CCoreWorkerProcess.GetCoreWorker().ScheduleOnObjectFreedHook(
+            CObjectID.FromBinary(bytes.fromhex(object_id_hex)))
+
+    def get_producer_freed_callback(self):
+        """Return whether this worker's actor class defines the
+        `__on_object_freed__` hook, and the concurrency group it runs in."""
+        return (
+            CCoreWorkerProcess.GetCoreWorker().ProducerFreedCallbackEnabled(),
+            CCoreWorkerProcess.GetCoreWorker()
+            .ProducerFreedCallbackConcurrencyGroup().decode("ascii"))
 
     def get_actor_name(self):
         return CCoreWorkerProcess.GetCoreWorker().GetActorName()
@@ -3750,6 +3878,7 @@ cdef class CoreWorker:
             c_bool pin_object=True,
             c_bool inline_small_object=True,
             c_bool _is_experimental_channel=False,
+            c_bool intended_put=True,
         ):
         cdef:
             CObjectID c_object_id
@@ -3769,6 +3898,7 @@ cdef class CoreWorker:
                     contained_object_ids,
                     &c_object_id,
                     &data,
+                    intended_put,
                     inline_small_object,
                     c_tensor_transport))
 
@@ -3787,7 +3917,8 @@ cdef class CoreWorker:
             check_status(
                 CCoreWorkerProcess.GetCoreWorker().SealOwned(
                             c_object_id,
-                            pin_object))
+                            pin_object,
+                            intended_put))
 
         return c_object_id.Binary()
 

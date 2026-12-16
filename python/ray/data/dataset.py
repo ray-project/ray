@@ -589,6 +589,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -995,6 +996,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         if num_cpus is not None:
@@ -2041,6 +2043,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -2268,6 +2271,7 @@ class Dataset:
                 fn=None,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
         else:
             warnings.warn(
@@ -2290,6 +2294,7 @@ class Dataset:
                 fn_constructor_args=fn_constructor_args,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
 
         # Create Filter operator with explicitly typed arguments
@@ -8635,10 +8640,19 @@ class Dataset:
             self._current_executor.shutdown(force=True)
             self._current_executor = None
 
-    def _create_executor(self) -> "StreamingExecutor":
+    def _create_executor(self, has_external_consumer: bool) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
 
         Increments _run_index and tags the executor with get_dataset_id().
+
+        Args:
+            has_external_consumer: Whether an external consumer (an iterator or
+                ``streaming_split``) pulls the output, rather than this dataset's
+                caller collecting every output bundle itself. No default: each
+                caller states which kind of execution it starts.
+
+        Returns:
+            The ``StreamingExecutor`` for this dataset.
 
         NOTE: Executor will be shutdown upon either of the 2 following conditions:
 
@@ -8651,7 +8665,9 @@ class Dataset:
 
         self._run_index += 1
         return get_streaming_executor_cls(self._context)(
-            self._context, self.get_dataset_id()
+            self._context,
+            self.get_dataset_id(),
+            has_external_consumer=has_external_consumer,
         )
 
     def _initial_stats(self) -> DatasetStats:
@@ -8750,7 +8766,9 @@ class Dataset:
                     schema=schema,
                 )
             else:
-                with self._create_executor() as executor:
+                # Every output bundle is collected below, not pulled by a
+                # consumer outside the executor.
+                with self._create_executor(has_external_consumer=False) as executor:
                     bundles = self._execute_dag(executor, preserve_order=preserve_order)
                     bundle = RefBundle.merge_ref_bundles(list(bundles))
                     executor.get_stats().set_uuid_recursive(self._uuid)
@@ -8821,7 +8839,7 @@ class Dataset:
                 self._current_executor = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
+        executor = self._create_executor(has_external_consumer=True)
         bundle_iter = self._build_bundle_iterator(executor)
 
         # Force execution of the first bundle so executor.get_stats() is populated
