@@ -128,6 +128,7 @@ def open_decoder(
     source = cast(Any, os.fspath(source) if isinstance(source, os.PathLike) else source)
     if isinstance(source, bytes) and not source:
         raise ValueError("Can't decode an empty video: the source has 0 bytes.")
+    is_mpeg_ts = _is_mpeg_ts(source)
     try:
         import torchcodec
         from torchcodec.decoders import VideoDecoder, set_cuda_backend
@@ -138,9 +139,12 @@ def open_decoder(
             "your torch version."
         ) from e
     if device.type == "cpu":
-        return VideoDecoder(
+        decoder = VideoDecoder(
             source, device=device, seek_mode="exact", dimension_order="NHWC"
         )
+        if is_mpeg_ts:
+            _raise_if_seeks_miss(decoder)
+        return decoder
 
     if Version(torchcodec.__version__).release < MIN_CUDA_TORCHCODEC_VERSION:
         raise RuntimeError(
@@ -183,7 +187,57 @@ def open_decoder(
             "decode its codec, profile, bit depth or chroma format (see "
             f"{NVDEC_SUPPORT_MATRIX_URL}); decode it on CPU instead."
         )
+    if is_mpeg_ts:
+        _raise_if_seeks_miss(decoder)
     return decoder
+
+
+def _is_mpeg_ts(source: Union[bytes, str, BinaryIO]) -> bool:
+    """Whether ``source`` starts like an MPEG transport stream: packets of 188
+    bytes, or 192 in M2TS, with the byte "G" at the same place in each."""
+    if isinstance(source, bytes):
+        head = source[:1024]
+    elif isinstance(source, str):
+        if not os.path.isfile(source):
+            return False  # The decoder reports the missing file.
+        with open(source, "rb") as f:
+            head = f.read(1024)
+    else:
+        head = source.read(1024)
+        source.seek(0)
+    return any(
+        head[start::size].startswith(b"GGGG")
+        for size in (188, 192)
+        for start in range(size)
+    )
+
+
+def _raise_if_seeks_miss(decoder: "VideoDecoder") -> None:
+    """Raise if ``decoder`` doesn't return the first frame when asked for it.
+
+    In MPEG-TS video with B-frames, torchcodec's exact seek mode misses the
+    keyframe it seeks to and returns a frame from a later GOP, with no error
+    (torchcodec 0.10 to 1.0). Every seek in such a video misses, so the first
+    frame shows it. Without B-frames, seeks are right.
+    """
+    # TODO: Remove once torchcodec fixes
+    # https://github.com/meta-pytorch/torchcodec/issues/1893.
+    if not len(decoder):
+        return
+    begin, cause = decoder.metadata.begin_stream_seconds or 0.0, None
+    try:
+        missed = decoder.get_frame_at(0).pts_seconds - begin > 1e-3
+    except RuntimeError as e:
+        if "no more frames" not in str(e):
+            raise
+        missed, cause = True, e  # There was no later GOP to return a frame from.
+    if missed:
+        raise RuntimeError(
+            "torchcodec returns the wrong frames for this MPEG-TS video, since "
+            "it has B-frames (https://github.com/meta-pytorch/torchcodec/issues/"
+            "1893). Convert it to MP4, which doesn't need re-encoding: "
+            "`ffmpeg -i video.ts -c copy video.mp4`."
+        ) from cause
 
 
 def iter_frames(
@@ -202,10 +256,7 @@ def iter_frames(
     first frame. A time window keeps the frames that start in
     ``[start_seconds, end_seconds)``, so windows that share an edge never share
     a frame, and windows that tile a video yield the frames the whole video
-    does. Without a window, ``frame_index`` is exact; with one, it's derived
-    from timestamps, which is exact for constant frame rate video and an
-    estimate for variable frame rate video, where ``fps`` sampling is
-    approximate too.
+    does. ``frame_index`` is the frame's position in the video.
 
     Without a window, only kept frames are converted to RGB. A window is
     decoded straight through, every frame converted, since that's what keeps
