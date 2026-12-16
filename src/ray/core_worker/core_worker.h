@@ -255,7 +255,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Get the Plasma Store Usage.
   ///
-  /// \param output[out] memory usage from the plasma store
+  /// \param[out] output memory usage from the plasma store
   /// \return error status if unable to get response from the plasma store
   Status GetPlasmaUsage(std::string &output);
 
@@ -292,6 +292,41 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   void RunTaskExecutionLoop();
 
   const WorkerID &GetWorkerID() const;
+
+  /**
+   * Record whether this worker's actor class defines the `__on_object_freed__` hook,
+   * and the concurrency group the hook runs in. Called once on the actor creation
+   * path, before `__init__` runs.
+   *
+   * \param[in] enabled Whether the actor class defines the hook.
+   * \param[in] concurrency_group The hook's concurrency group. Empty means the
+   * default group.
+   */
+  void SetProducerFreedCallback(bool enabled, std::string concurrency_group);
+
+  /** Whether this worker's actor class defines the `__on_object_freed__` hook. */
+  bool ProducerFreedCallbackEnabled() const { return producer_freed_callback_.enabled; }
+
+  /** The concurrency group the `__on_object_freed__` hook runs in. */
+  const std::string &ProducerFreedCallbackConcurrencyGroup() const {
+    return producer_freed_callback_.concurrency_group;
+  }
+
+  /**
+   * The producer ID to record on the plasma objects this worker creates: its own ID if
+   * its actor defines the `__on_object_freed__` hook, else Nil.
+   */
+  WorkerID ProducerFreedCallbackWorkerId() const {
+    return producer_freed_callback_.enabled ? GetWorkerID() : WorkerID::Nil();
+  }
+
+  /**
+   * Run the actor's `__on_object_freed__` hook for an object it created, in the hook's
+   * concurrency group. Returns right away; does nothing if the actor has no hook.
+   *
+   * \param[in] object_id The freed object.
+   */
+  void ScheduleOnObjectFreedHook(const ObjectID &object_id);
 
   WorkerType GetWorkerType() const { return options_.worker_type; }
 
@@ -346,7 +381,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   NodeID GetCurrentNodeId() const { return NodeID::FromBinary(rpc_address_.node_id()); }
 
-  /// Read the next index of a ObjectRefStream of generator_id.
+  /// Read the next index of an ObjectRefStream of generator_id.
   /// This API always return immediately.
   ///
   /// \param[in] generator_id The object ref id of the streaming
@@ -379,11 +414,11 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// Return True if there's no more object to read. False otherwise.
   bool StreamingGeneratorIsFinished(const ObjectID &generator_id) const;
 
-  /// Read the next index of a ObjectRefStream of generator_id without
+  /// Read the next index of an ObjectRefStream of generator_id without
   /// consuming an index.
   /// \param[in] generator_id The object ref id of the streaming
   /// generator task.
-  /// \return A object reference of the next index and if the object is already ready
+  /// \return An object reference of the next index and if the object is already ready
   /// (meaning if the object's value if retrievable).
   /// It should not be nil.
   std::pair<rpc::ObjectReference, bool> PeekObjectRefStream(const ObjectID &generator_id);
@@ -623,6 +658,10 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param[in] contained_object_ids The IDs serialized in this object.
   /// \param[out] object_id Object ID generated for the put.
   /// \param[out] data Buffer for the user to write the object into.
+  /// \param[in] intended_put Whether the user asked for this put (`ray.put`), as opposed
+  /// to Ray putting a large task argument into plasma, whose ID the user never sees. Only
+  /// an intended put records this worker as the producer, so its actor's
+  /// `__on_object_freed__` hook runs when the object is freed.
   /// \param[in] inline_small_object Whether to inline create this object if it's
   /// small.
   /// \param[in] tensor_transport The tensor transport to use for the object.
@@ -634,6 +673,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::vector<ObjectID> &contained_object_ids,
       ObjectID *object_id,
       std::shared_ptr<Buffer> *data,
+      bool intended_put,
       bool inline_small_object = true,
       const std::optional<std::string> &tensor_transport = std::nullopt);
 
@@ -648,6 +688,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param[in] object_id Object ID specified by the user.
   /// \param[in] owner_address The address of the object's owner.
   /// \param[out] data Buffer for the user to write the object into.
+  /// \param[in] created_by_worker Whether this worker creates the object, as opposed to
+  /// restoring it from a spilled file. Only an object the worker creates records it as
+  /// the producer.
   /// \return Status.
   Status CreateExisting(const std::shared_ptr<Buffer> &metadata,
                         const size_t data_size,
@@ -665,8 +708,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   ///
   /// \param[in] object_id Object ID corresponding to the object.
   /// \param[in] pin_object Whether or not to pin the object at the local raylet.
+  /// \param[in] intended_put Same as in `CreateOwnedAndIncrementLocalRef()`.
   /// \return Status.
-  Status SealOwned(const ObjectID &object_id, bool pin_object);
+  Status SealOwned(const ObjectID &object_id, bool pin_object, bool intended_put);
 
   /// Finalize placing an object into the object store. This should be called after
   /// a corresponding `CreateExisting()` call and then writing into the returned buffer.
@@ -679,11 +723,15 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// objects.
   /// \param[in] owner_address Address of the owner of the object who will be contacted by
   /// the raylet if the object is pinned. If not provided, defaults to this worker.
+  /// \param[in] record_producer Whether the pin records this worker as the object's
+  /// producer. False for a put the user didn't ask for; see `intended_put` in
+  /// `CreateOwnedAndIncrementLocalRef()`.
   /// \return Status.
   Status SealExisting(const ObjectID &object_id,
                       bool pin_object,
                       const ObjectID &generator_id = ObjectID::Nil(),
-                      const std::unique_ptr<rpc::Address> &owner_address = nullptr);
+                      const std::unique_ptr<rpc::Address> &owner_address = nullptr,
+                      bool record_producer = true);
 
   /// Experimental method for mutable objects. Acquires a write lock on the
   /// object that prevents readers from reading until we are done writing. Does
@@ -1075,6 +1123,24 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &call_site = "",
       const TaskID current_task_id = TaskID::Nil());
 
+  /**
+   * Get the move state of an object, see ReferenceCounterInterface::GetMoveState.
+   **/
+  std::optional<MoveState> GetMoveState(const ObjectID &object_id) const;
+
+  /**
+   * Get the move states of objects under a single lock, see
+   * ReferenceCounterInterface::GetMoveStates.
+   **/
+  std::vector<std::optional<MoveState>> GetMoveStates(
+      const std::vector<ObjectID> &object_ids) const;
+
+  /**
+   * Whether this worker owns any consume-once object, see
+   * ReferenceCounterInterface::HasConsumeOnceObjects.
+   **/
+  bool HasConsumeOnceObjects() const;
+
   /// Create an actor.
   ///
   /// NOTE: RAY CHECK fails if an actor handle with the same actor id has already been
@@ -1465,6 +1531,11 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
                                rpc::PlasmaObjectReadyReply *reply,
                                rpc::SendReplyCallback send_reply_callback);
 
+  /// Implements gRPC server handler.
+  void HandleOnObjectFreed(rpc::OnObjectFreedRequest request,
+                           rpc::OnObjectFreedReply *reply,
+                           rpc::SendReplyCallback send_reply_callback);
+
   /// Creates a new mutable object.
   void HandleRegisterMutableObjectReader(rpc::RegisterMutableObjectReaderRequest request,
                                          rpc::RegisterMutableObjectReaderReply *reply,
@@ -1542,7 +1613,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Add task log info for a task when it starts executing.
   ///
-  /// It's an no-op in local mode.
+  /// It's a no-op in local mode.
   ///
   /// \param stdout_path Path to stdout log file.
   /// \param stderr_path Path to stderr log file.
@@ -1557,7 +1628,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Add task log info for a task when it finishes executing.
   ///
-  /// It's an no-op in local mode.
+  /// It's a no-op in local mode.
   ///
   /// \param stdout_end_offset End offset of the stdout for this task.
   /// \param stderr_end_offset End offset of the stderr for this task.
@@ -1605,6 +1676,12 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// it.
   /// \param node_id The node whose buffered FreeLocalObjects requests to flush.
   void SendFreeLocalObjectsBatchIfNeeded(const NodeID &node_id);
+
+  /// Send UpdateGeneratorBackpressureConsumed to the executor of a streaming
+  /// generator. A negative count tells the executor the stream was deleted.
+  void SendGeneratorBackpressureConsumed(const rpc::Address &worker_addr,
+                                         const ObjectID &generator_id,
+                                         int64_t total_num_object_consumed);
 
   static nlohmann::json OverrideRuntimeEnv(const nlohmann::json &child,
                                            const std::shared_ptr<nlohmann::json> &parent);
@@ -1731,22 +1808,29 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Execute a task.
   ///
-  /// \param task_spec[in] Task specification.
-  /// \param resource_ids[in] Resource IDs of resources assigned to this
+  /// \param[in] task_spec Task specification.
+  /// \param[in] resource_ids Resource IDs of resources assigned to this
   /// worker. If nullopt, reuse the previously assigned resources.
-  /// \param return_objects[out] Result objects that should be returned
+  /// \param[out] return_objects Result objects that should be returned
   /// to the caller.
-  /// \param dynamic_return_objects[out]  Result objects whose ObjectRefs were dynamically
+  /// \param[out] dynamic_return_objects Result objects whose ObjectRefs were dynamically
   /// allocated during task execution by using a generator. The language-level ObjectRefs
   /// should be returned inside the statically allocated return_objects.
-  /// \param borrowed_refs[out]  Refs that this task (or a nested task) was or is still
+  /// \param[out] streaming_generator_returns Stream returns reported by a streaming
+  /// generator, and whether each one is stored in plasma.
+  /// \param[out] streaming_generator_completion_error Serialized exception from a
+  /// failed streaming generator attempt with attempt_number > 0, or null. The owner
+  /// acts on it only for a lineage replay.
+  /// \param[out] borrowed_refs Refs that this task (or a nested task) was or is still
   /// borrowing. This includes all objects whose IDs we passed to the task in its
   /// arguments and recursively, any object IDs that were contained in those objects.
-  /// \param is_retryable_error[out] Whether the task failed with a retryable
+  /// \param[out] is_retryable_error Whether the task failed with a retryable
   /// error.
-  /// \param actor_repr_name[out] The user-specified repr name for the actor in this
-  /// process if one has been set. \param application_error[out] The error message if the
-  /// task failed during execution or cancelled. \return Status.
+  /// \param[out] actor_repr_name The user-specified repr name for the actor in this
+  /// process if one has been set.
+  /// \param[out] application_error The error message if the task failed during execution
+  /// or was cancelled.
+  /// \return Status.
   Status ExecuteTask(
       const TaskSpecification &task_spec,
       std::optional<ResourceMappingType> resource_ids,
@@ -1754,6 +1838,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>>
           *dynamic_return_objects,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       ReferenceCounterInterface::ReferenceTableProto *borrowed_refs,
       bool *is_retryable_error,
       std::string *actor_repr_name,
@@ -1789,16 +1874,16 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// being borrowed by this process. The IDs should be unpinned once the task
   /// completes.
   ///
-  /// \param spec[in] task Task specification.
-  /// \param args[out] args Argument data as RayObjects.
-  /// \param args[out] arg_reference_ids ObjectIDs corresponding to each by
+  /// \param[in] task Task specification.
+  /// \param[out] args Argument data as RayObjects.
+  /// \param[out] arg_refs ObjectIDs corresponding to each by
   ///                  reference argument. The length of this vector will be
   ///                  the same as args, and by value arguments will have
   ///                  ObjectID::Nil().
   ///                  // TODO(edoakes): this is a bit of a hack that's necessary because
   ///                  we have separate serialization paths for by-value and by-reference
   ///                  arguments in Python. This should ideally be handled better there.
-  /// \param args[out] pinned_ids ObjectIDs that should be unpinned once the
+  /// \param[out] pinned_ids ObjectIDs that should be unpinned once the
   ///                  task completes execution.  This vector will be populated
   ///                  with all argument IDs that were passed by reference and
   ///                  any ObjectIDs that were included in the task spec's
@@ -1832,9 +1917,20 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &key_id,
       const NodeID &subscriber_id);
 
+  /**
+   * Record that a raylet spilled a copy of an object this worker owns.
+   *
+   * \param[in] object_id The spilled object.
+   * \param[in] spilled_url The URL of the spilled copy.
+   * \param[in] spilled_node_id The node that holds the spilled copy, or Nil when
+   * it was spilled to external storage.
+   * \param[in] reporter_node_id The node whose raylet reported the spill.
+   * \param[in] generator_id The generator that returned the object, if any.
+   */
   void AddSpilledObjectLocationOwner(const ObjectID &object_id,
                                      const std::string &spilled_url,
                                      const NodeID &spilled_node_id,
+                                     const NodeID &reporter_node_id,
                                      const std::optional<ObjectID> &generator_id);
 
   void AddObjectLocationOwner(const ObjectID &object_id, const NodeID &node_id);
@@ -2148,6 +2244,14 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   absl::flat_hash_map<ObjectID, GeneratorBackpressureState> generator_backpressure_states_
       ABSL_GUARDED_BY(mutex_);
 
+  /// Owner side: latest consumed count for each (generator, executor) whose
+  /// UpdateGeneratorBackpressureConsumed send is queued on io_service_ but has
+  /// not run yet. An entry exists only while that send is queued. Never hold
+  /// this mutex while acquiring another lock, posting, or sending an RPC.
+  absl::Mutex pending_consumed_updates_mu_;
+  absl::flat_hash_map<std::pair<ObjectID, WorkerID>, int64_t> pending_consumed_updates_
+      ABSL_GUARDED_BY(pending_consumed_updates_mu_);
+
   /// Registry of async-streaming-generator unblock notifications, keyed by
   /// generator id. Deliberately guarded by its own mutex (not `mutex_`) so the
   /// notify path (which calls into Python via the callback) never contends
@@ -2276,6 +2380,18 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Callback to free an RDT object when it is out of scope.
   std::function<void(const ObjectID &)> free_actor_object_callback_;
+
+  /** Whether the actor class defines the `__on_object_freed__` hook, and its group. */
+  struct ProducerFreedCallbackInfo {
+    bool enabled = false;
+    /** Empty means the default concurrency group. */
+    std::string concurrency_group;
+  };
+
+  /// Set on the task execution thread on the actor creation path, before `__init__`
+  /// runs. Read on that thread or by actor methods, which run after it, so no lock is
+  /// needed.
+  ProducerFreedCallbackInfo producer_freed_callback_;
 
   // Shutdown synchronization primitives
   std::atomic<bool> connected_{true};

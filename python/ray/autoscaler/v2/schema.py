@@ -491,8 +491,7 @@ class IPPRStatus:
 
 @dataclass
 class AutoscalerInstance:
-    """
-    AutoscalerInstance represents an instance that's managed by the autoscaler.
+    """AutoscalerInstance represents an instance that's managed by the autoscaler.
     This includes two states:
         1. the instance manager state: information of the underlying cloud instance.
         2. the ray node state, e.g. resources, ray node status.
@@ -525,6 +524,10 @@ class AutoscalerInstance:
     #   3. There is a ray node that's unmanaged by the instance manager.
     #
     im_instance: Optional[Instance] = None
+
+    # Provider-assigned replica group ID for `cloud_instance_id`, available before
+    # Ray registers.
+    cloud_instance_replica_id: Optional[str] = None
 
     # | cloud_instance_id | ray_node | im_instance |
     # |-------------------|----------|-------------|

@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Process
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import numpy as np
@@ -18,7 +18,10 @@ import requests
 from google.protobuf import text_format
 from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
-from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric as OTelMetric
+from opentelemetry.proto.metrics.v1.metrics_pb2 import (
+    AggregationTemporality,
+    Metric as OTelMetric,
+)
 
 import ray
 import ray._common.usage.usage_lib as ray_usage_lib
@@ -48,6 +51,7 @@ from ray.dashboard.modules.reporter.reporter_head import (
     _query_flag,
     _task_cpu_profiling_response,
 )
+from ray.dashboard.modules.reporter.reporter_models import StatsPayload
 from ray.dashboard.tests.conftest import *  # noqa
 from ray.dashboard.utils import Bunch
 
@@ -149,6 +153,7 @@ STATS_TEMPLATE = {
     },
     "gpus": [],
     "gpu_processes": {},
+    "npus": [],
     "tpus": [],
     "network": (13621160960, 11914936320),
     "network_speed": (8.435062128545095, 7.378462703142336),
@@ -214,11 +219,23 @@ def test_fix_grpc_metrics():
     assert metric == expected_fixed_metric
 
 
-def test_export_histogram_data_normalizes_mixed_attribute_sets():
+@pytest.mark.parametrize(
+    "temporality",
+    [
+        # What Ray's C++ emitters send.
+        AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
+        # Senders that don't set temporality are still treated as delta.
+        AggregationTemporality.AGGREGATION_TEMPORALITY_UNSPECIFIED,
+    ],
+    ids=["delta", "unspecified"],
+)
+def test_export_histogram_data_forwards_data_points(temporality):
     metric = OTelMetric(name="test_histogram", description="Test Histogram")
+    metric.histogram.aggregation_temporality = temporality
 
     data_point = metric.histogram.data_points.add()
     data_point.count = 1
+    data_point.sum = 1.5
     data_point.explicit_bounds.extend([1.0, 2.0])
     data_point.bucket_counts.extend([0, 1, 0])
     data_point.attributes.append(
@@ -228,40 +245,49 @@ def test_export_histogram_data_normalizes_mixed_attribute_sets():
         KeyValue(key="SessionName", value=AnyValue(string_value="session_1"))
     )
 
+    # Data points without observations are not forwarded.
     data_point = metric.histogram.data_points.add()
-    data_point.count = 1
     data_point.explicit_bounds.extend([1.0, 2.0])
-    data_point.bucket_counts.extend([1, 0, 0])
-    data_point.attributes.append(
-        KeyValue(key="Component", value=AnyValue(string_value="worker_b"))
-    )
+    data_point.bucket_counts.extend([0, 0, 0])
 
     agent = object.__new__(ReporterAgent)
     agent._open_telemetry_metric_recorder = MagicMock()
 
     ReporterAgent._export_histogram_data(agent, metric)
 
-    agent._open_telemetry_metric_recorder.register_histogram_metric.assert_called_once_with(
-        "test_histogram", "Test Histogram", [1.0, 2.0]
-    )
-    agent._open_telemetry_metric_recorder.record_histogram_aggregated_batch.assert_called_once()
-    (
-        _,
-        batch_data_points,
-    ) = (
-        agent._open_telemetry_metric_recorder.record_histogram_aggregated_batch.call_args.args
+    agent._open_telemetry_metric_recorder.record_histogram_aggregated_batch.assert_called_once_with(
+        "test_histogram",
+        "Test Histogram",
+        [
+            {
+                "tags": {"Component": "worker_a", "SessionName": "session_1"},
+                "explicit_bounds": [1.0, 2.0],
+                "bucket_counts": [0, 1, 0],
+                "sum": 1.5,
+            },
+        ],
     )
 
-    assert batch_data_points == [
-        {
-            "tags": {"Component": "worker_a", "SessionName": "session_1"},
-            "bucket_counts": [0, 1, 0],
-        },
-        {
-            "tags": {"Component": "worker_b", "SessionName": ""},
-            "bucket_counts": [1, 0, 0],
-        },
-    ]
+
+@patch("ray.dashboard.modules.reporter.reporter_agent.logger")
+def test_export_histogram_data_skips_cumulative(mock_logger):
+    """Adding a cumulative histogram's running total on every export would inflate
+    the series, so it is skipped, with a single warning per name."""
+    metric = _histogram_metric("test_histogram", [1.0, 2.0], [0, 1, 0], "model")
+    metric.histogram.aggregation_temporality = (
+        AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE
+    )
+
+    agent = object.__new__(ReporterAgent)
+    agent._open_telemetry_metric_recorder = MagicMock()
+    agent._cumulative_histogram_warned = set()
+
+    ReporterAgent._export_histogram_data(agent, metric)
+    ReporterAgent._export_histogram_data(agent, metric)
+
+    agent._open_telemetry_metric_recorder.record_histogram_aggregated_batch.assert_not_called()
+    mock_logger.warning.assert_called_once()
+    assert "test_histogram" in mock_logger.warning.call_args.args
 
 
 def _histogram_metric(name, bounds, bucket_counts, model_name):
@@ -282,26 +308,17 @@ def test_export_histogram_data_skips_emitter_with_different_bounds(
     mock_get_meter, mock_set_meter_provider
 ):
     """Two co-located emitters (e.g. vLLM engines with different max_model_len) send
-    the same metric name with different bucket bounds. A metric name is only
-    registered once per node, so the second emitter's data point cannot be
-    reconstructed. It must be skipped without raising, leaving the first emitter's
-    data intact."""
-    from opentelemetry.metrics import NoOpHistogram
-
+    the same metric name with different bucket bounds, whose counts cannot be added
+    together. The second emitter's data point must be skipped without raising,
+    leaving the first emitter's data intact."""
     from ray._private.telemetry.open_telemetry_metric_recorder import (
         OpenTelemetryMetricRecorder,
     )
 
-    real_histogram = NoOpHistogram(name="vllm_request_prompt_tokens")
-    mock_histogram = MagicMock(wraps=real_histogram, spec=real_histogram)
-    mock_meter = MagicMock()
-    mock_meter.create_histogram.return_value = mock_histogram
-    mock_get_meter.return_value = mock_meter
-
     agent = object.__new__(ReporterAgent)
     agent._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
 
-    # First emitter registers the metric with max_model_len=8192 derived bounds.
+    # First emitter reports the metric with max_model_len=8192 derived bounds.
     ReporterAgent._export_histogram_data(
         agent,
         _histogram_metric(
@@ -320,11 +337,12 @@ def test_export_histogram_data_skips_emitter_with_different_bounds(
         ),
     )
 
-    recorded_models = [
-        call.kwargs["attributes"]["model_name"]
-        for call in mock_histogram.record.call_args_list
-    ]
-    assert recorded_models == ["len8k-qwen"]
+    producer = agent._open_telemetry_metric_recorder.aggregated_histogram_producer
+    (scope_metrics,) = producer.produce()
+    (metric,) = scope_metrics.metrics
+    assert metric.name == "ray_vllm_request_prompt_tokens"
+    counts = {dp.attributes["model_name"]: dp.count for dp in metric.data.data_points}
+    assert counts == {"len8k-qwen": 1}
 
 
 def test_ingest_keeps_remaining_metrics_after_a_mismatching_histogram():
@@ -738,6 +756,53 @@ def test_report_stats_gpu(tmp_path):
     assert isinstance(stats_payload, str)
 
 
+def test_report_stats_gpu_without_utilization(tmp_path):
+    """A device that reports no utilization gets no utilization record."""
+    dashboard_agent = MagicMock()
+    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
+    dashboard_agent.session_dir = str(tmp_path)
+    dashboard_agent.node_id = ray.NodeID.from_random().hex()
+    raylet_client = MagicMock()
+    agent = ReporterAgent(dashboard_agent, raylet_client)
+    agent._is_head_node = True
+
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["gpus"] = [
+        {
+            "index": 0,
+            "uuid": "GPU-36e1567d-37ed-051e-f8ff-df807517b396",
+            "name": "NVIDIA A10G",
+            "utilization_gpu": 7,
+            "memory_used": 1,
+            "memory_total": 22731,
+            "processes": [],
+        },
+        {
+            "index": 1000,
+            "uuid": "MIG-9f1c0b2e-0000-0000-0000-000000000001",
+            "name": "NVIDIA A100-SXM4-40GB MIG 1g.5gb",
+            "utilization_gpu": None,
+            "memory_used": 2,
+            "memory_total": 4864,
+            "processes": [],
+        },
+    ]
+    records = agent._to_records(stats, {})
+
+    utilization_by_index = {
+        r.tags["GpuIndex"]: r.value
+        for r in records
+        if r.gauge.name == "node_gpus_utilization"
+    }
+    assert utilization_by_index == {"0": 7}
+    # Every other per-device metric is still reported for the MIG slice.
+    assert {r.gauge.name for r in records if r.tags.get("GpuIndex") == "1000"} == {
+        "node_gpus_available",
+        "node_gram_used",
+        "node_gram_available",
+    }
+
+
 def test_report_stats_gpu_power_and_temperature(tmp_path):
     """Test that GPU power and temperature metrics are reported when present in stats."""
     dashboard_agent = MagicMock()
@@ -798,6 +863,141 @@ def test_report_stats_gpu_power_and_temperature(tmp_path):
         assert "GpuIndex" in r.tags
         assert r.tags.get("GpuDeviceName") == "NVIDIA A10G"
         assert r.tags.get("GpuUuid") == expected_uuids[r.tags["GpuIndex"]]
+
+
+def test_report_stats_ascend_npu_metrics(tmp_path):
+    dashboard_agent = MagicMock()
+    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
+    dashboard_agent.session_dir = str(tmp_path)
+    dashboard_agent.node_id = ray.NodeID.from_random().hex()
+    raylet_client = MagicMock()
+    agent = ReporterAgent(dashboard_agent, raylet_client)
+    agent._is_head_node = True
+
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["npus"] = [
+        {
+            "index": 0,
+            "card_id": 2,
+            "device_id": 0,
+            "physical_id": 4,
+            "name": "Ascend910",
+            "utilization_aicore": 97,
+            "memory_used": 4270 * 1024 * 1024,
+            "memory_total": 65536 * 1024 * 1024,
+            "health_status": 2,
+            "power_mw": 940700,
+            "temperature_c": 71,
+            "processes_pids": {
+                4242: {"pid": 4242, "npu_memory_usage": 2048 * 1024 * 1024}
+            },
+        }
+    ]
+
+    records = agent._to_records(stats, {})
+    npu_records = {
+        record.gauge.name: record
+        for record in records
+        if record.gauge.name.startswith("node_npu")
+    }
+
+    assert set(npu_records) == {
+        "node_npus_available",
+        "node_npus_utilization",
+        "node_npu_hbm_used",
+        "node_npu_hbm_available",
+        "node_npu_power_milliwatts",
+        "node_npu_temperature_celsius",
+        "node_npu_health",
+    }
+    assert npu_records["node_npus_available"].value == 1
+    assert npu_records["node_npus_utilization"].value == 97
+    assert npu_records["node_npu_hbm_used"].value == 4270 * 1024 * 1024
+    assert npu_records["node_npu_hbm_available"].value == (65536 - 4270) * 1024 * 1024
+    assert npu_records["node_npu_power_milliwatts"].value == 940700
+    assert npu_records["node_npu_temperature_celsius"].value == 71
+    assert npu_records["node_npu_health"].value == 2
+    assert npu_records["node_npus_available"].tags == {
+        "ip": stats["ip"],
+        "NpuIndex": "0",
+        "NpuPhysicalId": "4",
+        "NpuCardId": "2",
+        "NpuDeviceId": "0",
+        "NpuDeviceName": "Ascend910",
+        "RayNodeType": "head",
+        "IsHeadNode": "true",
+    }
+
+    stats_payload = json.loads(agent._generate_stats_payload(stats))
+    assert stats_payload["npus"][0]["physicalId"] == 4
+    assert stats_payload["npus"][0]["memoryUsed"] == 4270 * 1024 * 1024
+    assert stats_payload["npus"][0]["processesPids"] == [
+        {"pid": 4242, "npuMemoryUsage": 2048 * 1024 * 1024}
+    ]
+
+
+def test_stats_payload_accepts_legacy_reporter_without_npus(tmp_path):
+    dashboard_agent = MagicMock()
+    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
+    dashboard_agent.session_dir = str(tmp_path)
+    dashboard_agent.node_id = ray.NodeID.from_random().hex()
+    agent = ReporterAgent(dashboard_agent, MagicMock())
+
+    legacy_payload = json.loads(
+        agent._generate_stats_payload(copy.deepcopy(STATS_TEMPLATE))
+    )
+    legacy_payload.pop("npus")
+
+    parsed_payload = StatsPayload.parse_obj(legacy_payload)
+
+    assert parsed_payload.npus == []
+
+
+def test_reporter_maps_npu_process_memory_to_worker_metrics():
+    worker = MagicMock()
+    worker.status.return_value = psutil.STATUS_RUNNING
+    worker.as_dict.return_value = {
+        "pid": 4242,
+        "cmdline": ["ray::NpuActor"],
+        "cpu_percent": 0.0,
+    }
+
+    agent = object.__new__(ReporterAgent)
+    agent._workers = {}
+    agent._async_get_worker_processes = AsyncMock(return_value={(4242, 1.0): worker})
+    agent._async_get_agent_processes = AsyncMock(return_value={})
+    agent._ip = "127.0.0.1"
+    agent._latest_worker_proc_names = set()
+    agent._latest_gpu_worker_proc_names = set()
+    agent._latest_npu_worker_proc_names = set()
+
+    npus = [
+        {"processes_pids": {4242: {"pid": 4242, "npu_memory_usage": 2 * 1024 * 1024}}},
+        {"processes_pids": {4242: {"pid": 4242, "npu_memory_usage": 3 * 1024 * 1024}}},
+    ]
+    workers = asyncio.run(agent._async_get_workers_and_agents(npus=npus))
+
+    assert workers[0]["npu_memory_usage"] == 5 * 1024 * 1024
+    records = agent.generate_worker_stats_record(workers)
+    npu_records = [
+        record for record in records if record.gauge.name == "component_npu_memory_mb"
+    ]
+    assert len(npu_records) == 1
+    assert npu_records[0].value == 5
+    assert npu_records[0].tags == {
+        "ip": "127.0.0.1",
+        "Component": "ray::NpuActor",
+    }
+
+    workers[0]["npu_memory_usage"] = 0
+    reset_records = agent.generate_worker_stats_record(workers)
+    reset_npu_records = [
+        record
+        for record in reset_records
+        if record.gauge.name == "component_npu_memory_mb"
+    ]
+    assert len(reset_npu_records) == 1
+    assert reset_npu_records[0].value == 0
 
 
 def test_report_stats_gpu_without_power_temperature(tmp_path):

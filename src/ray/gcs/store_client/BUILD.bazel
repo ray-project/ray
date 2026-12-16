@@ -68,6 +68,7 @@ ray_cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
     ],
 )
 
@@ -105,6 +106,7 @@ ray_cc_library(
     visibility = [
         ":__subpackages__",
         "//src/ray/gcs:__pkg__",
+        "//src/ray/gcs/tests:__pkg__",
     ],
     deps = [
         ":store_client",
