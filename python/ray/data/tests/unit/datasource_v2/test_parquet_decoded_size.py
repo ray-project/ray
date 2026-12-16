@@ -332,13 +332,13 @@ def test_strings_with_a_dictionary_are_guessed_from_min_and_max(
 
 class _DistinctCountOnly:
     """A chunk with the statistics PyArrow 25 reads from a DuckDB file: a distinct
-    count, but no min and max."""
+    count, but no min and max. A count of ``None`` is one the writer left unset."""
 
     def __init__(self, chunk, distinct_count):
         self._chunk = chunk
         self.statistics = SimpleNamespace(
             has_min_max=False,
-            has_distinct_count=True,
+            has_distinct_count=distinct_count is not None,
             distinct_count=distinct_count,
             has_null_count=True,
             null_count=chunk.statistics.null_count,
@@ -405,13 +405,15 @@ def test_strings_with_a_dictionary_are_guessed_from_the_distinct_count(
 
 
 @pytest.mark.parametrize(
-    "compression, distinct_count", [("ZSTD", 300), ("SNAPPY", 0)]
+    "compression, distinct_count",
+    [("ZSTD", 300), ("SNAPPY", 0), ("SNAPPY", None)],
+    ids=["heavy codec", "zero count", "unset count"],
 )
 def test_strings_with_an_unusable_distinct_count_fall_back(
     tmp_path, compression, distinct_count
 ):
     """A dictionary page under a heavy codec may shrink too far to guess from, and
-    a distinct count of zero says nothing: both fall back."""
+    a distinct count of zero or one left unset says nothing: all fall back."""
     values = [f"code-{i % 300:04d}" for i in range(N)]
     path = _write(
         _table(values, pa.string()), tmp_path / "f.parquet", compression=compression
@@ -419,6 +421,27 @@ def test_strings_with_an_unusable_distinct_count_fall_back(
     _, leaf = _distinct_count_leaf(path=path, distinct_count=distinct_count)
 
     assert not leaf.modelled()
+
+
+def test_distinct_count_past_the_dictionary_page_stays_bounded(tmp_path):
+    """Once the dictionary outgrows its page the rest of the values are written
+    PLAIN, so the distinct count covers values the page doesn't hold: the chunk's
+    uncompressed bytes keep the estimate from going under."""
+    values = [f"value-{i}" for i in range(N)]
+    path = _write(
+        _table(values, pa.string()),
+        tmp_path / "f.parquet",
+        compression="NONE",
+        dictionary_pagesize_limit=1024,
+    )
+    row_group, leaf = _distinct_count_leaf(path=path, distinct_count=N)
+    chunk = row_group.column(0)
+    # Too small a page to hold a 4-byte length for each of the N values.
+    assert chunk.data_page_offset - chunk.dictionary_page_offset < 4 * N
+
+    assert leaf.modelled()
+    estimate = estimate_row_group(row_group=row_group, leaves=[leaf], read=Read())
+    assert _allocated(path) <= estimate <= 1.5 * _allocated(path)
 
 
 def _with(stats_for_leaf_0):

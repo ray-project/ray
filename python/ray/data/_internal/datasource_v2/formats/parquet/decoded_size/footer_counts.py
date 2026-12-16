@@ -133,10 +133,7 @@ class LeafChunk:
         footer's distinct count: low when the page compresses more than
         ``_DICTIONARY_PAGE_COMPRESSION`` times."""
         chunk = self.chunk
-        if (
-            not statistics.has_distinct_count
-            or chunk.compression not in _LIGHT_CODECS
-        ):
+        if not statistics.has_distinct_count or chunk.compression not in _LIGHT_CODECS:
             return None
         distinct_count = statistics.distinct_count
         # The dictionary page as the file stores it: with its header, and compressed
@@ -153,7 +150,9 @@ class LeafChunk:
             page = smallest
         else:
             page = min(largest, _DICTIONARY_PAGE_COMPRESSION * smallest)
-        # A dictionary page stores each value as a 4-byte length and its bytes.
+        # A dictionary page stores each value as a 4-byte length and its bytes. This
+        # mean counts each distinct value once, however many rows hold it: low when
+        # the common values are the long ones, high when they are the short ones.
         return max(page / distinct_count - 4, 1)
 
     def levels_known(self) -> bool:
@@ -256,8 +255,10 @@ def leaf_chunks(
 # mean length of its dictionary page's values.
 _STRING_LENGTH_FACTOR = 1.1
 
-# No page header is shorter, so a dictionary page's values take at most its stored
-# bytes less this.
+# A dictionary page's header is at least this long in Thrift's compact encoding: a
+# field byte and a one-byte value each for the page type, the two page sizes, the
+# value count and the encoding, the nested header's field byte, and two stop bytes.
+# So the page's values take at most its stored bytes less this.
 _SMALLEST_PAGE_HEADER = 13
 
 # A stored dictionary page this small is taken as its uncompressed size: a few
