@@ -500,10 +500,7 @@ class TableBlockAccessor(BlockAccessor):
         columns = sort_key.get_columns()
         descending = sort_key.get_descending()
 
-        key_columns = [
-            BlockColumnAccessor.for_column(self._table[col]).to_numpy()
-            for col in columns
-        ]
+        key_columns = [_to_search_column(self._table[col]) for col in columns]
 
         # Per-column null check, computed once per block instead of once per
         # boundary inside ``find_insertion_index``. Arrow's ``null_count`` is
@@ -638,6 +635,38 @@ class TableBlockAccessor(BlockAccessor):
             A new table with columns from both tables combined.
         """
         raise NotImplementedError
+
+
+# float64 holds every integer up to this magnitude exactly.
+_MAX_EXACT_FLOAT64_INT = 2**53
+
+
+def _to_search_column(column: BlockColumn) -> Union[np.ndarray, pd.arrays.IntegerArray]:
+    """Convert a sorted key column into the array ``find_insertion_index``
+    binary searches.
+
+    ``to_numpy`` turns an Arrow integer column with nulls into float64, which
+    rounds integers above 2**53, so a block with a null would be cut at a
+    different row than one without. Such a column becomes a pandas nullable
+    integer array instead.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if (
+        isinstance(column, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_integer(column.type)
+        and 0 < column.null_count < len(column)
+    ):
+        bounds = pc.min_max(column)
+        if max(abs(bounds["min"].as_py()), abs(bounds["max"].as_py())) > (
+            _MAX_EXACT_FLOAT64_INT
+        ):
+            return pd.arrays.IntegerArray(
+                pc.fill_null(column, 0).to_numpy(zero_copy_only=False),
+                pc.is_null(column).to_numpy(zero_copy_only=False),
+            )
+    return BlockColumnAccessor.for_column(column).to_numpy()
 
 
 def _resolve_aggregated_column_names(agg_names: Sequence[str]) -> List[str]:
