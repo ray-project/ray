@@ -999,6 +999,8 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
         M2_b, mean_b, count_b = new
         delta = mean_b - mean_a
         count = count_a + count_b
+        if count == 0:
+            return [0, 0, 0]
         # NOTE: We use this mean calculation since it's more numerically
         # stable than mean_a + delta * count_b / count, which actually
         # deviates from Pandas in the ~15th decimal place and causes our
