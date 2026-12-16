@@ -38,7 +38,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _counts_to_array,
     _decode_records,
     _encode_shard,
-    _fetch_from_file_server,
+    _fetch_members,
     _group_by_server,
     _is_disk_exhausted,
     _NodeTable,
@@ -474,14 +474,15 @@ def _disk_shuffle_reduce_task(
     data_context: Optional["DataContext"],
     emit_empty_partition: bool = True,
 ) -> Generator[Union[Block, bytes], None, None]:
-    """Reduce stage: fetch this partition's shards from every mapper over Arrow
-    Flight, run ``reduce_fn`` on the accumulated tables, and yield ``(block,
-    pickled metadata)`` pairs. Shuffle bytes stay out of the Ray object store:
-    Flight streams into a per-partition local staging file, then this task
-    decodes from that file.
+    """Reduce stage: fetch this partition's shards from every mapper node (over
+    Arrow Flight, or straight from disk for this task's own node), run
+    ``reduce_fn`` on the accumulated tables, and yield ``(block, pickled
+    metadata)`` pairs. Shuffle bytes stay out of the Ray object store: they
+    land in a per-partition local staging file, then this task decodes from
+    that file.
 
-    Fetch + decode are pipelined: one thread per ShuffleFileServer pwrites
-    response frames into this partition's ``reduce_p{partition_id}.bin`` at
+    Fetch + decode are pipelined: one thread per mapper node pwrites its
+    records into this partition's ``reduce_p{partition_id}.bin`` at
     pre-assigned offsets, and this generator ``pread``-decodes each region as
     its future completes.
 
@@ -680,14 +681,16 @@ def _disk_shuffle_reduce_task(
                     if work:
                         random.Random(partition_id).shuffle(work)
 
+                    local_node_id = ray.get_runtime_context().get_node_id()
                     with ThreadPoolExecutor(max_workers=n_threads) as ex:
                         futs = {
                             ex.submit(
-                                _fetch_from_file_server,
+                                _fetch_members,
                                 _PwriteSink(fd, base),
                                 group.shuffle_id,
                                 group.node_id,
                                 group.members,
+                                local_node_id,
                             ): (base, size, group_idx)
                             for group_idx, base, size, group in work
                         }
@@ -702,6 +705,14 @@ def _disk_shuffle_reduce_task(
                                     committed_token_by_map_id_by_group[group_idx],
                                     _compression,
                                 )
+
+                    # Decoded: unlink now so the kernel drops its dirty pages.
+                    decoded_fd, fd = fd, -1
+                    os.close(decoded_fd)
+                    try:
+                        os.unlink(prefetch_file)
+                    except OSError:
+                        pass
 
                     accum_tables_by_input: List[List[pa.Table]] = []
                     start = 0
@@ -729,7 +740,8 @@ def _disk_shuffle_reduce_task(
                         output_buffer.finalize()
                         yield from output_buffer.iter_ready_blocks()
                 finally:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
 
             yield from _emit_blocks(_reduce_output_blocks())
         finally:
