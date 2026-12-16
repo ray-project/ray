@@ -4,6 +4,8 @@ import os
 import sys
 import threading
 
+from packaging.version import InvalidVersion, Version
+
 import ray
 from ray._common.network_utils import build_address
 from ray.util.annotations import DeveloperAPI
@@ -16,10 +18,12 @@ POST_MORTEM_ERROR_UUID = "post_mortem_error_uuid"
 def _try_import_debugpy():
     try:
         debugpy = importlib.import_module("debugpy")
-        if not hasattr(debugpy, "__version__") or debugpy.__version__ < "1.8.0":
+        if not hasattr(debugpy, "__version__") or Version(
+            debugpy.__version__
+        ) < Version("1.8.0"):
             raise ImportError()
         return debugpy
-    except (ModuleNotFoundError, ImportError):
+    except (ModuleNotFoundError, ImportError, InvalidVersion):
         log.error(
             "Module 'debugpy>=1.8.0' cannot be loaded. "
             "Ray Debugpy Debugger will not work without 'debugpy>=1.8.0' installed. "

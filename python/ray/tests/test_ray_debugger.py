@@ -376,6 +376,17 @@ def test_ray_debugger_public_multi_node(shutdown_only, ray_debugger_external):
     ray.get([head_node_result, worker_node_result])
 
 
+def test_debugpy_version_uses_numeric_comparison():
+    from ray.util import debugpy as ray_debugpy
+
+    # Lexicographic comparison treats "1.10.0" as older than "1.8.0".
+    fake_debugpy = unittest.mock.MagicMock(__version__="1.10.0")
+    with unittest.mock.patch.object(
+        ray_debugpy.importlib, "import_module", return_value=fake_debugpy
+    ):
+        assert ray_debugpy._try_import_debugpy() is fake_debugpy
+
+
 def test_env_var_enables_ray_debugger():
     with unittest.mock.patch.dict(os.environ):
         os.environ["RAY_DEBUG_POST_MORTEM"] = "1"
