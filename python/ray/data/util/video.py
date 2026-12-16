@@ -48,10 +48,10 @@ def decode_video(
 
         >>> import numpy as np
         >>> import ray
+        >>> import torch
         >>> from ray.data.util.video import decode_video
         >>> class EmbedVideos:
         ...     def __init__(self):
-        ...         import torch
         ...         self.model = torch.nn.Identity()  # Your model here.
         ...     def __call__(self, batch):
         ...         embeddings = []
@@ -59,7 +59,8 @@ def decode_video(
         ...             frames = decode_video(video, fps=2, resize=(224, 224))
         ...             # Frames are (N, H, W, 3) uint8 on the GPU.
         ...             x = frames["frame"].permute(0, 3, 1, 2).float() / 255
-        ...             embeddings.append(self.model(x).mean(dim=(0, 2, 3)).cpu())
+        ...             with torch.inference_mode():
+        ...                 embeddings.append(self.model(x).mean(dim=(0, 2, 3)).cpu())
         ...         return {"embedding": np.stack(embeddings)}
         >>> ds = ray.data.read_binary_files(  # doctest: +SKIP
         ...     "s3://anonymous@ray-example-data/basketball.mp4"
