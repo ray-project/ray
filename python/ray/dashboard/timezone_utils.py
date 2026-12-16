@@ -43,10 +43,10 @@ timezones = [
 def get_current_timezone_info():
     current_tz = datetime.now().astimezone().tzinfo
     offset = current_tz.utcoffset(None)
-    hours, remainder = divmod(offset.total_seconds(), 3600)
-    minutes = remainder // 60
-    sign = "+" if hours >= 0 else "-"
-    current_offset = f"{sign}{abs(int(hours)):02d}:{abs(int(minutes)):02d}"
+    total_minutes = round(offset.total_seconds() / 60)
+    sign = "-" if total_minutes < 0 else "+"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    current_offset = f"{sign}{hours:02d}:{minutes:02d}"
 
     current_timezone = next(
         (tz for tz in timezones if tz["offset"] == current_offset),
