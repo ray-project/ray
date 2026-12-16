@@ -73,8 +73,8 @@ def split_uri_sha256(pkg_uri: str) -> Tuple[str, Optional[str]]:
     """Separate an optional SHA-256 pin from a remote archive URI.
 
     The reserved fragment is ``#sha256=<64 hexadecimal characters>``. Other
-    fragments retain their existing meaning. The original URI, including the
-    pin, must be used for cache identity; only the returned URI is used for IO.
+    fragments retain their existing meaning. Keep the original URI, including
+    the pin, as the cache key. Use the returned URI for downloading.
 
     Args:
         pkg_uri: Package URI with an optional SHA-256 fragment.

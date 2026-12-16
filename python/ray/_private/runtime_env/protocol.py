@@ -319,8 +319,12 @@ class ProtocolsProvider:
                         fout.write(chunk)
 
             if expected_sha256 is not None:
-                if digest.hexdigest() != expected_sha256:
-                    raise ValueError("Runtime environment archive SHA-256 mismatch")
+                actual_sha256 = digest.hexdigest()
+                if actual_sha256 != expected_sha256:
+                    raise ValueError(
+                        "Runtime environment archive SHA-256 mismatch: "
+                        + f"expected {expected_sha256}, got {actual_sha256}"
+                    )
                 os.replace(download_file, dest_file)
 
 

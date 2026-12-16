@@ -875,17 +875,17 @@ Append `#sha256=<64 hexadecimal characters>` to a remote `working_dir` URI or a 
 
 ```python
 import hashlib
-from pathlib import Path
 
-digest = hashlib.sha256(Path("code.tar.gz").read_bytes()).hexdigest()
+with open("code.tar.gz", "rb") as archive:
+    digest = hashlib.file_digest(archive, "sha256").hexdigest()
 runtime_env = {"working_dir": f"s3://example_bucket/code.tar.gz#sha256={digest}"}
 ```
 
-Ray hashes the raw downloaded archive bytes, including compression. A mismatch fails runtime environment setup before extraction. Ray removes the fragment before fetching the archive and preserves any query parameters, including signed URLs. The URI and expected digest together identify the node-local cache entry, so requests with different digests don't share cached contents.
+Ray checks the downloaded archive before extraction. Hash the compressed file when using a compressed archive. A mismatch fails runtime environment setup and reports the expected and actual digests. Requests with different digests use separate cache entries.
 
-Obtain the expected digest from a trusted source, such as the local archive you upload. Downloading both the archive and its digest from the same writable location doesn't protect against replacement of both. Verification checks new downloads; it doesn't check changes to an already extracted node-local cache. Overwriting or deleting the remote object can still cause jobs to fail.
+Calculate the expected digest before uploading the archive, or obtain it from another trusted source. If another writer can replace both the archive and its digest, the check doesn't protect against that replacement. Verification checks downloads, not changes to an already extracted node-local cache. Deleting or replacing the remote object can still cause jobs to fail.
 
-SHA-256 fragments support remote archive formats, including `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz`. They aren't supported for wheels, GCS-managed packages, or `local://` directories. URIs without a SHA-256 fragment keep their existing behavior.
+The fragment follows the [Python packaging hash convention](https://peps.python.org/pep-0503/#specification). Ray removes it before downloading and preserves the rest of the URL, including signed query parameters. It applies to remote archives in `working_dir` and `py_modules`, excluding wheels, GCS-managed packages, and `local://` directories. URIs without the fragment keep their existing behavior.
 
 :::{warning}
 Upgrade all submitting clients and cluster nodes to a Ray version that supports SHA-256 fragments before relying on verification. Older Ray versions don't enforce the fragment.
