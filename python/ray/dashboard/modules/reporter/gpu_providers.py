@@ -86,9 +86,15 @@ class TpuUtilizationInfo(TypedDict):
     memory_total: Bytes
 
 
-# NVML errors for an API the device or driver doesn't have; not counted as failures.
+# NVML and amd-smi errors for an API the device or driver doesn't have; not
+# counted as failures.
 _UNSUPPORTED_ERRORS = frozenset(
-    {"NVMLError_NotSupported", "NVMLError_FunctionNotFound"}
+    {
+        "NVMLError_NotSupported",
+        "NVMLError_FunctionNotFound",
+        "AMDSMI_STATUS_NOT_SUPPORTED",
+        "AMDSMI_STATUS_NOT_YET_IMPLEMENTED",
+    }
 )
 
 
@@ -651,9 +657,14 @@ class AmdGpuProvider(GpuProvider):
             processes = self._pyamdsmi.smi_get_device_compute_process()
 
             for i in range(num_gpus):
-                utilization = self._pyamdsmi.smi_get_device_utilization(i)
-                if utilization == -1:
-                    self._count_collection_error("utilization", "query_failed")
+                try:
+                    utilization = self._pyamdsmi.smi_get_device_utilization(
+                        i, raise_errors=True
+                    )
+                except Exception as e:
+                    self._count_collection_error(
+                        "utilization", self._pyamdsmi.smi_get_error_name(e)
+                    )
                     utilization = None
 
                 # Get running processes
