@@ -183,32 +183,45 @@ def test_concurrent_shutdowns_flush_and_finalize_exactly_once():
     assert metrics.finalizes_seen_by_flush == [0]
 
 
-def test_escape_hatch_sees_consumption_queued_this_step(monkeypatch):
+@pytest.mark.parametrize(
+    "num_waiting_consumers, has_queued_outputs, expected_waiting",
+    [
+        pytest.param(0, False, False, id="no_consumer_waiting"),
+        pytest.param(2, False, True, id="consumer_waiting_nothing_queued"),
+        pytest.param(2, True, False, id="outputs_queued_for_paused_split"),
+    ],
+)
+def test_escape_hatch_sees_consumption_queued_this_step(
+    monkeypatch, num_waiting_consumers, has_queued_outputs, expected_waiting
+):
     """Processing completed tasks can drop withheld outputs, which only queues
     their release. The hatch applies that queue first, so it never mistakes
-    released outputs for a withheld deadlock."""
+    released outputs for a withheld deadlock. It is also told whether the
+    external consumer is waiting with nothing queued for any consumer."""
     from ray.data._internal.experimental.execution import (
         streaming_executor as executor_mod,
     )
 
-    calls: List[str] = []
+    calls: List[Any] = []
     bank = MagicMock()
     bank.drain_consumed_blocks.side_effect = lambda: calls.append("drain")
     monkeypatch.setattr(
         executor_mod,
         "relieve_output_deadlock",
-        lambda **kwargs: calls.append("hatch"),
+        lambda **kwargs: calls.append(kwargs["external_consumer_waiting"]),
     )
     executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
     executor._last_detection_timestamp = 0.0
     executor._idle_detection_interval_s = 0.0
-    executor._output_node = (MagicMock(), MagicMock())
+    output_state = MagicMock(num_waiting_consumers=num_waiting_consumers)
+    output_state.has_pending_output_bundles.return_value = has_queued_outputs
+    executor._output_node = (MagicMock(), output_state)
     executor._resource_bank = bank
     executor._topology = {}
 
     executor._maybe_run_escape_hatch()
 
-    assert calls == ["drain", "hatch"]
+    assert calls == ["drain", expected_waiting]
 
 
 class _DrainingOp:
@@ -358,7 +371,7 @@ def test_escape_hatch_reports_whether_it_relieved(monkeypatch, upgraded_op):
     executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
     executor._last_detection_timestamp = 0.0
     executor._idle_detection_interval_s = 0.0
-    executor._output_node = (MagicMock(), MagicMock())
+    executor._output_node = (MagicMock(), MagicMock(num_waiting_consumers=0))
     executor._resource_bank = MagicMock()
     executor._topology = MagicMock()
     executor._actor_only_metrics = MagicMock()

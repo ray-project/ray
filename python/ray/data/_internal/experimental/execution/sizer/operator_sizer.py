@@ -119,11 +119,12 @@ class OperatorSizer:
         """Validate the topology and build the per-run state.
 
         ``resource_reporter`` is read here, once, for placement-group capacity
-        and to warm the allocation cache. After this the sizer never
-        touches it: every tick is handed the cluster view the scheduling loop
-        already read (see ``perform_sizing_decision``).
+        and to warm the allocation cache. After this the sizer only registers
+        placement groups through it: every tick is handed the cluster view the
+        scheduling loop already read (see ``perform_sizing_decision``).
         """
         self._dataset_id = dataset_id
+        self._resource_reporter = resource_reporter
         self._topology = topology
         self._clock = clock
         self._placement: ActorPlacementStrategy = LocalityBasedActorPlacement()
@@ -137,11 +138,25 @@ class OperatorSizer:
         # One clock for all three, so a faked clock in a test moves guard
         # expiry, tick cadence and rule deadlines together.
         self._guard = OpScalingGuard(clock)
+        # Ops that have not queued their first input bundle. They stay at zero
+        # actors until it arrives, with their warmup share held for them (see
+        # ``SizingTicker``): there is nothing for their actors to run yet, and
+        # an ``on_start`` (e.g. ``on_write_start``) must run on that bundle
+        # before the first actor serializes the MapTransformer.
+        self._awaiting_first_input: Set[ExperimentalActorPoolMapOperator] = {
+            op for op in self._profiles.actor_pool_ops if op.awaiting_first_input()
+        }
+        for op in self._awaiting_first_input:
+            self._guard.block(op, "awaiting first input")
+        # Actors held for each op awaiting its first input. Each tick refreshes
+        # the entries of ops still waiting; a released op keeps its entry until
+        # the WANT pass pops it as a one-time grant up to that count.
+        self._held_actors_by_op: Dict[ExperimentalActorPoolMapOperator, int] = {}
         # Warm the non-blocking allocation cache, so the first ticks read a
         # real allocation instead of the cold-cache empty value (the client
         # submits an async RPC and serves the answer on a later call).
-        resource_reporter.get_reserved_resources_by_node()
-        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity(resource_reporter)
+        self._resource_reporter.get_reserved_resources_by_node()
+        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity()
         self._policy = OpSizingPolicy(
             self._profiles,
             pg_bundles=pg_bundles,
@@ -161,6 +176,7 @@ class OperatorSizer:
             clock=clock,
             pg_bundles=pg_bundles,
             unknown_pg_cap_by_op=unknown_pg_cap_by_op,
+            hold_target=self._policy.warmup_target,
         )
 
     # --- lifecycle ------------------------------------------------------------
@@ -168,6 +184,8 @@ class OperatorSizer:
     def initial_sizing_request(self) -> None:
         """Bring every pool up to its initial (min) size, untargeted."""
         for op in ordered_actor_pool_ops(self._topology, self._profiles.actor_pool_ops):
+            if not self._guard.can_scale(op):
+                continue
             pool = op.actor_pool
             delta = pool.initial_size() - pool.serving_size()
             if delta > 0:
@@ -193,11 +211,16 @@ class OperatorSizer:
         handed in, so the bank and every phase of a tick agree on it.
         """
         t0 = time.perf_counter()
+        self._release_started_ops()
         self._observe()
         ctx = self._ticker.next_tick(cluster_view)
         t1 = time.perf_counter()
         if ctx is None:
             return
+        self._record_held_actors(ctx)
+        # Picks up placement groups a ray_remote_args_fn created since the
+        # last tick, so later views take their bundles out of the slice.
+        self._set_placement_groups()
 
         self._cross_op_optimize(ctx, seconds_since_allocation_change)
         t2 = time.perf_counter()
@@ -218,6 +241,21 @@ class OperatorSizer:
             apply_s=t5 - t4,
             e2e_s=t5 - t0,
         )
+
+    def _record_held_actors(self, ctx: TickContext) -> None:
+        """Refresh the held count of each op still awaiting its first input.
+        An op released earlier this step keeps the count from the last tick."""
+        for op in self._awaiting_first_input:
+            self._held_actors_by_op[op] = ctx.capacity.held_actors_by_op.get(op, 0)
+
+    def _release_started_ops(self) -> None:
+        """Let ops that have now received their first input scale."""
+        started = {
+            op for op in self._awaiting_first_input if not op.awaiting_first_input()
+        }
+        for op in started:
+            self._guard.release(op)
+        self._awaiting_first_input -= started
 
     def _observe(self) -> None:
         """Sample the signals the optimizer decides on."""
@@ -309,8 +347,9 @@ class OperatorSizer:
             if op.has_completed():
                 continue
             if not self._guard.can_scale(op):
-                # An optimizer rule has claimed this op (e.g. mid-transfer).
-                # Leave it alone so our pendings aren't mistaken for its claim.
+                # An optimizer rule has claimed this op (e.g. mid-transfer),
+                # or it hasn't received its first input. Leave it alone so our
+                # pendings aren't mistaken for a rule's claim.
                 continue
             want: Optional[ActorPoolScalingRequest] = None
             if pool.min_size() == pool.max_size():
@@ -321,6 +360,16 @@ class OperatorSizer:
                 want = self._policy.warm_delta(
                     op, self._topology[op], backpressured_with_demand
                 )
+            # Released on its first input: grow straight into the room held
+            # for it while it waited (its warmup share), once. Capped below,
+            # like any want, at the work left once upstream is done.
+            held = self._held_actors_by_op.pop(op, 0)
+            to_held = held - pool.serving_size()
+            if to_held > 0 and (want is None or want.delta < to_held):
+                want = ActorPoolScalingRequest.upscale(
+                    delta=to_held, reason="held share (first input)"
+                )
+            want = self._cap_at_remaining_work(op, want)
             below_min = pool.min_size() - pool.serving_size()
             if below_min > 0 and (want is None or want.delta < below_min):
                 want = ActorPoolScalingRequest.upscale(
@@ -329,6 +378,24 @@ class OperatorSizer:
             if want is not None:
                 wants[op] = want
         return wants
+
+    def _cap_at_remaining_work(
+        self,
+        op: ExperimentalActorPoolMapOperator,
+        want: Optional[ActorPoolScalingRequest],
+    ) -> Optional[ActorPoolScalingRequest]:
+        """Trim an upscale to the actors ``op``'s remaining work can use."""
+        if want is None or want.delta <= 0:
+            return want
+        cap = self._policy.remaining_work_cap(op, self._topology[op])
+        if cap is None:
+            return want
+        allowed = cap - op.actor_pool.serving_size()
+        if allowed <= 0:
+            return None
+        return ActorPoolScalingRequest.upscale(
+            delta=min(want.delta, allowed), reason=want.reason
+        )
 
     def _grant_within_capacity(
         self,
@@ -461,25 +528,24 @@ class OperatorSizer:
     # --- construction-time validation -----------------------------------------
 
     def _read_pg_capacity(
-        self, resource_reporter: "ActorOnlyResourceReporter"
+        self,
     ) -> Tuple[PlacementGroupBundles, Dict[ExperimentalActorPoolMapOperator, int]]:
         """Capacity for PG-managed ops, read once: bundle shapes are fixed at
-        PG creation.
+        PG creation. Also registers the placement groups with the coordinator.
 
-        An op's PG capacity is unknown when it mints a PG per actor (no bundles
-        to inspect) or its PG has no bundles in the view yet (not created, or
-        the PG table unreadable). Either way it is capped at its pool's max
-        size, and Ray core still places its actors into the PG.
+        An op that mints a PG per actor has no bundles to inspect, so its PG
+        capacity is unknown. It is capped at its pool's max size instead, and
+        Ray core still places its actors into their PGs.
         """
         ops = self._profiles.actor_pool_ops
-        resource_reporter.prefetch_pg_bundles(
-            [
-                pg
-                for op in ops
-                if (pg := op.placement_constraint().placement_group) is not None
-            ]
-        )
-        view = resource_reporter.get_cluster_view(include_pg_bundles=True)
+        placement_groups = [
+            pg
+            for op in ops
+            if (pg := op.placement_constraint().placement_group) is not None
+        ]
+        self._resource_reporter.cache_pg_bundle_shapes(placement_groups)
+        self._set_placement_groups()
+        view = self._resource_reporter.get_cluster_view(include_pg_bundles=True)
         pg_bundles = PlacementGroupBundles.measure(ops, view)
         unknown_pg_caps = {
             op: bounded_max_size(op.actor_pool)
@@ -488,6 +554,17 @@ class OperatorSizer:
             and op not in pg_bundles.bundles_by_op
         }
         return pg_bundles, unknown_pg_caps
+
+    def _set_placement_groups(self) -> None:
+        """Set every placement group the ops hold on the coordinator:
+        static ones, and those a ``ray_remote_args_fn`` created per actor."""
+        placement_groups = []
+        for op in self._profiles.actor_pool_ops:
+            pg = op.placement_constraint().placement_group
+            if pg is not None:
+                placement_groups.append(pg)
+            placement_groups.extend(op.fn_placement_groups())
+        self._resource_reporter.set_placement_groups(placement_groups)
 
     @staticmethod
     def _validate_topology(topology: "Topology") -> None:

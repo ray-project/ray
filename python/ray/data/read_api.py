@@ -656,12 +656,15 @@ def _read_datasource_v2(
         time.perf_counter() - listing_started if listing_started is not None else None
     )
     schema_started = time.perf_counter() if sample_all_files_for_schema else None
+    planning_num_rows = None
     with forbid_untrusted_unpickling():
         if sample_all_files_for_schema and isinstance(datasource, FileDataSourceV2):
             assert sample is not None
-            schema = datasource.infer_full_schema(
+            inference = datasource.infer_full_schema_with_metadata(
                 sample, ray_remote_args=ray_remote_args
             )
+            schema = inference.schema
+            planning_num_rows = inference.num_rows
         else:
             schema = datasource.infer_schema(sample)
     schema_elapsed = (
@@ -771,6 +774,7 @@ def _read_datasource_v2(
         scanner=scanner,
         schema=schema,
         parallelism=parallelism,
+        planned_num_rows=planning_num_rows,
         ray_remote_args=ray_remote_args,
         compute=compute_strategy,
         block_udf=block_udf,
@@ -1899,8 +1903,10 @@ def read_parquet(
 
         ``merge_schema=True`` lists all eligible files and reads every footer during
         planning, which can be expensive for large or remote datasets. Larger
-        eligible reads distribute schema I/O across Ray tasks. Execution reads
-        footer metadata again.
+        eligible reads distribute schema I/O across Ray tasks. A plain count may
+        use row counts recorded during planning. Input files must remain stable:
+        files changed or removed after planning may not be reflected in count.
+        Other counts and row-group indexing read footer metadata during execution.
         With more than 10,000 candidate files, the reader warns before schema
         merging. Retained path and size metadata adds O(files) data to serialized
         lineage.
@@ -2374,12 +2380,10 @@ def read_json(
         objects, and a line that is an array becomes a row with columns ``"0"``,
         ``"1"``, and so on.
 
-        ``arrow_open_stream_args``, and JSON options other than
-        ``read_options`` and ``parse_options``, use the V1 reader. To use the
-        V1 reader everywhere, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options`` and
+        ``parse_options`` in ``**arrow_json_args``. Any other key raises a
+        ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a JSON file in remote storage.
@@ -2443,7 +2447,12 @@ def read_json(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``. Not supported with ``lines=True``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2488,7 +2497,9 @@ def read_json(
             named remote parameters instead.
         **arrow_json_args: JSON read options to pass to `pyarrow.json.read_json <https://\
             arrow.apache.org/docs/python/generated/pyarrow.json.read_json.html#pyarrow.\
-            json.read_json>`_.
+            json.read_json>`_. The DataSourceV2 reader supports only
+            ``read_options`` and ``parse_options``. Other keys raise a
+            ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """  # noqa: E501
@@ -2504,19 +2515,15 @@ def read_json(
                 raise ValueError(f"`{param}` is not supported when `lines=True`.")
 
     from ray.data._internal.datasource_v2.formats.json.json_datasource_v2 import (
-        JSON_V2_ARGS,
         JsonDatasourceV2,
     )
 
-    if (
-        DataContext.get_current().use_datasource_v2
-        and not arrow_open_stream_args
-        and set(arrow_json_args) <= JSON_V2_ARGS
-    ):
+    if DataContext.get_current().use_datasource_v2:
         datasource_v2 = JsonDatasourceV2(
             paths=paths if isinstance(paths, list) else [paths],
             lines=lines,
             arrow_json_args=arrow_json_args,
+            arrow_open_stream_args=arrow_open_stream_args,
             filesystem=filesystem,
             partitioning=partitioning,
             file_extensions=file_extensions,
@@ -2631,12 +2638,10 @@ def read_csv(
         value raises ``ValueError``. PyArrow handles the final record at EOF.
         Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
         to read files containing quoted newlines without splitting them.
-        ``arrow_open_stream_args``, and PyArrow CSV options other than
-        ``read_options``, ``parse_options`` and ``convert_options``, use the V1
-        reader. To use the V1 reader everywhere, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options``,
+        ``parse_options`` and ``convert_options`` in ``**arrow_csv_args``. Any
+        other key raises a ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a file in remote storage.
@@ -2732,7 +2737,12 @@ def read_csv(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2781,26 +2791,24 @@ def read_csv(
         **arrow_csv_args: CSV read options to pass to
             `pyarrow.csv.open_csv <https://arrow.apache.org/docs/python/generated/\
             pyarrow.csv.open_csv.html#pyarrow.csv.open_csv>`_
-            when opening CSV files.
+            when opening CSV files. The DataSourceV2 reader supports only
+            ``read_options``, ``parse_options`` and ``convert_options``. Other
+            keys raise a ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """
     from ray.data._internal.datasource_v2.formats.csv.csv_datasource_v2 import (
-        CSV_V2_ARGS,
         CsvDatasourceV2,
     )
 
     if not isinstance(validate_chunk_boundaries, bool):
         raise TypeError("validate_chunk_boundaries must be a bool")
 
-    if (
-        DataContext.get_current().use_datasource_v2
-        and not arrow_open_stream_args
-        and set(arrow_csv_args) <= CSV_V2_ARGS
-    ):
+    if DataContext.get_current().use_datasource_v2:
         datasource_v2 = CsvDatasourceV2(
             paths=paths if isinstance(paths, list) else [paths],
             arrow_csv_args=arrow_csv_args,
+            arrow_open_stream_args=arrow_open_stream_args,
             validate_chunk_boundaries=validate_chunk_boundaries,
             filesystem=filesystem,
             partitioning=partitioning,
@@ -7064,80 +7072,64 @@ def read_delta(
             filesystem = pafs.SubTreeFileSystem(normalized_path, resolved.filesystem)
 
     ctx = DataContext.get_current()
-    dt = None
+    v1_version = version
     if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
-        import deltalake
-        from packaging.version import parse as parse_version
-
         from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
             DeltaDatasourceV2,
-            delta_datasource_v2_unsupported_reason,
+            open_delta_table,
         )
 
-        # The V2 reader lists the data files in its listing tasks, so the driver
-        # only needs the log's metadata. deltalake 1.6 and later ignore
-        # ``without_files`` (with a DeprecationWarning) and load the file list:
-        # they have no metadata-only load yet
-        # (https://github.com/delta-io/delta-rs/issues/5034).
-        loads_files = parse_version(deltalake.__version__) >= parse_version("1.6")
-        checked_table = DeltaTable(
-            path,
-            version=version,
-            storage_options=storage_options,
-            **({} if loads_files else {"without_files": True}),
-        )
-        unsupported_reason = delta_datasource_v2_unsupported_reason(
-            checked_table,
-            include_paths=include_paths,
-            arrow_parquet_args=arrow_parquet_args,
-        )
-        if unsupported_reason is None:
-            if partition_filters is not None:
-                # Rejects what the V1 reader rejects; the V2 listing then
-                # selects the files the V1 reader would read.
-                _delta_partition_filter_kwargs(checked_table, partition_filters)
-            datasource_v2 = DeltaDatasourceV2(
-                checked_table,
+        if arrow_parquet_args:
+            unsupported_reason = (
+                f"PyArrow scan options were passed: {sorted(arrow_parquet_args)}"
+            )
+        else:
+            # Opens the table once, and puts its file list in the object store
+            # for the listing.
+            table_info, loaded_add_actions = open_delta_table(
+                path,
+                version=version,
                 storage_options=storage_options,
-                filesystem=filesystem,
-                columns=columns,
-                include_paths=include_paths,
-                shuffle=shuffle,
-                version_pinned_by_caller=version is not None,
                 partition_filters=partition_filters,
+                include_paths=include_paths,
             )
-            return _read_datasource_v2(
-                datasource_v2,
-                parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
-                num_cpus=num_cpus,
-                num_gpus=num_gpus,
-                memory=memory,
-                ray_remote_args=ray_remote_args,
-                label_selector=label_selector,
-                fallback_strategy=fallback_strategy,
-                max_calls=max_calls,
-                resources=resources,
-                accelerator_type=accelerator_type,
-                runtime_env=runtime_env,
-                concurrency=concurrency,
-            )
+            unsupported_reason = table_info.unsupported_reason
+            if unsupported_reason is None:
+                datasource_v2 = DeltaDatasourceV2(
+                    table_info,
+                    loaded_add_actions=loaded_add_actions,
+                    storage_options=storage_options,
+                    filesystem=filesystem,
+                    columns=columns,
+                    include_paths=include_paths,
+                    shuffle=shuffle,
+                    version_pinned_by_caller=version is not None,
+                    partition_filters=partition_filters,
+                )
+                return _read_datasource_v2(
+                    datasource_v2,
+                    parallelism=_get_num_output_blocks(
+                        parallelism, override_num_blocks
+                    ),
+                    num_cpus=num_cpus,
+                    num_gpus=num_gpus,
+                    memory=memory,
+                    ray_remote_args=ray_remote_args,
+                    label_selector=label_selector,
+                    fallback_strategy=fallback_strategy,
+                    max_calls=max_calls,
+                    resources=resources,
+                    accelerator_type=accelerator_type,
+                    runtime_env=runtime_env,
+                    concurrency=concurrency,
+                )
+            # V1 reads the version that was checked.
+            v1_version = table_info.version
         logger.info(
             "Reading Delta table %r with the V1 reader: %s.", path, unsupported_reason
         )
-        # Read the version that was checked. With its file list loaded, the
-        # checked table is the one V1 needs, so don't load it again.
-        dt = (
-            checked_table
-            if loads_files
-            else DeltaTable(
-                path,
-                version=checked_table.version(),
-                storage_options=storage_options,
-            )
-        )
 
-    if dt is None:
-        dt = DeltaTable(path, version=version, storage_options=storage_options)
+    dt = DeltaTable(path, version=v1_version, storage_options=storage_options)
     # The data files of a column-mapped table name their columns with physical
     # names (such as ``col-<uuid>``) that only the log maps to the table's
     # column names. ``to_pyarrow_dataset`` doesn't apply that mapping, and some

@@ -146,6 +146,20 @@ Never extend `DataSourceV2` directly.
 | `<Name>Scanner` | `ArrowFileScanner` when `FileReader` decodes the format; otherwise `FileScanner` plus the `Supports*` mixins your reader honours | `Scanner` plus the `Supports*` mixins your reader honours |
 | Reader | `FileReader(format=...)` when it decodes the format; otherwise implement `Reader.read` | implement `Reader.read` |
 
+A format that decodes a whole file from one byte stream (binary, images,
+NumPy) extends the `FileStream*` ladder in `common/` instead. The bases open
+and decompress each file, retry, apply column, limit and partition pushdown,
+and append partition and `path` columns. The format implements:
+
+1. `_read_stream(stream, path)` on its `FileStreamReader`, yielding the data
+   columns.
+2. `create_reader` on its `FileStreamScanner`, using `_reader_kwargs()`.
+3. `_infer_file_schema` and `create_scanner` on its `FileStreamDatasourceV2`,
+   using `_scanner_kwargs()`.
+
+A format whose every file holds the same number of rows also mixes
+`FixedRowsPerFileMetadata` into its reader, so `count()` opens no file.
+
 Wire it up in `read_api.py` under the `use_datasource_v2` branch of the
 matching `read_*` function, which calls `_read_datasource_v2(datasource, ...)`.
 A file format then gets parallel listing, extension filtering,
