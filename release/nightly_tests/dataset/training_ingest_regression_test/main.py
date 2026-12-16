@@ -551,12 +551,16 @@ def main() -> None:
     if args.ray_data_lineage_reconstruction and args.mock:
         p.error("--ray-data-lineage-reconstruction needs a dataset, not --mock.")
 
+    # Start Ray explicitly so the job config applies (see benchmark_job_config).
+    job_config = benchmark_job_config()
     if args.ray_data_lineage_reconstruction:
         from ray.job_config import JobConfig
 
         # Ray Data lineage reconstruction is gated on this job config. It also
         # turns Ray Core lineage reconstruction off for the job.
-        ray.init(job_config=JobConfig(_disable_job_level_lineage_reconstruction=True))
+        job_config = JobConfig(_disable_job_level_lineage_reconstruction=True)
+    ray.init(job_config=job_config)
+    if args.ray_data_lineage_reconstruction:
         assert ray.data.DataContext.get_current().enable_ray_data_reconstruction
 
     print(
@@ -638,6 +642,4 @@ def _check_pull_push(comparison: Dict[str, float], args: argparse.Namespace) -> 
 
 
 if __name__ == "__main__":
-    # Start Ray explicitly so the job config applies (see benchmark_job_config).
-    ray.init(job_config=benchmark_job_config())
     main()
