@@ -327,6 +327,14 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
     RAY_CHECK(storage_type_ == StorageType::REDIS_PERSIST)
         << "GCS leader election requires Redis storage "
            "(StorageType::REDIS_PERSIST).";
+    // RedisStoreClient::EnableFencing() checks this too, but only on promotion.
+    // Checking here makes a misconfigured standby fail when it starts, not in the
+    // middle of a failover.
+    RAY_CHECK_LE(RayConfig::instance().maximum_gcs_storage_operation_batch_size(),
+                 static_cast<uint32_t>(RedisAsyncContext::kMaxFencedWriteArguments))
+        << "With GCS leader election enabled, "
+           "maximum_gcs_storage_operation_batch_size must not exceed "
+        << RedisAsyncContext::kMaxFencedWriteArguments << ".";
     // Runs on the elector's thread, but promotion must run on the default io context.
     auto on_started_leading = [this](int64_t epoch) {
       io_context_provider_.GetDefaultIOContext().post(
@@ -1531,11 +1539,11 @@ void GcsServer::EnableRedisFencing(int64_t epoch) {
         << " as lease holder " << owner
         << ", and Redis records a leader with a higher epoch, or with the same epoch "
            "and another lease holder, so this GCS is not the leader. Exiting to "
-           "avoid split-brain. If the leader lease was deleted and created again, "
-           "its epoch started over at 1 while Redis kept the record of the last "
-           "leader, and no GCS can become the leader until the lease's epoch has "
-           "passed the recorded one: once the last leader has stopped, delete the "
-           "epoch key named below, or clean up the storage namespace. Redis replied: "
+           "avoid split-brain. A new leader lease takes the current time as its "
+           "epoch, so if the lease was deleted and created again and this keeps "
+           "happening, check that the clocks of the head nodes agree. To recover by "
+           "hand once the last leader has stopped, delete the epoch key named below, "
+           "or clean up the storage namespace. Redis replied: "
         << error;
   };
   redis_tables_client_->EnableFencing(epoch, owner, on_fenced);

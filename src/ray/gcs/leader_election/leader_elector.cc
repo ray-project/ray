@@ -121,9 +121,10 @@ Status LeaderElector::TryAcquireOrRenew(
     std::function<Status(const std::string &, int, std::string &, int64_t &)> lease_op,
     const std::string &op_name,
     bool &success,
-    int64_t &lease_transitions) {
+    int64_t &lease_transitions,
+    std::string &current_leader) {
   success = false;
-  std::string current_leader = "";
+  current_leader = "";
   int ttl_seconds = config_.lease_duration_seconds;
 
   Status status = Status::OK();
@@ -172,6 +173,7 @@ void LeaderElector::Acquire() {
     }
     bool acquired = false;
     int64_t epoch = 0;
+    std::string observed_leader;
     Status status = TryAcquireOrRenew(
         [this](const std::string &holder_id,
                int ttl_seconds,
@@ -182,7 +184,8 @@ void LeaderElector::Acquire() {
         },
         "acquisition",
         acquired,
-        epoch);
+        epoch,
+        observed_leader);
     if (!status.ok()) {
       RAY_LOG(WARNING) << "Error during lease acquisition: " << status.ToString();
     }
@@ -219,6 +222,7 @@ void LeaderElector::Renew() {
     }
     bool renewed = false;
     int64_t epoch = 0;
+    std::string observed_leader;
     Status status = TryAcquireOrRenew(
         [this](const std::string &holder_id,
                int ttl_seconds,
@@ -229,7 +233,8 @@ void LeaderElector::Renew() {
         },
         "renewal",
         renewed,
-        epoch);
+        epoch,
+        observed_leader);
     if (!status.ok()) {
       RAY_LOG(WARNING) << "Transient lease renewal failure: " << status.ToString();
     }
@@ -238,16 +243,20 @@ void LeaderElector::Renew() {
     // acquired it anew. Another leader has been active since on_started_leading, and
     // the epoch handed out there is stale, so this counts as losing the lease.
     const bool epoch_changed = renewed && epoch != leading_epoch_;
-    // If the API call succeeded, but renewed is false (e.g. lease acquired by another
-    // node), step down immediately to prevent split-brain writes.
+    // If the API call succeeded, but renewed is false (the lease was acquired by
+    // another node, released, or deleted), step down immediately to prevent
+    // split-brain writes.
     if (status.ok() && (!renewed || epoch_changed)) {
       if (epoch_changed) {
         RAY_LOG(ERROR) << "Lease epoch changed from " << leading_epoch_ << " to " << epoch
                        << " while leading: another node held the lease in between. "
                           "Stepping down immediately.";
+      } else if (observed_leader.empty()) {
+        RAY_LOG(ERROR) << "The lease no longer has a holder: it was released or "
+                          "deleted. Stepping down immediately.";
       } else {
-        RAY_LOG(ERROR) << "Lease ownership has been acquired by another node. Stepping "
-                          "down immediately.";
+        RAY_LOG(ERROR) << "Lease ownership has been acquired by another node ("
+                       << observed_leader << "). Stepping down immediately.";
       }
       bool was_leading = false;
       {

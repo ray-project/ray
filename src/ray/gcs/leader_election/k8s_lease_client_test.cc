@@ -457,6 +457,7 @@ class FakeLeaseApi {
   }
 
   Status Put(const std::string &, const nlohmann::json &body, nlohmann::json &resp) {
+    ++put_calls_;
     if (lease_.is_null()) {
       return Status::NotFound("no lease");
     }
@@ -481,7 +482,10 @@ class FakeLeaseApi {
   }
 
   nlohmann::json lease_;
+  // Successful writes.
   int writes_ = 0;
+  // PUTs attempted, whether or not they were accepted.
+  int put_calls_ = 0;
 
  private:
   Status Store(const nlohmann::json &body, nlohmann::json &resp) {
@@ -492,15 +496,38 @@ class FakeLeaseApi {
   }
 };
 
-TEST_F(K8sLeaseClientTest, CreatedLeaseStartsAtTransitionOne) {
+TEST_F(K8sLeaseClientTest, CreatedLeaseStartsAtTheCurrentUnixTime) {
   FakeLeaseApi api;
   K8sLeaseClient client = api.MakeClient();
   std::string leader;
   int64_t epoch = 0;
+  const int64_t before = absl::ToUnixSeconds(absl::Now());
   ASSERT_TRUE(client.TryAcquire(my_id_, 10, leader, epoch).ok());
+  const int64_t after = absl::ToUnixSeconds(absl::Now());
   EXPECT_EQ(leader, my_id_);
-  EXPECT_EQ(epoch, 1);
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 1);
+  EXPECT_GE(epoch, before);
+  EXPECT_LE(epoch, after);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), epoch);
+}
+
+// A Lease that is deleted and created again must outrank the deleted one, however
+// often that one changed hands: Redis still records its epoch, and a lower one would
+// get every new holder fenced.
+TEST_F(K8sLeaseClientTest, RecreatedLeaseOutranksTheDeletedOne) {
+  FakeLeaseApi api;
+  K8sLeaseClient first = api.MakeClient();
+  K8sLeaseClient second = api.MakeClient();
+  std::string leader;
+  int64_t epoch = 0;
+  ASSERT_TRUE(first.TryAcquire("node-1", 10, leader, epoch).ok());
+  // A Lease created well in the past that has changed hands many times since.
+  const int64_t old_epoch = epoch - 3600 + 20;
+  api.lease_ = nlohmann::json();
+
+  int64_t new_epoch = 0;
+  ASSERT_TRUE(second.TryAcquire("node-2", 10, leader, new_epoch).ok());
+  EXPECT_EQ(leader, "node-2");
+  EXPECT_GT(new_epoch, old_epoch);
 }
 
 TEST_F(K8sLeaseClientTest, RenewPreservesLeaseTransitions) {
@@ -509,14 +536,15 @@ TEST_F(K8sLeaseClientTest, RenewPreservesLeaseTransitions) {
   std::string leader;
   int64_t epoch = 0;
   ASSERT_TRUE(client.TryAcquire(my_id_, 10, leader, epoch).ok());
-  ASSERT_EQ(epoch, 1);
+  const int64_t created = epoch;
+  ASSERT_GT(created, 0);
 
   // The direct PUT with the cached resourceVersion.
   epoch = 0;
   ASSERT_TRUE(client.Renew(my_id_, 10, leader, epoch).ok());
   EXPECT_EQ(leader, my_id_);
-  EXPECT_EQ(epoch, 1);
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 1);
+  EXPECT_EQ(epoch, created);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), created);
   EXPECT_EQ(api.writes_, 2);
 
   // Someone else writes the Lease (say, a label), so the cached resourceVersion is
@@ -525,14 +553,14 @@ TEST_F(K8sLeaseClientTest, RenewPreservesLeaseTransitions) {
   epoch = 0;
   ASSERT_TRUE(client.Renew(my_id_, 10, leader, epoch).ok());
   EXPECT_EQ(leader, my_id_);
-  EXPECT_EQ(epoch, 1);
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 1);
+  EXPECT_EQ(epoch, created);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), created);
 
   // The same holder acquiring again is a renewal too.
   epoch = 0;
   ASSERT_TRUE(client.TryAcquire(my_id_, 10, leader, epoch).ok());
-  EXPECT_EQ(epoch, 1);
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 1);
+  EXPECT_EQ(epoch, created);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), created);
 }
 
 TEST_F(K8sLeaseClientTest, TakeoverOfExpiredLeaseIncrementsLeaseTransitions) {
@@ -561,22 +589,23 @@ TEST_F(K8sLeaseClientTest, AcquireAfterReleaseIncrementsLeaseTransitions) {
   std::string leader;
   int64_t epoch = 0;
   ASSERT_TRUE(first.TryAcquire("node-1", 10, leader, epoch).ok());
-  ASSERT_EQ(epoch, 1);
+  const int64_t created = epoch;
+  ASSERT_GT(created, 0);
   first.Release("node-1");
   // The release itself is not a transition.
   EXPECT_EQ(api.lease_["spec"]["holderIdentity"].get<std::string>(), "");
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 1);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), created);
 
   ASSERT_TRUE(second.TryAcquire("node-2", 10, leader, epoch).ok());
   EXPECT_EQ(leader, "node-2");
-  EXPECT_EQ(epoch, 2);
-  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), 2);
+  EXPECT_EQ(epoch, created + 1);
+  EXPECT_EQ(api.lease_["spec"]["leaseTransitions"].get<int64_t>(), created + 1);
 
   // Each later holder gets a larger number, the first one included when it returns.
   second.Release("node-2");
   ASSERT_TRUE(first.TryAcquire("node-1", 10, leader, epoch).ok());
   EXPECT_EQ(leader, "node-1");
-  EXPECT_EQ(epoch, 3);
+  EXPECT_EQ(epoch, created + 2);
 }
 
 TEST_F(K8sLeaseClientTest, LeaseWithoutLeaseTransitionsCountsFromZero) {
@@ -673,11 +702,11 @@ TEST_F(K8sLeaseClientTest, RenewDoesNotPickUpAReleasedLease) {
   std::string leader;
   int64_t epoch = 0;
   ASSERT_TRUE(client.TryAcquire(my_id_, 10, leader, epoch).ok());
-  ASSERT_EQ(epoch, 1);
+  ASSERT_GT(epoch, 0);
 
   // Another head took the lease over and released it again.
   api.lease_["spec"]["holderIdentity"] = "";
-  api.lease_["spec"]["leaseTransitions"] = 2;
+  api.lease_["spec"]["leaseTransitions"] = epoch + 1;
   api.lease_["metadata"]["resourceVersion"] = "after-successor";
   const nlohmann::json before = api.lease_;
   const int writes_before = api.writes_;
@@ -704,7 +733,7 @@ TEST_F(K8sLeaseClientTest, RenewDoesNotTakeOverAnExpiredLease) {
   api.lease_["spec"]["leaseDurationSeconds"] = 1;
   api.lease_["spec"]["renewTime"] =
       absl::FormatTime("%Y-%m-%dT%H:%M:%E6SZ", past, absl::UTCTimeZone());
-  api.lease_["spec"]["leaseTransitions"] = 2;
+  api.lease_["spec"]["leaseTransitions"] = epoch + 1;
   api.lease_["metadata"]["resourceVersion"] = "after-successor";
   const nlohmann::json before = api.lease_;
   const int writes_before = api.writes_;
@@ -723,10 +752,10 @@ TEST_F(K8sLeaseClientTest, RenewDoesNotRecreateADeletedLease) {
   std::string leader;
   int64_t epoch = 0;
   ASSERT_TRUE(client.TryAcquire(my_id_, 10, leader, epoch).ok());
-  ASSERT_EQ(epoch, 1);
+  ASSERT_GT(epoch, 0);
 
-  // The Lease is deleted. Creating it again would hand this holder epoch 1 once
-  // more, the same as before, so the caller could not tell that it lost the lease.
+  // The Lease is deleted. A renewal must not create it again: this holder has lost
+  // the lease, and a standby may be about to create it.
   api.lease_ = nlohmann::json();
   const int writes_before = api.writes_;
 
@@ -749,9 +778,13 @@ TEST_F(K8sLeaseClientTest, RenewAfterOwnReleaseDoesNotReacquire) {
   client.Release(my_id_);
   ASSERT_EQ(api.lease_["spec"]["holderIdentity"].get<std::string>(), "");
   const int writes_before = api.writes_;
+  const int put_calls_before = api.put_calls_;
 
   ASSERT_TRUE(client.Renew(my_id_, 10, leader, epoch).ok());
   EXPECT_EQ(leader, "");
+  // Not even an attempt: with the record still cached, the renewal would send the
+  // direct PUT, and only its stale resourceVersion would stop it.
+  EXPECT_EQ(api.put_calls_, put_calls_before);
   EXPECT_EQ(api.writes_, writes_before);
   EXPECT_EQ(api.lease_["spec"]["holderIdentity"].get<std::string>(), "");
 }

@@ -89,11 +89,14 @@ class LeaderElector {
 
   // Helper to execute either TryAcquire or Renew based on role. On success,
   // lease_transitions is the epoch of the lease as the operation left it.
+  // current_leader is the holder the operation reported, empty if there is none or
+  // the operation failed.
   Status TryAcquireOrRenew(
       std::function<Status(const std::string &, int, std::string &, int64_t &)> lease_op,
       const std::string &op_name,
       bool &success,
-      int64_t &lease_transitions);
+      int64_t &lease_transitions,
+      std::string &current_leader);
 
   // Watchdog loop to verify leader lease renewal deadline asynchronously.
   void WatchdogLoop();

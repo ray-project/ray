@@ -403,7 +403,10 @@ void RedisRequestContext::RedisResponseFn(redisAsyncContext *async_context,
     // same way, and the caller must not be told the write happened, so the
     // request ends here without its callback. The context stops sending
     // commands and, outside tests, exits the process.
-    RAY_LOG(ERROR) << "Redis request [" << absl::StrJoin(request_cxt->redis_cmds_, " ")
+    // Only the command and its key: the arguments can carry user data, such as the
+    // environment variables of a job's runtime env.
+    RAY_LOG(ERROR) << "Redis request [" << request_cxt->redis_cmds_[0] << " "
+                   << request_cxt->redis_cmds_[1]
                    << "] was fenced and will not be retried.";
     request_cxt->redis_context_->NotifyFenced(
         std::string(redis_reply->str, redis_reply->len));

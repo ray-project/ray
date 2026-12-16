@@ -106,6 +106,15 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
                                    int64_t &lease_transitions) {
   std::string now_str =
       absl::FormatTime("%Y-%m-%dT%H:%M:%E6SZ", now, absl::UTCTimeZone());
+  // A new Lease starts at the current Unix time in seconds, not at 1. If the Lease
+  // was deleted and is created again, Redis still records the epoch of the last
+  // leader. Counting from 1 would leave every new holder fenced until the count had
+  // caught up. The time is already past that record, as long as the heads' clocks
+  // roughly agree: the old epoch was the time of an earlier creation plus one per
+  // change of holder since. The POST fails if the Lease already exists, so two
+  // creators cannot both get this epoch. The field is an int32, which holds the time
+  // until 2038.
+  const int64_t initial_transitions = absl::ToUnixSeconds(now);
   nlohmann::json create_req = {
       {"apiVersion", "coordination.k8s.io/v1"},
       {"kind", "Lease"},
@@ -114,9 +123,7 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
        {{"holderIdentity", holder_id},
         {"leaseDurationSeconds", ttl_seconds},
         {"renewTime", now_str},
-        // The first holder is the first transition. The POST fails if the Lease
-        // already exists, so two creators cannot both get this epoch.
-        {"leaseTransitions", 1}}}};
+        {"leaseTransitions", initial_transitions}}}};
 
   std::string post_path =
       "/apis/coordination.k8s.io/v1/namespaces/" + lease_namespace_ + "/leases";
@@ -124,7 +131,7 @@ Status K8sLeaseClient::CreateLease(const std::string &holder_id,
   Status status = post_api_(post_path, create_req, create_resp);
   if (status.ok()) {
     cached_lease_record_ = create_resp;
-    lease_transitions = 1;
+    lease_transitions = initial_transitions;
   }
   return status;
 }

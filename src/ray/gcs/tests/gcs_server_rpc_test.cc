@@ -996,6 +996,14 @@ int64_t HscanCalls(redisContext *redis) {
   return at == std::string::npos ? 0 : std::stoll(stats.substr(at + prefix.size()));
 }
 
+// The same, over a connection of its own.
+int64_t HscanCalls() {
+  std::shared_ptr<redisContext> redis(
+      redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front()), redisFree);
+  RAY_CHECK(redis != nullptr && redis->err == 0);
+  return HscanCalls(redis.get());
+}
+
 // Whether a line of MONITOR output is `verb` sent by a client, not run by a script.
 // A client's command reads `<time> [<db> <address>] "<verb>" ...`, one run from a
 // script `<time> [<db> lua] "<verb>" ...`.
@@ -1544,6 +1552,7 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringEpochClaimAbortsPromotion) 
         auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
         const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
         const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+        const int64_t hscans_before = HscanCalls();
 
         // Hold the exit on lease loss until the aborted promotion has been checked.
         std::promise<void> lost;
@@ -1589,12 +1598,126 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringEpochClaimAbortsPromotion) 
         RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
         RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
         RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        // The table load did not even start. Without this, the check after the load
+        // would hide a missing check after the claim.
+        RAY_CHECK(HscanCalls() == hscans_before);
         std::cerr << "Promotion aborted after lease loss during the epoch claim."
                   << std::endl;
         checked.set_value();
         std::this_thread::sleep_for(std::chrono::seconds(10));
       },
       "Promotion aborted after lease loss during the epoch claim");
+}
+
+// The same for a GCS that has not finished starting, stopped while it claims its
+// epoch. No table load follows the claim there, so the check after the claim is what
+// keeps a stopped GCS from marking itself the leader.
+TEST_F(GcsLeaderElectionTestBase, TestStopDuringStartupEpochClaimAbortsPromotion) {
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  lease->TakeOver("another-head");
+  // Empty storage, so it stays parked on the cluster-ID wait.
+  auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+  ASSERT_FALSE(passive->WaitForStarted(std::chrono::seconds(2)));
+
+  // Same handler, so the claim cannot complete before Stop(). The io context keeps
+  // running, so the claim's continuation does run afterwards.
+  std::promise<void> posted;
+  passive->io_service().post(
+      [&passive, &posted] {
+        passive->server().PromoteToLeader(/*epoch=*/1);
+        passive->server().Stop();
+        posted.set_value();
+      },
+      "test.PromoteThenStop");
+  posted.get_future().wait();
+
+  EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
+  EXPECT_FALSE(StorageHas("cluster", kClusterIdKey));
+}
+
+// The same for a GCS that has not finished starting and loses the lease while it
+// claims its epoch. Later checks keep it from booting as the leader, but only the
+// check after the claim keeps it from taking the write watermark over.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringStartupEpochClaimAbortsPromotion) {
+  EXPECT_DEATH(
+      {
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        // Empty storage, so it stays parked on the cluster-ID wait.
+        auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(2)));
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Send the epoch claim once the lease is won, then hold the io context so the
+        // claim's continuation cannot run until the lease is lost.
+        std::promise<void> won;
+        std::promise<void> claiming;
+        std::promise<void> release;
+        auto won_future = won.get_future();
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&passive, &won_future, &claiming, &release_future] {
+              won_future.wait();
+              passive->server().PromoteToLeader(/*epoch=*/1);
+              claiming.set_value();
+              release_future.wait();
+            },
+            "test.PromoteThenBlockIoContext");
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        won.set_value();
+        claiming.get_future().wait();
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        // The cluster-ID wait retries every second, so this covers several attempts.
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(3)));
+        RAY_CHECK(!passive->server().IsLeader());
+        RAY_CHECK(!StorageHas("cluster", kClusterIdKey));
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        std::cerr << "Startup promotion aborted after lease loss during the epoch claim."
+                  << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Startup promotion aborted after lease loss during the epoch claim");
+}
+
+// Fenced writes cannot carry a batch larger than the script can unpack. A standby
+// configured with one must fail when it starts, not when it is promoted in the middle
+// of a failover.
+TEST_F(GcsLeaderElectionTestBase, TestStandbyWithTooLargeABatchSizeFailsAtStartup) {
+  EXPECT_DEATH(
+      {
+        RayConfig::instance().maximum_gcs_storage_operation_batch_size() =
+            gcs::RedisAsyncContext::kMaxFencedWriteArguments + 1;
+        // Another head holds the lease, so this one is never promoted.
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+      },
+      "maximum_gcs_storage_operation_batch_size must not exceed");
 }
 
 // The same when the lease is lost while the promotion is loading tables, after its
@@ -1943,8 +2066,8 @@ TEST_F(GcsLeaderElectionTestBase, TestStaleLeaderIsFencedAndExits) {
       "Stale leader fenced without touching storage");
 }
 
-// Two heads with the same lease epoch, which a lease that was deleted and created
-// again hands out a second time while the first leader may still be running. Redis
+// Two heads with the same lease epoch, which can happen if the lease is deleted and
+// created again within the same second while the first leader is still running. Redis
 // has the first leader's lease holder ID on record with the epoch, so the second
 // head is refused when it claims the epoch and exits before it loads or writes
 // anything; the first carries on.
@@ -1989,8 +2112,8 @@ TEST_F(GcsLeaderElectionTestBase, TestPromotionWithAnotherLeadersEpochExits) {
 }
 
 // A head whose lease epoch is lower than the one Redis holds must not become the
-// leader. That is a lease that was deleted and created again after its epoch had
-// passed 1, as it starts over there, or a head that was paused between winning the
+// leader. That is a lease that was deleted and created again by a head whose clock is
+// behind the recorded epoch, or a head that was paused between winning the
 // lease and promoting while a successor took over. It exits before it loads or writes
 // anything.
 TEST_F(GcsLeaderElectionTestBase, TestPromotionWithAStaleEpochExits) {
@@ -2250,6 +2373,7 @@ TEST_F(GcsLeaderElectionTest, TestStopDuringEpochClaimAbortsPromotion) {
   auto passive = StartPassiveServer();
   ASSERT_FALSE(passive->server().IsLeader());
 
+  const int64_t hscans_before = HscanCalls();
   // Same handler, so the claim cannot complete before Stop(). The io context keeps
   // running, so the claim's continuation does run afterwards.
   std::promise<void> posted;
@@ -2264,6 +2388,9 @@ TEST_F(GcsLeaderElectionTest, TestStopDuringEpochClaimAbortsPromotion) {
 
   EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
   EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
+  // The table load did not even start. Without this, the check after the load would
+  // hide a missing check after the claim.
+  EXPECT_EQ(HscanCalls(), hscans_before);
 }
 
 // The same for a Stop() that lands while promotion is loading tables, after the claim.

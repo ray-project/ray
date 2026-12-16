@@ -43,8 +43,9 @@ struct LeaseMetadata {
   // The Optimistic Concurrency Control (OCC) version token required by K8s for safe
   // updates.
   std::string resource_version;
-  // How many times the lease has changed holder (spec.leaseTransitions), 0 if the
-  // Lease does not carry it. The API server only stores this number; whoever takes the
+  // The epoch of the lease (spec.leaseTransitions), 0 if the Lease does not carry
+  // it: the Unix time in seconds at which the Lease was created, plus one for every
+  // change of holder since. The API server only stores this number; whoever takes the
   // lease over increments it, in the same resourceVersion-guarded write.
   int64_t lease_transitions = 0;
   // The raw JSON body record of the Lease object returned from the API Server.
@@ -67,7 +68,9 @@ class K8sLeaseClient : public LeaderLeaseClientInterface {
   /// It first gets the current Lease state. If it does not exist, it attempts to create
   /// it. If it exists but has no holder or is expired, it updates the lease record.
   /// Taking the lease from another holder, or after a release, increments
-  /// spec.leaseTransitions in the same write; a new Lease starts at 1.
+  /// spec.leaseTransitions in the same write; a new Lease starts at the current Unix
+  /// time in seconds, so that a Lease created again after a deletion outranks the
+  /// epoch of the deleted one.
   /// \param[out] lease_transitions The epoch of the lease, which is its
   /// spec.leaseTransitions as written by this call. Set only if holder_id holds the
   /// lease after the call.
