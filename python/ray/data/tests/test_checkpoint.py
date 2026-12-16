@@ -51,7 +51,7 @@ from ray.data.checkpoint.interfaces import (
     InvalidCheckpointingConfig,
 )
 from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
-from ray.data.checkpoint.util import PrefixTrie
+from ray.data.checkpoint.util import PrefixTrie, build_pending_checkpoint_trie
 from ray.data.context import DataContext
 from ray.data.datasource import (
     BlockBasedFileDatasink,
@@ -2025,12 +2025,11 @@ def test_clean_pending_prefix_overlap_preserves_committed(
     assert {p.name for p in data_dir.iterdir()} == expected_data
     assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet", ".parquet"}
 
-    # Verify an unpaired empty-stem pending file also cannot match unrelated data.
-    (ckpt_dir / ".parquet").unlink()
+    # Committed empty-stem pair removes stale pending marker while preserving data.
     (ckpt_dir / ".pending.parquet").touch()
     manager._clean_pending_checkpoints(str(data_dir))
     assert {p.name for p in data_dir.iterdir()} == expected_data
-    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet"}
+    assert {p.name for p in ckpt_dir.iterdir()} == {"task_10.parquet", ".parquet"}
 
 
 def test_clean_pending_reverse_prefix_overlap_deletes_uncommitted(
@@ -2091,6 +2090,28 @@ def test_clean_pending_ambiguous_prefix_overlap_raises(
     assert {p.name for p in ckpt_dir.iterdir()} == {
         "w.parquet",
         "w-0.pending.parquet",
+        "other.pending.parquet",
+    }
+
+
+def test_clean_pending_empty_stem_raises(ray_start_10_cpus_shared, tmp_path):
+    """Uncommitted empty-stem pending checkpoints fail closed without deleting anything."""
+    ckpt_dir, data_dir, manager = _make_pending_cleanup_dirs(tmp_path)
+
+    for name in (".pending.parquet", "other.pending.parquet"):
+        (ckpt_dir / name).touch()
+    for name in ("_000000_000000.uuid_0", "other.parquet"):
+        (data_dir / name).touch()
+
+    with pytest.raises(RuntimeError, match="empty filename stems"):
+        manager._clean_pending_checkpoints(str(data_dir))
+
+    assert {p.name for p in data_dir.iterdir()} == {
+        "_000000_000000.uuid_0",
+        "other.parquet",
+    }
+    assert {p.name for p in ckpt_dir.iterdir()} == {
+        ".pending.parquet",
         "other.pending.parquet",
     }
 
@@ -3209,6 +3230,21 @@ def test_prefix_trie_empty():
     assert not trie.has_prefix_of("anything")
     assert not trie.has_prefix_of("", delimiters=".-_")
     assert not trie.has_prefix_of("abc.parquet", delimiters=".-_")
+
+    empty_only = build_pending_checkpoint_trie(
+        ["/ckpt/.pending.parquet"], ".pending.parquet"
+    )
+    assert not empty_only.children
+    assert not empty_only.is_end
+    assert not empty_only.has_prefix_of("anything")
+
+    mixed = build_pending_checkpoint_trie(
+        ["/ckpt/.pending.parquet", "/ckpt/task_1.pending.parquet"],
+        ".pending.parquet",
+    )
+    assert not mixed.is_end
+    assert not mixed.has_prefix_of("unrelated.parquet")
+    assert mixed.has_prefix_of("task_1.parquet")
 
 
 @pytest.mark.parametrize(

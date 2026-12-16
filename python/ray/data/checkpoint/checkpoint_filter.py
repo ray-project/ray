@@ -92,7 +92,7 @@ def _clean_pending_checkpoints_task(
         Number of pending checkpoints cleaned.
     """
 
-    def _clean() -> Tuple[Optional[List[str]], int]:
+    def _clean() -> Tuple[Optional[str], int]:
         ckpt_files = checkpoint_filesystem.get_file_info(
             FileSelector(
                 checkpoint_path_unwrapped, recursive=False, allow_not_found=True
@@ -113,19 +113,31 @@ def _clean_pending_checkpoints_task(
         if not pending_paths:
             return None, 0
 
-        uncommitted_trie = build_pending_checkpoint_trie(
-            (
-                path
-                for path in pending_paths
-                if f"{path[: -len(pending_suffix)]}{committed_suffix}"
-                not in committed_paths
-            ),
-            pending_suffix,
-        )
+        uncommitted_pending = [
+            path
+            for path in pending_paths
+            if f"{path[: -len(pending_suffix)]}{committed_suffix}"
+            not in committed_paths
+        ]
+        empty_stem_paths = [
+            path
+            for path in uncommitted_pending
+            if not posixpath.basename(path)[: -len(pending_suffix)]
+        ]
+        if empty_stem_paths:
+            return (
+                "Cannot safely clean pending checkpoints because uncommitted "
+                f"pending checkpoint(s) have empty filename stems: {empty_stem_paths}",
+                0,
+            )
 
         files_to_delete: List[str] = []
         ambiguous_files: List[str] = []
-        if uncommitted_trie.children:
+        if uncommitted_pending:
+            uncommitted_trie = build_pending_checkpoint_trie(
+                uncommitted_pending,
+                pending_suffix,
+            )
             committed_trie = None
 
             data_files = data_file_filesystem.get_file_info(
@@ -159,7 +171,12 @@ def _clean_pending_checkpoints_task(
                         files_to_delete.append(f.path)
 
         if ambiguous_files:
-            return ambiguous_files, 0
+            return (
+                "Cannot safely clean pending checkpoints because output file(s) "
+                "match both committed and uncommitted checkpoint prefixes: "
+                f"{ambiguous_files}",
+                0,
+            )
 
         for path in files_to_delete:
             data_file_filesystem.delete_file(path)
@@ -169,17 +186,14 @@ def _clean_pending_checkpoints_task(
 
         return None, len(pending_paths)
 
-    ambiguous_files, cleaned_count = call_with_retry(
+    error_msg, cleaned_count = call_with_retry(
         _clean,
         description="clean pending checkpoints",
         max_attempts=CHECKPOINT_RECOVERY_MAX_ATTEMPTS,
         max_backoff_s=CHECKPOINT_RECOVERY_MAX_BACKOFF_S,
     )
-    if ambiguous_files:
-        raise RuntimeError(
-            "Cannot safely clean pending checkpoints because output file(s) match "
-            f"both committed and uncommitted checkpoint prefixes: {ambiguous_files}"
-        )
+    if error_msg is not None:
+        raise RuntimeError(error_msg)
     return cleaned_count
 
 
