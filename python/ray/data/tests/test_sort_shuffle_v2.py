@@ -339,7 +339,7 @@ def _fetch_tables(handle, sort_key, lower, upper):
     file server's cut of the run's chunk index, fetched and trimmed as the
     reducer does."""
     key_range = _KeyRange(sort_key, lower, upper)
-    offset, length = key_range.chunk_range(*_read_run_index(handle["path"]))
+    offset, length = key_range.chunk_range(_read_run_index(handle["path"]))
     return key_range.trim(_read_chunks(handle, [(offset, length)]) if length else [])
 
 
@@ -364,11 +364,12 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=3):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4)
 
-    chunk_index, chunk_first_keys = _read_run_index(handle["path"])
-    run = pa.concat_tables(_read_chunks(handle, chunk_index.tolist()))
+    index = _read_run_index(handle["path"])
+    chunks = list(zip(index.offsets.tolist(), index.lengths.tolist()))
+    run = pa.concat_tables(_read_chunks(handle, chunks))
     assert run.column("k").to_pylist() == [3, 7, 10, 19, 42, 55, 61, 88]
     assert run.column("v").to_pylist() == [5, 2, 8, 3, 1, 6, 7, 4]
-    assert chunk_first_keys.column("k").to_pylist() == [3, 19, 61]
+    assert index.key_columns["k"].tolist() == [3, 19, 61]
     assert "chunk_index" not in handle and "chunk_first_keys" not in handle
     sample = handle["key_sample"].column("k").to_pylist()
     assert len(sample) == 4 and sample == sorted(sample)
@@ -377,7 +378,7 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     other = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4, map_id=1)
     assert other["key_sample"].column("k").to_pylist() != sample
     assert handle["run_num_rows"] == 8
-    assert os.path.getsize(handle["path"]) == int(chunk_index[-1].sum())
+    assert os.path.getsize(handle["path"]) == sum(chunks[-1])
     assert handle["schema"] == blocks[0].schema
 
 
@@ -421,11 +422,11 @@ def test_key_range_sources_fetch_overlapping_chunks_and_trim(
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path))
     index = _read_run_index(handle["path"])
-    assert len(index[0]) == 6
-    file_size = int(index[0][-1].sum())
+    assert len(index.offsets) == 6
+    file_size = int(index.offsets[-1] + index.lengths[-1])
 
-    below = _KeyRange(sort_key, None, (boundary,)).chunk_range(*index)
-    above = _KeyRange(sort_key, (boundary,), None).chunk_range(*index)
+    below = _KeyRange(sort_key, None, (boundary,)).chunk_range(index)
+    above = _KeyRange(sort_key, (boundary,), None).chunk_range(index)
     # Only the chunks that can hold the range are read, and the chunk
     # holding the boundary is read by both sides.
     assert below[1] < file_size and above[1] < file_size
@@ -435,7 +436,7 @@ def test_key_range_sources_fetch_overlapping_chunks_and_trim(
     assert _fetch_range(handle, sort_key, (boundary,), None) == expected[1]
     assert _fetch_range(handle, sort_key, None, None) == expected[0] + expected[1]
     # Repeated boundaries: an empty range reads nothing.
-    repeated = _KeyRange(sort_key, (boundary,), (boundary,)).chunk_range(*index)
+    repeated = _KeyRange(sort_key, (boundary,), (boundary,)).chunk_range(index)
     assert repeated == (0, 0)
 
 
@@ -455,6 +456,31 @@ def test_key_range_sources_multi_column_and_nulls(tmp_path):
     assert rows(None, (2, 3)) == [(1, 9), (1, 5)]
     assert rows((2, 3), None) == [(2, 3), (2, None), (None, 2), (None, 1)]
     assert rows((2, None), (None, 2)) == [(2, None)]
+
+
+@pytest.mark.parametrize("descending", [[False, False], [True, False]])
+def test_key_range_sources_string_keys(tmp_path, descending):
+    """A string key column stays in Arrow in the index, and the chunks cut
+    from it still agree with the reducer's trim at every boundary."""
+    sort_key = SortKey(["s", "n"], descending=descending)
+    block = pa.table(
+        {
+            "s": ["b", None, "a", "b", "", "zé", "a", None, "b", "ab"],
+            "n": [2, 1, None, 1, 5, 3, 4, None, 2, 0],
+        }
+    )
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
+        handle = _write_sort_run([block], sort_key, str(tmp_path), num_partitions=3)
+    assert isinstance(_read_run_index(handle["path"]).key_columns["s"], pa.Array)
+    rows = lambda lower, upper: [  # noqa: E731
+        tuple(r.values())
+        for t in _fetch_tables(handle, sort_key, lower, upper)
+        for r in t.to_pylist()
+    ]
+    run = rows(None, None)
+    assert len(run) == block.num_rows
+    for boundary in run + [("aa", 9), ("zz", 0)]:
+        assert rows(None, boundary) + rows(boundary, None) == run
 
 
 def test_plan_range_partitions_weights_samples_by_run_size():
