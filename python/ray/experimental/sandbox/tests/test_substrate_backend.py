@@ -1802,6 +1802,17 @@ def test_restore_many_chunked_deadline_rolls_back_earlier_chunks(
     assert len(deleted_batches) == 1
     assert len(deleted_batches[0][0]) == 64
 
+    # If the deadline has already expired before chunk 1 starts, fail fast
+    # with SandboxTimeoutError and zero fork RPCs.
+    fork_counts.clear()
+    deleted_batches.clear()
+    ticks = iter([200.0, 202.0])
+    monkeypatch.setattr(sb.time, "monotonic", lambda: next(ticks, 202.0))
+    with pytest.raises(SandboxTimeoutError, match="timed out"):
+        rt.restore_many(ck, count=2, timeout_seconds=1.0)
+    assert fork_counts == []
+    assert deleted_batches == []
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

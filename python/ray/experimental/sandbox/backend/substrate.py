@@ -2095,7 +2095,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             try:
                 remaining = count
                 while remaining > 0:
-                    if copies and time.monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         raise SandboxTimeoutError(
                             f"Substrate restore of {checkpoint!r} timed out after "
                             f"{timeout}s before copying remaining {remaining} {noun}"
