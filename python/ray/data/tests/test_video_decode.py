@@ -23,15 +23,31 @@ if SKIP_REASON is None:
 NUM_FRAMES, FPS, HEIGHT, WIDTH = 60, 30, 96, 128
 
 
-@pytest.fixture(scope="module")
-def video_path(tmp_path_factory):
-    """60 frames at 30 fps. Frame i is solid gray 16 + 3i, so each decoded frame
-    says which frame it is."""
-    frames = np.stack(
+def _gray_frames():
+    """Frame i is solid gray 16 + 3i, so each decoded frame says which it is."""
+    return np.stack(
         [np.full((HEIGHT, WIDTH, 3), 16 + 3 * i, np.uint8) for i in range(NUM_FRAMES)]
     )
+
+
+def _mpeg_ts_options(b_frames):
+    return {"bf": str(b_frames), "b_strategy": "0", "g": "15", "crf": "5"}
+
+
+SOURCES = [
+    pytest.param(pathlib.Path, id="path_object"),
+    pytest.param(lambda path: pathlib.Path(path).read_bytes(), id="bytes"),
+    pytest.param(
+        lambda path: io.BytesIO(pathlib.Path(path).read_bytes()), id="file_object"
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def video_path(tmp_path_factory):
+    """60 gray frames at 30 fps."""
     path = str(tmp_path_factory.mktemp("video") / "gray.mp4")
-    write_video(path, frames, fps=FPS)
+    write_video(path, _gray_frames(), fps=FPS)
     return path
 
 
@@ -40,11 +56,8 @@ def no_last_duration_video_path(tmp_path_factory):
     """Like ``video_path``, but on a 1/90000 clock, for which PyAV's MP4 muxer
     doesn't store the last frame's duration: the stream seems to end where that
     frame starts, and its average frame rate is a little above 30."""
-    frames = np.stack(
-        [np.full((HEIGHT, WIDTH, 3), 16 + 3 * i, np.uint8) for i in range(NUM_FRAMES)]
-    )
     path = str(tmp_path_factory.mktemp("video") / "no_last_duration.mp4")
-    write_video(path, frames, fps=FPS, time_base=Fraction(1, 90000))
+    write_video(path, _gray_frames(), fps=FPS, time_base=Fraction(1, 90000))
     return path
 
 
@@ -150,6 +163,29 @@ def test_decode_video_windows_tile_the_video(request, video, fps):
     )
 
 
+@pytest.mark.parametrize("to_source", SOURCES)
+def test_decode_video_rejects_mpeg_ts_it_would_misread(tmp_path, to_source):
+    # With B-frames, torchcodec's seeks miss: asked for frame 0, it returns a
+    # later one, with no error.
+    path = str(tmp_path / "b_frames.ts")
+    write_video(path, _gray_frames(), fps=FPS, options=_mpeg_ts_options(b_frames=3))
+
+    with pytest.raises(RuntimeError, match="MP4"):
+        decode_video(to_source(path), device="cpu", fps=1)
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"fps": 10}], ids=["all", "fps"])
+def test_decode_video_mpeg_ts_without_b_frames(tmp_path, kwargs):
+    path = str(tmp_path / "no_b_frames.ts")
+    write_video(path, _gray_frames(), fps=FPS, options=_mpeg_ts_options(b_frames=0))
+
+    out = decode_video(path, device="cpu", **kwargs)
+
+    stride = 3 if kwargs else 1
+    assert out["frame_index"].tolist() == list(range(0, NUM_FRAMES, stride))
+    assert torch.equal(_identify(out["frame"]), out["frame_index"])
+
+
 def test_decode_video_window_does_not_copy_frames(video_path):
     # Starting mid-frame, the decoder also returns the frame on screen at the
     # start, which is dropped. The kept frames stay in the decoded buffer
@@ -176,16 +212,7 @@ def test_decode_video_resize(video_path, kwargs, num_frames):
     assert torch.equal(_identify(out["frame"]), torch.arange(num_frames))
 
 
-@pytest.mark.parametrize(
-    "to_source",
-    [
-        pytest.param(pathlib.Path, id="path_object"),
-        pytest.param(lambda path: pathlib.Path(path).read_bytes(), id="bytes"),
-        pytest.param(
-            lambda path: io.BytesIO(pathlib.Path(path).read_bytes()), id="file_object"
-        ),
-    ],
-)
+@pytest.mark.parametrize("to_source", SOURCES)
 def test_decode_video_sources(video_path, to_source):
     expected = decode_video(video_path, device="cpu", include_timestamps=True)
 
