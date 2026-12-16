@@ -173,8 +173,8 @@ void OpenTelemetryMetricRecorder::Start(const std::string &endpoint,
   opentelemetry::sdk::metrics::PeriodicExportingMetricReaderOptions reader_options;
   reader_options.export_interval_millis = interval;
   reader_options.export_timeout_millis = timeout;
-  std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> reader =
-      std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(
+  auto reader =
+      std::make_unique<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(
           std::move(exporter), reader_options);
   // Reset the is_shutdown_ flag to false to ensure the newly added metric reader will
   // be shut down correctly.
@@ -188,10 +188,10 @@ void OpenTelemetryMetricRecorder::Start(const std::string &endpoint,
   // reader even after MeterProvider::Shutdown() has already been called once.
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    metric_readers_.push_back(reader);
+    metric_readers_.push_back(reader.get());
   }
   is_shutdown_ = false;
-  meter_provider_->AddMetricReader(reader);
+  meter_provider_->AddMetricReader(std::move(reader));
 }
 
 OpenTelemetryMetricRecorder::OpenTelemetryMetricRecorder() {
@@ -210,12 +210,12 @@ bool OpenTelemetryMetricRecorder::ForceFlush(std::chrono::microseconds timeout) 
     return false;
   }
   bool ok = meter_provider_->ForceFlush(timeout);
-  std::vector<std::shared_ptr<opentelemetry::sdk::metrics::MetricReader>> readers;
+  std::vector<opentelemetry::sdk::metrics::MetricReader *> readers;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     readers = metric_readers_;
   }
-  for (const auto &reader : readers) {
+  for (auto *reader : readers) {
     if (reader && !reader->ForceFlush(timeout)) {
       ok = false;
     }
@@ -229,7 +229,7 @@ void OpenTelemetryMetricRecorder::Shutdown() {
     // Already shut down, skip
     return;
   }
-  std::vector<std::shared_ptr<opentelemetry::sdk::metrics::MetricReader>> readers;
+  std::vector<opentelemetry::sdk::metrics::MetricReader *> readers;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     readers.swap(metric_readers_);
@@ -241,7 +241,7 @@ void OpenTelemetryMetricRecorder::Shutdown() {
   // calls become no-ops and leave readers added in later Start() calls running.
   // Explicitly flush and shut down every tracked reader so its background thread
   // always stops before Shutdown() returns.
-  for (const auto &reader : readers) {
+  for (auto *reader : readers) {
     if (reader) {
       reader->ForceFlush();
       reader->Shutdown();

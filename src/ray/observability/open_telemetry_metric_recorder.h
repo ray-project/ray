@@ -122,11 +122,12 @@ class OpenTelemetryMetricRecorder {
  private:
   OpenTelemetryMetricRecorder();
   std::shared_ptr<opentelemetry::sdk::metrics::MeterProvider> meter_provider_;
-  // Active metric readers created by Start(). Tracked explicitly so Shutdown()
-  // and ForceFlush() still operate on readers added across repeated
-  // ray.init()/ray.shutdown() cycles after MeterProvider::Shutdown() has already
-  // permanently flipped the provider's internal shutdown flag.
-  std::vector<std::shared_ptr<opentelemetry::sdk::metrics::MetricReader>> metric_readers_;
+  // Active metric readers created by Start() (owned by meter_provider_ for the
+  // process lifetime). Tracked explicitly so Shutdown() and ForceFlush() still
+  // operate on readers added across repeated ray.init()/ray.shutdown() cycles
+  // after MeterProvider::Shutdown() has already permanently flipped the
+  // provider's internal shutdown flag.
+  std::vector<opentelemetry::sdk::metrics::MetricReader *> metric_readers_;
   opentelemetry::exporter::otlp::OtlpGrpcMetricExporterOptions exporter_options_;
 
   // Map of metric names to their observations (aka. set of tags and metric values).
