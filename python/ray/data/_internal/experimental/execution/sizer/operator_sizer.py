@@ -119,11 +119,12 @@ class OperatorSizer:
         """Validate the topology and build the per-run state.
 
         ``resource_reporter`` is read here, once, for placement-group capacity
-        and to warm the allocation cache. After this the sizer never
-        touches it: every tick is handed the cluster view the scheduling loop
-        already read (see ``perform_sizing_decision``).
+        and to warm the allocation cache. After this the sizer only registers
+        placement groups through it: every tick is handed the cluster view the
+        scheduling loop already read (see ``perform_sizing_decision``).
         """
         self._dataset_id = dataset_id
+        self._resource_reporter = resource_reporter
         self._topology = topology
         self._clock = clock
         self._placement: ActorPlacementStrategy = LocalityBasedActorPlacement()
@@ -154,8 +155,8 @@ class OperatorSizer:
         # Warm the non-blocking allocation cache, so the first ticks read a
         # real allocation instead of the cold-cache empty value (the client
         # submits an async RPC and serves the answer on a later call).
-        resource_reporter.get_reserved_resources_by_node()
-        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity(resource_reporter)
+        self._resource_reporter.get_reserved_resources_by_node()
+        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity()
         self._policy = OpSizingPolicy(
             self._profiles,
             pg_bundles=pg_bundles,
@@ -217,6 +218,9 @@ class OperatorSizer:
         if ctx is None:
             return
         self._record_held_actors(ctx)
+        # Picks up placement groups a ray_remote_args_fn created since the
+        # last tick, so later views take their bundles out of the slice.
+        self._set_placement_groups()
 
         self._cross_op_optimize(ctx, seconds_since_allocation_change)
         t2 = time.perf_counter()
@@ -504,25 +508,24 @@ class OperatorSizer:
     # --- construction-time validation -----------------------------------------
 
     def _read_pg_capacity(
-        self, resource_reporter: "ActorOnlyResourceReporter"
+        self,
     ) -> Tuple[PlacementGroupBundles, Dict[ExperimentalActorPoolMapOperator, int]]:
         """Capacity for PG-managed ops, read once: bundle shapes are fixed at
-        PG creation.
+        PG creation. Also registers the placement groups with the coordinator.
 
-        An op's PG capacity is unknown when it mints a PG per actor (no bundles
-        to inspect) or its PG has no bundles in the view yet (not created, or
-        the PG table unreadable). Either way it is capped at its pool's max
-        size, and Ray core still places its actors into the PG.
+        An op that mints a PG per actor has no bundles to inspect, so its PG
+        capacity is unknown. It is capped at its pool's max size instead, and
+        Ray core still places its actors into their PGs.
         """
         ops = self._profiles.actor_pool_ops
-        resource_reporter.prefetch_pg_bundles(
-            [
-                pg
-                for op in ops
-                if (pg := op.placement_constraint().placement_group) is not None
-            ]
-        )
-        view = resource_reporter.get_cluster_view(include_pg_bundles=True)
+        placement_groups = [
+            pg
+            for op in ops
+            if (pg := op.placement_constraint().placement_group) is not None
+        ]
+        self._resource_reporter.cache_pg_bundle_shapes(placement_groups)
+        self._set_placement_groups()
+        view = self._resource_reporter.get_cluster_view(include_pg_bundles=True)
         pg_bundles = PlacementGroupBundles.measure(ops, view)
         unknown_pg_caps = {
             op: bounded_max_size(op.actor_pool)
@@ -531,6 +534,17 @@ class OperatorSizer:
             and op not in pg_bundles.bundles_by_op
         }
         return pg_bundles, unknown_pg_caps
+
+    def _set_placement_groups(self) -> None:
+        """Set every placement group the ops hold on the coordinator:
+        static ones, and those a ``ray_remote_args_fn`` created per actor."""
+        placement_groups = []
+        for op in self._profiles.actor_pool_ops:
+            pg = op.placement_constraint().placement_group
+            if pg is not None:
+                placement_groups.append(pg)
+            placement_groups.extend(op.fn_placement_groups())
+        self._resource_reporter.set_placement_groups(placement_groups)
 
     @staticmethod
     def _validate_topology(topology: "Topology") -> None:
