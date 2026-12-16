@@ -1262,6 +1262,25 @@ def test_closed_split_output_progress_and_actor_metric_lock(monkeypatch):
     assert metrics.num_external_outqueue_bytes == 64
     bank.on_block_consumed.assert_called_once_with(input_ref=late.ref)
 
+    wakeup = threading.Event()
+    taken = state.get_output_blocking(1, wakeup)
+    assert taken.block_refs == [active.ref]
+    assert wakeup.is_set()
+    bank.on_output_taken_from_sink_operator.assert_called_once_with(ref=active.ref)
+    bank.on_block_consumed.assert_called_once_with(input_ref=late.ref)
+
+    queued = BlockEntry(ray.ObjectRef.from_random(), metadata)
+    state.add_output(
+        RefBundle([queued], schema=None, owns_blocks=True, output_split_idx=1)
+    )
+    state.close_output_split(1)
+    state.close_output_split(1)
+    assert metrics.num_external_outqueue_blocks == 0
+    assert metrics.num_external_outqueue_bytes == 0
+    assert bank.on_block_consumed.call_count == 2
+    bank.on_block_consumed.assert_called_with(input_ref=queued.ref)
+    bank.on_output_taken_from_sink_operator.assert_called_once_with(ref=active.ref)
+
 
 def test_streaming_splits_schema_access(ray_start_regular_shared_2_cpus):
     ds = ray.data.range(20, override_num_blocks=4)

@@ -541,7 +541,7 @@ class OpState:
         with self._output_lock:
             self.num_completed_tasks += 1
             if ref.output_split_idx in self._closed_output_splits:
-                self._notify_output_consumed(ref)
+                self._discard_output(ref)
                 return
             self.output_queue.append(ref)
 
@@ -554,7 +554,7 @@ class OpState:
             self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
         self.refresh_actor_metrics()
 
-    def _notify_output_consumed(self, ref: RefBundle) -> None:
+    def _discard_output(self, ref: RefBundle) -> None:
         if self.op._resource_bank is not None:
             for block_ref in ref.block_refs:
                 self.op._resource_bank.on_block_consumed(input_ref=block_ref)
@@ -562,7 +562,6 @@ class OpState:
     def _account_output_dequeued(self, ref: RefBundle) -> None:
         self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
         self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
-        self._notify_output_consumed(ref)
 
     def is_output_split_closed(self, split_idx: Optional[int]) -> bool:
         with self._output_lock:
@@ -573,6 +572,7 @@ class OpState:
             self._closed_output_splits.add(split_idx)
             while (ref := self.output_queue.pop(split_idx)) is not None:
                 self._account_output_dequeued(ref)
+                self._discard_output(ref)
 
     def refresh_actor_metrics(self) -> None:
         """Copy the operator's actor-pool counts into its runtime metrics."""
@@ -645,6 +645,11 @@ class OpState:
                     ref = self.output_queue.pop(output_split_idx)
                     if ref is not None:
                         self._account_output_dequeued(ref)
+                        # The consumer may retain these blocks after dequeue.
+                        bank = self.op._resource_bank
+                        if bank is not None:
+                            for block_ref in ref.block_refs:
+                                bank.on_output_taken_from_sink_operator(ref=block_ref)
                 if ref is not None:
                     scheduler_wakeup.set()
                     return ref
