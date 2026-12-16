@@ -1,4 +1,4 @@
-import { GPUStats, NPUStats, TPUStats } from "../type/node";
+import { GPUStats, NPUStats, TPURuntimeStats, TPUStats } from "../type/node";
 import { hasAnyAccelerator, normalizeAccelerators } from "./accelerator";
 
 describe("hasAnyAccelerator", () => {
@@ -17,6 +17,25 @@ describe("hasAnyAccelerator", () => {
 
   it("returns false when all accelerator lists are empty", () => {
     expect(hasAnyAccelerator([], [], [])).toBe(false);
+    expect(hasAnyAccelerator([], [], [], [])).toBe(false);
+  });
+
+  it("detects a node with only tpuRuntime entries", () => {
+    const tpuRuntime: TPURuntimeStats[] = [
+      {
+        index: 4,
+        name: "123-4",
+        tpuType: "v6e",
+        tpuTopology: "2x2",
+        dutyCycle: 50,
+        memoryUsed: 1024,
+        memoryTotal: 4096,
+      },
+    ];
+
+    expect(hasAnyAccelerator(undefined, undefined, undefined, tpuRuntime)).toBe(
+      true,
+    );
   });
 });
 

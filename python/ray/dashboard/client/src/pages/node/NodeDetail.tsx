@@ -8,6 +8,7 @@ import PercentageBar from "../../components/PercentageBar";
 import { StatusChip } from "../../components/StatusChip";
 import TitleCard from "../../components/TitleCard";
 import RayletWorkerTable from "../../components/WorkerTable";
+import { hasAnyAccelerator } from "../../util/accelerator";
 import { memoryConverter } from "../../util/converter";
 import { MainNavPageInfo } from "../layout/mainNavContext";
 import { useNodeDetail } from "./hook/useNodeDetail";
@@ -233,13 +234,12 @@ const NodeDetailPage = () => {
                 actors={nodeDetail.actors}
                 workers={nodeDetail?.workers}
                 detailPathPrefix="/actors"
-                showAcceleratorColumns={
-                  !!(
-                    nodeDetail?.gpus?.length ||
-                    nodeDetail?.npus?.length ||
-                    nodeDetail?.tpus?.length
-                  )
-                }
+                showAcceleratorColumns={hasAnyAccelerator(
+                  nodeDetail?.gpus,
+                  nodeDetail?.tpus,
+                  nodeDetail?.npus,
+                  nodeDetail?.tpuRuntime,
+                )}
               />
             </TableContainer>
           </React.Fragment>

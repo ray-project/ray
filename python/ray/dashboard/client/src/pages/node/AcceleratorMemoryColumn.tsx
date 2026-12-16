@@ -2,40 +2,163 @@ import { Box, Tooltip, Typography } from "@mui/material";
 import React from "react";
 import { RightPaddedTypography } from "../../common/CustomTypography";
 import PercentageBar from "../../components/PercentageBar";
-import { GPUStats, NodeDetail, NPUStats, TPUStats } from "../../type/node";
+import {
+  GPUStats,
+  NodeDetail,
+  NPUStats,
+  TPURuntimeStats,
+  TPUStats,
+} from "../../type/node";
 import { normalizeAccelerators } from "../../util/accelerator";
 import { memoryConverter } from "../../util/converter";
 
 const GRAM_COL_WIDTH = 120;
 
-export const NodeAcceleratorMemory = ({ node }: { node: NodeDetail }) => {
-  const accelerators = normalizeAccelerators(node.gpus, node.tpus, node.npus);
+const TpuMemoryTooltip = ({ tpu }: { tpu: TPUStats }) => {
+  const hasAlignedMemory =
+    Number.isFinite(tpu.memoryTotal) && tpu.memoryTotal > 0;
+  const hasValidUsed = Number.isFinite(tpu.memoryUsed) && tpu.memoryUsed >= 0;
+  const hasDutyCycle =
+    tpu.dutyCycle !== undefined &&
+    tpu.dutyCycle !== null &&
+    Number.isFinite(tpu.dutyCycle);
+  const hasBandwidth =
+    tpu.hbmUtilization !== undefined &&
+    tpu.hbmUtilization !== null &&
+    Number.isFinite(tpu.hbmUtilization);
 
-  const nodeGRAMEntries = accelerators.map((acc, i) => {
-    const props = {
-      gpuName: acc.name,
-      utilization: acc.memoryUsed,
-      total: acc.memoryTotal,
-      slot: acc.index,
-      // TPUs report a raw ratio which is present even in cases where the
-      // absolute usage is not available.
-      utilPercent: acc.rawTpu ? acc.rawTpu.hbmUtilization : undefined,
-    };
+  if (!hasAlignedMemory) {
     return (
-      <AcceleratorMemoryEntry
-        key={acc.uuid || acc.name + acc.index}
-        {...props}
-      />
+      <Box>
+        <Typography variant="body2">Name: {tpu.name}</Typography>
+        <Typography variant="body2">
+          HBM Bandwidth:{" "}
+          {hasBandwidth ? `${tpu.hbmUtilization?.toFixed(1)}%` : "N/A"} (HBM
+          capacity unavailable)
+        </Typography>
+      </Box>
     );
-  });
+  }
+
+  return (
+    <Box>
+      <Typography variant="body2">Name: {tpu.name}</Typography>
+      {hasValidUsed && (
+        <Typography variant="body2">
+          HBM: {memoryConverter(tpu.memoryUsed)}/
+          {memoryConverter(tpu.memoryTotal)}
+        </Typography>
+      )}
+      {hasDutyCycle && (
+        <Typography variant="body2">
+          Duty Cycle: {tpu.dutyCycle?.toFixed(1)}%
+        </Typography>
+      )}
+      {hasBandwidth && (
+        <Typography variant="body2">
+          HBM Bandwidth: {tpu.hbmUtilization?.toFixed(1)}%
+        </Typography>
+      )}
+    </Box>
+  );
+};
+
+const TpuRuntimeMemoryTooltip = ({
+  tpuRuntime,
+}: {
+  tpuRuntime: TPURuntimeStats;
+}) => {
+  const hasValidMemory =
+    Number.isFinite(tpuRuntime.memoryTotal) &&
+    tpuRuntime.memoryTotal > 0 &&
+    Number.isFinite(tpuRuntime.memoryUsed) &&
+    tpuRuntime.memoryUsed >= 0;
+  const hasDutyCycle =
+    tpuRuntime.dutyCycle !== undefined &&
+    tpuRuntime.dutyCycle !== null &&
+    Number.isFinite(tpuRuntime.dutyCycle);
+
+  return (
+    <Box>
+      <Typography variant="body2">Name: {tpuRuntime.name}</Typography>
+      <Typography variant="body2">
+        Runtime ID: {tpuRuntime.index} (may not match host TPU index)
+      </Typography>
+      {tpuRuntime.tpuType && (
+        <Typography variant="body2">Type: {tpuRuntime.tpuType}</Typography>
+      )}
+      {tpuRuntime.tpuTopology && (
+        <Typography variant="body2">
+          Topology: {tpuRuntime.tpuTopology}
+        </Typography>
+      )}
+      {hasValidMemory && (
+        <Typography variant="body2">
+          HBM: {memoryConverter(tpuRuntime.memoryUsed)}/
+          {memoryConverter(tpuRuntime.memoryTotal)}
+        </Typography>
+      )}
+      {hasDutyCycle && (
+        <Typography variant="body2">
+          Duty Cycle: {tpuRuntime.dutyCycle?.toFixed(1)}%
+        </Typography>
+      )}
+    </Box>
+  );
+};
+
+export const NodeAcceleratorMemory = ({
+  node,
+  tpuRuntime,
+}: {
+  node: NodeDetail;
+  tpuRuntime?: TPURuntimeStats[];
+}) => {
+  const accelerators = normalizeAccelerators(node.gpus, node.tpus, node.npus);
+  const runtimeTpus = tpuRuntime ?? node.tpuRuntime ?? [];
+  const hasRuntimeTpus = runtimeTpus.length > 0;
+
+  const nodeGRAMEntries = accelerators
+    .filter((acc) => !(hasRuntimeTpus && acc.type === "TPU"))
+    .map((acc) => {
+      const props = {
+        gpuName: acc.name,
+        utilization: acc.memoryUsed,
+        total: acc.memoryTotal,
+        slot: acc.index,
+        // TPUs report HBM bandwidth % (not capacity %) even when absolute
+        // capacity usage is unavailable.
+        utilPercent: acc.rawTpu ? acc.rawTpu.hbmUtilization : undefined,
+        tooltip: acc.rawTpu ? <TpuMemoryTooltip tpu={acc.rawTpu} /> : undefined,
+      };
+      return (
+        <AcceleratorMemoryEntry
+          key={`${acc.type}-${acc.uuid || acc.name}-${acc.index}`}
+          {...props}
+        />
+      );
+    });
+
+  const runtimeEntries = runtimeTpus.map((rt) => (
+    <AcceleratorMemoryEntry
+      key={`TPURuntime-${rt.name}-${rt.index}`}
+      gpuName={rt.name}
+      slot={`rt-${rt.index}`}
+      utilization={rt.memoryUsed / (1024 * 1024)}
+      total={rt.memoryTotal / (1024 * 1024)}
+      tooltip={<TpuRuntimeMemoryTooltip tpuRuntime={rt} />}
+    />
+  ));
+
+  const allEntries = [...nodeGRAMEntries, ...runtimeEntries];
   return (
     <div style={{ minWidth: 60 }}>
-      {nodeGRAMEntries.length === 0 ? (
+      {allEntries.length === 0 ? (
         <Typography color="textSecondary" component="span" variant="inherit">
           N/A
         </Typography>
       ) : (
-        <div style={{ minWidth: GRAM_COL_WIDTH }}>{nodeGRAMEntries}</div>
+        <div style={{ minWidth: GRAM_COL_WIDTH }}>{allEntries}</div>
       )}
     </div>
   );
@@ -67,13 +190,14 @@ export const WorkerAcceleratorMemory = ({
         total: acc.memoryTotal,
         utilization: process.memoryUsage,
         slot: acc.index,
-        // TPUs report a raw ratio which is present even in cases where the
-        // absolute usage is not available.
+        // TPUs report HBM bandwidth % (not capacity %) even when absolute
+        // capacity usage is unavailable.
         utilPercent: acc.rawTpu ? acc.rawTpu.hbmUtilization : undefined,
+        tooltip: acc.rawTpu ? <TpuMemoryTooltip tpu={acc.rawTpu} /> : undefined,
       };
       return (
         <AcceleratorMemoryEntry
-          key={acc.uuid || acc.name + acc.index}
+          key={`${acc.type}-${acc.uuid || acc.name}-${acc.index}`}
           showUsedWhenTotalMissing
           {...props}
         />
@@ -103,7 +227,11 @@ export const getSumAcceleratorMemoryUsage = (
       const process = acc.processesPids?.find(
         (process) => workerPID && process.pid === workerPID,
       );
-      if (!process) {
+      if (
+        !process ||
+        !Number.isFinite(process.memoryUsage) ||
+        process.memoryUsage < 0
+      ) {
         return 0;
       }
       return process.memoryUsage;
@@ -121,10 +249,11 @@ const getMemDisplayRatioNoPercent = (used: number, total: number) => {
 
 type AcceleratorMemoryEntryProps = {
   gpuName: string;
-  slot: number;
+  slot: number | string;
   utilization: number;
   total: number;
   utilPercent?: number;
+  tooltip?: React.ReactNode;
   showUsedWhenTotalMissing?: boolean;
 };
 
@@ -134,18 +263,20 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
   utilization,
   total,
   utilPercent,
+  tooltip,
   showUsedWhenTotalMissing = false,
 }) => {
   let ratioOverride: string | undefined;
-  // When the utilization percentage is present but absolute usage is missing
-  // (as is the case on some TPU generations), spoof the bar with just a percentage.
+  // When HBM bandwidth percentage is present but absolute capacity is missing,
+  // display a labeled bandwidth bar so it is not mistaken for capacity.
   if (
     utilPercent !== undefined &&
     utilPercent !== null &&
     Number.isFinite(utilPercent) &&
+    utilPercent >= 0 &&
     (total === 0 || !Number.isFinite(total))
   ) {
-    ratioOverride = `${utilPercent.toFixed(1)}%`;
+    ratioOverride = `BW ${utilPercent.toFixed(1)}%`;
     utilization = utilPercent;
     total = 100;
   }
@@ -171,9 +302,12 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
 
   return (
     <Box display="flex" flexWrap="nowrap" style={{ minWidth: GRAM_COL_WIDTH }}>
-      <Tooltip title={gpuName}>
+      <Tooltip title={tooltip ?? gpuName}>
         <Box display="flex" flexWrap="nowrap" flexGrow={1}>
-          <RightPaddedTypography variant="body1">
+          <RightPaddedTypography
+            variant="body1"
+            sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
+          >
             [{slot}]:{" "}
           </RightPaddedTypography>
           {memoryDisplay}

@@ -74,7 +74,22 @@ if PYDANTIC_INSTALLED:
         tpuTopology: str
         tensorcoreUtilization: float  # percentage
         hbmUtilization: float  # percentage
-        dutyCycle: float  # percentage
+        dutyCycle: float = 0.0  # percentage
+        memoryUsed: int = 0  # in bytes
+        memoryTotal: int = 0  # in bytes
+
+    class TpuRuntimeUtilizationInfo(BaseModel):
+        """TPU runtime utilization keyed by libtpu runtime device_id.
+        NOTE: Backwards compatibility for this model must be maintained.
+        `index` is the libtpu runtime device_id (slice-global or process-local)
+        and may not match the host PCI-BDF index in TpuUtilizationInfo.
+        """
+
+        index: int
+        name: str
+        tpuType: str
+        tpuTopology: str
+        dutyCycle: Optional[float] = None  # percentage
         memoryUsed: int  # in bytes
         memoryTotal: int  # in bytes
 
@@ -201,6 +216,9 @@ if PYDANTIC_INSTALLED:
         # empty list default so a newer Dashboard Head can parse their data.
         npus: List[NpuUtilizationInfo] = Field(default_factory=list)
         tpus: List[TpuUtilizationInfo]
+        # Older Reporter agents do not include this field. Keep a per-payload
+        # empty list default so a newer Dashboard Head can parse their data.
+        tpuRuntime: List[TpuRuntimeUtilizationInfo] = Field(default_factory=list)
         network: NetworkStats  # (sent, received) in bytes
         networkSpeed: NetworkSpeed  # (sendSpeed, receiveSpeed) in bytes/sec
         cmdline: List[str]  # deprecated field from raylet

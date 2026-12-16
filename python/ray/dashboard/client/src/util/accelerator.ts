@@ -3,6 +3,7 @@ import {
   NPUStats,
   ProcessGPUUsage,
   ProcessNPUUsage,
+  TPURuntimeStats,
   TPUStats,
 } from "../type/node";
 
@@ -29,7 +30,9 @@ export const hasAnyAccelerator = (
   gpus?: GPUStats[],
   tpus?: TPUStats[],
   npus?: NPUStats[],
-): boolean => Boolean(gpus?.length || tpus?.length || npus?.length);
+  tpuRuntime?: TPURuntimeStats[],
+): boolean =>
+  Boolean(gpus?.length || tpus?.length || npus?.length || tpuRuntime?.length);
 
 export const normalizeAccelerators = (
   gpus?: GPUStats[],

@@ -161,6 +161,7 @@ class DataOrganizer:
         # as it attaches all TPU workers to every chip. This will be addressed
         # with a more robust mapping in a future update.
         node_info["tpus"] = copy.deepcopy(node_info.get("tpus", []))
+        node_info["tpuRuntime"] = copy.deepcopy(node_info.get("tpuRuntime", []))
 
         if not get_summary:
             actor_table_entries = DataSource.node_actors.get(node_id, {})

@@ -101,11 +101,43 @@ const getColumns = (acceleratorType: keyof typeof acceleratorColumnLabels) => [
         2. An unsupported accelerator or driver version is being used.
         <br />
         3. pynvml, pyamdsmi, Ascend DCMI, or the TPU plugin raises an exception.
+        {(acceleratorType === "tpu" || acceleratorType === "generic") && (
+          <React.Fragment>
+            <br />
+            <br />
+            For TPUs, set TPU_DEVICE_PLUGIN_ADDR (or TPU_DEVICE_PLUGIN_HOST_IP)
+            so the dashboard can query the TPU device plugin. TPU rows use host
+            PCI-BDF indices.
+          </React.Fragment>
+        )}
       </Typography>
     ),
   },
   {
     label: acceleratorColumnLabels[acceleratorType].memory,
+    ...(acceleratorType === "tpu"
+      ? {
+          helpInfo: (
+            <Typography>
+              High-bandwidth memory (HBM) for each TPU. Shows used/total
+              capacity when available, BW % when only memory bandwidth is
+              available, and [rt-N] rows when runtime IDs are not aligned with
+              host [0..N-1] TPU indices.
+            </Typography>
+          ),
+        }
+      : acceleratorType === "generic"
+      ? {
+          helpInfo: (
+            <Typography>
+              Memory usage for each accelerator device. For TPUs, shows
+              used/total HBM capacity when available, BW % when only memory
+              bandwidth is available, and [rt-N] rows when runtime IDs are not
+              aligned with host [0..N-1] TPU indices.
+            </Typography>
+          ),
+        }
+      : {}),
   },
   { label: "Object Store Memory" },
   {
@@ -252,6 +284,7 @@ const Nodes = () => {
     isRefreshing,
     onSwitchChange,
     nodeList,
+    originalNodes,
     changeFilter,
     page,
     setPage,
@@ -268,13 +301,19 @@ const Nodes = () => {
   } = sliceToPage(nodeList, page.pageNo, page.pageSize);
 
   const accelerators: (keyof typeof acceleratorColumnLabels)[] = [];
-  if (nodeList.some((node) => node.gpus && node.gpus.length > 0)) {
+  if (originalNodes.some((node) => node.gpus && node.gpus.length > 0)) {
     accelerators.push("gpu");
   }
-  if (nodeList.some((node) => node.tpus && node.tpus.length > 0)) {
+  if (
+    originalNodes.some(
+      (node) =>
+        (node.tpus && node.tpus.length > 0) ||
+        (node.tpuRuntime && node.tpuRuntime.length > 0),
+    )
+  ) {
     accelerators.push("tpu");
   }
-  if (nodeList.some((node) => node.npus && node.npus.length > 0)) {
+  if (originalNodes.some((node) => node.npus && node.npus.length > 0)) {
     accelerators.push("npu");
   }
   const accelerator = accelerators.length !== 1 ? "generic" : accelerators[0];

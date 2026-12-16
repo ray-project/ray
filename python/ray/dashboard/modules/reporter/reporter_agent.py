@@ -2,13 +2,15 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import os
 import socket
 import sys
+import time
 import traceback
 from collections import defaultdict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
 from grpc.aio import ServicerContext
@@ -72,6 +74,7 @@ from ray.dashboard.modules.reporter.gpu_profile_manager import GpuProfilingManag
 from ray.dashboard.modules.reporter.gpu_providers import (
     GpuMetricProvider,
     GpuUtilizationInfo,
+    TpuRuntimeUtilizationInfo,
     TpuUtilizationInfo,
 )
 from ray.dashboard.modules.reporter.jax_profile_manager import JaxProfilingManager
@@ -117,7 +120,317 @@ RAY_DASHBOARD_REPORTER_AGENT_TPE_MAX_WORKERS = env_integer(
 )
 
 # TPU device plugin metric address should be in the format "{HOST_IP}:2112"
-TPU_DEVICE_PLUGIN_ADDR = os.environ.get("TPU_DEVICE_PLUGIN_ADDR", None)
+_INITIAL_TPU_DEVICE_PLUGIN_ADDR = os.environ.get("TPU_DEVICE_PLUGIN_ADDR", None)
+TPU_DEVICE_PLUGIN_ADDR = _INITIAL_TPU_DEVICE_PLUGIN_ADDR
+_INITIAL_TPU_DEVICE_PLUGIN_HOST_IP = os.environ.get("TPU_DEVICE_PLUGIN_HOST_IP", None)
+TPU_DEVICE_PLUGIN_HOST_IP = _INITIAL_TPU_DEVICE_PLUGIN_HOST_IP
+_TPU_DEVICE_PLUGIN_DEFAULT_PORT = 2112
+_TPU_METRICS_TIMEOUT_SECONDS = (1.0, 2.0)
+_TPU_METRICS_BACKOFF_SECONDS = (5.0, 10.0, 30.0, 60.0)
+_TPU_SCOPE_LABELS = ("namespace", "pod", "container")
+_TPU_POD_FILTER_ENV_VARS = (
+    ("namespace", "POD_NAMESPACE"),
+    ("pod", "POD_NAME"),
+    ("container", "CONTAINER_NAME"),
+)
+# Maps Prometheus metric name -> (field_name, is_node_metric).
+_TPU_HOST_METRICS = {
+    "tensorcore_utilization": ("tensorcore_utilization", False),
+    "tensorcore_utilization_node": ("tensorcore_utilization", True),
+    "memory_bandwidth_utilization": ("hbm_utilization", False),
+    "memory_bandwidth_utilization_node": ("hbm_utilization", True),
+}
+_TPU_RUNTIME_METRICS = {
+    "duty_cycle": ("duty_cycle", False),
+    "duty_cycle_node": ("duty_cycle", True),
+    "memory_used": ("memory_used", False),
+    "memory_used_node": ("memory_used", True),
+    "memory_total": ("memory_total", False),
+    "memory_total_node": ("memory_total", True),
+}
+
+
+def _read_tpu_env(
+    module_value: Optional[str], initial_value: Optional[str], env_name: str
+) -> Optional[str]:
+    if module_value != initial_value:
+        return module_value
+    return os.environ.get(env_name)
+
+
+def _get_tpu_device_plugin_addr() -> Optional[str]:
+    addr = _read_tpu_env(
+        TPU_DEVICE_PLUGIN_ADDR,
+        _INITIAL_TPU_DEVICE_PLUGIN_ADDR,
+        "TPU_DEVICE_PLUGIN_ADDR",
+    )
+    if addr:
+        addr = addr.strip()
+        if addr:
+            return addr
+    host_ip = _read_tpu_env(
+        TPU_DEVICE_PLUGIN_HOST_IP,
+        _INITIAL_TPU_DEVICE_PLUGIN_HOST_IP,
+        "TPU_DEVICE_PLUGIN_HOST_IP",
+    )
+    if host_ip:
+        host_ip = host_ip.strip()
+        if host_ip:
+            if ":" in host_ip and not host_ip.startswith("["):
+                return f"[{host_ip}]:{_TPU_DEVICE_PLUGIN_DEFAULT_PORT}"
+            return f"{host_ip}:{_TPU_DEVICE_PLUGIN_DEFAULT_PORT}"
+    return None
+
+
+def _get_tpu_pod_label_filter() -> Dict[str, str]:
+    # Never fall back to socket.gethostname(): KubeRay overrides spec.hostname,
+    # so it differs from the Kubernetes pod label on indexed TPU pods.
+    pod_filter: Dict[str, str] = {}
+    for label_key, env_key in _TPU_POD_FILTER_ENV_VARS:
+        value = os.environ.get(env_key, "").strip()
+        if value:
+            pod_filter[label_key] = value
+    return pod_filter
+
+
+def _scope_matches_filter(
+    scope: Tuple[str, str, str], pod_filter: Dict[str, str]
+) -> bool:
+    return all(
+        scope[idx] == pod_filter[label_key]
+        for idx, label_key in enumerate(_TPU_SCOPE_LABELS)
+        if label_key in pod_filter
+    )
+
+
+def _merge_tpu_meta(
+    meta_map: Dict[int, Tuple[str, str, str]],
+    index: int,
+    accelerator_id: str,
+    tpu_type: str,
+    tpu_topology: str,
+) -> None:
+    prev = meta_map.get(index)
+    if prev is None:
+        meta_map[index] = (accelerator_id, tpu_type, tpu_topology)
+    else:
+        meta_map[index] = (
+            prev[0] or accelerator_id,
+            prev[1] or tpu_type,
+            prev[2] or tpu_topology,
+        )
+
+
+def _parse_tpu_metrics(
+    metrics_text: str,
+    pod_filter: Optional[Dict[str, str]] = None,
+) -> Tuple[
+    List[TpuUtilizationInfo],
+    List[TpuRuntimeUtilizationInfo],
+    Optional[Tuple[int, int]],
+]:
+    """Parse TPU device plugin Prometheus metrics into host and runtime lists.
+
+    Host metrics (tensorcore and memory bandwidth utilization) are keyed by
+    host PCI-BDF device index. Runtime metrics (duty cycle, memory used/total)
+    are keyed by libtpu runtime device_id, which may be permuted or slice-global.
+    Runtime metrics are attached to the host entry only when provably aligned
+    (1 host chip and 1 runtime device); otherwise they are returned separately.
+    """
+    active_filter = pod_filter or {}
+    host_node: Dict[int, Dict[str, float]] = defaultdict(dict)
+    host_meta_node: Dict[int, Tuple[str, str, str]] = {}
+    host_container: Dict[
+        Tuple[str, str, str], Dict[int, Dict[str, float]]
+    ] = defaultdict(lambda: defaultdict(dict))
+    host_meta_container: Dict[
+        Tuple[str, str, str], Dict[int, Tuple[str, str, str]]
+    ] = defaultdict(dict)
+
+    runtime_node: Dict[int, Dict[str, float]] = defaultdict(dict)
+    runtime_meta_node: Dict[int, Tuple[str, str, str]] = {}
+    runtime_container: Dict[
+        Tuple[str, str, str], Dict[int, Dict[str, float]]
+    ] = defaultdict(lambda: defaultdict(dict))
+    runtime_meta_container: Dict[
+        Tuple[str, str, str], Dict[int, Tuple[str, str, str]]
+    ] = defaultdict(dict)
+
+    for family in text_string_to_metric_families(metrics_text):
+        for sample in family.samples:
+            host_spec = _TPU_HOST_METRICS.get(sample.name)
+            runtime_spec = (
+                None if host_spec is not None else _TPU_RUNTIME_METRICS.get(sample.name)
+            )
+            if host_spec is None and runtime_spec is None:
+                continue
+
+            labels = getattr(sample, "labels", None)
+            if not isinstance(labels, dict):
+                continue
+            accelerator_id = labels.get("accelerator_id")
+            if not isinstance(accelerator_id, str) or "-" not in accelerator_id:
+                continue
+            prefix, index_str = accelerator_id.rsplit("-", 1)
+            if not prefix or prefix.endswith("-"):
+                continue
+            try:
+                index = int(index_str)
+            except ValueError:
+                continue
+            if index < 0:
+                continue
+
+            try:
+                value = float(sample.value)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value) or value < 0:
+                continue
+
+            tpu_type = str(labels.get("model") or "")
+            tpu_topology = str(labels.get("tpu_topology") or "")
+
+            if host_spec is not None:
+                field, is_node = host_spec
+                if is_node:
+                    host_node[index][field] = value
+                    _merge_tpu_meta(
+                        host_meta_node, index, accelerator_id, tpu_type, tpu_topology
+                    )
+                else:
+                    scope = (
+                        str(labels.get("namespace") or ""),
+                        str(labels.get("pod") or ""),
+                        str(labels.get("container") or ""),
+                    )
+                    if active_filter and not _scope_matches_filter(
+                        scope, active_filter
+                    ):
+                        continue
+                    host_container[scope][index][field] = value
+                    _merge_tpu_meta(
+                        host_meta_container[scope],
+                        index,
+                        accelerator_id,
+                        tpu_type,
+                        tpu_topology,
+                    )
+            else:
+                field, is_node = runtime_spec
+                if is_node:
+                    runtime_node[index][field] = value
+                    _merge_tpu_meta(
+                        runtime_meta_node, index, accelerator_id, tpu_type, tpu_topology
+                    )
+                else:
+                    scope = (
+                        str(labels.get("namespace") or ""),
+                        str(labels.get("pod") or ""),
+                        str(labels.get("container") or ""),
+                    )
+                    runtime_container[scope][index][field] = value
+                    _merge_tpu_meta(
+                        runtime_meta_container[scope],
+                        index,
+                        accelerator_id,
+                        tpu_type,
+                        tpu_topology,
+                    )
+
+    sorted_host_scopes = sorted(host_container)
+    host_indices = set(host_node)
+    for scope in sorted_host_scopes:
+        host_indices.update(host_container[scope])
+
+    def _get_host_field(chip_index: int, field_name: str) -> float:
+        node_fields = host_node.get(chip_index)
+        if node_fields is not None and field_name in node_fields:
+            return node_fields[field_name]
+        for scope in sorted_host_scopes:
+            scope_fields = host_container[scope].get(chip_index)
+            if scope_fields is not None and field_name in scope_fields:
+                return scope_fields[field_name]
+        return 0.0
+
+    host_tpus: List[TpuUtilizationInfo] = []
+    for index in sorted(host_indices):
+        meta = host_meta_node.get(index)
+        if meta is None:
+            for scope in sorted_host_scopes:
+                meta = host_meta_container[scope].get(index)
+                if meta is not None:
+                    break
+        name, tpu_type, tpu_topology = meta or ("", "", "")
+        host_tpus.append(
+            TpuUtilizationInfo(
+                index=index,
+                name=name,
+                tpu_type=tpu_type,
+                tpu_topology=tpu_topology,
+                tensorcore_utilization=_get_host_field(index, "tensorcore_utilization"),
+                hbm_utilization=_get_host_field(index, "hbm_utilization"),
+                duty_cycle=0.0,
+                memory_used=0,
+                memory_total=0,
+            )
+        )
+
+    if active_filter:
+        matching_scopes = [
+            scope
+            for scope in sorted(runtime_container)
+            if _scope_matches_filter(scope, active_filter)
+        ]
+        if matching_scopes:
+            selected_scope = matching_scopes[0]
+            selected_runtime = runtime_container[selected_scope]
+            selected_runtime_meta = runtime_meta_container[selected_scope]
+        else:
+            selected_runtime = {}
+            selected_runtime_meta = {}
+    elif len(runtime_container) == 1:
+        selected_scope = next(iter(runtime_container))
+        selected_runtime = runtime_container[selected_scope]
+        selected_runtime_meta = runtime_meta_container[selected_scope]
+    else:
+        selected_runtime = runtime_node
+        selected_runtime_meta = runtime_meta_node
+
+    runtime_map: Dict[int, TpuRuntimeUtilizationInfo] = {}
+    for index, fields in selected_runtime.items():
+        duty_cycle = fields.get("duty_cycle")
+        memory_used = int(round(fields.get("memory_used", 0.0)))
+        memory_total = int(round(fields.get("memory_total", 0.0)))
+        if memory_total <= 0 and duty_cycle is None:
+            continue
+        name, tpu_type, tpu_topology = selected_runtime_meta.get(index, ("", "", ""))
+        runtime_map[index] = TpuRuntimeUtilizationInfo(
+            index=index,
+            name=name,
+            tpu_type=tpu_type,
+            tpu_topology=tpu_topology,
+            duty_cycle=duty_cycle,
+            memory_used=memory_used,
+            memory_total=memory_total,
+        )
+
+    if len(host_tpus) > 0 and len(runtime_map) > len(host_tpus):
+        return host_tpus, [], (len(host_tpus), len(runtime_map))
+
+    if len(host_tpus) == 1 and len(runtime_map) == 1:
+        runtime_info = next(iter(runtime_map.values()))
+        host_tpus[0]["memory_used"] = runtime_info["memory_used"]
+        host_tpus[0]["memory_total"] = runtime_info["memory_total"]
+        host_tpus[0]["duty_cycle"] = (
+            runtime_info["duty_cycle"]
+            if runtime_info["duty_cycle"] is not None
+            else 0.0
+        )
+        return host_tpus, [], None
+
+    tpu_runtime = [runtime_map[index] for index in sorted(runtime_map)]
+    return host_tpus, tpu_runtime, None
 
 
 def recursive_asdict(o):
@@ -685,6 +998,10 @@ class ReporterAgent(
             enable_metric_report=dashboard_agent.enable_gpu_metrics
         )
         self._npu_metric_provider = NpuMetricProvider()
+        self._tpu_fetch_backoff_index = 0
+        self._tpu_fetch_next_retry_time = 0.0
+        self._tpu_fetch_failing = False
+        self._tpu_last_leak_warning_counts: Optional[Tuple[int, int]] = None
 
         if raylet_client:
             self._raylet_client = raylet_client
@@ -927,147 +1244,75 @@ class ReporterAgent(
         """Get Ascend NPU usage information using DCMI."""
         return self._npu_metric_provider.get_npu_usage()
 
-    @staticmethod
-    def _get_tpu_usage() -> List[TpuUtilizationInfo]:
-
-        global enable_tpu_usage_check
+    def _get_tpu_usage(
+        self,
+    ) -> Tuple[List[TpuUtilizationInfo], List[TpuRuntimeUtilizationInfo]]:
         if not enable_tpu_usage_check:
-            return []
+            return [], []
 
-        if not TPU_DEVICE_PLUGIN_ADDR:
-            enable_tpu_usage_check = False
-            return []
+        addr = _get_tpu_device_plugin_addr()
+        if not addr:
+            return [], []
 
-        endpoint = f"http://{TPU_DEVICE_PLUGIN_ADDR}/metrics"
+        now = time.monotonic()
+        if now < self._tpu_fetch_next_retry_time:
+            return [], []
+
+        endpoint = f"http://{addr}/metrics"
         try:
-            metrics = requests.get(endpoint).content
-            metrics = metrics.decode("utf-8")
+            response = requests.get(endpoint, timeout=_TPU_METRICS_TIMEOUT_SECONDS)
+            response.raise_for_status()
+            metrics = response.content.decode("utf-8")
         except Exception as e:
-            logger.debug(
-                f"Failed to retrieve TPU information from device plugin: {endpoint} {e}"
-            )
-            enable_tpu_usage_check = False
-            return []
-
-        tpu_utilizations = []
-        # TPU metrics have a quirk where tensor core and memory bandwidth
-        # metrics are host metrics and indexed by chip 0 to N-1, while the
-        # other metrics are runtime metrics and are indexed globally in the
-        # slice.
-        # To make these useful in the dashboard, we want to re-canonicalize the
-        # global indices onto the local host indices.
-        # We partition the metrics into two groups to perform this re-indexing.
-        tpu_utilizations_host = []
-        tpu_utilizations_other = []
-
-        # See https://cloud.google.com/monitoring/api/metrics_gcp#gcp-tpu for
-        # schema.
-        # Sample should look like:
-        # Name: tensorcore_utilization_node Labels: {'accelerator_id': '4804690994094478883-0', 'make': 'cloud-tpu', 'model': 'tpu-v6e-slice', 'tpu_topology': '2x4'} Value: 0.0
-        try:
-            for family in text_string_to_metric_families(metrics):
-                for sample in family.samples:
-                    # Skip irrelevant metrics
-                    if not hasattr(sample, "labels"):
-                        continue
-                    if "accelerator_id" not in sample.labels:
-                        continue
-                    labels = sample.labels
-                    accelerator_id = labels["accelerator_id"]
-                    index = int(accelerator_id.split("-")[1])
-
-                    info = TpuUtilizationInfo(
-                        index=index,
-                        name=accelerator_id,
-                        tpu_type=labels["model"],
-                        tpu_topology=labels["tpu_topology"],
-                        tensorcore_utilization=0.0,
-                        hbm_utilization=0.0,
-                        duty_cycle=0.0,
-                        memory_used=0,
-                        memory_total=0,
-                    )
-
-                    known = True
-                    is_host_metric = False
-                    match sample.name:
-                        case "memory_bandwidth_utilization":
-                            info["hbm_utilization"] = sample.value
-                            is_host_metric = True
-                        case "tensorcore_utilization":
-                            info["tensorcore_utilization"] = sample.value
-                            is_host_metric = True
-                        case "duty_cycle":
-                            info["duty_cycle"] = sample.value
-                        case "memory_used":
-                            info["memory_used"] = sample.value
-                        case "memory_total":
-                            info["memory_total"] = sample.value
-                        case _:
-                            known = False
-
-                    if known:
-                        if is_host_metric:
-                            tpu_utilizations_host.append(info)
-                        else:
-                            tpu_utilizations_other.append(info)
-        except Exception as e:
-            logger.debug(f"Failed to parse metrics from device plugin: {metrics} {e}")
-            return []
-
-        desired_indices = sorted({i["index"] for i in tpu_utilizations_host})
-        rewrite_indices = sorted({i["index"] for i in tpu_utilizations_other})
-
-        # Some TPU types do not have runtime metrics reported from the device
-        # plugin and the rewrite_indices list will be empty.
-        if len(rewrite_indices) > 0:
-            if len(rewrite_indices) != len(desired_indices):
+            backoff_s = _TPU_METRICS_BACKOFF_SECONDS[
+                min(
+                    self._tpu_fetch_backoff_index,
+                    len(_TPU_METRICS_BACKOFF_SECONDS) - 1,
+                )
+            ]
+            if not self._tpu_fetch_failing or self._tpu_fetch_backoff_index < len(
+                _TPU_METRICS_BACKOFF_SECONDS
+            ):
                 logger.warning(
-                    f"Failed to parse metrics from device plugin: two sets of metrics for different chip counts, {len(desired_indices)} vs {len(rewrite_indices)}"
+                    f"Failed to retrieve TPU information from device plugin "
+                    f"{endpoint}: {e}. Retrying in {backoff_s:.0f}s."
                 )
-                return []
-
-            index_map = dict(zip(rewrite_indices, desired_indices))
-            for info in tpu_utilizations_other:
-                info["index"] = index_map[info["index"]]
-
-        tpu_utilizations = tpu_utilizations_host + tpu_utilizations_other
-
-        # Each collected sample records only one metric (e.g. duty cycle) during
-        # the metric interval for one TPU. So here we need to aggregate the
-        # sample records together. The aggregated list should be indexed by the
-        # TPU accelerator index.
-        merged_tpu_utilizations = {}
-
-        for info in tpu_utilizations:
-            index = int(info.get("index"))
-            if index in merged_tpu_utilizations:
-                merged_info = merged_tpu_utilizations[index]
-                merged_info["tensorcore_utilization"] += info.get(
-                    "tensorcore_utilization"
-                )
-                merged_info["hbm_utilization"] += info.get("hbm_utilization")
-                merged_info["duty_cycle"] += info.get("duty_cycle")
-                merged_info["memory_used"] += info.get("memory_used")
-                merged_info["memory_total"] += info.get("memory_total")
             else:
-                merged_info = TpuUtilizationInfo(
-                    index=info.get("index"),
-                    name=info.get("name"),
-                    tpu_type=info.get("tpu_type"),
-                    tpu_topology=info.get("tpu_topology"),
-                    tensorcore_utilization=info.get("tensorcore_utilization"),
-                    hbm_utilization=info.get("hbm_utilization"),
-                    duty_cycle=info.get("duty_cycle"),
-                    memory_used=info.get("memory_used"),
-                    memory_total=info.get("memory_total"),
+                logger.debug(
+                    f"Failed to retrieve TPU information from device plugin "
+                    f"{endpoint}: {e}"
                 )
-                merged_tpu_utilizations[index] = merged_info
+            self._tpu_fetch_failing = True
+            self._tpu_fetch_next_retry_time = now + backoff_s
+            if self._tpu_fetch_backoff_index < len(_TPU_METRICS_BACKOFF_SECONDS):
+                self._tpu_fetch_backoff_index += 1
+            return [], []
 
-        sorted_tpu_utilizations = [
-            value for _, value in sorted(merged_tpu_utilizations.items())
-        ]
-        return sorted_tpu_utilizations
+        if self._tpu_fetch_failing:
+            logger.info(f"Recovered TPU metrics collection from {endpoint}.")
+            self._tpu_fetch_failing = False
+            self._tpu_fetch_backoff_index = 0
+            self._tpu_fetch_next_retry_time = 0.0
+
+        try:
+            host_tpus, tpu_runtime, leak_counts = _parse_tpu_metrics(
+                metrics, pod_filter=_get_tpu_pod_label_filter()
+            )
+        except Exception as e:
+            logger.debug(f"Failed to parse metrics from device plugin: {e}")
+            return [], []
+
+        if leak_counts is not None:
+            if leak_counts != self._tpu_last_leak_warning_counts:
+                logger.warning(
+                    f"Discarding TPU runtime metrics due to likely stale series: "
+                    f"{leak_counts[0]} host devices vs {leak_counts[1]} runtime devices."
+                )
+                self._tpu_last_leak_warning_counts = leak_counts
+        else:
+            self._tpu_last_leak_warning_counts = None
+
+        return host_tpus, tpu_runtime
 
     @staticmethod
     def _get_boot_time():
@@ -1395,6 +1640,7 @@ class ReporterAgent(
 
         gpus = self._get_gpu_usage()
         npus = self._get_npu_usage()
+        tpus, tpu_runtime = self._get_tpu_usage()
         raylet = self._get_raylet()
         stats = {
             "now": now,
@@ -1418,7 +1664,8 @@ class ReporterAgent(
             "disk_io_speed": disk_speed_stats,
             "gpus": gpus,
             "npus": npus,
-            "tpus": self._get_tpu_usage(),
+            "tpus": tpus,
+            "tpu_runtime": tpu_runtime,
             "network": network_stats,
             "network_speed": network_speed_stats,
             # Deprecated field, should be removed with frontend.
@@ -2070,60 +2317,67 @@ class ReporterAgent(
             records_reported.extend(npu_records_to_add)
 
         # -- TPU per node --
-        tpus = stats["tpus"]
-
-        for tpu in tpus:
-            tpu_index = tpu.get("index")
-            tpu_name = tpu.get("name")
-            tpu_type = tpu.get("tpu_type")
-            tpu_topology = tpu.get("tpu_topology")
-            tensorcore_utilization = tpu.get("tensorcore_utilization")
-            hbm_utilization = tpu.get("hbm_utilization")
-            duty_cycle = tpu.get("duty_cycle")
-            memory_used = tpu.get("memory_used")
-            memory_total = tpu.get("memory_total")
-
+        for tpu in stats.get("tpus", []):
             tpu_tags = {
                 **node_tags,
-                "TpuIndex": str(tpu_index),
-                "TpuDeviceName": tpu_name,
-                "TpuType": tpu_type,
-                "TpuTopology": tpu_topology,
+                "TpuIndex": str(tpu.get("index")),
+                "TpuDeviceName": tpu.get("name", ""),
+                "TpuType": tpu.get("tpu_type", ""),
+                "TpuTopology": tpu.get("tpu_topology", ""),
             }
-            tensorcore_utilization_record = Record(
-                gauge=METRICS_GAUGES["tpu_tensorcore_utilization"],
-                value=tensorcore_utilization,
-                tags=tpu_tags,
-            )
-            hbm_utilization_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_bandwidth_utilization"],
-                value=hbm_utilization,
-                tags=tpu_tags,
-            )
-            duty_cycle_record = Record(
-                gauge=METRICS_GAUGES["tpu_duty_cycle"],
-                value=duty_cycle,
-                tags=tpu_tags,
-            )
-            memory_used_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_used"],
-                value=memory_used,
-                tags=tpu_tags,
-            )
-            memory_total_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_total"],
-                value=memory_total,
-                tags=tpu_tags,
-            )
-            records_reported.extend(
-                [
-                    tensorcore_utilization_record,
-                    hbm_utilization_record,
-                    duty_cycle_record,
-                    memory_used_record,
-                    memory_total_record,
-                ]
-            )
+            tensorcore_utilization = tpu.get("tensorcore_utilization")
+            if tensorcore_utilization is not None and math.isfinite(
+                tensorcore_utilization
+            ):
+                records_reported.append(
+                    Record(
+                        gauge=METRICS_GAUGES["tpu_tensorcore_utilization"],
+                        value=tensorcore_utilization,
+                        tags=tpu_tags,
+                    )
+                )
+            hbm_utilization = tpu.get("hbm_utilization")
+            if hbm_utilization is not None and math.isfinite(hbm_utilization):
+                records_reported.append(
+                    Record(
+                        gauge=METRICS_GAUGES["tpu_memory_bandwidth_utilization"],
+                        value=hbm_utilization,
+                        tags=tpu_tags,
+                    )
+                )
+            # Only emit runtime gauges when aligned runtime metrics are attached
+            # (memory_total > 0); avoid emitting fabricated zeros.
+            memory_total = tpu.get("memory_total")
+            if (
+                memory_total is not None
+                and math.isfinite(memory_total)
+                and memory_total > 0
+            ):
+                duty_cycle = tpu.get("duty_cycle")
+                if duty_cycle is not None and math.isfinite(duty_cycle):
+                    records_reported.append(
+                        Record(
+                            gauge=METRICS_GAUGES["tpu_duty_cycle"],
+                            value=duty_cycle,
+                            tags=tpu_tags,
+                        )
+                    )
+                memory_used = tpu.get("memory_used")
+                if memory_used is not None and math.isfinite(memory_used):
+                    records_reported.append(
+                        Record(
+                            gauge=METRICS_GAUGES["tpu_memory_used"],
+                            value=memory_used,
+                            tags=tpu_tags,
+                        )
+                    )
+                records_reported.append(
+                    Record(
+                        gauge=METRICS_GAUGES["tpu_memory_total"],
+                        value=memory_total,
+                        tags=tpu_tags,
+                    )
+                )
 
         # -- Disk per node --
         disk_io_stats = stats["disk_io"]
