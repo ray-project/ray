@@ -107,15 +107,15 @@ def decode_video(
         ``"frame_index"``, an int64 tensor of each frame's index in the video;
         and, if ``include_timestamps`` is set, ``"frame_timestamp"``, a
         ``(N, 2)`` float64 tensor. These match the columns of
-        :func:`~ray.data.read_videos`. With a time window, ``frame_index`` is
-        derived from timestamps, which is exact for constant frame rate video
-        and an estimate for variable frame rate video.
+        :func:`~ray.data.read_videos`.
 
     Raises:
         ValueError: If ``fps``, ``resize``, the time window or ``device`` is
             invalid, or ``source`` is empty.
         RuntimeError: If ``device="cuda"`` and no GPU is visible, torchcodec
-            can't decode on CUDA, or the GPU can't decode this video.
+            can't decode on CUDA, or the GPU can't decode this video. On any
+            device, if ``source`` is an MPEG-TS video (such as ``.ts``) with
+            B-frames, which torchcodec decodes to the wrong frames.
     """
     import torch
 
