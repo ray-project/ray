@@ -1822,7 +1822,15 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 raise _map_error(
                     err, SandboxError, f"Substrate fork of {env_id}"
                 ) from err
-            return [e.id for e in envs]
+            ids = [e.id for e in envs]
+            if len(ids) != count:
+                to_delete = list(dict.fromkeys([*ids, *copy_ids]))
+                self._delete_eventually(to_delete, atespace)
+                raise SandboxError(
+                    f"Substrate fork of {env_id} returned {len(ids)} copies, "
+                    f"expected {count}"
+                )
+            return ids
 
     def checkpoint_sandbox(
         self,
@@ -2118,6 +2126,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             entry = dict(base_config)
             if isinstance(entry.get("env"), dict):
                 entry["env"] = dict(entry["env"])
+            if isinstance(entry.get("worker_selector"), dict):
+                entry["worker_selector"] = dict(entry["worker_selector"])
             _meta[new_id] = entry
 
     def _copy(
@@ -2303,11 +2313,13 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         count: int,
         cpu: Optional[float] = None,
         memory: Optional[Union[str, int, float]] = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: Optional[float] = 30.0,
+        remote: Optional[bool] = None,
+        *,
         worker_selector: Optional[Dict[str, str]] = None,
         **kwargs,
     ) -> List[str]:
-        """Restore ``count`` independent copies of ``checkpoint_path`` using batched ForkEnvironment RPCs.
+        """Restore ``count`` copies of ``checkpoint_path`` via ForkEnvironment.
 
         Args:
             checkpoint_path: The ``CheckpointPath``, path, or handle that
@@ -2318,6 +2330,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             cpu: Not enforced: the template decides resources.
             memory: Not enforced.
             timeout_seconds: Shared wall-clock deadline across all batches.
+            remote: Ignored; checkpoints carry their own atespace.
             worker_selector: Optional label selector overriding the backend's
                 ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
                 environments. Passing ``{}`` clears ``RAY_SUBSTRATE_WORKER_SELECTOR``
@@ -2328,6 +2341,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
                 options ``create`` validates.
         """
+        del remote
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError(f"count must be a positive integer, got {count!r}")
         if kwargs.get("resume_in_place"):
