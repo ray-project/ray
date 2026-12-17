@@ -263,6 +263,24 @@ def test_runtime_exec_forwards_combine_output(
     assert result.output == (b"\xff" if combine_output else None)
 
 
+def test_write_preserves_tee_error_and_skips_retry_after_oom(tmp_path, monkeypatch):
+    backend = _fake_running_backend(tmp_path)
+    meta = backend._sandbox_metadata["sandbox"]
+    meta["config"] = SandboxConfig(image="fake:latest", memory="256Mi")
+    meta["cgroup"] = Mock()
+    meta[
+        "cgroup"
+    ].termination_reason.return_value = "Sandbox exceeded its enforced memory limit"
+    write = Mock(return_value=(128, b"tee failed: EOF"))
+    monkeypatch.setattr(backend, "_write_with", write)
+    with pytest.raises(SandboxError, match="memory limit .*this write") as failure:
+        backend.write_file("sandbox", "/tmp/big", b"payload")
+    assert "tee failed: EOF" in str(failure.value)
+    write.assert_called_once_with(
+        "sandbox", meta, ["tee", "--", "/tmp/big"], b"payload"
+    )
+
+
 @pytest.mark.parametrize(
     "append,tee_exit_code", [(False, 127), (False, 1), (False, None), (True, None)]
 )
