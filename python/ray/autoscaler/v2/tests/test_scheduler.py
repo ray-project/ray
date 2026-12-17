@@ -2520,6 +2520,28 @@ def test_node_schedule_label_selector_score(source):
     assert len(score_3) == 4 and constrained_3 is False
 
 
+@pytest.mark.parametrize("source", list(ResourceRequestSource))
+def test_score_counts_resource_type_after_repeated_requests(source, monkeypatch):
+    monkeypatch.setattr(
+        "ray.autoscaler.v2.scheduler.AUTOSCALER_CONSERVE_GPU_NODES", True
+    )
+    node = SchedulingNode(
+        "worker",
+        {"CPU": 32.0, "GPU": 1.0},
+        {"CPU": 32.0, "GPU": 1.0},
+        {},
+        SchedulingNodeStatus.SCHEDULABLE,
+    )
+    cpu = ResourceRequestUtil.make({"CPU": 1, "GPU": 0})
+    cpu_gpu = ResourceRequestUtil.make({"CPU": 1, "GPU": 1})
+    remaining, score, _ = node.try_schedule([cpu] * 20, source)
+    assert remaining == []
+    assert score[:2] == (False, 1)
+    remaining, score, _ = node.try_schedule([cpu_gpu], source)
+    assert remaining == []
+    assert score[:2] == (True, 2)
+
+
 def test_get_nodes_packing_heuristic():
     node_type_configs = {
         "m4.large": NodeTypeConfig(
