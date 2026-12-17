@@ -2,48 +2,106 @@ import logging
 import time
 import uuid
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ray._common.observability.config import is_python_ray_event_enabled
+from ray.core.generated.events_base_event_pb2 import RayEvent
 from ray.core.generated.events_health_event_pb2 import (
-    HealthCheckerDisabled,
+    HealthArtifact,
+    HealthCheckerStarted,
+    HealthCheckerStopped,
     HealthDecision,
+    HealthDetails,
     HealthEvent,
     HealthFinding,
-    NcclHangFinding,
+    HealthSource,
+    HealthSubject,
 )
 
 logger = logging.getLogger(__name__)
 
 HEALTH_EVENT_TYPE = "HEALTH_EVENT"
 
-# The library these events are emitted for.
-HEALTH_EVENT_LIBRARY = "train"
+# HealthSource.library for events from Ray Train.
+TRAIN_LIBRARY = "train"
+
+# HealthSource.labels keys that identify the Ray Train workload.
+RUN_ID_LABEL = "ray.train.run_id"
+ATTEMPT_ID_LABEL = "ray.train.attempt_id"
 
 # The checker_name the HealthManager's own decisions are emitted under.
 HEALTH_MANAGER_CHECKER_NAME = "health_manager"
 
-# Text artifacts are capped so one event can't flood the export pipeline.
-MAX_ARTIFACT_TEXT_BYTES = 32 * 1024
+# The HealthDecision.action values Ray Train emits.
+DECISION_ACTIONS = ("DIAGNOSE", "REATTEMPT", "EVICT")
 
-FindingDetails = Union[NcclHangFinding, Dict[str, Any]]
+
+def make_subject(
+    kind: str, id: str, state: str = "", since: Optional[float] = None
+) -> HealthSubject:
+    """Builds a HealthSubject.
+
+    Args:
+        kind: What the subject is, e.g. "node" or "nccl_communicator".
+        id: The subject's ID, e.g. a hex node ID or a communicator hash.
+        state: The subject's checker-defined state, e.g. "CONFIRMED".
+        since: When the subject entered `state`, in seconds since the epoch.
+
+    Returns:
+        The HealthSubject.
+    """
+    subject = HealthSubject(kind=kind, id=id, state=state)
+    if since is not None:
+        subject.since.FromNanoseconds(int(since * 1e9))
+    return subject
+
+
+def _severity_override(event: HealthEvent) -> Optional[int]:
+    """The RayEvent severity for events whose default severity doesn't fit
+    Ray Train, or None to keep the default.
+
+    DIAGNOSE only gathers evidence, so it's INFO; every other action changes
+    the run and keeps the default WARNING.
+    """
+    if event.WhichOneof("body") == "decision" and event.decision.action == "DIAGNOSE":
+        return RayEvent.Severity.INFO
+    return None
+
+
+def _make_details(
+    schema: Optional[str], data: Optional[Mapping[str, Any]]
+) -> Optional[HealthDetails]:
+    """Builds HealthDetails, or None if neither argument is given."""
+    if schema is None and data is None:
+        return None
+    if not schema or data is None:
+        raise ValueError("A details schema and its data must be given together.")
+    details = HealthDetails(schema=schema)
+    details.data.update(data)
+    return details
 
 
 class HealthEventExporter:
-    """Exports the health plane's findings and decisions as HEALTH_EVENT Ray events.
+    """Exports Ray Train's health findings and decisions as HEALTH_EVENT Ray events.
 
     The exporter owns the bookkeeping that the HealthEvent contract in
     `events_health_event.proto` requires, so individual checkers can't break it:
 
-    - `sequence` is strictly increasing per checker.
+    - Each checker gets its own instance ID, and `sequence` is strictly
+      increasing per instance.
     - A finding is OPEN until it ends RESOLVED or STOPPED. Its finding_id
       emits nothing after that; if the issue recurs, it's reported as a new
       finding with a new finding_id.
     - Each event's RayEvent timestamp is when its observation was made.
     - Every finding event is a full snapshot, with artifacts only on the event
       that produced them.
-    - A checker emits nothing after it is disabled. Its open findings are
-      STOPPED first, so consumers see every finding close.
+    - Every event is labeled with the run and current attempt. All of a
+      finding's events share one attempt: starting a new attempt STOPs the
+      open findings.
+    - A checker emits nothing after it stops. Its open findings are STOPPED
+      first, so consumers see every finding close. `shutdown` stops every
+      started checker, so each checker_started is followed by a
+      checker_stopped.
 
     Events are only exported when `RAY_enable_ray_event` is on and
     `HEALTH_EVENT` is listed in `RAY_ENABLE_PYTHON_RAY_EVENT_TYPES`; the
@@ -52,12 +110,38 @@ class HealthEventExporter:
     it from the controller's event loop.
     """
 
-    def __init__(self):
+    def __init__(self, run_id: str, job_id: str = ""):
+        """Initialize the exporter.
+
+        Args:
+            run_id: The Ray Train run the events belong to.
+            job_id: The hex ID of the Ray job the run belongs to.
+        """
         self._enabled = is_python_ray_event_enabled(HEALTH_EVENT_TYPE)
+        self._job_id = bytes.fromhex(job_id)
+        self._labels: Dict[str, str] = {RUN_ID_LABEL: run_id}
+        # checker_name -> the checker's instance ID.
+        self._instance_ids: Dict[str, str] = {}
         self._sequences: Dict[str, int] = defaultdict(int)
         # finding_id -> (checker_name, the finding's latest snapshot).
         self._open_findings: Dict[str, Tuple[str, HealthFinding]] = {}
-        self._disabled_checkers: Set[str] = set()
+        # Checkers that emitted checker_started and haven't stopped.
+        self._started_checkers: Set[str] = set()
+        self._stopped_checkers: Set[str] = set()
+
+    def start_attempt(
+        self, attempt_id: str, observed_at: Optional[float] = None
+    ) -> None:
+        """Sets the attempt that later events belong to.
+
+        The previous attempt's open findings are STOPPED first.
+
+        Args:
+            attempt_id: The new run attempt.
+            observed_at: When the previous attempt ended. Defaults to now.
+        """
+        self.stop_all_open_findings(observed_at=observed_at)
+        self._labels[ATTEMPT_ID_LABEL] = attempt_id
 
     def open_finding_ids(self, checker_name: Optional[str] = None) -> List[str]:
         """The IDs of findings that haven't been resolved or stopped."""
@@ -67,45 +151,82 @@ class HealthEventExporter:
             if checker_name is None or checker == checker_name
         ]
 
+    def emit_checker_started(
+        self,
+        checker_name: str,
+        *,
+        config_schema: Optional[str] = None,
+        config: Optional[Mapping[str, Any]] = None,
+        observed_at: Optional[float] = None,
+    ) -> None:
+        """Reports that a checker began watching.
+
+        Args:
+            checker_name: The checker.
+            config_schema: The schema of `config`, e.g.
+                "ray.train.nccl_hang_config/v1". Required with `config`.
+            config: The checker's effective configuration, e.g. its
+                thresholds. Must be JSON-serializable.
+            observed_at: When the checker started, in seconds since the epoch.
+                Defaults to now.
+        """
+        started = HealthCheckerStarted()
+        config_details = _make_details(config_schema, config)
+        if config_details is not None:
+            started.config.CopyFrom(config_details)
+        if checker_name in self._stopped_checkers:
+            return
+        self._started_checkers.add(checker_name)
+        self._emit(checker_name, observed_at, checker_started=started)
+
     def emit_new_finding(
         self,
         checker_name: str,
         *,
+        kind: str,
         summary: str,
         started_at: float,
-        details: Optional[FindingDetails] = None,
-        artifacts: Sequence[HealthFinding.HealthArtifact] = (),
+        subjects: Sequence[HealthSubject] = (),
+        artifacts: Sequence[HealthArtifact] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> Optional[str]:
         """Reports a new finding, including a recurrence of a closed one.
 
         Args:
-            checker_name: The checker reporting the finding.
+            checker_name: The checker that found the issue.
+            kind: The kind of issue, e.g. "nccl_hang". Constant across the
+                finding's events.
             summary: Short human-readable summary.
             started_at: When the underlying issue began, in seconds since the
                 epoch.
-            details: An NcclHangFinding, or a JSON-serializable dict for a user
-                checker.
-            artifacts: Evidence for the finding. Text is capped at 32 KB.
+            subjects: What is affected, e.g. from `make_subject`.
+            artifacts: Evidence for the finding.
+            details_schema: The schema of `details`, e.g.
+                "ray.train.nccl_hang/v1". Required with `details`.
+            details: Checker-specific details. Must be JSON-serializable.
             observed_at: When the observation was made, in seconds since the
                 epoch. Defaults to now.
 
         Returns:
-            The generated finding ID, or None if the checker is disabled.
+            The generated finding ID, or None if the checker has stopped.
         """
-        if checker_name in self._disabled_checkers:
+        if checker_name in self._stopped_checkers:
             logger.warning(
-                f"Dropping finding from disabled health checker '{checker_name}'."
+                f"Dropping finding from stopped health checker '{checker_name}'."
             )
             return None
-        finding = HealthFinding(finding_id=uuid.uuid4().hex, summary=summary)
+        finding = HealthFinding(finding_id=uuid.uuid4().hex, kind=kind, summary=summary)
         finding.started_at.FromNanoseconds(int(started_at * 1e9))
         self._report(
             checker_name,
             finding,
             HealthFinding.State.OPEN,
-            details=details,
+            subjects=subjects,
             artifacts=artifacts,
+            details_schema=details_schema,
+            details=details,
             observed_at=observed_at,
         )
         return finding.finding_id
@@ -115,8 +236,10 @@ class HealthEventExporter:
         finding_id: str,
         *,
         summary: Optional[str] = None,
-        details: Optional[FindingDetails] = None,
-        artifacts: Sequence[HealthFinding.HealthArtifact] = (),
+        subjects: Optional[Sequence[HealthSubject]] = None,
+        artifacts: Sequence[HealthArtifact] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> None:
         """Reports a change to an open finding.
@@ -124,8 +247,10 @@ class HealthEventExporter:
         Args:
             finding_id: The open finding.
             summary: Replaces the latest summary if given.
-            details: Replaces the latest details if given.
+            subjects: Replaces the latest subjects if given.
             artifacts: Evidence produced since the last event.
+            details_schema: The schema of `details`. Required with `details`.
+            details: Replaces the latest details if given.
             observed_at: When the observation was made, in seconds since the
                 epoch. Defaults to now.
         """
@@ -133,8 +258,10 @@ class HealthEventExporter:
             finding_id,
             HealthFinding.State.OPEN,
             summary=summary,
-            details=details,
+            subjects=subjects,
             artifacts=artifacts,
+            details_schema=details_schema,
+            details=details,
             observed_at=observed_at,
         )
 
@@ -143,8 +270,10 @@ class HealthEventExporter:
         finding_id: str,
         *,
         summary: Optional[str] = None,
-        details: Optional[FindingDetails] = None,
-        artifacts: Sequence[HealthFinding.HealthArtifact] = (),
+        subjects: Optional[Sequence[HealthSubject]] = None,
+        artifacts: Sequence[HealthArtifact] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> None:
         """Reports that an open finding's issue cleared on its own.
@@ -152,9 +281,11 @@ class HealthEventExporter:
         Args:
             finding_id: The open finding.
             summary: Replaces the latest summary if given.
-            details: Replaces the latest details if given, e.g. an
-                NcclHangFinding with no communicators once all recover.
+            subjects: Replaces the latest subjects if given, e.g. an empty
+                list once all of them recover.
             artifacts: Evidence produced since the last event.
+            details_schema: The schema of `details`. Required with `details`.
+            details: Replaces the latest details if given.
             observed_at: When the observation was made, in seconds since the
                 epoch. Defaults to now.
         """
@@ -162,8 +293,10 @@ class HealthEventExporter:
             finding_id,
             HealthFinding.State.RESOLVED,
             summary=summary,
-            details=details,
+            subjects=subjects,
             artifacts=artifacts,
+            details_schema=details_schema,
+            details=details,
             observed_at=observed_at,
         )
 
@@ -172,18 +305,22 @@ class HealthEventExporter:
         finding_id: str,
         *,
         summary: Optional[str] = None,
-        details: Optional[FindingDetails] = None,
-        artifacts: Sequence[HealthFinding.HealthArtifact] = (),
+        subjects: Optional[Sequence[HealthSubject]] = None,
+        artifacts: Sequence[HealthArtifact] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> None:
         """Reports that an open finding ended through an exception or stoppage,
-        e.g. the attempt ended while the issue was ongoing.
+        e.g. the attempt ended while it was ongoing.
 
         Args:
             finding_id: The open finding.
             summary: Replaces the latest summary if given.
-            details: Replaces the latest details if given.
+            subjects: Replaces the latest subjects if given.
             artifacts: Evidence produced since the last event.
+            details_schema: The schema of `details`. Required with `details`.
+            details: Replaces the latest details if given.
             observed_at: When the observation was made, in seconds since the
                 epoch. Defaults to now.
         """
@@ -191,8 +328,10 @@ class HealthEventExporter:
             finding_id,
             HealthFinding.State.STOPPED,
             summary=summary,
-            details=details,
+            subjects=subjects,
             artifacts=artifacts,
+            details_schema=details_schema,
+            details=details,
             observed_at=observed_at,
         )
 
@@ -210,32 +349,34 @@ class HealthEventExporter:
         for finding_id in self.open_finding_ids(checker_name):
             self.emit_stopped_finding(finding_id, observed_at=observed_at)
 
-    def emit_checker_disabled(
+    def emit_checker_stopped(
         self,
         checker_name: str,
         reason: int,
         detail: str = "",
         observed_at: Optional[float] = None,
     ) -> None:
-        """Reports that a checker gave up for good.
+        """Reports that a checker stopped watching for good.
 
         Its open findings are STOPPED first, and later events from it are
         dropped.
 
         Args:
-            checker_name: The checker that gave up.
-            reason: A HealthCheckerDisabled.Reason value.
+            checker_name: The checker that stopped.
+            reason: A HealthCheckerStopped.Reason value, e.g. SHUTDOWN or
+                DEPENDENCY_UNAVAILABLE.
             detail: Human-readable detail, e.g. the exception message.
-            observed_at: When the checker gave up. Defaults to now.
+            observed_at: When the checker stopped. Defaults to now.
         """
-        if checker_name in self._disabled_checkers:
+        if checker_name in self._stopped_checkers:
             return
         self.stop_all_open_findings(checker_name, observed_at)
-        self._disabled_checkers.add(checker_name)
+        self._started_checkers.discard(checker_name)
+        self._stopped_checkers.add(checker_name)
         self._emit(
             checker_name,
             observed_at,
-            checker_disabled=HealthCheckerDisabled(reason=reason, detail=detail),
+            checker_stopped=HealthCheckerStopped(reason=reason, detail=detail),
         )
 
     def emit_decision(
@@ -243,24 +384,25 @@ class HealthEventExporter:
         action: str,
         *,
         reason: str = "",
-        evaluators: Sequence[str] = (),
         finding_ids: Sequence[str] = (),
-        target_node_ids: Sequence[str] = (),
-        target_ranks: Sequence[int] = (),
-        on_demand_probes: Sequence[str] = (),
+        targets: Sequence[HealthSubject] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> Optional[str]:
         """Reports the action the HealthManager is taking.
 
         Args:
-            action: The `Action` enum's name, e.g. "EVICT". "NOOP" is ignored.
+            action: The `Action` enum's name, one of `DECISION_ACTIONS`.
+                "NOOP" is ignored.
             reason: Each contributing evaluator's reason, joined.
-            evaluators: The evaluators whose decisions were merged.
             finding_ids: The findings the decision acts on.
-            target_node_ids: Hex node IDs, for EVICT and DIAGNOSE.
-            target_ranks: World ranks, for DIAGNOSE.
-            on_demand_probes: Names of the on-demand probes to run, for
-                DIAGNOSE.
+            targets: What the action targets, e.g. "node" subjects for EVICT
+                and DIAGNOSE, and "worker_rank" subjects for DIAGNOSE.
+            details_schema: The schema of `details`, e.g.
+                "ray.train.health_decision/v1". Required with `details`.
+            details: Decision details, e.g. the merged evaluators and the
+                on-demand probes to run. Must be JSON-serializable.
             observed_at: When the decision was made. Defaults to now.
 
         Returns:
@@ -268,21 +410,38 @@ class HealthEventExporter:
         """
         if action == "NOOP":
             return None
+        if action not in DECISION_ACTIONS:
+            raise ValueError(
+                f"Unknown health decision action '{action}'; expected one of "
+                f"{DECISION_ACTIONS}."
+            )
         decision = HealthDecision(
             decision_id=uuid.uuid4().hex,
-            action=HealthDecision.Action.Value(action),
+            action=action,
             reason=reason,
-            evaluators=evaluators,
             finding_ids=finding_ids,
-            target_node_ids=[bytes.fromhex(n) for n in target_node_ids],
-            target_ranks=target_ranks,
-            on_demand_probes=on_demand_probes,
+            targets=targets,
         )
+        decision_details = _make_details(details_schema, details)
+        if decision_details is not None:
+            decision.details.CopyFrom(decision_details)
         self._emit(HEALTH_MANAGER_CHECKER_NAME, observed_at, decision=decision)
         return decision.decision_id
 
-    def shutdown(self) -> None:
-        """Flushes buffered events. Call when the controller shuts down."""
+    def shutdown(self, observed_at: Optional[float] = None) -> None:
+        """Stops every started checker and open finding, then flushes buffered
+        events. Call when the controller shuts down.
+
+        Args:
+            observed_at: When the shutdown happened. Defaults to now.
+        """
+        for checker_name in sorted(self._started_checkers):
+            self.emit_checker_stopped(
+                checker_name,
+                HealthCheckerStopped.Reason.SHUTDOWN,
+                observed_at=observed_at,
+            )
+        self.stop_all_open_findings(observed_at=observed_at)
         if not self._enabled:
             return
         from ray._raylet import EventRecorder
@@ -304,8 +463,10 @@ class HealthEventExporter:
         latest: HealthFinding,
         state: int,
         summary: Optional[str] = None,
-        details: Optional[FindingDetails] = None,
-        artifacts: Sequence[HealthFinding.HealthArtifact] = (),
+        subjects: Optional[Sequence[HealthSubject]] = None,
+        artifacts: Sequence[HealthArtifact] = (),
+        details_schema: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
         observed_at: Optional[float] = None,
     ) -> None:
         """Emits the finding's next snapshot: `latest` with the given fields
@@ -315,20 +476,14 @@ class HealthEventExporter:
         finding.state = state
         if summary is not None:
             finding.summary = summary
-        if isinstance(details, NcclHangFinding):
-            finding.nccl_hang.CopyFrom(details)
-        elif details is not None:
-            finding.ClearField("custom")
-            finding.custom.update(details)
+        if subjects is not None:
+            del finding.subjects[:]
+            finding.subjects.extend(subjects)
         del finding.artifacts[:]
-        for artifact in artifacts:
-            added = finding.artifacts.add()
-            added.CopyFrom(artifact)
-            if added.WhichOneof("content") == "text":
-                # Drop any multi-byte character the byte cap cuts in half.
-                added.text = added.text.encode("utf-8")[
-                    :MAX_ARTIFACT_TEXT_BYTES
-                ].decode("utf-8", errors="ignore")
+        finding.artifacts.extend(artifacts)
+        new_details = _make_details(details_schema, details)
+        if new_details is not None:
+            finding.details.CopyFrom(new_details)
 
         if state in (HealthFinding.State.RESOLVED, HealthFinding.State.STOPPED):
             self._open_findings.pop(finding.finding_id, None)
@@ -337,13 +492,20 @@ class HealthEventExporter:
         self._emit(checker_name, observed_at, finding=finding)
 
     def _emit(self, checker_name: str, observed_at: Optional[float], **body) -> None:
+        if checker_name not in self._instance_ids:
+            self._instance_ids[checker_name] = uuid.uuid4().hex
         self._sequences[checker_name] += 1
         if not self._enabled:
             return
         event = HealthEvent(
-            checker_name=checker_name,
+            source=HealthSource(
+                library=TRAIN_LIBRARY,
+                checker_name=checker_name,
+                instance_id=self._instance_ids[checker_name],
+                job_id=self._job_id,
+                labels=self._labels,
+            ),
             sequence=self._sequences[checker_name],
-            library=HEALTH_EVENT_LIBRARY,
             **body,
         )
         timestamp_ns = int(
@@ -365,6 +527,12 @@ class HealthEventExporter:
             logger.warning("Ray is not initialized; health events will not be emitted.")
             return
         node = ray._private.worker.global_worker.node
+        if node is None:
+            logger.warning(
+                "Ray node is not initialized; health events will not be emitted."
+            )
+            return
+
         if EventRecorder.instance() is None:
             # The aggregator agent is served on the dashboard agent's gRPC
             # server, which listens on metrics_agent_port.
@@ -376,7 +544,9 @@ class HealthEventExporter:
                 metric_source="health",
             )
         EventRecorder.emit(
-            HealthEventBuilder(event, session_name=node.session_name).build(
-                timestamp_ns=timestamp_ns
-            )
+            HealthEventBuilder(
+                event,
+                session_name=node.session_name,
+                severity=_severity_override(event),
+            ).build(timestamp_ns=timestamp_ns)
         )

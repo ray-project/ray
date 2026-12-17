@@ -5,36 +5,70 @@ import pytest
 from ray._common.observability.health_events import HealthEventBuilder
 from ray.core.generated.events_base_event_pb2 import RayEvent as RayEventProto
 from ray.core.generated.events_health_event_pb2 import (
-    HealthCheckerDisabled,
+    HealthArtifact,
+    HealthCheckerStarted,
+    HealthCheckerStopped,
     HealthDecision,
+    HealthDetails,
     HealthEvent,
     HealthFinding,
+    HealthSource,
+    HealthSubject,
 )
 
 Severity = RayEventProto.Severity
 
 
+def _source(checker_name: str) -> HealthSource:
+    return HealthSource(
+        library="train",
+        checker_name=checker_name,
+        instance_id=f"{checker_name}-instance",
+        job_id=b"\x01\x00\x00\x00",
+        labels={"ray.train.run_id": "run-1", "ray.train.attempt_id": "attempt-1"},
+    )
+
+
 def _finding_event(state: int) -> HealthEvent:
+    details = HealthDetails(schema="ray.train.nccl_hang/v1")
+    details.data.update({"confirm_threshold_s": 600, "probes": ["ras"]})
     return HealthEvent(
-        checker_name="nccl_hang_detector",
+        source=_source("nccl_hang_detector"),
         sequence=1,
         finding=HealthFinding(
-            finding_id="finding-1", state=state, summary="2 communicators stalled"
+            finding_id="finding-1",
+            state=state,
+            kind="nccl_hang",
+            summary="2 communicators stalled",
+            subjects=[
+                HealthSubject(kind="nccl_communicator", id="0xa", state="CONFIRMED"),
+                HealthSubject(kind="nccl_communicator", id="0xb", state="SUSPECTED"),
+            ],
+            artifacts=[HealthArtifact(name="ras_report", uri="s3://bucket/ras.txt")],
+            details=details,
         ),
     )
 
 
-def _disabled_event(reason: int) -> HealthEvent:
+def _started_event() -> HealthEvent:
     return HealthEvent(
-        checker_name="nccl_hang_detector",
-        sequence=2,
-        checker_disabled=HealthCheckerDisabled(reason=reason, detail="ncclras missing"),
+        source=_source("nccl_hang_detector"),
+        sequence=1,
+        checker_started=HealthCheckerStarted(),
     )
 
 
-def _decision_event(action: int) -> HealthEvent:
+def _stopped_event(reason: int) -> HealthEvent:
     return HealthEvent(
-        checker_name="health_manager",
+        source=_source("nccl_hang_detector"),
+        sequence=2,
+        checker_stopped=HealthCheckerStopped(reason=reason, detail="ncclras missing"),
+    )
+
+
+def _decision_event(action: str) -> HealthEvent:
+    return HealthEvent(
+        source=_source("health_manager"),
         sequence=1,
         decision=HealthDecision(decision_id="decision-1", action=action, reason="hang"),
     )
@@ -62,25 +96,31 @@ def _decision_event(action: int) -> HealthEvent:
             "2 communicators stalled",
         ),
         (
-            _disabled_event(HealthCheckerDisabled.Reason.DEPENDENCY_UNAVAILABLE),
-            "nccl_hang_detector",
+            _started_event(),
+            "nccl_hang_detector-instance",
+            Severity.INFO,
+            "",
+        ),
+        (
+            _stopped_event(HealthCheckerStopped.Reason.SHUTDOWN),
+            "nccl_hang_detector-instance",
+            Severity.INFO,
+            "ncclras missing",
+        ),
+        (
+            _stopped_event(HealthCheckerStopped.Reason.DEPENDENCY_UNAVAILABLE),
+            "nccl_hang_detector-instance",
             Severity.WARNING,
             "ncclras missing",
         ),
         (
-            _disabled_event(HealthCheckerDisabled.Reason.INTERNAL_ERROR),
-            "nccl_hang_detector",
+            _stopped_event(HealthCheckerStopped.Reason.INTERNAL_ERROR),
+            "nccl_hang_detector-instance",
             Severity.ERROR,
             "ncclras missing",
         ),
         (
-            _decision_event(HealthDecision.Action.DIAGNOSE),
-            "decision-1",
-            Severity.INFO,
-            "hang",
-        ),
-        (
-            _decision_event(HealthDecision.Action.EVICT),
+            _decision_event("EVICT"),
             "decision-1",
             Severity.WARNING,
             "hang",
@@ -98,6 +138,12 @@ def test_derived_fields(event, entity_id, severity, message):
     assert builder._nested_event_field_number == RayEventProto.HEALTH_EVENT_FIELD_NUMBER
 
 
+def test_severity_override():
+    builder = HealthEventBuilder(_decision_event("DIAGNOSE"), severity=Severity.INFO)
+
+    assert builder._severity == Severity.INFO
+
+
 def test_serialized_data_round_trips_through_ray_event():
     event = _finding_event(HealthFinding.State.OPEN)
     builder = HealthEventBuilder(event)
@@ -110,7 +156,7 @@ def test_serialized_data_round_trips_through_ray_event():
 
 def test_rejects_event_without_body():
     with pytest.raises(ValueError, match="no body"):
-        HealthEventBuilder(HealthEvent(checker_name="x"))
+        HealthEventBuilder(HealthEvent(source=_source("x")))
 
 
 if __name__ == "__main__":
