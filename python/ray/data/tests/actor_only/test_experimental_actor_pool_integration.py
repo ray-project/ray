@@ -217,7 +217,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     op._ray_remote_args = {"_actor_generator_backpressure_num_objects": 0}
     op._ray_actor_task_remote_args = {}
     task_id_1 = _tid(1)
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=ray.data.DataContext.get_current())
     pool, _ = _build_pool(_ProbeWorker)
     pool._actor_to_id[actor] = actor_id
     pool._id_to_actor[actor_id] = actor
