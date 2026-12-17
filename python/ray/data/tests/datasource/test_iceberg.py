@@ -24,6 +24,7 @@ from pyiceberg import (
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.io import FileIO
 from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.table import FileScanTask, Table
@@ -3494,6 +3495,44 @@ def _nullable_floats(width: int) -> st.SearchStrategy:
     return st.none() | st.sampled_from(edges) | st.floats(width=width)
 
 
+_COUNT_ROWS = 200
+
+
+@pytest.fixture(scope="module")
+def count_rows_table(tmp_path_factory):
+    """One data file of ``_COUNT_ROWS`` rows. Yields ``(table, task)``."""
+    warehouse = tmp_path_factory.mktemp("count_rows")
+    catalog = SqlCatalog(
+        "count_rows",
+        uri=f"sqlite:///{warehouse}/catalog.db",
+        warehouse=f"file://{warehouse}",
+    )
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.rows", schema=pa.schema([("x", pa.int64())]))
+    table.append(pa.table({"x": pa.array(range(_COUNT_ROWS), pa.int64())}))
+    (task,) = table.scan().plan_files()
+    yield table, task
+
+
+class _RecordingIO(FileIO):
+    """A ``FileIO`` that records every path it opens."""
+
+    def __init__(self, io: FileIO):
+        super().__init__(properties=io.properties)
+        self._io = io
+        self.opened: List[str] = []
+
+    def new_input(self, location: str):
+        self.opened.append(location)
+        return self._io.new_input(location)
+
+    def new_output(self, location: str):
+        return self._io.new_output(location)
+
+    def delete(self, location) -> None:
+        self._io.delete(location)
+
+
 class TestIcebergDatasourceV2:
     """Tests for the V2-only machinery, which has no V1 counterpart.
 
@@ -4355,7 +4394,7 @@ class TestIcebergDatasourceV2:
 
         ``record_count`` counts rows the file holds, including ones a delete
         file removes, so the listing never marks such a file ``fully_matched``
-        and the reader decodes it.
+        and the reader subtracts the positions its delete files name.
         """
         from pyiceberg.manifest import DataFileContent
 
@@ -4773,6 +4812,162 @@ class TestIcebergDatasourceV2:
             record_count=len(rows),
             file_size_in_bytes=path.stat().st_size,
         )
+
+    @staticmethod
+    def _count(task: FileScanTask, table: Table, io: FileIO) -> int:
+        """``count()`` of ``task`` through the reader."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=io,
+            projected_schema=_get_empty_projection_schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+            drop_all_columns=True,
+        )
+        manifest = manifest_from_scan_tasks([task])
+        return sum(block.num_rows for block in reader.read(manifest))
+
+    @staticmethod
+    def _count_with_arrow_scan(task: FileScanTask, table: Table) -> int:
+        """``count()`` of ``task`` as PyIceberg's ``ArrowScan`` reads it."""
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
+        scan = ArrowScan(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=_get_empty_projection_schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+        return sum(batch.num_rows for batch in scan.to_record_batches([task]))
+
+    @given(
+        deleted=st.lists(
+            st.lists(st.integers(0, _COUNT_ROWS + 20), max_size=60),
+            min_size=1,
+            max_size=3,
+        )
+    )
+    def test_count_from_position_delete_files(self, count_rows_table, deleted):
+        """``count()`` of a file with Parquet position deletes opens only them.
+
+        Each inner list of ``deleted`` is one delete file; it also names the
+        same positions for another data file, and may repeat a position or name
+        one past the file's end.
+        """
+        import tempfile
+        from pathlib import Path
+
+        table, task = count_rows_table
+        data_path = task.file.file_path
+        io = _RecordingIO(table.io)
+        with tempfile.TemporaryDirectory() as directory:
+            delete_files = {
+                self._position_delete_file(
+                    path=Path(directory) / f"{i}.parquet",
+                    rows=[(path, p) for p in positions for path in (data_path, "o")],
+                )
+                for i, positions in enumerate(deleted)
+            }
+            dirty = FileScanTask(task.file, delete_files=delete_files)
+            counted = self._count(task=dirty, table=table, io=io)
+            on_arrow_scan = self._count_with_arrow_scan(task=dirty, table=table)
+
+        removed = {p for positions in deleted for p in positions if p < _COUNT_ROWS}
+        assert counted == on_arrow_scan == _COUNT_ROWS - len(removed)
+        assert data_path not in io.opened
+
+    @staticmethod
+    def _deletion_vectors(path, positions) -> Dict[str, DataFile]:
+        """Write one Puffin file holding a deletion vector per data file path."""
+        import zlib
+
+        from pyiceberg.manifest import DataFileContent
+        from pyroaring import BitMap
+
+        puffin = b"PFA1"
+        blobs = []
+        for data_path, rows in positions.items():
+            # Magic, then one bitmap, for the positions under 2**32.
+            vector = (
+                b"\xd1\xd3\x39\x64"
+                + (1).to_bytes(8, "little")
+                + bytes(4)
+                + BitMap(rows).serialize()
+            )
+            blob = (
+                len(vector).to_bytes(4, "big")
+                + vector
+                + zlib.crc32(vector).to_bytes(4, "big")
+            )
+            blobs.append(
+                {
+                    "type": "deletion-vector-v1",
+                    "fields": [2147483645],
+                    "snapshot-id": -1,
+                    "sequence-number": -1,
+                    "offset": len(puffin),
+                    "length": len(blob),
+                    "properties": {
+                        "referenced-data-file": data_path,
+                        "cardinality": str(len(rows)),
+                    },
+                }
+            )
+            puffin += blob
+        footer = json.dumps({"blobs": blobs}).encode()
+        puffin += b"PFA1" + footer + len(footer).to_bytes(4, "little")
+        puffin += bytes(4) + b"PFA1"
+        path.write_bytes(puffin)
+        return {
+            data_path: DataFile.from_args(
+                content=DataFileContent.POSITION_DELETES,
+                file_path=f"file://{path}",
+                file_format=FileFormat.PUFFIN,
+                record_count=len(rows),
+                file_size_in_bytes=len(puffin),
+            )
+            for data_path, rows in positions.items()
+        }
+
+    @given(
+        deleted=st.sets(st.integers(0, _COUNT_ROWS - 1), max_size=60),
+        others=st.sets(st.integers(0, _COUNT_ROWS - 1), max_size=60),
+    )
+    def test_count_from_deletion_vector(self, count_rows_table, deleted, others):
+        """``count()`` of a file with a deletion vector reads only the Puffin file.
+
+        The Puffin file also holds another data file's vector, ``others``.
+        """
+        import tempfile
+        from pathlib import Path
+
+        table, task = count_rows_table
+        data_path = task.file.file_path
+        io = _RecordingIO(table.io)
+        with tempfile.TemporaryDirectory() as directory:
+            vectors = self._deletion_vectors(
+                path=Path(directory) / "dv.puffin",
+                positions={data_path: sorted(deleted), "o": sorted(others)},
+            )
+            dirty = FileScanTask(task.file, delete_files={vectors[data_path]})
+            counted = self._count(task=dirty, table=table, io=io)
+            on_arrow_scan = self._count_with_arrow_scan(task=dirty, table=table)
+
+        assert counted == on_arrow_scan == _COUNT_ROWS - len(deleted)
+        assert data_path not in io.opened
 
     @pytest.mark.parametrize(
         "drop_rows",
