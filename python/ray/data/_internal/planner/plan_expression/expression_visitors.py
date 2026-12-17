@@ -1,6 +1,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Dict, Hashable, List, TypeVar
+from enum import Enum
+from typing import Collection, Dict, Hashable, List, TypeVar
 
 from ray.data.expressions import (
     AliasExpr,
@@ -154,6 +155,98 @@ class _ColumnReferenceCollector(_ExprVisitorBase):
             None (only collects columns as a side effect).
         """
         self.visit(expr.expr)
+
+
+class _NullRejection(Enum):
+    UNKNOWN = 0
+    NULL = 1
+    FALSE_OR_NULL = 2
+
+
+class _NullRejectionVisitor(_ExprVisitor[_NullRejection]):
+    """Conservative null substitution analysis without invoking kernels or UDFs.
+
+    Keep definitely-null values distinct from predicates that merely cannot
+    be true: ``is_not_null(null) == False`` is true, not null.
+    """
+
+    def __init__(self, null_columns: Collection[str]):
+        self._null_columns = frozenset(null_columns)
+
+    def visit_column(self, expr: ColumnExpr) -> _NullRejection:
+        return (
+            _NullRejection.NULL
+            if expr.name in self._null_columns
+            else _NullRejection.UNKNOWN
+        )
+
+    def visit_literal(self, expr: LiteralExpr) -> _NullRejection:
+        if expr.value is None:
+            return _NullRejection.NULL
+        if expr.value is False:
+            return _NullRejection.FALSE_OR_NULL
+        return _NullRejection.UNKNOWN
+
+    def visit_alias(self, expr: AliasExpr) -> _NullRejection:
+        return self.visit(expr.expr)
+
+    def visit_binary(self, expr: BinaryExpr) -> _NullRejection:
+        left, right = self.visit(expr.left), self.visit(expr.right)
+        if expr.op in (
+            Operation.EQ,
+            Operation.LT,
+            Operation.LE,
+            Operation.GT,
+            Operation.GE,
+        ):
+            if _NullRejection.NULL in (left, right):
+                # Arrow comparisons propagate nulls, while pandas may return
+                # False. Neither passes a filter, but a surrounding comparison
+                # or is_not_null() can distinguish them.
+                return _NullRejection.FALSE_OR_NULL
+        elif expr.op in (Operation.AND, Operation.OR):
+            if left is right is _NullRejection.NULL:
+                return _NullRejection.FALSE_OR_NULL
+            rejected = (
+                left is not _NullRejection.UNKNOWN,
+                right is not _NullRejection.UNKNOWN,
+            )
+            if (expr.op is Operation.AND and any(rejected)) or (
+                expr.op is Operation.OR and all(rejected)
+            ):
+                return _NullRejection.FALSE_OR_NULL
+        return _NullRejection.UNKNOWN
+
+    def visit_unary(self, expr: UnaryExpr) -> _NullRejection:
+        if (
+            expr.op is Operation.IS_NOT_NULL
+            and self.visit(expr.operand) is _NullRejection.NULL
+        ):
+            return _NullRejection.FALSE_OR_NULL
+        return _NullRejection.UNKNOWN
+
+    def visit_udf(self, expr: UDFExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_download(self, expr: DownloadExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_star(self, expr: StarExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_unnest(self, expr: UnnestExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_monotonically_increasing_id(
+        self, expr: MonotonicallyIncreasingIdExpr
+    ) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_random(self, expr: RandomExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
+
+    def visit_uuid(self, expr: UUIDExpr) -> _NullRejection:
+        return _NullRejection.UNKNOWN
 
 
 class _IdempotencyVisitor(_ExprVisitor[bool]):
