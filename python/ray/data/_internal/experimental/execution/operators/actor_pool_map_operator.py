@@ -1668,7 +1668,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Output backpressure here leaves out outputs that lineage
         reconstruction withholds: they wait for the plan's other tasks, not
         for this op's consumers, so holding the op's size doesn't free them.
-        Task dispatch still counts them.
+        Task dispatch still counts them. Reads the pool's cached answer rather
+        than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
         serving = busy = obp_actors = obp_busy = 0

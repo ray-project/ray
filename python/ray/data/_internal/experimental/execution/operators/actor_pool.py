@@ -82,6 +82,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     TaskPullRequest,
 )
 from ray.data._internal.execution.resource_bank import (
+    LiveObjStore,
     ResourceBankBase,
     is_cross_node_transfer,
 )
@@ -231,6 +232,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # counting them never scans budgets. It's cached here because we check
         # this pretty frequently.
         self._output_backpressured_ids: Set[ActorId] = set()
+        # The same, leaving out outputs that lineage reconstruction withholds,
+        # for the sizer (``is_output_backpressured(count_withheld=False)``).
+        self._output_backpressured_ids_without_withheld: Set[ActorId] = set()
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -377,7 +381,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         Outputs withheld by lineage reconstruction count as pulled. With
         ``count_withheld=False`` they are left out: the budget the actor would
         have once its plans release them."""
-        live = self.resource_bank.live_object_store(actor_id=actor_id)
+        return self._pull_budget(
+            actor_id,
+            self.resource_bank.live_object_store(actor_id=actor_id),
+            count_withheld=count_withheld,
+        )
+
+    def _pull_budget(
+        self, actor_id: ActorId, live: LiveObjStore, *, count_withheld: bool
+    ) -> TaskPullRequest:
+        """``output_pull_budget`` from the actor's live object store use."""
         pulled_bytes = live.num_pulled_output_bytes
         pulled_blocks = live.num_pulled_output_blocks
         if not count_withheld:
@@ -407,14 +420,37 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     def is_output_backpressured(
         self, actor_id: ActorId, *, count_withheld: bool = True
     ) -> bool:
-        """Whether ``actor_id``'s output pull budget is used up.
+        """Whether ``actor_id``'s output pull budget is used up, as of the
+        pool's last sync of the actor (``_sync_actor_to_heaps``): every step
+        while it has tasks in flight, and on every change to its admission
+        otherwise. Reads a cached answer rather than recomputing the budget.
 
         With ``count_withheld=False`` an actor blocked only by outputs that
         lineage reconstruction withholds is not backpressured (see
         ``output_pull_budget``)."""
-        return not self.output_pull_budget(
-            actor_id, count_withheld=count_withheld
-        ).all_fields_gt(TaskPullRequest.zero())
+        if count_withheld:
+            return actor_id in self._output_backpressured_ids
+        return actor_id in self._output_backpressured_ids_without_withheld
+
+    def _recompute_output_backpressure(self, actor_id: ActorId) -> Tuple[bool, bool]:
+        """Whether ``actor_id`` is output-backpressured with withheld outputs
+        counted, and with them left out, from one read of its object store
+        use."""
+        live = self.resource_bank.live_object_store(actor_id=actor_id)
+        zero = TaskPullRequest.zero()
+        counted = not self._pull_budget(
+            actor_id, live, count_withheld=True
+        ).all_fields_gt(zero)
+        # Leaving withheld outputs out only adds budget, so it changes the
+        # answer only for a backpressured actor that withholds some.
+        if not counted or (
+            live.num_withheld_output_bytes == 0 and live.num_withheld_output_blocks == 0
+        ):
+            return counted, counted
+        left_out = not self._pull_budget(
+            actor_id, live, count_withheld=False
+        ).all_fields_gt(zero)
+        return counted, left_out
 
     def on_output_budget_changed(self, actor_id: ActorId) -> None:
         """Re-sync ``actor_id``'s place in the scheduling heaps after its
@@ -443,14 +479,20 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         Both heaps share the ``_is_available_for_scheduling`` gate, so their
         membership is identical; they differ only in what they index (per-node
         for locality vs. global for fallback). Also records whether the actor is
-        output-backpressured, for the counts that read
-        ``_output_backpressured_ids``.
+        output-backpressured, with and without withheld outputs, for
+        ``is_output_backpressured`` and the counts.
         """
-        output_backpressured = self.is_output_backpressured(state.actor_id)
-        if output_backpressured:
-            self._output_backpressured_ids.add(state.actor_id)
-        else:
-            self._output_backpressured_ids.discard(state.actor_id)
+        output_backpressured, without_withheld = self._recompute_output_backpressure(
+            state.actor_id
+        )
+        for ids, backpressured in (
+            (self._output_backpressured_ids, output_backpressured),
+            (self._output_backpressured_ids_without_withheld, without_withheld),
+        ):
+            if backpressured:
+                ids.add(state.actor_id)
+            else:
+                ids.discard(state.actor_id)
         if self._is_available_for_scheduling(
             state, output_backpressured=output_backpressured
         ):
@@ -591,6 +633,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._alive_node_to_available_actor_heap.clear()
         self._available_actors_to_tasks_fallback_heap.clear()
         self._output_backpressured_ids.clear()
+        self._output_backpressured_ids_without_withheld.clear()
         # NOTE: Copy the keys -- releasing a dead actor removes it from
         # ``_running_actors`` mid-iteration.
         for actor in list(self._running_actors):
@@ -1228,6 +1271,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         actor_id = actor_state.actor_id
         self._id_to_actor.pop(actor_id, None)
         self._output_backpressured_ids.discard(actor_id)
+        self._output_backpressured_ids_without_withheld.discard(actor_id)
         node_states = self._node_to_actor_states.get(node_id)
         if node_states is not None:
             node_states.pop(actor_id, None)

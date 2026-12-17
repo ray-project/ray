@@ -590,7 +590,9 @@ class TestExperimentalActorPool(unittest.TestCase):
         actor_id = pool.get_actor_logical_id(actor)
         backpressured = {"value": True}
         with mock.patch.object(
-            pool, "is_output_backpressured", lambda _id: backpressured["value"]
+            pool,
+            "_recompute_output_backpressure",
+            lambda _id: (backpressured["value"], backpressured["value"]),
         ):
             pool.refresh_actor_state()
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
@@ -614,7 +616,9 @@ class TestExperimentalActorPool(unittest.TestCase):
         busy = self._add_ready_actor(pool)
         busy_id = pool.get_actor_logical_id(busy)
         with mock.patch.object(
-            pool, "is_output_backpressured", lambda actor_id: actor_id == busy_id
+            pool,
+            "_recompute_output_backpressure",
+            lambda actor_id: (actor_id == busy_id, actor_id == busy_id),
         ):
             pool.on_task_submitted(busy, _make_bundle(100))
             pool.refresh_actor_state()
@@ -2427,7 +2431,8 @@ def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, ex
 
     budget = pool.output_pull_budget("a", count_withheld=count_withheld)
     assert (budget.bytes_to_read, budget.blocks_to_read) == expected
-    assert pool.is_output_backpressured("a", count_withheld=count_withheld) is (
+    backpressured, without_withheld = pool._recompute_output_backpressure("a")
+    assert (backpressured if count_withheld else without_withheld) is (
         expected == (0, 0)
     )
 
