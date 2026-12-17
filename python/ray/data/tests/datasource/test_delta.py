@@ -28,12 +28,6 @@ pytestmark = pytest.mark.usefixtures("datasource_v2")
 _V1_ONLY = pytest.mark.parametrize("datasource_v2", [False], indirect=True)
 
 
-@pytest.fixture(autouse=True)
-def _delta_follows_use_datasource_v2(restore_data_context):
-    """``read_delta`` picks its reader by ``use_datasource_v2`` alone."""
-    restore_data_context._use_delta_datasource_v2 = True
-
-
 @pytest.mark.parametrize(
     "batch_size",
     [1, 100],
@@ -98,6 +92,23 @@ def test_delta_read_column_selection(tmp_path, columns, expected_columns):
 
     assert ds.schema().names == expected_columns
     assert rows_same(ds.to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"s.x": [100], "s": [{"x": 1}]}, {"a": [{"b.c": 1, "b": {"c": 2}}]}],
+    ids=["top-level", "in-a-struct"],
+)
+def test_delta_read_columns_whose_statistics_share_a_name(tmp_path, data):
+    """The log names the statistics of a column ``s.x`` and of the field ``x``
+    of a struct ``s`` alike."""
+    from deltalake import write_deltalake
+
+    path = os.path.join(tmp_path, "tmp_test_delta_dotted")
+    table = pa.table(data)
+    write_deltalake(path, table)
+
+    assert ray.data.read_delta(path).take_all() == table.to_pylist()
 
 
 @pytest.mark.parametrize(

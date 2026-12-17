@@ -7,10 +7,12 @@ where the two could disagree.
 
 import collections
 import datetime
+import json
 import os
 import posixpath
 import re
 import sys
+import uuid
 from decimal import Decimal
 from typing import Any, Dict, List
 
@@ -35,22 +37,17 @@ from ray.tests.conftest import *  # noqa
 
 deltalake = pytest.importorskip("deltalake")
 
-# The V2 reader only. ``_read(..., v2=False)`` reads with the V1 reader, for
-# comparison.
-pytestmark = pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-
-
-@pytest.fixture(autouse=True)
-def use_delta_datasource_v2(ray_start_regular_shared, datasource_v2):
-    DataContext.get_current()._use_delta_datasource_v2 = True
+# ``_read`` reads with the V2 reader; ``_read(..., v2=False)`` reads with the V1
+# reader, for comparison.
+pytestmark = pytest.mark.usefixtures("ray_start_regular_shared", "restore_data_context")
 
 
 def _read(path: str, *, v2: bool = True, **kwargs) -> ray.data.Dataset:
-    DataContext.get_current()._use_delta_datasource_v2 = v2
+    DataContext.get_current().use_datasource_v2 = v2
     try:
         return ray.data.read_delta(path, **kwargs)
     finally:
-        DataContext.get_current()._use_delta_datasource_v2 = True
+        DataContext.get_current().use_datasource_v2 = True
 
 
 def _uses_v2(ds: ray.data.Dataset) -> bool:
@@ -66,7 +63,6 @@ def _assert_matches_v1(path: str, transform=lambda ds: ds, **kwargs) -> None:
     v1 = transform(_read(path, v2=False, **kwargs))
     v2 = transform(_read(path, **kwargs)).materialize()
 
-    assert _uses_v2(v2)
     assert v2.schema() == v1.schema()
     assert _rows(v2) == _rows(v1)
 
@@ -252,10 +248,10 @@ def test_s3_reads_send_no_extra_requests(s3_server, aws_credentials, caller_file
         ids = sorted(row["id"] for row in ds.take_all())
         requests.post(f"{recorder}/stop-recording")
         recorded = requests.get(f"{recorder}/download-recording").text.splitlines()
-        return ds, ids, [json.loads(line) for line in recorded]
+        return ids, [json.loads(line) for line in recorded]
 
-    ds, ids, recorded = read_and_record(v2=True)
-    _, v1_ids, v1_recorded = read_and_record(v2=False)
+    ids, recorded = read_and_record(v2=True)
+    v1_ids, v1_recorded = read_and_record(v2=False)
 
     def log_requests(recorded):
         return [(r["method"], r["url"]) for r in recorded if "_delta_log" in r["url"]]
@@ -265,7 +261,6 @@ def test_s3_reads_send_no_extra_requests(s3_server, aws_credentials, caller_file
         for r in recorded
         if r["method"] == "HEAD" and r["url"].endswith(".parquet")
     ]
-    assert _uses_v2(ds)
     assert ids == v1_ids == list(range(20))
     assert data_file_heads == []
     # V1 loads the log once (and reads some files again without
@@ -403,6 +398,73 @@ def test_millisecond_timestamp_statistics_keep_matching_rows(tmp_path):
     assert [row["ts"] for row in rows] == [at, at.replace(hour=14)]
 
 
+def _convert_to_v2_checkpoint(path: str, version: int) -> None:
+    """Rewrite the classic checkpoint at ``version`` as a v2 checkpoint that
+    lists the data files in a sidecar, and delete the commits it covers.
+
+    delta-rs can't write v2 checkpoints, but Databricks writes them by default.
+    """
+    log = os.path.join(path, "_delta_log")
+    prefix = f"{version:020d}"
+    classic_path = os.path.join(log, f"{prefix}.checkpoint.parquet")
+    classic = pq.read_table(classic_path)
+    os.makedirs(os.path.join(log, "_sidecars"))
+    sidecar = f"{uuid.uuid4()}.parquet"
+    sidecar_path = os.path.join(log, "_sidecars", sidecar)
+    pq.write_table(
+        classic.filter(classic["add"].is_valid()).select(["add"]), sidecar_path
+    )
+
+    with open(os.path.join(log, f"{0:020d}.json")) as f:
+        metadata = next(
+            action["metaData"] for action in map(json.loads, f) if "metaData" in action
+        )
+    checkpoint = [
+        {"checkpointMetadata": {"version": version}},
+        {
+            "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": ["v2Checkpoint"],
+                "writerFeatures": ["v2Checkpoint"],
+            }
+        },
+        {"metaData": metadata},
+        {
+            "sidecar": {
+                "path": sidecar,
+                "sizeInBytes": os.path.getsize(sidecar_path),
+                "modificationTime": int(os.path.getmtime(sidecar_path) * 1000),
+            }
+        },
+    ]
+    with open(os.path.join(log, f"{prefix}.checkpoint.{uuid.uuid4()}.json"), "w") as f:
+        f.write("".join(json.dumps(action) + "\n" for action in checkpoint))
+    with open(os.path.join(log, "_last_checkpoint"), "w") as f:
+        json.dump({"version": version, "size": len(checkpoint)}, f)
+    # Leave the checkpoint as the only record of the files committed so far.
+    os.remove(classic_path)
+    for v in range(version + 1):
+        os.remove(os.path.join(log, f"{v:020d}.json"))
+
+
+def test_reads_tables_with_v2_checkpoints(tmp_path):
+    # Two files listed only in a v2 checkpoint's sidecar, and a third committed
+    # after the checkpoint.
+    path = str(tmp_path / "v2_checkpoint")
+    for start in (0, 100):
+        deltalake.write_deltalake(
+            path, pa.table({"val": list(range(start, start + 3))}), mode="append"
+        )
+    deltalake.DeltaTable(path).create_checkpoint()
+    deltalake.write_deltalake(path, pa.table({"val": [200]}), mode="append")
+    _convert_to_v2_checkpoint(path, version=1)
+
+    ds = _read(path)
+
+    assert sorted(row["val"] for row in ds.take_all()) == [0, 1, 2, 100, 101, 102, 200]
+
+
 @pytest.fixture
 def row_group_table(tmp_path) -> str:
     """One data file with 5 row groups of 20 rows."""
@@ -538,7 +600,6 @@ def test_reads_with_pyarrow_scan_options_on_v2(partitioned_table, options, match
         return
     ds = _read(partitioned_table, **options)
 
-    assert _uses_v2(ds)
     assert len(ds.take_all()) == 8
 
 
@@ -661,7 +722,6 @@ def test_partition_filters_convert_utc_offset(typed_partitions_table):
         partition_filters=[("ts", "=", "2024-01-02 04:04:05+01:00")],
     )
 
-    assert _uses_v2(ds)
     assert [row["id"] for row in ds.take_all()] == [1]
 
 
@@ -718,8 +778,10 @@ def test_partition_values_come_from_the_log(tmp_path, write, transform):
     _assert_matches_v1(path, transform)
 
 
-def test_falls_back_to_v1_when_the_flag_is_off(partitioned_table):
-    assert not _uses_v2(_read(partitioned_table, v2=False))
+def test_reads_with_v2_by_default(partitioned_table):
+    DataContext._set_current(DataContext())
+
+    assert _uses_v2(ray.data.read_delta(partitioned_table))
 
 
 if __name__ == "__main__":

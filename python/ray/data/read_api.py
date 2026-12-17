@@ -3265,7 +3265,8 @@ def read_orc(
         If you encounter a DataSourceV2 limitation, use the V1 reader by
         setting ``ray.data.DataContext.get_current().use_datasource_v2 = False``,
         or ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray. This shared setting also affects ``read_parquet()``.
+        Ray. This shared setting also affects ``read_parquet()`` and
+        ``read_delta()``.
 
     Examples:
         Read an ORC file in remote storage or local storage.
@@ -6950,20 +6951,45 @@ def read_delta(
 ):
     """Creates a :class:`~ray.data.Dataset` from a Delta Lake table.
 
-    This reader uses the ``deltalake`` library to read the Delta transaction
-    log and constructs a PyArrow dataset that preserves the table's unified
-    schema, partition information, and column statistics. This enables:
+    ``read_delta`` reads the table's transaction log with the ``deltalake``
+    library, then reads its Parquet data files with Ray Data. It supports:
 
-    - Schema evolution support (older files with missing columns are null-filled)
-    - Correct handling of cloud storage URIs (Azure, S3, GCS)
-    - Column statistics from the Delta log for row-group pruning
-    - Authentication via ``storage_options``
+    - Schema evolution: columns that older files lack are filled with nulls
+    - Tables in cloud storage (Azure, S3, GCS), with credentials from
+      ``storage_options``
+    - Skipping files with the column statistics in the Delta log, and row
+      groups with the statistics in each file's footer
 
     .. note::
 
         Tables with column mapping (``delta.columnMapping.mode`` set to
         ``name`` or ``id``) aren't supported yet, and ``read_delta`` raises
         ``NotImplementedError`` for them.
+
+    .. note::
+
+        ``read_delta`` reads through the DataSourceV2 pipeline. It opens the
+        table once, on the driver, when ``read_delta`` is called, which pins
+        the version and loads the file list. It skips files using the
+        statistics in the Delta log, and splits files into row-group read
+        units. It raises ``NotImplementedError`` for tables that need a reader
+        feature other than ``timestampNtz``, ``v2Checkpoint``,
+        ``vacuumProtocolCheck`` and ``columnMapping`` (with the mode
+        ``none``), or that have binary partition columns, ``RuntimeError``
+        for tables with deletion vectors, and ``ValueError`` if ``columns``
+        names a column twice, if ``include_paths`` would replace the table's
+        own ``path`` column or, once the dataset runs, if the log names data
+        files outside the table directory, as a shallow clone's does. With
+        ``preserve_order``, it reads the files in path order, not in the
+        log's order, and ``Dataset.input_files()`` returns an empty list, as
+        with ``read_parquet()``. The driver and the worker nodes
+        need read access to the table; credentials in ``storage_options`` are
+        passed to the Ray tasks that list and read its files. To read with
+        the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray). This shared setting also affects ``read_parquet()`` and
+        ``read_orc()``.
 
     Examples:
 
@@ -7133,7 +7159,7 @@ def read_delta(
     )
 
     ctx = DataContext.get_current()
-    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
+    if ctx.use_datasource_v2:
         check_delta_scan_options(arrow_parquet_args)
         # Opens the table once, and puts its file list in the object store for
         # the listing.
