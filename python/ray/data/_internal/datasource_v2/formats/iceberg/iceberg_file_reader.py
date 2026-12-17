@@ -18,7 +18,10 @@ False`` trades the other way, passing the whole unit in one call as V1 does.
 
 A read of no columns (``count()``) opens no row the listing marked
 ``fully_matched``: their row counts are exact, so they become one block of
-that many null rows, and only the other rows are read.
+that many null rows, and only the other rows are read. Nor does it open a file
+that no filter touches and whose deletes are Parquet position delete files or
+one deletion vector: its count is its ``record_count`` less the positions its
+delete files name for it (``_live_rows_from_deletes``).
 
 A read for a global ``min()`` or ``max()`` (``min_max_from_bounds``) opens no
 file whose manifest bounds and null counts give its columns' min, max and
@@ -125,6 +128,13 @@ class IcebergFileReader(Reader[FileManifest]):
         rows_yielded = 0
         if self._drop_all_columns:
             input_split, matched_rows = _without_fully_matched(input_split)
+            if self._after_read_filter is None and _one_file_per_call():
+                input_split, live_rows = _without_counted_from_deletes(
+                    manifest=input_split,
+                    io=self._io,
+                    limit=None if self._limit is None else self._limit - matched_rows,
+                )
+                matched_rows += live_rows
             if self._limit is not None:
                 matched_rows = min(matched_rows, self._limit)
             if matched_rows:
@@ -170,14 +180,12 @@ class IcebergFileReader(Reader[FileManifest]):
     def _record_batches(
         self, input_split: FileManifest, *, limit: Optional[int]
     ) -> Iterator[pa.RecordBatch]:
-        from ray.data.context import DataContext
-
         if limit is not None and limit <= 0:
             return
         tasks = list(scan_tasks_from_manifest(manifest=input_split))
         if not tasks:
             return
-        if not DataContext.get_current().iceberg_config.read_file_tasks_sequentially:
+        if not _one_file_per_call():
             # One call reads a delete file shared by several files once, but
             # holds every file's batches. A list, since PyIceberg iterates twice.
             yield from self._scan(limit=limit).to_record_batches(tasks)
@@ -209,6 +217,122 @@ def _null_rows(num_rows: int) -> pa.Table:
     ``FileReader``'s null stub column.
     """
     return pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
+
+
+def _one_file_per_call() -> bool:
+    from ray.data.context import DataContext
+
+    return DataContext.get_current().iceberg_config.read_file_tasks_sequentially
+
+
+def _without_counted_from_deletes(
+    manifest: FileManifest, io: "FileIO", limit: Optional[int]
+) -> Tuple[FileManifest, int]:
+    """``manifest`` without the files counted from their deletes, and their rows.
+
+    Counting stops once ``limit`` rows are counted; the rest stay in the
+    manifest.
+    """
+    keep = []
+    live_rows = 0
+    for task in scan_tasks_from_manifest(manifest=manifest):
+        rows = None
+        if limit is None or live_rows < limit:
+            rows = _live_rows_from_deletes(task=task, io=io)
+        keep.append(rows is None)
+        live_rows += rows or 0
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    return FileManifest(block.filter(pa.array(keep, pa.bool_()))), live_rows
+
+
+def _live_rows_from_deletes(task: "FileScanTask", io: "FileIO") -> Optional[int]:
+    """The rows of ``task``'s file that its deletes leave, without opening it.
+
+    ``None`` if a filter may drop rows, or its deletes aren't Parquet position
+    delete files or a single deletion vector.
+    """
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.manifest import DataFileContent, FileFormat
+
+    data_file = task.file
+    deletes = task.delete_files
+    if (
+        not deletes
+        or not isinstance(task.residual, AlwaysTrue)
+        or data_file.record_count < 0
+        or any(d.content != DataFileContent.POSITION_DELETES for d in deletes)
+    ):
+        return None
+    formats = {d.file_format for d in deletes}
+    if formats == {FileFormat.PARQUET}:
+        positions = np.unique(
+            np.concatenate(
+                [
+                    _deleted_positions(
+                        io=io, delete_path=d.file_path, data_path=data_file.file_path
+                    )
+                    for d in deletes
+                ]
+            )
+        )
+        # PyIceberg skips positions past the file's end.
+        deleted = np.count_nonzero(
+            (positions >= 0) & (positions < data_file.record_count)
+        )
+    elif formats == {FileFormat.PUFFIN} and len(deletes) == 1:
+        (puffin,) = deletes
+        deleted = _deletion_vector_cardinality(
+            io=io, puffin_path=puffin.file_path, data_path=data_file.file_path
+        )
+        if deleted is None:
+            return None
+    else:
+        return None
+    return data_file.record_count - int(deleted)
+
+
+def _deleted_positions(io: "FileIO", delete_path: str, data_path: str) -> np.ndarray:
+    """The positions a Parquet position delete file names for ``data_path``.
+
+    Reads only ``pos``, and skips row groups whose ``file_path`` statistics
+    exclude the file.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+
+    with io.new_input(delete_path).open() as file:
+        table = (
+            ds.ParquetFileFormat()
+            .make_fragment(file)
+            .to_table(columns=["pos"], filter=pc.field("file_path") == data_path)
+        )
+    raise_on_pickle_object_columns(table)
+    return table.column("pos").to_numpy()
+
+
+def _deletion_vector_cardinality(
+    io: "FileIO", puffin_path: str, data_path: str
+) -> Optional[int]:
+    """How many rows the Puffin file's deletion vector for ``data_path`` deletes.
+
+    From the blob's ``cardinality`` property, without listing its positions; 0
+    if no blob names the file, ``None`` if the property is missing or not a
+    count.
+    """
+    from pyiceberg.table.puffin import PuffinFile
+
+    with io.new_input(puffin_path).open() as file:
+        footer = PuffinFile(file.read()).footer
+    # Names from https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
+    for blob in footer.blobs:
+        if (
+            blob.type == "deletion-vector-v1"
+            and blob.properties.get("referenced-data-file") == data_path
+        ):
+            cardinality = blob.properties.get("cardinality", "")
+            return int(cardinality) if cardinality.isdigit() else None
+    return 0
 
 
 def exact_bound_size(field_type: "IcebergType") -> Optional[int]:
