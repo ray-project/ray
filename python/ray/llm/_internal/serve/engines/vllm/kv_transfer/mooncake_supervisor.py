@@ -193,9 +193,22 @@ class Supervisor:
 
 
 def spawn(spec_path: str) -> None:
-    """Starts a supervisor for the spec in its own session, not as this process's child."""
+    """Starts a supervisor for the spec that is not a descendant of this process.
+
+    Ray kills a worker's child processes when the worker exits, so the supervisor is started
+    by a short-lived intermediate process, which exits and leaves it reparented, in its own
+    session.
+    """
+    subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "spawn", spec_path],
+        check=True,
+        timeout=30,
+    )
+
+
+def _start_detached(spec_path: str) -> None:
     subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), spec_path],
+        [sys.executable, os.path.abspath(__file__), "supervise", spec_path],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -211,4 +224,4 @@ def _supervise(spec_path: str) -> None:
 
 
 if __name__ == "__main__":
-    _supervise(sys.argv[1])
+    {"spawn": _start_detached, "supervise": _supervise}[sys.argv[1]](sys.argv[2])

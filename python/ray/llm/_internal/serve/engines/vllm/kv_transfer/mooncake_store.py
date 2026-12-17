@@ -34,6 +34,7 @@ from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
     DefaultPDProtocolMixin,
 )
 from ray.llm._internal.serve.observability.logging import get_logger
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 logger = get_logger(__name__)
 
@@ -122,6 +123,9 @@ def get_or_create_master(port: int, enable_offload: bool) -> str:
             max_task_retries=-1,
             max_concurrency=64,
             resources={"node:__internal_head__": 0.001},
+            # Replicas run in placement groups that capture child actors; the master runs
+            # outside them, on the head node.
+            scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=None),
         )
         .remote(port, enable_offload)
     )
