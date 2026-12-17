@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, call as mock_call, patch
 
+import httpx
 import openai
 import pytest
 from fastapi import HTTPException
@@ -442,6 +443,25 @@ class TestOpenAiIngress:
         # The mock engine produces "test_0 test_1 test_2 ..." pattern
         expected_text = " ".join([f"test_{i}" for i in range(n_tokens)])
         assert text.strip() == expected_text
+
+    @pytest.mark.parametrize("path", ["/v1/rerank", "/v2/rerank"])
+    def test_rerank(self, client, path):
+        response = httpx.post(
+            f"http://localhost:8000{path}",
+            json={
+                "model": "llm_model_id",
+                "query": "capital of France",
+                "documents": [
+                    "Berlin is in Germany.",
+                    "Paris is the capital of France.",
+                ],
+                "top_n": 1,
+            },
+            timeout=30,
+        )
+
+        assert response.status_code == 200, response.text
+        assert [r["index"] for r in response.json()["results"]] == [1]
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.asyncio

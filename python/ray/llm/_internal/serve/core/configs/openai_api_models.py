@@ -29,6 +29,8 @@ try:
         EmbeddingResponse as _EmbeddingResponse,
     )
     from vllm.entrypoints.pooling.scoring.protocol import (
+        RerankRequest as _RerankRequest,
+        RerankResponse as _RerankResponse,
         ScoreResponse as _ScoreResponse,
         ScoreTextRequest as _ScoreTextRequest,
     )
@@ -92,6 +94,11 @@ except ImportError as _vllm_import_error:
     _TranscriptionStreamResponse = _unsupported_model(
         "TranscriptionStreamResponse", _vllm_hint
     )
+
+    # Ray does not wire SGLang's rerank API yet.
+    _rerank_hint = "Install vLLM to use the rerank endpoints."
+    _RerankRequest = _unsupported_model("RerankRequest", _rerank_hint)
+    _RerankResponse = _unsupported_model("RerankResponse", _rerank_hint)
 
     # SGLang has no equivalent to vLLM's nested ErrorResponse.error -> ErrorInfo
     # pattern, so we define our own.
@@ -190,6 +197,14 @@ class ScoreResponse(_ScoreResponse):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
+class RerankRequest(_RerankRequest):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+class RerankResponse(_RerankResponse):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
 class TokenizeCompletionRequest(_TokenizeCompletionRequest):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -220,6 +235,10 @@ LLMEmbeddingsResponse = Union[
 
 LLMScoreResponse = Union[
     AsyncGenerator[Union[ScoreResponse, ErrorResponse], None],
+]
+
+LLMRerankResponse = Union[
+    AsyncGenerator[Union[RerankResponse, ErrorResponse], None],
 ]
 
 LLMTokenizeResponse = Union[
