@@ -838,8 +838,8 @@ class DataContext:
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
             ``ray.data.read_text()``, ``ray.data.read_json()``,
-            ``ray.data.read_webdataset()`` and ``ray.data.read_delta()`` route
-            through the DataSourceV2 pipeline.
+            ``ray.data.read_webdataset()``, ``ray.data.read_delta()`` and
+            ``ray.data.read_iceberg()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
         small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
@@ -1327,9 +1327,6 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
-    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
-    # Iceberg DSv2 [15/15], which makes V2 the default.
-    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
