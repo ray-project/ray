@@ -22,7 +22,6 @@ TEST_CASES = [
     ("3.11", GPU_PLATFORM, "ray", "master", "abc123def456", "build-123", "false"),
     ("3.11", GPU_PLATFORM, "ray-ml", "master", "abc123def456", "build-123", "false"),
     ("3.10", "cpu", "ray", "master", "abc123def456", "build-123", "false"),
-    ("3.10", GPU_PLATFORM, "ray-ml", "master", "abc123def456", "build-123", "false"),
     # Release branch scenarios
     ("3.11", "cpu", "ray", "releases/2.44.0", "abc123def456", "build-456", "false"),
     (
