@@ -43,9 +43,12 @@ from ray.data.context import DataContext
 
 def test_executor_is_selected_per_call_from_the_flag(monkeypatch):
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
-    assert get_streaming_executor_cls() is ExperimentalStreamingExecutor
+    assert (
+        get_streaming_executor_cls(DataContext.get_current())
+        is ExperimentalStreamingExecutor
+    )
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
-    assert get_streaming_executor_cls() is StreamingExecutor
+    assert get_streaming_executor_cls(DataContext.get_current()) is StreamingExecutor
 
 
 def test_executor_selection_honors_dataset_override(monkeypatch):
@@ -53,7 +56,10 @@ def test_executor_selection_honors_dataset_override(monkeypatch):
     ctx = DataContext.get_current().copy()
     ctx._actor_only_backend_override = False
     assert get_streaming_executor_cls(ctx) is StreamingExecutor
-    assert get_streaming_executor_cls() is ExperimentalStreamingExecutor
+    assert (
+        get_streaming_executor_cls(DataContext.get_current())
+        is ExperimentalStreamingExecutor
+    )
 
 
 def test_shutdown_flushes_metrics_after_the_loop_stops():

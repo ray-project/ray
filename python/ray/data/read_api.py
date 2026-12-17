@@ -79,6 +79,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
     HiveReadSpec,
 )
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
@@ -492,6 +493,10 @@ def _resolve_read_remote_args(
     if (
         "scheduling_strategy" not in ray_remote_args
         and "label_selector" not in ray_remote_args
+        # The actor-only backend places actors itself and ignores this default.
+        # Rules that copy the read's args, such as the count pushdown, would
+        # carry it to operators that reject a string strategy.
+        and not actor_only_backend_enabled(ctx)
     ):
         ray_remote_args["scheduling_strategy"] = ctx.scheduling_strategy
     return merge_resources_to_ray_remote_args(

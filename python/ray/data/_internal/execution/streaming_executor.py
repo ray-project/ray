@@ -1146,9 +1146,7 @@ class StreamingExecutor(Executor, threading.Thread):
             self._metrics_last_updated = now
 
 
-def get_streaming_executor_cls(
-    data_context: Optional[DataContext] = None,
-) -> type:
+def get_streaming_executor_cls(data_context: DataContext) -> type:
     """Return the ``StreamingExecutor`` class to instantiate.
 
     Under the actor-only backend this returns the

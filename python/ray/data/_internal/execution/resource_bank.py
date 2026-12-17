@@ -1240,7 +1240,7 @@ class ResourceBank(ResourceBankBase):
     def __init__(
         self,
         *,
-        data_context: Optional[DataContext] = None,
+        data_context: DataContext,
         has_external_consumer: bool = False,
         add_object_out_of_scope_callback: Optional[
             Callable[[ObjectRef[Block], Callable[[bytes], None]], bool]
