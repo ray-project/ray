@@ -992,6 +992,30 @@ def _resolve_gke_tpu_node_group(
     return generation, topology, pod_type
 
 
+@lru_cache(maxsize=1)
+def _get_host_tpu_hardware_shape() -> Tuple[int, int, bool]:
+    """Return ``(num_chips, devices_per_chip, is_vfio)`` detected on this host.
+
+    TPU chips are represented as devices within ``/dev/``, either as
+    ``/dev/accel*`` or ``/dev/vfio/*``.
+    """
+    # Real TPU chips are exposed as character devices at /dev/accel0,
+    # /dev/accel1, etc. NVIDIA drivers 570.x and later (Blackwell-class
+    # GPUs such as the RTX 5090) instead create /dev/accel as a *directory*
+    # containing /dev/accel/accel0, which the non-recursive glob below
+    # would otherwise miscount as a TPU chip. Filter directory entries out
+    # so both GKE and GCE TPU detection keep working while rejecting the
+    # NVIDIA false positive.
+    accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+    if accel_chips:
+        return (len(accel_chips), 1, False)
+
+    vfio_chips = _discover_tpu_vfio_devices()
+    if not vfio_chips:
+        return (0, 1, False)
+    return (len(vfio_chips), max(len(chip) for chip in vfio_chips), True)
+
+
 class TPUAcceleratorManager(AcceleratorManager):
     """Google TPU accelerators."""
 
@@ -1030,7 +1054,6 @@ class TPUAcceleratorManager(AcceleratorManager):
         ]
 
     @staticmethod
-    @lru_cache()
     def get_current_node_num_accelerators() -> int:
         """Attempt to detect the number of TPUs on this machine.
 
@@ -1043,21 +1066,10 @@ class TPUAcceleratorManager(AcceleratorManager):
         Returns:
             The number of TPUs if any were detected, otherwise 0.
         """
-        # Real TPU chips are exposed as character devices at /dev/accel0,
-        # /dev/accel1, etc. NVIDIA drivers 570.x and later (Blackwell-class
-        # GPUs such as the RTX 5090) instead create /dev/accel as a *directory*
-        # containing /dev/accel/accel0, which the non-recursive glob below
-        # would otherwise miscount as a TPU chip. Filter directory entries out
-        # so both GKE and GCE TPU detection keep working while rejecting the
-        # NVIDIA false positive.
-        accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
-        if accel_chips:
-            return len(accel_chips)
-
-        vfio_chips = _discover_tpu_vfio_devices()
-        if not vfio_chips:
+        num_chips, _, is_vfio = _get_host_tpu_hardware_shape()
+        if not num_chips:
             return 0
-        return len(vfio_chips) * get_tpu_resource_per_chip()
+        return num_chips * get_tpu_resource_per_chip() if is_vfio else num_chips
 
     @staticmethod
     def is_valid_tpu_accelerator_type(tpu_accelerator_type: str) -> bool:
@@ -1141,14 +1153,21 @@ class TPUAcceleratorManager(AcceleratorManager):
 
         See: https://github.com/google/jax/issues/14977 for an example/more details.
 
-        TPU_VISIBLE_CHIPS masks physical chips, while TPU_VISIBLE_DEVICES
-        tracks the logical device IDs assigned by Ray. Per-device frameworks
-        (TorchTPU) read TPU_VISIBLE_DEVICES; whole-chip frameworks (JAX) read
-        TPU_VISIBLE_CHIPS and require whole-chip allocations.
+        ``TPU_VISIBLE_CHIPS`` masks physical chip indices collapsed by
+        ``RAY_TPU_RESOURCE_PER_CHIP`` (default 1). ``TPU_VISIBLE_DEVICES``
+        exports sorted IDs scaled by
+        ``max(1, devices_per_chip // resource_per_chip)``: with
+        ``RAY_TPU_RESOURCE_PER_CHIP=1`` on multi-device VFIO chips (such as
+        dual-VF v7x), each physical chip index maps to its first logical device
+        index (``scale == devices_per_chip``); with ``RAY_TPU_RESOURCE_PER_CHIP``
+        matching ``devices_per_chip``, ``scale == 1`` and assigned logical device
+        IDs are exported directly. Per-device frameworks (TorchTPU) read
+        ``TPU_VISIBLE_DEVICES``; whole-chip frameworks (JAX) read
+        ``TPU_VISIBLE_CHIPS`` and require whole-chip allocations.
 
         Args:
-            visible_tpu_chips: List of str representing TPU chips, or device IDs
-                for TPUs with multiple logical devices per chip.
+            visible_tpu_chips: List of str representing physical chip indices,
+                or logical device IDs when ``RAY_TPU_RESOURCE_PER_CHIP > 1``.
         """
         if env_bool(NOSET_TPU_VISIBLE_CHIPS_ENV_VAR, False):
             return
@@ -1160,38 +1179,21 @@ class TPUAcceleratorManager(AcceleratorManager):
             {int(device_id) // resource_per_chip for device_id in visible_tpu_chips}
         )
 
-        stale_subhost_bounds = len(physical_chips) not in (1, 2) and os.environ.get(
-            TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR
-        ) in (
-            TPU_CHIPS_PER_HOST_BOUNDS_1_CHIP_CONFIG,
-            TPU_CHIPS_PER_HOST_BOUNDS_2_CHIP_CONFIG,
-        )
-
         # When autodetected, resource_and_label_spec caps a node's TPU resources
         # at this count, so an allocation matching it holds the whole node.
+        # Normal-task env reset in _raylet.pyx/utils.py restores bounds after reuse.
         if (
             len(visible_tpu_chips)
             == TPUAcceleratorManager.get_current_node_num_accelerators()
         ):
             os.environ.pop(TPU_VISIBLE_CHIPS_ENV_VAR, None)
             os.environ.pop(TPU_VISIBLE_DEVICES_ENV_VAR, None)
-            # If this worker on a >2-chip node previously ran a 1- or 2-chip
-            # sub-host task, clear the stale sub-host overrides so the ML
-            # framework uses the full-node defaults.
-            if stale_subhost_bounds:
-                os.environ.pop(TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR, None)
-                os.environ.pop(TPU_HOST_BOUNDS_ENV_VAR, None)
             return
 
         os.environ[TPU_VISIBLE_CHIPS_ENV_VAR] = ",".join(
             str(chip) for chip in physical_chips
         )
-        accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
-        devices_per_chip = (
-            1
-            if accel_chips
-            else max((len(chip) for chip in _discover_tpu_vfio_devices()), default=1)
-        )
+        _, devices_per_chip, _ = _get_host_tpu_hardware_shape()
         scale = max(1, devices_per_chip // resource_per_chip)
         os.environ[TPU_VISIBLE_DEVICES_ENV_VAR] = ",".join(
             str(int(device_id) * scale)
@@ -1212,9 +1214,6 @@ class TPUAcceleratorManager(AcceleratorManager):
                     os.environ[TPU_HOST_BOUNDS_ENV_VAR] = TPU_SINGLE_HOST_BOUNDS
             else:
                 os.environ.setdefault(TPU_HOST_BOUNDS_ENV_VAR, TPU_SINGLE_HOST_BOUNDS)
-        elif stale_subhost_bounds:
-            os.environ.pop(TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR, None)
-            os.environ.pop(TPU_HOST_BOUNDS_ENV_VAR, None)
 
     @staticmethod
     def get_current_node_tpu_pod_type() -> Optional[str]:
@@ -1524,3 +1523,10 @@ class TPUAcceleratorManager(AcceleratorManager):
             "worker_index_label_key": ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
             "head_resources": head_resources,
         }
+
+
+# Preserve `.cache_clear()` on get_current_node_num_accelerators for tests
+# that reset cached TPU hardware autodetection.
+TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear = (  # type: ignore[attr-defined]
+    _get_host_tpu_hardware_shape.cache_clear
+)
