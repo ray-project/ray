@@ -129,7 +129,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, RayActorError
+from ray.exceptions import ActorUnavailableError, ActorUnschedulableError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -296,6 +296,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
+        # Whether an actor placement failed since the last
+        # ``get_and_reset_placement_failed_flag`` call.
+        self._placement_failed = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
@@ -432,20 +435,43 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
+    def get_and_reset_placement_failed_flag(self) -> bool:
+        """Whether an actor placement failed since the last call: the
+        placement was rejected, or the actor was lost while starting.
+
+        Reading clears it, so each failure is acted on once. The executor
+        is the only caller: it refreshes the allocation before its next sizing
+        decision.
+        """
+        failed, self._placement_failed = self._placement_failed, False
+        return failed
+
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
-        """Charge ``max_consecutive_actor_init_deaths`` for every startup
-        failure except a lost process or node. A broken UDF (``__init__``
-        raised) or a bad ``runtime_env`` (``RuntimeEnvSetupError``) fails every
-        replacement, so it must exhaust the budget and fail the dataset. A
-        process or node loss while starting (OOM, preemption, chaos) is not the
-        user's fault; the pool already dropped the pending actor and the sizer
-        re-places it.
+        """Charge the init-death budget for constructor/runtime-env failures.
+
+        Rejected placements and actors lost while starting don't charge the
+        budget. Both request a fresh allocation before the sizer retries,
+        since the actor's node may be gone. The pool has already rolled back
+        the failed pending actor's resource claims in every case.
         """
-        if isinstance(error, RayActorError) and not error.actor_init_failed:
+        if isinstance(error, ActorUnschedulableError):
+            self._placement_failed = True
             logger.debug(
-                f"{self.name}: an actor was lost while starting; the sizer "
-                "replaces it.",
+                f"{self.name}: actor placement failed; refreshing the allocation.",
+                exc_info=error,
+            )
+            return
+        if isinstance(error, RayActorError) and not error.actor_init_failed:
+            # The node's death is one cause, but the error doesn't say which:
+            # Python's ActorDiedError drops the NODE_DIED reason. Refreshing
+            # costs one skipped sizing step, so refresh on any cause.
+            # TODO(Justin): Refresh only on node death once ActorDiedError
+            # exposes the reason.
+            self._placement_failed = True
+            logger.debug(
+                f"{self.name}: an actor was lost while starting; refreshing the "
+                "allocation before the sizer replaces it.",
                 exc_info=error,
             )
             return
