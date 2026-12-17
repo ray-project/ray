@@ -137,12 +137,20 @@ def test_datasource_projects_columns_in_order(
     assert tuple(scanner.read_schema().names) == expected
 
 
-def test_datasource_rejects_unknown_columns(partitioned_table):
-    with pytest.raises(ValueError, match=r"\['missing'\] don't exist"):
-        _datasource(partitioned_table, columns=["id", "missing"])
-    # ``path`` exists only with ``include_paths``.
-    with pytest.raises(ValueError, match=r"\['path'\] don't exist"):
-        _datasource(partitioned_table, columns=["id", "path"])
+@pytest.mark.parametrize(
+    "columns, match",
+    [
+        (["id", "missing"], r"\['missing'\] don't exist"),
+        # ``path`` exists only with ``include_paths``.
+        (["id", "path"], r"\['path'\] don't exist"),
+        (["id", "id"], "duplicate column names"),
+    ],
+)
+def test_datasource_rejects_unknown_or_repeated_columns(
+    partitioned_table, columns, match
+):
+    with pytest.raises(ValueError, match=match):
+        _datasource(partitioned_table, columns=columns)
 
 
 @pytest.mark.parametrize("log_has_row_counts", [True, False])

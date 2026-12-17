@@ -95,6 +95,23 @@ def test_delta_read_column_selection(tmp_path, columns, expected_columns):
 
 
 @pytest.mark.parametrize(
+    "data",
+    [{"s.x": [100], "s": [{"x": 1}]}, {"a": [{"b.c": 1, "b": {"c": 2}}]}],
+    ids=["top-level", "in-a-struct"],
+)
+def test_delta_read_columns_whose_statistics_share_a_name(tmp_path, data):
+    """The log names the statistics of a column ``s.x`` and of the field ``x``
+    of a struct ``s`` alike."""
+    from deltalake import write_deltalake
+
+    path = os.path.join(tmp_path, "tmp_test_delta_dotted")
+    table = pa.table(data)
+    write_deltalake(path, table)
+
+    assert ray.data.read_delta(path).take_all() == table.to_pylist()
+
+
+@pytest.mark.parametrize(
     "version, expected_data",
     [
         (0, {"x": [1, 2]}),
