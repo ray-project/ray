@@ -392,7 +392,7 @@ class OperatorSizer:
             may_gain_actors = (
                 pool.num_pending_actors() > 0 or self.phase is SizerPhase.WARMUP
             )
-            pool.set_max_tasks_in_flight_per_actor(
+            pool.cap_tasks_in_flight_per_actor(
                 pool.max_actor_concurrency()
                 if tasks_are_slow and may_gain_actors
                 else pool.max_tasks_in_flight_per_actor()

@@ -641,7 +641,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         second task goes to the actor that becomes ready rather than queueing
         behind the first task."""
         pool = self._create_pool(max_tasks_in_flight=2)
-        pool.set_max_tasks_in_flight_per_actor(1)
+        pool.cap_tasks_in_flight_per_actor(1)
         actor1 = self._add_ready_actor(pool, node_id="node1")
         pending, ready_ref = self._add_pending_actor(pool, node_id="node2")
 
@@ -653,16 +653,26 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool.pending_to_running(ready_ref)
         assert self._select_and_submit(pool, b2) == pending
 
-    def test_raising_tasks_in_flight_limit_reopens_slot_at_once(self):
-        """Raising the limit re-syncs the scheduling heaps, so a busy actor
+    def test_lifting_tasks_in_flight_cap_reopens_slot_at_once(self):
+        """Lifting the cap re-syncs the scheduling heaps, so a busy actor
         takes its extra task without waiting for a refresh."""
         pool = self._create_pool(max_tasks_in_flight=2)
         actor = self._add_ready_actor(pool)
-        pool.set_max_tasks_in_flight_per_actor(1)
+        pool.cap_tasks_in_flight_per_actor(1)
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
-        pool.set_max_tasks_in_flight_per_actor(2)
+        pool.cap_tasks_in_flight_per_actor(2)
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_tasks_in_flight_cap_never_raises_the_configured_limit(self):
+        """A user may configure fewer tasks in flight than the actor's
+        concurrency. A cap above that configured limit leaves it in place."""
+        pool = self._create_pool(max_tasks_in_flight=1)
+        actor = self._add_ready_actor(pool)
+        pool.cap_tasks_in_flight_per_actor(4)
+
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
@@ -670,7 +680,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         """The heaps rebuilt on refresh honor the limit."""
         pool = self._create_pool(max_tasks_in_flight=2)
         actor = self._add_ready_actor(pool)
-        pool.set_max_tasks_in_flight_per_actor(1)
+        pool.cap_tasks_in_flight_per_actor(1)
         pool.refresh_actor_state()
 
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor

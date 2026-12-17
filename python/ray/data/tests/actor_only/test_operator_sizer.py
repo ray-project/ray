@@ -235,8 +235,8 @@ class _FakePool:
         self.in_flight = in_flight
         self.concurrency = concurrency
         self.max_tasks_in_flight = max_tasks_in_flight
-        # What the sizer last set via set_max_tasks_in_flight_per_actor.
-        self.tasks_in_flight_limit: Optional[int] = None
+        # The cap the sizer last set via cap_tasks_in_flight_per_actor.
+        self.tasks_in_flight_cap: Optional[int] = None
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -315,8 +315,8 @@ class _FakePool:
     def max_tasks_in_flight_per_actor(self):
         return self.max_tasks_in_flight
 
-    def set_max_tasks_in_flight_per_actor(self, limit):
-        self.tasks_in_flight_limit = limit
+    def cap_tasks_in_flight_per_actor(self, cap):
+        self.tasks_in_flight_cap = cap
 
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
@@ -927,7 +927,7 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
 
 
 @pytest.mark.parametrize(
-    "phase, pending, duration_s, expected_limit",
+    "phase, pending, duration_s, expected_cap",
     [
         # Warmup, nothing pending: the pool may still grow.
         (SizerPhase.WARMUP, 0, None, 1),
@@ -943,11 +943,11 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
     ],
 )
 def test_tick_caps_tasks_in_flight_while_slow_and_pool_may_grow(
-    phase, pending, duration_s, expected_limit
+    phase, pending, duration_s, expected_cap
 ):
     """Each tick caps a pool at max_actor_concurrency tasks per actor while
     its tasks are slow (or not yet measured) and it may still gain actors
-    (warmup, or pending actors), and restores the configured limit
+    (warmup, or pending actors), and lifts the cap to the configured limit
     otherwise."""
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1, pending=pending)
     op = _FakeOp("op", pool)
@@ -957,7 +957,7 @@ def test_tick_caps_tasks_in_flight_while_slow_and_pool_may_grow(
 
     sizer._limit_tasks_in_flight()
 
-    assert pool.tasks_in_flight_limit == expected_limit
+    assert pool.tasks_in_flight_cap == expected_cap
 
 
 @pytest.mark.parametrize(
