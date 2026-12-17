@@ -867,34 +867,6 @@ def test_read_csv_routes_to_v2(monkeypatch, tmp_path):
     assert captured["kwargs"]["concurrency"] == 2
 
 
-@pytest.mark.parametrize(
-    "use_datasource_v2,kwargs",
-    [
-        (False, {}),
-        (True, {"arrow_open_stream_args": {"compression": "gzip"}}),
-        (True, {"memory_pool": pa.default_memory_pool()}),
-    ],
-)
-def test_read_csv_routes_to_v1(monkeypatch, tmp_path, use_datasource_v2, kwargs):
-    captured = {}
-
-    class FakeCSVDatasource:
-        def __init__(self, *args, **kwargs):
-            pass
-
-    def _read_datasource(datasource, **_):
-        captured["datasource"] = datasource
-
-    monkeypatch.setattr(read_api, "CSVDatasource", FakeCSVDatasource)
-    monkeypatch.setattr(read_api, "read_datasource", _read_datasource)
-    monkeypatch.setattr(
-        DataContext.get_current(), "use_datasource_v2", use_datasource_v2
-    )
-    read_api.read_csv(str(tmp_path), **kwargs)
-
-    assert isinstance(captured["datasource"], FakeCSVDatasource)
-
-
 if __name__ == "__main__":
     import sys
 

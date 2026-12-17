@@ -1,6 +1,7 @@
 """Tests for _ExperimentalActorPool heap-based scheduling."""
 
 import unittest
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest import mock
 
@@ -23,7 +24,11 @@ from ray.data._internal.execution.execution_flags import (
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
-from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    BlockEntry,
+    ReconstructionStamp,
+    RefBundle,
+)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
@@ -2202,6 +2207,30 @@ def test_input_queue_bytes_by_node_tracks_queued_bundles():
     assert op.input_queue_bytes_by_node() == {}
 
 
+def test_reconstruction_tasks_queue_ahead_of_normal_input():
+    """A lineage reconstruction task is dispatched before queued normal input,
+    and reconstruction tasks keep their arrival order among themselves."""
+    op = _make_actor_op({"num_cpus": 1})
+
+    def _stamped(task: str) -> RefBundle:
+        return replace(
+            _make_bundle(100),
+            reconstruction_stamp=ReconstructionStamp(task, frozenset({"plan"})),
+        )
+
+    normal1, normal2 = _make_bundle(100), _make_bundle(100)
+    rebuild1, rebuild2 = _stamped("task:1"), _stamped("task:2")
+    for bundle in (normal1, rebuild1, normal2, rebuild2):
+        op._add_input_inner(bundle, 0)
+
+    assert [op._bundle_queue.get_next() for _ in range(4)] == [
+        rebuild1,
+        rebuild2,
+        normal1,
+        normal2,
+    ]
+
+
 def test_backpressure_progress_str_reports_blocked_share():
     """The progress tag reports the share of the pool blocked on output
     budget (actionable), not just the tripped policy name (boolean)."""
@@ -2330,7 +2359,7 @@ def test_output_backpressured_actors_counts_serving_actors_only():
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     # ``running`` excludes draining and restarting actors.
     op.get_actor_info = lambda: SimpleNamespace(running=2, pending=0)
-    op._actor_pull_budget = lambda actor_id: TaskPullRequest(
+    op._actor_pull_budget = lambda actor_id, count_withheld=True: TaskPullRequest(
         bytes_to_read=0 if actor_id in exhausted else 1,
         blocks_to_read=0 if actor_id in exhausted else 1,
     )
@@ -2340,6 +2369,62 @@ def test_output_backpressured_actors_counts_serving_actors_only():
         ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: pool)
     ):
         assert op.output_backpressured_actors() == (1, 2)
+
+
+def test_output_backpressured_actors_can_leave_out_withheld_outputs():
+    """With ``count_withheld=False`` an actor blocked only by withheld outputs
+    counts as unblocked. The cache keeps the default view."""
+    from types import SimpleNamespace
+
+    states = {
+        name: SimpleNamespace(status=ActorStatus.ACTIVE)
+        for name in ("free", "withheld", "stuck")
+    }
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op.get_actor_info = lambda: SimpleNamespace(running=3, pending=0)
+
+    def budget(actor_id, count_withheld=True):
+        left = actor_id == "free" or (actor_id == "withheld" and not count_withheld)
+        return TaskPullRequest(bytes_to_read=int(left), blocks_to_read=int(left))
+
+    op._actor_pull_budget = budget
+    pool = SimpleNamespace(alive_actor_states_by_node=lambda: {"n1": states})
+
+    with mock.patch.object(
+        ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: pool)
+    ):
+        assert op.output_backpressured_actors(count_withheld=False) == (1, 3)
+        assert op._output_backpressured_actors_cache == (2, 3)
+        assert op.output_backpressured_actors() == (2, 3)
+
+
+@pytest.mark.parametrize("count_withheld, expected", [(True, (0, 0)), (False, (60, 3))])
+def test_actor_pull_budget_with_and_without_withheld_outputs(count_withheld, expected):
+    """Withheld outputs are counted as pulled; leaving them out gives back
+    their bytes and blocks."""
+    from types import SimpleNamespace
+
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    live = SimpleNamespace(
+        num_pulled_output_bytes=100,
+        num_pulled_output_blocks=4,
+        num_prebuffered_output_bytes=0,
+        num_prebuffered_output_blocks=0,
+        num_withheld_output_bytes=60,
+        num_withheld_output_blocks=3,
+    )
+    bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    op.max_output_bytes_for_actor = lambda actor_id: 100
+    op.max_outputs_for_actor = lambda actor_id: 4
+
+    with mock.patch.object(
+        ExperimentalActorPoolMapOperator,
+        "resource_bank",
+        property(lambda self: bank),
+        create=True,
+    ):
+        budget = op._actor_pull_budget("a", count_withheld=count_withheld)
+    assert (budget.bytes_to_read, budget.blocks_to_read) == expected
 
 
 @pytest.mark.parametrize(

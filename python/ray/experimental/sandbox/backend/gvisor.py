@@ -567,6 +567,8 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
 class GVisorSandboxBackend(BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
 
+    checkpoint_format = "gvisor"
+
     def __init__(self, image_manager: Optional[BaseImageManager] = None):
         super().__init__(image_manager=image_manager)
         self._sandbox_metadata: Dict[str, Dict] = {}
@@ -771,7 +773,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
         try:
             # The instance id pins the image in the cache while this sandbox
-            # lives (its EROFS image is the sandbox's root filesystem).
+            # lives (its EROFS image is the sandbox's root filesystem). Pinned
+            # only once the owner file names the image, so whenever this
+            # process dies, a reclaim can release the pin.
             image_dir = self._image_manager.pull_image(
                 config.image,
                 timeout_seconds=config.timeout_seconds,
@@ -783,6 +787,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 config.workdir or self._image_manager.get_workdir(config.image) or "/"
             )
         except Exception as err:
+            if isinstance(err, SandboxCreationError):
+                # It says what failed, as a pull's error (say, an unknown
+                # image) does, so the caller gets it as raised.
+                raise
             raise SandboxCreationError(
                 f"Failed to initialize local sandbox directory '{root_dir}': {err}"
             ) from err

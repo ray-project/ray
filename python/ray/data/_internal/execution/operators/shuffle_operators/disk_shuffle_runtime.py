@@ -563,6 +563,27 @@ def _grpc_location(host: str, port) -> str:
     return f"grpc://{h}:{port}"
 
 
+def _iter_range_chunks(path: str, ranges: Iterable[Tuple[int, int]]) -> Iterator[bytes]:
+    """Yield the bytes of ``ranges`` of the file at ``path``, in order, in
+    pieces of at most ``_FLIGHT_CHUNK``."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        for off, length in ranges:
+            pos, end = off, off + length
+            while pos < end:
+                buf = os.pread(fd, min(end - pos, _FLIGHT_CHUNK), pos)
+                if not buf:
+                    # Never read short: the reader would desync on every
+                    # later record.
+                    raise ValueError(
+                        f"short read: {path} @{off}+{length}, got {pos - off}"
+                    )
+                pos += len(buf)
+                yield buf
+    finally:
+        os.close(fd)
+
+
 def _make_flight_server(host: str, base_dir: str):
     """Build the Arrow Flight server that streams byte ranges of this node's
     partition files on ``DoAction("fetch")``.
@@ -598,32 +619,17 @@ def _make_flight_server(host: str, base_dir: str):
             out = bytearray()
             for path, ranges in req["s"]:
                 fpath = os.path.join(base_dir, os.path.basename(path))
-                fd = os.open(fpath, os.O_RDONLY)
-                try:
-                    for off, length in ranges:
-                        pos, end = off, off + length
-                        while pos < end:
-                            buf = os.pread(fd, min(end - pos, _FLIGHT_CHUNK), pos)
-                            if not buf:
-                                # Never send short: the client would desync
-                                # on every later record.
-                                raise ValueError(
-                                    f"short read: {fpath} @{off}+{length}, "
-                                    f"got {pos - off}"
-                                )
-                            pos += len(buf)
-                            if not out and len(buf) >= _FLIGHT_CHUNK:
-                                # Full chunk with nothing pending: send the
-                                # read buffer itself, no copy.
-                                yield flight.Result(pa.py_buffer(buf))
-                                continue
-                            out += buf
-                            # Bound the server's per-Result memory.
-                            if len(out) >= _FLIGHT_CHUNK:
-                                yield flight.Result(pa.py_buffer(bytes(out)))
-                                out.clear()
-                finally:
-                    os.close(fd)
+                for buf in _iter_range_chunks(fpath, ranges):
+                    if not out and len(buf) >= _FLIGHT_CHUNK:
+                        # Full chunk with nothing pending: send the
+                        # read buffer itself, no copy.
+                        yield flight.Result(pa.py_buffer(buf))
+                        continue
+                    out += buf
+                    # Bound the server's per-Result memory.
+                    if len(out) >= _FLIGHT_CHUNK:
+                        yield flight.Result(pa.py_buffer(bytes(out)))
+                        out.clear()
             if out:
                 yield flight.Result(pa.py_buffer(bytes(out)))
 
@@ -958,6 +964,39 @@ def _fetch_from_file_server(
                 f"reachable via Ray; likely a network block on the Flight port "
                 f"(NetworkPolicy/firewall/routing)."
             ) from e
+
+
+def _copy_local_members(sink: "_PwriteSink", members: List[_FileRanges]) -> None:
+    """Copy every member's byte ranges from this node's shuffle files into
+    ``sink``, in the order a file server streams them."""
+    for member in members:
+        for buf in _iter_range_chunks(member.path, member.ranges):
+            sink.write(buf)
+
+
+def _fetch_members(
+    sink: "_PwriteSink",
+    shuffle_id: str,
+    node_id: str,
+    members: List[_FileRanges],
+    local_node_id: str,
+) -> None:
+    """Fill ``sink`` with ``members`` of the mapper node ``node_id``: straight
+    from disk when that is this reducer's node, else from the node's file
+    server.
+
+    A local read does not wait for the ``ShuffleFileServer`` actor, whose
+    startup dominates a small shuffle.
+    """
+    if node_id == local_node_id:
+        try:
+            _copy_local_members(sink, members)
+            return
+        except FileNotFoundError:
+            # Same node, but this worker does not see the mappers' files
+            # (e.g. another filesystem view). The file server does.
+            sink.reset()
+    _fetch_from_file_server(sink, shuffle_id, node_id, members)
 
 
 def disk_shuffle_dirs(shuffle_id: str) -> Tuple[str, str]:

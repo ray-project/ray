@@ -23,6 +23,7 @@ from ray.data import DataContext
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     resolve_data_file_path,
 )
+from ray.data.aggregate import Max, Min
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
@@ -157,6 +158,20 @@ def test_limit_and_count(partitioned_table):
 
     assert ds.count() == 8
     assert len(ds.limit(3).take_all()) == 3
+
+
+def test_min_max_from_statistics_match_v1(partitioned_table):
+    """deltalake's writer, not PyArrow's, wrote the statistics min and max are
+    answered from."""
+
+    def min_max(ds):
+        aggs = [agg(name) for name in ("id", "day", "value") for agg in (Min, Max)]
+        return ds.groupby(None).aggregate(*aggs)
+
+    assert (
+        min_max(_read(partitioned_table)).take_all()
+        == min_max(_read(partitioned_table, v2=False)).take_all()
+    )
 
 
 def test_count_after_overwrite_counts_only_the_current_version(tmp_path):
