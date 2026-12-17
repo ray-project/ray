@@ -18,9 +18,9 @@ from ray.data.block import BlockMetadataWithSchema, to_stats
 logger = logging.getLogger(__name__)
 
 
+# TODO(youcheng): remove with ShuffleStrategy.SORT_SHUFFLE_PULL_BASED in Ray 2.64.
 class PullBasedShuffleTaskScheduler(ExchangeTaskScheduler):
-    """
-    The pull-based map-reduce shuffle scheduler.
+    """The pull-based map-reduce shuffle scheduler.
 
     Map tasks are first scheduled to generate map output blocks. After all map output
     are generated, then reduce tasks are scheduled to combine map output blocks

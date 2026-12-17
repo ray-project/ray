@@ -20,9 +20,10 @@ below. The label-driven scripts are described in
 
 Two of the three don't run through Bazel in CI even though they have
 `py_binary` targets. `lint.sh` invokes them with the docbuild image's
-interpreter because the Bazel targets resolve `@py_deps_py310` wheels, which
-can't import under the py3.11 docbuild image. `cmd_build` is the exception: it
-does run as `bazel run`.
+interpreter. That dates from when the Bazel targets resolved cp310 wheels, which
+can't import under the py3.11 docbuild image; the hermetic deps are now
+`@py_deps_py311`, so the two can move back to `bazel run`. `cmd_build` is the
+exception: it does run as `bazel run`.
 
 The `doc: check API annotations` step is a different check that lives outside
 this package, in `ci/lint/check_api_annotations.py`.
@@ -49,7 +50,10 @@ rayci applies to PR builds before it marks step dependencies.
 - **`docstring-only`.** `check_docstring_only.py` is the scope guard, run as
   `ci/lint/lint.sh docstring_only_scope` from the `lint: validate docstring-only
   scope` step in `.buildkite/lint.rayci.yml`. It fails unless every changed file
-  is a modified `.py` file whose `ast` is unchanged once docstrings are removed.
+  is a modified Python or Cython file whose code is unchanged once docstrings
+  are removed. It compares the `ast` of a `.py` or `.pyi` file and the
+  `tokenize` tokens of a `.pyx`, `.pxi`, or `.pxd` file, keeping the Cython
+  build comments and `cdef extern from` C blocks as code.
   The `doc: docstring examples` step in `.buildkite/others.rayci.yml` runs
   `run_docstring_examples.sh`, which keeps the changed modules under
   `python/ray` that a CPU `doctest()` target covers and runs

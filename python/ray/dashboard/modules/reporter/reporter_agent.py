@@ -17,7 +17,7 @@ from opentelemetry.proto.collector.metrics.v1 import (
     metrics_service_pb2,
     metrics_service_pb2_grpc,
 )
-from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
+from opentelemetry.proto.metrics.v1.metrics_pb2 import AggregationTemporality, Metric
 from prometheus_client.core import REGISTRY
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -31,6 +31,10 @@ from ray._common.utils import (
     get_or_create_event_loop,
 )
 from ray._private import utils
+from ray._private.gcs_passive_utils import (
+    PassiveLatch,
+    is_refused_by_passive_gcs,
+)
 from ray._private.metrics_agent import Gauge, MetricsAgent, Record
 from ray._private.ray_constants import (
     DEBUG_AUTOSCALING_STATUS,
@@ -607,7 +611,16 @@ class ReporterAgent(
         self._metrics_agent = None
         self._open_telemetry_metric_recorder = None
         self._export_failure_warned = set()
+        self._cumulative_histogram_warned = set()
         self._session_name = dashboard_agent.session_name
+        self._physical_stats_passive_latch = PassiveLatch(
+            "node physical stats",
+            logger,
+            action_desc_passive=(
+                "GCS is in passive mode. Skipping publishing node physical stats until promoted."
+            ),
+            action_desc_promoted="GCS was promoted to leader. Resumed publishing node physical stats.",
+        )
         if not self._metrics_collection_disabled:
             stats_exporter = prometheus_exporter.new_stats_exporter(
                 prometheus_exporter.Options(
@@ -624,6 +637,8 @@ class ReporterAgent(
                 stats_exporter,
             )
             self._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
+            # This recorder ingests the histograms that emitters export over OTLP.
+            self._open_telemetry_metric_recorder.serve_aggregated_histograms()
             if self._metrics_agent.proxy_exporter_collector:
                 # proxy_exporter_collector is None
                 # if Prometheus server is not started.
@@ -666,7 +681,9 @@ class ReporterAgent(
         )
 
         # Create GPU metric provider instance
-        self._gpu_metric_provider = GpuMetricProvider()
+        self._gpu_metric_provider = GpuMetricProvider(
+            enable_metric_report=dashboard_agent.enable_gpu_metrics
+        )
         self._npu_metric_provider = NpuMetricProvider()
 
         if raylet_client:
@@ -777,55 +794,44 @@ class ReporterAgent(
         metric: Metric,
     ) -> None:
         """
-        TODO(can-anyscale): once we launch the new open-telemetry stack, we need to
-        document and communicate that the histogram metric is an approximation to users.
-        The approximation is good enough for the dashboard to display the histogram
-        distribution. Only the sum of all data points will be the approximation. See
-        https://github.com/ray-project/ray/issues/54538 for the complete backlog of Ray
-        metric infra improvements.
+        Export histogram data points to the OpenTelemetry Metric Recorder. Emitters
+        aggregate each histogram into per-bucket counts and a sum, and export the
+        delta since their previous export. The recorder adds them exactly to the
+        node's cumulative series.
 
-        Export histogram data points to OpenTelemetry Metric Recorder. A histogram
-        metric is aggregated into several internal representations in C++ side:
-        - sum of all buckets
-        - count of all buckets
-        - count per bucket
-
-        We reconstruct the histogram data points from these internal representations
-        and export them to OpenTelemetry Metric Recorder. The reconstruction is an
-        approximation, but it is good enough for the dashboard to display the histogram
-        data points.
+        Histograms with cumulative temporality are skipped with a warning: adding
+        a running total on every export would inflate the series. Supporting them
+        needs a cumulative-to-delta conversion per source stream.
         """
-        data_points = metric.histogram.data_points
-        if not data_points:
+        if (
+            metric.histogram.aggregation_temporality
+            == AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE
+        ):
+            if metric.name not in self._cumulative_histogram_warned:
+                self._cumulative_histogram_warned.add(metric.name)
+                logger.warning(
+                    "Histogram %s was exported with cumulative temporality, which "
+                    "is not supported; only delta histograms are ingested. "
+                    "Skipping it.",
+                    metric.name,
+                )
             return
-        self._open_telemetry_metric_recorder.register_histogram_metric(
-            metric.name,
-            metric.description,
-            data_points[0].explicit_bounds,
-        )
-        # Collect all data points and record using a single call
-        batch_data_points = []
-        for data_point in data_points:
-            if data_point.count == 0:
-                continue
-
-            tags = {tag.key: tag.value.string_value for tag in data_point.attributes}
-            batch_data_points.append(
-                {
-                    "tags": tags,
-                    "bucket_counts": list(data_point.bucket_counts),
-                }
-            )
-
+        batch_data_points = [
+            {
+                "tags": {
+                    tag.key: tag.value.string_value for tag in data_point.attributes
+                },
+                "explicit_bounds": list(data_point.explicit_bounds),
+                "bucket_counts": list(data_point.bucket_counts),
+                "sum": data_point.sum,
+            }
+            for data_point in metric.histogram.data_points
+            if data_point.count > 0
+        ]
         if batch_data_points:
-            # Keep a single label schema for each histogram batch before
-            # recording the reconstructed data points.
-            all_keys = sorted({k for dp in batch_data_points for k in dp["tags"]})
-            for dp in batch_data_points:
-                tags = dp["tags"]
-                dp["tags"] = {k: tags.get(k, "") for k in all_keys}
             self._open_telemetry_metric_recorder.record_histogram_aggregated_batch(
                 metric.name,
+                metric.description,
                 batch_data_points,
             )
 
@@ -893,8 +899,7 @@ class ReporterAgent(
         request: metrics_service_pb2.ExportMetricsServiceRequest,
         context: ServicerContext,
     ) -> metrics_service_pb2.ExportMetricsServiceResponse:
-        """
-        GRPC method that receives the open telemetry metrics exported from other Ray
+        """GRPC method that receives the open telemetry metrics exported from other Ray
         components running in the same node (e.g., raylet, worker, etc.). This method
         implements an interface of `metrics_service_pb2_grpc.MetricsServiceServicer` (https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/collector/metrics/v1/metrics_service.proto#L30),
         which is the default open-telemetry metrics service interface.
@@ -1915,12 +1920,10 @@ class ReporterAgent(
 
         if gpus_available:
             for gpu in gpus:
-                gpus_utilization, gram_used, gram_total = 0, 0, 0
-                # Consume GPU may not report its utilization.
-                if gpu["utilization_gpu"] is not None:
-                    gpus_utilization += gpu["utilization_gpu"]
-                gram_used += gpu["memory_used"]
-                gram_total += gpu["memory_total"]
+                # No utilization record if the device doesn't report it.
+                gpus_utilization = gpu["utilization_gpu"]
+                gram_used = gpu["memory_used"]
+                gram_total = gpu["memory_total"]
                 gpu_index = gpu.get("index")
                 gpu_name = gpu.get("name")
                 gpu_uuid = gpu.get("uuid")
@@ -1942,11 +1945,6 @@ class ReporterAgent(
                         value=1,
                         tags=gpu_tags,
                     )
-                    gpus_utilization_record = Record(
-                        gauge=METRICS_GAUGES["node_gpus_utilization"],
-                        value=gpus_utilization,
-                        tags=gpu_tags,
-                    )
                     gram_used_record = Record(
                         gauge=METRICS_GAUGES["node_gram_used"],
                         value=gram_used,
@@ -1959,10 +1957,17 @@ class ReporterAgent(
                     )
                     gpu_records_to_add = [
                         gpus_available_record,
-                        gpus_utilization_record,
                         gram_used_record,
                         gram_available_record,
                     ]
+                    if gpus_utilization is not None:
+                        gpu_records_to_add.append(
+                            Record(
+                                gauge=METRICS_GAUGES["node_gpus_utilization"],
+                                value=gpus_utilization,
+                                tags=gpu_tags,
+                            )
+                        )
                     # Optional GPU power and temperature (e.g. NVIDIA, AMD)
                     if gpu_power_mw is not None:
                         gpu_records_to_add.append(
@@ -2314,9 +2319,13 @@ class ReporterAgent(
                 await self._gcs_client.async_publish_node_resource_usage(
                     self._key, json_payload
                 )
+                self._physical_stats_passive_latch.promoted()
 
-            except Exception:
-                logger.exception("Error publishing node physical stats.")
+            except Exception as e:
+                if not is_refused_by_passive_gcs(
+                    e, latch=self._physical_stats_passive_latch
+                ):
+                    logger.exception("Error publishing node physical stats.")
 
             await asyncio.sleep(reporter_consts.REPORTER_UPDATE_INTERVAL_MS / 1000)
 

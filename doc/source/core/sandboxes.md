@@ -43,10 +43,11 @@ Ray Sandboxes need the following on every Ray node that runs a sandbox:
 * **Overlayfs root filesystems**: Ray boots some sandboxes from a kernel overlayfs over their cached EROFS image, based on each sandbox's final OCI spec. Every worker needs `unshare`, `mount`, `mountpoint`, `flock`, and `setpriv` from util-linux for this. Workers without mount privileges also need `erofsfuse`, and so do workers with them whose kernel lacks the `erofs` driver or free loop devices. Workers without mount privileges that run as a user other than root need the `uidmap` package too. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
 * **slirp4netns (`network="public"` only)**: The [slirp4netns](https://github.com/rootless-containers/slirp4netns) binary on the `$PATH`, plus `/dev/net/tun` in the worker's environment. slirp4netns bridges each sandbox's private network namespace to the node. The `nsenter` and `setpriv` commands from util-linux 2.33 or later, which Ubuntu 20.04 and later include, must also be on the `$PATH`.
 * **nftables (`network="public"` only)**: The `nft` binary on the `$PATH`. The node's kernel also needs `nf_tables` built in or loaded as a module. Ray filters each `public` sandbox's outbound traffic with an nftables ruleset, so creating a `public` sandbox fails without them. To check a node, see [Troubleshooting](#troubleshooting).
+* **NVIDIA Container Toolkit (GPU sandboxes only)**: `nvidia-container-toolkit-base` 1.20.1 or later on GPU worker nodes. It provides `nvidia-ctk`, which Ray runs to generate a CDI spec for the node's GPUs, and `nvidia-cdi-hook`, which runs the hooks in that spec. See [GPU access](#gpu-access) for the rest of the GPU requirements.
 
 To install `runsc` on a Linux worker node, see the [gVisor installation guide](https://gvisor.dev/docs/user_guide/install/). gVisor's prebuilt `runsc` only supports 4 KiB pages, so on nodes whose kernel uses 64 KiB pages, build it from source with `--define=pagesize=64k`. `slirp4netns` ships as a package on Debian, Ubuntu, and Fedora, or as a [static build](https://github.com/rootless-containers/slirp4netns/releases) for x86_64 and aarch64. Distributions package `nft` as `nftables`, so on Debian and Ubuntu, run `apt-get install nftables`. On Ubuntu 24.04 or Debian 13 with a kernel page size of 4 KiB, install the `erofs-utils` and `erofsfuse` packages from the distribution's repositories. On Ubuntu 22.04, the `erofs-utils` package is too old, so you need to build a release from the [erofs-utils repository](https://github.com/erofs/erofs-utils) instead. Install `autoconf`, `automake`, `libtool`, `pkg-config`, `liblz4-dev`, `uuid-dev`, and `libfuse3-dev`, then run `./autogen.sh && ./configure --enable-fuse && make && make install`. The resulting `erofsfuse` also needs the FUSE runtime library, `libfuse3-3` on Ubuntu 22.04. On nodes whose kernel uses 64 KiB pages, you need to build from source in all cases (regardless of distribution). Follow the instructions above, but additionally pass `MAX_BLOCK_SIZE=65536` to `./configure`. This is required because `runsc` only accepts EROFS images whose block size is a multiple of the node's page size, and distro packages build with 4 KiB blocks. Workers that run as a user other than root without mount privileges also need the `uidmap` package, as [Overlayfs root filesystems](#overlayfs-root-filesystems) describes.
 
-The following Dockerfiles add everything sandboxes need to a Ray image, including the tools that overlayfs root filesystems need. Pick the tab that matches your nodes' kernel page size. To check it, run `getconf PAGESIZE` on a node, which prints `4096` for 4 KiB pages and `65536` for 64 KiB pages. Each Dockerfile builds its tools in a separate stage, so the build tools stay out of the final image.
+The following Dockerfiles add everything sandboxes need to a Ray image, including the tools that overlayfs root filesystems need and the NVIDIA Container Toolkit that GPU sandboxes need. Pick the tab that matches your nodes' kernel page size. To check it, run `getconf PAGESIZE` on a node, which prints `4096` for 4 KiB pages and `65536` for 64 KiB pages. Each Dockerfile builds its tools in a separate stage, so the build tools stay out of the final image.
 
 ::::{tab-set}
 
@@ -57,6 +58,7 @@ This Dockerfile downloads gVisor's prebuilt `runsc`, which supports 4 KiB pages,
 ARG GVISOR_VERSION=20260921.0
 ARG SLIRP4NETNS_VERSION=1.3.5
 ARG EROFS_UTILS_VERSION=1.9.4
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION=1.20.1
 
 FROM rayproject/ray:latest AS build
 ARG GVISOR_VERSION
@@ -89,15 +91,30 @@ RUN curl -fsSL "https://github.com/erofs/erofs-utils/archive/refs/tags/v${EROFS_
     && make install
 
 FROM rayproject/ray:latest
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION
 COPY --from=build /out/bin/ /usr/local/bin/
 
 # Install libfuse3 for erofsfuse, newuidmap and newgidmap from uidmap to map
 # the Ray user's subordinate ids on workers without mount privileges, and
 # nftables for network="public".
 USER root
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libfuse3-3 nftables uidmap \
     && rm -rf /var/lib/apt/lists/*
+
+# nvidia-container-toolkit-base, for GPU sandboxes. Drop this step for a CPU-only image.
+# This stage downloads with wget, which the base image has, since it has no curl.
+RUN wget -qO- https://nvidia.github.io/libnvidia-container/gpgkey \
+        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
+    && wget -qO- https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+        | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#' \
+        > /etc/apt/sources.list.d/nvidia-container-toolkit.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nvidia-container-toolkit-base="${NVIDIA_CONTAINER_TOOLKIT_VERSION}-1" \
+    && rm -rf /var/lib/apt/lists/*
+
 USER ray
 ```
 :::
@@ -109,6 +126,7 @@ This Dockerfile builds both `runsc` and erofs-utils from source. gVisor's prebui
 ARG GVISOR_VERSION=20260921.0
 ARG SLIRP4NETNS_VERSION=1.3.5
 ARG EROFS_UTILS_VERSION=1.9.4
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION=1.20.1
 ARG PAGE_SIZE=65536
 
 FROM rayproject/ray:latest AS build
@@ -152,32 +170,76 @@ RUN curl -fsSL "https://github.com/erofs/erofs-utils/archive/refs/tags/v${EROFS_
     && make install
 
 FROM rayproject/ray:latest
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION
 COPY --from=build /out/bin/ /usr/local/bin/
 
 # Install libfuse3 for erofsfuse, newuidmap and newgidmap from uidmap to map
 # the Ray user's subordinate ids on workers without mount privileges, and
 # nftables for network="public".
 USER root
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libfuse3-3 nftables uidmap \
     && rm -rf /var/lib/apt/lists/*
+
+# nvidia-container-toolkit-base, for GPU sandboxes. Drop this step for a CPU-only image.
+# This stage downloads with wget, which the base image has, since it has no curl.
+RUN wget -qO- https://nvidia.github.io/libnvidia-container/gpgkey \
+        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
+    && wget -qO- https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+        | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#' \
+        > /etc/apt/sources.list.d/nvidia-container-toolkit.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nvidia-container-toolkit-base="${NVIDIA_CONTAINER_TOOLKIT_VERSION}-1" \
+    && rm -rf /var/lib/apt/lists/*
+
 USER ray
 ```
 :::
 
 ::::
 
+As mentioned above, GPU sandboxes need `nvidia-container-toolkit-base` on every GPU worker node. This package provides `nvidia-ctk`, which Ray uses to generate a [CDI](https://github.com/cncf-tags/container-device-interface) spec, and `nvidia-cdi-hook`, which runs the hooks in that spec. Each worker process runs `nvidia-ctk cdi generate` once, when it creates its first GPU sandbox, and reuses the result. Both Dockerfiles install it; for a node that isn't Debian-based, see the [NVIDIA Container Toolkit installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), which covers the other package managers.
+
+`nvidia-container-toolkit-base` installs a file at `/etc/nvidia-container-toolkit/nvidia-cdi-refresh.env` to customize the environment variables `nvidia-ctk cdi generate` uses to generate its CDI spec. This file uses the [systemd `EnvironmentFile=` format](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#EnvironmentFile=). Each line is a plain `KEY=value` pair, and a line starting with `#` or `;` is a comment. For example, GKE nodes need `NVIDIA_CTK_DRIVER_ROOT` set there because their NVIDIA driver installer DaemonSet places driver libraries under `/usr/local/nvidia` instead of `/`. They also need `NVIDIA_CTK_DEV_ROOT` set to `/`, because `nvidia-ctk cdi generate` otherwise assumes device nodes live under the driver root too. Ray reads this file, if it exists, when it generates the spec. To use a different file, set `NVIDIA_CTK_ENV_PATH` in the worker's environment. Changes to the file, the driver, or the toolkit take effect in new worker processes.
+
+```bash
+# /etc/nvidia-container-toolkit/nvidia-cdi-refresh.env
+NVIDIA_CTK_DRIVER_ROOT=/usr/local/nvidia
+NVIDIA_CTK_DEV_ROOT=/
+```
+
+:::{note}
+Ray always parses `nvidia-ctk cdi generate`'s stdout, so it clears `NVIDIA_CTK_CDI_OUTPUT_FILE_PATH` after reading this file even if you set it there.
+:::
+
+:::{note}
+* `nvidia-container-toolkit-base` must be version 1.20.1 or later.
+* gVisor is only supported on NVIDIA driver versions it explicitly recognizes; check yours with `runsc nvproxy list-supported-drivers`.
+* MIG isn't supported, since gVisor itself doesn't support it.
+* The worker's user must be able to read and write the GPU device nodes, such as `/dev/nvidiactl`, which Ray opens to detect GPUs and to generate the CDI spec. NVIDIA's default mode, `0666`, allows this. If the driver restricts them to a group, through `NVreg_DeviceFileMode` and `NVreg_DeviceFileGID`, add the worker's user to that group.
+:::
+
+See [GPU access](#gpu-access).
+
 ### Overlayfs root filesystems
 
-By default, a sandbox boots straight from its cached EROFS image, which gVisor mounts inside its own kernel. Nothing on the host can write to that root filesystem before the sandbox starts. If the sandbox is read-only, runsc also can't create the mount points its mounts need but the image lacks, because the EROFS image is immutable and runsc doesn't layer a writable overlay over a read-only root. To compensate for this, Ray may decide to boot the sandbox from an overlayfs root filesystem instead. Ray mounts the cached EROFS image on the host and layers a kernel overlayfs on top of it, which becomes the sandbox's root filesystem. Ray does this in either of two cases, both decided from the sandbox's final OCI spec.
+By default, a sandbox boots straight from its cached EROFS image, which gVisor mounts inside its own kernel with the sandbox's private writable overlay on top. Nothing on the host can write to that root filesystem before the sandbox starts. A sandbox that needs the host to write to it boots from an overlayfs root filesystem instead. Ray mounts the cached EROFS image on the host and layers a kernel overlayfs on top of it, which becomes the sandbox's root filesystem. Ray decides this from the sandbox's final OCI spec.
 
-The first case is a spec with `prestart`, `createRuntime`, or `createContainer` hooks. A Container Device Interface (CDI) spec for a GPU, for example, adds such hooks. They run on the host because they need access to it, but they modify files in the sandbox's root filesystem. On an overlayfs root filesystem, those changes stay private to the sandbox and never reach the cached EROFS image that other sandboxes share.
+A sandbox needs an overlayfs root filesystem when its spec has `prestart`, `createRuntime`, or `createContainer` hooks. A Container Device Interface (CDI) spec for a GPU, for example, adds such hooks. They run on the host because they need access to it, but they modify files in the sandbox's root filesystem. On an overlayfs root filesystem, those changes stay private to the sandbox and never reach the cached EROFS image that other sandboxes share.
 
-The second case is a read-only sandbox whose mounts need mount points the image might lack, such as an explicit `workdir` or the libraries a CDI spec mounts. runsc creates those mount points in the overlayfs root filesystem, and the sandbox still sees a read-only root.
+Every node that runs sandboxes with these hooks, such as GPU sandboxes, needs the tools to support overlayfs root filesystems. A worker with mount privileges mounts them directly, with the kernel's `erofs` driver on a loop device, or with `erofsfuse` if that fails. A worker without them mounts them with `erofsfuse` in a new user namespace for each sandbox, which needs Linux 5.11 or later. A worker running as root maps every id to itself in that namespace, so files keep their owners from the image. A worker running as any other user needs subordinate uids and gids for the Ray user to keep them, at least 65536 of each. Ray maps them with `newuidmap` and `newgidmap` from the `uidmap` package.
 
-Any sandbox can end up in one of these cases, so every node that runs sandboxes needs to install the necessary tools to support overlayfs root filesystems. A worker with mount privileges mounts them directly, with the kernel's `erofs` driver on a loop device, or with `erofsfuse` if that fails. A worker without them mounts them with `erofsfuse` in a new user namespace for each sandbox, which needs Linux 5.11 or later. A worker running as root maps every id to itself in that namespace, so files keep their owners from the image. A worker running as any other user needs subordinate uids and gids for the Ray user to keep them, at least 65536 of each. Ray maps them with `newuidmap` and `newgidmap` from the `uidmap` package.
+If neither kernel EROFS nor FUSE is available, Ray uses an **extracted-rootfs
+fallback**: `fsck.erofs` extracts the cached EROFS image once into a shared lower
+directory, rather than mounting the image. Extraction is locked and
+published atomically. Each sandbox bind-mounts that directory read-only inside its
+own mount namespace and uses a private writable overlay above it. CDI hooks and
+container writes never modify the shared image or lower directory. This needs
+overlayfs and namespace permissions, but not `/dev/fuse` or the kernel EROFS driver.
 
-On a worker that can't mount an overlayfs root filesystem, a sandbox with such hooks fails to start, and a read-only sandbox with missing mount points runs on gVisor's private writable overlay instead, with a warning. For how to fix this, see [Troubleshooting](#troubleshooting).
+On a worker that can't mount an overlayfs root filesystem, a sandbox with such hooks fails to start. For how to fix this, see [Troubleshooting](#troubleshooting).
 
 ## Usage patterns and examples
 
@@ -215,7 +277,11 @@ ray.get(sb.delete.remote())
 
 ### Read, write, upload, and download files
 
-Write source files directly into the sandbox, or upload local files from the host before execution. By default, the root filesystem is read-only and the configured `workdir`, such as `/workspace`, is the writable scratch space.
+Write source files directly into the sandbox, or upload local files from the host before execution. A sandbox can write anywhere in its root filesystem. Its writes go to a private overlay on top of the image, so they never reach the cached image or another sandbox, and Ray discards them with the sandbox. Set `workdir` to an absolute path, such as `/workspace`, to choose the directory that commands run in. If the image doesn't have that directory, the sandbox starts with an empty one.
+
+:::{note}
+Earlier Ray versions had a `readonly` option, which defaulted to a read-only root filesystem. Ray ignores `readonly=False` with a deprecation warning. `readonly=True` raises a `ValueError`, because no sandbox has a read-only root filesystem anymore.
+:::
 
 ```python
 import textwrap
@@ -260,15 +326,54 @@ ray.get(sb.delete.remote())
 
 ### Cap disk use
 
-A writable sandbox (`readonly=False`) keeps the files it writes in a private overlay, which is a file on the node's disk. Set `disk` to cap that overlay, so that a runaway build or download in one sandbox can't fill the node's disk:
+A sandbox keeps the files it writes in a private overlay, which is a file on the node's disk. Set `disk` to cap that overlay, so that a runaway build or download in one sandbox can't fill the node's disk:
 
 ```python
-sb = sandbox.create(image="python:3.12-slim", readonly=False, disk="10Gi")
+sb = sandbox.create(image="python:3.12-slim", disk="10Gi")
 ```
 
-Writes past the cap fail inside the sandbox with `ENOSPC` ("No space left on device"), and the sandbox keeps running. Deleting files frees space again. `disk` takes the units that `memory` takes and also counts `/tmp`. In-memory mounts such as `/dev/shm` count toward the sandbox's memory instead.
+Writes past the cap fail inside the sandbox with `ENOSPC` ("No space left on device"), and the sandbox keeps running. Deleting files frees space again. `disk` takes the units that `memory` takes and counts everything in the root filesystem, including `/tmp` and the `workdir`. In-memory mounts such as `/dev/shm` count toward the sandbox's memory instead.
 
-A `readonly=True` sandbox keeps its root filesystem read-only, so `disk` caps its `workdir` instead. The `workdir`'s writes then go to a file on the node's disk that the cap bounds, rather than straight to the `workdir`'s directory on the node. A read-only sandbox without a `workdir` has nothing writable to cap, so `disk` requires `readonly=False` or a `workdir`.
+:::{note}
+A sandbox without `disk` has no cap, so it can write until the node's disk is full. Set `disk` on sandboxes that run untrusted code.
+:::
+
+### Commit a sandbox to an image
+
+Call `commit()` on a sandbox actor to push the sandbox's base image and root filesystem changes to a registry.
+Commit leaves the sandbox in the state it was in: a running sandbox is paused only while its changes are exported, and a paused sandbox stays paused.
+The image doesn't include bind mounts or changes made from the host.
+Registry credentials come from `$DOCKER_CONFIG/config.json` on the node that runs the sandbox, and must allow push.
+
+```python
+import ray
+from ray.experimental import sandbox
+
+sb = sandbox.create(image="python:3.12-slim")
+ray.get(sb.exec.remote("pip install httpx"))
+image = ray.get(sb.commit.remote("myregistry.azurecr.io/tools/python:with-httpx"))
+sandbox.create(image=image)
+```
+
+The method returns an immutable image reference such as `myregistry.azurecr.io/tools/python@sha256:...`.
+Commit requires a registry base image with a cached manifest and config.
+For an image cached without this metadata, pull it into a fresh cache and recreate the sandbox before committing.
+
+:::{note}
+A sandbox actor runs one call at a time, so calls such as `exec()` wait until a commit finishes pushing.
+:::
+
+`SandboxRuntime.commit()` does the same for a sandbox that you manage without an actor:
+
+```python
+from ray.experimental.sandbox.runtime import SandboxRuntime
+
+runtime = SandboxRuntime()
+instance = runtime.create("python:3.12-slim")
+runtime.exec(instance, ["pip", "install", "httpx"])
+image = runtime.commit(instance, "myregistry.azurecr.io/tools/python:with-httpx")
+runtime.create(image)
+```
 
 ### Schedule a Sandbox actor with custom resources
 
@@ -304,6 +409,64 @@ ray.get(sandbox_actor.delete.remote())
 
 When a command runs past its `timeout`, Ray kills it and every process it started, and `exec` raises `SandboxTimeoutError`. Only a daemon keeps running: a process that left the command's session with `setsid` and whose parent has exited. Output bytes that aren't valid UTF-8 come back as U+FFFD replacement characters.
 
+### GPU access
+
+Because `Sandbox` is a standard Ray actor, you can request GPUs with `num_gpus` the same way you would for any other actor. Unlike `cpu` and `memory`, however, there is no way to further limit the number of GPUs seen by a sandbox once the actor is scheduled. Sandbox support for GPUs requires `nvidia-container-toolkit-base` on the node (see [Requirements](#requirements)) and gVisor `release-20260520.0` or newer, the first release that runs the `createContainer` hooks in a GPU's CDI spec. A gVisor built from source needs a checkout from at least that release.
+
+Sandbox GPU ids number GPUs in NVML's order, which is PCI bus order. CUDA numbers them fastest first by default, so on nodes with mixed GPU models, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` in the Ray node's environment so that other workloads number GPUs the same way.
+
+```python
+import ray
+from ray.experimental.sandbox import Sandbox
+
+ray.init()
+
+sandbox_actor = Sandbox.options(num_gpus=1).remote(
+    image="nvidia/cuda:12.4.0-base-ubuntu22.04",
+)
+
+result = ray.get(sandbox_actor.exec.remote("nvidia-smi"))
+print(result.stdout)
+
+ray.get(sandbox_actor.delete.remote())
+```
+
+You can also create a GPU enabled sandbox inside a pre-existing actor using `SandboxRuntime.create()`. Instead of passing `num_gpus`, you pass a `gpu_ids` field to specify which of the GPUs that have been granted to the surrounding actor should be isolated inside the sandbox. This allows a single actor with multiple GPUs to manage several sandboxes, each pinned to a different GPU.
+
+```python
+import ray
+from ray.experimental.sandbox.runtime import SandboxRuntime
+
+@ray.remote(num_gpus=2)
+class GpuSandboxPool:
+    def __init__(self, image: str):
+        self.runtime = SandboxRuntime()
+        self.sandboxes = {
+            gpu_id: self.runtime.create(image=image, gpu_ids=[gpu_id])
+            for gpu_id in [str(i) for i in ray.get_gpu_ids()]
+        }
+
+    def gpu_ids(self):
+        return list(self.sandboxes)
+
+    def exec_on(self, gpu_id: str, command: str):
+        return self.runtime.exec(self.sandboxes[gpu_id], command)
+
+    def close(self):
+        for sandbox_id in self.sandboxes.values():
+            self.runtime.delete(sandbox_id)
+
+pool = GpuSandboxPool.remote(image="nvidia/cuda:12.4.0-base-ubuntu22.04")
+gpu_id = ray.get(pool.gpu_ids.remote())[0]
+result = ray.get(pool.exec_on.remote(gpu_id, "nvidia-smi"))
+print(result.stdout)
+ray.get(pool.close.remote())
+```
+
+Ray validates `SandboxRuntime.create()`'s `gpu_ids` the same way as a `Sandbox`'s assigned GPUs. A sandbox can only access GPUs Ray assigned to the calling actor or task, and sandbox creation fails if Ray assigned it none.
+
+To request NVIDIA profiling capabilities, pass `env={"NVIDIA_DRIVER_CAPABILITIES": "compute,utility,profiling"}` when you create the GPU sandbox. Ray forwards this value to runsc's `--nvproxy-allowed-driver-capabilities` flag. Without an explicit request, gVisor uses `compute,utility`. The image's environment cannot raise the allowed capabilities.
+
 ### Manage sandboxes inside custom actors with SandboxRuntime
 
 If you're building custom RL environment actors or specialized rollout workers, embed `SandboxRuntime` directly inside your custom actors for fine-grained sandbox lifecycle control:
@@ -336,6 +499,8 @@ ray.get(pool.close.remote())
 ```
 
 A sandbox doesn't outlive the Ray worker that creates it. When the worker exits or crashes, Ray stops the processes the worker started, and the sandbox with them, so an actor that dies without deleting its sandboxes doesn't leak their CPU and memory. Sandbox creation on the node then deletes what they left on disk, in the background and at most once a minute per process: runsc's state, the writable overlay, and the image cache's record that the sandbox uses the image. A sandbox created outside a Ray worker, such as by a driver script, keeps running after its creator exits until that cleanup stops it, so delete those explicitly.
+
+See [GPU access](#gpu-access) above for giving each sandbox in a pool like this its own GPU.
 
 ### Checkpoint and restore sandboxes
 
@@ -401,13 +566,25 @@ res = ray.get(resumed_sb.exec.remote("cat /workspace/state.txt"))
 
 :::{note}
 * **Rootless mode:** gVisor's checkpoint and restore mechanism requires `rootless=False` and `SYS_PTRACE` capabilities inside worker containers to dump process memory maps and namespaces.
-* **Node-local storage:** A checkpoint only resides on the worker node that took it, such as under `/tmp/ray` or on a local NVMe SSD. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`, and reserves the checkpointed sandbox's CPU and memory unless you override them.
-* **Overrides on restore:** `sandbox.restore()` accepts `cpu`, `memory`, `env`, `dns`, and `cidr_allowlist` overrides. The saved state depends on `image`, `network`, `readonly`, `capabilities`, `disk`, and, on a read-only root filesystem, `workdir`, so restore raises an error if you pass a different value for any of them. A sandbox created with an `_oci_spec_transform_fn` must be restored with the same function, because the checkpoint can't save it.
+* **Node-local vs. shared storage:**
+  * **Node-local storage (default, `remote=False`):** When saving to local disk or NVMe SSD (such as `/tmp/ray`), the checkpoint only resides on that worker node. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`.
+  * **Shared storage (`remote=True`):** When saving to a filesystem that every node mounts at the same path (such as NFS, Filestore, or Cloud Storage FUSE), pass an absolute path and `remote=True`, as in `base_sb.checkpoint.remote(checkpoint_path, remote=True)`. Ray can then schedule restored sandboxes on any node in the cluster. Every node must build the sandbox's image identically (see the image builds note below), and host paths in `mounts` must exist on every node. Checkpoints keep the owners of the sandbox's files, so the storage must let root set owners: export NFS with `no_root_squash`.
+* **Overrides on restore:** `sandbox.restore()` accepts `cpu`, `memory`, `env`, `dns`, and `cidr_allowlist` overrides. The saved state depends on `image`, `network`, `workdir`, `capabilities`, `disk`, and `mounts`, so restore raises an error if you pass a different value for any of them. A sandbox created with an `_oci_spec_transform_fn` must be restored with the same function, because the checkpoint can't save it.
+* **Read-only sandboxes:** Earlier Ray versions could create a sandbox with a read-only root filesystem through `readonly=True`. Restore refuses a checkpoint of one, because its saved state depends on that root filesystem.
 * **Egress allowlist:** a checkpoint saves the allowlist in force when it's taken, including changes from `set_egress_allowlist()`.
 * **Checkpoint path:** `checkpoint()` replaces an earlier checkpoint at the same path, but refuses a non-empty directory that doesn't hold one.
-* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, or its tag moved, since the checkpoint, restore fails with an error that says so.
+* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, its tag moved, or another node built it differently, restore fails with an error that says so.
 * **Compression:** `checkpoint(compression="flate-best-speed")` writes a smaller checkpoint. gVisor loads guest memory in the background only from uncompressed checkpoints, so a sandbox restored from a compressed one starts after all of its memory is loaded.
 :::
+
+### Share host files read-only
+
+`mounts` maps sandbox paths to host paths, for example
+`mounts={"/data": "/srv/inbox/sandbox-1"}`. gVisor mounts each one read-only, so code in
+the sandbox can read the files but can't change them. Files that appear under a mounted
+host directory after the sandbox starts show up inside it too. You can hand a running
+sandbox its inputs by hardlinking them in from a cache. Give each sandbox its own
+directory to avoid exposing another sandbox's inputs.
 
 ### Pass custom OCI configurations to gVisor
 
@@ -466,7 +643,11 @@ ray.get(sb.delete.remote())
 
 ## Container images
 
-Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon, flattens its layers, and caches the result under `/tmp/ray/sandbox/images` on the node for reuse by subsequent sandboxes on that node using the same image. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Sandboxes with write access to the filesystem get their own private writable overlay on top of the cached root filesystem. A `readonly=True` sandbox whose mounts need mount points the image might lack, such as an explicit `workdir`, boots from an overlayfs root filesystem instead, because runsc can't create mount points in a read-only image. On a worker that can't mount one, the sandbox gets a writable root filesystem, and Ray discards its writes with the sandbox. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems). A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon. It keeps the image's layers in a node-wide layer cache, flattens them, and caches the result under `/tmp/ray/sandbox/images` on the node. Later sandboxes on that node that use the same image reuse the cached result. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+
+The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Each sandbox gets its own private writable overlay on top of the cached root filesystem, and Ray discards the overlay with the sandbox. A sandbox whose OCI spec has hooks that run on the host boots from an overlayfs root filesystem instead. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
+
+With erofs-utils 1.8 or later, every build of an image is byte-identical while files keep their modification times. That holds on any node and after the image is evicted and rebuilt, as long as every node runs the same erofs-utils version. Different versions, such as 1.8 and 1.9, build different images from the same tree, so Ray rebuilds a cached image when the node's erofs-utils version changes. Versions before 1.8 build an identical layout but stamp each build with its own time.
 
 ### Pull from private registries
 
@@ -511,7 +692,38 @@ The role needs `ecr:GetAuthorizationToken`, `ecr:BatchGetImage`, and `ecr:GetDow
 
 ### Bound the image cache
 
-The cache is bounded so that a node that runs many distinct images doesn't fill its disk. Before each pull, Ray evicts the least recently extracted images until the cache fits under the cap and the filesystem that holds the cache has a minimum of free space, so the cache gives way when sandboxes' writable overlays, logs, or spilled objects fill the disk. Images that a running sandbox uses are never evicted. The cap defaults to half of the filesystem and the free-space floor to a tenth of it, the level at which the kubelet starts evicting Pods. Set `RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES` and `RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES` on worker nodes to choose either in bytes, or set both to `0` to disable eviction.
+The cache bounds both EROFS images and downloaded layers so that a node that runs many distinct images doesn't fill its disk. Before each pull, Ray evicts the least recently used layers, then the least recently extracted images until the combined cache fits under the cap and the filesystem that holds the cache has a minimum of free space. Once the pulled image is in the cache, Ray checks the cap again. A sandbox whose image is already cached doesn't pull it, and it evicts only when the filesystem is below that minimum. So the cache still gives way when sandboxes' writable overlays, logs, or spilled objects fill the disk. Images that a running sandbox uses are never evicted. The cap defaults to half of the filesystem and the free-space floor to a tenth of it, the level at which the kubelet starts evicting Pods. Set `RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES` and `RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES` on worker nodes to choose either in bytes, or set both to `0` to disable eviction.
+
+### Layer cache
+
+Ray verifies downloaded image layers against their digests and stores them in `/tmp/ray/sandbox/images/.blobs/sha256/<digest>`. Images and tags that share layers reuse these files. Rebuilding an evicted image downloads only layers the node no longer has. Concurrent pulls of the same layer, from any process on the node, download it once. A cached image's EROFS file doesn't depend on its layers, so evicting layers doesn't affect a running sandbox.
+
+### Place sandboxes on the node that caches their image
+
+A cold pull of a large image takes a minute or more, and every node that runs an image caches its own copy. So that sandboxes of one image share a node's cache, {func}`~ray.experimental.sandbox.create` and the HTTP and gRPC APIs prefer one node for each image, chosen among the nodes that could host the sandbox. The choice is a hash of the image and the node IDs, so every process picks the same node without coordination. That holds even for a burst of sandboxes that start before any pull finishes. A node that joins or leaves the cluster moves only a share of the images. The preference is soft. When that node lacks the resources for another sandbox, Ray schedules it as usual.
+
+Ray doesn't apply the preference to an image in a local tar archive, because the archive is on one node only. It also doesn't apply it when the caller runs in a placement group. Nor does it apply it when the caller's `RAY_SANDBOX_BACKEND` selects a backend that keeps no image cache on the Ray node, such as `substrate`. A custom backend says so by setting `caches_images_on_node = False` on its class.
+
+An actor that creates sandboxes with `SandboxRuntime` gets the same preference from {func}`~ray.experimental.sandbox.image_scheduling_strategy`. Pass it the actor's resource requests, so that only nodes that can host the actor count:
+
+```python
+import ray
+from ray.experimental.sandbox import SandboxRuntime, image_scheduling_strategy
+
+ray.init()
+
+@ray.remote
+class Rollout:
+    def __init__(self, image: str):
+        self.runtime = SandboxRuntime()
+        self.sandbox = self.runtime.create(image=image)
+
+image = "python:3.12-slim"
+rollout = Rollout.options(
+    num_cpus=1,
+    scheduling_strategy=image_scheduling_strategy(image, num_cpus=1),
+).remote(image)
+```
 
 ### Route Docker Hub pulls through a mirror
 
@@ -560,7 +772,6 @@ sb = sandbox.create(
     image="python:3.10-slim",
     network="public",
     capabilities=DOCKER_DEFAULT_CAPABILITIES,
-    readonly=False,
 )
 ```
 
@@ -601,7 +812,6 @@ sb = sandbox.create(
     network="public",
     cidr_allowlist=["internet:443", "10.0.0.84:8000"],
     capabilities=DOCKER_DEFAULT_CAPABILITIES,
-    readonly=False,
 )
 ```
 
@@ -653,7 +863,6 @@ instance_id = runtime.create(
     image="python:3.12-slim",
     network="public",
     cidr_allowlist=["internet:443"],
-    readonly=False,
 )
 
 # Install a package over HTTPS.
@@ -702,7 +911,114 @@ Some virtual private clouds (VPCs) block outbound port 53 to public resolvers, s
 
 When you pass `dns`, Ray checks that the sandbox can reach each resolver before it hands you the sandbox. If the sandbox can't reach one, creation fails with an error that names the resolver, instead of every name lookup failing inside the sandbox.
 
+To change the default for every sandbox on a node, set `RAY_SANDBOX_DEFAULT_DNS` on the worker nodes to a comma-separated list of IPv4 addresses, such as `RAY_SANDBOX_DEFAULT_DNS=10.0.0.2`. A sandbox's own `dns` still takes precedence. An entry that isn't an IPv4 address, or that's a loopback address such as `127.0.0.53`, makes `public` sandbox creation fail. Ray checks that a sandbox can reach the node's resolvers the same way that it checks `dns`, until a sandbox in the worker process reaches them.
+
 If the sandbox can't reach any resolver, `network="host"` uses the node's own `/etc/resolv.conf`. It also gives the sandbox the node's whole network, including every Ray port and instance metadata, so use it only for trusted code. Configure anything beyond that through the OCI spec. See [Pass custom OCI configurations to gVisor](#pass-custom-oci-configurations-to-gvisor).
+
+## Sandbox backends
+
+`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
+
+A backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
+
+Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
+
+### gVisor backend
+
+The default `gvisor` backend runs each sandbox on the Ray node that creates it, in gVisor's `runsc` user-space kernel. See [What is gVisor?](#what-is-gvisor) and [Requirements](#requirements). Its `ImageManager` pulls images and caches them on the node as EROFS files that gVisor mounts. See [Container images](#container-images). The node's cgroups enforce `cpu` and `memory`, as [Enforce resource limits](#enforce-resource-limits) describes, and the node filters a public sandbox's traffic, as [Networking and DNS](#networking-and-dns) describes. `checkpoint()` saves a sandbox's memory and file system to a directory on the node's disk, or on storage that every node mounts with `remote=True`. `restore()` starts new sandboxes from that directory. See [Checkpoint and restore sandboxes](#checkpoint-and-restore-sandboxes). The gVisor backend supports every `SandboxConfig` option and `SandboxRuntime.commit()`.
+
+### Agent Substrate backend
+
+The `substrate` backend runs each sandbox as an Agent Substrate environment through the ate-env-api service, instead of as a gVisor sandbox on the Ray node.
+
+#### Install and configure the Substrate backend
+
+The backend needs the `ate-env-rl` Python package, which Ray doesn't install:
+
+```bash
+pip install ate-env-rl
+```
+
+The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
+
+Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `RAY_SUBSTRATE_ENDPOINT` | The ate-env-api `host:port`. The default is `ate-env-api.ate-env.svc:7777`. |
+| `RAY_SUBSTRATE_AUTH_TOKEN_FILE` or `RAY_SUBSTRATE_AUTH_TOKEN` | The bearer token for ate-env-api, as a file that holds it or as the token itself. The backend strips surrounding whitespace and treats a blank value as unset. |
+| `RAY_SUBSTRATE_ATESPACE` | The atespace of the environments. The default is `ate-env`. |
+| `RAY_SUBSTRATE_TEMPLATE` | The template of the environments that the process creates. When unset, ate-env-api uses its default template. |
+| `RAY_SUBSTRATE_WORKER_SELECTOR` | The worker selector, as `<key>=<value>,...`, of the environments that the process creates and copies, such as `ate-env/domain=d3`. When unset, Substrate places them. |
+| `RAY_SUBSTRATE_SUSPEND_MODE` | `local` or `durable` snapshots. The default is `local`. |
+| `RAY_SUBSTRATE_RPC_TIMEOUT_S` | The deadline, in seconds, of a control call that has no timeout of its own, such as create, suspend, delete, status, and file calls. The default is 300. `exec()` without `timeout` has no deadline, as on gVisor. |
+
+To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process. Copies that `restore()` makes get the restoring worker's selector but keep the checkpoint's template, so restore checkpoints on nodes of the same CPU family.
+
+:::{warning}
+Don't use the backend before `os.fork()`. Its gRPC channel doesn't survive a fork, so in the child of a process that made calls, every call raises `SandboxError`. Fork before the first call, or start workers with the `spawn` start method.
+:::
+
+#### Sandbox options on Substrate
+
+The Substrate template decides a sandbox's resources, network, and isolation, so the backend handles `SandboxConfig` options differently from gVisor. `create()` raises `SandboxCreationError` for the options that the backend can't honor: `mounts`, `cidr_allowlist`, `dns`, `capabilities`, `gpu_ids`, a non-zero `disk`, `oom_score_adj`, and any `network` other than the default `"none"`. Capabilities equal to `DOCKER_DEFAULT_CAPABILITIES` count as unset, because the HTTP API passes them when a request names none.
+
+The backend handles the remaining options as follows:
+
+- The backend doesn't enforce `cpu` and `memory`, and logs that once per process. A `Sandbox` actor still reserves its CPU and memory on the Ray node, although the sandbox runs on a Substrate node.
+- The backend ignores `rootless` and `_oci_spec_transform_fn`.
+- `env` and `shell` work as on gVisor. Images must be pinned by digest.
+- `workdir` works as on gVisor. Commands run there, relative file paths resolve against it, and the first command that finds it missing creates it. Without `workdir`, commands and relative paths use `/`, not the image's `WORKDIR`.
+- `restore()` applies the same rules to the options you pass it. It honors `env`, an absolute `workdir`, and `shell`, and records `cpu` and `memory` for later checkpoints. A restored sandbox lives in its checkpoint's atespace, whatever `RAY_SUBSTRATE_ATESPACE` the restoring process has.
+
+With the default network, the backend asks for an egress policy that denies all egress, when ate-env-api lists the `egress_policy` feature and the installed `ate-env-rl` can send one. An ate-env-api that lists `default_egress_policy` applies its default policy to a sandbox created without one. The backend refuses to create sandboxes on such a server with an `ate-env-rl` that can't send a policy. An ate-env-api with neither feature leaves egress to the template, so use a template without egress where sandboxes must have none. Copies from `restore()` and `checkpoint(leave_running=True)` get their source's egress policy.
+
+A new sandbox starts suspended, so `get_status()` reports `PAUSED` until its first command or file call wakes it. gVisor reports `RUNNING` instead. Calls work in either state.
+
+#### Commands and files on Substrate
+
+A string command runs with the sandbox's shell, and a list command runs as given, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported. `pause()` suspends the sandbox, and `resume()` does nothing, because the next call wakes it. `write_file(append=True)` reads the file's size and then writes at that offset, so it isn't atomic against other writers.
+
+`exec()` fails at once when its `timeout` isn't positive. When the timeout expires, the guest kills the command, and the backend waits at most a few seconds for the command's output stream. Without a timeout, `exec()` waits as long as the stream stays open.
+
+:::{caution}
+A descendant process that leaves the command's session, for example with `setsid`, and keeps its stdout or stderr open isn't killed when the timeout expires. It keeps the stream open and counts against the guest's limit of 10 concurrent processes until it exits.
+:::
+
+The guest truncates a command's output past 10 MiB and adds a note at the end, and the command still exits normally. Some ate-env-guest releases also fail with `RESOURCE_EXHAUSTED` when a command writes more than 4 MiB of output that the backend hasn't read yet. Write large output to a file in the sandbox and read it with `read_file()`, which has neither limit.
+
+#### Checkpoints on Substrate
+
+A Substrate checkpoint is a suspended environment that belongs to the checkpoint. The following table describes each checkpoint operation:
+
+| Operation | Substrate backend |
+| --- | --- |
+| `checkpoint(sid, leave_running=False)` | Suspends the sandbox, which becomes the checkpoint. In this process, `exec(sid)` then raises an error and `delete(sid)` does nothing. |
+| `checkpoint(sid, leave_running=True)` | Copies the sandbox into a new suspended environment, which becomes the checkpoint. The sandbox keeps its state, and its later changes don't reach the checkpoint. The fork pauses the sandbox for the length of the call, and its next command wakes it. |
+| `checkpoint(sid)` without `checkpoint_path` | Returns a `substrate://` handle that restores on any node. Each checkpoint has its own handle. `ray.experimental.sandbox.restore()` also accepts the handle as a string. |
+| `checkpoint(sid, checkpoint_path, remote=...)` | Writes a manifest that `ray.experimental.sandbox.restore()` reads, in files that only the user can read, as on gVisor. `remote` says whether every node mounts the path, which must then be absolute. Like gVisor, it refuses a non-empty directory that holds no checkpoint. |
+| `restore(checkpoint)` | Returns a new sandbox copied from the checkpoint with one fork call, and leaves the checkpoint in place. If a new checkpoint replaced the one it copied during the fork, the backend deletes the copy and copies the new checkpoint instead, while `timeout_seconds` lasts. |
+| `restore(checkpoint, resume_in_place=True)` | Returns the checkpointed environment itself, without a remote call. Substrate wakes it on its next command. The checkpoint is used up, and another restore of it raises `SandboxError`. |
+| `delete(copy)` | Deletes that sandbox only. |
+| `SandboxRuntime.delete_checkpoint(checkpoint)` | Deletes the checkpoint's environment and files, but keeps the files of a new checkpoint that another call wrote at the same path in the meantime. A new checkpoint at the same path also replaces the old one. |
+
+Each checkpoint holds a suspended environment until you delete it, resume it in place, or replace it. Call `delete_checkpoint()` on checkpoints that copy flows no longer need. A loop that checkpoints and restores once per step should restore with `resume_in_place=True`, so that each step reuses one environment instead of leaving a checkpoint environment behind.
+
+Substrate refuses concurrent forks of one environment, so concurrent copies of one checkpoint run one at a time. The backend retries a busy fork until the restore's `timeout_seconds` runs out. For a fan-out of N copies of one checkpoint, pass a `timeout_seconds` of about N times the fork latency.
+
+With the `local` suspend mode, a snapshot reaches object storage in the background. If the Substrate node fails before then, the checkpoint is lost.
+
+A checkpoint of a sandbox that never ran has no snapshot to copy when its template has no ready golden snapshot. In that case, the backend wakes the sandbox with one short command and forks again.
+
+A path checkpoint keeps its state, which is its environment and whether it was resumed or deleted, in a lock file in `checkpoint_path`. The backend reads and writes that state under an `flock` on the file. Writes, resumes in place, and deletes take an exclusive lock, and copies take a shared lock before and after their fork. This coordination works across the processes of one node, and on shared storage with POSIX locks, such as NFS, because the lock bypasses cached directory entries.
+
+:::{note}
+On NFS that several nodes share, mount with `lookupcache=positive`. Otherwise, a node that looked up a checkpoint's lock file before another node created it can miss the file for as long as it caches directory entries, which `acdirmin` sets.
+:::
+
+:::{caution}
+A `substrate://` handle has no lock file, so the backend tracks a used-up handle in one process only. Another process, such as another `Sandbox` actor, can still resume in place a handle that one process resumed or deleted. It then shares the environment, or finds the environment gone on its first call. Coordinate handles across processes yourself, or use a path checkpoint.
+:::
 
 ## Architecture
 
@@ -756,8 +1072,7 @@ The Ray Sandboxes subsystem has the following layers:
 Ray Sandboxes implement multi-layered defense-in-depth isolation:
 
 * **System call interception**: gVisor's Sentry application kernel intercepts system calls in user space, isolating untrusted code from the host Linux kernel.
-* **Read-only root filesystem**: Ray mounts base container filesystems read-only (`readonly=True`) with an isolated copy-on-write overlay directory per sandbox.
-* **Restricted working directory**: Only the explicit `workdir`, such as `/workspace`, is mounted read-write for application artifacts.
+* **Private root filesystem**: Sandboxes that use the same image share one cached copy of it, which none of them can change. Each sandbox writes to its own copy-on-write overlay on top of it. No other sandbox sees those writes, and Ray discards them with the sandbox.
 * **Network containment**: By default, `network="none"` disables all outbound network interfaces, which prevents untrusted code from making external API calls or scanning the internal cluster network. When code needs the internet, `network="public"` gives it the public internet without the node's resolver configuration or network identity. Its egress filter keeps instance metadata and the Kubernetes API Service closed whatever the allowlist says, and its default allowlist leaves out internal addresses as a best effort. See [What can a public sandbox reach?](#what-can-a-public-sandbox-reach)
 * **Resource quotas**: Ray configures a host cgroup v2 for each limited sandbox. CPU bandwidth and memory limits apply to the sandbox runtime and its helpers. A `disk` cap bounds a sandbox's writable overlay on the node's disk.
 
@@ -816,7 +1131,7 @@ All endpoints sit under `/api/v1`. Except for `GET /health`, they require `Autho
 | `DELETE /sandboxes/{id}` | Terminate the sandbox and its actor. Idempotent from any state. Answers `terminating` instead of `terminated` when the actor is still being scheduled or busy tearing down. It finishes and exits on its own. |
 | `POST /sandboxes/{id}/execs` | Start a command. Returns `202` with an `exec_id`, or `409` while the sandbox isn't running. A string command runs under the sandbox's shell, `/bin/bash` by default and configurable per sandbox and per exec via `shell`. A list runs argv-style. |
 | `GET /sandboxes/{id}/execs/{exec_id}?wait_seconds=N` | Exec status and result: `running`, `completed` with `exit_code`, `stdout`, and `stderr`, `timeout`, or `error`. Output is capped per stream by `max_output_bytes` with a loud truncation marker. |
-| `PUT /sandboxes/{id}/files?path=/abs/path` | Write the raw request body to a file in the sandbox. Returns `413` above `max_file_bytes`, and `409 write_failed` when the sandbox can't write the path, such as a directory or a read-only root filesystem. Pass `append=true` to extend the file, which lets clients chunk large uploads under proxy body-size limits. |
+| `PUT /sandboxes/{id}/files?path=/abs/path` | Write the raw request body to a file in the sandbox. Returns `413` above `max_file_bytes`, and `409 write_failed` when the sandbox can't write the path, such as a directory or a read-only mount. Pass `append=true` to extend the file, which lets clients chunk large uploads under proxy body-size limits. |
 | `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. |
 
 Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
@@ -824,7 +1139,8 @@ Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..
 Keep this server behavior in mind:
 
 * **TTL**: Every sandbox gets a TTL that reclaims both the sandbox and its hosting actor. Request it with `ttl_seconds`, capped and defaulted by the server's `max_ttl_seconds`.
-* **Resources**: `resources` separates cluster reservations from enforced sandbox budgets. `cpu_request`, `memory_request_mb`, and `custom` Ray resources reserve cluster capacity, and custom resources such as `{"gvisor": 1}` pin sandboxes to runsc-equipped nodes. `cpu_limit` and `memory_limit_mb` become host cgroup caps on provisioned nodes, and creation fails if the node can't enforce them. Requests default to the limits. `disk_limit_mb` caps the writable root filesystem (see [Cap disk use](#cap-disk-use)) and requires `readonly: false` or a `workdir`.
+* **Resources**: `resources` separates cluster reservations from enforced sandbox budgets. `cpu_request`, `memory_request_mb`, and `custom` Ray resources reserve cluster capacity, and custom resources such as `{"gvisor": 1}` pin sandboxes to runsc-equipped nodes. `cpu_limit` and `memory_limit_mb` become host cgroup caps on provisioned nodes, and creation fails if the node can't enforce them. Requests default to the limits. `disk_limit_mb` caps the sandbox's root filesystem overlay. See [Cap disk use](#cap-disk-use).
+* **Root filesystem**: Every sandbox has a writable root filesystem. Earlier versions accepted a `readonly` field. The server ignores `readonly: false` and answers `422` to `readonly: true`.
 * **Capabilities**: By default sandboxes get Docker's default Linux capability set so images behave the way they do under Docker. Ray's own default is far narrower and breaks `apt-get` and `tar`. The sets are written exactly, so `capabilities: []` runs the sandbox with no capabilities at all.
 * **Network modes**: The server accepts `none`, the default, and `public`. It answers `403 forbidden` to `host` and `sandbox` unless its `allowed_network_modes` setting lists them, and to `rootless: false` unless you set `allow_rootful`. `host` gives a sandbox the node's network and every Ray port on it, and `sandbox` needs a rootful runsc, so allow them only for trusted clients. See [Networking and DNS](#networking-and-dns).
 * **Egress allowlists**: A `public` sandbox takes `cidr_allowlist` at creation, with the same entries and defaults as the Python API. See [Restrict egress to an allowlist](#restrict-egress-to-an-allowlist). The HTTP API can't change the allowlist afterward.
@@ -842,7 +1158,7 @@ serve run ray.experimental.sandbox.http.app:build_app
 ```bash
 curl -s -H "Authorization: Bearer dev-token" \
   -H "Content-Type: application/json" \
-  -d '{"image": "busybox:latest", "readonly": false, "shell": "/bin/sh"}' \
+  -d '{"image": "busybox:latest", "shell": "/bin/sh"}' \
   http://localhost:8000/api/v1/sandboxes
 ```
 
@@ -1053,7 +1369,6 @@ For detailed signatures, parameters, and return types, see {ref}`ray-sandbox-ref
 * **`Failed to write the egress ruleset`**: Ray couldn't build a `public` sandbox's ruleset, so it didn't start the sandbox. The message names the cause, which is an entry in `RAY_SANDBOX_EGRESS_DENY` that isn't an IP address or network, a `dns` entry that isn't an IP address, or a failed lookup of the cluster's nodes in GCS.
 * **A `public` sandbox can't reach a service on your network**: The default allowlist blocks private networks. Add the service's address and port to `cidr_allowlist`, such as `10.0.0.84:8000`. On Kubernetes clusters that translate Service IPs, list the addresses of the Service's Pods. See [Restrict egress to an allowlist](#restrict-egress-to-an-allowlist).
 * **Connections from a `public` sandbox hang or fail**: The egress filter blocked them. A blocked TCP connection times out, and a blocked UDP packet fails at once with `Operation not permitted`. `public` sandboxes have no IPv6 route, so IPv6 connections fail with `Network is unreachable`.
-* **Warning `readonly=True, but this worker can't mount an overlayfs rootfs`**: The sandbox's mounts need mount points its image might lack, such as an explicit `workdir`, and the worker can't mount an overlayfs root filesystem to create them. The sandbox still runs, but on a writable root whose writes Ray discards with the sandbox. For the cause, see the `Can't mount an overlayfs sandbox's rootfs on this node` entry.
 * **`Can't mount an overlayfs sandbox's rootfs on this node`**: The error lists each way Ray tried to mount the image and why it failed. On a worker without mount privileges, the usual causes are an `erofsfuse` that's missing or built without FUSE support, no read-write `/dev/fuse`, or a host or seccomp profile that blocks user namespaces. To check the last one, run `unshare --user --map-root-user --mount true` as the Ray user. On Ubuntu 23.10 and later, AppArmor also blocks mounting inside unprivileged user namespaces by default. Allow it with an AppArmor profile that grants `userns` to the worker's binaries, or with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. On a worker with mount privileges, check for the `erofs` driver, a free loop device, and a working `erofsfuse`. Each worker process checks only once, so restart Ray on the node after a fix.
 * **`gVisor container failed to start: ... rootfs overlay mount failed`**: The worker's test mount worked, but this sandbox's mount failed. With the kernel `erofs` driver, the usual cause is running out of loop devices, which `losetup -f` checks.
 * **`mapping ids failed`**: The worker couldn't write the id maps of a sandbox's user namespace. A worker running as root writes them itself, which needs `CAP_SETUID` and `CAP_SETGID`. For a worker running as any other user, `newuidmap` or `newgidmap` refused to map the Ray user's subordinate ids. Both need to be setuid root or have the equivalent file capabilities, which container image builds, `nosuid` mounts, and `allowPrivilegeEscalation: false` in Kubernetes can each remove. They also need to accept the Ray user's ranges. Check them with `getsubids $USER` and `getsubids -g $USER`, or with `grep "^$USER:" /etc/subuid /etc/subgid` where the node doesn't have `getsubids`.

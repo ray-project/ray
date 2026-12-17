@@ -86,7 +86,6 @@ class SandboxSpec(_SandboxSpecBase, total=False):
     cidr_allowlist: Optional[List[str]]
     shell: Optional[str]
     rootless: bool
-    readonly: bool
     capabilities: Optional[List[str]]
     cpu_limit: Optional[float]
     memory_limit_mb: Optional[int]
@@ -233,6 +232,8 @@ class SandboxHost:
         self._error: Optional[str] = None
         self._created_at = datetime.now(timezone.utc)
         self._status_changed = asyncio.Event()
+        # Set once the sandbox runs, has failed or is terminated.
+        self._boot_over = asyncio.Event()
         self._execs: "OrderedDict[str, _ExecJob]" = OrderedDict()
         # A client's own exec id -> the exec id here: a start retried with the
         # same key (by any API replica) joins the first one.
@@ -339,10 +340,6 @@ class SandboxHost:
                     disk=f"{disk_limit_mb}Mi" if disk_limit_mb is not None else 0,
                     env=dict(self._spec.get("env") or {}),
                     workdir=self._spec.get("workdir"),
-                    # Writability is the runtime's explicit contract: a scratch
-                    # dir exists only for an explicitly passed workdir on a
-                    # readonly rootfs; readonly=False sandboxes are fully
-                    # writable with image WORKDIR content visible.
                     # The API owns the TTL (see _ttl_watchdog); the upstream
                     # runtime stores but never enforces this, and the upstream
                     # actor's timer would reclaim only the sandbox, not the actor.
@@ -355,7 +352,6 @@ class SandboxHost:
                     dns=self._spec.get("dns"),
                     cidr_allowlist=self._spec.get("cidr_allowlist"),
                     capabilities=capabilities,
-                    readonly=bool(self._spec.get("readonly", True)),
                     **create_kwargs,
                 )
             finally:
@@ -491,6 +487,8 @@ class SandboxHost:
 
     def _set_status(self, status: str) -> None:
         self._status = status
+        if status not in _BOOTING_STATUSES:
+            self._boot_over.set()
         # Replace-then-set so current waiters wake once and later waiters
         # block on a fresh event.
         event, self._status_changed = self._status_changed, asyncio.Event()
@@ -516,8 +514,20 @@ class SandboxHost:
             "error": self._error,
         }
 
-    async def describe(self, wait_seconds: float = 0.0) -> Dict[str, Any]:
-        """Report sandbox state, optionally long-polling while it boots."""
+    async def describe(
+        self, wait_seconds: float = 0.0, until_booted: bool = False
+    ) -> Dict[str, Any]:
+        """Report sandbox state, optionally long-polling while it boots.
+
+        Args:
+            wait_seconds: How long to wait while the sandbox boots.
+            until_booted: Wait until the sandbox runs, fails or is terminated
+                rather than for its next status change, such as pulling to
+                starting.
+
+        Returns:
+            The sandbox's state.
+        """
         if self._status == "running" and not self._terminating:
             reason = await asyncio.to_thread(
                 self._runtime.get_termination_reason, self._instance_id
@@ -526,7 +536,7 @@ class SandboxHost:
                 self._error = reason
                 self._set_status("error")
         if wait_seconds > 0 and self._status in _BOOTING_STATUSES:
-            event = self._status_changed
+            event = self._boot_over if until_booted else self._status_changed
             try:
                 await asyncio.wait_for(event.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:
@@ -839,8 +849,7 @@ class SandboxHost:
             )
         except SandboxError as exc:
             # A path the sandbox cannot write (a directory, a read-only
-            # rootfs outside the workdir) is the caller's error, not a
-            # server fault.
+            # mount) is the caller's error, not a server fault.
             return {"error_code": "write_failed", "message": str(exc)}
         return {"ok": True}
 

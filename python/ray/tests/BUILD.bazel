@@ -72,6 +72,7 @@ py_test_module_list(
         "test_multiprocessing_standalone.py",
         "test_node_label_scheduling_strategy.py",
         "test_object_spilling_2.py",
+        "test_on_object_freed_fire.py",
         "test_placement_group.py",
         "test_ray_event_export_task_events.py",
         "test_ray_event_export_worker_events.py",
@@ -85,6 +86,7 @@ py_test_module_list(
         "test_task_events_3.py",
         "test_unavailable_actors.py",
         "test_util_helpers.py",
+        "test_worker_teardown.py",
     ],
     tags = [
         "exclusive",
@@ -320,6 +322,7 @@ py_test_module_list(
     size = "medium",
     files = [
         "accelerators/test_hpu.py",
+        "accelerators/test_mlu.py",
         "accelerators/test_neuron.py",
         "test_actor_bounded_threads.py",
         "test_actor_retry_1.py",
@@ -538,6 +541,7 @@ py_test_module_list(
         "test_bounded_unix_sockets.py",
         "test_component_failures.py",
         "test_concurrency_group.py",
+        "test_consume_once.py",
         "test_core_worker_io_thread_stack_size.py",
         "test_cpu_tensor_zero_copy_serialization.py",
         "test_cross_language.py",
@@ -563,6 +567,7 @@ py_test_module_list(
         "test_numba.py",
         "test_object_out_of_scope_callback.py",
         "test_object_spilling_no_asan.py",
+        "test_on_object_freed.py",
         "test_open_telemetry_metric_recorder.py",
         "test_placement_group_metrics.py",
         "test_protobuf_compatibility.py",
@@ -635,6 +640,7 @@ py_test_module_list(
 py_test_module_list(
     size = "large",
     files = [
+        "rdt/test_nixl_agent_lock.py",
         "rdt/test_nixl_backend_selection.py",
         "rdt/test_nixl_memory_pool.py",
         "rdt/test_rdt_custom.py",
@@ -720,6 +726,7 @@ py_test(
         "custom_setup",
         "exclusive",
         "ha_integration",
+        "no_windows",
         "team:core",
     ],
     deps = [
@@ -802,6 +809,7 @@ py_test_module_list(
     files = [
         "test_autoscaler.py",
         "test_autoscaler_auth_token.py",
+        "test_launch_and_verify_cluster.py",
         "test_symmetric_run.py",
     ],
     tags = [
@@ -927,12 +935,12 @@ py_test_module_list(
         "test_actor.py",
         "test_actor_failures.py",
         "test_cancel.py",
+        "test_consume_once_cross_node.py",
         "test_core_worker_fault_tolerance.py",
         "test_failure.py",
         "test_failure_2.py",
         "test_generators.py",
         "test_global_state.py",
-        "test_multi_node.py",
         "test_object_manager_fault_tolerance.py",
         "test_placement_group_3.py",
         "test_placement_group_5.py",
@@ -960,6 +968,25 @@ py_test_module_list(
         "exclusive",
         "large_size_python_tests_shard_0",
         "team:core",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+# use_all_core_windows: Windows CI runs these on their own instance with no other
+# test containers alongside.
+py_test_module_list(
+    size = "large",
+    files = [
+        "test_multi_node.py",
+    ],
+    tags = [
+        "exclusive",
+        "large_size_python_tests_shard_0",
+        "team:core",
+        "use_all_core_windows",
     ],
     deps = [
         ":conftest",

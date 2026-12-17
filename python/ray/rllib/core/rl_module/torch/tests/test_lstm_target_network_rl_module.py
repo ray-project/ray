@@ -3,13 +3,13 @@ import unittest
 import gymnasium as gym
 import numpy as np
 import torch
-import tree
 
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.apis import TARGET_NETWORK_ACTION_DIST_INPUTS
 from ray.rllib.examples.rl_modules.classes.lstm_containing_rlm import (
     LSTMContainingRLModuleWithTargetNetwork,
 )
+from ray.rllib.utils import tree
 
 
 class TestLSTMContainingRLModuleWithTargetNetwork(unittest.TestCase):

@@ -16,6 +16,8 @@ Utility
    ray.util.tpu.get_current_pod_name
    ray.util.tpu.get_num_tpu_chips_on_node
    ray.util.tpu.get_tpu_coordinator_env_vars
+   ray.util.tpu.get_jax_env_vars
+   ray.util.tpu.get_torchtpu_env_vars
    ray.util.tpu.get_tpu_slice_name_from_node
    ray.util.tpu.get_tpu_nodes_for_slice
    ray.util.tpu.get_num_ready_tpu_slices
@@ -28,6 +30,8 @@ Utility
    ray.util.tpu.slice_placement_group
    ray.util.tpu.SubslicePlacementGroup
    ray.util.tpu.subslice_placement_group
+   ray.util.tpu.TPUHostInfo
+   ray.util.tpu.SliceActorGroup
    ray.util.tpu.run_on_slice
    ray.util.tpu.dispatch
 
