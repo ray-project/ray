@@ -228,9 +228,11 @@ class ReferenceTable:
         # Runtime Environment reference table. The key is serialized runtime env and
         # the value is reference count.
         self._runtime_env_reference: Dict[str, int] = defaultdict(int)
-        # URI reference table. The key is URI parsed from runtime env and the value
-        # is reference count.
-        self._uri_reference: Dict[str, int] = defaultdict(int)
+        # URI reference table. The key is a (URI, URI type) pair parsed from the
+        # runtime env and the value is reference count. The type is part of the key
+        # because two options, like working_dir and py_modules, can use the same URI,
+        # and each option's plugin has to be told when its copy is unused.
+        self._uri_reference: Dict[Tuple[str, UriType], int] = defaultdict(int)
         self._uris_parser = uris_parser
         self._unused_uris_callback = unused_uris_callback
         self._unused_runtime_env_callback = unused_runtime_env_callback
@@ -243,18 +245,19 @@ class ReferenceTable:
 
     def _increase_reference_for_uris(self, uris):
         default_logger.debug(f"Increase reference for uris {uris}.")
-        for uri, _ in uris:
-            self._uri_reference[uri] += 1
+        for uri, uri_type in uris:
+            self._uri_reference[(uri, uri_type)] += 1
 
     def _decrease_reference_for_uris(self, uris):
         default_logger.debug(f"Decrease reference for uris {uris}.")
         unused_uris = list()
         for uri, uri_type in uris:
-            if self._uri_reference[uri] > 0:
-                self._uri_reference[uri] -= 1
-                if self._uri_reference[uri] == 0:
-                    unused_uris.append((uri, uri_type))
-                    del self._uri_reference[uri]
+            key = (uri, uri_type)
+            if self._uri_reference[key] > 0:
+                self._uri_reference[key] -= 1
+                if self._uri_reference[key] == 0:
+                    unused_uris.append(key)
+                    del self._uri_reference[key]
             else:
                 default_logger.warning(f"URI {uri} does not exist.")
         if unused_uris:
