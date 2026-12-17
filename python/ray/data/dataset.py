@@ -5010,11 +5010,11 @@ class Dataset:
 
         Examples:
             >>> import ray
-            >>> ds = ray.data.read_binary_files(
-            ...     "s3://anonymous@ray-example-data/pdf-sample_0.pdf"
+            >>> ds = ray.data.read_tfrecords(
+            ...     "s3://anonymous@ray-example-data/iris.tfrecords"
             ... )
             >>> ds.input_files()
-            ['ray-example-data/pdf-sample_0.pdf']
+            ['ray-example-data/iris.tfrecords']
 
         Returns:
             The list of input files used to create the dataset, or an empty

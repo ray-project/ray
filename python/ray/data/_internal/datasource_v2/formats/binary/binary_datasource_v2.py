@@ -1,4 +1,9 @@
-"""Concrete ``DataSourceV2`` for binary files, behind ``read_binary_files``."""
+"""Concrete ``DataSourceV2`` for binary files, behind ``read_binary_files``.
+
+Built on the shared ``FileStream*`` bases in ``common/``: column pruning, the
+per-task row limit and partition pruning are implemented; filter pushdown is
+not.
+"""
 
 from __future__ import annotations
 

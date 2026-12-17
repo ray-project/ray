@@ -16,15 +16,11 @@ from ray.util.annotations import DeveloperAPI
 class BinaryScanner(FileStreamScanner):
     """Scanner for binary files on DataSource V2.
 
-    Supports column pruning, a per-task row limit and partition pruning, and
-    answers ``count()`` from the listing. Filter pushdown is not claimed.
+    Supports column pruning, a per-task row limit and partition pruning, all
+    inherited from :class:`FileStreamScanner`. Filter pushdown is not
+    implemented. ``count()`` is answered from the listing while no limit or
+    partition predicate is pushed.
     """
-
-    @override
-    def metadata_row_count_is_exact(self) -> bool:
-        """Every file is one row, so the listing counts rows exactly unless a
-        pushdown drops some."""
-        return self.limit is None and self.partition_predicate is None
 
     @override
     def create_reader(self) -> BinaryReader:

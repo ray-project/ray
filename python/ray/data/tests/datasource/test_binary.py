@@ -5,6 +5,7 @@ import pytest
 import snappy
 
 import ray
+from ray.data._internal.logical.operators import ReadFiles
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
@@ -14,12 +15,15 @@ from ray.tests.conftest import *  # noqa
 pytestmark = pytest.mark.usefixtures("datasource_v2")
 
 
-def test_read_binary_files(ray_start_regular_shared):
+def test_read_binary_files(ray_start_regular_shared, datasource_v2):
     with gen_bin_files(10) as (_, paths):
         ds = ray.data.read_binary_files(paths)
-        for i, item in enumerate(ds.iter_rows()):
-            expected = open(paths[i], "rb").read()
-            assert expected == item["bytes"]
+        assert isinstance(ds._logical_plan.dag, ReadFiles) == datasource_v2
+        expected = []
+        for path in paths:
+            with open(path, "rb") as f:
+                expected.append(f.read())
+        assert sorted(extract_values("bytes", ds.take_all())) == sorted(expected)
         # Test metadata ops.
         assert ds.count() == 10
         assert "bytes" in str(ds.schema()), ds
@@ -141,6 +145,29 @@ def test_read_binary_files_shuffle(ray_start_regular_shared, tmp_path):
     assert sorted(extract_values("bytes", ds.take_all())) == [
         bytes([i]) for i in range(5)
     ]
+
+
+@pytest.mark.parametrize("datasource_v2", [False], indirect=True)
+def test_read_binary_files_input_files_v1(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    path = os.path.join(tmp_path, "data.bin")
+    with open(path, "wb") as f:
+        f.write(b"a")
+
+    assert ray.data.read_binary_files(path).input_files() == [path]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_binary_files_input_files_v2(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    path = os.path.join(tmp_path, "data.bin")
+    with open(path, "wb") as f:
+        f.write(b"a")
+
+    # V2 lists files at execution time.
+    assert ray.data.read_binary_files(path).input_files() == []
 
 
 if __name__ == "__main__":
