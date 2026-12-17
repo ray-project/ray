@@ -12,6 +12,7 @@ export type NodeDetail = {
   gpus?: GPUStats[]; // GPU stats fetched from node, 1 entry per GPU
   npus?: NPUStats[]; // Ascend NPU stats fetched from node, 1 entry per device
   tpus?: TPUStats[]; // TPU stats fetched from node, 1 entry per TPU
+  tpuRuntime?: TPURuntimeStats[]; // Unaligned TPU runtime stats when runtime IDs cannot be mapped 1:1 to host TPU indices
   bootTime: number; // start time
   loadAvg: number[][]; // recent 1，5，15 minitues system load，load per cpu http://man7.org/linux/man-pages/man3/getloadavg.3.html
   disk: {
@@ -112,7 +113,18 @@ export type TPUStats = {
   memoryTotal: number;
   tensorcoreUtilization?: number;
   hbmUtilization?: number;
+  dutyCycle?: number;
   processesPids?: ProcessTPUUsage[];
+};
+
+export type TPURuntimeStats = {
+  index: number; // libtpu runtime device_id (may not match host PCI index)
+  name: string;
+  tpuType: string;
+  tpuTopology: string;
+  dutyCycle?: number | null; // percentage (null when absent in JSON)
+  memoryUsed: number; // bytes
+  memoryTotal: number; // bytes
 };
 
 export type NodeDetailExtend = {

@@ -7,6 +7,7 @@ import {
   normalizeAccelerators,
   UnifiedAcceleratorStat,
 } from "../../util/accelerator";
+import { memoryConverter } from "../../util/converter";
 
 export type NodeAcceleratorEntryProps = {
   slot: number;
@@ -31,21 +32,47 @@ const GpuTooltip = ({ gpu }: { gpu: GPUStats }) => {
   );
 };
 
+const formatPercent = (value?: number | null) =>
+  value !== undefined && value !== null && Number.isFinite(value)
+    ? `${value.toFixed(1)}%`
+    : "N/A";
+
 const TpuTooltip = ({ tpu }: { tpu: TPUStats }) => {
-  const tensorcoreUtilization = tpu.tensorcoreUtilization ?? 0;
-  const hbmUtilization = tpu.hbmUtilization ?? 0;
+  const hasAlignedRuntime =
+    Number.isFinite(tpu.memoryTotal) && tpu.memoryTotal > 0;
+  const hasValidMemoryUsed =
+    Number.isFinite(tpu.memoryUsed) && tpu.memoryUsed >= 0;
+  const hasDutyCycle =
+    tpu.dutyCycle !== undefined &&
+    tpu.dutyCycle !== null &&
+    Number.isFinite(tpu.dutyCycle);
 
   return (
     <Box>
       <Typography variant="body2">Name: {tpu.name}</Typography>
-      <Typography variant="body2">Type: {tpu.tpuType}</Typography>
-      <Typography variant="body2">Topology: {tpu.tpuTopology}</Typography>
+      {tpu.tpuType && (
+        <Typography variant="body2">Type: {tpu.tpuType}</Typography>
+      )}
+      {tpu.tpuTopology && (
+        <Typography variant="body2">Topology: {tpu.tpuTopology}</Typography>
+      )}
       <Typography variant="body2">
-        Tensorcore: {tensorcoreUtilization.toFixed(1)}%
+        Tensorcore: {formatPercent(tpu.tensorcoreUtilization)}
       </Typography>
       <Typography variant="body2">
-        HBM Utilization: {hbmUtilization.toFixed(1)}%
+        HBM Bandwidth: {formatPercent(tpu.hbmUtilization)}
       </Typography>
+      {hasAlignedRuntime && hasValidMemoryUsed && (
+        <Typography variant="body2">
+          HBM: {memoryConverter(tpu.memoryUsed)}/
+          {memoryConverter(tpu.memoryTotal)}
+        </Typography>
+      )}
+      {hasAlignedRuntime && hasDutyCycle && (
+        <Typography variant="body2">
+          Duty Cycle: {tpu.dutyCycle?.toFixed(1)}%
+        </Typography>
+      )}
     </Box>
   );
 };
@@ -109,7 +136,8 @@ export const NodeAcceleratorEntry: React.FC<NodeAcceleratorEntryProps> = ({
       <Box sx={{ display: "flex", minWidth: 120 }}>
         <RightPaddedTypography variant="body1">[{slot}]:</RightPaddedTypography>
         {accelerator.utilization !== undefined &&
-        accelerator.utilization !== null ? (
+        accelerator.utilization !== null &&
+        Number.isFinite(accelerator.utilization) ? (
           <UsageBar
             percent={accelerator.utilization}
             text={`${accelerator.utilization.toFixed(1)}%`}
@@ -132,7 +160,7 @@ export const NodeAcceleratorView = ({ node }: { node: NodeDetail }) => {
       {accelerators.length !== 0 ? (
         accelerators.map((acc, i) => (
           <NodeAcceleratorEntry
-            key={acc.uuid || acc.name + acc.index}
+            key={`${acc.type}-${acc.uuid || acc.name}-${acc.index}`}
             accelerator={acc}
             slot={acc.index}
           />
@@ -169,7 +197,7 @@ export const WorkerAcceleratorRow = ({
       }
       return (
         <NodeAcceleratorEntry
-          key={acc.uuid || acc.name + acc.index}
+          key={`${acc.type}-${acc.uuid || acc.name}-${acc.index}`}
           accelerator={acc}
           slot={acc.index}
         />

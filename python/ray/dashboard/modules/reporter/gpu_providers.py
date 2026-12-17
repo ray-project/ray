@@ -85,6 +85,18 @@ class TpuUtilizationInfo(TypedDict):
     memory_total: Bytes
 
 
+class TpuRuntimeUtilizationInfo(TypedDict):
+    """TPU runtime utilization keyed by libtpu runtime device_id."""
+
+    index: int
+    name: str
+    tpu_type: str
+    tpu_topology: str
+    duty_cycle: Optional[float]
+    memory_used: Bytes
+    memory_total: Bytes
+
+
 class GpuProvider(abc.ABC):
     """Abstract base class for GPU providers."""
 

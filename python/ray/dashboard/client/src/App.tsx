@@ -247,10 +247,13 @@ const App = () => {
         const nodeMapByIp = {} as { [key: string]: string };
         let hasAccelerators = false;
         res.data.data.summary.forEach(
-          ({ hostname, raylet, ip, gpus, tpus, npus }) => {
+          ({ hostname, raylet, ip, gpus, tpus, npus, tpuRuntime }) => {
             nodeMap[hostname] = raylet.nodeId;
             nodeMapByIp[ip] = raylet.nodeId;
-            if (!hasAccelerators && hasAnyAccelerator(gpus, tpus, npus)) {
+            if (
+              !hasAccelerators &&
+              hasAnyAccelerator(gpus, tpus, npus, tpuRuntime)
+            ) {
               hasAccelerators = true;
             }
           },

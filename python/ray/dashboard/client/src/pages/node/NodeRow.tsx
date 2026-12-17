@@ -168,7 +168,7 @@ export const NodeRow = ({
       )}
       {showAcceleratorColumns && (
         <TableCell>
-          <NodeAcceleratorMemory node={node} />
+          <NodeAcceleratorMemory node={node} tpuRuntime={node.tpuRuntime} />
         </TableCell>
       )}
       <TableCell>

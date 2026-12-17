@@ -38,9 +38,11 @@ from ray._private.test_utils import (
     wait_until_server_available,
 )
 from ray.core.generated.metrics_pb2 import Metric
+from ray.dashboard.modules.reporter import reporter_agent
 from ray.dashboard.modules.reporter.reporter_agent import (
     METRICS_GAUGES,
     ReporterAgent,
+    TpuRuntimeUtilizationInfo,
     TpuUtilizationInfo,
 )
 from ray.dashboard.modules.reporter.reporter_head import (
@@ -155,6 +157,7 @@ STATS_TEMPLATE = {
     "gpu_processes": {},
     "npus": [],
     "tpus": [],
+    "tpu_runtime": [],
     "network": (13621160960, 11914936320),
     "network_speed": (8.435062128545095, 7.378462703142336),
     "cmdline": ["fake raylet cmdline"],
@@ -953,6 +956,60 @@ def test_stats_payload_accepts_legacy_reporter_without_npus(tmp_path):
     assert parsed_payload.npus == []
 
 
+def test_stats_payload_tpu_runtime_and_legacy_compat(tmp_path):
+    dashboard_agent = MagicMock()
+    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
+    dashboard_agent.session_dir = str(tmp_path)
+    dashboard_agent.node_id = ray.NodeID.from_random().hex()
+    agent = ReporterAgent(dashboard_agent, MagicMock())
+
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["tpus"] = [
+        TpuUtilizationInfo(
+            index=0,
+            name="1234-0",
+            tpu_type="tpu-v6e-slice",
+            tpu_topology="4x4",
+            tensorcore_utilization=12.5,
+            hbm_utilization=4.2,
+            duty_cycle=0.0,
+            memory_used=0,
+            memory_total=0,
+        )
+    ]
+    stats["tpu_runtime"] = [
+        TpuRuntimeUtilizationInfo(
+            index=7,
+            name="1234-7",
+            tpu_type="tpu-v6e-slice",
+            tpu_topology="4x4",
+            duty_cycle=None,
+            memory_used=1024,
+            memory_total=4096,
+        )
+    ]
+
+    raw_payload = agent._generate_stats_payload(stats)
+    payload = json.loads(raw_payload)
+    # Re-dump with allow_nan=False to guarantee strict JSON.
+    json.dumps(payload, allow_nan=False)
+    assert payload["tpuRuntime"] == [
+        {
+            "index": 7,
+            "name": "1234-7",
+            "tpuType": "tpu-v6e-slice",
+            "tpuTopology": "4x4",
+            "dutyCycle": None,
+            "memoryUsed": 1024,
+            "memoryTotal": 4096,
+        }
+    ]
+
+    payload.pop("tpuRuntime")
+    parsed_legacy = StatsPayload.parse_obj(payload)
+    assert parsed_legacy.tpuRuntime == []
+
+
 def test_reporter_maps_npu_process_memory_to_worker_metrics():
     worker = MagicMock()
     worker.status.return_value = psutil.STATUS_RUNNING
@@ -1035,13 +1092,22 @@ def test_report_stats_gpu_without_power_temperature(tmp_path):
     assert len(temp_records) == 0
 
 
-def test_get_tpu_usage(tmp_path):
+def _make_tpu_reporter_agent(tmp_path):
     dashboard_agent = MagicMock()
     dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
     dashboard_agent.session_dir = str(tmp_path)
     dashboard_agent.node_id = ray.NodeID.from_random().hex()
-    raylet_client = MagicMock()
-    agent = ReporterAgent(dashboard_agent, raylet_client)
+    return ReporterAgent(dashboard_agent, MagicMock())
+
+
+def _mock_tpu_metrics_response(content: str) -> MagicMock:
+    mock_response = MagicMock()
+    mock_response.content = content.encode("utf-8")
+    return mock_response
+
+
+def test_get_tpu_usage(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
 
     fake_metrics_content = """
     duty_cycle{accelerator_id="1234-0",container="ray-head",make="cloud-tpu",model="tpu-v6e-slice",namespace="default",pod="test",tpu_topology="2x2"} 20.0
@@ -1055,95 +1121,563 @@ def test_get_tpu_usage(tmp_path):
     tensorcore_utilization{accelerator_id="1234-0",container="ray-head",make="cloud-tpu",model="tpu-v6e-slice",namespace="default",pod="test",tpu_topology="2x2"} 22
     tensorcore_utilization{accelerator_id="1234-1",container="ray-head",make="cloud-tpu",model="tpu-v6e-slice",namespace="default",pod="test",tpu_topology="2x2"} 23
     """
-    with patch.multiple(
-        "ray.dashboard.modules.reporter.reporter_agent",
-        TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get") as mock_get,
     ):
-        with patch("requests.get") as mock_get:
-            mock_response = MagicMock()
-            mock_response.content = fake_metrics_content.encode("utf-8")
-            mock_get.return_value = mock_response
+        mock_response = _mock_tpu_metrics_response(fake_metrics_content)
+        mock_get.return_value = mock_response
 
-            tpu_utilizations = agent._get_tpu_usage()
+        tpu_utilizations, tpu_runtime = agent._get_tpu_usage()
 
-            mock_get.assert_called_once_with("http://localhost:2112/metrics")
+        mock_get.assert_called_once_with(
+            "http://localhost:2112/metrics", timeout=(1.0, 2.0)
+        )
+        mock_response.raise_for_status.assert_called_once()
 
-            expected_utilizations = [
-                TpuUtilizationInfo(
-                    index=0,
-                    name="1234-0",
-                    tpu_type="tpu-v6e-slice",
-                    tpu_topology="2x2",
-                    tensorcore_utilization=22.0,
-                    hbm_utilization=11.0,
-                    duty_cycle=20.0,
-                    memory_used=1000,
-                    memory_total=4000,
-                ),
-                TpuUtilizationInfo(
-                    index=1,
-                    name="1234-1",
-                    tpu_type="tpu-v6e-slice",
-                    tpu_topology="2x2",
-                    tensorcore_utilization=23.0,
-                    hbm_utilization=12.0,
-                    duty_cycle=40.0,
-                    memory_used=2000,
-                    memory_total=4000,
-                ),
-            ]
-            assert tpu_utilizations == expected_utilizations
+        assert tpu_utilizations == [
+            TpuUtilizationInfo(
+                index=0,
+                name="1234-0",
+                tpu_type="tpu-v6e-slice",
+                tpu_topology="2x2",
+                tensorcore_utilization=22.0,
+                hbm_utilization=11.0,
+                duty_cycle=0.0,
+                memory_used=0,
+                memory_total=0,
+            ),
+            TpuUtilizationInfo(
+                index=1,
+                name="1234-1",
+                tpu_type="tpu-v6e-slice",
+                tpu_topology="2x2",
+                tensorcore_utilization=23.0,
+                hbm_utilization=12.0,
+                duty_cycle=0.0,
+                memory_used=0,
+                memory_total=0,
+            ),
+        ]
+        assert tpu_runtime == [
+            TpuRuntimeUtilizationInfo(
+                index=0,
+                name="1234-0",
+                tpu_type="tpu-v6e-slice",
+                tpu_topology="2x2",
+                duty_cycle=20.0,
+                memory_used=1000,
+                memory_total=4000,
+            ),
+            TpuRuntimeUtilizationInfo(
+                index=1,
+                name="1234-1",
+                tpu_type="tpu-v6e-slice",
+                tpu_topology="2x2",
+                duty_cycle=40.0,
+                memory_used=2000,
+                memory_total=4000,
+            ),
+        ]
 
 
 def test_get_tpu_usage_idle_and_duplicates(tmp_path):
-    dashboard_agent = MagicMock()
-    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
-    dashboard_agent.session_dir = str(tmp_path)
-    dashboard_agent.node_id = ray.NodeID.from_random().hex()
-    raylet_client = MagicMock()
-    agent = ReporterAgent(dashboard_agent, raylet_client)
+    agent = _make_tpu_reporter_agent(tmp_path)
 
-    # 4 TPUs, all idle (0.0 utilization)
-    # Utilization metrics use indices 0-3
-    # Other metrics use indices 10, 11, 14, 15
-    # Also includes duplicate samples for index 0 and 10 to test robustness.
+    # Non-zero duplicates across *_node and multiple container scopes must not
+    # be summed, and slice-global runtime IDs (10, 11, 14, 15) must stay in
+    # tpu_runtime instead of being rewritten onto host indices 0..3.
     fake_metrics_content = """
-    # Duplicate samples for duty_cycle index 10
-    duty_cycle{accelerator_id="1234-10",container="ray-worker",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    duty_cycle{accelerator_id="1234-10",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    duty_cycle{accelerator_id="1234-11",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    duty_cycle{accelerator_id="1234-14",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    duty_cycle{accelerator_id="1234-15",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    # Duplicate samples for tensorcore_utilization index 0
-    tensorcore_utilization{accelerator_id="1234-0",container="ray-worker",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    tensorcore_utilization{accelerator_id="1234-0",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    tensorcore_utilization{accelerator_id="1234-1",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    tensorcore_utilization{accelerator_id="1234-2",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    tensorcore_utilization{accelerator_id="1234-3",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 0.0
-    # Memory metrics
-    memory_total{accelerator_id="1234-10",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 4000
-    memory_total{accelerator_id="1234-11",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 4000
-    memory_total{accelerator_id="1234-14",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 4000
-    memory_total{accelerator_id="1234-15",make="cloud-tpu",model="v6e",tpu_topology="2x2"} 4000
+    duty_cycle{accelerator_id="1234-10",container="c1",namespace="default",pod="p1",model="v6e",tpu_topology="4x4"} 50.0
+    duty_cycle{accelerator_id="1234-10",container="c2",namespace="default",pod="p2",model="v6e",tpu_topology="4x4"} 50.0
+    duty_cycle_node{accelerator_id="1234-10",model="v6e",tpu_topology="4x4"} 50.0
+    duty_cycle_node{accelerator_id="1234-11",model="v6e",tpu_topology="4x4"} 0.0
+    duty_cycle_node{accelerator_id="1234-14",model="v6e",tpu_topology="4x4"} 0.0
+    duty_cycle_node{accelerator_id="1234-15",model="v6e",tpu_topology="4x4"} 99.5
+    tensorcore_utilization{accelerator_id="1234-0",container="c1",namespace="default",pod="p1",model="v6e",tpu_topology="4x4"} 33.0
+    tensorcore_utilization{accelerator_id="1234-0",container="c2",namespace="default",pod="p2",model="v6e",tpu_topology="4x4"} 33.0
+    tensorcore_utilization_node{accelerator_id="1234-0",model="v6e",tpu_topology="4x4"} 33.0
+    tensorcore_utilization_node{accelerator_id="1234-1",model="v6e",tpu_topology="4x4"} 0.0
+    tensorcore_utilization_node{accelerator_id="1234-2",model="v6e",tpu_topology="4x4"} 77.0
+    tensorcore_utilization_node{accelerator_id="1234-3",model="v6e",tpu_topology="4x4"} 0.0
+    memory_total{accelerator_id="1234-10",container="c1",namespace="default",pod="p1",model="v6e",tpu_topology="4x4"} 4000
+    memory_total_node{accelerator_id="1234-10",model="v6e",tpu_topology="4x4"} 4000
+    memory_total_node{accelerator_id="1234-11",model="v6e",tpu_topology="4x4"} 4000
+    memory_total_node{accelerator_id="1234-14",model="v6e",tpu_topology="4x4"} 4000
+    memory_total_node{accelerator_id="1234-15",model="v6e",tpu_topology="4x4"} 4000
     """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch(
+            "requests.get",
+            return_value=_mock_tpu_metrics_response(fake_metrics_content),
+        ),
+    ):
+        tpu_utilizations, tpu_runtime = agent._get_tpu_usage()
+
+    assert len(tpu_utilizations) == 4
+    assert [t["index"] for t in tpu_utilizations] == [0, 1, 2, 3]
+    assert tpu_utilizations[0]["tensorcore_utilization"] == 33.0
+    assert tpu_utilizations[2]["tensorcore_utilization"] == 77.0
+    assert all(
+        t["memory_total"] == 0 and t["duty_cycle"] == 0.0 for t in tpu_utilizations
+    )
+
+    assert [r["index"] for r in tpu_runtime] == [10, 11, 14, 15]
+    assert tpu_runtime[0]["duty_cycle"] == 50.0
+    assert tpu_runtime[0]["memory_total"] == 4000
+    assert tpu_runtime[3]["duty_cycle"] == 99.5
+
+
+def test_get_tpu_usage_aligned_single_chip(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    content = """
+    tensorcore_utilization_node{accelerator_id="99-0",model="tpu-v6e-slice",tpu_topology="1x1"} 61.5
+    memory_bandwidth_utilization_node{accelerator_id="99-0",model="tpu-v6e-slice",tpu_topology="1x1"} 18.0
+    memory_used_node{accelerator_id="99-0",model="tpu-v6e-slice",tpu_topology="1x1"} 1024
+    memory_total_node{accelerator_id="99-0",model="tpu-v6e-slice",tpu_topology="1x1"} 32768
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert runtime == []
+    assert tpus == [
+        TpuUtilizationInfo(
+            index=0,
+            name="99-0",
+            tpu_type="tpu-v6e-slice",
+            tpu_topology="1x1",
+            tensorcore_utilization=61.5,
+            hbm_utilization=18.0,
+            duty_cycle=0.0,
+            memory_used=1024,
+            memory_total=32768,
+        )
+    ]
+
+    content_with_dc = (
+        content
+        + '\nduty_cycle_node{accelerator_id="99-5",model="tpu-v6e-slice",tpu_topology="1x1"} 88.25\n'
+    )
+    # 2 distinct runtime IDs (0 and 5) vs 1 host chip triggers stale leak drop.
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content_with_dc)),
+    ):
+        tpus_leaked, runtime_leaked = agent._get_tpu_usage()
+    assert len(tpus_leaked) == 1
+    assert tpus_leaked[0]["memory_total"] == 0
+    assert runtime_leaked == []
+
+
+def test_get_tpu_usage_four_vs_one_real_v6e_shape(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    # Real v6e 1-chip job shape: host chip -1 is active, runtime emits -0 only.
+    content = """
+    duty_cycle{accelerator_id="2344589733305379987-0",container="ray-worker",make="cloud-tpu",model="tpu-v6e-slice",namespace="tpu-dash-v6e",pod="ray-v6e-w0",tpu_topology="4x4"} 2.5
+    duty_cycle_node{accelerator_id="2344589733305379987-0",make="cloud-tpu",model="tpu-v6e-slice",tpu_topology="4x4"} 2.5
+    memory_total{accelerator_id="2344589733305379987-0",container="ray-worker",make="cloud-tpu",model="tpu-v6e-slice",namespace="tpu-dash-v6e",pod="ray-v6e-w0",tpu_topology="4x4"} 3.3550237184e+10
+    memory_used{accelerator_id="2344589733305379987-0",container="ray-worker",make="cloud-tpu",model="tpu-v6e-slice",namespace="tpu-dash-v6e",pod="ray-v6e-w0",tpu_topology="4x4"} 4.396611584e+09
+    tensorcore_utilization_node{accelerator_id="2344589733305379987-0",model="tpu-v6e-slice",tpu_topology="4x4"} 0
+    tensorcore_utilization_node{accelerator_id="2344589733305379987-1",model="tpu-v6e-slice",tpu_topology="4x4"} 1.44
+    tensorcore_utilization_node{accelerator_id="2344589733305379987-2",model="tpu-v6e-slice",tpu_topology="4x4"} 0
+    tensorcore_utilization_node{accelerator_id="2344589733305379987-3",model="tpu-v6e-slice",tpu_topology="4x4"} 0
+    memory_bandwidth_utilization_node{accelerator_id="2344589733305379987-1",model="tpu-v6e-slice",tpu_topology="4x4"} 0.39
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert [t["index"] for t in tpus] == [0, 1, 2, 3]
+    assert tpus[1]["tensorcore_utilization"] == pytest.approx(1.44)
+    assert tpus[1]["hbm_utilization"] == pytest.approx(0.39)
+    assert all(t["memory_total"] == 0 for t in tpus)
+    assert len(runtime) == 1
+    assert runtime[0]["index"] == 0
+    assert runtime[0]["memory_used"] == 4396611584
+    assert runtime[0]["memory_total"] == 33550237184
+    assert runtime[0]["duty_cycle"] == pytest.approx(2.5)
+
+
+def test_get_tpu_usage_leaked_runtime_discarded_and_rate_limited(tmp_path, caplog):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    def _build(rt_ids):
+        lines = [
+            f'tensorcore_utilization_node{{accelerator_id="2344-{i}",model="tpu-v6e-slice",tpu_topology="4x4"}} {i * 10}'
+            for i in range(4)
+        ]
+        for rid in rt_ids:
+            lines.append(
+                f'memory_total{{accelerator_id="2344-{rid}",container="ray-worker",namespace="ns",pod="p",model="tpu-v6e-slice",tpu_topology="4x4"}} 33550237184'
+            )
+            lines.append(
+                f'memory_used{{accelerator_id="2344-{rid}",container="ray-worker",namespace="ns",pod="p",model="tpu-v6e-slice",tpu_topology="4x4"}} 1000'
+            )
+        return "\n".join(lines)
+
+    caplog.set_level(logging.WARNING, logger=reporter_agent.__name__)
+    caplog.clear()
     with patch.multiple(
         "ray.dashboard.modules.reporter.reporter_agent",
         TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
     ):
-        with patch("requests.get") as mock_get:
-            mock_response = MagicMock()
-            mock_response.content = fake_metrics_content.encode("utf-8")
-            mock_get.return_value = mock_response
+        with patch(
+            "requests.get",
+            return_value=_mock_tpu_metrics_response(_build([0, 1, 2, 3, 6, 7])),
+        ):
+            tpus1, rt1 = agent._get_tpu_usage()
+            tpus2, rt2 = agent._get_tpu_usage()
+        assert len(tpus1) == 4 and rt1 == []
+        assert len(tpus2) == 4 and rt2 == []
+        # Rate-limited: only 1 warning for repeated (4, 6).
+        warnings = [
+            r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == reporter_agent.__name__
+        ]
+        assert len(warnings) == 1
+        assert "4" in warnings[0] and "6" in warnings[0]
 
-            tpu_utilizations = agent._get_tpu_usage()
+        with patch(
+            "requests.get",
+            return_value=_mock_tpu_metrics_response(
+                _build([0, 1, 2, 3, 10, 11, 14, 15])
+            ),
+        ):
+            tpus3, rt3 = agent._get_tpu_usage()
+        assert len(tpus3) == 4 and rt3 == []
+        warnings = [
+            r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == reporter_agent.__name__
+        ]
+        assert len(warnings) == 2
+        assert "8" in warnings[1]
 
-            # Should have 4 unique TPUs
-            assert len(tpu_utilizations) == 4
-            # Verify mapping (10 mapped to 0, 11 to 1, etc.)
-            assert tpu_utilizations[0]["index"] == 0
-            assert tpu_utilizations[0]["memory_total"] == 4000
-            assert tpu_utilizations[3]["index"] == 3
-            assert tpu_utilizations[3]["memory_total"] == 4000
+
+def test_get_tpu_usage_node_metric_absent_fallback_and_zero_precedence(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    # Real TPU7x 1-minute resetHostMetricsIfNeeded race: *_node host metrics are
+    # absent while container-scoped host metrics and *_node runtime metrics exist.
+    race_content = """
+    duty_cycle{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 26.4
+    duty_cycle_node{accelerator_id="3183-0",model="tpu7x",tpu_topology="2x2x2"} 26.4
+    memory_total{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 203448907776
+    memory_used{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 17861002240
+    tensorcore_utilization{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 34.34
+    tensorcore_utilization{accelerator_id="3183-1",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 0
+    memory_bandwidth_utilization{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 1.86
+    memory_bandwidth_utilization{accelerator_id="3183-1",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 0
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(race_content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert [t["index"] for t in tpus] == [0, 1]
+    assert tpus[0]["tensorcore_utilization"] == pytest.approx(34.34)
+    assert tpus[0]["hbm_utilization"] == pytest.approx(1.86)
+    assert len(runtime) == 1
+
+    # When *_node IS present with 0.0, it must take precedence over container-scoped.
+    precedence_content = """
+    tensorcore_utilization_node{accelerator_id="3183-0",model="tpu7x",tpu_topology="2x2x2"} 0.0
+    tensorcore_utilization{accelerator_id="3183-0",container="ray-worker",namespace="ns",pod="ray-tpu-0",model="tpu7x",tpu_topology="2x2x2"} 99.0
+    tensorcore_utilization_node{accelerator_id="3183-1",model="tpu7x",tpu_topology="2x2x2"} 12.0
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch(
+            "requests.get", return_value=_mock_tpu_metrics_response(precedence_content)
+        ),
+    ):
+        tpus2, runtime2 = agent._get_tpu_usage()
+
+    assert tpus2[0]["tensorcore_utilization"] == 0.0
+    assert tpus2[1]["tensorcore_utilization"] == 12.0
+    assert runtime2 == []
+
+
+def test_get_tpu_usage_zero_host_and_runtime_filtering(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    content = """
+    memory_used{accelerator_id="10-0",container="c",namespace="ns",pod="p",model="v6e",tpu_topology="2x2"} 500
+    duty_cycle{accelerator_id="10-1",container="c",namespace="ns",pod="p",model="v6e",tpu_topology="2x2"} 0.0
+    memory_total{accelerator_id="10-2",container="c",namespace="ns",pod="p",model="v6e",tpu_topology="2x2"} 8192
+    memory_used{accelerator_id="10-2",container="c",namespace="ns",pod="p",model="v6e",tpu_topology="2x2"} 2048
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert tpus == []
+    # index 0 dropped (memory_total == 0 and duty_cycle is None); 1 and 2 kept.
+    assert [r["index"] for r in runtime] == [1, 2]
+    assert runtime[0]["duty_cycle"] == 0.0
+    assert runtime[0]["memory_total"] == 0
+    assert runtime[1]["duty_cycle"] is None
+    assert runtime[1]["memory_used"] == 2048
+    assert runtime[1]["memory_total"] == 8192
+
+
+def test_get_tpu_usage_malformed_nonfinite_fractional_and_unrelated(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    content = """
+    unrelated_metric{accelerator_id="not-a-valid-index"} 123
+    unrelated_metric_no_dash{accelerator_id="bogus"} 456
+    tensorcore_utilization_node{accelerator_id="nohyphen",model="v6e",tpu_topology="2x2"} 10
+    tensorcore_utilization_node{accelerator_id="1234-abc",model="v6e",tpu_topology="2x2"} 10
+    tensorcore_utilization_node{accelerator_id="1234--1",model="v6e",tpu_topology="2x2"} 10
+    tensorcore_utilization_node{accelerator_id="-1",model="v6e",tpu_topology="2x2"} 10
+    tensorcore_utilization_node{accelerator_id="gke-tpu-host-1234-2"} NaN
+    tensorcore_utilization_node{accelerator_id="gke-tpu-host-1234-2"} +Inf
+    tensorcore_utilization_node{accelerator_id="gke-tpu-host-1234-2"} -5.0
+    memory_bandwidth_utilization_node{accelerator_id="gke-tpu-host-1234-2"} 14.5
+    memory_total{accelerator_id="gke-tpu-host-1234-2",container="c",namespace="ns",pod="p"} 4000.4
+    memory_used{accelerator_id="gke-tpu-host-1234-2",container="c",namespace="ns",pod="p"} 1000.6
+    duty_cycle{accelerator_id="gke-tpu-host-1234-2",container="c",namespace="ns",pod="p"} -Inf
+    """
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert runtime == []
+    assert tpus == [
+        TpuUtilizationInfo(
+            index=2,
+            name="gke-tpu-host-1234-2",
+            tpu_type="",
+            tpu_topology="",
+            tensorcore_utilization=0.0,
+            hbm_utilization=14.5,
+            duty_cycle=0.0,
+            memory_used=1001,
+            memory_total=4000,
+        )
+    ]
+
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["tpus"] = tpus
+    stats["tpu_runtime"] = runtime
+    parsed = json.loads(agent._generate_stats_payload(stats))
+    json.dumps(parsed, allow_nan=False)
+
+
+def test_get_tpu_usage_downward_api_filter(tmp_path, monkeypatch):
+    agent = _make_tpu_reporter_agent(tmp_path)
+
+    content = """
+    tensorcore_utilization{accelerator_id="1-0",namespace="ns-a",pod="pod-a",container="ray-worker",model="v6e",tpu_topology="2x2"} 11.0
+    tensorcore_utilization{accelerator_id="1-1",namespace="ns-a",pod="pod-a",container="ray-worker",model="v6e",tpu_topology="2x2"} 12.0
+    tensorcore_utilization{accelerator_id="1-0",namespace="ns-b",pod="pod-b",container="ray-worker",model="v6e",tpu_topology="2x2"} 99.0
+    duty_cycle{accelerator_id="1-0",namespace="ns-a",pod="pod-a",container="ray-worker",model="v6e",tpu_topology="2x2"} 25.0
+    memory_total{accelerator_id="1-0",namespace="ns-a",pod="pod-a",container="ray-worker",model="v6e",tpu_topology="2x2"} 4096
+    duty_cycle{accelerator_id="1-1",namespace="ns-b",pod="pod-b",container="ray-worker",model="v6e",tpu_topology="2x2"} 80.0
+    memory_total{accelerator_id="1-1",namespace="ns-b",pod="pod-b",container="ray-worker",model="v6e",tpu_topology="2x2"} 8192
+    """
+    monkeypatch.setenv("POD_NAMESPACE", "ns-a")
+    monkeypatch.setenv("POD_NAME", "pod-a")
+    monkeypatch.setenv("CONTAINER_NAME", "ray-worker")
+    monkeypatch.setattr("socket.gethostname", lambda: "tpu-group-0-0")
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus, runtime = agent._get_tpu_usage()
+
+    assert [t["index"] for t in tpus] == [0, 1]
+    assert tpus[0]["tensorcore_utilization"] == 11.0
+    assert len(runtime) == 1
+    assert runtime[0]["index"] == 0
+    assert runtime[0]["duty_cycle"] == 25.0
+
+    monkeypatch.setenv("POD_NAME", "pod-other")
+    with (
+        patch.multiple(
+            "ray.dashboard.modules.reporter.reporter_agent",
+            TPU_DEVICE_PLUGIN_ADDR="localhost:2112",
+        ),
+        patch("requests.get", return_value=_mock_tpu_metrics_response(content)),
+    ):
+        tpus_none, runtime_none = agent._get_tpu_usage()
+    assert tpus_none == []
+    assert runtime_none == []
+
+
+def test_get_tpu_usage_env_fallback_and_strip(tmp_path, monkeypatch):
+    agent = _make_tpu_reporter_agent(tmp_path)
+    monkeypatch.delenv("TPU_DEVICE_PLUGIN_ADDR", raising=False)
+    monkeypatch.setenv("TPU_DEVICE_PLUGIN_HOST_IP", " 10.132.15.232 ")
+
+    with patch("requests.get", return_value=_mock_tpu_metrics_response("")) as mock_get:
+        agent._get_tpu_usage()
+        mock_get.assert_called_once_with(
+            "http://10.132.15.232:2112/metrics", timeout=(1.0, 2.0)
+        )
+
+    # Whitespace-only TPU_DEVICE_PLUGIN_ADDR falls back to IPv6 host IP.
+    monkeypatch.setenv("TPU_DEVICE_PLUGIN_ADDR", "   ")
+    monkeypatch.setenv("TPU_DEVICE_PLUGIN_HOST_IP", "fd00::1")
+    with patch("requests.get", return_value=_mock_tpu_metrics_response("")) as mock_get:
+        agent._get_tpu_usage()
+        mock_get.assert_called_once_with(
+            "http://[fd00::1]:2112/metrics", timeout=(1.0, 2.0)
+        )
+
+    # Explicit TPU_DEVICE_PLUGIN_ADDR takes precedence and is stripped.
+    monkeypatch.setenv("TPU_DEVICE_PLUGIN_ADDR", " 10.0.0.5:3112 ")
+    with patch("requests.get", return_value=_mock_tpu_metrics_response("")) as mock_get:
+        agent._get_tpu_usage()
+        mock_get.assert_called_once_with(
+            "http://10.0.0.5:3112/metrics", timeout=(1.0, 2.0)
+        )
+
+
+def test_get_tpu_usage_transient_error_backoff_and_recovery(
+    tmp_path, monkeypatch, caplog
+):
+    agent = _make_tpu_reporter_agent(tmp_path)
+    monkeypatch.setenv("TPU_DEVICE_PLUGIN_ADDR", "localhost:2112")
+    now = [100.0]
+    monkeypatch.setattr(reporter_agent.time, "monotonic", lambda: now[0])
+    caplog.set_level(logging.WARNING, logger=reporter_agent.__name__)
+    caplog.clear()
+
+    http_err_resp = MagicMock()
+    http_err_resp.raise_for_status.side_effect = requests.HTTPError("503")
+    with patch("requests.get", return_value=http_err_resp) as mock_get:
+        assert agent._get_tpu_usage() == ([], [])
+        assert reporter_agent.enable_tpu_usage_check is True
+        assert mock_get.call_count == 1
+        assert agent._tpu_fetch_next_retry_time == 105.0
+        # Within 5s backoff window: skipped.
+        now[0] = 104.0
+        assert agent._get_tpu_usage() == ([], [])
+        assert mock_get.call_count == 1
+
+    with patch(
+        "requests.get", side_effect=requests.ConnectionError("refused")
+    ) as mock_get:
+        # Advance through 10 -> 30 -> 60 -> 60s backoff steps (after initial 5s).
+        for expected_backoff in (10.0, 30.0, 60.0, 60.0):
+            now[0] = agent._tpu_fetch_next_retry_time
+            assert agent._get_tpu_usage() == ([], [])
+            assert agent._tpu_fetch_next_retry_time - now[0] == expected_backoff
+        assert mock_get.call_count == 4
+        # 5th failure stays capped at 60s and emits no new WARNING.
+        warnings_before = sum(
+            1
+            for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == reporter_agent.__name__
+        )
+        assert warnings_before == 4
+
+    # Recovery resets backoff immediately.
+    now[0] = agent._tpu_fetch_next_retry_time
+    ok_content = 'tensorcore_utilization_node{accelerator_id="1-0",model="v6e",tpu_topology="1x1"} 7.0\n'
+    with patch("requests.get", return_value=_mock_tpu_metrics_response(ok_content)):
+        tpus, runtime = agent._get_tpu_usage()
+    assert len(tpus) == 1 and runtime == []
+    assert agent._tpu_fetch_failing is False
+    assert agent._tpu_fetch_backoff_index == 0
+    assert agent._tpu_fetch_next_retry_time == 0.0
+
+
+def test_datacenter_forwards_tpu_runtime_in_summary_and_detail(monkeypatch):
+    from ray.dashboard.modules.node.datacenter import DataOrganizer, DataSource
+    from ray.dashboard.routes import rest_response
+    from ray.dashboard.utils import HTTPStatusCode
+
+    node_id = "node-tpu-1"
+    runtime_entry = {
+        "index": 4,
+        "name": "2344-4",
+        "tpuType": "tpu-v6e-slice",
+        "tpuTopology": "4x4",
+        "dutyCycle": 99.5,
+        "memoryUsed": 1000,
+        "memoryTotal": 32000,
+    }
+    stored_stats = {
+        node_id: {
+            "tpus": [],
+            "tpuRuntime": [runtime_entry],
+            "workers": [{"pid": 1}],
+        },
+        "node-legacy": {"tpus": []},
+    }
+    monkeypatch.setattr(DataSource, "node_physical_stats", stored_stats)
+    monkeypatch.setattr(DataSource, "node_stats", {})
+    monkeypatch.setattr(DataSource, "node_actors", {})
+    monkeypatch.setattr(DataSource, "node_workers", {})
+    monkeypatch.setattr(
+        DataSource,
+        "nodes",
+        {
+            node_id: {"nodeId": node_id, "state": "ALIVE"},
+            "node-legacy": {"nodeId": "node-legacy", "state": "ALIVE"},
+        },
+    )
+
+    summary = asyncio.run(DataOrganizer.get_all_node_summary())
+    by_id = {entry["raylet"]["nodeId"]: entry for entry in summary}
+    assert by_id[node_id]["tpuRuntime"] == [runtime_entry]
+    assert by_id[node_id]["tpuRuntime"] is not stored_stats[node_id]["tpuRuntime"]
+    assert by_id["node-legacy"]["tpuRuntime"] == []
+
+    detail = asyncio.run(DataOrganizer.get_node_info(node_id))
+    assert detail["tpuRuntime"] == [runtime_entry]
+
+    resp = rest_response(HTTPStatusCode.OK, "ok", summary=summary)
+    body = json.loads(resp.body)
+    resp_by_id = {entry["raylet"]["nodeId"]: entry for entry in body["data"]["summary"]}
+    assert resp_by_id[node_id]["tpuRuntime"] == [runtime_entry]
 
 
 def test_report_stats_tpu(tmp_path):
@@ -1226,6 +1760,28 @@ def test_report_stats_tpu(tmp_path):
     stats_payload = agent._generate_stats_payload(stats)
     assert stats_payload is not None
     assert isinstance(stats_payload, str)
+
+
+def test_report_stats_tpu_omits_unaligned_and_nonfinite_gauges(tmp_path):
+    agent = _make_tpu_reporter_agent(tmp_path)
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["tpus"] = [
+        {
+            "index": 0,
+            "name": "tpu-0",
+            "tpu_type": "v6e",
+            "tpu_topology": "4x4",
+            "tensorcore_utilization": 25.0,
+            "hbm_utilization": float("nan"),
+            "duty_cycle": 0.0,
+            "memory_used": 0,
+            "memory_total": 0,
+        }
+    ]
+    records = agent._to_records(stats, {})
+    tpu_records = [r for r in records if r.gauge.name.startswith("tpu_")]
+    assert [r.gauge.name for r in tpu_records] == ["tpu_tensorcore_utilization"]
+    assert tpu_records[0].value == 25.0
 
 
 def test_report_per_component_stats(tmp_path):
