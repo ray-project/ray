@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Dict,
     Generic,
     List,
@@ -558,6 +559,30 @@ class Expr(ABC):
             expression.
         """
         return _PyArrowConvertibilityVisitor(schema=schema).visit(self)
+
+    def _is_null_rejecting(self, null_columns: Collection[str]) -> bool:
+        """Prove that replacing the given columns with nulls cannot yield True.
+
+        This is a sufficient, conservative proof, not expression evaluation.
+        Unknown operations return False. In particular, null rejection alone
+        doesn't prove that moving a predicate between backends preserves its
+        evaluation semantics.
+
+        Args:
+            null_columns: Column names to treat as null simultaneously.
+
+        Returns:
+            Whether the predicate is guaranteed not to pass these rows.
+        """
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            _NullRejection,
+            _NullRejectionVisitor,
+        )
+
+        return (
+            _NullRejectionVisitor(null_columns).visit(self)
+            is not _NullRejection.UNKNOWN
+        )
 
     @functools.cached_property
     def _idempotent(self) -> bool:
