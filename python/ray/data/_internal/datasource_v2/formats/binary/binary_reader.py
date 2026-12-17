@@ -14,13 +14,13 @@ from typing_extensions import override
 
 from ray._private.utils import INT32_MAX
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
-from ray.data._internal.datasource.binary_datasource import BYTES_COLUMN_NAME
 from ray.data._internal.datasource_v2.common.file_stream_reader import (
     FileStreamReader,
     FixedRowsPerFileMetadata,
 )
 from ray.util.annotations import DeveloperAPI
 
+BYTES_COLUMN_NAME = "bytes"
 BINARY_SCHEMA = pa.schema([pa.field(BYTES_COLUMN_NAME, pa.binary())])
 
 
