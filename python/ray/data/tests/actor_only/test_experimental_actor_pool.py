@@ -2245,17 +2245,12 @@ def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
 
 
 def test_data_default_scheduling_strategy_never_reaches_actors():
-    """Under the actor-only backend the sizer owns placement, so Ray Data's own
-    default ``scheduling_strategy`` ("SPREAD", stamped by read_api on every
-    read) must never reach ``ray.remote`` -- neither on a sizer-targeted
-    creation nor on an untargeted one.
+    """Under the actor-only backend the sizer owns placement, so a default
+    ``scheduling_strategy`` string ("SPREAD") must never reach ``ray.remote``
+    -- neither on a sizer-targeted creation nor on an untargeted one.
     """
-    op = _make_actor_op(
-        {"num_cpus": 1, "scheduling_strategy": "SPREAD"}, is_read_op=True
-    )
-    assert op._user_set_ray_remote_args["scheduling_strategy"] == "SPREAD"
+    op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": "SPREAD"})
     assert "scheduling_strategy" not in op._ray_remote_args
-    op.validate_ray_remote_args()  # Data's own stamp on a read: not rejected
     # Untargeted creation: nothing leaks through.
     assert "scheduling_strategy" not in op._merge_ray_remote_args()
     # Sizer-targeted creation: the resolved placement is what ray.remote sees.
@@ -2267,8 +2262,9 @@ def test_data_default_scheduling_strategy_never_reaches_actors():
 
 @pytest.mark.parametrize("strategy", ["SPREAD", "DEFAULT", "PACK"])
 def test_user_scheduling_strategy_string_is_rejected(strategy):
-    """The same string on a non-read op can only have come from the user, and
-    this backend does not honor it -- so say so instead of ignoring it."""
+    """A string strategy can only have come from the user, on reads too:
+    ``read_api`` doesn't stamp the default under this backend. The backend
+    doesn't honor it, so say so instead of ignoring it."""
     op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": strategy})
     with pytest.raises(NotImplementedError, match="scheduling_strategy"):
         op.validate_ray_remote_args()

@@ -49,15 +49,30 @@ else
   RAY_EXTRAS="all"
 fi
 
-# TODO(cu130): ray[all]'s cgraph extra hard-pins cupy-cuda12x, so this install
-# always pulls the CUDA-12 build even on cu130 images (no PEP 508 marker exists
-# to select cupy by CUDA version). Until the cgraph extra can resolve cupy per
-# CUDA runtime (or cupy ships a unified package), we patch it up with the
-# uninstall/reinstall swap below. Drop that swap once this install can pick the
-# right cupy directly.
-$HOME/anaconda3/bin/pip --no-cache-dir install \
-    -c /home/ray/requirements_compiled.txt \
-    "${WHEEL_FILE}[${RAY_EXTRAS}]"
+if [[ "${PLATFORM}" == tpu* ]]; then
+    # The TPU base image's lock already pins every non-CUDA ray[all] dependency
+    # (ray_tpu_image_smoke_test checks this), so install only the wheel.
+    # The base image's requirements_compiled.txt holds the shared pins, which
+    # conflict with that lock, so replace them with the installed versions and
+    # preserve the lock's extra index / find-links directives (for local-version
+    # pins like torch==...+cpu). Like on the other images, the file must not pin
+    # ray: write it before the install.
+    {
+        awk '/^--(extra-index-url|find-links) /' /home/ray/python_depset.lock
+        $HOME/anaconda3/bin/pip list --format=freeze
+    } > /home/ray/requirements_compiled.txt
+    $HOME/anaconda3/bin/pip --no-cache-dir install --no-deps "${WHEEL_FILE}"
+else
+    # TODO(cu130): ray[all]'s cgraph extra hard-pins cupy-cuda12x, so this install
+    # always pulls the CUDA-12 build even on cu130 images (no PEP 508 marker exists
+    # to select cupy by CUDA version). Until the cgraph extra can resolve cupy per
+    # CUDA runtime (or cupy ships a unified package), we patch it up with the
+    # uninstall/reinstall swap below. Drop that swap once this install can pick the
+    # right cupy directly.
+    $HOME/anaconda3/bin/pip --no-cache-dir install \
+        -c /home/ray/requirements_compiled.txt \
+        "${WHEEL_FILE}[${RAY_EXTRAS}]"
+fi
 
 # ray[all]'s cgraph extra hard-pins cupy-cuda12x (a CUDA-12 build), but cu130
 # images ship a CUDA-13 runtime where that build is broken. Swap it for the

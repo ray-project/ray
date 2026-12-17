@@ -79,6 +79,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
     HiveReadSpec,
 )
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
@@ -492,6 +493,10 @@ def _resolve_read_remote_args(
     if (
         "scheduling_strategy" not in ray_remote_args
         and "label_selector" not in ray_remote_args
+        # The actor-only backend places actors itself and ignores this default.
+        # Rules that copy the read's args, such as the count pushdown, would
+        # carry it to operators that reject a string strategy.
+        and not actor_only_backend_enabled(ctx)
     ):
         ray_remote_args["scheduling_strategy"] = ctx.scheduling_strategy
     return merge_resources_to_ray_remote_args(
@@ -4639,8 +4644,11 @@ def read_hive(
         block errors, execution can skip failed output and return an
         incomplete result. For table reads, Ray pushes required columns and
         ``Dataset.limit()`` into HiveServer2 when the operation order permits.
-        Dataset filters run in Ray and prevent a later limit from moving ahead
-        of them. Ray sends query SQL unchanged.
+        Ray pushes supported parts of top-level AND predicates, including integer
+        comparisons, equality between Hive STRING columns and string literals,
+        and null checks on simple column names. OR and NOT expressions must be
+        translatable as a whole. Ray evaluates remaining filters before any later
+        limit. Ray sends query SQL unchanged.
         The ``limit`` argument adds a SQL ``LIMIT`` for table reads.
         The HiveServer2 reader ignores ``override_num_blocks`` with a warning
         to preserve streaming. Output blocks follow Ray's normal block-sizing
