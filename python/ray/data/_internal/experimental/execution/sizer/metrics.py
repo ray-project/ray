@@ -32,8 +32,8 @@ class SizerMetrics:
         "data_sizer_actor_delta",
         description=(
             "Actors the sizer added (direction=up) or removed (direction=down),"
-            " by phase (per_op_how_many = what how_many asked for;"
-            " per_op_where = what placement resolved)."
+            " by step (evict = actors taken off nodes leaving the allocation;"
+            " decide = what the sizing policy decided)."
         ),
         tag_keys=("dataset", "operator", "phase", "direction"),
     )
@@ -43,9 +43,9 @@ class SizerMetrics:
             "OperatorSizer per-phase wall time in seconds, per tick. build:"
             " the tick's cluster snapshot, summed over the steps since the"
             " last tick | prepare: status updates, room held for ops awaiting"
-            " input, the bottleneck snapshot and the phase | how_many: one rule"
-            " and count per op, and the ledger's cut on upscales |"
-            " per_op_where: placement | apply: every hand-off to the pools"
+            " input, the bottleneck snapshot and the phase | evict: actors off"
+            " nodes leaving the allocation | decide: one rule and count per op,"
+            " placed by the ledger | apply: every hand-off to the pools"
             " this tick | tick: one whole sizing decision (everything but"
             " build)."
         ),

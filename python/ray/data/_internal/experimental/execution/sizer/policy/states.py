@@ -8,7 +8,7 @@ State that carries across ticks:
 
 Each tick's decision, recomputed every tick:
 
-- ``OpRule``: the rule that sized one op this tick (``SizingPolicy.decide_op``).
+- ``OpRule``: the rule that sized one op this tick (``SizingPolicy.wanted_change``).
 - ``OpDecision``: that rule and the op's request, if any.
 """
 
@@ -34,7 +34,7 @@ class SizerPhase(enum.Enum):
 
 
 class OpRule(enum.Enum):
-    """The rule that sized one op this tick (``SizingPolicy.decide_op``)."""
+    """The rule that sized one op this tick (``SizingPolicy.wanted_change``)."""
 
     # Any phase.
     RELEASE_POOL = "release the pool of a completed op"

@@ -301,6 +301,10 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         # In-flight get_reserved_resources ref, or None if no request is pending.
         self._pending_reserved_resources: Optional[ray.ObjectRef] = None
+        # Whether the in-flight ref is a recompute
+        # (``get_reserved_resources(recompute=True)``). Results carry it as
+        # ``recompute_inflight``, which callers can use to hold off placing actors.
+        self._recompute_inflight = False
         if autoscaling_coordinator_actor is not None:
             # Bypass the cached_property by injecting the actor directly.
             # Used in tests to avoid the shared named actor.
@@ -343,6 +347,7 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         rather than stale data from a prior pipeline run.
         """
         self._pending_reserved_resources = None
+        self._recompute_inflight = False
         self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         self._autoscaling_coordinator.cancel_request.remote(self._requester_id)
 
@@ -361,59 +366,72 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
     def get_reserved_resources(
         self, recompute: bool = False
     ) -> ReservedResourcesBreakdown:
-        """Return cached reservations, or synchronously recompute when requested.
+        """Return reserved resources without blocking.
 
-        By default, submits an async RPC and returns the last cached result.
+        Submits an async RPC and immediately returns the last cached result.
         The cache is updated the next time the pending RPC completes.
 
         Because the actor processes calls in FIFO order, the result always
         reflects state after all previously submitted ``request_resources`` calls
         to the same actor.
 
-        Normal polling falls back to the cache on actor errors. A forced
-        recomputation propagates errors instead of returning stale placement.
+        At most one call is in flight. A recompute takes the place of the
+        regular poll: one in flight is replaced, so its answer, computed before
+        the recompute, can't overwrite the recomputed one; and none is sent
+        until the recompute arrives. On actor errors, both fall back to the
+        cached value and log a warning; never raises. A failed recompute is no
+        longer pending, so callers stop waiting for it; the next regular poll
+        or recompute replaces the cache.
 
         Args:
-            recompute: Wait for a fresh allocation, discarding any older pending
-                poll so it cannot overwrite the refreshed cache later.
+            recompute: Also ask the coordinator actor to recompute this
+                requester's allocation against current cluster state, unless a
+                recompute is already in flight. Doesn't wait for it.
 
         Returns:
-            The allocation split into ordinary and placement-group resources.
+            The cached allocation, split into ordinary and placement-group
+            resources. ``recompute_inflight`` is true while a recompute is in
+            flight.
         """
-        if recompute:
-            self._pending_reserved_resources = None
-            self._cached_reserved_resources = ray.get(
-                self._autoscaling_coordinator.get_reserved_resources.remote(
-                    self._requester_id, recompute=True
-                )
-            )
-            return self._cached_reserved_resources
-
         ref = self._pending_reserved_resources
         if ref is not None:
             ready, _ = ray.wait([ref], timeout=0)
             if ready:
                 self._pending_reserved_resources = None
+                # Clear the flag with the ref, so a collected recompute never
+                # reads as still pending, even when it failed.
+                kind = "recomputed" if self._recompute_inflight else "reserved"
+                self._recompute_inflight = False
                 try:
                     self._cached_reserved_resources = ray.get(ref, timeout=0)
                 except ray.exceptions.RayError:
                     logger.warning(
-                        f"Failed to get reserved resources for {self._requester_id};"
+                        f"Failed to get {kind} resources for {self._requester_id};"
                         " falling back to the cached value."
                         " If this persists, file a GitHub issue.",
                         exc_info=RAY_DATA_AUTOSCALING_COORDINATOR_LOG_TRACEBACK,
                     )
 
-        # Submit a new request if none is currently in-flight
-        # (first call, or the previous request completed or errored).
-        if self._pending_reserved_resources is None:
+        if recompute and not self._recompute_inflight:
+            # Replaces a regular poll in flight
+            self._pending_reserved_resources = (
+                self._autoscaling_coordinator.get_reserved_resources.remote(
+                    self._requester_id, recompute=True
+                )
+            )
+            self._recompute_inflight = True
+        elif self._pending_reserved_resources is None:
+            # Submit a new request if none is currently in-flight
+            # (first call, or the previous request completed or errored).
             self._pending_reserved_resources = (
                 self._autoscaling_coordinator.get_reserved_resources.remote(
                     self._requester_id
                 )
             )
 
-        return self._cached_reserved_resources
+        return self._cached_reserved_resources._replace(
+            recompute_inflight=self._recompute_inflight
+        )
 
 
 def _default_send_resources_request(

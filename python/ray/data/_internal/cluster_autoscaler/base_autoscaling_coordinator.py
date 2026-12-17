@@ -23,15 +23,19 @@ class ReservedResourcesBreakdown(NamedTuple):
     ``non_placement_group`` is what the coordinator packed for the requester
     plus its share of leftovers; ``placement_group`` is the bundles of its
     registered placement groups, on the nodes Ray placed them.
+    ``recompute_inflight`` is true while a recompute the requester asked for
+    (``get_reserved_resources(recompute=True)``) hasn't arrived: until it
+    does, this allocation may still list a node that is gone.
     """
 
     non_placement_group: ReservedResources
     placement_group: ReservedResources
+    recompute_inflight: bool = False
 
     def per_node_total(self) -> ReservedResources:
         """Both parts summed for each node, still keyed by node."""
         total: ReservedResources = {}
-        for part in self:
+        for part in (self.non_placement_group, self.placement_group):
             for node_id, resources in part.items():
                 node_total = total.setdefault(node_id, {})
                 for key, amount in resources.items():
@@ -127,8 +131,11 @@ class AutoscalingCoordinator(abc.ABC):
         totals, not what is free; ``per_node_total()`` sums the two.
 
         Args:
-            recompute: Recompute against current cluster state and wait for the
-                result instead of returning the cached allocation.
+            recompute: Also ask for an allocation recomputed against current
+                cluster state. Doesn't wait for it: this call returns the
+                cached allocation, and later calls return the recomputed one
+                once it arrives. Until then the result's ``recompute_inflight``
+                is true.
 
         Returns:
             Both parts keyed by node id. Empty if there is no ongoing request.

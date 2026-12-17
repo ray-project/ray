@@ -10,7 +10,6 @@ from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorId, NodeIdStr
 
 if TYPE_CHECKING:
-    from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
         ExperimentalActorPoolMapOperator,
     )
@@ -24,9 +23,6 @@ ExecutionResourcesByNode = Dict[NodeIdStr, ExecutionResources]
 CountByNode = Dict[NodeIdStr, int]
 # How contended each node is (``capacity.contention_by_node``).
 ContentionByNode = Dict[NodeIdStr, float]
-
-# The scaling request each op hands its pool this tick.
-ScalingRequests = Dict["ExperimentalActorPoolMapOperator", "ActorPoolScalingRequest"]
 
 
 class SizeChange(NamedTuple):

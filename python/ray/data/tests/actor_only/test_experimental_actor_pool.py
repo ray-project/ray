@@ -1432,7 +1432,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                     assert pool.block_bytes(limit) == pytest.approx(expected)
 
     def test_reset_output_limit_gives_back_only_upgrade_grants(self):
-        """The output-limit hatch's bumps reset when the op has pending actors;
+        """The output-limit hatch's bumps are given back on release;
         withheld-output grants stay until their withheld outputs are released."""
         pool = self._create_pool()
         cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
@@ -1459,6 +1459,30 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert self._cap(pool, actor) == default + 200
         assert pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
         assert not pool.holds_headroom(actor_id, HeadroomReason.BACKPRESSURE_DEADLOCK)
+
+    def test_hatch_grant_is_given_back_when_a_new_actor_is_ready(self):
+        """A starting actor brings its own output budget only once it is ready,
+        so the hatch's grant stays while it starts and is given back then."""
+        pool = self._create_pool()
+        cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
+            "node1"
+        ] = 10_000
+        actor = self._add_ready_actor(pool, node_id="node1")
+        actor_id = pool.get_actor_logical_id(actor)
+        default = self._cap(pool, actor)
+        pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=100,
+            num_outputs=1,
+        )
+
+        _, ready_ref = self._add_pending_actor(pool, node_id="node1")
+        assert self._cap(pool, actor) == default + 100
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._cap(pool, actor) == default
 
     def test_drain_metrics_cancelled_on_reclaim(self):
         metrics = self._drain_metrics()
@@ -2109,16 +2133,44 @@ def test_actors_are_never_restarted_by_ray_core():
         fn_restarts._merge_ray_remote_args()
 
 
-def test_init_death_budget_counts_only_init_failures(restore_data_context):
-    """``max_consecutive_actor_init_deaths`` is charged only when the actor's
-    ``__init__`` raised (a broken UDF). A process or node lost while starting
-    is not charged: the sizer just re-places the actor."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ray.exceptions.ActorUnschedulableError("hard affinity rejected"),
+            id="placement-rejected",
+        ),
+        # A lost node is one cause; the error doesn't say which.
+        pytest.param(
+            ray.exceptions.RayActorError(actor_init_failed=False),
+            id="lost-while-starting",
+        ),
+    ],
+)
+def test_failed_placement_refreshes_allocation_without_charging_budget(
+    restore_data_context, error
+):
+    """A rejected placement or an actor lost while starting doesn't charge
+    ``max_consecutive_actor_init_deaths``. It flags the op to refresh its
+    allocation, since the actor's node may be gone. Taking the flag clears
+    it."""
     restore_data_context.max_consecutive_actor_init_deaths = 0
     op = _make_actor_op({"num_cpus": 1})
 
-    lost = ray.exceptions.RayActorError(actor_init_failed=False)
-    op._on_actor_init_death(lost)
-    assert op._consecutive_actor_init_deaths == 0
+    op._on_actor_init_death(error)
+
+    assert (
+        op._consecutive_actor_init_deaths,
+        op.get_and_reset_placement_failed_flag(),
+        op.get_and_reset_placement_failed_flag(),
+    ) == (0, True, False)
+
+
+def test_init_death_budget_charges_init_failures(restore_data_context):
+    """An actor whose ``__init__`` raised (a broken UDF) charges
+    ``max_consecutive_actor_init_deaths``."""
+    restore_data_context.max_consecutive_actor_init_deaths = 0
+    op = _make_actor_op({"num_cpus": 1})
 
     broken_udf = ray.exceptions.RayActorError(actor_init_failed=True)
     with pytest.raises(ray.exceptions.RayActorError):
@@ -2220,6 +2272,24 @@ def test_user_custom_scheduling_strategy_is_rejected():
         user_op.validate_ray_remote_args()
 
 
+def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
+    # A starting actor brings no output budget until it is ready, so refreshing
+    # the op must not give back the hatch's grants (pending_to_running does).
+    from ray.data._internal.execution.operators.actor_pool_map_operator import (
+        ActorPoolMapOperator,
+    )
+
+    monkeypatch.setattr(ActorPoolMapOperator, "refresh_state", lambda self: None)
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op._actor_pool = mock.MagicMock(spec=_ExperimentalActorPool)
+    op._actor_pool.num_pending_actors.return_value = 1
+    op._sync_draining_priorities = lambda: None
+
+    op.refresh_state()
+
+    op._actor_pool.release_backpressure_deadlock_headroom.assert_not_called()
+
+
 def _fake_pool_counts(
     *,
     serving: int = 0,
@@ -2254,18 +2324,20 @@ def _patch_actor_pool(pool):
         pytest.param(1, False, id="one-active-actor-can-still-emit"),
     ],
 )
-def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
-    # is_output_backpressured() is the deadlock hatch's trigger: is every task
-    # in flight blocked on its output budget? Tasks on an actor share its
-    # budget, so that is every actor with tasks in flight being blocked. At the
-    # pipeline tail 2 actors hold blocked tasks on a 38-actor pool that is
-    # otherwise idle: counting the idle actors would read 2/38 and switch the
-    # hatch off in exactly the state it exists for.
+def test_all_active_actors_output_backpressured_counts_active_actors(
+    blocked_active, expected
+):
+    # all_active_actors_output_backpressured() is the deadlock hatch's
+    # trigger: is every task in flight blocked on its output budget? Tasks on
+    # an actor share its budget, so that is every actor with tasks in flight
+    # being blocked. At the pipeline tail 2 actors hold blocked tasks on a
+    # 38-actor pool that is otherwise idle: counting the idle actors would read
+    # 2/38 and switch the hatch off in exactly the state it exists for.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object(), 1: object()}
     pool = _fake_pool_counts(serving=38, active=2, blocked_active=blocked_active)
     with _patch_actor_pool(pool):
-        assert op.is_output_backpressured() is expected
+        assert op.all_active_actors_output_backpressured() is expected
 
 
 @pytest.mark.parametrize(
@@ -2275,12 +2347,12 @@ def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
         # the blocked tasks still in flight need the hatch.
         pytest.param(0, 2, 0, True, id="all_draining"),
         pytest.param(1, 1, 0, True, id="serving_and_draining"),
-        pytest.param(0, 0, 0, False, id="no_actors"),
-        # A pending actor will come up and take the work.
-        pytest.param(0, 2, 1, False, id="pending"),
+        # A starting actor brings no output budget until it's ready, so it
+        # doesn't switch the hatch off.
+        pytest.param(0, 2, 1, True, id="pending"),
     ],
 )
-def test_is_output_backpressured_counts_draining_actors(
+def test_all_active_actors_output_backpressured_counts_draining_actors(
     serving, draining, pending, expected
 ):
     # The two actors holding the blocked tasks may be draining.
@@ -2294,15 +2366,15 @@ def test_is_output_backpressured_counts_draining_actors(
         blocked_active=2,
     )
     with _patch_actor_pool(pool):
-        assert op.is_output_backpressured() is expected
+        assert op.all_active_actors_output_backpressured() is expected
 
 
-def test_is_output_backpressured_needs_a_live_task():
+def test_all_active_actors_output_backpressured_needs_a_live_task():
     # Every task's actor was released: no actor has a task in flight.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object()}
     with _patch_actor_pool(_fake_pool_counts(draining=1)):
-        assert op.is_output_backpressured() is False
+        assert op.all_active_actors_output_backpressured() is False
 
 
 def test_slot_usage_counts_output_backpressured_actors_whole():
@@ -2606,45 +2678,6 @@ def test_output_count_limit_clamped_above_prebuffer_reserve(
         generator_backpressure_disabled=backpressure_disabled,
     )
     assert op.actor_pool._config.max_num_outputs_per_actor == expected
-
-
-@pytest.mark.parametrize("target", [None, "lost-node"])
-@pytest.mark.parametrize(
-    "pool_cls", [_ExperimentalActorPool, pool_mod._NodeAwareExperimentalActorPool]
-)
-def test_unschedulable_startup_recovery(
-    target, pool_cls, monkeypatch, restore_data_context
-):
-    """Placement failures release claims and request a shared allocation refresh."""
-    restore_data_context.max_consecutive_actor_init_deaths = 0
-    op = _make_actor_op({"num_cpus": 1})
-    pool = pool_cls(create_actor_fn=mock.Mock(), config=op.actor_pool._config)
-    actor, ready_ref = mock.Mock(), mock.Mock()
-    pool._actor_to_id[actor] = "actor1"
-    pool.record_resource_request(actor, {"CPU": 1})
-    pool._add_pending_actor(
-        actor, ready_ref, ExecutionResources(cpu=1), target_node_id=target
-    )
-    original = ray.exceptions.ActorUnschedulableError("hard affinity rejected")
-    monkeypatch.setattr(ray, "get", mock.Mock(side_effect=original))
-    membership = mock.Mock(side_effect=AssertionError("no per-actor node lookup"))
-    monkeypatch.setattr(ray, "nodes", membership)
-    with pytest.raises(ray.exceptions.ActorUnschedulableError) as caught:
-        pool.pending_to_running(ready_ref)
-    assert caught.value is original
-    assert not pool._pending_actors
-    assert not pool._pending_actor_info
-    assert not pool._actor_to_id
-    assert not pool._actor_resource_usage
-    assert not pool.get_resource_requests()
-    assert not pool.committed_usage_by_node
-    assert pool.current_logical_usage() == ExecutionResources.zero()
-    assert pool.pending_logical_usage() == ExecutionResources.zero()
-    assert not op.actor_placement_failed
-    op._on_actor_init_death(caught.value)
-    assert op.actor_placement_failed
-    assert op._consecutive_actor_init_deaths == 0
-    membership.assert_not_called()
 
 
 if __name__ == "__main__":

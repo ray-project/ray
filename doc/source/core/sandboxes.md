@@ -698,6 +698,33 @@ The cache bounds both EROFS images and downloaded layers so that a node that run
 
 Ray verifies downloaded image layers against their digests and stores them in `/tmp/ray/sandbox/images/.blobs/sha256/<digest>`. Images and tags that share layers reuse these files. Rebuilding an evicted image downloads only layers the node no longer has. Concurrent pulls of the same layer, from any process on the node, download it once. A cached image's EROFS file doesn't depend on its layers, so evicting layers doesn't affect a running sandbox.
 
+### Place sandboxes on the node that caches their image
+
+A cold pull of a large image takes a minute or more, and every node that runs an image caches its own copy. So that sandboxes of one image share a node's cache, {func}`~ray.experimental.sandbox.create` and the HTTP and gRPC APIs prefer one node for each image, chosen among the nodes that could host the sandbox. The choice is a hash of the image and the node IDs, so every process picks the same node without coordination. That holds even for a burst of sandboxes that start before any pull finishes. A node that joins or leaves the cluster moves only a share of the images. The preference is soft. When that node lacks the resources for another sandbox, Ray schedules it as usual.
+
+Ray doesn't apply the preference to an image in a local tar archive, because the archive is on one node only. It also doesn't apply it when the caller runs in a placement group. Nor does it apply it when the caller's `RAY_SANDBOX_BACKEND` selects a backend that keeps no image cache on the Ray node, such as `substrate`. A custom backend says so by setting `caches_images_on_node = False` on its class.
+
+An actor that creates sandboxes with `SandboxRuntime` gets the same preference from {func}`~ray.experimental.sandbox.image_scheduling_strategy`. Pass it the actor's resource requests, so that only nodes that can host the actor count:
+
+```python
+import ray
+from ray.experimental.sandbox import SandboxRuntime, image_scheduling_strategy
+
+ray.init()
+
+@ray.remote
+class Rollout:
+    def __init__(self, image: str):
+        self.runtime = SandboxRuntime()
+        self.sandbox = self.runtime.create(image=image)
+
+image = "python:3.12-slim"
+rollout = Rollout.options(
+    num_cpus=1,
+    scheduling_strategy=image_scheduling_strategy(image, num_cpus=1),
+).remote(image)
+```
+
 ### Route Docker Hub pulls through a mirror
 
 Unless the nodes hold Docker Hub credentials, every node pulling from Docker Hub consumes the anonymous pull-rate limit and downloads the image over the WAN. In a large cluster, concurrent pulls of multi-GB images can quickly hit the rate limit or saturate network bandwidth, causing image pulls to fail or become slow.
@@ -914,6 +941,8 @@ pip install ate-env-rl
 
 The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
 
+Substrate reads with a byte limit, including reads through the HTTP API, require a regular file and a guest image with `/bin/sh` and `head -c`. The guest reads at most one byte beyond the limit to detect oversized files. Reads without a limit use the SDK directly.
+
 Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
 
 | Variable | Meaning |
@@ -1103,11 +1132,11 @@ All endpoints sit under `/api/v1`. Except for `GET /health`, they require `Autho
 | `GET /sandboxes/{id}?wait_seconds=N` | Sandbox status. Long-polls while it boots. |
 | `DELETE /sandboxes/{id}` | Terminate the sandbox and its actor. Idempotent from any state. Answers `terminating` instead of `terminated` when the actor is still being scheduled or busy tearing down. It finishes and exits on its own. |
 | `POST /sandboxes/{id}/execs` | Start a command. Returns `202` with an `exec_id`, or `409` while the sandbox isn't running. A string command runs under the sandbox's shell, `/bin/bash` by default and configurable per sandbox and per exec via `shell`. A list runs argv-style. |
-| `GET /sandboxes/{id}/execs/{exec_id}?wait_seconds=N` | Exec status and result: `running`, `completed` with `exit_code`, `stdout`, and `stderr`, `timeout`, or `error`. Output is capped per stream by `max_output_bytes` with a loud truncation marker. |
+| `GET /sandboxes/{id}/execs/{exec_id}?wait_seconds=N` | Exec status and result: `running`, `completed` with `exit_code`, `stdout`, and `stderr`, `timeout`, or `error`. Output is capped per stream by `max_output_bytes` with a loud truncation marker. The server reads output past the cap and drops it, so a command's output never takes more memory than the cap. A sandbox keeps its last `max_exec_history` results, and drops the oldest sooner once they hold more than `max_exec_history_bytes`, by default room for four full-size results; a dropped result returns `404 exec_not_found`. |
 | `PUT /sandboxes/{id}/files?path=/abs/path` | Write the raw request body to a file in the sandbox. Returns `413` above `max_file_bytes`, and `409 write_failed` when the sandbox can't write the path, such as a directory or a read-only mount. Pass `append=true` to extend the file, which lets clients chunk large uploads under proxy body-size limits. |
-| `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. |
+| `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. Returns `413 file_too_large` for a file larger than `max_file_bytes`, and the server stops reading it at that size. |
 
-Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
+Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `413 file_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
 
 Keep this server behavior in mind:
 

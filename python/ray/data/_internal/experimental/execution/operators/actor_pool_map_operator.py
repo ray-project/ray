@@ -296,8 +296,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
-        # Consumed by the executor before its next sizing decision.
-        self.actor_placement_failed = False
+        # Whether an actor placement failed since the last
+        # ``get_and_reset_placement_failed_flag`` call.
+        self._placement_failed = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
@@ -434,26 +435,43 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
+    def get_and_reset_placement_failed_flag(self) -> bool:
+        """Whether an actor placement failed since the last call: the
+        placement was rejected, or the actor was lost while starting.
+
+        Reading clears it, so each failure is acted on once. The executor
+        is the only caller: it refreshes the allocation before its next sizing
+        decision.
+        """
+        failed, self._placement_failed = self._placement_failed, False
+        return failed
+
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
         """Charge the init-death budget for constructor/runtime-env failures.
 
-        Lost processes or nodes are replaced without charging the budget.
-        Rejected placements also bypass it and request a fresh allocation
-        before the sizer retries. The pool has already rolled back the failed
-        pending actor's resource claims in either case.
+        Rejected placements and actors lost while starting don't charge the
+        budget. Both request a fresh allocation before the sizer retries,
+        since the actor's node may be gone. The pool has already rolled back
+        the failed pending actor's resource claims in every case.
         """
         if isinstance(error, ActorUnschedulableError):
-            self.actor_placement_failed = True
+            self._placement_failed = True
             logger.debug(
                 f"{self.name}: actor placement failed; refreshing the allocation.",
                 exc_info=error,
             )
             return
         if isinstance(error, RayActorError) and not error.actor_init_failed:
+            # The node's death is one cause, but the error doesn't say which:
+            # Python's ActorDiedError drops the NODE_DIED reason. Refreshing
+            # costs one skipped sizing step, so refresh on any cause.
+            # TODO(Justin): Refresh only on node death once ActorDiedError
+            # exposes the reason.
+            self._placement_failed = True
             logger.debug(
-                f"{self.name}: an actor was lost while starting; the sizer "
-                "replaces it.",
+                f"{self.name}: an actor was lost while starting; refreshing the "
+                "allocation before the sizer replaces it.",
                 exc_info=error,
             )
             return
@@ -1282,8 +1300,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        if self.actor_pool.num_pending_actors() > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1617,19 +1633,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             return ""
         return f"[{', '.join(parts)}]"
 
-    def is_output_backpressured(self) -> bool:
-        """Output backpressured means that the actor has the means
-        to physically produce more outputs, but because Ray Data wants to avoid
-        spilling, we intentionally do not pull outputs from the actor's
-        streaming generators."""
-        pool = self.actor_pool
-        # ``num_running_actors`` counts draining actors: once the op launches
-        # no more tasks its whole pool drains, and the tasks still in flight
-        # need their outputs pulled.
-        if pool.num_running_actors() == 0 or pool.num_pending_actors() > 0:
-            return False
+    def all_active_actors_output_backpressured(self) -> bool:
+        """Whether every actor with tasks in flight has used up its output pull
+        budget, so none of the op's running tasks can hand off output until
+        some is consumed. This triggers the output-deadlock escape hatch.
+
+        ``_ExperimentalActorPool.is_output_backpressured`` answers for one
+        actor, idle or not; this answers for the op's in-flight work.
+        """
         if not self._data_tasks:
             return False
+        pool = self.actor_pool
         # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
         # all serving actors: this is the deadlock hatch's trigger, which asks
         # whether every task in flight is blocked on output budget. All tasks on
@@ -1639,28 +1653,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # disable the hatch at exactly the state it exists for.
         active = pool.num_active_actors()
         return active > 0 and pool.num_output_backpressured_active_actors() == active
-
-    def productive_task_slots(self) -> int:
-        """Tasks that are running and able to emit, summed over serving actors.
-
-        Only ACTIVE actors count: IDLE ones have nothing in flight, and
-        DRAINING / RESTARTING ones are not serving. Each contributes its
-        in-flight tasks capped at its concurrency: tasks already sent to the
-        actor but queued behind those are waiting, not working. An
-        output-backpressured actor contributes nothing: its running tasks
-        can't emit their outputs, and the tasks queued behind them can't start
-        or move to another actor.
-        """
-        conc = self.actor_pool.slots_per_actor()
-        slots = 0
-        for states in self.actor_pool.alive_actor_states_by_node().values():
-            for actor_id, state in states.items():
-                if state.status != ActorStatus.ACTIVE:
-                    continue
-                if self.actor_pool.is_output_backpressured(actor_id):
-                    continue
-                slots += min(state.num_tasks_in_flight, conc)
-        return slots
 
     def slot_usage(self) -> SlotUsage:
         """Serving task slots, split for the bottleneck observer, from one

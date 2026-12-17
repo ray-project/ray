@@ -52,7 +52,6 @@ from ray.data._internal.experimental.execution.actor_only_metrics import (
 )
 from ray.data._internal.experimental.execution.actor_only_resource_reporter import (
     ActorOnlyResourceReporter,
-    DatasetReservationView,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
@@ -156,11 +155,13 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._scheduler_wakeup.clear()
 
         # 1. Get the cluster snapshot view. This holds current, pending
-        # pg, and other node resource usage. A rejected actor placement (step 3)
-        # forces a refresh of it.
+        # pg, and other node resource usage. A failed actor placement (step 3)
+        # asks for a recomputed one, which a later step's view picks up.
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
+        if self._external_consumer_waiting():
+            self._resource_bank.release_taken_sink_outputs()
 
         # 2. Update running tasks state to completed.
         completed = process_completed_tasks(
@@ -173,26 +174,29 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
-        # 3. If an actor placement was rejected, refresh the reservation view the
-        # bank and the sizer use before making new decisions.
-        fresh_view = self._handle_failed_placements(topology=topology)
-        if fresh_view is not None:
-            cluster_view = fresh_view
+        # 3. If an actor placement failed, ask for a recomputed
+        # reservation. The step doesn't wait for it.
+        if self._any_placement_failed(topology):
+            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
 
         # 4. If there are any operators that are IDLE, execute escape hatch
         self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
-        # 5. Build a cluster snapshot if ready for sizing decision.
-        cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
-            cluster_view=cluster_view,
-            seconds_since_allocation_change=(
-                self._resource_reporter.seconds_since_allocation_change()
-            ),
-        )
-        if cluster_state_snapshot is not None:
-            self._sizer.perform_sizing_decision(
-                cluster_state_snapshot=cluster_state_snapshot
+        # 5. Build a cluster snapshot if ready for sizing decision. Sizing
+        # waits while a recomputed reservation is on its way: this step's view
+        # may still list the node a placement just failed on. Tasks
+        # keep launching meanwhile.
+        if not cluster_view.recompute_inflight:
+            cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
+                cluster_view=cluster_view,
+                seconds_since_allocation_change=(
+                    self._resource_reporter.seconds_since_allocation_change()
+                ),
             )
+            if cluster_state_snapshot is not None:
+                self._sizer.perform_sizing_decision(
+                    cluster_state_snapshot=cluster_state_snapshot
+                )
 
         # TODO(Justin): This is only here until the old backend is gone, but otherwise,
         # this can be shunted inside op.refresh_state() in the base class.
@@ -216,33 +220,26 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
 
-    def _handle_failed_placements(
-        self, topology: Topology
-    ) -> Optional[DatasetReservationView]:
-        """Refresh the reservation after a rejected actor placement.
+    @staticmethod
+    def _any_placement_failed(topology: Topology) -> bool:
+        """Whether any op had an actor placement fail since the last step.
+        Clears every op's flag.
 
         Args:
-            topology: The operators to check for a rejected placement.
+            topology: The operators to check.
 
         Returns:
-            A freshly recomputed view, already handed to the resource bank, or
-            ``None`` if no placement was rejected since the last step.
+            True if at least one op's placement failed.
         """
-        failed_placements = [
+        # A list, not ``any()``: every op's flag must be taken (and so
+        # cleared), or one left set would ask for another recompute later.
+        failed = [
             op
             for op in topology
             if isinstance(op, ExperimentalActorPoolMapOperator)
-            and op.actor_placement_failed
+            and op.get_and_reset_placement_failed_flag()
         ]
-        if failed_placements:
-            assert self._resource_reporter is not None
-            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
-            assert self._resource_bank is not None
-            self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
-            for op in failed_placements:
-                op.actor_placement_failed = False
-            return cluster_view
-        return None
+        return bool(failed)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:
@@ -311,7 +308,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # must not count those as still withheld.
         self._resource_bank.drain_consumed_blocks()
         relieved_op = relieve_output_deadlock(
-            output_operator=self._output_node[0], resource_bank=self._resource_bank
+            output_operator=self._output_node[0],
+            resource_bank=self._resource_bank,
+            external_consumer_waiting=self._external_consumer_waiting(),
         )
         # The operator records its own grant metric, by deadlock kind.
         if relieved_op is not None:
@@ -324,6 +323,16 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             )
         self._last_detection_timestamp = now
         return relieved_op is not None
+
+    def _external_consumer_waiting(self) -> bool:
+        assert self._output_node is not None
+        output_op_state = self._output_node[1]
+        # Outputs queued for a paused split are backpressure, not a stall, so a
+        # waiting consumer counts only when nothing is queued for anyone.
+        return (
+            output_op_state.num_waiting_consumers > 0
+            and not output_op_state.has_pending_output_bundles()
+        )
 
     def _launch_tasks(self) -> int:
         """Launch on every actor-pool operator until each declines. Returns

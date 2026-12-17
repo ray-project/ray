@@ -1738,6 +1738,53 @@ class TestReservationOpResourceAllocator:
         assert alloc._op_budgets[o2].cpu == 300
         assert alloc._op_budgets[o4].cpu == 300
 
+    @pytest.mark.parametrize(
+        "has_external_consumer, last_op_can_submit",
+        [
+            pytest.param(False, True, id="caller_holds_output"),
+            pytest.param(True, False, id="external_consumer"),
+        ],
+    )
+    def test_last_op_object_store_budget_follows_external_consumer(
+        self, restore_data_context, has_external_consumer, last_op_can_submit
+    ):
+        """Output the caller holds (``materialize``) must not stop the last op.
+
+        Those blocks stay charged to the op that produced them until execution
+        ends, so a budget on them would leave the op on one task at a time. With
+        an external consumer the budget still applies.
+        """
+        ctx = DataContext.get_current()
+        o1 = InputDataBuffer(ctx, [])
+        o2 = mock_map_op(o1)
+        o3 = mock_map_op(o2)
+        counter = StubBlockRefCounter()
+        topo = build_streaming_topology(o3, ExecutionOptions(), counter)
+        resource_manager = ResourceManager(
+            topo,
+            ExecutionOptions(),
+            lambda: ExecutionResources(cpu=8, object_store_memory=1000),
+            ctx,
+            counter,
+            has_external_consumer=has_external_consumer,
+        )
+        alloc = resource_manager.op_resource_allocator
+
+        # The last op's live output is 10x the whole object store.
+        counter.on_block_produced(None, 10_000, o3.id)
+        resource_manager.update_usages()
+        alloc.update_budgets(limits=resource_manager.get_global_limits())
+
+        with patch.object(
+            type(o3.metrics),
+            "obj_store_mem_max_pending_output_per_task",
+            new_callable=PropertyMock,
+            return_value=1,
+        ):
+            assert alloc.can_submit_new_task(o3) is last_op_can_submit
+        # Only the last op is exempt: its upstream stays bounded.
+        assert alloc.get_budget(o2).object_store_memory < math.inf
+
     def test_borrowing_cannot_hand_object_store_back_to_throttled_op(
         self, restore_data_context
     ):

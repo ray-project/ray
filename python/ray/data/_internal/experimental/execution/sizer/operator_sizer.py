@@ -20,7 +20,15 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+)
 
 from ray.data._internal.execution.execution_flags import (
     ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
@@ -47,13 +55,15 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
 )
+from ray.data._internal.experimental.execution.sizer.eviction import (
+    evict_from_reclaimed_nodes,
+)
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
 )
 from ray.data._internal.experimental.execution.sizer.min_sizes import MinSizeWatch
 from ray.data._internal.experimental.execution.sizer.models import (
     ClusterStateSnapshot,
-    PlacedRequests,
 )
 from ray.data._internal.experimental.execution.sizer.op_profile import (
     OpProfiles,
@@ -65,6 +75,9 @@ from ray.data._internal.experimental.execution.sizer.op_status import (
     OpStatusKind,
     OpStatusMachine,
 )
+from ray.data._internal.experimental.execution.sizer.placement_view import (
+    SnapshotPlacement,
+)
 from ray.data._internal.experimental.execution.sizer.policy.context import (
     DecisionContext,
 )
@@ -74,10 +87,6 @@ from ray.data._internal.experimental.execution.sizer.policy.sizing_policy import
 )
 from ray.data._internal.experimental.execution.sizer.policy.states import (
     SizerPhase,
-)
-from ray.data._internal.experimental.execution.sizer.scale_where import (
-    SnapshotPlacement,
-    evict_from_reclaimed_nodes,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,
@@ -107,20 +116,18 @@ class OperatorSizer:
 
     Each tick runs in three steps:
 
-    1. HOW MANY  ``SizingPolicy.decide`` picks one rule per op (``OpRule``)
-                 from its status and signals, and a count to upscale or
-                 downscale it by. Upscales take free capacity from one
-                 ledger (``ConstraintAwareCapacityLedger``) in priority
-                 order, so each is already cut to what the cluster can
-                 still place.
-    2. WHERE     The ``ActorPlacementStrategy`` picks nodes for each count;
-                 the pool picks the actors.
-    3. APPLY     We hand every placed request to the pools.
-
-    Alongside, it gives back capacity when the coordinator downscales this
-    dataset's slice: the tick reports where we now hold more than we are
-    allowed, and WHERE downscales off those nodes before it places anything
-    new.
+    1. EVICT   Give back capacity when the coordinator shrinks this dataset's
+               allocation or a node drains: downscale actors off the nodes
+               where we now hold more than we're allowed. The evicted ops
+               aren't sized again until the next tick.
+    2. DECIDE  ``SizingPolicy.decide`` picks one rule per other op
+               (``OpRule``) from its status and signals, and a count to
+               upscale or downscale it by. Upscales take free capacity from
+               one ledger (``ConstraintAwareCapacityLedger``) in priority
+               order, so each is already cut to what the cluster can still
+               place, and the ``ActorPlacementStrategy`` picks each request's
+               nodes as the ledger decides it. The pool picks the actors.
+    3. APPLY   Hand every request to the pools, downscales first.
     """
 
     def __init__(
@@ -235,26 +242,31 @@ class OperatorSizer:
     ) -> None:
         """One sizing tick against the snapshot, then its telemetry. The
         snapshot's free maps are debited along the way."""
-        decisions, where = self._run_tick(cluster_state_snapshot)
+        evicted, applied = self._run_tick(cluster_state_snapshot)
         self._telemetry.record_tick(
-            topology=self._topology, decisions=decisions, where=where
+            topology=self._topology, evicted=evicted, applied=applied
         )
 
     @timed("tick")
     def _run_tick(
         self, snapshot: ClusterStateSnapshot
-    ) -> Tuple[OpDecisions, PlacedRequests]:
+    ) -> Tuple[
+        Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
+        Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
+    ]:
         """Reserve room, take the bottleneck snapshot, advance the phase, then
-        how many, where, apply, and set each pool's tasks in flight per
-        actor."""
+        evict, decide, apply, then set each pool's tasks in flight per actor.
+        Returns the evictions and every request applied, evictions included."""
         bottleneck_snapshot = self._prepare_tick(snapshot=snapshot)
-        decisions = self._per_op_how_many(
-            snapshot=snapshot, bottleneck_snapshot=bottleneck_snapshot
+        evicted = self._evict(snapshot=snapshot)
+        decisions = self._decide(
+            snapshot=snapshot,
+            bottleneck_snapshot=bottleneck_snapshot,
+            evicted_ops=evicted.keys(),
         )
-        where = self._per_op_where(decisions=decisions, snapshot=snapshot)
-        self._apply(where=where)
+        applied = self._apply(snapshot=snapshot, evicted=evicted, decisions=decisions)
         self._limit_tasks_in_flight()
-        return decisions, where
+        return evicted, applied
 
     @timed("prepare")
     def _prepare_tick(self, *, snapshot: ClusterStateSnapshot) -> Snapshot:
@@ -268,17 +280,30 @@ class OperatorSizer:
         self._maybe_transition_to_new_phase()
         return self._bottleneck_observer.tick()
 
-    @timed("how_many")
-    def _per_op_how_many(
+    @timed("evict")
+    def _evict(
+        self, *, snapshot: ClusterStateSnapshot
+    ) -> Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest]:
+        """Step 1: downscale actors off nodes being taken from the dataset's
+        allocation. The policy skips the evicted ops this tick and decides them
+        again next tick.
+        """
+        return evict_from_reclaimed_nodes(
+            nodes_to_reclaim=snapshot.nodes_to_reclaim, profiles=self._profiles
+        )
+
+    @timed("decide")
+    def _decide(
         self,
         *,
         snapshot: ClusterStateSnapshot,
         bottleneck_snapshot: Optional[Snapshot],
+        evicted_ops: AbstractSet[ExperimentalActorPoolMapOperator],
     ) -> OpDecisions:
-        """Step 1: pick one rule and count per op. Upscales take capacity
-        from the tick's ledger in priority order, which is also the order
-        the decisions come back in. The ledger places every request as it
-        decides it, so each decision's request names its nodes.
+        """Step 2: pick one rule and count for every op not evicted this tick.
+        Upscales take capacity from the tick's ledger in priority order, which
+        is also the order the decisions come back in. The ledger places every
+        request as it decides it, so each decision's request names its nodes.
         """
 
         decision_ctx = DecisionContext.from_snapshot(
@@ -289,6 +314,7 @@ class OperatorSizer:
             now=self._clock(),
             bottleneck_snapshot=bottleneck_snapshot,
             placement=SnapshotPlacement(self._placement, snapshot),
+            evicted_ops=evicted_ops,
         )
         decisions = self._policy.decide(ctx=decision_ctx)
         self._telemetry.warn_unplaceable_ops(topology=self._topology, snapshot=snapshot)
@@ -299,46 +325,44 @@ class OperatorSizer:
         )
         return decisions
 
-    @timed("per_op_where")
-    def _per_op_where(
+    @timed("apply")
+    def _apply(
         self,
         *,
-        decisions: OpDecisions,
         snapshot: ClusterStateSnapshot,
-    ) -> PlacedRequests:
-        """Step 2: evict actors off nodes being removed from the dataset's
-        allocation, then hand on each decision's request, which the ledger
-        already placed. Eviction takes precedence over an evicted op's
-        decision this tick; the policy asks again next tick.
+        evicted: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
+        decisions: OpDecisions,
+    ) -> Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest]:
+        """Step 3: hand the evictions and every decided request to the pools,
+        downscales before upscales. The ledger placed every decided request.
+
+        Args:
+            snapshot: This tick's cluster snapshot, for the placement log.
+            evicted: The evictions from step 1.
+            decisions: The policy's decisions from step 2.
+
+        Returns:
+            Every request handed to the pools, by op.
         """
-        placed: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest] = {}
-        evicted_ops = evict_from_reclaimed_nodes(
-            placed=placed,
-            nodes_to_reclaim=snapshot.nodes_to_reclaim,
-            profiles=self._profiles,
+        requests: Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest] = dict(
+            evicted
         )
         for op, decision in decisions.items():
             request = decision.request
-            if request is None or op in evicted_ops:
+            if request is None:
                 continue
             assert actor_pool_request_specifies_node(
                 request
             ), f"{op.name}: request {request} wasn't placed by the ledger"
-            placed[op] = request
-        if placed:
+            requests[op] = request
+        if requests:
             self._telemetry.log_placement(
                 dict(snapshot.reserved_by_node),
                 snapshot.free_by_node,
-                placed,
+                requests,
                 self._placement,
             )
-        return PlacedRequests(by_op=placed)
-
-    @timed("apply")
-    def _apply(self, *, where: PlacedRequests) -> None:
-        """Step 3: hand every placed request to the pools."""
-        # Downscales before upscales.
-        for op, req in sorted(where.by_op.items(), key=lambda entry: entry[1].delta):
+        for op, req in sorted(requests.items(), key=lambda entry: entry[1].delta):
             logger.debug(
                 "scale: %s delta=%d nodes=%s",
                 op.name,
@@ -346,6 +370,7 @@ class OperatorSizer:
                 dict(Counter(req.nodes)),
             )
             op.actor_pool.scale(req)
+        return requests
 
     def _limit_tasks_in_flight(self) -> None:
         """Cap each pool's tasks in flight per actor at

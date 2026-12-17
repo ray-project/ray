@@ -223,31 +223,44 @@ def test_concurrent_shutdowns_flush_and_finalize_exactly_once():
     assert metrics.finalizes_seen_by_flush == [0]
 
 
-def test_escape_hatch_sees_consumption_queued_this_step(monkeypatch):
+@pytest.mark.parametrize(
+    "num_waiting_consumers, has_queued_outputs, expected_waiting",
+    [
+        pytest.param(0, False, False, id="no_consumer_waiting"),
+        pytest.param(2, False, True, id="consumer_waiting_nothing_queued"),
+        pytest.param(2, True, False, id="outputs_queued_for_paused_split"),
+    ],
+)
+def test_escape_hatch_sees_consumption_queued_this_step(
+    monkeypatch, num_waiting_consumers, has_queued_outputs, expected_waiting
+):
     """Processing completed tasks can drop withheld outputs, which only queues
     their release. The hatch applies that queue first, so it never mistakes
-    released outputs for a withheld deadlock."""
+    released outputs for a withheld deadlock. It is also told whether the
+    external consumer is waiting with nothing queued for any consumer."""
     from ray.data._internal.experimental.execution import (
         streaming_executor as executor_mod,
     )
 
-    calls: List[str] = []
+    calls: List[Any] = []
     monkeypatch.setattr(
         executor_mod,
         "relieve_output_deadlock",
-        lambda **kwargs: calls.append("relieve_output_deadlock"),
+        lambda **kwargs: calls.append(kwargs["external_consumer_waiting"]),
     )
+    output_state = MagicMock(num_waiting_consumers=num_waiting_consumers)
+    output_state.has_pending_output_bundles.return_value = has_queued_outputs
     executor = _executor_with(
         last_detection_timestamp=0.0,
         idle_detection_interval_s=0.0,
-        output_node=(object(), object()),
+        output_node=(object(), output_state),
         resource_bank=_Recorder(calls, drain_consumed_blocks=None),
         topology={},
     )
 
     executor._maybe_run_escape_hatch()
 
-    assert calls == ["drain_consumed_blocks", "relieve_output_deadlock"]
+    assert calls == ["drain_consumed_blocks", expected_waiting]
 
 
 def test_bottleneck_observer_samples_after_tasks_launch():
@@ -259,7 +272,9 @@ def test_bottleneck_observer_samples_after_tasks_launch():
     executor = _executor_with(
         resource_reporter=_Recorder(
             others,
-            get_cluster_view=SimpleNamespace(reserved_by_node={}),
+            get_cluster_view=SimpleNamespace(
+                reserved_by_node={}, recompute_inflight=False
+            ),
             seconds_since_allocation_change=0.0,
         ),
         resource_bank=_Recorder(others, set_node_view=None, drain_consumed_blocks=None),
@@ -273,6 +288,13 @@ def test_bottleneck_observer_samples_after_tasks_launch():
         max_errored_blocks=0,
         num_errored_blocks=0,
         topology={},
+        # No consumer waits, so the step keeps taken outputs.
+        output_node=(
+            object(),
+            SimpleNamespace(
+                num_waiting_consumers=0, has_pending_output_bundles=lambda: False
+            ),
+        ),
         # Not due: the escape hatch returns at once.
         last_detection_timestamp=float("inf"),
         idle_detection_interval_s=0.0,
@@ -288,23 +310,29 @@ def test_bottleneck_observer_samples_after_tasks_launch():
 
 
 class _PlacementFailedOp(ExperimentalActorPoolMapOperator):
-    """An actor-pool op whose last actor placement may have been rejected.
+    """An actor-pool op whose last actor placement may have failed.
     Skips the operator's ``__init__``."""
 
     def __init__(self, placement_failed: bool):
-        self.actor_placement_failed = placement_failed
+        self._placement_failed = placement_failed
 
 
-class _TwoViewReporter:
-    """Serves a stale cluster view, and a fresh one when asked to
-    recompute."""
+class _RecomputingReporter:
+    """Serves cluster views and records recompute requests. A requested
+    recompute stays pending until the test says otherwise, and each view
+    carries whether one is."""
 
-    def __init__(self):
-        self.stale = SimpleNamespace(reserved_by_node={"stale": None})
-        self.fresh = SimpleNamespace(reserved_by_node={"fresh": None})
+    def __init__(self, recompute_inflight: bool):
+        self.recompute_inflight = recompute_inflight
+        self.num_recompute_requests = 0
 
-    def get_cluster_view(self, recompute: bool = False) -> Any:
-        return self.fresh if recompute else self.stale
+    def get_cluster_view(self, *, recompute: bool = False) -> Any:
+        if recompute:
+            self.num_recompute_requests += 1
+            self.recompute_inflight = True
+        return SimpleNamespace(
+            reserved_by_node={"n1": None}, recompute_inflight=self.recompute_inflight
+        )
 
     def seconds_since_allocation_change(self) -> float:
         return 0.0
@@ -333,18 +361,20 @@ class _ViewSink:
 
 
 @pytest.mark.parametrize(
-    "placement_failed, expected_view",
+    "placement_failed, recompute_inflight, num_requests, num_snapshots",
     [
-        pytest.param(False, "stale", id="placed"),
-        pytest.param(True, "fresh", id="placement-rejected"),
+        pytest.param(False, False, 0, 1, id="placed"),
+        pytest.param(True, False, 1, 0, id="placement-failed"),
+        pytest.param(False, True, 0, 0, id="recompute-in-flight"),
     ],
 )
-def test_rejected_placement_refreshes_the_cluster_view(
-    monkeypatch, placement_failed, expected_view
+def test_failed_placement_asks_for_recompute_and_holds_sizing(
+    monkeypatch, placement_failed, recompute_inflight, num_requests, num_snapshots
 ):
-    """When the coordinator rejects an actor placement while completed tasks
-    are processed, the step re-reads the reservation before the bank and the
-    sizer use it, and clears the op's flag."""
+    """A placement that failed while completed tasks are processed asks for a
+    recomputed reservation without waiting for it. Until it arrives the step
+    skips sizing, since its view may still list the lost node, but launches
+    tasks as usual. The op's flag is cleared either way."""
     from ray.data._internal.experimental.execution import (
         streaming_executor as executor_mod,
     )
@@ -355,8 +385,9 @@ def test_rejected_placement_refreshes_the_cluster_view(
         lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=False),
     )
     op = _PlacementFailedOp(placement_failed)
-    reporter = _TwoViewReporter()
+    reporter = _RecomputingReporter(recompute_inflight)
     sink = _ViewSink()
+    launches: List[str] = []
     others: List[str] = []
     executor = _executor_with(
         resource_reporter=reporter,
@@ -369,6 +400,13 @@ def test_rejected_placement_refreshes_the_cluster_view(
         max_errored_blocks=0,
         num_errored_blocks=0,
         topology={},
+        # No consumer waits, so the step keeps taken outputs.
+        output_node=(
+            object(),
+            SimpleNamespace(
+                num_waiting_consumers=0, has_pending_output_bundles=lambda: False
+            ),
+        ),
         # Not due: the escape hatch returns at once.
         last_detection_timestamp=float("inf"),
         idle_detection_interval_s=0.0,
@@ -376,7 +414,7 @@ def test_rejected_placement_refreshes_the_cluster_view(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
-        launch_tasks=lambda: 0,
+        launch_tasks=lambda: launches.append("launch") or 0,
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=_finalize_step,
         scheduler_wakeup=threading.Event(),
@@ -385,12 +423,12 @@ def test_rejected_placement_refreshes_the_cluster_view(
 
     executor._scheduling_loop_step(topology)
 
-    view = getattr(reporter, expected_view)
-    assert (sink.cluster_views, sink.node_views[-1], op.actor_placement_failed) == (
-        [view],
-        view.reserved_by_node,
-        False,
-    )
+    assert (
+        reporter.num_recompute_requests,
+        len(sink.cluster_views),
+        launches,
+        op.get_and_reset_placement_failed_flag(),
+    ) == (num_requests, num_snapshots, ["launch"], False)
 
 
 def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
@@ -566,7 +604,7 @@ def test_escape_hatch_reports_whether_it_relieved(monkeypatch, upgraded_op):
     executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
     executor._last_detection_timestamp = 0.0
     executor._idle_detection_interval_s = 0.0
-    executor._output_node = (MagicMock(), MagicMock())
+    executor._output_node = (MagicMock(), MagicMock(num_waiting_consumers=0))
     executor._resource_bank = MagicMock()
     executor._topology = MagicMock()
     executor._actor_only_metrics = MagicMock()

@@ -126,7 +126,7 @@ def test_empty_topology_and_no_allocation_report_zero():
     assert reporter.get_global_usage() == ExecutionResources.zero()
     assert reporter.get_global_pending_usage() == ExecutionResources.zero()
     assert reporter.get_global_limits() == ExecutionResources.zero()
-    assert reporter.get_reserved_resources_by_node() == {}
+    assert reporter.get_cluster_view().reserved_by_node == {}
 
 
 def test_per_node_allocation_and_change_tracking():
@@ -136,7 +136,7 @@ def test_per_node_allocation_and_change_tracking():
     )
     reporter = _reporter(_topology(), coordinator, _FakeResourceBank())
 
-    by_node = reporter.get_reserved_resources_by_node()
+    by_node = reporter.get_cluster_view().reserved_by_node
     assert set(by_node) == {"node0", "node1"}
     assert (by_node["node0"].cpu, by_node["node0"].gpu) == (4, 1)
     assert by_node["node1"].cpu == 8
@@ -145,14 +145,12 @@ def test_per_node_allocation_and_change_tracking():
     # The first read establishes the allocation; an unchanged re-read does not
     # reset the change clock, a changed one does.
     age_after_first = reporter.seconds_since_allocation_change()
-    reporter.get_reserved_resources_by_node()
+    reporter.get_cluster_view()
     assert reporter.seconds_since_allocation_change() >= age_after_first
 
     coordinator._initial_cluster_resources_by_node["node1"] = {"CPU": 2}
-    reporter.get_reserved_resources_by_node()
-    assert reporter.seconds_since_allocation_change() < age_after_first + 1.0
-
     view = reporter.get_cluster_view()
+    assert reporter.seconds_since_allocation_change() < age_after_first + 1.0
     assert view.reserved_by_node["node1"].cpu == 2
 
 
@@ -265,7 +263,6 @@ def test_cluster_view_carries_placement_group_part():
         "c1": ExecutionResources(cpu=8),
     }
     assert view.reserved_by_node == total
-    assert reporter.get_reserved_resources_by_node() == total
     assert reporter.get_global_limits() == ExecutionResources(cpu=16, gpu=2)
 
 
@@ -330,7 +327,9 @@ def test_reporter_drives_cluster_autoscaler_scale_up(
         assert allocated == ExecutionResources.zero()
 
 
-def test_cluster_view_forces_coordinator_recomputation():
+def test_cluster_view_passes_recompute_through():
+    """The reporter forwards a recompute request to the coordinator, and the
+    view carries whether it's still on its way."""
     from unittest.mock import Mock
 
     from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
@@ -339,13 +338,14 @@ def test_cluster_view_forces_coordinator_recomputation():
 
     coordinator = Mock()
     coordinator.get_reserved_resources.return_value = ReservedResourcesBreakdown(
-        {"survivor": {"CPU": 2}}, {"survivor": {"GPU": 1}}
+        {}, {}, recompute_inflight=True
     )
     reporter = _reporter({}, coordinator, _FakeResourceBank())
+
     view = reporter.get_cluster_view(recompute=True)
+
     coordinator.get_reserved_resources.assert_called_once_with(recompute=True)
-    assert view.reserved_by_node == {"survivor": ExecutionResources(cpu=2, gpu=1)}
-    assert view.pg_reserved_by_node == {"survivor": ExecutionResources(gpu=1)}
+    assert view.recompute_inflight is True
 
 
 if __name__ == "__main__":

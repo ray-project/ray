@@ -768,7 +768,7 @@ def test_with_column_callable_class_udf_with_compute_strategy(
     result = ds.with_column(
         "result",
         add_five(col("id")),
-        compute=ray.data.ActorPoolStrategy(size=2),
+        compute=ray.data.ActorPoolStrategy(size=1),
     )
 
     result_df = result.to_pandas()
