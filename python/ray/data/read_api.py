@@ -6928,10 +6928,13 @@ def read_delta(
         feature other than ``timestampNtz``, ``v2Checkpoint``,
         ``vacuumProtocolCheck`` and ``columnMapping`` (with the mode
         ``none``), or that have binary partition columns, ``RuntimeError``
-        for tables with deletion vectors, and ``ValueError`` if
-        ``include_paths`` would replace the table's own ``path`` column or,
-        once the dataset runs, if the log names data files outside the table
-        directory, as a shallow clone's does. The driver and the worker nodes
+        for tables with deletion vectors, and ``ValueError`` if ``columns``
+        names a column twice, if ``include_paths`` would replace the table's
+        own ``path`` column or, once the dataset runs, if the log names data
+        files outside the table directory, as a shallow clone's does. With
+        ``preserve_order``, it reads the files in path order, not in the
+        log's order, and ``Dataset.input_files()`` returns an empty list, as
+        with ``read_parquet()``. The driver and the worker nodes
         need read access to the table; credentials in ``storage_options`` are
         passed to the Ray tasks that list and read its files. To read with
         the V1 reader, set

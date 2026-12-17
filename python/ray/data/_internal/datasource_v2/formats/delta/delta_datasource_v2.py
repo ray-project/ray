@@ -416,7 +416,8 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
 
         Raises:
             ValueError: For a ``partition_filters`` value that can't be cast
-                to its column's type, or NaN.
+                to its column's type, or NaN, and for ``columns`` that don't
+                exist or repeat.
         """
         super().__init__(name="DeltaV2", category=DatasourceCategory.DATA_LAKE)
         # Pinned here so every listing task, retry and re-execution reads the
@@ -458,6 +459,12 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
                     f"Columns {unknown} don't exist in the Delta table "
                     f"{table_info.table_uri!r}, whose columns are "
                     f"{self._table_schema.names}."
+                )
+            # The reader selects columns by name, which fails on repeats.
+            if len(columns) != len(set(columns)):
+                raise ValueError(
+                    "read_delta expected unique column names, got duplicate "
+                    f"column names: {columns}"
                 )
         # Pinned on the scanner so the output keeps the table's (or the
         # caller's) column order: unprojected, the reader would append the
