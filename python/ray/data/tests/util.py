@@ -4,7 +4,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from fractions import Fraction
-from typing import Any, Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -113,11 +113,13 @@ def write_video(
     pix_fmt: str = "yuv420p",
     options: Optional[dict] = None,
     time_base: Optional[Fraction] = None,
+    start_times: Optional[Sequence[float]] = None,
 ) -> None:
     """Encode ``frames``, an ``(N, H, W, 3)`` uint8 RGB array, with PyAV.
 
     With ``time_base``, the frames are timestamped on that clock instead of
-    PyAV's default.
+    PyAV's default. ``start_times``, which needs ``time_base``, gives when each
+    frame starts, in seconds, instead of every ``1 / fps``.
     """
     import av
 
@@ -130,7 +132,8 @@ def write_video(
         for i, image in enumerate(frames):
             frame = av.VideoFrame.from_ndarray(image, format="rgb24")
             if time_base:
-                frame.time_base, frame.pts = time_base, round(i / fps / time_base)
+                start = i / fps if start_times is None else start_times[i]
+                frame.time_base, frame.pts = time_base, round(start / time_base)
             container.mux(stream.encode(frame))
         container.mux(stream.encode())
 
