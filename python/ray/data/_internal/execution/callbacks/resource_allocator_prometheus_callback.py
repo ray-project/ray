@@ -52,8 +52,7 @@ class ResourceAllocatorPrometheusCallback(ExecutionCallback):
 
     def on_execution_step(self, executor: "StreamingExecutor") -> None:
         """Called by the executor after every scheduling loop step. Updates
-        the gauges at most once per ``UPDATE_METRICS_INTERVAL_S``: reading the
-        budgets walks every operator's actors, too costly for every step."""
+        the gauges at most once per ``UPDATE_METRICS_INTERVAL_S``"""
         now = time.monotonic()
         if (
             self._last_updated_s is not None

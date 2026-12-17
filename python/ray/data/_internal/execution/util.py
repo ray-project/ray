@@ -185,17 +185,12 @@ class FireAndForgetRunner:
     """Runs calls on a background daemon thread, one at a time in order,
     so the caller doesn't wait for them.
 
-    For calls whose result nothing needs and that mostly wait rather than
-    compute, such as ``ray.kill``: it blocks until Ray Core's IO thread picks
-    up the request, which can stall the scheduling loop. Work that holds the
-    GIL gains nothing here, since this thread takes turns with the caller.
-
-    A queued call keeps whatever it captures alive until it runs. Never
-    capture an ``ObjectRef`` or ``RefBundle``: that would delay freeing the
-    block. A call that raises is logged and dropped.
-
-    The thread is a daemon, so calls still queued when the process exits
-    don't run.
+    NOTE:
+        - Head-of-line blocking can be an issue, however, it is made simple for now.
+        - Any functions that don't release the GIL don't benefit from the background thread.
+        - Never capture an ``ObjectRef`` or ``RefBundle``: that would delay freeing the
+        block.
+        - A call that raises is logged and dropped.
     """
 
     def __init__(self, name: str) -> None:
