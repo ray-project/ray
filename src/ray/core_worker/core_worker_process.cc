@@ -873,6 +873,9 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
 
   RAY_LOG(INFO) << "Constructing CoreWorkerProcess. pid: " << getpid();
 
+  // Only a port supplied by the runtime enables metrics exporters. A port
+  // discovered from the raylet is used for task events only.
+  const bool enable_metrics_exporters = options_.metrics_agent_port > 0;
   // NOTE(kfstorm): any initialization depending on RayConfig must happen after this
   // line.
   InitializeSystemConfig();
@@ -942,14 +945,12 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
     auto worker = CreateCoreWorker(options_, worker_id_);
     auto write_locked = core_worker_.LockForWrite();
     write_locked.Get() = worker;
-    // Initialize metrics agent client.
-    // Port > 0 means valid port, -1 means metrics agent not available (minimal install).
-    if (options_.metrics_agent_port > 0) {
+    if (enable_metrics_exporters) {
       // Initialize exporters synchronously to avoid a getenv/setenv race condition.
       // POSIX setenv is MT-Unsafe.
       stats::ConnectOpenCensusExporter(options_.metrics_agent_port);
       stats::InitOpenTelemetryExporter(options_.metrics_agent_port);
-    } else {
+    } else if (options_.metrics_agent_port <= 0) {
       RAY_LOG(INFO) << "Metrics agent not available. To enable metrics, install Ray "
                        "with dashboard support: `pip install 'ray[default]'`.";
     }
@@ -985,7 +986,7 @@ void CoreWorkerProcessImpl::InitializeSystemConfig() {
   // We have to create a short-time thread here because the RPC request to get the
   // system config from Raylet is asynchronous, and we need to synchronously initialize
   // the system config in the constructor of `CoreWorkerProcessImpl`.
-  std::promise<std::string> promise;
+  std::promise<rpc::GetSystemConfigReply> promise;
   std::thread thread([&] {
     instrumented_io_context io_service{/*emit_metrics=*/false,
                                        /*running_on_single_thread=*/true};
@@ -1011,7 +1012,7 @@ void CoreWorkerProcessImpl::InitializeSystemConfig() {
             RAY_LOG(DEBUG) << "Getting system config from raylet, remaining retries = "
                            << num_attempts;
             if (status.ok()) {
-              promise.set_value(reply.system_config());
+              promise.set_value(reply);
               io_service.stop();
               return;
             }
@@ -1051,7 +1052,20 @@ void CoreWorkerProcessImpl::InitializeSystemConfig() {
   });
   thread.join();
 
-  RayConfig::instance().initialize(promise.get_future().get());
+  const auto reply = promise.get_future().get();
+  RayConfig::instance().initialize(reply.system_config());
+  // Java drivers and workers don't receive the event destination or session at
+  // launch. Use their own raylet, even when several nodes share an IP.
+  if (options_.language == Language::JAVA) {
+    if (options_.metrics_agent_port == 0) {
+      // Old raylets omit this field (0). Minimal installs report -1.
+      options_.metrics_agent_port =
+          reply.metrics_agent_port() > 0 ? reply.metrics_agent_port() : -1;
+    }
+    if (options_.session_name.empty()) {
+      options_.session_name = reply.session_name();
+    }
+  }
   ray::asio::testing::Init();
   ray::rpc::testing::Init();
 }

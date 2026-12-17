@@ -354,6 +354,7 @@ class NodeManagerTest : public ::testing::Test {
     NodeManagerConfig node_manager_config{};
     node_manager_config.maximum_startup_concurrency = 1;
     node_manager_config.store_socket_name = "test_store_socket";
+    node_manager_config.session_name = "session_test";
     node_manager_config.resource_config =
         ResourceSet(absl::flat_hash_map<std::string, double>{
             {"CPU", kTestTotalCpuResource},
@@ -580,6 +581,20 @@ class NodeManagerTest : public ::testing::Test {
   ray::observability::FakeCounter
       fake_node_manager_unexpected_worker_failure_total_count_;
 };
+
+TEST_F(NodeManagerTest, GetSystemConfigIncludesLocalMetricsAgentPort) {
+  rpc::NodeManagerServiceHandler &handler = *node_manager_;
+  rpc::GetSystemConfigReply reply;
+  bool replied = false;
+  handler.HandleGetSystemConfig({}, &reply, [&](Status status, auto, auto) {
+    EXPECT_TRUE(status.ok());
+    replied = true;
+  });
+  EXPECT_TRUE(replied);
+  EXPECT_GT(node_manager_->GetMetricsAgentPort(), 0);
+  EXPECT_EQ(reply.metrics_agent_port(), node_manager_->GetMetricsAgentPort());
+  EXPECT_EQ(reply.session_name(), "session_test");
+}
 
 TEST_F(NodeManagerTest, HandleIsLocalWorkerDeadUnknownWorker) {
   WorkerID worker_id = WorkerID::FromRandom();
