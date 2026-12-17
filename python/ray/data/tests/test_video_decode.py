@@ -1,4 +1,5 @@
 import io
+import math
 import pathlib
 import sys
 from fractions import Fraction
@@ -58,6 +59,23 @@ def no_last_duration_video_path(tmp_path_factory):
     frame starts, and its average frame rate is a little above 30."""
     path = str(tmp_path_factory.mktemp("video") / "no_last_duration.mp4")
     write_video(path, _gray_frames(), fps=FPS, time_base=Fraction(1, 90000))
+    return path
+
+
+@pytest.fixture(scope="module")
+def uneven_video_path(tmp_path_factory):
+    """Like ``video_path``, but each frame starts up to 8 ms early or late, as
+    in phone video. It still averages 30 fps, but FFmpeg's ``r_frame_rate``,
+    the rate whose grid every timestamp is on, is far higher."""
+    path = str(tmp_path_factory.mktemp("video") / "uneven.mp4")
+    start_times = [i / FPS + 0.008 * math.sin(1.7 * i) for i in range(NUM_FRAMES)]
+    write_video(
+        path,
+        _gray_frames(),
+        fps=FPS,
+        time_base=Fraction(1, 90000),
+        start_times=start_times,
+    )
     return path
 
 
@@ -136,6 +154,12 @@ def test_decode_video_fps_samples_at_the_header_frame_rate(request, video):
     out = decode_video(request.getfixturevalue(video), device="cpu", fps=12)
 
     assert out["frame_index"].tolist() == list(range(0, NUM_FRAMES, 2))
+
+
+def test_decode_video_fps_with_uneven_frame_times(uneven_video_path):
+    out = decode_video(uneven_video_path, device="cpu", fps=10)
+
+    assert out["frame_index"].tolist() == list(range(0, NUM_FRAMES, 3))
 
 
 @pytest.mark.parametrize("fps", [None, 10])
