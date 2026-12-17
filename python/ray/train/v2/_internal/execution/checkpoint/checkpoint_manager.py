@@ -3,6 +3,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from pydantic_core import to_jsonable_python
+
 import ray
 from ray._common.pydantic_compat import BaseModel
 from ray._private.ray_constants import env_float
@@ -64,6 +66,13 @@ class _CheckpointManagerState(BaseModel):
     validated_checkpoint_dir_names: List[str]
     timed_out_validation_checkpoint_dir_names: List[str]
     failed_validation_checkpoint_dir_names: List[str]
+
+
+def _to_builtin(value: Any) -> Any:
+    """Convert a NumPy or tensor value to built-in types for serialization."""
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
 def _get_training_result_from_state(
@@ -381,7 +390,11 @@ class CheckpointManager(_CheckpointManager, ReportCallback, WorkerGroupCallback)
             timed_out_validation_checkpoint_dir_names=timed_out_validation_ckpt_dir_names,
             failed_validation_checkpoint_dir_names=failed_validation_ckpt_dir_names,
         )
-        return manager_snapshot.json()
+        # Not ``.json()``: it rejects NumPy and tensor values in the metrics and
+        # writes NaN and infinity as null.
+        return json.dumps(
+            to_jsonable_python(manager_snapshot.model_dump(), fallback=_to_builtin)
+        )
 
     def _load_state(self, json_state: str):
         """Load the checkpoint manager state from a JSON str."""

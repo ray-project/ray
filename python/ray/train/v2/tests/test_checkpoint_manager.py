@@ -1,8 +1,10 @@
 import logging
+import math
 import uuid
 from typing import Optional
 from unittest.mock import create_autospec
 
+import numpy as np
 import pytest
 
 import ray
@@ -132,6 +134,43 @@ async def test_save_load_state_equivalence(
             checkpoint_config=checkpoint_config,
         )
         assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
+
+
+@pytest.mark.asyncio
+async def test_save_load_state_non_builtin_metrics(tmp_path):
+    storage_context = StorageContext(
+        storage_path=tmp_path,
+        experiment_dir_name="non_builtin_metrics_experiment",
+    )
+    checkpoint_config = CheckpointConfig(
+        checkpoint_score_attribute="score", checkpoint_score_order="min"
+    )
+    checkpoint_manager = CheckpointManager(
+        storage_context=storage_context,
+        checkpoint_config=checkpoint_config,
+    )
+    training_report = create_dummy_training_reports(
+        num_results=1, storage_context=storage_context
+    )[0]
+    training_report.metrics = {
+        "score": np.float32(0.5),
+        "step": np.int64(3),
+        "histogram": np.array([1, 2]),
+        "loss": float("nan"),
+        "bound": float("inf"),
+    }
+    checkpoint_manager.register_checkpoint(training_report)
+
+    loaded_checkpoint_manager = CheckpointManager(
+        storage_context=storage_context,
+        checkpoint_config=checkpoint_config,
+    )
+    metrics = loaded_checkpoint_manager.latest_checkpoint_result.metrics
+    assert metrics["score"] == 0.5
+    assert metrics["step"] == 3
+    assert metrics["histogram"] == [1, 2]
+    assert math.isnan(metrics["loss"])
+    assert metrics["bound"] == float("inf")
 
 
 @pytest.mark.parametrize(
