@@ -152,12 +152,11 @@ logger = logging.getLogger(__name__)
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 
-# Scheduling strategies Ray Data sets on its own behalf, not placement the user
-# asked for: ``DataContext.scheduling_strategy`` defaults to "SPREAD" (and is
-# deprecated in the new actor-only backend -- Data manages scheduling
-# internally), and ``read_api`` stamps it on every distributed read. They are
-# hints rather than pins, so ``_apply_default_remote_args`` drops them and the
-# sizer places actors itself.
+# Scheduling strategies the base operator fills in from
+# ``DataContext.scheduling_strategy``, not placement the user asked for. The
+# default is "SPREAD" (deprecated in the actor-only backend -- Data manages
+# scheduling internally). They are hints rather than pins, so
+# ``_apply_default_remote_args`` drops them and the sizer places actors itself.
 _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
 
 # The node-id label Ray core stamps on every node; a label_selector on it is a
@@ -393,17 +392,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             PlacementGroupSchedulingStrategy,
         )
         if isinstance(strategy, str):
-            # ``read_datasource`` (read_api.py) stamps
-            # DataContext.scheduling_strategy ("SPREAD") on its read op, so a
-            # string here is the user's unless this is a read.
-            # Either way it never reaches an actor: _apply_default_remote_args
-            # drops it and the sizer places instead.
-            if not self.is_read_op:
-                self._raise_unsupported(
-                    f"scheduling_strategy={strategy!r}; this backend supports "
-                    f"only a label_selector, a placement group, and "
-                    f"num_cpus / num_gpus / memory"
-                )
+            # Only the user sets a string here: ``read_api`` doesn't stamp the
+            # default on reads under this backend. The sizer owns placement, so
+            # reject it rather than ignore it.
+            self._raise_unsupported(
+                f"scheduling_strategy={strategy!r}; this backend supports "
+                f"only a label_selector, a placement group, and "
+                f"num_cpus / num_gpus / memory"
+            )
         elif strategy is not None and not isinstance(strategy, allowed_strategies):
             self._raise_unsupported(
                 "a custom scheduling_strategy (the sizer owns actor placement)"
