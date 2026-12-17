@@ -12,9 +12,17 @@ HAPROXY_HEALTHZ_RULES_TEMPLATE = """    # Health check endpoint
     # Override: force health checks to fail (used by drain/disable)
     http-request return status {{ health_info.status }} content-type text/plain string "{{ health_info.health_message }}" if healthcheck
 {%- elif backends %}
-    # 200 if any backend has at least one server UP
+    # 200 if any backend has a server UP. A backend with an ingress request router
+    # counts only replica servers, since the fallback proxy stays UP while every
+    # replica is down. Other backends count the fallback, matching the Serve proxy.
 {%-   for backend in backends %}
+{%-     if backend.servers and backend.ingress_router_fallback %}
+{%-       for server in backend.servers %}
+    acl backend_{{ backend.name or 'unknown' }}_server_up srv_is_up({{ backend.name or 'unknown' }}/{{ server.name }})
+{%-       endfor %}
+{%-     else %}
     acl backend_{{ backend.name or 'unknown' }}_server_up nbsrv({{ backend.name or 'unknown' }}) ge 1
+{%-     endif %}
 {%-   endfor %}
     # Any backend with a server UP passes the health check (OR logic)
 {%-   for backend in backends %}
@@ -330,6 +338,10 @@ backend {{ backend.name }}-ingress-request-routers
 {%- set hc = item.health_config %}
 backend {{ backend.name or 'unknown' }}
     log global
+    {%- if backend.ingress_unhealthy %}
+    # The app's ingress replicas failed and none are running.
+    http-request return status 503 content-type text/plain string "Service Unavailable: no healthy replicas"
+    {%- endif %}
     {%- if backend.ingress_router_fallback %}
     balance random(1)
     {%- endif %}
@@ -506,6 +518,11 @@ backend default_grpc_backend
 backend {{ backend.name or 'unknown' }}
     mode http
     log global
+    {%- if backend.ingress_unhealthy %}
+    # The app's ingress replicas failed and none are running. Trailers-only
+    # UNAVAILABLE, matching what the Serve proxy returns.
+    http-request return status 200 content-type application/grpc hdr grpc-status 14 hdr grpc-message "Service Unavailable: no healthy replicas"
+    {%- endif %}
     http-reuse always
     {%- if backend.timeout_connect_s is not none %}
     timeout connect {{ backend.timeout_connect_s }}s
