@@ -259,7 +259,17 @@ NodeManager::NodeManager(
                                                std::chrono::milliseconds(delay_ms)));
                     }),
       runtime_env_agent_port_(config.runtime_env_agent_port),
-      ray_syncer_(io_service_, periodical_runner, self_node_id_.Binary(), 1, 0),
+      ray_syncer_(
+          io_service_,
+          periodical_runner,
+          self_node_id_.Binary(),
+          /*max_batch_size=*/1,
+          /*max_batch_delay_ms=*/0,
+          /*on_messages_received=*/{},
+          /*lazy_message_types=*/
+          RayConfig::instance().raylet_lazy_resource_view_subscription()
+              ? std::vector<syncer::MessageType>{syncer::MessageType::RESOURCE_VIEW}
+              : std::vector<syncer::MessageType>{}),
       node_manager_server_("NodeManager",
                            config.node_manager_port,
                            IsLocalhost(config.node_manager_address)),
@@ -293,6 +303,11 @@ NodeManager::NodeManager(
       acceptor_(std::move(acceptor)),
       socket_(std::move(socket)) {
   RAY_LOG(INFO).WithField(kLogKeyNodeID, self_node_id_) << "Initializing NodeManager";
+
+  if (RayConfig::instance().raylet_lazy_resource_view_subscription()) {
+    cluster_resource_scheduler_.EnableLazyClusterView(
+        [this]() { SubscribeResourceView(); });
+  }
 
   periodical_runner_->RunFnPeriodically(
       [this]() { cluster_lease_manager_.ScheduleAndGrantLeases(); },
@@ -3340,6 +3355,20 @@ void NodeManager::ConsumeSyncMessages(
       }
     }
   }
+}
+
+void NodeManager::SubscribeResourceView() {
+  if (resource_view_subscribed_) {
+    return;
+  }
+  resource_view_subscribed_ = true;
+  RAY_LOG(INFO)
+      << "A lease may run on another node; subscribing to other nodes' resource views.";
+  ray_syncer_.Subscribe(syncer::MessageType::RESOURCE_VIEW, [this]() {
+    // Called again after each GCS reconnect; the view is already ready by then.
+    cluster_resource_scheduler_.SetClusterViewReady();
+    cluster_lease_manager_.ScheduleAndGrantLeases();
+  });
 }
 
 std::optional<syncer::RaySyncMessage> NodeManager::CreateSyncMessage(

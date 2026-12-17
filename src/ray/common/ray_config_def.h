@@ -1340,6 +1340,14 @@ RAY_CONFIG(size_t, gcs_resource_broadcast_max_batch_size, 1)
 // `gcs_resource_broadcast_max_batch_size != 1`.
 RAY_CONFIG(uint64_t, gcs_resource_broadcast_max_batch_delay_ms, 0)
 
+// If true, the GCS doesn't send other nodes' RESOURCE_VIEW to this raylet until the
+// raylet subscribes, which it does the first time it schedules a lease that isn't
+// pinned to its node (by a hard node affinity or a specific placement group bundle on
+// the node). The raylet stays subscribed for the rest of its life, across GCS
+// reconnects. Until the subscription's first snapshot arrives, such leases wait in the
+// queue, so scheduling decisions are the same as without this flag.
+RAY_CONFIG(bool, raylet_lazy_resource_view_subscription, false)
+
 // Whether to enable/disable multiple gRPC connections to improve object transfer
 // throughput.
 RAY_CONFIG(bool, experimental_object_manager_enable_multiple_connections, true)
