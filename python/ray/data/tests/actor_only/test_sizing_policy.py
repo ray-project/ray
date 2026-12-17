@@ -1,5 +1,5 @@
 """Unit tests for the sizer's policy: the op status machine, the step sizes,
-``SizingPolicy.decide_op`` (one rule per op from its status and signals) and
+``SizingPolicy.wanted_change`` (one rule per op from its status and signals) and
 ``SizingPolicy.decide`` (priority, capacity, cooldown). Duck-typed doubles; no
 cluster."""
 
@@ -449,7 +449,7 @@ def test_step_sizes_reset():
     assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
 
-# --- decide_op: one rule per op from its status and signals --------------------
+# --- wanted_change: one rule per op from its status and signals --------------------
 
 
 def _one_op_snapshot(op, shares, severity) -> Snapshot:
@@ -471,10 +471,10 @@ def _one_op_snapshot(op, shares, severity) -> Snapshot:
         pytest.param(dict(no_more_tasks=True, min_size=2), id="no-more-tasks"),
     ],
 )
-def test_decide_op_releases_the_pool_once_no_more_tasks_launch(op_kwargs):
+def test_wanted_change_releases_the_pool_once_no_more_tasks_launch(op_kwargs):
     op = _op("op", current=3, **op_kwargs)
     policy, _ = _policy([op])
-    decision = policy.decide_op(op=op, ctx=_ctx([op]))
+    decision = policy.wanted_change(op=op, ctx=_ctx([op]))
     assert (decision.rule, decision.request) == (
         OpRule.RELEASE_POOL,
         ActorPoolScalingRequest(
@@ -498,33 +498,33 @@ def test_decide_op_releases_the_pool_once_no_more_tasks_launch(op_kwargs):
         pytest.param(dict(current=4), None, None, id="not-measured"),
     ],
 )
-def test_decide_op_keeps_the_size(op_kwargs, shares, severity):
+def test_wanted_change_keeps_the_size(op_kwargs, shares, severity):
     op = _op("op", **op_kwargs)
     policy, _ = _policy([op])
     ctx = _ctx([op], bottleneck_snapshot=_one_op_snapshot(op, shares, severity))
-    decision = policy.decide_op(op=op, ctx=ctx)
+    decision = policy.wanted_change(op=op, ctx=ctx)
     assert (decision.rule, decision.request) == (OpRule.NONE, None)
 
 
 @pytest.mark.parametrize(
     "cooling", [pytest.param(False, id="active"), pytest.param(True, id="cooling")]
 )
-def test_decide_op_upscales_to_min_size_even_while_cooling(cooling):
+def test_wanted_change_upscales_to_min_size_even_while_cooling(cooling):
     op = _op("op", current=1, min_size=3, cooling=cooling)
     policy, _ = _policy([op])
-    decision = policy.decide_op(
+    decision = policy.wanted_change(
         op=op,
         ctx=_ctx([op], bottleneck_snapshot=_bottleneck_snapshot({op: (1.0, 0, 0)})),
     )
     assert (decision.rule, _delta(decision)) == (OpRule.UPSCALE_TO_MIN, 2)
 
 
-def test_decide_op_upscales_to_the_warmup_share_in_warmup():
+def test_wanted_change_upscales_to_the_warmup_share_in_warmup():
     """On one 100-CPU node the warmup share is (100 - 1 floor) x 0.8 = 79.2
     -> 79 actors: 78 more than the 1 running."""
     op = _op("op", current=1)
     policy, _ = _policy([op])
-    decision = policy.decide_op(op=op, ctx=_ctx([op], phase=SizerPhase.WARMUP))
+    decision = policy.wanted_change(op=op, ctx=_ctx([op], phase=SizerPhase.WARMUP))
     assert (decision.rule, _delta(decision)) == (OpRule.UPSCALE_TO_WARMUP_SHARE, 78)
 
 
@@ -544,13 +544,13 @@ def _release(statuses: OpStatusMachine, op, *, held: int) -> None:
         pytest.param(SizerPhase.STEADY, id="steady"),
     ],
 )
-def test_decide_op_grows_a_released_op_to_its_warmup_share(phase):
+def test_wanted_change_grows_a_released_op_to_its_warmup_share(phase):
     """On one 100-CPU node the share is 79 actors (see above). The hold
     reserved only 10, but the op asks for its whole share."""
     op = _op("op", current=1, held=True)
     policy, statuses = _policy([op])
     _release(statuses, op, held=10)
-    decision = policy.decide_op(op=op, ctx=_ctx([op], phase=phase))
+    decision = policy.wanted_change(op=op, ctx=_ctx([op], phase=phase))
     assert decision.rule is OpRule.UPSCALE_RELEASED_HOLD
     assert decision.request == ActorPoolScalingRequest.upscale(
         delta=78, reason="room held until its first input"
@@ -566,14 +566,16 @@ def test_decide_op_grows_a_released_op_to_its_warmup_share(phase):
         pytest.param(SizerPhase.STEADY, 0, id="steady"),
     ],
 )
-def test_decide_op_after_a_released_ops_pending_actors_expire(phase, expected_delta):
+def test_wanted_change_after_a_released_ops_pending_actors_expire(
+    phase, expected_delta
+):
     op = _op("op", current=1, held=True)
     policy, statuses = _policy([op])
     _release(statuses, op, held=10)
     # The payout's pending actors expired without starting, and the next tick
     # no longer reports the release.
     statuses.on_tick(now=1.0)
-    decision = policy.decide_op(op=op, ctx=_ctx([op], phase=phase))
+    decision = policy.wanted_change(op=op, ctx=_ctx([op], phase=phase))
     assert _delta(decision) == expected_delta
 
 
@@ -664,7 +666,7 @@ def test_decide_grants_a_released_op_after_min_sizes_before_other_upscales():
         ),
     ],
 )
-def test_decide_op_steps_an_active_op_from_its_window(
+def test_wanted_change_steps_an_active_op_from_its_window(
     pool, busy, obp, starved, bottleneck, expected
 ):
     """The first step is x1.5 up or x0.8 down."""
@@ -673,27 +675,27 @@ def test_decide_op_steps_an_active_op_from_its_window(
     bottleneck_snapshot = _bottleneck_snapshot(
         {op: (busy, obp, starved)}, bottlenecks=[(op, 0.5)] if bottleneck else ()
     )
-    decision = policy.decide_op(
+    decision = policy.wanted_change(
         op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
     )
     assert (decision.rule, _delta(decision)) == expected
 
 
-def test_decide_op_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
+def test_wanted_change_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
     busy, named = _op("busy"), _op("named")
     policy, _ = _policy([busy, named])
     bottleneck_snapshot = _bottleneck_snapshot(
         {busy: (0.95, 0, 0), named: (1.0, 0, 0)}, bottlenecks=[(named, 0.5)]
     )
     assert (
-        policy.decide_op(
+        policy.wanted_change(
             op=busy, ctx=_ctx([busy, named], bottleneck_snapshot=bottleneck_snapshot)
         ).rule
         is OpRule.NONE
     )
 
 
-def test_decide_op_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
+def test_wanted_change_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
     upstream, downstream = _op("upstream"), _op("downstream")
     policy, _ = _policy([upstream, downstream], next_ops={upstream: [downstream]})
     bottleneck_snapshot = _bottleneck_snapshot(
@@ -701,8 +703,8 @@ def test_decide_op_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
         bottlenecks=[(upstream, 0.6), (downstream, 0.3)],
     )
     ctx = _ctx([upstream, downstream], bottleneck_snapshot=bottleneck_snapshot)
-    assert policy.decide_op(op=downstream, ctx=ctx).rule is OpRule.NONE
-    assert policy.decide_op(op=upstream, ctx=ctx).rule is OpRule.UPSCALE_BOTTLENECK
+    assert policy.wanted_change(op=downstream, ctx=ctx).rule is OpRule.NONE
+    assert policy.wanted_change(op=upstream, ctx=ctx).rule is OpRule.UPSCALE_BOTTLENECK
 
 
 @pytest.mark.parametrize(
@@ -712,7 +714,7 @@ def test_decide_op_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
         pytest.param(0.1, False, id="consumer-starving"),
     ],
 )
-def test_decide_op_keeps_a_blocked_op_that_feeds_a_starving_op(
+def test_wanted_change_keeps_a_blocked_op_that_feeds_a_starving_op(
     consumer_starved, downscales
 ):
     producer, consumer = _op("producer"), _op("consumer")
@@ -725,7 +727,7 @@ def test_decide_op_keeps_a_blocked_op_that_feeds_a_starving_op(
             )
         },
     )
-    decision = policy.decide_op(
+    decision = policy.wanted_change(
         op=producer,
         ctx=_ctx([producer, consumer], bottleneck_snapshot=bottleneck_snapshot),
     )
@@ -745,7 +747,7 @@ def test_decide_op_keeps_a_blocked_op_that_feeds_a_starving_op(
         pytest.param(80, 0.375, 1, -24, id="floor-cuts-doubled-step"),
     ],
 )
-def test_decide_op_downscales_no_further_than_keeps_the_op_below_busy(
+def test_wanted_change_downscales_no_further_than_keeps_the_op_below_busy(
     size, starved, earlier_downscales, delta
 ):
     op = _op("op", current=size, max_size=200)
@@ -753,7 +755,7 @@ def test_decide_op_downscales_no_further_than_keeps_the_op_below_busy(
     for _ in range(earlier_downscales):
         _take_step(policy.steps, op, Direction.DOWN, 10)
     bottleneck_snapshot = _bottleneck_snapshot({op: (1.0 - starved, 0.0, starved)})
-    decision = policy.decide_op(
+    decision = policy.wanted_change(
         op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
     )
     assert (decision.rule, _delta(decision)) == (OpRule.DOWNSCALE_IDLE, delta)

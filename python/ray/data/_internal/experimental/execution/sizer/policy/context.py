@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, AbstractSet, Optional
 
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
@@ -43,6 +43,9 @@ class DecisionContext:
     now: float
     # This tick's bottleneck snapshot, or None before it has a full window.
     bottleneck_snapshot: Optional["Snapshot[EAPMO]"] = None
+    # Ops whose actors this tick evicts off nodes being taken from the
+    # allocation. The policy doesn't size them this tick.
+    evicted_ops: AbstractSet["EAPMO"] = frozenset()
 
     @classmethod
     def from_snapshot(
@@ -55,10 +58,11 @@ class DecisionContext:
         now: float,
         bottleneck_snapshot: Optional["Snapshot[EAPMO]"],
         placement: LedgerPlacement,
+        evicted_ops: AbstractSet["EAPMO"] = frozenset(),
     ) -> "DecisionContext":
         """This tick's context over ``snapshot`` plus the sizer's own state,
         with a fresh ledger over the snapshot's free capacity that places its
-        decisions with ``placement``."""
+        decisions with ``placement``. ``evicted_ops`` are left unsized."""
         return cls(
             topology=topology,
             phase=phase,
@@ -71,4 +75,5 @@ class DecisionContext:
             snapshot=snapshot,
             now=now,
             bottleneck_snapshot=bottleneck_snapshot,
+            evicted_ops=frozenset(evicted_ops),
         )

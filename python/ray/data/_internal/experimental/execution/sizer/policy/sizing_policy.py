@@ -1,6 +1,6 @@
 """The sizer's one policy: each tick, one rule per op.
 
-``SizingPolicy.decide_op`` is the one place that decides how an op is
+``SizingPolicy.wanted_change`` is the one place that decides how an op is
 resized. It matches on the op's status (``op_status``), then reads the op's
 own signals (the sizer's phase, the bottleneck snapshot's window) and picks one
 rule (``OpRule``):
@@ -44,7 +44,7 @@ describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
 straight back into an upscale.
 
-``SizingPolicy.decide`` runs ``decide_op`` for every op, then grants upscales
+``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
 tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
@@ -168,9 +168,10 @@ class SizingPolicy:
         self._last_allocation_age_s: Optional[float] = None
 
     def decide(self, *, ctx: DecisionContext) -> OpDecisions:
-        """One tick: one ``OpDecision`` per op, in priority order.
+        """One tick: one ``OpDecision`` per op, in priority order. Ops evicted
+        this tick (``ctx.evicted_ops``) get none, so they take no capacity.
 
-        1. ``decide_op`` picks each op's rule and request.
+        1. ``wanted_change`` picks each op's rule and request.
         2. Each op's request is placed by the ledger in priority order
            (``_RULE_RANK``): upscales, then blocked downscales, then the
            other downscales. Upscales take free capacity, each cut to what
@@ -198,7 +199,11 @@ class SizingPolicy:
         """
         self._reset_steps_on_allocation_change(ctx=ctx)
         order = {op: i for i, op in enumerate(ctx.snapshot.ordered_ops)}
-        wanted = {op: self.decide_op(op=op, ctx=ctx) for op in ctx.snapshot.ordered_ops}
+        wanted: OpDecisions = {
+            op: self.wanted_change(op=op, ctx=ctx)
+            for op in ctx.snapshot.ordered_ops
+            if op not in ctx.evicted_ops
+        }
         severity = (
             dict(ctx.bottleneck_snapshot.bottlenecks)
             if ctx.bottleneck_snapshot is not None
@@ -219,7 +224,7 @@ class SizingPolicy:
             return (_RULE_RANK[wanted[op].rule], -severity.get(op, 0.0), order[op])
 
         decisions: OpDecisions = {
-            op: self._place(op=op, decision=wanted[op], ctx=ctx)
+            op: self._fit_to_ledger(op=op, decision=wanted[op], ctx=ctx)
             for op in sorted(wanted, key=priority)
         }
         for op, decision in decisions.items():
@@ -239,14 +244,16 @@ class SizingPolicy:
                     self._statuses.start_cooling(op=op, now=ctx.now)
         return decisions
 
-    def _place(
+    def _fit_to_ledger(
         self,
         *,
         op: "ExperimentalActorPoolMapOperator",
         decision: OpDecision,
         ctx: DecisionContext,
     ) -> OpDecision:
-        """``decision`` with its request placed by the ledger, by its rule.
+        """``decision`` fitted to the tick's ledger, by its rule: an upscale is
+        cut to the capacity left, a blocked downscale goes where it makes room
+        (or becomes an idle downscale), and every request gets its nodes.
         ``decide`` calls it for each op in priority order."""
         match decision.rule:
             case (
@@ -306,7 +313,7 @@ class SizingPolicy:
                 after=change.after,
             )
 
-    def decide_op(
+    def wanted_change(
         self,
         *,
         op: "ExperimentalActorPoolMapOperator",

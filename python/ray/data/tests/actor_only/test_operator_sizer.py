@@ -1,5 +1,5 @@
 """Unit tests for ``OperatorSizer`` and the phase components it sequences:
-bootstrap validation and initial sizing, the sizer's phases and per-op how_many,
+bootstrap validation and initial sizing, the sizer's phases and per-op decisions,
 capacity granting (the ledger), scarcity ordering, constraint matching and
 placement-group caps, allocation-shrink reclaim, and the operator's
 placement-view surface. Duck-typed operator/pool doubles over a fake
@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple, cast
 
 import pytest
 
@@ -64,12 +64,14 @@ from ray.data._internal.experimental.execution.sizer.capacity import (
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
 )
+from ray.data._internal.experimental.execution.sizer.eviction import (
+    resolve_evictions,
+)
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
 )
 from ray.data._internal.experimental.execution.sizer.models import (
     ClusterStateSnapshot,
-    PlacedRequests,
 )
 from ray.data._internal.experimental.execution.sizer.op_profile import (
     OpProfiles,
@@ -87,6 +89,10 @@ from ray.data._internal.experimental.execution.sizer.operator_ordering import (
     ordered_actor_pool_ops,
 )
 from ray.data._internal.experimental.execution.sizer.operator_sizer import OperatorSizer
+from ray.data._internal.experimental.execution.sizer.placement_view import (
+    SnapshotPlacement,
+    pick_downscale,
+)
 from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
     backlog_actor_target,
     upscale_ceiling,
@@ -98,11 +104,6 @@ from ray.data._internal.experimental.execution.sizer.policy.states import (
 )
 from ray.data._internal.experimental.execution.sizer.policy.warmup import (
     WarmupShares,
-)
-from ray.data._internal.experimental.execution.sizer.scale_where import (
-    SnapshotPlacement,
-    pick_downscale,
-    resolve_evictions,
 )
 from ray.data._internal.experimental.execution.sizer.telemetry import (
     SizerTelemetry,
@@ -368,7 +369,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         # (blocked, active) tasks / (blocked, running) actors for the two
         # backpressure reads; tests set the actor pair when it matters.
         self.out_backpressure = (0, 0)
-        self.out_backpressure_actors = None
         self.actor_counts: Dict[str, Counter] = {}
         self._input_dependencies = list(inputs)
         self._output_dependencies = []
@@ -457,12 +457,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def has_execution_finished(self):
         return self._execution_finished
 
-    def output_backpressured_fraction(self):
-        return self.out_backpressure
-
-    def productive_task_slots(self):
-        return max(0, self._pool.num_tasks_in_flight() - self.out_backpressure[0])
-
     def slot_usage(self):
         # From the same knobs the other accessors read: blocked actors are
         # output-backpressured; the fake keeps no slot integrals.
@@ -478,15 +472,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
             busy_slots=0,
             busy_slot_seconds=0.0,
         )
-
-    def output_backpressured_actors(self):
-        # Mirror the real contract: a pool with no running actors or with
-        # pending (mid-resize) actors reports (0, 0).
-        if self._pool.num_running_actors() == 0 or self._pool.num_pending_actors() > 0:
-            return 0, 0
-        if self.out_backpressure_actors is not None:
-            return self.out_backpressure_actors
-        return self.out_backpressure
 
     def min_max_resource_requirements(self):
         per = self._pool.per_actor_resource_usage()
@@ -516,9 +501,6 @@ class _FakeReporter(ActorOnlyResourceReporter):
         self.view = view
         self.topology = topology or {}
         self.pg_bundles_by_id = dict(pg_bundles_by_id or {})
-
-    def get_reserved_resources_by_node(self):
-        return dict(self.view.reserved_by_node)
 
     def get_cluster_view(self, *, recompute: bool = False):
         return replace(
@@ -566,13 +548,18 @@ class _TestSizer(OperatorSizer):
         self._reserve_for_held_ops(snapshot=snapshot)
         return snapshot
 
-    def how_many(self, *, force: bool = True) -> Dict[Any, ActorPoolScalingRequest]:
-        """One how-many step's counts (the decisions WHERE places), after the
-        step's status transitions, the holds and the tick's phase update."""
+    def decide(
+        self, *, force: bool = True, evicted_ops: AbstractSet[Any] = frozenset()
+    ) -> Dict[Any, ActorPoolScalingRequest]:
+        """One decide step's placed requests, after the step's status
+        transitions, the holds and the tick's phase update. ``evicted_ops``
+        stand for the ops this tick evicts."""
         snapshot = self.held_snapshot(force=force)
         self._maybe_transition_to_new_phase()
         return _counts(
-            self._per_op_how_many(snapshot=snapshot, bottleneck_snapshot=None)
+            self._decide(
+                snapshot=snapshot, bottleneck_snapshot=None, evicted_ops=evicted_ops
+            )
         )
 
     @property
@@ -650,8 +637,10 @@ def _counts(decisions) -> Dict[Any, ActorPoolScalingRequest]:
     return {op: d.request for op, d in decisions.items() if d.request is not None}
 
 
-def _tick(sizer: _TestSizer) -> Dict[Any, ActorPoolScalingRequest]:
-    return sizer.how_many()
+def _tick(
+    sizer: _TestSizer, *, evicted_ops: AbstractSet[Any] = frozenset()
+) -> Dict[Any, ActorPoolScalingRequest]:
+    return sizer.decide(evicted_ops=evicted_ops)
 
 
 def _warmup_probe(topo, **sizer_kwargs):
@@ -661,7 +650,7 @@ def _warmup_probe(topo, **sizer_kwargs):
     sizer = _make_sizer(topo, sizer_kwargs=sizer_kwargs)
 
     def waits_for_flow_after_tick() -> bool:
-        sizer.how_many()
+        sizer.decide()
         return sizer._flowing_since_t is None
 
     return sizer, waits_for_flow_after_tick
@@ -707,7 +696,7 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
     # Creating an actor serializes the MapTransformer, so an actor created
     # before ``on_write_start`` ships a datasink without the state it sets
     # (Iceberg: table metadata is None). Such an op stays at zero actors,
-    # through bootstrap and how_many, until its first input runs it.
+    # through bootstrap and every decision, until its first input runs it.
     read = _FakeOp("read", _FakePool(min_size=1, max_size=10, cpu=1))
     write = _write_op(
         "write",
@@ -1456,7 +1445,7 @@ def test_warmup_pg_ops_share_their_placement_group():
     sizer, _ = _bootstrapped(
         *pg_ops, plain, view=view, pg_bundles_by_id=pg_bundles_by_id
     )
-    result = sizer.how_many()
+    result = sizer.decide()
     # (10 GPU - 2 floors) * 0.8 / 2 = 3.2 -> target 3 -> +2 each.
     for op in pg_ops:
         assert result[op].delta == 2, op.name
@@ -1617,6 +1606,28 @@ def test_below_min_grants_full_min_in_order():
     assert src not in result or result[src].delta == 0
 
 
+def test_evicted_op_is_not_decided_and_its_room_goes_to_others():
+    """An op evicted this tick gets no decision, so the room its upscale would
+    take goes to the other ops: here the source, which the producer's full
+    min left without any."""
+    src = _FakeOp("ReadRange", _FakePool(min_size=1, max_size=1, cpu=1, running=0))
+    producer = _FakeOp(
+        "MapBatches(producer)",
+        _FakePool(min_size=30, max_size=30, cpu=1, running=0),
+        inputs=(src,),
+    )
+    consumer = _FakeOp(
+        "MapBatches(consumer)",
+        _FakePool(min_size=1, max_size=1, cpu=1, running=0),
+        inputs=(producer,),
+    )
+    sizer, _ = _bootstrapped(src, producer, consumer, cpu=16)
+
+    result = _tick(sizer, evicted_ops={producer})
+
+    assert {op: req.delta for op, req in result.items()} == {consumer: 1, src: 1}
+
+
 @pytest.mark.parametrize(
     "cluster_cpu,expected_placed",
     [
@@ -1694,7 +1705,7 @@ def test_source_op_not_released_at_startup():
     assert req.delta > 0 and not req.force
 
 
-# --- how_many after warmup -------------------------------------------------------
+# --- decisions after warmup ----------------------------------------------------
 
 
 def test_backlog_actor_target_formula():
@@ -2763,14 +2774,14 @@ def test_record_tick_emits_and_clears_collected_timings():
     on a tick that sized nothing, then starts the next tick empty."""
     telemetry, observed = _recording_telemetry()
     telemetry.add_timing_phase("build", 0.001)
-    telemetry.add_timing_phase("how_many", 0.002)
+    telemetry.add_timing_phase("decide", 0.002)
     telemetry.add_timing_phase("build", 0.003)  # a later step's build adds up
 
-    telemetry.record_tick(topology={}, decisions={}, where=PlacedRequests(by_op={}))
-    assert observed == [("build", pytest.approx(0.004)), ("how_many", 0.002)]
+    telemetry.record_tick(topology={}, evicted={}, applied={})
+    assert observed == [("build", pytest.approx(0.004)), ("decide", 0.002)]
 
     observed.clear()
-    telemetry.record_tick(topology={}, decisions={}, where=PlacedRequests(by_op={}))
+    telemetry.record_tick(topology={}, evicted={}, applied={})
     assert observed == []
 
 
@@ -2797,7 +2808,7 @@ def test_timed_adds_each_call_to_its_phase():
     owner.work(3)
     with pytest.raises(ValueError):
         owner.fail()
-    telemetry.record_tick(topology={}, decisions={}, where=PlacedRequests(by_op={}))
+    telemetry.record_tick(topology={}, evicted={}, applied={})
     assert [phase for phase, _ in observed] == ["work", "fail"]
     assert all(seconds >= 0 for _, seconds in observed)
 

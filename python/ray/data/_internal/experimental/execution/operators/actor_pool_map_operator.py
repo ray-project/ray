@@ -1293,8 +1293,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        if self.actor_pool.num_pending_actors() > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1628,19 +1626,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             return ""
         return f"[{', '.join(parts)}]"
 
-    def is_output_backpressured(self) -> bool:
-        """Output backpressured means that the actor has the means
-        to physically produce more outputs, but because Ray Data wants to avoid
-        spilling, we intentionally do not pull outputs from the actor's
-        streaming generators."""
-        pool = self.actor_pool
-        # ``num_running_actors`` counts draining actors: once the op launches
-        # no more tasks its whole pool drains, and the tasks still in flight
-        # need their outputs pulled.
-        if pool.num_running_actors() == 0 or pool.num_pending_actors() > 0:
-            return False
+    def all_active_actors_output_backpressured(self) -> bool:
+        """Whether every actor with tasks in flight has used up its output pull
+        budget, so none of the op's running tasks can hand off output until
+        some is consumed. This triggers the output-deadlock escape hatch.
+
+        ``_ExperimentalActorPool.is_output_backpressured`` answers for one
+        actor, idle or not; this answers for the op's in-flight work.
+        """
         if not self._data_tasks:
             return False
+        pool = self.actor_pool
         # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
         # all serving actors: this is the deadlock hatch's trigger, which asks
         # whether every task in flight is blocked on output budget. All tasks on
@@ -1650,28 +1646,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # disable the hatch at exactly the state it exists for.
         active = pool.num_active_actors()
         return active > 0 and pool.num_output_backpressured_active_actors() == active
-
-    def productive_task_slots(self) -> int:
-        """Tasks that are running and able to emit, summed over serving actors.
-
-        Only ACTIVE actors count: IDLE ones have nothing in flight, and
-        DRAINING / RESTARTING ones are not serving. Each contributes its
-        in-flight tasks capped at its concurrency: tasks already sent to the
-        actor but queued behind those are waiting, not working. An
-        output-backpressured actor contributes nothing: its running tasks
-        can't emit their outputs, and the tasks queued behind them can't start
-        or move to another actor.
-        """
-        conc = self.actor_pool.slots_per_actor()
-        slots = 0
-        for states in self.actor_pool.alive_actor_states_by_node().values():
-            for actor_id, state in states.items():
-                if state.status != ActorStatus.ACTIVE:
-                    continue
-                if self.actor_pool.is_output_backpressured(actor_id):
-                    continue
-                slots += min(state.num_tasks_in_flight, conc)
-        return slots
 
     def slot_usage(self) -> SlotUsage:
         """Serving task slots, split for the bottleneck observer, from one

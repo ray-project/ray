@@ -1,6 +1,6 @@
 """Each operator's sizing status: what the sizer may do to it now.
 
-A status is a permission, not a size. ``SizingPolicy.decide_op`` matches on
+A status is a permission, not a size. ``SizingPolicy.wanted_change`` matches on
 it to pick the op's rule; the status itself only says which rules may touch
 the op this tick. The sizer-wide ``SizerPhase`` (WARMUP, STEADY) is
 separate: it is one value for the whole pipeline, and some rules

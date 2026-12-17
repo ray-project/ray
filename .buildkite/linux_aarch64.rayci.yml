@@ -52,7 +52,6 @@ steps:
     wanda: docker/base-deps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -68,7 +67,6 @@ steps:
     wanda: docker/base-extra/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -88,7 +86,6 @@ steps:
     wanda: docker/base-deps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -115,7 +112,6 @@ steps:
     wanda: docker/base-extra/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"

@@ -677,6 +677,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._rollback_failed_pending(actor, pending_target_node)
             raise
         self._register_running_actor(actor, state, pending_target_node)
+        # The new actor brings its own output budget, which replaces the hatch's.
+        self.release_backpressure_deadlock_headroom()
         self._adopt_orphaned_loans(state)
         return actor
 
@@ -1505,11 +1507,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         return actor_id in self._id_to_actor
 
-    def is_actor_draining(self, actor: ActorHandle) -> bool:
-        """Whether this (still-running) actor is draining. False if released."""
-        state = self._running_actors.get(actor)
-        return state is not None and state.status == ActorStatus.DRAINING
-
     def pending_ids_by_target_node(self) -> Dict[NodeIdStr, List[ActorId]]:
         """Logical ids of pending actors, grouped by their target node."""
         result: DefaultDict[NodeIdStr, List[ActorId]] = defaultdict(list)
@@ -1982,13 +1979,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     def running_actor_ids(self) -> List[ActorId]:
         """Ray actor ids of running actors, draining ones included."""
         return [state.actor_id for state in self._running_actors.values()]
-
-    def total_output_bytes_limit(self) -> float:
-        """Sum of ``output_bytes_limit`` over running actors. Draining ones
-        count: they hold their outputs until those are consumed."""
-        return sum(
-            state.max_num_output_bytes for state in self._running_actors.values()
-        )
 
     def block_bytes(self, output_limit: float) -> float:
         """Expected size of one output block from an actor whose output
