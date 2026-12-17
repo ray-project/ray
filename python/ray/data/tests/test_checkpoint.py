@@ -3003,6 +3003,60 @@ def test_partial_failure_no_duplicates_row_based(
     )
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_min_max_checkpoint_restore(
+    ray_start_10_cpus_shared, datasource_v2, tmp_path
+):
+    """The remaining ID is neither extremum of the stored row group."""
+    from ray.data._internal.logical.operators import ReadFiles
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+    from ray.data.aggregate import Max, Min
+
+    path = str(tmp_path / "data.parquet")
+    pq.write_table(pa.table({"id": [0, 1, 2]}), path)
+    ds = ray.data.read_parquet(path).groupby(None).aggregate(Min("id"), Max("id"))
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    plan = LogicalOptimizer().optimize(plan)
+    (read,) = [op for op in plan.dag.post_order_iter() if isinstance(op, ReadFiles)]
+    assert read.min_max_pushdown_applied
+    assert read.scanner.min_max_columns == ("id",)
+
+    # Recovery may be enabled after the Dataset has been constructed.
+    config = CheckpointConfig(
+        id_column="id",
+        checkpoint_path=str(tmp_path / "ckpt"),
+        delete_checkpoint_on_success=False,
+    )
+    ds.context.checkpoint_config = config
+    BatchBasedCheckpointWriter(config).write_block_checkpoint(
+        BlockAccessor.for_block(pa.table({"id": [0, 2]}))
+    )
+    (split,) = ds.streaming_split(1)
+    assert list(split.iter_rows()) == [{"min(id)": 1, "max(id)": 1}]
+    assert list(split.iter_rows()) == [{"min(id)": 0, "max(id)": 2}]
+    assert read.scanner.min_max_columns == ("id",)
+
+
+def test_v2_min_max_restore_requires_active_pushdown():
+    from ray.data._internal.datasource_v2.interfaces.pushdown import (
+        SupportsMinMaxPushdown,
+    )
+    from ray.data._internal.planner.checkpoint.plan_read_files_op import (
+        _without_min_max,
+    )
+
+    class CustomScanner(SupportsMinMaxPushdown):
+        def push_min_max(self, columns):
+            return None
+
+    # A third-party implementation can still serve ordinary projected reads.
+    op = SimpleNamespace(scanner=CustomScanner(), min_max_pushdown_applied=False)
+    assert _without_min_max(op) is op
+    op.min_max_pushdown_applied = True
+    with pytest.raises(InvalidCheckpointingConfig, match="without_min_max"):
+        _without_min_max(op)
+
+
 def test_prefix_trie():
     """Test PrefixTrie insert and has_prefix_of operations."""
     trie = PrefixTrie()
@@ -3071,6 +3125,209 @@ def test_clean_pending_checkpoints_no_pending(ray_start_10_cpus_shared, fs, base
 
     # Data file should still exist (no pending checkpoints means nothing to clean)
     assert fs.get_file_info(data_file).type != FileType.NotFound
+
+
+@pytest.fixture
+def projected_source(tmp_path, datasource_v2):
+    path = str(tmp_path / "input.parquet")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("score", pa.int64(), nullable=False, metadata={b"unit": b"pt"}),
+            pa.field("text", pa.string()),
+        ],
+        metadata={b"source": b"test"},
+    )
+    table = pa.Table.from_arrays([range(4), range(10, 14), list("abcd")], schema=schema)
+    pq.write_table(table, path, row_group_size=2)
+    return path, table
+
+
+def _late_checkpoint(ds, tmp_path, ids, **options):
+    config = CheckpointConfig(
+        id_column="id",
+        checkpoint_path=str(tmp_path / "ckpt"),
+        delete_checkpoint_on_success=False,
+        **options,
+    )
+    ds.context.checkpoint_config = config
+    if ids:
+        BatchBasedCheckpointWriter(config).write_block_checkpoint(
+            BlockAccessor.for_block(pa.table({"id": ids}))
+        )
+    return config
+
+
+@pytest.mark.parametrize("ids", [[], [1, 3], [0, 1, 2, 3]])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_streaming_restore(
+    ray_start_10_cpus_shared, tmp_path, projected_source, ids
+):
+    path, table = projected_source
+    expected = table.select(["text", "score"])
+    ds = ray.data.read_parquet(path).select_columns(["text", "score"])
+    assert ds.schema().base_schema.equals(expected.schema, check_metadata=True)
+    assert sorted(ds.take_all(), key=lambda x: x["score"]) == expected.to_pylist()
+    _late_checkpoint(ds, tmp_path, ids)
+
+    (split,) = ds.streaming_split(1)
+    batches = list(split.iter_batches(batch_format="pyarrow"))
+    for batch in batches:
+        assert batch.schema.equals(expected.schema, check_metadata=True)
+    rows = [row for batch in batches for row in batch.to_pylist()]
+    assert sorted(rows, key=lambda x: x["score"]) == [
+        row for i, row in enumerate(expected.to_pylist()) if i not in ids
+    ]
+    # The next epoch must not retain the filter or its wider read.
+    assert sorted(row["score"] for row in split.iter_rows()) == list(range(10, 14))
+    assert sorted(ds.take_all(), key=lambda x: x["score"]) == expected.to_pylist()
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_write_restore(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    path, _ = projected_source
+    # The write still needs an ID. Recompute it above the checkpoint filter
+    # so that only the filter depends on the original ID.
+    ds = ray.data.read_parquet(path).select_columns(["score"])
+    ds = ds.with_column("id", col("score") - 10)
+    _late_checkpoint(ds, tmp_path, [0, 1])
+    out = str(tmp_path / "out")
+    ds.write_parquet(out)
+    assert pq.read_table(out).sort_by("id").to_pydict() == {
+        "score": [12, 13],
+        "id": [2, 3],
+    }
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_write_requires_id(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path).select_columns(["score"])
+    _late_checkpoint(ds, tmp_path, [1])
+    with pytest.raises(ValueError, match="ID column id is absent"):
+        ds.write_parquet(str(tmp_path / "out"))
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_custom_filter(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    class CustomFilter(NumpyArrayBasedCheckpointFilter):
+        def filter_rows_for_block(self, block):
+            assert block.column_names == ["text", "id", "score"]
+            assert block["text"].to_pylist()
+            return super().filter_rows_for_block(block)
+
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path, columns=["text", "id", "score"]).select_columns(
+        ["score"]
+    )
+    _late_checkpoint(ds, tmp_path, [1], checkpoint_filter_cls=CustomFilter)
+    (split,) = ds.streaming_split(1)
+    assert sorted(row["score"] for row in split.iter_rows()) == [10, 12, 13]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_explicit_columns_exclude_id(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path, columns=["score"])
+    _late_checkpoint(ds, tmp_path, [1])
+    with pytest.raises(InvalidCheckpointingConfig, match="ID column 'id'"):
+        ds.write_parquet(str(tmp_path / "out"))
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_min_max_restore(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    from ray.data.aggregate import Max, Min
+
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path).groupby(None).aggregate(Min("score"), Max("score"))
+    _late_checkpoint(ds, tmp_path, [0, 3])
+    (split,) = ds.streaming_split(1)
+    assert list(split.iter_rows()) == [{"min(score)": 11, "max(score)": 12}]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_limit_restore(
+    ray_start_10_cpus_shared, tmp_path, projected_source
+):
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path).select_columns(["score"]).limit(2)
+    _late_checkpoint(ds, tmp_path, [0, 1])
+    (split,) = ds.streaming_split(1)
+    assert sorted(row["score"] for row in split.iter_rows()) == [12, 13]
+
+
+@pytest.mark.parametrize("options", [{"num_cpus": 0.5}, {"concurrency": 1}])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_scheduling(ray_start_10_cpus_shared, projected_source, options):
+    from ray.data._internal.logical.operators import Project, ReadFiles
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+
+    path, table = projected_source
+    ds = ray.data.read_parquet(path).select_columns(["score"], **options)
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    for _ in range(2):
+        assert isinstance(plan.dag, Project)
+        assert plan.dag.compute == ds._logical_plan.dag.compute
+        assert plan.dag.ray_remote_args == ds._logical_plan.dag.ray_remote_args
+        (read,) = plan.dag.input_dependencies
+        assert isinstance(read, ReadFiles)
+        assert read.scanner.pruned_column_names() == ("score",)
+        plan = LogicalOptimizer().optimize(plan)
+    actual = pa.concat_tables(ray.get(ds.to_arrow_refs())).sort_by("score")
+    assert actual.equals(table.select(["score"]), check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "restore,has_ids", [(False, True), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_v2_projected_read_spec(
+    ray_start_10_cpus_shared, projected_source, tmp_path, monkeypatch, restore, has_ids
+):
+    from ray.data._internal.logical.operators import ReadFiles, StreamingSplit
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+    from ray.data._internal.planner.planner import Planner
+
+    path, _ = projected_source
+    ds = ray.data.read_parquet(path).select_columns(["score"])
+    root = StreamingSplit(1, False, input_dependencies=[ds._logical_plan.dag])
+    plan = LogicalOptimizer().optimize(LogicalPlan(root, ds.context))
+    original = plan.dag.input_dependencies[0]
+    assert isinstance(original, ReadFiles)
+    config = _late_checkpoint(ds, tmp_path, [])
+    config.filesystem.create_dir(config.checkpoint_path)
+    config._should_restore = restore
+    loads = []
+
+    def load(self, *args):
+        loads.append(True)
+        return (ray.put(np.array([1])), 8) if has_ids else (None, 0)
+
+    monkeypatch.setattr(IdColumnCheckpointManager, "load_checkpoint", load)
+    planner = Planner()
+    physical, _ = planner.plan(plan)
+    read = next(op for op in physical.op_map.values() if isinstance(op, ReadFiles))
+    columns = ("score", "id") if restore and has_ids else ("score",)
+    assert read.scanner.pruned_column_names() == columns
+    assert read.input_dependencies[0].projected_columns == list(columns)
+    assert len(loads) == int(restore)
+    assert original.scanner.pruned_column_names() == ("score",)
+    assert original.input_dependencies[0].projected_columns == ["score"]
+    # The same planner and logical read can be reused without a checkpoint.
+    ds.context.checkpoint_config = None
+    again, _ = planner.plan(plan)
+    assert original in again.op_map.values()
+    assert len(loads) == int(restore)
 
 
 if __name__ == "__main__":

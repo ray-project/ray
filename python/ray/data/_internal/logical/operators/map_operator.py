@@ -33,6 +33,7 @@ from ray.data.expressions import (
     ColumnExpr,
     Expr,
     StarExpr,
+    _arrow_selection_names,
     expand_projection_exprs,
     expand_star_exprs,
     exprlist_to_fields,
@@ -657,6 +658,14 @@ class Project(
         # (``PandasBlockSchema`` chains fall back to ``limit(1)`` execution.)
         if not isinstance(input_schema, pa.Schema):
             return None
+        # Selecting existing Arrow fields preserves nullability, field metadata
+        # and schema metadata, just like Table.select at execution time.
+        names = _arrow_selection_names(self.exprs, input_schema)
+        if names is not None:
+            return pa.schema(
+                [input_schema.field(name) for name in names],
+                metadata=input_schema.metadata,
+            )
         working_schema = input_schema
         for common_expr in self.get_common_sub_exprs():
             field = common_expr.to_field(working_schema)

@@ -557,7 +557,10 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             if file_dataset_schema is not None
             else fragment.physical_schema
         )
-        schema = pa.schema([field for field in schema if field.name not in values])
+        schema = pa.schema(
+            [field for field in schema if field.name not in values],
+            metadata=schema.metadata,
+        )
         physical_predicate = self._predicate
         residual_predicate = None
         if self._predicate is not None:
@@ -830,7 +833,8 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                     file_dataset_schema.field(c)
                     for c in columns
                     if file_dataset_schema.get_field_index(c) != -1
-                ]
+                ],
+                metadata=file_dataset_schema.metadata,
             )
         else:
             align_schema = file_dataset_schema
