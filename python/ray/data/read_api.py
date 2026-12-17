@@ -4648,7 +4648,8 @@ def read_hive(
 
         Ray reads CSV and TSV files in parallel directly under the table
         location. Names starting with ``.`` or ``_`` are ignored. Other
-        subdirectories are unsupported.
+        subdirectories are unsupported. Direct reads reject Snappy-compressed
+        CSV and TSV files because the filesystem doesn't determine Snappy framing.
 
     Examples:
 

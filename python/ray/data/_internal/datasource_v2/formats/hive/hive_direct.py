@@ -76,7 +76,7 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileInfo,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.util import iterate_with_retry
+from ray.data._internal.util import infer_compression, iterate_with_retry
 from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
@@ -1117,6 +1117,13 @@ class _HiveCsvFileIndexer(NonSamplingFileIndexer):
             )
             if contents.subdirs:
                 raise ValueError("Hive CSV direct-read does not support subdirectories")
+            # Hadoop Snappy framing is independent of the storage backend.
+            # Ray's CSV reader chooses the decoder by filesystem instead.
+            for info in contents.files:
+                if infer_compression(info.path) == "snappy":
+                    raise ValueError(
+                        f"Hive CSV direct-read does not support Snappy: {info.path!r}"
+                    )
             yield from contents.files
 
 

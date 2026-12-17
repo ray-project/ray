@@ -246,6 +246,18 @@ def test_direct_csv_filters_typed_rows_with_empty_gzip_file(
     assert ds.select_columns(["code"]).take_all() == [{"code": "002"}]
 
 
+def test_direct_csv_rejects_hadoop_snappy(
+    ray_start_regular_shared, tmp_path, direct_table
+):
+    import snappy
+
+    path = tmp_path / "part.snappy"
+    path.write_bytes(snappy.HadoopStreamCompressor().add_chunk(b"1,001\n"))
+    schema = pa.schema([("id", pa.int32()), ("code", pa.string())])
+    with pytest.raises(ValueError, match=r"Snappy.*part\.snappy"):
+        direct_table("csv", schema).take_all()
+
+
 def test_direct_csv_rejects_subdirectories(
     ray_start_regular_shared, tmp_path, direct_table
 ):
