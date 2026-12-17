@@ -2197,12 +2197,13 @@ def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
         op._on_actor_init_death(ray.exceptions.RuntimeEnvSetupError("bad pip"))
 
 
-def test_data_default_scheduling_strategy_never_reaches_actors():
-    """Under the actor-only backend the sizer owns placement, so a default
-    ``scheduling_strategy`` string ("SPREAD") must never reach ``ray.remote``
-    -- neither on a sizer-targeted creation nor on an untargeted one.
+def test_default_scheduling_strategy_never_reaches_actors():
+    """Under the actor-only backend the sizer owns placement, so an op with no
+    ``scheduling_strategy`` gets none from Ray Data's default either: an
+    untargeted creation passes none to ``ray.remote``, and a sizer-targeted
+    one passes the sizer's placement.
     """
-    op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": "SPREAD"})
+    op = _make_actor_op({"num_cpus": 1})
     assert "scheduling_strategy" not in op._ray_remote_args
     # Untargeted creation: nothing leaks through.
     assert "scheduling_strategy" not in op._merge_ray_remote_args()

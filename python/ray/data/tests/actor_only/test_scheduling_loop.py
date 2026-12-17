@@ -55,11 +55,11 @@ def test_executor_selection_honors_dataset_override(monkeypatch):
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
     ctx = DataContext.get_current().copy()
     ctx._actor_only_backend_override = False
-    assert get_streaming_executor_cls(ctx) is StreamingExecutor
+    # The override applies only to the dataset's own context.
     assert (
-        get_streaming_executor_cls(DataContext.get_current())
-        is ExperimentalStreamingExecutor
-    )
+        get_streaming_executor_cls(ctx),
+        get_streaming_executor_cls(DataContext.get_current()),
+    ) == (StreamingExecutor, ExperimentalStreamingExecutor)
 
 
 def test_shutdown_flushes_metrics_after_the_loop_stops():
