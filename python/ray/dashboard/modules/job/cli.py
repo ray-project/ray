@@ -5,7 +5,7 @@ import shlex
 import sys
 import time
 from subprocess import list2cmdline
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import click
 
@@ -22,7 +22,7 @@ from ray.autoscaler._private.cli_logger import add_click_logging_options, cf, cl
 from ray.dashboard.modules.dashboard_sdk import parse_runtime_env_args
 from ray.dashboard.modules.job.cli_utils import add_common_job_options
 from ray.dashboard.modules.job.utils import redact_url_password
-from ray.job_submission import JobStatus, JobSubmissionClient
+from ray.job_submission import JobDetails, JobStatus, JobSubmissionClient
 from ray.util.annotations import PublicAPI
 
 
@@ -77,8 +77,7 @@ def _log_big_error_msg(success_msg):
     cli_logger.newline()
 
 
-def _log_job_status(client: JobSubmissionClient, job_id: str) -> JobStatus:
-    info = client.get_job_info(job_id)
+def _log_job_info(job_id: str, info: JobDetails) -> None:
     if info.status == JobStatus.SUCCEEDED:
         _log_big_success_msg(f"Job '{job_id}' succeeded")
     elif info.status == JobStatus.STOPPED:
@@ -92,6 +91,11 @@ def _log_job_status(client: JobSubmissionClient, job_id: str) -> JobStatus:
         cli_logger.print(f"Status for job '{job_id}': {info.status}")
         if info.message is not None:
             cli_logger.print(f"Status message: {info.message}", no_format=True)
+
+
+def _log_job_status(client: JobSubmissionClient, job_id: str) -> JobStatus:
+    info = client.get_job_info(job_id)
+    _log_job_info(job_id, info)
     return info.status
 
 
@@ -104,14 +108,14 @@ async def _tail_logs(client: JobSubmissionClient, job_id: str) -> None:
 _MAX_STATUS_FAILURES = 5
 
 
-def _with_retries(job_id: str, request: Callable[[], JobStatus]) -> JobStatus:
+def _get_job_info_with_retries(client: JobSubmissionClient, job_id: str) -> JobDetails:
     # The log stream also closes when the dashboard's job module dies, and status
     # requests fail until the dashboard has restarted it. The wait for the job can
     # last as long as the job runs. So retry a request that fails.
     failures = 0
     while True:
         try:
-            return request()
+            return client.get_job_info(job_id)
         except Exception as e:
             failures += 1
             if failures >= _MAX_STATUS_FAILURES:
@@ -125,20 +129,22 @@ def _with_retries(job_id: str, request: Callable[[], JobStatus]) -> JobStatus:
 
 def _tail_logs_until_exit(client: JobSubmissionClient, job_id: str) -> JobStatus:
     get_or_create_event_loop().run_until_complete(_tail_logs(client, job_id))
-    job_status = _with_retries(job_id, lambda: _log_job_status(client, job_id))
-    if not job_status.is_terminal():
+    info = _get_job_info_with_retries(client, job_id)
+    _log_job_info(job_id, info)
+    if not info.status.is_terminal():
         # The log stream can close while the job is still running, for example
         # when the dashboard's stream from the job's agent ends.
         cli_logger.warning(
             f"The log stream for job '{job_id}' closed while the job is "
-            f"{job_status}. Waiting for the job to exit."
+            f"{info.status}. Waiting for the job to exit."
         )
-        while not _with_retries(
-            job_id, lambda: client.get_job_status(job_id)
-        ).is_terminal():
+        while not info.status.is_terminal():
             time.sleep(1)
-        job_status = _with_retries(job_id, lambda: _log_job_status(client, job_id))
-    return job_status
+            info = _get_job_info_with_retries(client, job_id)
+        # Print the final status from the read that found the job finished: a
+        # finished job can be deleted, so a later read may fail.
+        _log_job_info(job_id, info)
+    return info.status
 
 
 @click.group("job")

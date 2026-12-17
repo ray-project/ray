@@ -600,40 +600,57 @@ class TestSubmit:
         runner = CliRunner()
         mock_client_instance = mock_sdk_client.return_value
         mock_client_instance.get_job_info.side_effect = [
-            mock.Mock(status=statuses[0], message=None),
-            mock.Mock(status=statuses[-1], message=None),
+            mock.Mock(status=status, message=None) for status in statuses
         ]
-        mock_client_instance.get_job_status.side_effect = statuses[1:]
 
         with set_env_var("RAY_ADDRESS", "env_addr"):
             with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
                 result = runner.invoke(job_cli_group, ["submit", "--", "echo hello"])
         check_exit_code(result, exit_code)
-        assert mock_client_instance.get_job_status.call_count == len(statuses) - 1
+        assert mock_client_instance.get_job_info.call_count == len(statuses)
         # One second between two status requests.
-        sleeps = max(len(statuses) - 2, 0)
+        sleeps = len(statuses) - 1
         assert mock_time.sleep.call_args_list == [mock.call(1)] * sleeps
         warned = "closed while the job is RUNNING" in result.output
         assert warned == (statuses[0] == JobStatus.RUNNING)
 
+    def test_job_deleted_after_terminal_read(self, mock_sdk_client):
+        """A finished job can be deleted, and reading its status then fails with
+        404. The CLI takes the final status from the read that found the job
+        finished, so it prints the success message and exits 0 without reading
+        the status again."""
+        not_found = RuntimeError(
+            "Request failed with status code 404: Job raysubmit_1 does not exist."
+        )
+        runner = CliRunner()
+        mock_client_instance = mock_sdk_client.return_value
+        mock_client_instance.submit_job.return_value = "raysubmit_1"
+        # The job is deleted right after the read that finds it SUCCEEDED.
+        mock_client_instance.get_job_info.side_effect = [
+            mock.Mock(status=JobStatus.RUNNING, message=None),
+            mock.Mock(status=JobStatus.SUCCEEDED, message=None),
+        ] + [not_found] * 5
+        # As in the SDK, get_job_status calls get_job_info, so the count below
+        # covers every status request.
+        mock_client_instance.get_job_status.side_effect = (
+            lambda job_id: mock_client_instance.get_job_info(job_id).status
+        )
+
+        with set_env_var("RAY_ADDRESS", "env_addr"):
+            with mock.patch("ray.dashboard.modules.job.cli.time"):
+                result = runner.invoke(job_cli_group, ["submit", "--", "echo hello"])
+        check_exit_code(result, 0)
+        assert "Job 'raysubmit_1' succeeded" in result.output
+        assert mock_client_instance.get_job_info.call_count == 2
+
     @pytest.mark.parametrize(
-        "infos, statuses, exit_code",
+        "reads, exit_code",
         [
-            ([None, None, JobStatus.SUCCEEDED], [], 0),
+            ([None, None, JobStatus.SUCCEEDED], 0),
+            ([None, JobStatus.RUNNING, JobStatus.RUNNING, JobStatus.FAILED], 1),
+            ([JobStatus.RUNNING, None, None, JobStatus.SUCCEEDED], 0),
             (
-                [None, JobStatus.RUNNING, JobStatus.FAILED],
-                [JobStatus.RUNNING, JobStatus.FAILED],
-                1,
-            ),
-            (
-                [JobStatus.RUNNING, JobStatus.SUCCEEDED],
-                [None, None, JobStatus.SUCCEEDED],
-                0,
-            ),
-            ([JobStatus.RUNNING, None, JobStatus.FAILED], [JobStatus.FAILED], 1),
-            (
-                [None, JobStatus.RUNNING, JobStatus.SUCCEEDED],
-                [None, None, None, None, JobStatus.SUCCEEDED],
+                [None, JobStatus.RUNNING, None, None, None, None, JobStatus.SUCCEEDED],
                 0,
             ),
         ],
@@ -641,17 +658,13 @@ class TestSubmit:
             "first-read-errors",
             "first-read-error-then-wait",
             "poll-errors",
-            "last-read-error",
             "success-resets-count",
         ],
     )
-    def test_retries_failed_status_requests(
-        self, mock_sdk_client, infos, statuses, exit_code
-    ):
-        """`infos` are the answers to the status reads after the log stream closes
-        (the first read and, if the job was running, the read after the wait), and
-        `statuses` the answers to the polls in the wait. None is a request that
-        fails.
+    def test_retries_failed_status_requests(self, mock_sdk_client, reads, exit_code):
+        """`reads` are the answers to the status requests after the log stream
+        closes: the read when it closes and, if the job was running, the polls in
+        the wait. None is a request that fails.
 
         The CLI warns about each failed request and sends it again a second later.
         Each request gets five tries, so failures of different requests do not add
@@ -664,22 +677,18 @@ class TestSubmit:
         mock_client_instance = mock_sdk_client.return_value
         mock_client_instance.get_job_info.side_effect = [
             error if status is None else mock.Mock(status=status, message=None)
-            for status in infos
-        ]
-        mock_client_instance.get_job_status.side_effect = [
-            error if status is None else status for status in statuses
+            for status in reads
         ]
 
         with set_env_var("RAY_ADDRESS", "env_addr"):
             with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
                 result = runner.invoke(job_cli_group, ["submit", "--", "echo hello"])
         check_exit_code(result, exit_code)
-        assert mock_client_instance.get_job_info.call_count == len(infos)
-        assert mock_client_instance.get_job_status.call_count == len(statuses)
-        # One second after each failed request and after each poll that finds the
+        assert mock_client_instance.get_job_info.call_count == len(reads)
+        # One second after each failed request and after each read that finds the
         # job running.
-        failures = (infos + statuses).count(None)
-        sleeps = failures + statuses.count(JobStatus.RUNNING)
+        failures = reads.count(None)
+        sleeps = failures + reads.count(JobStatus.RUNNING)
         assert mock_time.sleep.call_args_list == [mock.call(1)] * sleeps
         assert result.output.count("Failed to get the status of job") == failures
         assert '{"error": "unavailable"}' in result.output
@@ -692,23 +701,21 @@ class TestSubmit:
         errors = [ConnectionError(f"Connection refused ({i})") for i in range(5)]
         running = mock.Mock(status=JobStatus.RUNNING, message=None)
         succeeded = mock.Mock(status=JobStatus.SUCCEEDED, message=None)
+        # The reads that succeed before the failing request.
+        before = [] if failing == "first-read" else [running]
         runner = CliRunner()
         mock_client_instance = mock_sdk_client.return_value
-        if failing == "first-read":
-            request = mock_client_instance.get_job_info
-            request.side_effect = errors + [succeeded]
-        else:
-            mock_client_instance.get_job_info.side_effect = [running, succeeded]
-            request = mock_client_instance.get_job_status
-            request.side_effect = errors + [JobStatus.SUCCEEDED]
+        mock_client_instance.get_job_info.side_effect = before + errors + [succeeded]
 
         with set_env_var("RAY_ADDRESS", "env_addr"):
             with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
                 result = runner.invoke(job_cli_group, ["submit", "--", "echo hello"])
         check_exit_code(result, 1)
         assert result.exception is errors[-1]
-        assert request.call_count == 5
-        assert mock_time.sleep.call_args_list == [mock.call(1)] * 4
+        assert mock_client_instance.get_job_info.call_count == len(before) + 5
+        # One second before the poll, and after each failed try but the last.
+        sleeps = len(before) + 4
+        assert mock_time.sleep.call_args_list == [mock.call(1)] * sleeps
         assert result.output.count("Failed to get the status of job") == 4
 
 
@@ -750,18 +757,15 @@ class TestLogs:
             mock.Mock(status=JobStatus.RUNNING, message=None),
             mock.Mock(status=JobStatus.FAILED, message=None),
         ]
-        mock_client_instance.get_job_status.side_effect = [
-            JobStatus.RUNNING,
-            JobStatus.FAILED,
-        ]
 
         with set_env_var("RAY_ADDRESS", "env_addr"):
             with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
                 result = runner.invoke(job_cli_group, ["logs", "--follow", "job_id"])
         check_exit_code(result, 0)
-        assert mock_client_instance.get_job_status.call_count == 2
+        assert mock_client_instance.get_job_info.call_count == 2
         assert mock_time.sleep.call_args_list == [mock.call(1)]
         assert "closed while the job is RUNNING" in result.output
+        assert "Job 'job_id' failed" in result.output
 
 
 class TestEntrypointShellQuoting:
