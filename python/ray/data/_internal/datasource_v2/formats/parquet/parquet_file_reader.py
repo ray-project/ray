@@ -1011,7 +1011,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             rows_per_table = max(self._target_block_size // row_bytes, 1)
         table = stand_in(length=min(num_rows, rows_per_table))
         for start in range(0, num_rows, rows_per_table):
-            yield table.slice(0, num_rows - start)
+            yield table.slice(0, min(rows_per_table, num_rows - start))
 
     @override
     def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:

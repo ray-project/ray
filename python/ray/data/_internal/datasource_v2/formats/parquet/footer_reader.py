@@ -1116,7 +1116,9 @@ class FooterReader:
             )
             else set()
         )
-        rg_ids = [i for i in rg_indices if i not in stubbed_ids]
+        # A count's stand-ins hold no values, so only folder values need a size.
+        unsized_ids = set() if self._stub_columns else stubbed_ids
+        rg_ids = [i for i in rg_indices if i not in unsized_ids]
         rates = _SizedRates(self.sizing_config.scaled_size_factor)
         sizes: dict[int, tuple[int, int]] = {}
         if rg_ids:
@@ -1161,7 +1163,9 @@ class FooterReader:
             row_group = metadata.row_group(rg_idx)
             stubbed = rg_idx in stubbed_ids
             decoded, peak = (
-                (0, 0) if stubbed else (sizes.get(rg_idx) or rates.sizes(row_group))
+                (0, 0)
+                if rg_idx in unsized_ids
+                else (sizes.get(rg_idx) or rates.sizes(row_group))
             )
             per_rg.append(
                 FileChunk(
