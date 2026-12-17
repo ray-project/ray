@@ -456,7 +456,9 @@ class FileReader(Reader[FileManifest]):
         before the dataset is built, so rows that repeat a path (the user
         listed the same file more than once) share one pyarrow fragment —
         but each row still yields its own :class:`ReadUnitFragment`, so
-        every listed copy is read.
+        every listed copy is read. A row whose chunk metadata names pieces of the
+        file needs a subclass that overrides :meth:`_get_chunk_fragments`; the
+        default raises :class:`NotImplementedError`.
 
         Subclasses that support per-row chunk metadata (e.g.
         :class:`ParquetFileReader`) override :meth:`_get_chunk_fragments` to
@@ -495,7 +497,10 @@ class FileReader(Reader[FileManifest]):
     ) -> List[ReadUnitFragment]:
         """Return the read units for a manifest row that carries chunk metadata.
 
-        Default impl ignores the metadata and reads the whole file.
+        A row whose metadata names no ``unit_ids`` is the whole file plus
+        estimates, so the default reads the whole file. It raises when the
+        metadata names pieces: reading the whole file for each piece would
+        return the file's rows once per piece.
 
         Args:
             fragment: The file's pyarrow fragment.
@@ -505,8 +510,17 @@ class FileReader(Reader[FileManifest]):
 
         Returns:
             The units to scan for this row, in order.
+
+        Raises:
+            NotImplementedError: If the row names pieces of the file and the
+                reader doesn't read chunked files.
         """
-        return [self._get_whole_file_fragment(fragment)]
+        if not tuple(chunk_metadata.get("unit_ids", ())):
+            return [self._get_whole_file_fragment(fragment)]
+        raise NotImplementedError(
+            f"{type(self).__name__} can't read a manifest row that carries "
+            f"chunk metadata, which {fragment.path} has."
+        )
 
     def _read_fragment_batches(
         self,

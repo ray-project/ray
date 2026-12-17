@@ -1157,6 +1157,15 @@ class ResourceBankBase(ABC):
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
+    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time one of its
+        outputs is consumed, which frees that much of its output budget.
+
+        A no-op by default, unlike the other methods: a pool registers with
+        whatever bank it gets, and a test double that never consumes a block
+        has nothing to report.
+        """
+
     def release_taken_sink_outputs(self) -> None:
         raise NotImplementedError
 
@@ -1256,6 +1265,9 @@ class ResourceBank(ResourceBankBase):
         # Only the executor thread writes `stats` and `live_block_refs`. Consumer
         # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
+        # Called with the producing actor's id when one of its outputs is
+        # consumed (see ``add_output_consumed_listener``).
+        self._output_consumed_listeners: List[Callable[[ActorId], None]] = []
         # Refs to consume. A Ray Core free carries its UniqueBlockMetadata, so a free
         # for an output since rebuilt under the same ref is skipped.
         self._consumed_refs: List[Tuple[str, Optional[UniqueBlockMetadata]]] = []
@@ -1553,11 +1565,23 @@ class ResourceBank(ResourceBankBase):
         with self._consumed_refs_lock:
             self._taken_sink_refs.discard(ref_key)
         del self.live_block_refs[ref_key]
+        actor_id = self.get_actor_id_from_task_id(
+            op=unique_bm.op, task_id=unique_bm.task_id
+        )
         self.stats.on_block_consumed(
             bm=unique_bm.bm,
             op=unique_bm.op,
             task_id=unique_bm.task_id,
         )
+        if actor_id is not None:
+            for listener in self._output_consumed_listeners:
+                listener(actor_id)
+
+    @override
+    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time one of its
+        outputs is consumed, as ``drain_consumed_blocks`` applies it."""
+        self._output_consumed_listeners.append(listener)
 
     @override
     def deregister_actor(self, *, actor_id: ActorId) -> None:
