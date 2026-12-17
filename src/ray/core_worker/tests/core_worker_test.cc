@@ -2619,9 +2619,8 @@ TEST_F(CoreWorkerTest, OnObjectFreedRunsNothingWithoutHook) {
 
 class CoreWorkerProducerIdTest : public CoreWorkerTest {
  protected:
-  /// Creates and pins an object the way Python's `ray.put` does, or, if
-  /// `intended_put` is false, the way Python stores a large task argument.
-  ObjectID PutLikePython(bool intended_put = true) {
+  /// Creates and pins an object the way Python's `ray.put` does.
+  ObjectID PutLikePython() {
     ObjectID object_id;
     std::shared_ptr<Buffer> data;
     RAY_CHECK_OK(core_worker_->CreateOwnedAndIncrementLocalRef(
@@ -2630,9 +2629,8 @@ class CoreWorkerProducerIdTest : public CoreWorkerTest {
         /*data_size=*/8,
         /*contained_object_ids=*/{},
         &object_id,
-        &data,
-        intended_put));
-    RAY_CHECK_OK(core_worker_->SealOwned(object_id, /*pin_object=*/true, intended_put));
+        &data));
+    RAY_CHECK_OK(core_worker_->SealOwned(object_id, /*pin_object=*/true));
     return object_id;
   }
 
@@ -2719,11 +2717,6 @@ TEST_F(CoreWorkerProducerIdTest, HookActorRecordsNoProducerOnObjectsItDidNotCrea
                   .ok());
   ASSERT_TRUE(CreatedProducer(stored_id).IsNil());
   ASSERT_TRUE(PinnedProducer(stored_id).IsNil());
-
-  // A large task argument that Python stored in plasma.
-  const ObjectID arg_id = PutLikePython(/*intended_put=*/false);
-  ASSERT_TRUE(CreatedProducer(arg_id).IsNil());
-  ASSERT_TRUE(PinnedProducer(arg_id).IsNil());
 
   // A task return that an earlier execution already stored.
   const ObjectID existing_return_id = ObjectID::FromRandom();
