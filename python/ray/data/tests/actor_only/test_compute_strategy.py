@@ -23,24 +23,37 @@ class _Identity:
 
 def test_plain_function_with_actor_pool_strategy():
     actor_pool = ActorPoolStrategy(min_size=1, max_size=20)
-    assert get_compute_strategy(_identity, compute=actor_pool) is actor_pool
+    assert (
+        get_compute_strategy(
+            _identity,
+            compute=actor_pool,
+            data_context=ray.data.DataContext.get_current(),
+        )
+        is actor_pool
+    )
 
 
 def test_plain_function_with_actor_pool_strategy_rejected_without_backend(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
-    assert not actor_only_backend_enabled()
+    assert not actor_only_backend_enabled(ray.data.DataContext.get_current())
 
     with pytest.raises(ValueError, match="regular functions with the actor"):
         get_compute_strategy(
-            _identity, compute=ActorPoolStrategy(min_size=1, max_size=20)
+            _identity,
+            compute=ActorPoolStrategy(min_size=1, max_size=20),
+            data_context=ray.data.DataContext.get_current(),
         )
 
 
 def test_callable_class_with_task_pool_strategy_still_rejected():
     with pytest.raises(ValueError, match="callable classes with the task"):
-        get_compute_strategy(_Identity, compute=TaskPoolStrategy())
+        get_compute_strategy(
+            _Identity,
+            compute=TaskPoolStrategy(),
+            data_context=ray.data.DataContext.get_current(),
+        )
 
 
 def test_function_actor_pool_honors_captured_dataset_context(
