@@ -361,10 +361,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         flight.
 
         The heaps cache this answer. It changes when the actor's task count or
-        status changes, when its outputs are pulled, and when they are
-        consumed; each of those re-syncs the actor (``on_task_submitted``,
-        ``on_task_completed``, ``on_output_budget_changed``), and
-        ``refresh_actor_state`` rebuilds both heaps every step.
+        status changes, when its outputs are pulled or consumed, and when an
+        escape-hatch grant or loan moves its output limit; each of those
+        re-syncs the actor (``on_task_submitted``, ``on_task_completed``,
+        ``on_output_budget_changed``, ``_resync_actor``). The prebuffered
+        estimate also drifts as the op's output statistics change, but only for
+        an actor with tasks in flight, so ``refresh_actor_state`` re-syncs
+        those every step.
         """
         if state.status == ActorStatus.DRAINING:
             return False
@@ -627,13 +630,15 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     @override
     def refresh_actor_state(self):
-        """Release dead actors, rebuild the scheduling heaps, and tear down
-        draining actors that have finished draining. Runs once per scheduling
-        step."""
-        self._alive_node_to_available_actor_heap.clear()
-        self._available_actors_to_tasks_fallback_heap.clear()
-        self._output_backpressured_ids.clear()
-        self._output_backpressured_ids_without_withheld.clear()
+        """Release dead actors, re-sync actors with tasks in flight to the
+        scheduling heaps, and tear down draining actors that have finished
+        draining. Runs once per scheduling step.
+
+        Only actors with tasks in flight are re-synced: their prebuffered
+        estimate drifts as the op's output statistics change, which no hook
+        reports. Every other change to an actor's admission re-syncs it when it
+        happens (see ``_is_available_for_scheduling``).
+        """
         # NOTE: Copy the keys -- releasing a dead actor removes it from
         # ``_running_actors`` mid-iteration.
         for actor in list(self._running_actors):
@@ -730,6 +735,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # The new actor brings its own output budget, which replaces the hatch's.
         self.release_backpressure_deadlock_headroom()
         self._adopt_orphaned_loans(state)
+        # Adopting loans lowers its output limit after the first sync.
+        self._resync_actor(state)
         return actor
 
     @override
@@ -1078,8 +1085,18 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # in the classic pool. A real death also surfaces as a failed task.
         if actor._get_local_state() == _ACTOR_STATE_DEAD:
             self.release_dead_actor(actor)
-        else:
-            self._sync_actor_to_heaps(actor, self._running_actors[actor])
+            return
+        state = self._running_actors[actor]
+        if state.num_tasks_in_flight > 0:
+            self._sync_actor_to_heaps(actor, state)
+
+    def _resync_actor(self, state: _ExperimentalActorState) -> None:
+        """Re-sync a running actor to the scheduling heaps after a change
+        that no hook reports, such as an escape-hatch grant or loan moving its
+        output limit."""
+        actor = self._id_to_actor.get(state.actor_id)
+        if actor is not None:
+            self._sync_actor_to_heaps(actor, state)
 
     def release_dead_actor(self, actor: ActorHandle) -> None:
         """Release an actor that died (any status). Its in-flight tasks fail
@@ -1889,9 +1906,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             loan = granted_bytes_by_lender.get(lender.actor_id, 0)
             lender.max_num_output_bytes -= loan
             lender.lent_bytes += loan
+            if loan:
+                self._resync_actor(lender)
         state.max_num_output_bytes += grant.num_bytes
         state.max_num_outputs += num_outputs
         state.grants.append(grant)
+        self._resync_actor(state)
         if self._metrics is not None:
             self._metrics.record_headroom_grant(
                 self._op_tag,
@@ -1935,6 +1955,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             state.max_num_outputs -= grant.num_outputs
             self._return_grant(state.actor_location, grant)
         state.grants = grants_to_keep
+        self._resync_actor(state)
 
     def actor_node(self, actor_id: ActorId) -> Optional[NodeIdStr]:
         """Node of a running actor, or None if it was released."""
@@ -2017,6 +2038,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             lender = self._running_actors[lender_actor]
             lender.max_num_output_bytes += loan
             lender.lent_bytes -= loan
+            self._resync_actor(lender)
 
     def output_bytes_limit(self, actor_id: ActorId) -> float:
         actor = self._id_to_actor.get(actor_id)
