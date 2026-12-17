@@ -4641,6 +4641,13 @@ def read_hive(
         location registered in the Hive Metastore. Ray ignores session-level
         ``type`` and ``iceberg.catalog`` overrides, so Hive SQL may resolve a
         different table or snapshot.
+
+        Both ``iceberg.catalog-default.*`` and ``iceberg.catalog.default_iceberg.*``
+        must use the default Hive catalog and FileIO without a URI override.
+        Ray checks both independently, even when Hive would override a default.
+        HiveServer2 can return a same-named Hive variable for an unset optional
+        catalog or S3A setting, which can cause Ray to reject the read.
+
         The table and all referenced files must use ``s3a://`` in one bucket
         with the standard S3A filesystem.
         HiveServer2 must expose the current metadata location and these HiveConf

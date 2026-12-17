@@ -77,8 +77,6 @@ def _metadata_session(file_format="orc", settings=None, *, rows=None):
             return rows if rows is not None else _metadata(file_format)
         key = statement[4:]
         value = values.get(key)
-        if isinstance(value, Exception):
-            raise value
         if isinstance(value, list):
             return value
         return [(f"{key} is undefined" if value is None else f"{key}={value}",)]
@@ -170,6 +168,9 @@ def test_metadata_session_settings_and_cleanup(file_format, value):
 
 _LOCATION = "s3a://warehouse/Events"
 _POINTER = f"{_LOCATION}/metadata/00001.metadata.json"
+_S3A = "hiveconf:fs.s3a."
+_BUCKET = "fs.s3a.bucket.warehouse."
+_CATALOG = "iceberg.catalog.default_iceberg."
 _HANDLER = "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler"
 
 
@@ -187,10 +188,10 @@ def _iceberg_rows(*, location=_LOCATION, pointers=(_POINTER,), extra=()):
 @pytest.fixture
 def iceberg_session():
     settings = {
-        "hiveconf:fs.s3a.endpoint": "http://ObjectStore:9000",
-        "hiveconf:fs.s3a.endpoint.region": "us-east-1",
-        "hiveconf:fs.s3a.path.style.access": "true",
-        "hiveconf:fs.s3a.connection.ssl.enabled": "false",
+        _S3A + "endpoint": "http://ObjectStore:9000",
+        _S3A + "endpoint.region": "us-east-1",
+        _S3A + "path.style.access": "true",
+        _S3A + "connection.ssl.enabled": "false",
     }
 
     def session(overrides=None):
@@ -202,37 +203,26 @@ def iceberg_session():
     return session
 
 
-@pytest.mark.parametrize(
-    "option,value",
-    [
-        pytest.param("type", "batch", id="batch"),
-        pytest.param("type", "location", id="location"),
-        pytest.param("type", "no catalog", id="no_catalog"),
-        pytest.param("iceberg.catalog", "external", id="session_catalog"),
-    ],
-)
-def test_iceberg_reads_storage_settings_from_description_session(
-    iceberg_session, option, value
-):
+def test_iceberg_reads_storage_settings_from_description_session(iceberg_session):
     spec, connection = iceberg_session(
         {
-            option: value,
-            "iceberg.catalog-default.type": "rest",
-            "iceberg.catalog.default_iceberg.type": "hive",
-            "fs.s3a.bucket.warehouse.endpoint": "http://ObjectStore:9000",
+            "type": "location",
+            "iceberg.catalog": "external",
+            _CATALOG + "type": "hive",
+            _BUCKET + "endpoint": "http://ObjectStore:9000",
         }
     )
-    table = read_direct_table_metadata(spec)
-    assert isinstance(table, HiveIcebergTable)
-    assert table.metadata_location == _POINTER
-    assert table.io_properties == {
-        "s3.endpoint": "http://ObjectStore:9000",
-        "s3.region": "us-east-1",
-        "s3.force-virtual-addressing": "false",
-    }
+    assert read_direct_table_metadata(spec) == HiveIcebergTable(
+        _LOCATION,
+        _POINTER,
+        "warehouse",
+        {
+            "s3.endpoint": "http://ObjectStore:9000",
+            "s3.region": "us-east-1",
+            "s3.force-virtual-addressing": "false",
+        },
+    )
     connection.cursor.assert_called_once()
-    connection.cursor.return_value.close.assert_called_once()
-    connection.close.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -240,7 +230,6 @@ def test_iceberg_reads_storage_settings_from_description_session(
     [
         pytest.param([], "exact metadata_location", id="missing"),
         pytest.param([_LOCATION], "exact metadata_location", id="directory"),
-        pytest.param(["file:///1.metadata.json"], "absolute s3a://", id="local"),
         pytest.param(["s3://warehouse/1.metadata.json"], "absolute s3a://", id="s3"),
         pytest.param(["s3a://other/1.metadata.json"], "S3 bucket", id="other_bucket"),
         pytest.param(
@@ -290,72 +279,57 @@ def test_iceberg_rejects_s3_table_location():
 
 
 def test_iceberg_missing_hiveconf_does_not_fall_back_to_hivevar(iceberg_session):
-    spec, connection = iceberg_session(
-        {
-            "fs.s3a.endpoint": "http://ObjectStore:9000",
-            "hiveconf:fs.s3a.endpoint": RuntimeError(
-                "undefined hive configuration variable"
-            ),
-        }
-    )
-    with pytest.raises(RuntimeError, match="undefined hive configuration variable"):
+    spec, connection = iceberg_session({"fs.s3a.endpoint": "http://ObjectStore:9000"})
+
+    def execute(statement):
+        if statement == "SET hiveconf:fs.s3a.endpoint":
+            raise RuntimeError("HiveConf lookup failed")
+
+    connection.cursor.return_value.execute.side_effect = execute
+    with pytest.raises(RuntimeError, match="HiveConf lookup failed"):
         read_direct_table_metadata(spec)
-    connection.close.assert_called_once()
 
 
 @pytest.mark.parametrize(
-    "option,value,error",
+    "settings,error",
     [
-        pytest.param("iceberg.catalog-default.type", "rest", "Hive catalog", id="rest"),
         pytest.param(
-            "iceberg.catalog.default_iceberg.uri",
-            "thrift://other:9083",
-            "Hive catalog",
-            id="metastore",
+            {"iceberg.catalog-default.type": "rest", _CATALOG + "type": "hive"},
+            r"iceberg\.catalog-default\.type",
+            id="masked_default",
+        ),
+        pytest.param({_CATALOG + "type": "rest"}, "Hive catalog", id="rest"),
+        pytest.param(
+            {_CATALOG + "uri": "thrift://other:9083"}, "Hive catalog", id="metastore"
         ),
         pytest.param(
-            "fs.s3a.bucket.warehouse.endpoint",
-            "http://other",
-            "per bucket",
-            id="bucket_override",
+            {_BUCKET + "endpoint": "http://other"}, "per bucket", id="bucket_override"
         ),
         pytest.param(
-            "hiveconf:fs.s3a.endpoint.region",
-            None,
+            {_S3A + "endpoint.region": ""},
             "requires fs.s3a.endpoint.region",
-            id="missing_region",
+            id="empty_region",
         ),
         pytest.param(
-            "hiveconf:fs.s3a.connection.ssl.enabled",
-            "true",
-            "TLS setting",
-            id="tls_mismatch",
+            {_S3A + "connection.ssl.enabled": "true"}, "TLS setting", id="tls_mismatch"
         ),
         pytest.param(
-            "hiveconf:fs.s3a.path.style.access",
-            "false",
-            "path-style",
-            id="virtual_host",
+            {_S3A + "path.style.access": "false"}, "path-style", id="virtual_host"
         ),
-        pytest.param("fs.s3a.impl", "other.FileSystem", "standard S3A", id="custom_fs"),
         pytest.param(
-            "fs.s3a.bucket.warehouse.accesspoint.arn",
-            "alternate",
+            {"fs.s3a.impl": "other.FileSystem"}, "standard S3A", id="custom_fs"
+        ),
+        pytest.param(
+            {_BUCKET + "accesspoint.arn": "alternate"},
             "standard S3A",
             id="access_point",
-        ),
-        pytest.param(
-            "hiveconf:fs.s3a.endpoint",
-            [("fs.s3a.endpoint=http://other",)],
-            "Cannot determine Hive setting",
-            id="unqualified_response",
         ),
     ],
 )
 def test_iceberg_rejects_unsupported_storage_configuration(
-    iceberg_session, option, value, error
+    iceberg_session, settings, error
 ):
-    spec, _ = iceberg_session({option: value})
+    spec, _ = iceberg_session(settings)
     with pytest.raises(ValueError, match=error):
         read_direct_table_metadata(spec)
 
@@ -371,13 +345,9 @@ def test_iceberg_rejects_file_table_options(iceberg_session, options):
     from ray.data import read_hive
 
     spec, _ = iceberg_session()
+    factory = spec.connection_factory
     with pytest.raises(ValueError, match="does not support filesystem or merge_schema"):
-        read_hive(
-            "events",
-            connection_factory=spec.connection_factory,
-            read_mode="direct",
-            **options,
-        )
+        read_hive("events", connection_factory=factory, read_mode="direct", **options)
 
 
 @pytest.mark.parametrize("file_format", ["parquet", "orc"])

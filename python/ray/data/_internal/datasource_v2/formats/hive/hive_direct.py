@@ -151,17 +151,16 @@ def parse_iceberg_s3a_uri(location: str) -> SplitResult:
 
 
 def _read_iceberg_io_properties(cursor, bucket: str) -> Dict[str, str]:
-    # The HMS registration selects the table. Unqualified SET type and
-    # SET iceberg.catalog can return unrelated session variables.
-    # CatalogUtils.getCatalogProperties gives named settings precedence.
-    for key in ("type", "catalog-impl", "io-impl", "uri"):
-        value = _read_hive_setting(cursor, f"iceberg.catalog.default_iceberg.{key}")
-        if value is None:
-            value = _read_hive_setting(cursor, f"iceberg.catalog-default.{key}")
-        if value is not None and (key != "type" or value != "hive"):
-            raise ValueError(
-                "Hive Iceberg direct-read requires the default Hive catalog and FileIO"
-            )
+    # SET can return a hivevar for an absent option. Check both namespaces
+    # independently so a hivevar can't mask an unsupported catalog default.
+    for prefix in ("iceberg.catalog-default.", "iceberg.catalog.default_iceberg."):
+        for key in ("type", "catalog-impl", "io-impl", "uri"):
+            value = _read_hive_setting(cursor, prefix + key)
+            if value is not None and (key != "type" or value != "hive"):
+                raise ValueError(
+                    "Hive Iceberg direct-read requires the default Hive catalog "
+                    f"and FileIO. Check {prefix}{key} and any same-named hivevar."
+                )
     implementation = _read_hive_setting(cursor, "fs.s3a.impl", preserve_case=True)
     access_point = _read_hive_setting(cursor, f"fs.s3a.bucket.{bucket}.accesspoint.arn")
     if access_point or implementation not in (
@@ -169,7 +168,8 @@ def _read_iceberg_io_properties(cursor, bucket: str) -> Dict[str, str]:
         "org.apache.hadoop.fs.s3a.S3AFileSystem",
     ):
         raise ValueError(
-            "Hive Iceberg direct-read requires the standard S3A bucket mapping"
+            "Hive Iceberg direct-read requires the standard S3A bucket mapping. "
+            "Check fs.s3a.impl, the bucket access point and same-named hivevars."
         )
 
     settings = {}
@@ -192,7 +192,9 @@ def _read_iceberg_io_properties(cursor, bucket: str) -> Dict[str, str]:
         )
         if override is not None and override != value:
             raise ValueError(
-                f"Hive Iceberg direct-read does not support overriding fs.s3a.{option} per bucket"
+                f"Hive Iceberg direct-read does not support overriding fs.s3a.{option} "
+                f"per bucket. Check fs.s3a.bucket.{bucket}.{option} and any "
+                "same-named hivevar."
             )
         settings[option] = value
 

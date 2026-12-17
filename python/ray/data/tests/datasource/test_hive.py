@@ -191,8 +191,8 @@ def test_public_api_rejects_native_options_before_connecting(options, error):
 
 
 @pytest.fixture
-def iceberg_connection(monkeypatch):
-    """Read a real PyIceberg metadata document through simulated HS2 and S3."""
+def iceberg_metadata(monkeypatch):
+    """Serve a real PyIceberg metadata document from an in-memory file."""
     from io import BytesIO
 
     pytest.importorskip("pyiceberg")
@@ -203,16 +203,13 @@ def iceberg_connection(monkeypatch):
     from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
     from pyiceberg.types import NestedField, StringType
 
-    from ray.data.tests.unit.datasource_v2.test_hive_hs2 import _Connection, _Cursor
+    from ray.data._internal.datasource_v2.formats.hive import hive_direct
 
     location = "s3a://warehouse/events"
-    pointer = f"{location}/metadata/00001.metadata.json"
-    settings = {
-        "hiveconf:fs.s3a.endpoint": "https://store.example.test",
-        "hiveconf:fs.s3a.endpoint.region": "us-east-1",
-        "hiveconf:fs.s3a.path.style.access": "true",
-        "hiveconf:fs.s3a.connection.ssl.enabled": "true",
-    }
+    properties = {"s3.endpoint": "https://store.example.test", "s3.region": "us-east-1"}
+    registration = hive_direct.HiveIcebergTable(
+        location, f"{location}/metadata/00001.metadata.json", "warehouse", properties
+    )
     metadata = new_table_metadata(
         Schema(NestedField(1, "label", StringType())),
         UNPARTITIONED_PARTITION_SPEC,
@@ -220,84 +217,90 @@ def iceberg_connection(monkeypatch):
         location,
     )
 
-    class Cursor(_Cursor):
-        def fetchall(self):
-            statement = self.statements[-1]
-            if statement == "DESCRIBE FORMATTED `analytics`.`events`":
-                return [
-                    ("label", "string", None),
-                    ("# Detailed Table Information", None, None),
-                    ("Table Type:", "EXTERNAL_TABLE", None),
-                    ("Location:", location, None),
-                    ("Table Parameters:", None, None),
-                    (
-                        "",
-                        "storage_handler",
-                        "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler",
-                    ),
-                    ("", "table_type", "ICEBERG"),
-                    ("", "metadata_location", pointer),
-                ]
-            assert statement.startswith("SET ")
-            key = statement[4:]
-            if key not in settings:
-                return [(f"{key} is undefined",)]
-            return [(f"{key}={settings[key]}",)]
-
-    def connect(*, payload=None, **changes):
+    def serve(*, payload=None, **changes):
         if payload is None:
             payload = metadata.model_copy(update=changes).model_dump_json().encode()
 
         def open_metadata(io, location):
-            assert location == pointer
-            assert io.properties["s3.endpoint"] == settings["hiveconf:fs.s3a.endpoint"]
+            assert location == registration.metadata_location
+            assert io.properties["s3.endpoint"] == properties["s3.endpoint"]
             return SimpleNamespace(location=location, open=lambda: BytesIO(payload))
 
         monkeypatch.setattr(PyArrowFileIO, "new_input", open_metadata)
-        return lambda: _Connection(Cursor())
+        return registration
 
-    return connect
+    return serve
 
 
 @pytest.fixture
-def iceberg_table(iceberg_connection):
-    from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
-    from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
-        HiveIcebergTable,
-        read_direct_table_metadata,
-    )
-
+def iceberg_table(iceberg_metadata):
     def load(**changes):
-        spec = HiveReadSpec(
-            table="analytics.events", connection_factory=iceberg_connection(**changes)
-        )
-        registration = read_direct_table_metadata(spec)
-        assert isinstance(registration, HiveIcebergTable)
-        return registration.create_datasource(("analytics", "events")).table
+        table = iceberg_metadata(**changes)
+        return table.create_datasource(("analytics", "events")).table
 
     return load
 
 
-def test_direct_iceberg_checks_version_before_metadata_io(
-    iceberg_connection, monkeypatch
-):
-    import pyiceberg
+@pytest.fixture
+def read_registered_iceberg(iceberg_metadata):
+    from ray.data.tests.unit.datasource_v2.test_hive_hs2 import _Connection, _Cursor
 
-    factory = iceberg_connection(payload=b"invalid metadata")
-    monkeypatch.setattr(pyiceberg, "__version__", "0.10.0")
-    with pytest.raises(ImportError, match=r"pyiceberg >= 0\.11\.0"):
-        read_hive("analytics.events", connection_factory=factory, read_mode="direct")
+    table = iceberg_metadata(properties={"client.region": "us-east-1"})
+    handler = "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler"
+    settings = {
+        "hiveconf:fs.s3a.endpoint": table.io_properties["s3.endpoint"],
+        "hiveconf:fs.s3a.endpoint.region": table.io_properties["s3.region"],
+        "hiveconf:fs.s3a.path.style.access": "true",
+        "hiveconf:fs.s3a.connection.ssl.enabled": "true",
+    }
+
+    class Cursor(_Cursor):
+        def fetchall(self):
+            sql = self.statements[-1]
+            if sql == "DESCRIBE FORMATTED `analytics`.`events`":
+                return [
+                    ("old_label", "string", None),
+                    ("# Detailed Table Information", None, None),
+                    ("Table Type:", "EXTERNAL_TABLE", None),
+                    ("Location:", table.location, None),
+                    ("Table Parameters:", None, None),
+                    ("", "storage_handler", handler),
+                    ("", "table_type", "ICEBERG"),
+                    ("", "metadata_location", table.metadata_location),
+                ]
+            assert sql.startswith("SET ")
+            key = sql[4:]
+            if key not in settings:
+                return [(f"{key} is undefined",)]
+            return [(f"{key}={settings[key]}",)]
+
+    return lambda: read_hive(
+        "analytics.events",
+        connection_factory=lambda: _Connection(Cursor()),
+        read_mode="direct",
+    )
 
 
 def test_direct_iceberg_uses_registered_schema(
-    ray_start_regular_shared, iceberg_connection
+    ray_start_regular_shared, read_registered_iceberg
 ):
-    factory = iceberg_connection(properties={"client.region": "us-east-1"})
-    dataset = read_hive(
-        "analytics.events", connection_factory=factory, read_mode="direct"
-    )
+    dataset = read_registered_iceberg()
     assert dataset.schema().base_schema == pa.schema([("label", pa.large_string())])
     assert dataset.take_all() == []
+
+
+def test_direct_iceberg_checks_version_before_metadata_io(
+    read_registered_iceberg, monkeypatch
+):
+    import pyiceberg
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    monkeypatch.setattr(pyiceberg, "__version__", "0.10.0")
+    monkeypatch.setattr(
+        PyArrowFileIO, "new_input", lambda *_: pytest.fail("Unexpected metadata access")
+    )
+    with pytest.raises(ImportError, match=r"pyiceberg >= 0\.11\.0"):
+        read_registered_iceberg()
 
 
 @pytest.mark.parametrize(
@@ -309,9 +312,7 @@ def test_direct_iceberg_uses_registered_schema(
             id="wrong_table",
         ),
         pytest.param(
-            {"payload": b"invalid metadata"},
-            "Invalid metadata JSON",
-            id="malformed_metadata",
+            {"payload": b"invalid"}, "Invalid metadata JSON", id="malformed_metadata"
         ),
         pytest.param(
             {"properties": {"s3.endpoint": "http://other"}},
