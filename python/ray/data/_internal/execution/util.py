@@ -1,4 +1,7 @@
+import logging
 import pickle
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import GeneratorType
@@ -22,6 +25,8 @@ if TYPE_CHECKING:
     from ray._raylet import StreamingGeneratorStats
     from ray.data._internal.execution.interfaces import RefBundle
     from ray.data.block import BlockMetadataWithSchema
+
+logger = logging.getLogger(__name__)
 
 
 def merge_label_selector(
@@ -174,3 +179,58 @@ def make_callable_class_single_threaded(callable_cls: CallableClass) -> Callable
             return iterate()
 
     return _SingleThreadedWrapper
+
+
+class FireAndForgetRunner:
+    """Runs calls on a background daemon thread, one at a time in order,
+    so the caller doesn't wait for them.
+
+    For calls whose result nothing needs and that mostly wait rather than
+    compute, such as ``ray.kill``: it blocks until Ray Core's IO thread picks
+    up the request, which can stall the scheduling loop. Work that holds the
+    GIL gains nothing here, since this thread takes turns with the caller.
+
+    A queued call keeps whatever it captures alive until it runs. Never
+    capture an ``ObjectRef`` or ``RefBundle``: that would delay freeing the
+    block. A call that raises is logged and dropped.
+
+    The thread is a daemon, so calls still queued when the process exits
+    don't run.
+    """
+
+    def __init__(self, name: str) -> None:
+        """Create a runner; its thread starts on the first ``submit``.
+
+        Args:
+            name: Name of the background thread.
+        """
+        self._name = name
+        self._queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
+        self._start_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(self, fn: Callable[[], None]) -> None:
+        """Queue ``fn`` to run on the background thread.
+
+        Args:
+            fn: The call to run. Its return value is ignored.
+        """
+        with self._start_lock:
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name=self._name, daemon=True
+                )
+                self._thread.start()
+        self._queue.put(fn)
+
+    def _run(self) -> None:
+        while True:
+            fn = self._queue.get()
+            try:
+                fn()
+            except Exception:
+                logger.warning(
+                    "%s: a background call failed.", self._name, exc_info=True
+                )
+            # Drop the call and what it captures now, not when the next arrives.
+            del fn

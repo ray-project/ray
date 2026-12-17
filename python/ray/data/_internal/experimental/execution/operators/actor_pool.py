@@ -36,6 +36,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import time
@@ -86,7 +87,7 @@ from ray.data._internal.execution.resource_bank import (
     ResourceBankBase,
     is_cross_node_transfer,
 )
-from ray.data._internal.execution.util import memory_string
+from ray.data._internal.execution.util import FireAndForgetRunner, memory_string
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
     _ActorOnlyOpMetrics,
 )
@@ -112,6 +113,10 @@ from ray.util.scheduling_strategies import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Kills drained actors off the scheduling loop, since `ray.kill` can be blocking
+_ACTOR_KILLER = FireAndForgetRunner(name="ray-data-actor-killer")
 
 
 class _ExperimentalActorPool(AutoscalingActorPool):
@@ -1326,13 +1331,21 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         left the actor alive and idle, holding capacity the sizer had already
         handed out, so an actor pinned there could never schedule. Killing is
         safe here: nothing is in flight and every output has been consumed.
+
+        The kill runs on a background thread (``_ACTOR_KILLER``), because
+        ``ray.kill`` can stall the scheduling loop (see ``_ACTOR_KILLER``).
+        Deferring it is safe: the release above already drops the actor's
+        usage and indexes, so no decision waits on the kill, and the pool never
+        hands the actor another task. The only effect is that the actor holds
+        its node's resources until the background thread kills it.
         """
         if self._metrics is not None:
             info = self._draining_actors[actor]
             self._metrics.record_drain_completed(
                 self._op_tag, info.reason.value, time.time() - info.since
             )
-        self._release_running_actor(actor, force=True)
+        self._release_running_actor(actor, force=False)
+        _ACTOR_KILLER.submit(functools.partial(ray.kill, actor))
 
     def begin_draining(self, actor: ActorHandle, *, reason: DrainReason) -> None:
         """Mark an actor for draining. While draining, no new tasks can be
