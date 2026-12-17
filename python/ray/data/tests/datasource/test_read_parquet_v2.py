@@ -1167,7 +1167,7 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
     class RecordingScanner(ParquetScanner):
         def create_reader(self) -> ParquetFileReader:
             reader = super().create_reader()
-            # Trace the manifest a scan is about to open. Stubbed runs never
+            # Trace the manifest a scan is about to open. Answered runs never
             # reach ``_get_fragments_to_read``, so a recorded path was read.
             original_fragments = reader._get_fragments_to_read
 
@@ -1213,8 +1213,9 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
         {"path": str(flat / "f002.parquet"), "unit_ids": [0]}
     ]
 
-    # A normal read does not stub, so each file stays one manifest row and the
-    # reader scans its row groups together instead of reopening the file.
+    # A normal read answers nothing from footers, so each file stays one
+    # manifest row and the reader scans its row groups together instead of
+    # reopening the file.
     trace_path.unlink()
     normal = ray.data.read_parquet(str(flat)).filter(expr=col("id") >= 225)
     assert len(normal.take_all()) == 175
@@ -1456,7 +1457,7 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, datasource
 @pytest.mark.parametrize(
     "tables",
     [
-        # An int32 stand-in, not cast to float64, would give int64 results.
+        # An int32 footer row, not cast to float64, would give int64 results.
         pytest.param(
             {"int32.parquet": pa.table({"x": pa.array([-7, 5], pa.int32())})},
             id="other_type",

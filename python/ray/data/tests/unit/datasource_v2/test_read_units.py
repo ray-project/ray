@@ -176,7 +176,9 @@ def test_footer_reader_excludes_before_predicate_and_limit_accounting(tmp_path):
     assert _chunked_row_groups(chunks) == [(1, True), (2, False)]
 
     chunks = _footer_reader(
-        filter_expr=predicate, excluded_read_unit_ids=finished, stub_columns=frozenset()
+        filter_expr=predicate,
+        excluded_read_unit_ids=finished,
+        footer_answer_columns=frozenset(),
     )._read_and_chunk(FileInfo(path, size))
     assert [(rg.unit_ids, rg.needs_read) for rg in chunks.row_groups] == [
         ((1,), False),
@@ -267,7 +269,7 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "sizing_config": RowGroupSizingConfig(),
             "retried_io_errors": None,
             "io_retry_max_attempts": DEFAULT_IO_RETRY_MAX_ATTEMPTS,
-            "stub_columns": None,
+            "footer_answer_columns": None,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]

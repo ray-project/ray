@@ -182,15 +182,15 @@ def _estimate_batch_size_from_metadata(
     return target_batch_size
 
 
-def _split_stubbed(
+def _split_answered(
     manifest: FileManifest,
     *,
     columns: Sequence[str],
     partition_values: Callable[[str], Dict[str, Any]],
 ) -> Tuple[Dict[Tuple[Any, ...], int], FileManifest]:
-    """Split a manifest into the row count of its stubbed runs, by the folder
-    values of ``columns``, and the rows still to read."""
-    stub_rows: Dict[Tuple[Any, ...], int] = {}
+    """Split a manifest into the row count of its runs answered from the footer,
+    by the folder values of ``columns``, and the rows still to read."""
+    answered_rows: Dict[Tuple[Any, ...], int] = {}
     to_read: List[int] = []
     for idx, (path, chunk_metadata) in enumerate(
         zip(manifest.paths, manifest.file_chunk_metadatas)
@@ -200,18 +200,18 @@ def _split_stubbed(
             continue
         chunk = FileChunk.from_metadata(chunk_metadata)
         if chunk.matched_rows is not None:
-            # The listing stubs a run only when its folders supply every column.
+            # The listing answers a run only when its folders supply every column.
             values = partition_values(path) if columns else {}
             key = tuple(values[column] for column in columns)
-            stub_rows[key] = stub_rows.get(key, 0) + chunk.matched_rows
+            answered_rows[key] = answered_rows.get(key, 0) + chunk.matched_rows
         else:
             to_read.append(idx)
 
     if len(to_read) == len(manifest):
-        return stub_rows, manifest
+        return answered_rows, manifest
 
     read_mask = pa.array(to_read, type=pa.int64())
-    return stub_rows, FileManifest(manifest.as_block().take(read_mask))
+    return answered_rows, FileManifest(manifest.as_block().take(read_mask))
 
 
 def _estimate_batch_size_from_chunk_stats(
@@ -367,9 +367,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 ``dictionary_columns``). Used to forward the deprecated
                 ``dataset_kwargs`` arg on the V2 path.
             min_max_columns: Columns that only a ``min()`` or ``max()`` reads.
-                Row groups whose statistics give them are answered with
-                stand-in rows instead of being read; under a filter, only
-                fully matched row groups.
+                Row groups whose statistics give them are answered with rows
+                built from those statistics instead of being read; under a
+                filter, only fully matched row groups.
         """
         super().__init__(
             format=FileFormat.PARQUET,
@@ -571,9 +571,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         # The read takes a pushed column from the file's folders when they set
         # it, so the file's statistics don't apply.
         if self._min_max_columns and values.keys().isdisjoint(self._min_max_columns):
-            stand_ins, remaining = self._answer_min_max(fragment=fragment)
-            if stand_ins is not None:
-                yield stand_ins
+            answered, remaining = self._answer_min_max(fragment=fragment)
+            if answered is not None:
+                yield answered
             if remaining is None:
                 return
             fragment = remaining
@@ -661,8 +661,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             fragment: The file, or the row groups of it, this task reads.
 
         Returns:
-            Stand-in rows for the row groups answered, and a fragment of the row
-            groups left to read. Either is ``None`` when it would be empty.
+            Rows built from the statistics of the row groups answered, and a
+            fragment of the row groups left to read. Either is ``None`` when it
+            would be empty.
         """
         parquet_schema = fragment.metadata.schema
         leaves = _column_leaves(
@@ -719,12 +720,12 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                     [stats.min, stats.max, None if stats.has_nulls else stats.min]
                 )
 
-        stand_ins = None
+        answered = None
         if values[self._min_max_columns[0]]:
             # Use the fields the read would give, as the scan does, so the
             # blocks keep `not null` and field metadata.
             target_schema = self._file_dataset_schema or file_schema
-            stand_ins = pa.Table.from_arrays(
+            answered = pa.Table.from_arrays(
                 [
                     pa.array(
                         column_values,
@@ -737,7 +738,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 schema=pa.schema([target_schema.field(column) for column in values]),
             )
         remaining = fragment.subset(row_group_ids=to_read) if to_read else None
-        return stand_ins, remaining
+        return answered, remaining
 
     def _iter_physical_fragment_tables(
         self,
@@ -967,22 +968,25 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
-        """Answer stubbed runs (see ``FileChunk.matched_rows``) from their row
-        counts and folder values; read everything else."""
+        """Answer runs the listing answered from the footer (see
+        ``FileChunk.matched_rows``) from their row counts and folder values; read
+        everything else."""
         if self._min_max_columns and self._predicate is not None:
             # Statistics cover a row group's rows only if every row passes the
             # filter, which the listing marks as ``fully_matched``.
             self._min_max_row_groups = _fully_matched_row_groups(manifest=input_split)
-        stub_rows, input_split = _split_stubbed(
+        answered_rows, input_split = _split_answered(
             input_split,
             columns=self._columns or (),
             partition_values=self._get_partition_values,
         )
-        for folder_values, num_rows in stub_rows.items():
-            yield from self._stand_ins(folder_values=folder_values, num_rows=num_rows)
+        for folder_values, num_rows in answered_rows.items():
+            yield from self._rows_from_footer(
+                folder_values=folder_values, num_rows=num_rows
+            )
         yield from super().read(input_split)
 
-    def _stand_ins(
+    def _rows_from_footer(
         self, *, folder_values: Tuple[Any, ...], num_rows: int
     ) -> Iterator[pa.Table]:
         """``num_rows`` rows of the read columns holding ``folder_values``, in
@@ -995,7 +999,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
             return
 
-        def stand_in(length: int) -> pa.Table:
+        def rows(length: int) -> pa.Table:
             return pa.table(
                 {
                     column: self._broadcast_partition_value(
@@ -1007,9 +1011,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
         rows_per_table = _ARROW_DEFAULT_BATCH_SIZE
         if self._target_block_size is not None:
-            row_bytes = max(stand_in(length=1).nbytes, 1)
+            row_bytes = max(rows(length=1).nbytes, 1)
             rows_per_table = max(self._target_block_size // row_bytes, 1)
-        table = stand_in(length=min(num_rows, rows_per_table))
+        table = rows(length=min(num_rows, rows_per_table))
         for start in range(0, num_rows, rows_per_table):
             yield table.slice(0, min(rows_per_table, num_rows - start))
 

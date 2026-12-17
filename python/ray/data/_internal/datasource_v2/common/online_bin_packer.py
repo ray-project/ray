@@ -102,7 +102,7 @@ def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> Bi
     # limit push-down. ``prefix_sums`` is of the run's ``unit_sizes``.
     run = item.run
     assert run is not None
-    # A run answered from metadata costs nothing, so it always fits a bin whole.
+    # ``_units`` keeps a run answered from metadata whole.
     assert run.needs_read
     size_bytes = prefix_sums[b] - prefix_sums[a]
     rows = run.unit_rows[a:b]
@@ -343,16 +343,16 @@ def _group_disjoint_runs(runs: List[FileChunk]) -> List[List[FileChunk]]:
     return groups
 
 
-def _merge_runs_by_stub(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
-    """Merge a copy's runs into at most one stubbed run and one run to read,
-    keeping each unit's ``fully_matched``.
+def _merge_runs_by_needs_read(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
+    """Merge a copy's runs into at most one run answered from the footer and one
+    run to read, keeping each unit's ``fully_matched``.
 
-    The reader answers the stubbed run without reading it, so row order does
-    not matter.
+    The reader answers the first without reading it, so row order does not
+    matter.
     """
-    stubbed = [run for run in disjoint_runs if not run.needs_read]
+    answered = [run for run in disjoint_runs if not run.needs_read]
     to_read = [run for run in disjoint_runs if run.needs_read]
-    for span in (stubbed, to_read):
+    for span in (answered, to_read):
         if span:
             matched_by_unit = {
                 unit: run.fully_matched for run in span for unit in run.unit_ids
@@ -434,11 +434,17 @@ class OnlineBinPacker(FilePartitioner):
 
     def _units(self, item: BinItem) -> List[int]:
         # The boundaries an item may be cut between, as unit sizes. A splittable
-        # run (split_coalesced and more than one unit) yields one entry per
-        # unit; anything else yields a single indivisible entry (the whole
-        # item). Placement only ever cuts at unit boundaries.
+        # run (split_coalesced, read rather than answered from metadata, and
+        # more than one unit) yields one entry per unit; anything else yields a
+        # single indivisible entry (the whole item). Placement only ever cuts at
+        # unit boundaries.
         run = item.run
-        if self._split_coalesced and run is not None and len(run.unit_ids) > 1:
+        if (
+            self._split_coalesced
+            and run is not None
+            and run.needs_read
+            and len(run.unit_ids) > 1
+        ):
             return list(run.unit_sizes)
         return [item.size_bytes]
 
@@ -521,9 +527,9 @@ class OnlineBinPacker(FilePartitioner):
         # listed N times carries each unit id N times across its runs and
         # gets one row per copy — unioning those would silently drop the
         # repeats (the reader scans each row's unit set once). Within a copy,
-        # stubbed runs (see ``FileChunk.matched_rows``) get a row of their own. Every row
-        # keeps the on-disk file size the listing gave it; a run's bytes
-        # live in its chunk metadata.
+        # runs answered from the footer (see ``FileChunk.matched_rows``) get a
+        # row of their own. Every row keeps the on-disk file size the listing
+        # gave it; a run's bytes live in its chunk metadata.
         files: List[FileInfo] = []
         chunk_metadatas: List[Optional[ChunkMetadata]] = []
         extra_columns: List[Optional[pa.Table]] = []
@@ -545,7 +551,7 @@ class OnlineBinPacker(FilePartitioner):
 
         for file, runs in runs_by_file.items():
             for disjoint_runs in _group_disjoint_runs(runs):
-                for merged in _merge_runs_by_stub(disjoint_runs):
+                for merged in _merge_runs_by_needs_read(disjoint_runs):
                     files.append(file)
                     chunk_metadatas.append(merged.to_metadata())
                     extra_columns.append(extra_columns_by_file[file])

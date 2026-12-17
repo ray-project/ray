@@ -417,7 +417,7 @@ class FooterReader:
         column_field_ids: Mapping[str, int] | None = None,
         *,
         io_retry_max_attempts: int | None = None,
-        stub_columns: frozenset[str] | None = None,
+        footer_answer_columns: frozenset[str] | None = None,
     ):
         from ray.data.context import (
             DEFAULT_IO_RETRY_MAX_ATTEMPTS,
@@ -455,8 +455,8 @@ class FooterReader:
             partition_pruner.predicate if partition_pruner is not None else None,
         )
         # Set when the read needs only row counts and these folder columns; see
-        # ``_stubs_matched_row_groups``.
-        self._stub_columns = stub_columns
+        # ``_answers_from_footer``.
+        self._footer_answer_columns = footer_answer_columns
         self._partition_value_parser = (
             _PartitionValueParser(self.partitioning)
             if self.partitioning is not None
@@ -522,16 +522,16 @@ class FooterReader:
         # new list, so they need no lock.
         self._kept_profiles: list[_KeptProfiles] = []
 
-    def _stubs_matched_row_groups(
+    def _answers_from_footer(
         self, path: str, partition_values: Mapping[str, Any] | None
     ) -> bool:
         """Whether ``path``'s matched row groups are answered from the footer
         (``FileChunk.matched_rows``): its folders supply every projected column."""
-        if self._stub_columns is None:
+        if self._footer_answer_columns is None:
             return False
         if partition_values is None:
             partition_values = self._partition_values(path)
-        return self._stub_columns <= partition_values.keys()
+        return self._footer_answer_columns <= partition_values.keys()
 
     def _partition_values(self, path: str) -> dict[str, Any]:
         """``path``'s partition values, as the read tasks parse them."""
@@ -1109,15 +1109,13 @@ class FooterReader:
         # A read of row counts and folder values answers fully matched and
         # footer-counted row groups from metadata (see ``FileChunk.matched_rows``),
         # so it sizes only the others.
-        stubbed_ids = (
+        answered_ids = (
             {i for i in rg_indices if fully_by_idx.get(i, True) or i in partial_counts}
-            if self._stubs_matched_row_groups(
-                path=path, partition_values=partition_values
-            )
+            if self._answers_from_footer(path=path, partition_values=partition_values)
             else set()
         )
-        # A count's stand-ins hold no values, so only folder values need a size.
-        unsized_ids = set() if self._stub_columns else stubbed_ids
+        # A count's answered rows hold no values, so only folder values need a size.
+        unsized_ids = set() if self._footer_answer_columns else answered_ids
         rg_ids = [i for i in rg_indices if i not in unsized_ids]
         rates = _SizedRates(self.sizing_config.scaled_size_factor)
         sizes: dict[int, tuple[int, int]] = {}
@@ -1161,7 +1159,7 @@ class FooterReader:
         per_rg: list[FileChunk] = []
         for rg_idx in rg_indices:
             row_group = metadata.row_group(rg_idx)
-            stubbed = rg_idx in stubbed_ids
+            answered = rg_idx in answered_ids
             decoded, peak = (
                 (0, 0)
                 if rg_idx in unsized_ids
@@ -1176,7 +1174,7 @@ class FooterReader:
                     fully_matched=fully_by_idx.get(rg_idx, True),
                     matched_rows=(
                         partial_counts.get(rg_idx, row_group.num_rows)
-                        if stubbed
+                        if answered
                         else None
                     ),
                 )

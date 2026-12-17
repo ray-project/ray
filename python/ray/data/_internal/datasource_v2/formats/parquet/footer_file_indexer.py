@@ -365,7 +365,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # answered from row counts: an empty projection is a ``count()``, and
         # ``groupby("year").count()`` projects the folder column ``year``. The
         # reader yields those rows first, so ``preserve_order`` keeps only counts.
-        stub_columns = (
+        footer_answer_columns = (
             frozenset(projected_columns)
             if limit is None
             and projected_columns is not None
@@ -390,7 +390,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             sizing_config=self._sizing_config,
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
-            stub_columns=stub_columns,
+            footer_answer_columns=footer_answer_columns,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
