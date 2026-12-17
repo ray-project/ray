@@ -34,9 +34,10 @@ class FakeResultBatch(ArrowResultBatch):
     def __init__(self, table: pa.Table):
         self._table = table
 
+    # A property because connector 5.x makes `rowcount` read-only; 4.x types it as
+    # a plain attribute, so the override doesn't type-check there.
     @property
-    def rowcount(self) -> int:
-        # snowflake-connector-python 5.x makes `rowcount` a read-only property.
+    def rowcount(self) -> int:  # pyrefly: ignore[bad-override]
         return self._table.num_rows
 
     def to_arrow(
