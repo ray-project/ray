@@ -11,7 +11,6 @@ import ray.cloudpickle as cloudpickle
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
     DeltaTableInfo,
-    delta_datasource_v2_unsupported_reason,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     DeltaFileIndexer,
@@ -235,10 +234,13 @@ def _stub_table(
     column_names: Sequence[str] = ("x",),
     schema: Optional[pa.Schema] = None,
 ) -> SimpleNamespace:
-    """A stand-in for ``DeltaTable`` with just what the eligibility check reads."""
+    """A stand-in for ``DeltaTable`` with just what ``DeltaTableInfo.from_table``
+    reads."""
     if schema is None:
         schema = pa.schema([(name, pa.int64()) for name in column_names])
     return SimpleNamespace(
+        table_uri="memory:///table",
+        version=lambda: 0,
         protocol=lambda: SimpleNamespace(
             min_reader_version=reader_version, reader_features=reader_features
         ),
@@ -251,53 +253,68 @@ def _stub_table(
 
 
 @pytest.mark.parametrize(
-    "table, kwargs, expected",
+    "table, include_paths, error, match",
     [
-        (_stub_table(reader_version=3, reader_features=["timestampNtz"]), {}, None),
-        (_stub_table(reader_version=2), {}, "reader version 2"),
+        (
+            _stub_table(reader_version=3, reader_features=["timestampNtz"]),
+            False,
+            None,
+            "",
+        ),
+        # Reader version 2 and ``columnMapping`` allow column mapping; with
+        # the mode ``none`` the data files use the column names.
+        (
+            _stub_table(
+                reader_version=2, configuration={"delta.columnMapping.mode": "none"}
+            ),
+            False,
+            None,
+            "",
+        ),
+        (
+            _stub_table(reader_version=3, reader_features=["columnMapping"]),
+            False,
+            None,
+            "",
+        ),
         # Only the unsupported features are named.
         (
             _stub_table(
-                reader_version=3, reader_features=["timestampNtz", "deletionVectors"]
+                reader_version=3, reader_features=["timestampNtz", "variantType"]
             ),
-            {},
-            "reader features ['deletionVectors']",
+            False,
+            NotImplementedError,
+            r"reader features \['variantType'\]",
         ),
-        (
-            _stub_table(configuration={"delta.columnMapping.mode": "name"}),
-            {},
-            "column mapping",
-        ),
+        (_stub_table(reader_version=4), False, NotImplementedError, "reader version 4"),
         (
             _stub_table(
                 schema=pa.schema([("x", pa.int64()), ("b", pa.binary())]),
                 partition_columns=["b"],
             ),
-            {},
-            "types the V2 reader doesn't support: {'b': 'binary'}",
+            False,
+            NotImplementedError,
+            "{'b': 'binary'}",
         ),
-        (_stub_table(column_names=["path"]), {"include_paths": True}, "`path`"),
-        (_stub_table(column_names=["path"]), {}, None),
-        (SimpleNamespace(), {}, "couldn't be inspected"),
+        (_stub_table(column_names=["path"]), True, ValueError, "own `path` column"),
+        (_stub_table(column_names=["path"]), False, None, ""),
     ],
 )
-def test_delta_datasource_v2_unsupported_reason(table, kwargs, expected):
-    reason = delta_datasource_v2_unsupported_reason(
-        table, include_paths=kwargs.get("include_paths", False)
-    )
-
-    if expected is None:
-        assert reason is None
+def test_check_delta_table_is_readable(table, include_paths, error, match):
+    """Column mapping and deletion vectors are tested in ``test_delta.py``,
+    which reads real tables with both readers."""
+    if error is None:
+        DeltaTableInfo.from_table(table, include_paths=include_paths)
     else:
-        assert reason is not None and expected in reason
+        with pytest.raises(error, match=match):
+            DeltaTableInfo.from_table(table, include_paths=include_paths)
 
 
 def test_delta_datasource_v2_supports_a_real_table(partitioned_table):
     """Catches a ``deltalake`` whose ``protocol()``, ``metadata()`` or
-    ``schema()`` changed, which would send every table to the V1 reader."""
+    ``schema()`` changed, which would reject every table."""
     info = DeltaTableInfo.from_table(_open(partitioned_table))
 
-    assert info.unsupported_reason is None
     assert info.schema.names == ["id", "grp", "value"]
     assert info.partition_columns == ("grp",)
 
