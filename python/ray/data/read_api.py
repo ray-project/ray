@@ -6620,11 +6620,12 @@ def read_delta(
             the filesystem is automatically selected based on the scheme of the paths.
             For example, if the path begins with ``s3://``, the ``S3FileSystem`` is
             used. If ``None``, this function uses a system-chosen implementation.
-        catalog: An optional :class:`~ray.data.Catalog` (e.g.
-            :class:`~ray.data.DatabricksUnityCatalog`) used to authenticate access.
-            When provided, ``path`` is interpreted as a catalog table identifier
-            (e.g. ``"catalog.schema.table"``) rather than a filesystem path, and
-            the catalog resolves the physical location and credentials.
+        catalog: An optional :class:`~ray.data.Catalog` that resolves a table
+            identifier in ``path`` (e.g. ``"catalog.schema.table"``) to its physical
+            location. :class:`~ray.data.DatabricksUnityCatalog` can also supply
+            storage credentials. With :class:`~ray.data.GravitinoCatalog`, configure
+            storage access through ``storage_options``, ``filesystem``, or your
+            environment.
         columns: A list of column names to read. Only the specified columns are
             read during the file scan.
         partition_filters: Filters on the table's partition columns, so only the
