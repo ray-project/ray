@@ -1592,16 +1592,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 return True
         return False
 
-    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
-        """Return how many bytes to pull from streaming generators."""
+    def task_actor_id(self, task_idx: int) -> ActorId:
+        """The actor running the task ``task_idx``."""
         ray_task_id = self._task_ray_id.get(task_idx)
         actor_id = self.resource_bank.get_actor_id_from_task_id(
             op=self, task_id=ray_task_id
         )
         assert actor_id is not None
+        return actor_id
+
+    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
+        """Return how many bytes to pull from streaming generators."""
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self.actor_pool.output_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(self.task_actor_id(task_idx))
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their

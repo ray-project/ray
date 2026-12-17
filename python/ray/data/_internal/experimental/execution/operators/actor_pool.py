@@ -342,9 +342,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._advance_slot_clock()
         return self._slot_seconds
 
-    def _is_available_for_scheduling(self, state: _ExperimentalActorState) -> bool:
+    def _is_available_for_scheduling(
+        self, state: _ExperimentalActorState, *, output_backpressured: bool
+    ) -> bool:
         """Whether this actor may accept another task. Used by both scheduling
-        heaps (per-node locality and global fallback).
+        heaps (per-node locality and global fallback). The caller passes
+        whether the actor is output-backpressured, which it has just worked
+        out: computing the pull budget is the costly part.
 
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
@@ -360,7 +364,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         if state.status == ActorStatus.DRAINING:
             return False
-        if self.is_output_backpressured(state.actor_id):
+        if output_backpressured:
             return False
         return state.num_tasks_in_flight < state.max_tasks_in_flight
 
@@ -442,11 +446,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         output-backpressured, for the counts that read
         ``_output_backpressured_ids``.
         """
-        if self.is_output_backpressured(state.actor_id):
+        output_backpressured = self.is_output_backpressured(state.actor_id)
+        if output_backpressured:
             self._output_backpressured_ids.add(state.actor_id)
         else:
             self._output_backpressured_ids.discard(state.actor_id)
-        if self._is_available_for_scheduling(state):
+        if self._is_available_for_scheduling(
+            state, output_backpressured=output_backpressured
+        ):
             rank = _ExperimentalActorRank(
                 num_tasks_in_flight=state.num_tasks_in_flight,
                 latest_task_submission_ts=state.latest_task_submission_ts,
