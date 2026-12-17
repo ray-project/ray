@@ -26,6 +26,11 @@ from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.table import FileScanTask, Table
+from pyiceberg.table.snapshots import (
+    TOTAL_EQUALITY_DELETES,
+    TOTAL_POSITION_DELETES,
+    TOTAL_RECORDS,
+)
 from pyiceberg.transforms import IdentityTransform
 
 import ray
@@ -4104,6 +4109,165 @@ class TestIcebergDatasourceV2:
         assert len(read().take_all()) == 1
         assert read().count() == 1
 
+    def test_count_takes_record_count_when_bounds_prove_the_filter(
+        self, restore_data_context, clean_table
+    ):
+        """A data-column filter that a file's bounds prove marks it ``fully_matched``.
+
+        Only the file whose every ``col_a`` passes is counted from metadata;
+        one that straddles the filter, or holds a null, is decoded.
+        """
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            scan_tasks_from_manifest,
+        )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
+        _append_files(table, [{"col_a": 5, "col_c": 2}, {"col_a": 6, "col_c": 2}])
+        _append_files(table, [{"col_a": None, "col_c": 3}, {"col_a": 7, "col_c": 3}])
+        restore_data_context._use_iceberg_datasource_v2 = True
+        predicate = col("col_a") >= 2
+
+        matched_partitions = []
+        for manifest in self._indexer().list_files(
+            None, filesystem=None, predicate=predicate
+        ):
+            tasks = scan_tasks_from_manifest(manifest)
+            for task, chunk in zip(tasks, manifest.file_chunk_metadatas):
+                if FileChunk.from_metadata(chunk).fully_matched:
+                    matched_partitions.append(task.file.partition[0])
+        assert matched_partitions == [2]
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+            ).filter(expr=predicate)
+
+        assert read().count() == len(read().take_all()) == 4
+
+    @pytest.mark.parametrize(
+        "row_filter,overrides,expected",
+        [
+            (pyi_expr.GreaterThanOrEqual("x", 2), {}, True),
+            (pyi_expr.GreaterThanOrEqual("x", 3), {}, False),
+            (pyi_expr.GreaterThanOrEqual("x", 2), {"null_value_counts": {1: 1}}, False),
+            (pyi_expr.GreaterThanOrEqual("x", 2), {"null_value_counts": {}}, False),
+            (pyi_expr.GreaterThanOrEqual("f", 1.0), {}, True),
+            (pyi_expr.GreaterThanOrEqual("f", 1.0), {"nan_value_counts": {}}, False),
+            (pyi_expr.NotEqualTo("x", 1), {}, False),
+            (pyi_expr.NotEqualTo("x", 1), {"residual": pyi_expr.AlwaysTrue()}, False),
+            (pyi_expr.EqualTo("x", 9), {"residual": pyi_expr.AlwaysTrue()}, True),
+            (pyi_expr.GreaterThanOrEqual("x", 2), {"delete_files": {"d"}}, False),
+            (pyi_expr.GreaterThanOrEqual("x", 2), {"filters_after_read": True}, False),
+        ],
+        ids=[
+            "bounds_prove",
+            "bounds_straddle",
+            "null_in_column",
+            "no_null_count",
+            "float_with_nan_count",
+            "float_without_nan_count",
+            "not_equal",
+            "not_equal_with_true_residual",
+            "true_residual",
+            "delete_files",
+            "after_read_filter",
+        ],
+    )
+    def test_every_row_matches(self, row_filter, overrides, expected):
+        """``RowMatchCheck`` proves a file only when nothing could drop a row.
+
+        ``!=`` fails closed even when PyIceberg's strict evaluator, or an
+        ``AlwaysTrue`` residual, says every row matches: Iceberg treats
+        ``null != 1`` as true and PyArrow drops the row.
+        """
+        from pyiceberg.conversions import to_bytes
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (  # noqa: E501
+            RowMatchCheck,
+        )
+
+        long_type, double_type = pyi_types.LongType(), pyi_types.DoubleType()
+        schema = pyi_schema.Schema(
+            pyi_types.NestedField(1, "x", long_type, required=False),
+            pyi_types.NestedField(2, "f", double_type, required=False),
+        )
+        data_file = SimpleNamespace(
+            file_path="data.parquet",
+            record_count=4,
+            value_counts={1: 4, 2: 4},
+            null_value_counts=overrides.get("null_value_counts", {1: 0, 2: 0}),
+            nan_value_counts=overrides.get("nan_value_counts", {2: 0}),
+            lower_bounds={1: to_bytes(long_type, 2), 2: to_bytes(double_type, 1.0)},
+            upper_bounds={1: to_bytes(long_type, 5), 2: to_bytes(double_type, 3.0)},
+        )
+        task = SimpleNamespace(
+            file=data_file,
+            residual=overrides.get("residual", row_filter),
+            delete_files=overrides.get("delete_files", set()),
+        )
+        check = RowMatchCheck(
+            schema=schema,
+            row_filter=row_filter,
+            case_sensitive=True,
+            filters_after_read=overrides.get("filters_after_read", False),
+        )
+
+        assert check.every_row_matches(task) == expected
+
+    @pytest.mark.parametrize(
+        "predicate,expected_files",
+        [(None, 2), (col("col_a").is_in([1, 3, 5]), 3)],
+        ids=["no_filter", "filter_no_file_proves"],
+    )
+    def test_listing_stops_at_the_limit(
+        self, restore_data_context, clean_table, predicate, expected_files
+    ):
+        """Listing stops once ``fully_matched`` files hold the limit's rows.
+
+        No file's bounds prove ``is_in([1, 3, 5])``, so every file is listed.
+        """
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            scan_tasks_from_manifest,
+        )
+        from ray.data._internal.logical.operators.read_operator import ListFiles
+
+        _, table = clean_table
+        for value in (1, 3, 5):
+            _append_files(
+                table,
+                [
+                    {"col_a": value, "col_c": value},
+                    {"col_a": value + 1, "col_c": value},
+                ],
+            )
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        listed = [
+            task
+            for manifest in self._indexer().list_files(
+                None, filesystem=None, predicate=predicate, limit=3
+            )
+            for task in scan_tasks_from_manifest(manifest)
+        ]
+        assert len(listed) == expected_files
+
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        if predicate is not None:
+            ds = ds.filter(expr=predicate)
+        ds = ds.limit(3)
+        plan = LogicalOptimizer().optimize(ds._logical_plan)
+        (list_files,) = [op for op in _walk(plan.dag) if isinstance(op, ListFiles)]
+        assert list_files.limit == 3
+        assert len(ds.take_all()) == 3
+
     def test_file_without_its_partition_column(
         self, restore_data_context, clean_table, tmp_path
     ):
@@ -4165,8 +4329,8 @@ class TestIcebergDatasourceV2:
         """A read of no columns applies a file's delete files.
 
         ``record_count`` counts rows the file holds, including ones a delete
-        file removes, so the reader never takes it for such a file and decodes
-        the file instead.
+        file removes, so the listing never marks such a file ``fully_matched``
+        and the reader decodes it.
         """
         from pyiceberg.manifest import DataFileContent
 
@@ -4366,6 +4530,123 @@ class TestIcebergDatasourceV2:
         expected = expected[(expected["col_c"] >= 3) & (expected["col_a"] >= 1.5)]
         assert len(expected) > 0
         assert rows_same(ds.to_pandas(), expected)
+
+    def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
+        """``count()`` reads the snapshot's ``total-records`` and runs no task."""
+        restore_data_context._use_iceberg_datasource_v2 = True
+        table = self._load_table()
+        expected = len(table.scan().to_arrow())
+        assert table.current_snapshot().summary[TOTAL_RECORDS] == str(expected)
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+
+        assert ds._meta_count() == expected
+        assert ds.count() == expected
+        assert ds.select_columns(["col_a"])._meta_count() == expected
+
+    @pytest.mark.parametrize(
+        "make_dataset",
+        [
+            lambda read: read().filter(expr=col("col_c") >= 3),
+            lambda read: read(row_filter="col_c >= 3"),
+        ],
+        ids=["filter", "row_filter"],
+    )
+    def test_snapshot_count_declines_under_a_filter(
+        self, restore_data_context, make_dataset
+    ):
+        """The summary counts the whole snapshot, so a filter declines it."""
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def read(**kwargs):
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                **kwargs,
+            )
+
+        ds = make_dataset(read)
+        assert ds._meta_count() is None
+        expected = len(
+            self._load_table()
+            .scan(row_filter=pyi_expr.GreaterThanOrEqual("col_c", 3))
+            .to_arrow()
+        )
+        assert expected > 0
+        assert ds.count() == expected
+
+    def test_snapshot_count_declines_under_a_limit(self, restore_data_context):
+        """A scanner holding a limit doesn't report the snapshot's count."""
+        from ray.data._internal.logical.operators.read_operator import ReadFiles
+
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        (read_files,) = [
+            op for op in _walk(ds._logical_plan.dag) if isinstance(op, ReadFiles)
+        ]
+        assert read_files.scanner.exact_row_count() is not None
+        assert read_files.scanner.push_limit(7).exact_row_count() is None
+        assert ds.limit(7).count() == 7
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {TOTAL_RECORDS: None},
+            {TOTAL_POSITION_DELETES: None},
+            {TOTAL_EQUALITY_DELETES: None},
+            {TOTAL_POSITION_DELETES: "3"},
+            {TOTAL_EQUALITY_DELETES: "3"},
+            {TOTAL_RECORDS: "not a number"},
+        ],
+        ids=[
+            "no_records",
+            "no_position_deletes",
+            "no_equality_deletes",
+            "position_deletes",
+            "equality_deletes",
+            "not_a_number",
+        ],
+    )
+    def test_snapshot_count_declines_an_incomplete_summary(self, overrides):
+        """A missing key, a delete, or a non-number in the summary declines."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
+            IcebergDatasourceV2,
+        )
+
+        datasource = IcebergDatasourceV2(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        assert datasource._snapshot_row_count() is not None
+        snapshot_id = datasource.snapshot_id
+        assert snapshot_id is not None
+        snapshot = datasource.table.snapshot_by_id(snapshot_id)
+        assert snapshot is not None and snapshot.summary is not None
+        # The datasource's own loaded copy of the metadata; the catalog's is untouched.
+        for key, value in overrides.items():
+            if value is None:
+                snapshot.summary._additional_properties.pop(key)
+            else:
+                snapshot.summary[key] = value
+        assert datasource._snapshot_row_count() is None
+
+    def test_snapshot_count_of_a_table_with_no_snapshot(self, empty_iceberg_table):
+        """A table nothing was written to counts zero."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
+            IcebergDatasourceV2,
+        )
+
+        datasource = IcebergDatasourceV2(
+            table_identifier=empty_iceberg_table,
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        assert datasource.snapshot_id is None
+        assert datasource._snapshot_row_count() == 0
 
 
 if __name__ == "__main__":

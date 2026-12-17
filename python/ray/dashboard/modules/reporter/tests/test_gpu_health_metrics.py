@@ -221,6 +221,8 @@ def test_unsupported_health_queries_are_not_repeated(make_provider, error_code):
 
     assert gpu["health"] == {}
     assert health_call_counts(fake_pynvml) == call_counts
+    # An unsupported query isn't a collection error.
+    assert provider.drain_collection_errors() == {}
 
 
 def test_failed_health_query_is_retried_unless_unsupported(make_provider):
@@ -234,9 +236,11 @@ def test_failed_health_query_is_retried_unless_unsupported(make_provider):
 
     (gpu,) = provider.get_gpu_utilization()
     assert "pcie_replay_count" not in gpu["health"]
+    assert provider.drain_collection_errors() == {("health", "FakeNVMLError"): 1}
 
     (gpu,) = provider.get_gpu_utilization()
     assert gpu["health"]["pcie_replay_count"] == 9
+    assert provider.drain_collection_errors() == {}
 
 
 def test_failed_health_query_keeps_the_last_known_values(make_provider):

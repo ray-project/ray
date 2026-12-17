@@ -1,11 +1,11 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import ray
-from ray.data._internal.execution.interfaces import ExecutionOptions
+from ray.data._internal.execution.interfaces import ExecutionOptions, RefBundle
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.streaming_executor import StreamingExecutor
@@ -99,6 +99,26 @@ def test_limit_operator(ray_start_regular_shared):
         # should be the same as the number of `add_input`s.
         assert limit_op.num_outputs_total() == loop_count, limit
         assert limit_op.has_completed(), limit
+
+
+def test_limit_at_block_boundary_in_multi_block_bundle(ray_start_regular_shared):
+    ctx = DataContext.get_current()
+    refs = make_ref_bundles([[0, 1], [2, 3], [4, 5], [6, 7]])
+    bundle = RefBundle.merge_ref_bundles(refs)
+    source = InputDataBuffer(ctx, [bundle])
+    op = LimitOperator(4, source, ctx)
+    counter = noop_counter()
+    bank = MagicMock()
+    source.start(ExecutionOptions(), counter)
+    op.start(ExecutionOptions(), counter, resource_bank=bank)
+
+    op.add_input(source.get_next(), 0)
+
+    assert op.get_next().block_refs == bundle.block_refs[:2]
+    assert bank.on_block_consumed.call_args_list == [
+        call(input_ref=ref) for ref in bundle.block_refs[2:]
+    ]
+    bank.on_new_output.assert_not_called()
 
 
 def test_limit_operator_memory_leak_fix(ray_start_regular_shared, tmp_path):
