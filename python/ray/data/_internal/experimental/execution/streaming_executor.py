@@ -237,7 +237,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             op
             for op in topology
             if isinstance(op, ExperimentalActorPoolMapOperator)
-            and op.take_placement_rejected()
+            and op.get_and_reset_placement_rejected_flag()
         ]
         return bool(rejected)
 

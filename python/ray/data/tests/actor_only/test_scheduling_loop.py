@@ -427,7 +427,7 @@ def test_rejected_placement_asks_for_recompute_and_holds_sizing(
         reporter.num_recompute_requests,
         len(sink.cluster_views),
         launches,
-        op.take_placement_rejected(),
+        op.get_and_reset_placement_rejected_flag(),
     ) == (num_requests, num_snapshots, ["launch"], False)
 
 

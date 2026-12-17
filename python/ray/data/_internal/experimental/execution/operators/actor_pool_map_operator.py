@@ -297,7 +297,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         super().__init__(*args, **kwargs)
         # Whether an actor placement was rejected since the last
-        # ``take_placement_rejected`` call.
+        # ``get_and_reset_placement_rejected_flag`` call.
         self._placement_rejected = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
@@ -435,7 +435,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
-    def take_placement_rejected(self) -> bool:
+    def get_and_reset_placement_rejected_flag(self) -> bool:
         """Whether an actor placement was rejected since the last call.
 
         Reading clears it, so each rejection is acted on once. The executor

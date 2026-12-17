@@ -717,7 +717,7 @@ def test_placement_on_removed_node_is_unschedulable(ray_start_cluster):
         op._on_actor_init_death(caught.value)
         assert (
             op._consecutive_actor_init_deaths,
-            op.take_placement_rejected(),
+            op.get_and_reset_placement_rejected_flag(),
         ) == (0, True)
     finally:
         for actor, _ in created:

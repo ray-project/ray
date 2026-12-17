@@ -2109,8 +2109,8 @@ def test_init_death_budget_counts_only_init_failures(restore_data_context):
     # Taking the flag clears it.
     assert (
         op._consecutive_actor_init_deaths,
-        op.take_placement_rejected(),
-        op.take_placement_rejected(),
+        op.get_and_reset_placement_rejected_flag(),
+        op.get_and_reset_placement_rejected_flag(),
     ) == (0, True, False)
 
     broken_udf = ray.exceptions.RayActorError(actor_init_failed=True)
