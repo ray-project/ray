@@ -7,8 +7,12 @@ triggers Ray auto-init, so they live alongside the other datasource
 integration tests rather than under ``tests/unit/``.
 """
 
+import copy
+import dataclasses
+import datetime
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -16,6 +20,7 @@ from typing import Iterator, cast
 
 import fsspec
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -42,7 +47,12 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import SupportsLimitPu
 from ray.data._internal.execution.operators.map_operator import (
     get_safe_default_logical_memory,
 )
+from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
+    ExperimentalActorPoolMapOperator,
+)
 from ray.data._internal.logical.operators import ListFiles, ReadFiles
+from ray.data._internal.planner.plan_list_files_op import plan_list_files_op
+from ray.data.aggregate import Max, Min, Sum
 from ray.data.context import DataContext
 from ray.data.datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
@@ -405,6 +415,57 @@ def test_read_parquet_builds_list_files_read_files_chain(tmp_path, restore_ctx):
     assert schema is not None
     assert "a" in schema.names
     assert "b" in schema.names
+
+
+@pytest.mark.parametrize(
+    "actor_only,count_pushdown,num_files,expected_num_blocks",
+    [
+        # Parquet's bin packer needs the whole listing: one block.
+        (False, False, 20, 1),
+        (True, False, 20, 1),
+        # The count pushdown drops the partitioner. Classic: one block per
+        # path, up to 200. Actor-only: at least 256 paths per block.
+        (False, True, 20, 20),
+        (False, True, 300, 200),
+        (True, True, 20, 1),
+        (True, True, 300, 2),
+    ],
+)
+def test_read_parquet_v2_list_files_workers_follow_listing_blocks(
+    tmp_path, restore_ctx, actor_only, count_pushdown, num_files, expected_num_blocks
+):
+    # Tasks: one per block, unsized. Actor-only: a pool of 1 up to one actor
+    # per block.
+    paths = []
+    for i in range(num_files):
+        path = tmp_path / f"{i}.parquet"
+        _write(path, pa.table({"a": [i]}))
+        paths.append(str(path))
+    restore_ctx.use_datasource_v2 = True
+    list_files = ray.data.read_parquet(paths)._logical_plan.dag.input_dependencies[0]
+    assert isinstance(list_files, ListFiles)
+    if count_pushdown:
+        # The listing ``PushdownCountFiles`` builds for ``count()``.
+        whole_file_indexer = list_files.file_indexer.as_whole_file_indexer()
+        assert whole_file_indexer is not None
+        list_files = dataclasses.replace(
+            list_files, file_partitioner=None, file_indexer=whole_file_indexer
+        )
+    data_context = copy.copy(DataContext.get_current())
+    data_context._actor_only_backend_override = actor_only
+
+    list_files_op = plan_list_files_op(list_files, [], data_context)
+
+    assert (
+        list_files_op.input_dependencies[0].num_outputs_total() == expected_num_blocks
+    )
+    if actor_only:
+        assert isinstance(list_files_op, ExperimentalActorPoolMapOperator)
+        assert list_files_op.actor_pool.min_size() == 1
+        assert list_files_op.actor_pool.max_size() == expected_num_blocks
+    else:
+        assert not isinstance(list_files_op, ExperimentalActorPoolMapOperator)
+        assert list_files_op.get_max_concurrency_limit() is None
 
 
 @pytest.mark.parametrize("as_list", [False, True])
@@ -986,7 +1047,7 @@ def _walk(op):
 
 
 def test_count_pushdown_replaces_footer_indexer(tmp_path, restore_ctx):
-    """``count()`` must not run the footer indexer.
+    """An unfiltered ``count()`` must not run the footer indexer.
 
     ``FooterFileIndexer`` subclasses ``NonSamplingFileIndexer`` but overrides
     ``list_files``, so it footer-sweeps every file during listing -- the exact
@@ -1083,6 +1144,164 @@ def test_count_matches_rows(
     assert ray.data.read_parquet(str(tmp_path)).count() == num_files * rows_per_file
 
 
+def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypatch):
+    """Runs the footers settle, nulls included, are not read; only the rest are."""
+    # f000..f003 hold ids 0..399, 100 per file in row groups of 50. The same
+    # files sit in folders too: half=0 holds f000 and f001, half=1 the rest.
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    hive = tmp_path / "hive"
+    for i in range(4):
+        name = f"f{i:03d}.parquet"
+        ids = pa.table({"id": list(range(i * 100, i * 100 + 100))})
+        pq.write_table(ids, str(flat / name), row_group_size=50)
+        folder = hive / f"half={i // 2}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes((flat / name).read_bytes())
+    restore_ctx.use_datasource_v2 = True
+    trace_path = tmp_path / "worker-reads.jsonl"
+    original_create_scanner = ParquetDatasourceV2.create_scanner
+
+    @dataclass(frozen=True)
+    class RecordingScanner(ParquetScanner):
+        def create_reader(self) -> ParquetFileReader:
+            reader = super().create_reader()
+            # Trace the manifest a scan is about to open. Stubbed runs never
+            # reach ``_get_fragments_to_read``, so a recorded path was read.
+            original_fragments = reader._get_fragments_to_read
+
+            def traced_fragments(dataset, manifest):
+                rows = [
+                    {
+                        "path": str(path),
+                        "unit_ids": sorted(int(unit) for unit in metadata["unit_ids"]),
+                    }
+                    for path, metadata in zip(
+                        manifest.paths, manifest.file_chunk_metadatas
+                    )
+                ]
+                with open(trace_path, "a", encoding="utf-8") as trace:
+                    trace.write(json.dumps(rows) + "\n")
+                return original_fragments(dataset, manifest)
+
+            reader._get_fragments_to_read = traced_fragments
+            return reader
+
+    def create_scanner(datasource, schema, filesystem=None, **options):
+        scanner = original_create_scanner(datasource, schema, filesystem, **options)
+        return RecordingScanner(
+            **{field.name: getattr(scanner, field.name) for field in fields(scanner)}
+        )
+
+    monkeypatch.setattr(ParquetDatasourceV2, "create_scanner", create_scanner)
+
+    # Every surviving run is fully matched: count() must not open any file.
+    all_matched = ray.data.read_parquet(str(flat)).filter(expr=col("id") >= 200)
+    assert all_matched.count() == 200
+    assert not trace_path.exists()
+
+    # f2's first row group is partial; f3 is fully matched and must be skipped.
+    partial = ray.data.read_parquet(str(flat)).filter(expr=col("id") >= 225)
+    assert partial.count() == 175
+
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    # f2 mixes a partial row group (0) and a matched one (1). The packer keeps
+    # the priced matched run in its own row, so row group 1 and all of f3 are
+    # answered from their footers and only f2's partial row group 0 is read.
+    assert [row for record in records for row in record] == [
+        {"path": str(flat / "f002.parquet"), "unit_ids": [0]}
+    ]
+
+    # A normal read does not stub, so each file stays one manifest row and the
+    # reader scans its row groups together instead of reopening the file.
+    trace_path.unlink()
+    normal = ray.data.read_parquet(str(flat)).filter(expr=col("id") >= 225)
+    assert len(normal.take_all()) == 175
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert sorted(
+        (row["path"], tuple(row["unit_ids"])) for record in records for row in record
+    ) == [
+        (str(flat / "f002.parquet"), (0, 1)),
+        (str(flat / "f003.parquet"), (0, 1)),
+    ]
+
+    # A filter on a folder column alone is answered from footers too.
+    trace_path.unlink()
+    by_folder = ray.data.read_parquet(str(hive)).filter(expr=col("half") == "1")
+    assert by_folder.count() == 200
+    assert not trace_path.exists()
+
+    # With a data filter too, only the partial row group is read. Every row in
+    # half=1 passes ``id >= 25``, so only the folder filter keeps it out.
+    both = ray.data.read_parquet(str(hive)).filter(
+        expr=(col("half") == "0") & (col("id") >= 25)
+    )
+    assert both.count() == 175
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert [row for record in records for row in record] == [
+        {"path": str(hive / "half=0" / "f000.parquet"), "unit_ids": [0]}
+    ]
+
+    # Ids 0..99 in row groups of 50, with ids 0 and 50 null. PyArrow prunes no
+    # row group with a null unless its min equals its max.
+    nulls = tmp_path / "nulls"
+    nulls.mkdir()
+    ids = pa.array([None if i % 50 == 0 else i for i in range(100)], pa.int64())
+    pq.write_table(pa.table({"id": ids}), str(nulls / "f.parquet"), row_group_size=50)
+    trace_path.unlink()
+    with_nulls = ray.data.read_parquet(str(nulls))
+    assert with_nulls.filter(expr=col("id") >= 50).count() == 49
+    assert with_nulls.filter(expr=col("id").is_null()).count() == 2
+    assert not trace_path.exists()
+
+    # A normal read skips row group 0: none of its rows match.
+    assert len(with_nulls.filter(expr=col("id") >= 50).take_all()) == 49
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert [row for record in records for row in record] == [
+        {"path": str(nulls / "f.parquet"), "unit_ids": [1]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("x").is_in([5, None]),
+        col("x").not_in([5]),
+        ~(col("x") >= 60),
+        (col("x") >= 0) & col("s").is_not_null(),
+        col("f") >= 0,
+    ],
+    ids=["is_in_keeps_null", "not_in_keeps_null", "not", "two_null_columns", "nan"],
+)
+def test_footer_decisions_on_nulls_and_nan_match_the_filter(
+    tmp_path, restore_ctx, predicate
+):
+    """Row groups with nulls are pruned and counted from footers. Which rows a
+    null or NaN keeps depends on the predicate, so compare with the filter run
+    in memory."""
+    rows = range(100)
+    table = pa.table(
+        {
+            "x": pa.array(
+                [None if i % 10 == 3 or 40 <= i < 60 else i for i in rows], pa.int64()
+            ),
+            "s": [None if i % 7 == 0 else f"s{i:03d}" for i in rows],
+            "f": [
+                None if i % 9 == 0 else math.nan if i % 11 == 0 else float(i)
+                for i in rows
+            ],
+        }
+    )
+    pq.write_table(table, str(tmp_path / "data.parquet"), row_group_size=20)
+    restore_ctx.use_datasource_v2 = True
+
+    expected = ray.data.from_arrow(table).filter(expr=predicate)
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate)
+
+    assert ds.count() == expected.count()
+    assert sorted(map(repr, ds.take_all())) == sorted(map(repr, expected.take_all()))
+
+
 def test_count_pushdown_honors_skip_paths(tmp_path, restore_ctx):
     """The rebuilt indexer must keep ``skip_paths``, or the skipped file's rows
     are counted even though reading the dataset excludes them."""
@@ -1108,6 +1327,141 @@ def test_count_pushdown_skip_paths_tolerates_missing_path(tmp_path, restore_ctx)
     ds = ray.data.read_parquet([str(a), missing], skip_paths=[missing])
 
     assert ds.count() == 2
+
+
+def _break_data_pages(path, row_groups):
+    """Overwrite the start of every data page in ``row_groups`` but keep the
+    footer, so only reading those row groups' rows fails."""
+    metadata = pq.read_metadata(str(path))
+    data = bytearray(path.read_bytes())
+    for row_group in row_groups:
+        for column in range(metadata.num_columns):
+            offset = metadata.row_group(row_group).column(column).data_page_offset
+            data[offset : offset + 8] = b"\xff" * 8
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, datasource_v2):
+    """Row groups whose statistics give the min, max and nulls aren't read."""
+    table = pa.table(
+        {
+            "i": pa.array([3, None, -1, 5, 0, 7], pa.int64()),
+            "u": pa.array([0, 2**32 - 1, 5, None, 9, 1], pa.uint32()),
+            # The last row group is all NaN, which statistics skip, so it's read.
+            "f": pa.array([0.0, 2.5, -0.0, None, float("nan"), float("nan")]),
+            # NaN next to numbers: statistics skip it, as Ray's min and max do.
+            "f_some_nan": [float("nan"), 1.5, -2.0, None, 3.0, 0.5],
+            "b": [True, None, False, True, True, True],
+            "d": [datetime.date(2024, 1, day) for day in range(6, 0, -1)],
+            "ts": pa.array(
+                [1, 1_700_000_000_123_456_789, -5, None, 0, 2],
+                pa.timestamp("ns", tz="UTC"),
+            ),
+            "t": pa.array([1, 86_399_999_999_999, 5, 6, None, 0], pa.time64("ns")),
+            "all_null_first": pa.array([None, None, 1, 2, 3, 4], pa.int32()),
+            # Its max is past year 9999, which has no Python value, so only its
+            # min is aggregated.
+            "far_date": pa.array([0, 3_000_000, 1, 2, 3, 4], pa.date32()),
+        }
+    )
+    clean, broken = tmp_path / "clean", tmp_path / "broken"
+    for directory in (clean, broken):
+        directory.mkdir()
+        pq.write_table(
+            table,
+            str(directory / "data.parquet"),
+            row_group_size=2,
+            use_dictionary=False,
+        )
+        _write(directory / "empty.parquet", table.slice(0, 0))
+    _break_data_pages(broken / "data.parquet", row_groups=range(2))
+    aggs = [
+        agg
+        for name in table.column_names
+        if name != "far_date"
+        for agg in (
+            Min(name),
+            Max(name),
+            Min(name, ignore_nulls=False, alias_name=f"min_{name}_with_nulls"),
+        )
+    ] + [Min("far_date")]
+
+    ds = ray.data.read_parquet(str(broken))
+
+    with pytest.raises(OSError, match="data.parquet"):
+        ds.sum("i")
+    expected = ray.data.read_parquet(str(clean)).materialize().aggregate(*aggs)
+    assert ds.aggregate(*aggs) == expected
+
+
+@pytest.mark.parametrize(
+    "tables",
+    [
+        # An int32 stand-in, not cast to float64, would give int64 results.
+        pytest.param(
+            {"int32.parquet": pa.table({"x": pa.array([-7, 5], pa.int32())})},
+            id="other_type",
+        ),
+        pytest.param(
+            {
+                "x.parquet": pa.table({"x": [-7.0, 5.0]}),
+                "no_x.parquet": pa.table({"y": [1]}),
+            },
+            id="missing_column",
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_matches_a_full_read(tmp_path, datasource_v2, tables):
+    """A file storing the column as another type, or not at all, gives what a
+    full read gives."""
+    clean, broken = tmp_path / "clean", tmp_path / "broken"
+    for directory in (clean, broken):
+        directory.mkdir()
+        for name, table in tables.items():
+            pq.write_table(table, str(directory / name), use_dictionary=False)
+    # A file without ``x`` is still read, but none of its pages are.
+    for name in tables:
+        _break_data_pages(broken / name, row_groups=[0])
+    aggs = [Min("x"), Max("x"), Min("x", ignore_nulls=False, alias_name="min_null")]
+    schema = pa.schema([("x", pa.float64())])
+
+    ds = ray.data.read_parquet(str(broken), schema=schema)
+    full = ray.data.read_parquet(str(clean), schema=schema).materialize()
+
+    pd.testing.assert_frame_equal(
+        ds.groupby(None).aggregate(*aggs).to_pandas(),
+        full.groupby(None).aggregate(*aggs).to_pandas(),
+    )
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        pytest.param(
+            lambda ds: ds.groupby(None).aggregate(Min("x"), Sum("x")),
+            id="other_aggregate",
+        ),
+        pytest.param(lambda ds: ds.groupby("s").min("x"), id="group_by"),
+        pytest.param(
+            lambda ds: ds.filter(expr=col("x") > 1).groupby(None).min("x"),
+            id="filter",
+        ),
+        pytest.param(lambda ds: ds.groupby(None).max("s"), id="string"),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_declines(tmp_path, datasource_v2, aggregate):
+    """Aggregates statistics can't answer exactly read the rows."""
+    path = tmp_path / "data.parquet"
+    pq.write_table(
+        pa.table({"x": [1, 2], "s": ["a", "b"]}), str(path), use_dictionary=False
+    )
+    _break_data_pages(path, row_groups=[0])
+
+    with pytest.raises(OSError, match="data.parquet"):
+        aggregate(ray.data.read_parquet(str(path))).take_all()
 
 
 def test_merge_schema_discovers_column_after_default_sample(tmp_path, restore_ctx):

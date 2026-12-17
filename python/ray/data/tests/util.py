@@ -1,4 +1,5 @@
 import functools
+import io
 import os
 import tempfile
 from contextlib import contextmanager
@@ -26,6 +27,16 @@ from ray.data._internal.execution.operators.map_transformer import (
 from ray.data._internal.output_buffer import OutputBlockSizeOption
 from ray.data.block import Block
 from ray.data.expressions import Expr
+
+
+def snappy_compress(data: bytes) -> bytes:
+    """Return ``data`` in the Snappy stream format V1 and V2 read."""
+    import pytest
+
+    snappy = pytest.importorskip("snappy")
+    out = io.BytesIO()
+    snappy.stream_compress(io.BytesIO(data), out)
+    return out.getvalue()
 
 
 @ray.remote
