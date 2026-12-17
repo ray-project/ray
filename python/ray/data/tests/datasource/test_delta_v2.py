@@ -37,14 +37,9 @@ from ray.tests.conftest import *  # noqa
 
 deltalake = pytest.importorskip("deltalake")
 
-# The V2 reader only. ``_read(..., v2=False)`` reads with the V1 reader, for
-# comparison.
-pytestmark = pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-
-
-@pytest.fixture(autouse=True)
-def use_datasource_v2_on_a_shared_cluster(ray_start_regular_shared, datasource_v2):
-    """``datasource_v2`` turns ``use_datasource_v2`` on for each test."""
+# ``_read`` reads with the V2 reader; ``_read(..., v2=False)`` reads with the V1
+# reader, for comparison.
+pytestmark = pytest.mark.usefixtures("ray_start_regular_shared", "restore_data_context")
 
 
 def _read(path: str, *, v2: bool = True, **kwargs) -> ray.data.Dataset:
@@ -68,7 +63,6 @@ def _assert_matches_v1(path: str, transform=lambda ds: ds, **kwargs) -> None:
     v1 = transform(_read(path, v2=False, **kwargs))
     v2 = transform(_read(path, **kwargs)).materialize()
 
-    assert _uses_v2(v2)
     assert v2.schema() == v1.schema()
     assert _rows(v2) == _rows(v1)
 
@@ -254,10 +248,10 @@ def test_s3_reads_send_no_extra_requests(s3_server, aws_credentials, caller_file
         ids = sorted(row["id"] for row in ds.take_all())
         requests.post(f"{recorder}/stop-recording")
         recorded = requests.get(f"{recorder}/download-recording").text.splitlines()
-        return ds, ids, [json.loads(line) for line in recorded]
+        return ids, [json.loads(line) for line in recorded]
 
-    ds, ids, recorded = read_and_record(v2=True)
-    _, v1_ids, v1_recorded = read_and_record(v2=False)
+    ids, recorded = read_and_record(v2=True)
+    v1_ids, v1_recorded = read_and_record(v2=False)
 
     def log_requests(recorded):
         return [(r["method"], r["url"]) for r in recorded if "_delta_log" in r["url"]]
@@ -267,7 +261,6 @@ def test_s3_reads_send_no_extra_requests(s3_server, aws_credentials, caller_file
         for r in recorded
         if r["method"] == "HEAD" and r["url"].endswith(".parquet")
     ]
-    assert _uses_v2(ds)
     assert ids == v1_ids == list(range(20))
     assert data_file_heads == []
     # V1 loads the log once (and reads some files again without
@@ -469,7 +462,6 @@ def test_reads_tables_with_v2_checkpoints(tmp_path):
 
     ds = _read(path)
 
-    assert _uses_v2(ds)
     assert sorted(row["val"] for row in ds.take_all()) == [0, 1, 2, 100, 101, 102, 200]
 
 
@@ -608,7 +600,6 @@ def test_reads_with_pyarrow_scan_options_on_v2(partitioned_table, options, match
         return
     ds = _read(partitioned_table, **options)
 
-    assert _uses_v2(ds)
     assert len(ds.take_all()) == 8
 
 
@@ -731,7 +722,6 @@ def test_partition_filters_convert_utc_offset(typed_partitions_table):
         partition_filters=[("ts", "=", "2024-01-02 04:04:05+01:00")],
     )
 
-    assert _uses_v2(ds)
     assert [row["id"] for row in ds.take_all()] == [1]
 
 

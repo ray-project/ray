@@ -6903,14 +6903,14 @@ def read_delta(
 ):
     """Creates a :class:`~ray.data.Dataset` from a Delta Lake table.
 
-    This reader uses the ``deltalake`` library to read the Delta transaction
-    log and constructs a PyArrow dataset that preserves the table's unified
-    schema, partition information, and column statistics. This enables:
+    ``read_delta`` reads the table's transaction log with the ``deltalake``
+    library, then reads its Parquet data files with Ray Data. It supports:
 
-    - Schema evolution support (older files with missing columns are null-filled)
-    - Correct handling of cloud storage URIs (Azure, S3, GCS)
-    - Column statistics from the Delta log for row-group pruning
-    - Authentication via ``storage_options``
+    - Schema evolution: columns that older files lack are filled with nulls
+    - Tables in cloud storage (Azure, S3, GCS), with credentials from
+      ``storage_options``
+    - Skipping files with the column statistics in the Delta log, and row
+      groups with the statistics in each file's footer
 
     .. note::
 

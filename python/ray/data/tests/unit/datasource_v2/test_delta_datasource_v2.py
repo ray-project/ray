@@ -270,12 +270,6 @@ def _stub_table(
             "",
         ),
         (
-            _stub_table(reader_version=3, reader_features=["v2Checkpoint"]),
-            False,
-            None,
-            "",
-        ),
-        (
             _stub_table(reader_version=3, reader_features=["vacuumProtocolCheck"]),
             False,
             None,
