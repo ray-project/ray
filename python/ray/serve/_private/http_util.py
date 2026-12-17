@@ -14,6 +14,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Tuple,
@@ -52,7 +53,7 @@ from ray.serve._private.constants import (
     SERVE_HTTP_REQUEST_ID_HEADER,
     SERVE_HTTP_REQUEST_TIMEOUT_S_HEADER,
     SERVE_LOGGER_NAME,
-    SERVE_SESSION_ID,
+    SERVE_SESSION_ID_HEADERS,
 )
 from ray.serve._private.constants_utils import warn_if_deprecated_env_var_set
 from ray.serve._private.proxy_request_response import ResponseStatus
@@ -881,18 +882,35 @@ def parse_disconnect_disabled_header(headers: Dict[bytes, bytes]) -> bool:
     )
 
 
-def _matches_session_id_header(header_key: str) -> bool:
-    """True if ``header_key`` refers to the configured session-id header.
+def _session_id_header_rank(header_key: str) -> Optional[int]:
+    """Position of ``header_key`` in the configured session-id headers, or None.
 
     Compares case-insensitively and treats ``-`` and ``_`` as equivalent
     so intermediate proxies that rewrite the separator (nginx, AWS API
-    Gateway, ...) don't silently drop session affinity. The header name
-    itself is whatever ``SERVE_SESSION_ID`` resolves to (set via the env
-    var ``RAY_SERVE_SESSION_ID_HEADER_KEY``).
+    Gateway, ...) don't silently drop session affinity. The header names
+    are ``SERVE_SESSION_ID_HEADERS`` (set via the env var
+    ``RAY_SERVE_SESSION_ID_HEADER_KEY``).
     """
-    return header_key.lower().replace("-", "_") == SERVE_SESSION_ID.lower().replace(
-        "-", "_"
-    )
+    key = header_key.lower().replace("-", "_")
+    for rank, name in enumerate(SERVE_SESSION_ID_HEADERS):
+        if key == name.lower().replace("-", "_"):
+            return rank
+    return None
+
+
+def _matches_session_id_header(header_key: str) -> bool:
+    """True if ``header_key`` is one of the configured session-id headers."""
+    return _session_id_header_rank(header_key) is not None
+
+
+def select_session_id(headers: Iterable[Tuple[str, Any]]) -> Optional[Any]:
+    """Return the value of the highest-priority session-id header, or None."""
+    best_rank, best_value = None, None
+    for key, value in headers:
+        rank = _session_id_header_rank(key)
+        if rank is not None and (best_rank is None or rank < best_rank):
+            best_rank, best_value = rank, value
+    return best_value
 
 
 def session_id_from_headers(headers: Dict[str, str]) -> Optional[str]:
@@ -902,22 +920,15 @@ def session_id_from_headers(headers: Dict[str, str]) -> Optional[str]:
     keys); use this for already-decoded ``Dict[str, str]`` headers such as
     Starlette ``request.headers`` or ``RawRequestInfo.headers``.
     """
-    return next(
-        (value for key, value in headers.items() if _matches_session_id_header(key)),
-        None,
-    )
+    return select_session_id(headers.items())
 
 
 def parse_session_id_header(headers: Dict[bytes, bytes]) -> str:
-    """Return the configured session-id header value, or '' if absent.
-
-    Header name is whatever ``SERVE_SESSION_ID`` resolves to (set via
-    ``RAY_SERVE_SESSION_ID_HEADER_KEY``).
-    """
-    for key, value in headers.items():
-        if _matches_session_id_header(key.decode("utf-8")):
-            return value.decode("utf-8")
-    return ""
+    """Return the configured session-id header value, or '' if absent."""
+    session_id = select_session_id(
+        (key.decode("utf-8"), value) for key, value in headers.items()
+    )
+    return session_id.decode("utf-8") if session_id is not None else ""
 
 
 def get_http_response_status(

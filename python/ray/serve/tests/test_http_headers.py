@@ -230,13 +230,34 @@ class TestMatchesSessionIdHeader:
         ],
     )
     def test_match(self, monkeypatch, stored, incoming, expected):
-        # SERVE_SESSION_ID is module-level constant; monkey-patch it on the
-        # two modules that import it for the duration of this test.
-        from ray.serve._private import constants, http_util
+        from ray.serve._private import http_util
 
-        monkeypatch.setattr(constants, "SERVE_SESSION_ID", stored)
-        monkeypatch.setattr(http_util, "SERVE_SESSION_ID", stored)
+        monkeypatch.setattr(http_util, "SERVE_SESSION_ID_HEADERS", (stored,))
         assert http_util._matches_session_id_header(incoming) is expected
+
+    @pytest.mark.parametrize(
+        "headers,expected",
+        [
+            ([("x-session-id", "b")], "b"),
+            ([("X_Claude_Code_Session_Id", "a")], "a"),
+            ([("x-session-id", "b"), ("x-claude-code-session-id", "a")], "a"),
+            ([("x-claude-code-session-id", "a"), ("x-session-id", "b")], "a"),
+            ([("x-other", "c")], None),
+        ],
+    )
+    def test_select_by_configured_order(self, monkeypatch, headers, expected):
+        from ray.serve._private import http_util
+
+        monkeypatch.setattr(
+            http_util,
+            "SERVE_SESSION_ID_HEADERS",
+            ("x-claude-code-session-id", "x-session-id"),
+        )
+        assert http_util.select_session_id(headers) == expected
+        assert http_util.session_id_from_headers(dict(headers)) == expected
+        assert http_util.parse_session_id_header(
+            {k.encode(): v.encode() for k, v in headers}
+        ) == (expected or "")
 
 
 if __name__ == "__main__":

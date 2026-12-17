@@ -28,7 +28,7 @@ from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDDecodeServer,
     PDPrefillServer,
 )
-from ray.serve._private.http_util import SERVE_SESSION_ID
+from ray.serve._private.constants import SERVE_SESSION_ID
 
 
 async def _aiter(items):

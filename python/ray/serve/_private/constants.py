@@ -442,13 +442,23 @@ SERVE_LOG_EXTRA_FIELDS = "ray_serve_extra_fields"
 # Serve HTTP request header key for routing requests.
 SERVE_MULTIPLEXED_MODEL_ID = "serve_multiplexed_model_id"
 
-# Serve HTTP request header key for session-stickiness routing.
-# Stored as the operator wrote it (no ``-``/``_`` mangling); set via
-# ``RAY_SERVE_SESSION_ID_HEADER_KEY`` (default ``x-session-id``). Compare
-# against incoming header names with ``_matches_session_id_header`` from
-# ``http_util`` -- that helper tolerates intermediate proxies that swap
-# ``-`` and ``_`` (nginx, AWS API Gateway, ...).
-SERVE_SESSION_ID = get_env_str("RAY_SERVE_SESSION_ID_HEADER_KEY", "x-session-id")
+# Serve HTTP request header keys for session-stickiness routing.
+# Stored as the operator wrote them (no ``-``/``_`` mangling); set via
+# ``RAY_SERVE_SESSION_ID_HEADER_KEY`` (default ``x-session-id``), a
+# comma-separated list in priority order: when a request carries several,
+# the earliest one in the list wins. Compare against incoming header names
+# with ``_matches_session_id_header`` from ``http_util`` -- that helper
+# tolerates intermediate proxies that swap ``-`` and ``_`` (nginx, AWS API
+# Gateway, ...). ``SERVE_SESSION_ID`` is the first name, which Serve uses
+# when it forwards the session id itself.
+SERVE_SESSION_ID_HEADERS = tuple(
+    name.strip()
+    for name in get_env_str("RAY_SERVE_SESSION_ID_HEADER_KEY", "x-session-id").split(
+        ","
+    )
+    if name.strip()
+)
+SERVE_SESSION_ID = SERVE_SESSION_ID_HEADERS[0] if SERVE_SESSION_ID_HEADERS else ""
 
 # Request headers under this prefix are owned by the ingress request router.
 # HAProxy strips client-supplied values before applying the trusted header map
