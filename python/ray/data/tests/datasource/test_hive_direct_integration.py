@@ -806,7 +806,7 @@ def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtim
     factory = _native_connection_factory()
     table = "ray_iceberg_" + uuid.uuid4().hex[:12]
     # An unrelated session variable must not change the Iceberg catalog.
-    session = _session_factory(factory, settings={"hivevar:type": "batch"})
+    session = _session_factory(factory, settings={"hivevar:type": "location"})
     dataset = partial(_read_direct, table, _metadata_only_factory(session, []), None)
     expected_schema = pa.schema([("id", pa.int64()), ("label", pa.large_string())])
     file_schema = pa.schema(

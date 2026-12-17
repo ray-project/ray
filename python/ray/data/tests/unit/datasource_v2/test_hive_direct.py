@@ -202,10 +202,21 @@ def iceberg_session():
     return session
 
 
-def test_iceberg_reads_storage_settings_from_description_session(iceberg_session):
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        pytest.param("type", "batch", id="batch"),
+        pytest.param("type", "location", id="location"),
+        pytest.param("type", "no catalog", id="no_catalog"),
+        pytest.param("iceberg.catalog", "external", id="session_catalog"),
+    ],
+)
+def test_iceberg_reads_storage_settings_from_description_session(
+    iceberg_session, option, value
+):
     spec, connection = iceberg_session(
         {
-            "type": "batch",
+            option: value,
             "iceberg.catalog-default.type": "rest",
             "iceberg.catalog.default_iceberg.type": "hive",
             "fs.s3a.bucket.warehouse.endpoint": "http://ObjectStore:9000",
@@ -295,9 +306,6 @@ def test_iceberg_missing_hiveconf_does_not_fall_back_to_hivevar(iceberg_session)
 @pytest.mark.parametrize(
     "option,value,error",
     [
-        pytest.param("type", "location", "default Hive catalog", id="location"),
-        pytest.param("type", "no catalog", "default Hive catalog", id="no_catalog"),
-        pytest.param("iceberg.catalog", "external", "Hive catalog", id="session"),
         pytest.param("iceberg.catalog-default.type", "rest", "Hive catalog", id="rest"),
         pytest.param(
             "iceberg.catalog.default_iceberg.uri",

@@ -4637,8 +4637,12 @@ def read_hive(
         and delay first output.
 
         Iceberg direct reads support unpartitioned external tables registered
-        in the default Hive catalog on Hive 4.2. The table and all referenced
-        files must use ``s3a://`` in one bucket with the standard S3A filesystem.
+        in the default Hive catalog on Hive 4.2. Ray follows the metadata
+        location registered in the Hive Metastore. Ray ignores session-level
+        ``type`` and ``iceberg.catalog`` overrides, so Hive SQL may resolve a
+        different table or snapshot.
+        The table and all referenced files must use ``s3a://`` in one bucket
+        with the standard S3A filesystem.
         HiveServer2 must expose the current metadata location and these HiveConf
         settings without conflicting bucket overrides: ``fs.s3a.endpoint`` (an
         HTTP or HTTPS URL), ``fs.s3a.endpoint.region``, ``fs.s3a.path.style.access=true``,

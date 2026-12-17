@@ -278,6 +278,17 @@ def iceberg_table(iceberg_connection):
     return load
 
 
+def test_direct_iceberg_checks_version_before_metadata_io(
+    iceberg_connection, monkeypatch
+):
+    import pyiceberg
+
+    factory = iceberg_connection(payload=b"invalid metadata")
+    monkeypatch.setattr(pyiceberg, "__version__", "0.10.0")
+    with pytest.raises(ImportError, match=r"pyiceberg >= 0\.11\.0"):
+        read_hive("analytics.events", connection_factory=factory, read_mode="direct")
+
+
 def test_direct_iceberg_uses_registered_schema(
     ray_start_regular_shared, iceberg_connection
 ):

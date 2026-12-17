@@ -103,6 +103,11 @@ class HiveIcebergTable:
 
     def create_datasource(self, identifier: Tuple[str, str]) -> "IcebergDatasourceV2":
         _check_import(self, module="pyiceberg", package="pyiceberg")
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            check_pyiceberg_version,
+        )
+
+        check_pyiceberg_version()
         from ray.data._internal.datasource_v2.formats.hive.hive_iceberg import (
             create_iceberg_datasource,
         )
@@ -146,12 +151,8 @@ def parse_iceberg_s3a_uri(location: str) -> SplitResult:
 
 
 def _read_iceberg_io_properties(cursor, bucket: str) -> Dict[str, str]:
-    # Hive 4.2 Catalogs.loadCatalog bypasses the catalog for these values.
-    # Unqualified SET can also return an unrelated hivevar, such as type=batch.
-    if _read_hive_setting(cursor, "iceberg.catalog") or _read_hive_setting(
-        cursor, "type"
-    ) in ("location", "no catalog"):
-        raise ValueError("Hive Iceberg direct-read requires the default Hive catalog")
+    # The HMS registration selects the table. Unqualified SET type and
+    # SET iceberg.catalog can return unrelated session variables.
     # CatalogUtils.getCatalogProperties gives named settings precedence.
     for key in ("type", "catalog-impl", "io-impl", "uri"):
         value = _read_hive_setting(cursor, f"iceberg.catalog.default_iceberg.{key}")
