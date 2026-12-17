@@ -6931,11 +6931,11 @@ def read_delta(
         and drops the rows deletion vectors delete. It raises
         ``NotImplementedError`` for tables that need a reader feature other
         than ``timestampNtz``, ``columnMapping``, ``deletionVectors``,
-        ``v2Checkpoint`` and ``vacuumProtocolCheck``, or that have binary
-        partition columns, and ``ValueError`` if ``columns`` names a column
-        twice, if ``include_paths`` would replace the table's own ``path``
-        column or, once the dataset runs, if the log names data files outside
-        the table directory, as a shallow clone's does. With
+        ``typeWidening``, ``v2Checkpoint`` and ``vacuumProtocolCheck``, or that
+        have binary partition columns, and ``ValueError`` if ``columns`` names
+        a column twice, if ``include_paths`` would replace the table's own
+        ``path`` column or, once the dataset runs, if the log names data files
+        outside the table directory, as a shallow clone's does. With
         ``preserve_order``, it reads the files in path order, not in the log's
         order, and ``Dataset.input_files()`` returns an empty list, as with
         ``read_parquet()``. The driver and the worker nodes need read access
