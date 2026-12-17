@@ -252,6 +252,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         # NOTE: Only contains ALIVE actors.
         self._id_to_actor: Dict[ActorId, ActorHandle] = {}
+        # The same actors' states, by Ray actor id: what ``_running_actors``
+        # holds, reachable without hashing an ``ActorHandle`` (done in Python,
+        # and these lookups run several times per actor per step).
+        self._running_state_by_id: Dict[ActorId, _ExperimentalActorState] = {}
 
         # NOTE: Only contains ALIVE actors.
         self._node_to_actor_states: Dict[
@@ -462,9 +466,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         actor = self._id_to_actor.get(actor_id)
         if actor is None:
             return
-        state = self._running_actors.get(actor)
-        if state is not None:
-            self._sync_actor_to_heaps(actor, state)
+        self._sync_actor_to_heaps(actor, self._running_state_by_id[actor_id])
 
     def _remove_from_heaps(self, actor: ActorHandle, node_id: NodeIdStr) -> None:
         """Drop the actor from both scheduling heaps if present."""
@@ -586,7 +588,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return sum(
             1
             for actor_id in self._output_backpressured_ids
-            if self._running_actors[self._id_to_actor[actor_id]].status
+            if self._running_state_by_id[actor_id].status
             in (ActorStatus.IDLE, ActorStatus.ACTIVE)
         )
 
@@ -597,7 +599,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return sum(
             1
             for actor_id in self._output_backpressured_ids
-            if self._running_actors[self._id_to_actor[actor_id]].num_tasks_in_flight > 0
+            if self._running_state_by_id[actor_id].num_tasks_in_flight > 0
         )
 
     @override
@@ -1024,6 +1026,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # (not via defaultdict-on-access) so cluster autoscaling and the
         # output-limit upgrader can trust their keysets.
         self._id_to_actor[state.actor_id] = actor
+        self._running_state_by_id[state.actor_id] = state
         self._node_to_actor_states.setdefault(state.actor_location, {})[
             state.actor_id
         ] = state
@@ -1287,6 +1290,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         node_id = actor_state.actor_location
         actor_id = actor_state.actor_id
         self._id_to_actor.pop(actor_id, None)
+        self._running_state_by_id.pop(actor_id, None)
         self._output_backpressured_ids.discard(actor_id)
         self._output_backpressured_ids_without_withheld.discard(actor_id)
         node_states = self._node_to_actor_states.get(node_id)
@@ -1821,10 +1825,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         The grant is kept until ``release_output_headroom`` (or the actor's
         release) gives it back. Returns the bytes granted.
         """
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
+        state = self._running_state_by_id.get(actor_id)
+        if state is None:
             return 0
-        state = self._running_actors[actor]
         node_id = state.actor_location
 
         free = int(
@@ -1942,10 +1945,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Give back ``actor_id``'s grants (only those for ``reason_filter``,
         if given): lower its caps, release the node reservation, and restore
         each lender that is still alive."""
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
+        state = self._running_state_by_id.get(actor_id)
+        if state is None:
             return
-        state = self._running_actors[actor]
         grants_to_keep = []
         for grant in state.grants:
             if reason_filter is not None and grant.reason is not reason_filter:
@@ -1959,16 +1961,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def actor_node(self, actor_id: ActorId) -> Optional[NodeIdStr]:
         """Node of a running actor, or None if it was released."""
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
-            return None
-        return self._running_actors[actor].actor_location
+        state = self._running_state_by_id.get(actor_id)
+        return None if state is None else state.actor_location
 
     def holds_headroom(self, actor_id: ActorId, reason: HeadroomReason) -> bool:
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
+        state = self._running_state_by_id.get(actor_id)
+        if state is None:
             return False
-        return any(g.reason is reason for g in self._running_actors[actor].grants)
+        return any(g.reason is reason for g in state.grants)
 
     def _orphan_loans(self, lender: _ExperimentalActorState) -> None:
         """Move what ``lender`` lent into its borrowers' orphaned bytes: it
@@ -2030,24 +2030,23 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 node_id=node_id, num_bytes=grant.bytes_from_free_space
             )
         for lender_id, loan in grant.bytes_by_lender.items():
-            lender_actor = self._id_to_actor.get(lender_id)
-            if lender_actor is None:
+            lender = self._running_state_by_id.get(lender_id)
+            if lender is None:
                 # Unreachable: a leaving lender's loans are orphaned
                 # (``_orphan_loans``). Defensive only.
                 continue
-            lender = self._running_actors[lender_actor]
             lender.max_num_output_bytes += loan
             lender.lent_bytes -= loan
             self._resync_actor(lender)
 
     def output_bytes_limit(self, actor_id: ActorId) -> float:
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
+        state = self._running_state_by_id.get(actor_id)
+        if state is None:
             # The actor was released (killed / died) while one of its data
             # tasks lingers; callers like the output-backpressure path may still
             # ask for its limit -- impose no constraint rather than KeyError.
             return float("inf")
-        return self._running_actors[actor].max_num_output_bytes
+        return state.max_num_output_bytes
 
     def running_actor_ids(self) -> List[ActorId]:
         """Ray actor ids of running actors, draining ones included."""
@@ -2094,10 +2093,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return total / count
 
     def output_count_limit(self, actor_id: ActorId) -> float:
-        actor = self._id_to_actor.get(actor_id)
-        if actor is None:
+        state = self._running_state_by_id.get(actor_id)
+        if state is None:
             return float("inf")
-        return self._running_actors[actor].max_num_outputs
+        return state.max_num_outputs
 
 
 class _NodeAwareExperimentalActorPool(_ExperimentalActorPool):

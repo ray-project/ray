@@ -234,6 +234,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         latest_task_submission_ts=0,
         status=ActorStatus.ACTIVE,
     )
+    pool._running_state_by_id[actor_id] = pool._running_actors[actor]
     pool._node_to_actor_states[node_id] = {actor_id: pool._running_actors[actor]}
     pool.set_resource_bank(bank)
     op._actor_pool = pool
