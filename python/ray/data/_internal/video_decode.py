@@ -60,6 +60,10 @@ _FRAME_INDEX_TOLERANCE = 1e-6
 # a quarter of a batch at a time to keep that copy the size of the batch.
 _RESIZE_CHUNKS = 4
 
+# How far, as a fraction, the header's frame rate can be from the measured one
+# and still be taken as exact.
+_HEADER_FPS_TOLERANCE = 1e-3
+
 
 def validate_fps(fps: Optional[int]) -> None:
     if fps is not None and (not isinstance(fps, int) or fps <= 0):
@@ -265,6 +269,25 @@ def _frame_period(decoder: "VideoDecoder") -> Optional[float]:
     )
 
 
+def _average_fps(
+    metadata: "VideoStreamMetadata", period: Optional[float]
+) -> Optional[float]:
+    """The video's average frame rate, to sample ``fps`` from.
+
+    torchcodec's ``average_fps_from_header`` is FFmpeg's ``r_frame_rate``: the
+    lowest rate whose grid every timestamp is on. That's the exact frame rate of
+    constant frame rate video, where ``1 / period`` can be off by float noise,
+    enough to round to another stride. With uneven frame times it can be far
+    higher, up to the 90,000 ticks per second of an MP4's clock.
+    """
+    header_fps = metadata.average_fps_from_header
+    if not period or (
+        header_fps and abs(period * header_fps - 1) < _HEADER_FPS_TOLERANCE
+    ):
+        return header_fps
+    return 1 / period
+
+
 def iter_frames(
     decoder: "VideoDecoder",
     *,
@@ -296,10 +319,8 @@ def iter_frames(
     metadata = decoder.metadata
     if frames_per_batch is None:
         frames_per_batch = _default_frames_per_batch(metadata)
-    # The header's frame rate is the one read_videos' decord path samples with.
-    stride = frame_stride(metadata.average_fps_from_header or metadata.average_fps, fps)
-
     begin, period = metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
+    stride = frame_stride(_average_fps(metadata, period), fps)
     if start_seconds is None and end_seconds is None:
         indices = range(0, len(decoder), stride)
         for i in range(0, len(indices), frames_per_batch):
