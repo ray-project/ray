@@ -310,11 +310,11 @@ def test_bottleneck_observer_samples_after_tasks_launch():
 
 
 class _PlacementFailedOp(ExperimentalActorPoolMapOperator):
-    """An actor-pool op whose last actor placement may have been rejected.
+    """An actor-pool op whose last actor placement may have failed.
     Skips the operator's ``__init__``."""
 
     def __init__(self, placement_failed: bool):
-        self._placement_rejected = placement_failed
+        self._placement_failed = placement_failed
 
 
 class _RecomputingReporter:
@@ -364,14 +364,14 @@ class _ViewSink:
     "placement_failed, recompute_inflight, num_requests, num_snapshots",
     [
         pytest.param(False, False, 0, 1, id="placed"),
-        pytest.param(True, False, 1, 0, id="placement-rejected"),
+        pytest.param(True, False, 1, 0, id="placement-failed"),
         pytest.param(False, True, 0, 0, id="recompute-in-flight"),
     ],
 )
-def test_rejected_placement_asks_for_recompute_and_holds_sizing(
+def test_failed_placement_asks_for_recompute_and_holds_sizing(
     monkeypatch, placement_failed, recompute_inflight, num_requests, num_snapshots
 ):
-    """A placement rejected while completed tasks are processed asks for a
+    """A placement that failed while completed tasks are processed asks for a
     recomputed reservation without waiting for it. Until it arrives the step
     skips sizing, since its view may still list the lost node, but launches
     tasks as usual. The op's flag is cleared either way."""
@@ -427,7 +427,7 @@ def test_rejected_placement_asks_for_recompute_and_holds_sizing(
         reporter.num_recompute_requests,
         len(sink.cluster_views),
         launches,
-        op.get_and_reset_placement_rejected_flag(),
+        op.get_and_reset_placement_failed_flag(),
     ) == (num_requests, num_snapshots, ["launch"], False)
 
 

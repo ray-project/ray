@@ -155,7 +155,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._scheduler_wakeup.clear()
 
         # 1. Get the cluster snapshot view. This holds current, pending
-        # pg, and other node resource usage. A rejected actor placement (step 3)
+        # pg, and other node resource usage. A failed actor placement (step 3)
         # asks for a recomputed one, which a later step's view picks up.
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
@@ -174,9 +174,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
-        # 3. If an actor placement was rejected, ask for a recomputed
+        # 3. If an actor placement failed, ask for a recomputed
         # reservation. The step doesn't wait for it.
-        if self._any_placement_rejected(topology):
+        if self._any_placement_failed(topology):
             cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
 
         # 4. If there are any operators that are IDLE, execute escape hatch
@@ -184,7 +184,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
         # 5. Build a cluster snapshot if ready for sizing decision. Sizing
         # waits while a recomputed reservation is on its way: this step's view
-        # may still list the node a placement was just rejected from. Tasks
+        # may still list the node a placement just failed on. Tasks
         # keep launching meanwhile.
         if not cluster_view.recompute_inflight:
             cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
@@ -221,25 +221,25 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
 
     @staticmethod
-    def _any_placement_rejected(topology: Topology) -> bool:
-        """Whether any op had an actor placement rejected since the last step.
+    def _any_placement_failed(topology: Topology) -> bool:
+        """Whether any op had an actor placement fail since the last step.
         Clears every op's flag.
 
         Args:
             topology: The operators to check.
 
         Returns:
-            True if at least one op's placement was rejected.
+            True if at least one op's placement failed.
         """
         # A list, not ``any()``: every op's flag must be taken (and so
         # cleared), or one left set would ask for another recompute later.
-        rejected = [
+        failed = [
             op
             for op in topology
             if isinstance(op, ExperimentalActorPoolMapOperator)
-            and op.get_and_reset_placement_rejected_flag()
+            and op.get_and_reset_placement_failed_flag()
         ]
-        return bool(rejected)
+        return bool(failed)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:

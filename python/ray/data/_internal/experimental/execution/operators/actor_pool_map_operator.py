@@ -296,9 +296,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
-        # Whether an actor placement was rejected since the last
-        # ``get_and_reset_placement_rejected_flag`` call.
-        self._placement_rejected = False
+        # Whether an actor placement failed since the last
+        # ``get_and_reset_placement_failed_flag`` call.
+        self._placement_failed = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
@@ -435,36 +435,43 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
-    def get_and_reset_placement_rejected_flag(self) -> bool:
-        """Whether an actor placement was rejected since the last call.
+    def get_and_reset_placement_failed_flag(self) -> bool:
+        """Whether an actor placement failed since the last call: the
+        placement was rejected, or the actor was lost while starting.
 
-        Reading clears it, so each rejection is acted on once. The executor
+        Reading clears it, so each failure is acted on once. The executor
         is the only caller: it refreshes the allocation before its next sizing
         decision.
         """
-        rejected, self._placement_rejected = self._placement_rejected, False
-        return rejected
+        failed, self._placement_failed = self._placement_failed, False
+        return failed
 
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
         """Charge the init-death budget for constructor/runtime-env failures.
 
-        Lost processes or nodes are replaced without charging the budget.
-        Rejected placements also bypass it and request a fresh allocation
-        before the sizer retries. The pool has already rolled back the failed
-        pending actor's resource claims in either case.
+        Rejected placements and actors lost while starting don't charge the
+        budget. Both request a fresh allocation before the sizer retries,
+        since the actor's node may be gone. The pool has already rolled back
+        the failed pending actor's resource claims in every case.
         """
         if isinstance(error, ActorUnschedulableError):
-            self._placement_rejected = True
+            self._placement_failed = True
             logger.debug(
                 f"{self.name}: actor placement failed; refreshing the allocation.",
                 exc_info=error,
             )
             return
         if isinstance(error, RayActorError) and not error.actor_init_failed:
+            # The node's death is one cause, but the error doesn't say which:
+            # Python's ActorDiedError drops the NODE_DIED reason. Refreshing
+            # costs one skipped sizing step, so refresh on any cause.
+            # TODO(Justin): Refresh only on node death once ActorDiedError
+            # exposes the reason.
+            self._placement_failed = True
             logger.debug(
-                f"{self.name}: an actor was lost while starting; the sizer "
-                "replaces it.",
+                f"{self.name}: an actor was lost while starting; refreshing the "
+                "allocation before the sizer replaces it.",
                 exc_info=error,
             )
             return
