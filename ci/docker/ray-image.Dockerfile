@@ -5,7 +5,7 @@
 # Installs the Ray wheel into a base image (CPU or CUDA), includes
 # pip freeze output for reproducibility.
 #
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.11
 ARG PLATFORM=cpu
 ARG ARCH_SUFFIX=
 ARG IMAGE_TYPE=ray
@@ -18,7 +18,7 @@ FROM ${BASE_IMAGE}
 
 ARG IMAGE_TYPE=ray
 ARG PLATFORM=cpu
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.11
 ARG RAY_COMMIT=unknown-commit
 ARG RAY_VERSION=3.0.0.dev0
 

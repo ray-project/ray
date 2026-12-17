@@ -9,11 +9,11 @@ steps:
     wanda: docker/base-deps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -23,7 +23,6 @@ steps:
     wanda: docker/base-extra/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -42,7 +41,6 @@ steps:
     wanda: docker/base-deps/tpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -59,7 +57,6 @@ steps:
     wanda: docker/base-deps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -85,7 +82,6 @@ steps:
     wanda: docker/base-extra/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -149,7 +145,6 @@ steps:
     depends_on: raycpubase($)
     array:
       python:
-        - "3.10"
         - "3.11"
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -159,7 +154,6 @@ steps:
     wanda: docker/base-extra/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -176,7 +170,6 @@ steps:
     depends_on: raycudabase($)
     array:
       python:
-        - "3.10"
         - "3.11"
       cuda:
         - "12.1.1-cudnn8"
@@ -189,7 +182,6 @@ steps:
     wanda: docker/base-extra/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
       cuda:
         - "12.1.1-cudnn8"
@@ -209,7 +201,6 @@ steps:
     wanda: docker/base-slim/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -227,7 +218,6 @@ steps:
     wanda: docker/base-slim/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
