@@ -528,6 +528,21 @@ class BlockMetadataWithSchema(BlockMetadata):
         self.__dict__.update(state)
 
 
+def _validate_block_row_count(
+    block: Block, expected: Optional[int], source: str
+) -> None:
+    if expected is None:
+        return
+    actual = BlockAccessor.for_block(block).num_rows()
+    if actual != expected:
+        from ray.data.exceptions import InputBlockRowCountMismatch
+
+        raise InputBlockRowCountMismatch(
+            f"{source} contains {actual} rows, expected {expected} "
+            "from its original metadata."
+        )
+
+
 @DeveloperAPI
 class BlockAccessor:
     """Provides accessor methods for a specific block.

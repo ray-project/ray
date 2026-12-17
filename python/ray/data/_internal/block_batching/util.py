@@ -14,6 +14,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    Union,
 )
 
 import ray
@@ -30,8 +31,9 @@ from ray.data._internal.block_batching.interfaces import (
     FinalizedData,
     ResolvedBlock,
 )
+from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry
 from ray.data._internal.stats import DatasetStats, TimeSpan, _maybe_time
-from ray.data.block import Block, BlockAccessor, DataBatch
+from ray.data.block import Block, BlockAccessor, DataBatch, _validate_block_row_count
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
@@ -198,7 +200,7 @@ def _calculate_ref_hits(refs: List[ObjectRef[Any]]) -> Tuple[int, int, int]:
 
 
 def resolve_block_refs(
-    block_ref_iter: Iterator[ObjectRef[Block]],
+    block_ref_iter: Iterator[Union[ObjectRef[Block], BlockEntry]],
     stats: Optional[DatasetStats] = None,
 ) -> Iterator[ResolvedBlock]:
     """Resolve block references via ``ray.get()`` and attach per-block
@@ -210,7 +212,7 @@ def resolve_block_refs(
     normally (no overlap with other timers).
 
     Args:
-        block_ref_iter: An iterator over block object references.
+        block_ref_iter: Block references or entries with their original metadata.
         stats: An optional stats object to record block hits, misses, and
             cumulative ray.get() time.
 
@@ -224,7 +226,9 @@ def resolve_block_refs(
     while True:
         production_wait_start = time.perf_counter() if stats else 0.0
         try:
-            block_ref = next(block_ref_iter)
+            item = next(block_ref_iter)
+            entry = item if isinstance(item, BlockEntry) else None
+            block_ref = entry.ref if entry is not None else item
         except StopIteration:
             break
         production_wait_span = (
@@ -242,6 +246,8 @@ def resolve_block_refs(
         # TODO(amogkam): batch multiple references in one ray.get() call.
         with _maybe_time(stats.iter_get_s if stats else None) as data_transfer_span:
             block = ray.get(block_ref)
+        if entry is not None:
+            _validate_block_row_count(block, entry.metadata.num_rows, "Iterator block")
 
         if stats:
             assert production_wait_span is not None

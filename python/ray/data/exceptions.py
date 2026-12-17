@@ -42,6 +42,10 @@ class ExecutionTimeoutError(Exception):
     no longer schedule work."""
 
 
+class InputBlockRowCountMismatch(ValueError):
+    """The fetched input block does not match its advertised row count."""
+
+
 @DeveloperAPI
 class LineageReconstructionError(ObjectLostError):
     """Represents an error that occurred during lineage reconstruction triggered
