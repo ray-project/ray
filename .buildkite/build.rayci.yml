@@ -150,6 +150,18 @@ steps:
           exit 1
         fi
         pip check
+        # Keep requirements_compiled.txt aligned with the lock's index
+        # directives and free of a ray pin (matching CPU/CUDA images).
+        test -r /home/ray/python_depset.lock
+        test -r /home/ray/requirements_compiled.txt
+        test -s /home/ray/requirements_compiled.txt
+        diff -u \
+          <(awk '/^--(extra-index-url|find-links) /' /home/ray/python_depset.lock) \
+          <(awk '/^--(extra-index-url|find-links) /' /home/ray/requirements_compiled.txt)
+        if grep -qi '^ray==' /home/ray/requirements_compiled.txt; then
+          echo "Unexpected ray pin in /home/ray/requirements_compiled.txt" >&2
+          exit 1
+        fi
         # The Ray wheel is installed with --no-deps and pip check skips extras, so
         # check that the image satisfies every non-CUDA ray[all] extra.
         python - <<'PYEOF'
