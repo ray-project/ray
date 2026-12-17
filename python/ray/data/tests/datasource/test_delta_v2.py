@@ -519,10 +519,24 @@ def test_generated_id_resume_of_the_latest_version(checkpointed_table, tmp_path)
     assert written_rows() == 20
 
 
-def test_reads_with_pyarrow_scan_options_on_v2(partitioned_table):
+@pytest.mark.parametrize(
+    "options, match",
+    [
+        ({"batch_size": 2, "use_threads": False}, None),
+        ({"filter": object()}, r"filter\(expr=expr\)"),
+        ({"batch_size": 2, "fragment_scan_options": object()}, "fragment_scan_options"),
+    ],
+    ids=["ignored", "filter", "other"],
+)
+def test_reads_with_pyarrow_scan_options_on_v2(partitioned_table, options, match):
     """Options that only tuned V1's reading are ignored, not a reason to read
-    with V1."""
-    ds = _read(partitioned_table, batch_size=2)
+    with V1. Others would change what is read, so they're rejected, not
+    dropped."""
+    if match is not None:
+        with pytest.raises(ValueError, match=match):
+            _read(partitioned_table, **options)
+        return
+    ds = _read(partitioned_table, **options)
 
     assert _uses_v2(ds)
     assert len(ds.take_all()) == 8

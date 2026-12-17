@@ -21,6 +21,7 @@ from typing import (
     Dict,
     List,
     Literal,
+    Mapping,
     Optional,
     Tuple,
     Union,
@@ -65,7 +66,8 @@ from ray.data.datasource.file_based_datasource import (
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
-    from deltalake import DeltaTable
+    from deltalake import DeltaTable, Metadata
+    from deltalake.table import ProtocolVersions
     from pyarrow.fs import FileSystem
 
     from ray import ObjectRef
@@ -79,7 +81,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Reader features this reader handles. ``columnMapping`` only with the mapping
-# mode ``none``, which ``check_delta_table_is_readable`` checks.
+# mode ``none``, which ``check_column_mapping`` checks.
 _SUPPORTED_READER_FEATURES = frozenset({"timestampNtz", "columnMapping"})
 
 # PyArrow scan options that only tune how the V1 reader read; the V2 reader
@@ -98,23 +100,32 @@ _IGNORED_SCAN_OPTIONS = frozenset(
 _INT32_MAX = 2**31 - 1
 
 
-def column_mapping_error(mode: str) -> NotImplementedError:
-    """The error for a table that uses column mapping.
+def check_column_mapping(configuration: Optional[Mapping[str, str]]) -> None:
+    """Raise if a Delta table uses column mapping, for both readers.
+
+    The data files of a column-mapped table name their columns with physical
+    names (such as ``col-<uuid>``) that only the log maps to the table's
+    column names. This checks the table property, not the protocol: reader
+    version 2 and the ``columnMapping`` reader feature only allow column
+    mapping, and with the mode ``none`` the data files use the column names.
 
     Args:
-        mode: The table's ``delta.columnMapping.mode``.
+        configuration: The table's ``Metadata.configuration``.
 
-    Returns:
-        The error to raise.
+    Raises:
+        NotImplementedError: If ``delta.columnMapping.mode`` is set to a mode
+            other than ``none``.
     """
-    return NotImplementedError(
-        "This Delta table uses column mapping (`delta.columnMapping.mode` is "
-        f"{mode!r}), which `ray.data.read_delta` doesn't support yet. Its data "
-        "files store columns under physical names that only the Delta log maps "
-        "to the table's column names, so reading them would return nulls or "
-        "wrong columns. Follow https://github.com/ray-project/ray/issues/64854 "
-        "for support."
-    )
+    mode = (configuration or {}).get("delta.columnMapping.mode") or "none"
+    if mode.lower() != "none":
+        raise NotImplementedError(
+            "This Delta table uses column mapping (`delta.columnMapping.mode` "
+            f"is {mode!r}), which `ray.data.read_delta` doesn't support yet. Its "
+            "data files store columns under physical names that only the Delta "
+            "log maps to the table's column names, so reading them would return "
+            "nulls or wrong columns. Follow "
+            "https://github.com/ray-project/ray/issues/64854 for support."
+        )
 
 
 def deletion_vectors_error(cause: str) -> RuntimeError:
@@ -154,13 +165,21 @@ def deletion_vectors_error(cause: str) -> RuntimeError:
     )
 
 
-def check_delta_table_is_readable(table: "DeltaTable", *, include_paths: bool) -> None:
-    """Raise if :class:`DeltaDatasourceV2` can't read ``table``.
+def check_delta_table_is_readable(
+    protocol: "ProtocolVersions",
+    metadata: "Metadata",
+    schema: pa.Schema,
+    *,
+    include_paths: bool,
+) -> None:
+    """Raise if :class:`DeltaDatasourceV2` can't read a table.
 
     Column mapping and deletion vectors get the errors the V1 reader raised.
 
     Args:
-        table: The table, opened at the version to read.
+        protocol: The table's protocol, at the version to read.
+        metadata: The table's metadata, at that version.
+        schema: The table's schema, at that version.
         include_paths: The read's ``include_paths`` argument.
 
     Raises:
@@ -171,13 +190,7 @@ def check_delta_table_is_readable(table: "DeltaTable", *, include_paths: bool) -
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
     """
-    protocol = table.protocol()
-    metadata = table.metadata()
-    mode = (metadata.configuration or {}).get("delta.columnMapping.mode") or "none"
-    # Reader version 2 and the ``columnMapping`` feature only allow column
-    # mapping. With the mode ``none``, the data files use the column names.
-    if mode.lower() != "none":
-        raise column_mapping_error(mode)
+    check_column_mapping(metadata.configuration)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
         raise deletion_vectors_error(
@@ -195,7 +208,6 @@ def check_delta_table_is_readable(table: "DeltaTable", *, include_paths: bool) -
             f"{sorted(unsupported_features)}, which `ray.data.read_delta` "
             "doesn't support yet."
         )
-    schema = pa.schema(table.schema().to_arrow())
     unsupported_partitions = {
         name: str(schema.field(name).type)
         for name in metadata.partition_columns
@@ -281,12 +293,16 @@ class DeltaTableInfo:
         Raises:
             Exception: What ``check_delta_table_is_readable`` raises.
         """
-        check_delta_table_is_readable(table, include_paths=include_paths)
+        metadata = table.metadata()
+        schema = pa.schema(table.schema().to_arrow())
+        check_delta_table_is_readable(
+            table.protocol(), metadata, schema, include_paths=include_paths
+        )
         return cls(
             table_uri=table.table_uri,
             version=table.version(),
-            schema=pa.schema(table.schema().to_arrow()),
-            partition_columns=tuple(table.metadata().partition_columns),
+            schema=schema,
+            partition_columns=tuple(metadata.partition_columns),
         )
 
 

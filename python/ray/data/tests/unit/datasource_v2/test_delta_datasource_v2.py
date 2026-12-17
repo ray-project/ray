@@ -11,8 +11,6 @@ import ray.cloudpickle as cloudpickle
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
     DeltaTableInfo,
-    check_delta_scan_options,
-    check_delta_table_is_readable,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     DeltaFileIndexer,
@@ -236,10 +234,13 @@ def _stub_table(
     column_names: Sequence[str] = ("x",),
     schema: Optional[pa.Schema] = None,
 ) -> SimpleNamespace:
-    """A stand-in for ``DeltaTable`` with just what the eligibility check reads."""
+    """A stand-in for ``DeltaTable`` with just what ``DeltaTableInfo.from_table``
+    reads."""
     if schema is None:
         schema = pa.schema([(name, pa.int64()) for name in column_names])
     return SimpleNamespace(
+        table_uri="memory:///table",
+        version=lambda: 0,
         protocol=lambda: SimpleNamespace(
             min_reader_version=reader_version, reader_features=reader_features
         ),
@@ -262,28 +263,19 @@ def _stub_table(
         ),
         # Reader version 2 and ``columnMapping`` allow column mapping; with
         # the mode ``none`` the data files use the column names.
-        (_stub_table(reader_version=2), False, None, ""),
         (
-            _stub_table(reader_version=3, reader_features=["columnMapping"]),
+            _stub_table(
+                reader_version=2, configuration={"delta.columnMapping.mode": "none"}
+            ),
             False,
             None,
             "",
         ),
         (
-            _stub_table(
-                reader_version=2, configuration={"delta.columnMapping.mode": "name"}
-            ),
+            _stub_table(reader_version=3, reader_features=["columnMapping"]),
             False,
-            NotImplementedError,
-            "`delta.columnMapping.mode` is 'name'",
-        ),
-        (
-            _stub_table(
-                reader_version=3, reader_features=["timestampNtz", "deletionVectors"]
-            ),
-            False,
-            RuntimeError,
-            "delta.enableDeletionVectors",
+            None,
+            "",
         ),
         # Only the unsupported features are named.
         (
@@ -309,30 +301,13 @@ def _stub_table(
     ],
 )
 def test_check_delta_table_is_readable(table, include_paths, error, match):
+    """Column mapping and deletion vectors are tested in ``test_delta.py``,
+    which reads real tables with both readers."""
     if error is None:
-        check_delta_table_is_readable(table, include_paths=include_paths)
+        DeltaTableInfo.from_table(table, include_paths=include_paths)
     else:
         with pytest.raises(error, match=match):
-            check_delta_table_is_readable(table, include_paths=include_paths)
-
-
-@pytest.mark.parametrize(
-    "options, match",
-    [
-        ({}, None),
-        ({"batch_size": 2, "use_threads": False}, None),
-        ({"filter": object()}, r"filter\(expr=expr\)"),
-        ({"batch_size": 2, "fragment_scan_options": object()}, "fragment_scan_options"),
-    ],
-)
-def test_check_delta_scan_options(options, match):
-    """Options that only tuned V1's reading are ignored; others are rejected,
-    not dropped."""
-    if match is None:
-        check_delta_scan_options(options)
-    else:
-        with pytest.raises(ValueError, match=match):
-            check_delta_scan_options(options)
+            DeltaTableInfo.from_table(table, include_paths=include_paths)
 
 
 def test_delta_datasource_v2_supports_a_real_table(partitioned_table):

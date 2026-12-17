@@ -7078,8 +7078,8 @@ def read_delta(
 
     from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
         DeltaDatasourceV2,
+        check_column_mapping,
         check_delta_scan_options,
-        column_mapping_error,
         deletion_vectors_error,
         open_delta_table,
     )
@@ -7124,17 +7124,10 @@ def read_delta(
         )
 
     dt = DeltaTable(path, version=version, storage_options=storage_options)
-    # The data files of a column-mapped table name their columns with physical
-    # names (such as ``col-<uuid>``) that only the log maps to the table's
-    # column names. ``to_pyarrow_dataset`` doesn't apply that mapping, and some
-    # deltalake versions (1.6.4 to 1.6.6) don't reject the table either, so the
-    # columns read back as nulls. Check the table property rather than the
-    # protocol: reader 2 / writer 5 tables declare no reader features.
-    column_mapping_mode = (dt.metadata().configuration or {}).get(
-        "delta.columnMapping.mode"
-    ) or "none"
-    if column_mapping_mode.lower() != "none":
-        raise column_mapping_error(column_mapping_mode)
+    # ``to_pyarrow_dataset`` doesn't apply column mapping, and some deltalake
+    # versions (1.6.4 to 1.6.6) don't reject the table either, so the columns
+    # would read back as nulls.
+    check_column_mapping(dt.metadata().configuration)
     partition_filter_kwargs = (
         _delta_partition_filter_kwargs(dt, partition_filters)
         if partition_filters is not None
