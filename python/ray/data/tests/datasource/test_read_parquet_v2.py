@@ -1291,7 +1291,8 @@ def test_count_matches_rows(
 
 
 def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypatch):
-    """Runs the footers settle, nulls included, are not read; only the rest are."""
+    """Runs the footers settle, nulls and folder columns included, are not read;
+    only the rest are."""
     # f000..f003 hold ids 0..399, 100 per file in row groups of 50. The same
     # files sit in folders too: half=0 holds f000 and f001, half=1 the rest.
     flat = tmp_path / "flat"
@@ -1312,7 +1313,7 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
     class RecordingScanner(ParquetScanner):
         def create_reader(self) -> ParquetFileReader:
             reader = super().create_reader()
-            # Trace the manifest a scan is about to open. Stubbed runs never
+            # Trace the manifest a scan is about to open. Answered runs never
             # reach ``_get_fragments_to_read``, so a recorded path was read.
             original_fragments = reader._get_fragments_to_read
 
@@ -1358,8 +1359,9 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
         {"path": str(flat / "f002.parquet"), "unit_ids": [0]}
     ]
 
-    # A normal read does not stub, so each file stays one manifest row and the
-    # reader scans its row groups together instead of reopening the file.
+    # A normal read answers nothing from footers, so each file stays one
+    # manifest row and the reader scans its row groups together instead of
+    # reopening the file.
     trace_path.unlink()
     normal = ray.data.read_parquet(str(flat)).filter(expr=col("id") >= 225)
     assert len(normal.take_all()) == 175
@@ -1406,6 +1408,52 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
     assert [row for record in records for row in record] == [
         {"path": str(nulls / "f.parquet"), "unit_ids": [1]}
     ]
+
+    # Grouping by a folder column needs only row counts from files whose folders
+    # supply it. root.parquet stores ``year`` itself, so it is read.
+    folders = tmp_path / "folders"
+    (folders / "year=2024").mkdir(parents=True)
+    pq.write_table(
+        pa.table({"id": range(100)}),
+        str(folders / "year=2024" / "f.parquet"),
+        row_group_size=50,
+    )
+    pq.write_table(
+        pa.table({"id": range(100), "year": ["2022"] * 100}),
+        str(folders / "root.parquet"),
+        row_group_size=50,
+    )
+    root, in_folder = str(folders / "root.parquet"), str(
+        folders / "year=2024/f.parquet"
+    )
+
+    def counts_and_reads(ds):
+        trace_path.unlink(missing_ok=True)
+        counts = sorted(
+            (row["year"], row["count()"])
+            for row in ds.groupby("year").count().take_all()
+        )
+        lines = trace_path.read_text().splitlines()
+        reads = sorted(
+            (row["path"], tuple(row["unit_ids"]))
+            for line in lines
+            for row in json.loads(line)
+        )
+        return counts, reads
+
+    filtered = ray.data.read_parquet(str(folders)).filter(expr=col("id") >= 25)
+    assert counts_and_reads(filtered) == (
+        [("2022", 75), ("2024", 75)],
+        [(root, (0, 1)), (in_folder, (0,))],
+    )
+    assert counts_and_reads(ray.data.read_parquet(str(folders))) == (
+        [("2022", 100), ("2024", 100)],
+        [(root, (0, 1))],
+    )
+    restore_ctx.execution_options.preserve_order = True
+    ordered = ray.data.read_parquet(str(folders)).filter(expr=col("id") >= 25)
+    years = [row["year"] for row in ordered.select_columns(["year"]).take_all()]
+    assert years == ["2022"] * 75 + ["2024"] * 75
 
 
 @pytest.mark.parametrize(
@@ -1540,11 +1588,22 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, datasource
     expected = ray.data.read_parquet(str(clean)).materialize().aggregate(*aggs)
     assert ds.aggregate(*aggs) == expected
 
+    # Under a filter only the fully matched row groups, the two broken ones,
+    # come from statistics. The last is partly matched, so it is read.
+    in_range = col("d") >= datetime.date(2024, 1, 2)
+    expected = (
+        ray.data.read_parquet(str(clean))
+        .materialize()
+        .filter(expr=in_range)
+        .aggregate(Min("i"), Max("i"))
+    )
+    assert ds.filter(expr=in_range).aggregate(Min("i"), Max("i")) == expected
+
 
 @pytest.mark.parametrize(
     "tables",
     [
-        # An int32 stand-in, not cast to float64, would give int64 results.
+        # An int32 footer row, not cast to float64, would give int64 results.
         pytest.param(
             {"int32.parquet": pa.table({"x": pa.array([-7, 5], pa.int32())})},
             id="other_type",
@@ -1590,10 +1649,7 @@ def test_min_max_pushdown_matches_a_full_read(tmp_path, datasource_v2, tables):
             id="other_aggregate",
         ),
         pytest.param(lambda ds: ds.groupby("s").min("x"), id="group_by"),
-        pytest.param(
-            lambda ds: ds.filter(expr=col("x") > 1).groupby(None).min("x"),
-            id="filter",
-        ),
+        pytest.param(lambda ds: ds.limit(1).groupby(None).min("x"), id="limit"),
         pytest.param(lambda ds: ds.groupby(None).max("s"), id="string"),
     ],
 )

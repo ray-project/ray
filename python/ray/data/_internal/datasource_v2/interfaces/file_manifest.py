@@ -51,11 +51,15 @@ class FileChunk:
     # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
     peak_decoded_memory_bytes: Optional[int] = None
     # Rows the reader returns for this run instead of reading it, known from
-    # metadata. Only a filtered count sets it; ``None`` means the run is read.
+    # metadata. Set only when folders supply every projected column (a count
+    # projects none); ``None`` means the run is read.
     matched_rows: Optional[int] = None
+    # Per-unit ``fully_matched`` in ``unit_ids`` order, only when the packer
+    # merges runs that differ in it; otherwise ``fully_matched`` covers each unit.
+    unit_fully_matched: Tuple[bool, ...] = ()
 
     def __post_init__(self):
-        for name in ("unit_sizes", "unit_rows"):
+        for name in ("unit_sizes", "unit_rows", "unit_fully_matched"):
             breakdown = getattr(self, name)
             assert not breakdown or len(breakdown) == len(self.unit_ids), (
                 f"{name} has {len(breakdown)} entries for {len(self.unit_ids)} "
@@ -66,6 +70,12 @@ class FileChunk:
     def needs_read(self) -> bool:
         """Whether the reader must read this run (``matched_rows`` is unset)."""
         return self.matched_rows is None
+
+    @property
+    def fully_matched_unit_ids(self) -> Tuple[int, ...]:
+        """The units every row of which survives the pushed predicate."""
+        flags = self.unit_fully_matched or (self.fully_matched,) * len(self.unit_ids)
+        return tuple(unit for unit, flag in zip(self.unit_ids, flags) if flag)
 
     def to_metadata(self) -> ChunkMetadata:
         return asdict(self)
@@ -90,6 +100,9 @@ class FileChunk:
                 None
                 if metadata["matched_rows"] is None
                 else int(metadata["matched_rows"])
+            ),
+            unit_fully_matched=tuple(
+                bool(flag) for flag in metadata["unit_fully_matched"]
             ),
         )
 
