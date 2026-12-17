@@ -30,8 +30,8 @@ from typing import (
     Tuple,
 )
 
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.execution_flags import (
-    ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
     SIZER_CADENCE_S,
     SIZER_WARMUP_TIMEOUT_S,
 )
@@ -382,13 +382,17 @@ class OperatorSizer:
         may still gain actors while any are pending, or while the sizer is in
         warmup. Tasks count as slow while no task has finished yet. Runs
         after ``_apply``, so actors requested this tick count as pending.
+
+        Does nothing while ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S`` is unset:
+        every pool keeps its configured limit.
         """
+        threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+        if threshold_s is None:
+            return
         for op in self._profiles.actor_pool_ops:
             pool = op.actor_pool
             duration_s = op.metrics.average_total_task_completion_time_s
-            tasks_are_slow = (
-                duration_s is None or duration_s >= ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
-            )
+            tasks_are_slow = duration_s is None or duration_s >= threshold_s
             may_gain_actors = (
                 pool.num_pending_actors() > 0 or self.phase is SizerPhase.WARMUP
             )

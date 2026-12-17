@@ -17,10 +17,8 @@ from ray.data._internal.actor_autoscaler import (
     ActorPoolScalingRequest,
     AutoscalingActorPool,
 )
-from ray.data._internal.execution.execution_flags import (
-    ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
-    SIZER_CADENCE_S,
-)
+from ray.data._internal.execution import execution_flags
+from ray.data._internal.execution.execution_flags import SIZER_CADENCE_S
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.interfaces.physical_operator import (
@@ -926,29 +924,35 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
     )
 
 
+_SLOW_TASK_THRESHOLD_S = 10.0
+
+
 @pytest.mark.parametrize(
     "phase, pending, duration_s, expected_cap",
     [
         # Warmup, nothing pending: the pool may still grow.
         (SizerPhase.WARMUP, 0, None, 1),
-        (SizerPhase.WARMUP, 0, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 1),
+        (SizerPhase.WARMUP, 0, _SLOW_TASK_THRESHOLD_S, 1),
         # Steady with a pending actor.
         (SizerPhase.STEADY, 1, None, 1),
-        (SizerPhase.STEADY, 1, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 1),
+        (SizerPhase.STEADY, 1, _SLOW_TASK_THRESHOLD_S, 1),
         # Fast tasks keep the extra slot even while the pool may grow.
-        (SizerPhase.WARMUP, 1, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S / 10, 2),
+        (SizerPhase.WARMUP, 1, _SLOW_TASK_THRESHOLD_S / 10, 2),
         # Steady with nothing pending: the pool is done growing.
         (SizerPhase.STEADY, 0, None, 2),
-        (SizerPhase.STEADY, 0, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 2),
+        (SizerPhase.STEADY, 0, _SLOW_TASK_THRESHOLD_S, 2),
     ],
 )
 def test_tick_caps_tasks_in_flight_while_slow_and_pool_may_grow(
-    phase, pending, duration_s, expected_cap
+    monkeypatch, phase, pending, duration_s, expected_cap
 ):
     """Each tick caps a pool at max_actor_concurrency tasks per actor while
     its tasks are slow (or not yet measured) and it may still gain actors
     (warmup, or pending actors), and lifts the cap to the configured limit
     otherwise."""
+    monkeypatch.setattr(
+        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
+    )
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1, pending=pending)
     op = _FakeOp("op", pool)
     op.metrics.average_total_task_completion_time_s = duration_s
@@ -958,6 +962,21 @@ def test_tick_caps_tasks_in_flight_while_slow_and_pool_may_grow(
     sizer._limit_tasks_in_flight()
 
     assert pool.tasks_in_flight_cap == expected_cap
+
+
+def test_tick_leaves_tasks_in_flight_alone_without_threshold(monkeypatch):
+    """With no slow-task threshold set, the sizer never caps a pool, even one
+    whose tasks are unmeasured while it may still gain actors."""
+    monkeypatch.setattr(execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", None)
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1, pending=1)
+    op = _FakeOp("op", pool)
+    op.metrics.average_total_task_completion_time_s = None
+    sizer, _ = _bootstrapped(op)
+    sizer.phase = SizerPhase.WARMUP
+
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_cap is None
 
 
 @pytest.mark.parametrize(
