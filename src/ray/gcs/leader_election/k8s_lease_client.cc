@@ -371,7 +371,7 @@ void K8sLeaseClient::Release(const std::string &holder_id) {
     nlohmann::json update_req = response;
     update_req.erase("__api_server_date__");
     update_req["spec"]["holderIdentity"] = "";
-    update_req["spec"]["renewTime"] = "1970-01-01T00:00:00Z";
+    update_req["spec"]["renewTime"] = "1970-01-01T00:00:00.000000Z";
 
     if (!metadata.resource_version.empty()) {
       update_req["metadata"]["resourceVersion"] = metadata.resource_version;

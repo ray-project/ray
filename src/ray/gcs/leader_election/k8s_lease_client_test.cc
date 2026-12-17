@@ -362,6 +362,16 @@ TEST_F(K8sLeaseClientTest, ReleaseSuccess) {
     // passed correctly
     EXPECT_EQ(body["spec"]["holderIdentity"].get<std::string>(), "");
     EXPECT_EQ(body["metadata"]["resourceVersion"].get<std::string>(), "12345");
+    // renewTime is a MicroTime: the API server rejects a value without the six
+    // fractional digits, and the release would then not go through.
+    const std::string renew_time = body["spec"]["renewTime"].get<std::string>();
+    EXPECT_EQ(renew_time, "1970-01-01T00:00:00.000000Z");
+    // It reads back as the Unix epoch, so a candidate sees the lease as expired.
+    absl::Time parsed;
+    std::string parse_err;
+    EXPECT_TRUE(absl::ParseTime(absl::RFC3339_full, renew_time, &parsed, &parse_err))
+        << parse_err;
+    EXPECT_EQ(parsed, absl::UnixEpoch());
     return Status::OK();
   };
 
