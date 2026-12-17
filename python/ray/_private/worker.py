@@ -1766,33 +1766,14 @@ def init(
         unknown = ", ".join(kwargs)
         raise RuntimeError(f"Unknown keyword argument(s): {unknown}")
 
-    # Try to increase the file descriptor limit, which is too low by
-    # default for Ray: https://github.com/ray-project/ray/issues/11239
-    try:
-        import resource
-
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft < hard:
-            # https://github.com/ray-project/ray/issues/12059
-            soft = max(soft, min(hard, 65536))
-            logger.debug(
-                f"Automatically increasing RLIMIT_NOFILE to max value of {hard}"
-            )
-            try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-            except ValueError:
-                logger.debug("Failed to raise limit.")
-        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft < 4096:
-            logger.warning(
-                "File descriptor limit {} is too low for production "
-                "servers and may result in connection errors. "
-                "At least 8192 is recommended. --- "
-                "Fix with 'ulimit -n 8192'".format(soft)
-            )
-    except ImportError:
-        logger.debug("Could not import resource module (on Windows)")
-        pass
+    soft = ray._private.utils.raise_nofile_soft_limit()
+    if soft is not None and soft < 4096:
+        logger.warning(
+            "File descriptor limit {} is too low for production "
+            "servers and may result in connection errors. "
+            "At least 8192 is recommended. --- "
+            "Fix with 'ulimit -n 8192'".format(soft)
+        )
 
     if job_config is None:
         job_config = ray.job_config.JobConfig()
