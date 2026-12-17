@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import click
 
 from ray._private.ray_constants import DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES
+from ray.autoscaler._private.auth_token import AUTH_TOKEN_REMOTE_PATH
 from ray.autoscaler._private.cli_logger import cf, cli_logger
 from ray.autoscaler._private.constants import (
     AUTOSCALER_NODE_SSH_INTERVAL_S,
@@ -103,6 +104,34 @@ def _with_environment_variables(cmd: str, environment_variables: Dict[str, objec
         as_strings.append(s)
     all_vars = "".join(as_strings)
     return all_vars + cmd
+
+
+_OUTPUT_START_MARKER = "__RAY_COMMAND_OUTPUT_START__"
+_OUTPUT_END_MARKER = "__RAY_COMMAND_OUTPUT_END__"
+
+
+def _with_output_markers(cmd: str) -> str:
+    """Bracket the command's stdout with markers.
+
+    Login shells run profile scripts that may print a MOTD, quota warnings or
+    similar banners before (and after) the command runs. Callers that parse the
+    captured output, e.g. ``docker inspect`` JSON, break on that extra text.
+    The markers let :func:`_strip_output_markers` recover just the command's
+    own output while preserving its exit code.
+    """
+    return (
+        f"echo {_OUTPUT_START_MARKER}; ({cmd}); __ray_status=$?; "
+        f"echo; echo {_OUTPUT_END_MARKER}; exit $__ray_status"
+    )
+
+
+def _strip_output_markers(output: bytes) -> bytes:
+    """Return the part of ``output`` between the markers, if both are present."""
+    start = output.find(_OUTPUT_START_MARKER.encode())
+    end = output.rfind(_OUTPUT_END_MARKER.encode())
+    if start == -1 or end == -1 or end < start:
+        return output
+    return output[start + len(_OUTPUT_START_MARKER) : end].strip(b"\r\n")
 
 
 def _with_interactive(cmd):
@@ -197,6 +226,7 @@ class SSHCommandRunner(CommandRunnerInterface):
         self.ssh_control_path = ssh_control_path
         self.ssh_ip = None
         self.ssh_proxy_command = auth_config.get("ssh_proxy_command", None)
+        self.ssh_proxy_use_node_id = auth_config.get("ssh_proxy_use_node_id", False)
         self.ssh_options = SSHOptions(
             self.ssh_private_key,
             self.ssh_control_path,
@@ -208,6 +238,23 @@ class SSHCommandRunner(CommandRunnerInterface):
             return self.provider.internal_ip(self.node_id)
         else:
             return self.provider.external_ip(self.node_id)
+
+    def _ensure_ssh_control_path(self):
+        if self.ssh_control_path is not None:
+            try:
+                os.makedirs(self.ssh_control_path, mode=0o700, exist_ok=True)
+            except OSError as e:
+                cli_logger.warning("{}", str(e))  # todo: msg
+
+    def _get_ssh_target(self):
+        self._ensure_ssh_control_path()
+
+        if self.ssh_proxy_use_node_id:
+            return self.node_id
+
+        self._set_ssh_ip_if_required()
+        assert self.ssh_ip is not None
+        return self.ssh_ip
 
     def _wait_for_ip(self, deadline):
         # if we have IP do not print waiting info
@@ -246,15 +293,6 @@ class SSHCommandRunner(CommandRunnerInterface):
             assert ip is not None, "Unable to find IP of node"
 
         self.ssh_ip = ip
-
-        # This should run before any SSH commands and therefore ensure that
-        #   the ControlPath directory exists, allowing SSH to maintain
-        #   persistent sessions later on.
-        if self.ssh_control_path is not None:
-            try:
-                os.makedirs(self.ssh_control_path, mode=0o700, exist_ok=True)
-            except OSError as e:
-                cli_logger.warning("{}", str(e))  # todo: msg
 
     def _run_helper(
         self,
@@ -295,7 +333,9 @@ class SSHCommandRunner(CommandRunnerInterface):
                     use_login_shells=is_using_login_shells(),
                 )
             else:
-                return self.process_runner.check_output(final_cmd)
+                return _strip_output_markers(
+                    self.process_runner.check_output(final_cmd)
+                )
         except subprocess.CalledProcessError as e:
             joined_cmd = " ".join(final_cmd)
             if not is_using_login_shells():
@@ -351,7 +391,7 @@ class SSHCommandRunner(CommandRunnerInterface):
             ssh_options, SSHOptions
         ), "ssh_options must be of type SSHOptions, got {}".format(type(ssh_options))
 
-        self._set_ssh_ip_if_required()
+        ssh_target = self._get_ssh_target()
 
         if is_using_login_shells():
             ssh = ["ssh", "-tt"]
@@ -373,11 +413,13 @@ class SSHCommandRunner(CommandRunnerInterface):
         final_cmd = (
             ssh
             + ssh_options.to_ssh_options_list(timeout=timeout)
-            + ["{}@{}".format(self.ssh_user, self.ssh_ip)]
+            + ["{}@{}".format(self.ssh_user, ssh_target)]
         )
         if cmd:
             if environment_variables:
                 cmd = _with_environment_variables(cmd, environment_variables)
+            if with_output:
+                cmd = _with_output_markers(cmd)
             if is_using_login_shells():
                 final_cmd += _with_interactive(cmd)
             else:
@@ -417,7 +459,7 @@ class SSHCommandRunner(CommandRunnerInterface):
         return [arg for args_list in exclude_args + filter_args for arg in args_list]
 
     def run_rsync_up(self, source, target, options=None):
-        self._set_ssh_ip_if_required()
+        ssh_target = self._get_ssh_target()
         options = options or {}
 
         # on windows use scp -r instead of rsync
@@ -425,7 +467,7 @@ class SSHCommandRunner(CommandRunnerInterface):
             # Use scp as fallback for Windows
             command = ["scp", "-r"]
             command += self.ssh_options.to_ssh_options_list(timeout=120)
-            command += [source, "{}@{}:{}".format(self.ssh_user, self.ssh_ip, target)]
+            command += [source, "{}@{}:{}".format(self.ssh_user, ssh_target, target)]
         else:
             command = ["rsync"]
             command += [
@@ -436,20 +478,21 @@ class SSHCommandRunner(CommandRunnerInterface):
             ]
             command += ["-avz"]
             command += self._create_rsync_filter_args(options=options)
-            command += [source, "{}@{}:{}".format(self.ssh_user, self.ssh_ip, target)]
+            command += [source, "{}@{}:{}".format(self.ssh_user, ssh_target, target)]
 
         cli_logger.verbose("Running `{}`", cf.bold(" ".join(command)))
         self._run_helper(command, silent=is_rsync_silent())
 
     def run_rsync_down(self, source, target, options=None):
-        self._set_ssh_ip_if_required()
+        ssh_target = self._get_ssh_target()
+        options = options or {}
 
         # on Windows use scp -r instead of rsync
         if sys.platform == "win32":
             # Use scp as fallback for Windows
             command = ["scp", "-r"]
             command += self.ssh_options.to_ssh_options_list(timeout=120)
-            command += ["{}@{}:{}".format(self.ssh_user, self.ssh_ip, source), target]
+            command += ["{}@{}:{}".format(self.ssh_user, ssh_target, source), target]
         else:
             command = ["rsync"]
             command += [
@@ -460,20 +503,20 @@ class SSHCommandRunner(CommandRunnerInterface):
             ]
             command += ["-avz"]
             command += self._create_rsync_filter_args(options=options)
-            command += ["{}@{}:{}".format(self.ssh_user, self.ssh_ip, source), target]
+            command += ["{}@{}:{}".format(self.ssh_user, ssh_target, source), target]
 
         cli_logger.verbose("Running `{}`", cf.bold(" ".join(command)))
         self._run_helper(command, silent=is_rsync_silent())
 
     def remote_shell_command_str(self):
+        ssh_target = self._get_ssh_target()
+
         if self.ssh_private_key:
             return "ssh -o IdentitiesOnly=yes -i {} {}@{}\n".format(
-                self.ssh_private_key, self.ssh_user, self.ssh_ip
+                self.ssh_private_key, self.ssh_user, ssh_target
             )
         else:
-            return "ssh -o IdentitiesOnly=yes {}@{}\n".format(
-                self.ssh_user, self.ssh_ip
-            )
+            return "ssh -o IdentitiesOnly=yes {}@{}\n".format(self.ssh_user, ssh_target)
 
 
 class DockerCommandRunner(CommandRunnerInterface):
@@ -562,22 +605,9 @@ class DockerCommandRunner(CommandRunnerInterface):
                 # Without it, docker copies the source *into* the target
                 host_destination += "/."
 
-            # This path may not exist inside the container. This ensures
-            # that the path is created!
-            prefix = with_docker_exec(
-                [
-                    "mkdir -p {}".format(
-                        os.path.dirname(self._docker_expand_user(target))
-                    )
-                ],
-                container_name=self.container_name,
-                with_interactive=is_using_login_shells(),
-                docker_cmd=self.docker_cmd,
-            )[0]
-
             self.ssh_command_runner.run(
                 "{} && rsync -e '{} exec -i' -avz {} {}:{}".format(
-                    prefix,
+                    self._create_parent_in_container_cmd(target),
                     self.docker_cmd,
                     host_destination,
                     self.container_name,
@@ -585,6 +615,16 @@ class DockerCommandRunner(CommandRunnerInterface):
                 ),
                 silent=is_rsync_silent(),
             )
+
+    def _create_parent_in_container_cmd(self, target: str) -> str:
+        """Return a host command that creates the parent directory of
+        `target` in the container, since rsync doesn't create it."""
+        return with_docker_exec(
+            ["mkdir -p {}".format(os.path.dirname(self._docker_expand_user(target)))],
+            container_name=self.container_name,
+            with_interactive=is_using_login_shells(),
+            docker_cmd=self.docker_cmd,
+        )[0]
 
     def run_rsync_down(self, source, target, options=None):
         options = options or {}
@@ -752,7 +792,11 @@ class DockerCommandRunner(CommandRunnerInterface):
     def run_init(
         self, *, as_head: bool, file_mounts: Dict[str, str], sync_run_yet: bool
     ):
-        BOOTSTRAP_MOUNTS = ["~/ray_bootstrap_config.yaml", "~/ray_bootstrap_key.pem"]
+        BOOTSTRAP_MOUNTS = [
+            "~/ray_bootstrap_config.yaml",
+            "~/ray_bootstrap_key.pem",
+            AUTH_TOKEN_REMOTE_PATH,
+        ]
 
         specific_image = self.docker_config.get(
             f"{'head' if as_head else 'worker'}_image", self.docker_config.get("image")
@@ -843,7 +887,7 @@ class DockerCommandRunner(CommandRunnerInterface):
             self.run(start_command, run_env="host")
             docker_run_executed = True
 
-        # Explicitly copy in ray bootstrap files.
+        # Explicitly copy in ray bootstrap files and the auth token.
         for mount in BOOTSTRAP_MOUNTS:
             if mount in file_mounts:
                 if not sync_run_yet:
@@ -852,7 +896,8 @@ class DockerCommandRunner(CommandRunnerInterface):
                     # is called before the first `file_sync` happens
                     self.run_rsync_up(file_mounts[mount], mount)
                 self.ssh_command_runner.run(
-                    "rsync -e '{cmd} exec -i' -avz {src} {container}:{dst}".format(
+                    "{mkdir} && rsync -e '{cmd} exec -i' -avz {src} {container}:{dst}".format(
+                        mkdir=self._create_parent_in_container_cmd(mount),
                         cmd=self.docker_cmd,
                         src=os.path.join(
                             self._get_docker_host_mount_location(

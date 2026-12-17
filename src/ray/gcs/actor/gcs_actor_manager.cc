@@ -135,6 +135,43 @@ const ray::rpc::ActorDeathCause GenActorRefDeletedCause(
   return death_cause;
 }
 
+const ray::rpc::ActorDeathCause GenPlacementGroupRemovedCause(
+    const ray::rpc::ActorTableData *actor_data) {
+  ray::rpc::ActorDeathCause death_cause;
+  const auto placement_group_id =
+      ray::PlacementGroupID::FromBinary(actor_data->placement_group_id());
+  const auto actor_state = actor_data->state();
+  if (actor_state == ray::rpc::ActorTableData::DEPENDENCIES_UNREADY ||
+      actor_state == ray::rpc::ActorTableData::PENDING_CREATION) {
+    death_cause.mutable_actor_unschedulable_context()->set_error_message(
+        absl::StrCat("Could not create the actor because its associated placement "
+                     "group was removed. Placement group id: ",
+                     placement_group_id.Hex()));
+  } else {
+    auto actor_died_error_ctx = death_cause.mutable_actor_died_error_context();
+    actor_died_error_ctx->set_reason(
+        ray::rpc::ActorDiedErrorContext::PLACEMENT_GROUP_REMOVED);
+    AddActorInfo(actor_data, actor_died_error_ctx);
+    actor_died_error_ctx->set_error_message(
+        absl::StrCat("The actor is dead because its placement group was removed. "
+                     "Placement group id: ",
+                     placement_group_id.Hex()));
+  }
+  return death_cause;
+}
+
+const ray::rpc::ActorDeathCause GenActorNotLoadableAtInitCause(
+    const ray::rpc::ActorTableData *actor_data) {
+  ray::rpc::ActorDeathCause death_cause;
+  auto actor_died_error_ctx = death_cause.mutable_actor_died_error_context();
+  actor_died_error_ctx->set_reason(ray::rpc::ActorDiedErrorContext::UNSPECIFIED);
+  AddActorInfo(actor_data, actor_died_error_ctx);
+  actor_died_error_ctx->set_error_message(
+      "The actor is dead because GCS could not load it during initialization (for "
+      "example, its owner is dead) and is removing its task spec.");
+  return death_cause;
+}
+
 // Returns true if an actor should be loaded to registered_actors_.
 // `false` Cases:
 // 0. state is DEAD, and is not restartable
@@ -155,7 +192,16 @@ bool OnInitializeActorShouldLoad(const ray::gcs::GcsInitData &gcs_init_data,
     return false;
   }
 
-  const auto &actor_task_spec = ray::map_find_or_die(actor_task_specs, actor_id);
+  // A loadable actor must have a task spec to be reconstructed. A prior
+  // `Initialize` can de-select an actor (for example, its owner is dead) and
+  // BatchDelete its task spec; if that row was left non-DEAD, it reappears here
+  // as a non-DEAD actor with no spec. Return false so `Initialize` isolates it
+  // instead of aborting the whole GCS with a fatal lookup.
+  const auto actor_task_spec_it = actor_task_specs.find(actor_id);
+  if (actor_task_spec_it == actor_task_specs.end()) {
+    return false;
+  }
+  const auto &actor_task_spec = actor_task_spec_it->second;
   ray::ActorID root_detached_actor_id =
       ray::TaskSpecification(actor_task_spec).RootDetachedActorId();
   if (root_detached_actor_id.IsNil()) {
@@ -230,6 +276,7 @@ GcsActorManager::GcsActorManager(
     RuntimeEnvManager &runtime_env_manager,
     GCSFunctionManager &function_manager,
     std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed,
+    std::function<bool(const PlacementGroupID &)> is_placement_group_registered,
     rpc::RayletClientPool &raylet_client_pool,
     rpc::CoreWorkerClientPool &worker_client_pool,
     observability::RayEventRecorderInterface &ray_event_recorder,
@@ -249,6 +296,7 @@ GcsActorManager::GcsActorManager(
       session_name_(session_name),
       destroy_owned_placement_group_if_needed_(
           std::move(destroy_owned_placement_group_if_needed)),
+      is_placement_group_registered_(std::move(is_placement_group_registered)),
       runtime_env_manager_(runtime_env_manager),
       function_manager_(function_manager),
       usage_stats_client_(nullptr),
@@ -257,17 +305,17 @@ GcsActorManager::GcsActorManager(
       gcs_actor_by_state_gauge_(gcs_actor_by_state_gauge),
       clock_(clock) {
   RAY_CHECK(destroy_owned_placement_group_if_needed_);
+  RAY_CHECK(is_placement_group_registered_);
   actor_state_counter_ = std::make_shared<
       CounterMap<std::pair<rpc::ActorTableData::ActorState, std::string>>>();
+  // On change, only retract keys that dropped to zero (emit their final 0). Live
+  // keys are re-asserted every tick by the ForEachEntry loop in RecordMetrics, so
+  // emitting them here too would double-record. Keeps each key recorded once/tick.
   actor_state_counter_->SetOnChangeCallback(
-      [this](const std::pair<rpc::ActorTableData::ActorState, std::string> key) mutable {
-        int64_t num_actors = actor_state_counter_->Get(key);
-        actor_by_state_gauge_.Record(
-            num_actors,
-            {{"State", rpc::ActorTableData::ActorState_Name(key.first)},
-             {"Name", key.second},
-             {"Source", "gcs"},
-             {"JobId", ""}});
+      [this](const std::pair<rpc::ActorTableData::ActorState, std::string> &key) mutable {
+        if (actor_state_counter_->Get(key) == 0) {
+          RecordActorState(key, /*value=*/0);
+        }
       });
 }
 
@@ -724,6 +772,7 @@ Status GcsActorManager::RegisterActor(const ray::rpc::RegisterActorRequest &requ
 
   actor_to_register_callbacks_[actor_id].push_back(std::move(register_callback));
   registered_actors_.emplace(actor->GetActorID(), actor);
+  AddActorToPlacementGroupIndex(*actor);
   function_manager_.AddJobReference(actor_id.JobId());
 
   const auto &owner_address = actor->GetOwnerAddress();
@@ -841,6 +890,13 @@ Status GcsActorManager::CreateActor(const ray::rpc::CreateActorRequest &request,
   if (iter->second->GetState() != rpc::ActorTableData::DEPENDENCIES_UNREADY) {
     RAY_LOG(INFO).WithField(actor_id.JobId()).WithField(actor_id)
         << "Actor is already in the process of creation. Skip it directly";
+    return Status::OK();
+  }
+
+  // The actor may have been registered after its placement group was removed.
+  const auto &registered_actor_data = iter->second->GetActorTableData();
+  if (RequiresRemovedPlacementGroup(registered_actor_data)) {
+    DestroyActor(actor_id, GenPlacementGroupRemovedCause(&registered_actor_data));
     return Status::OK();
   }
 
@@ -1096,9 +1152,12 @@ void GcsActorManager::DestroyActor(const ActorID &actor_id,
              mutable_actor_table_data->death_cause()
                      .actor_died_error_context()
                      .reason() == rpc::ActorDiedErrorContext::OUT_OF_SCOPE &&
-             death_cause.actor_died_error_context().reason() ==
-                 rpc::ActorDiedErrorContext::REF_DELETED) {
-    // Update death cause from restartable OUT_OF_SCOPE to non-restartable REF_DELETED
+             (death_cause.actor_died_error_context().reason() ==
+                  rpc::ActorDiedErrorContext::REF_DELETED ||
+              death_cause.actor_died_error_context().reason() ==
+                  rpc::ActorDiedErrorContext::PLACEMENT_GROUP_REMOVED)) {
+    // Update death cause from restartable OUT_OF_SCOPE to non-restartable REF_DELETED or
+    // PLACEMENT_GROUP_REMOVED
     mutable_actor_table_data->mutable_death_cause()->CopyFrom(death_cause);
   }
   mutable_actor_table_data->set_timestamp(time);
@@ -1110,6 +1169,7 @@ void GcsActorManager::DestroyActor(const ActorID &actor_id,
     // shared_ptr in registered_actors_. The heavy GcsActor (with task_spec_
     // and lease_spec_) is freed at this point since it has no other owner.
     registered_actors_.erase(it);
+    RemoveActorFromPlacementGroupIndex(*actor);
     function_manager_.RemoveJobReference(actor_id.JobId());
     RemoveActorNameFromRegistry(actor);
     // Clean up the client to the actor's owner, if necessary.
@@ -1533,6 +1593,33 @@ void GcsActorManager::RestartActor(
 
     actor->UpdateState(rpc::ActorTableData::RESTARTING);
     actor->GetMutableTaskSpec()->set_attempt_number(new_num_restarts);
+    // Retain the departing (worker_id, node_id) so dashboard log lookups
+    // can surface logs from prior incarnations even after the actor is
+    // rescheduled onto a different node (log files stay on the node where
+    // they were written). Bounded by
+    // `maximum_actor_previous_incarnations` (FIFO eviction); a value of 0
+    // disables history tracking.
+    //
+    // This append is idempotent across repeated restart attempts for the
+    // same incarnation: `worker_id` is read from the actor's address, and
+    // the address is cleared just below. A duplicate or retried restart
+    // for an actor that has not yet been rescheduled therefore sees a nil
+    // `worker_id` and skips the append, so a lost/retried death
+    // notification cannot record the same incarnation twice. Keep the nil
+    // check and the address reset in this order.
+    if (!worker_id.IsNil()) {
+      const uint32_t limit = RayConfig::instance().maximum_actor_previous_incarnations();
+      if (limit > 0) {
+        auto *previous_incarnations =
+            mutable_actor_table_data->mutable_previous_incarnations();
+        auto *entry = previous_incarnations->Add();
+        entry->set_worker_id(worker_id.Binary());
+        entry->set_node_id(node_id.Binary());
+        while (static_cast<uint32_t>(previous_incarnations->size()) > limit) {
+          previous_incarnations->erase(previous_incarnations->begin());
+        }
+      }
+    }
     // Make sure to reset the address before flushing to GCS. Otherwise,
     // GCS will mistakenly consider this lease request succeeds when restarting.
     actor->UpdateAddress(rpc::Address());
@@ -1597,6 +1684,58 @@ void GcsActorManager::RestartActor(
   }
 }
 
+bool GcsActorManager::RequiresRemovedPlacementGroup(
+    const rpc::ActorTableData &actor_data) const {
+  const auto placement_group_id =
+      PlacementGroupID::FromBinary(actor_data.placement_group_id());
+  return !placement_group_id.IsNil() &&
+         !is_placement_group_registered_(placement_group_id);
+}
+
+void GcsActorManager::AddActorToPlacementGroupIndex(const GcsActor &actor) {
+  const auto placement_group_id =
+      PlacementGroupID::FromBinary(actor.GetActorTableData().placement_group_id());
+  if (!placement_group_id.IsNil()) {
+    placement_group_to_actors_[placement_group_id].insert(actor.GetActorID());
+  }
+}
+
+void GcsActorManager::RemoveActorFromPlacementGroupIndex(const GcsActor &actor) {
+  const auto placement_group_id =
+      PlacementGroupID::FromBinary(actor.GetActorTableData().placement_group_id());
+  auto it = placement_group_to_actors_.find(placement_group_id);
+  if (it == placement_group_to_actors_.end()) {
+    return;
+  }
+  it->second.erase(actor.GetActorID());
+  if (it->second.empty()) {
+    placement_group_to_actors_.erase(it);
+  }
+}
+
+void GcsActorManager::OnPlacementGroupRemoved(
+    const PlacementGroupID &placement_group_id) {
+  auto pg_it = placement_group_to_actors_.find(placement_group_id);
+  if (pg_it == placement_group_to_actors_.end()) {
+    return;
+  }
+  // DestroyActor erases from placement_group_to_actors_, so do not destroy while
+  // iterating it.
+  std::vector<std::shared_ptr<GcsActor>> actors_to_destroy;
+  for (const auto &actor_id : pg_it->second) {
+    const auto &actor = map_find_or_die(registered_actors_, actor_id);
+    if (actor->GetState() != rpc::ActorTableData::DEAD ||
+        IsActorRestartable(actor->GetActorTableData())) {
+      actors_to_destroy.push_back(actor);
+    }
+  }
+  for (const auto &actor : actors_to_destroy) {
+    DestroyActor(actor->GetActorID(),
+                 GenPlacementGroupRemovedCause(&actor->GetActorTableData()),
+                 /*force_kill=*/false);
+  }
+}
+
 void GcsActorManager::OnActorSchedulingFailed(
     std::shared_ptr<GcsActor> actor,
     rpc::RequestWorkerLeaseReply::SchedulingFailureType failure_type,
@@ -1617,11 +1756,7 @@ void GcsActorManager::OnActorSchedulingFailed(
   ray::rpc::ActorDeathCause death_cause;
   switch (failure_type) {
   case rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_PLACEMENT_GROUP_REMOVED:
-    error_msg = absl::StrCat(
-        "Could not create the actor because its associated placement group was "
-        "removed.\n",
-        scheduling_failure_message);
-    death_cause.mutable_actor_unschedulable_context()->set_error_message(error_msg);
+    death_cause = GenPlacementGroupRemovedCause(&actor->GetActorTableData());
     break;
   case rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_RUNTIME_ENV_SETUP_FAILED:
     error_msg = absl::StrCat(
@@ -1739,7 +1874,10 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
     //   - Actors whose state != DEAD.
     //   - Non-deatched actors whose owner (job or root_detached_actor) is alive.
     //   - Detached actors which lives even when their original owner is dead.
-    if (OnInitializeActorShouldLoad(gcs_init_data, actor_id)) {
+    //   - Actors whose placement group, if they require one, is not removed.
+    const bool placement_group_removed = RequiresRemovedPlacementGroup(actor_table_data);
+    if (!placement_group_removed &&
+        OnInitializeActorShouldLoad(gcs_init_data, actor_id)) {
       const auto &actor_task_spec = map_find_or_die(actor_task_specs, actor_id);
       auto actor = std::make_shared<GcsActor>(actor_table_data,
                                               actor_task_spec,
@@ -1747,6 +1885,7 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
                                               ray_event_recorder_,
                                               session_name_);
       registered_actors_.emplace(actor_id, actor);
+      AddActorToPlacementGroupIndex(*actor);
       function_manager_.AddJobReference(actor->GetActorID().JobId());
       if (!actor->GetName().empty()) {
         named_actors_[actor->GetRayNamespace()][actor->GetName()] = actor->GetActorID();
@@ -1793,13 +1932,56 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
         node_to_workers[actor->GetNodeID()].emplace_back(actor->GetWorkerID());
       }
     } else {
-      dead_actors.push_back(actor_id);
-      // Populate the observability cache from persisted actors. Bump the state counter.
-      destroyed_actor_observability_data_.emplace(actor_id, actor_table_data);
+      // This actor should not be loaded (for example, its owning job or root
+      // detached actor is dead). If it is not already permanently dead, mark it
+      // DEAD and persist that row, then delete its task spec inside the Put
+      // completion callback. Ordering the spec delete after the DEAD row is
+      // durable means a crash in between can only leave a DEAD row (survivable),
+      // never a non-DEAD row without a task spec, which is the state that aborts
+      // GCS in map_find_or_die on the next restart. Publishing the death also
+      // unblocks any client still waiting on it (its owner may still be alive
+      // after a GCS failover). Actors that are already permanently dead keep the
+      // existing behavior: their (expected absent) spec is cleaned up by the
+      // batch delete below.
+      rpc::ActorTableData observability_data = actor_table_data;
+      const bool actor_is_dead_and_not_restartable =
+          actor_table_data.state() == ray::rpc::ActorTableData::DEAD &&
+          !IsActorRestartable(actor_table_data);
+      if (!actor_is_dead_and_not_restartable) {
+        RAY_LOG(WARNING).WithField(actor_id)
+            << "Actor is not loadable during GCS initialization (for example, its "
+               "owner is dead); marking it dead and removing its task spec so the "
+               "actor table stays consistent.";
+        observability_data.set_state(rpc::ActorTableData::DEAD);
+        const auto time = clock_.NowUnixMillis();
+        observability_data.set_end_time(time);
+        observability_data.set_timestamp(time);
+        observability_data.mutable_death_cause()->CopyFrom(
+            placement_group_removed ? GenPlacementGroupRemovedCause(&actor_table_data)
+                                    : GenActorNotLoadableAtInitCause(&actor_table_data));
+        gcs_table_storage_->ActorTable().Put(
+            actor_id,
+            observability_data,
+            {[this, id = actor_id, observability_data](Status status) {
+               gcs_publisher_->PublishActor(
+                   id, GenActorDataOnlyWithStates(observability_data));
+               // Delete the task spec only after the DEAD row is persisted, so a
+               // crash in between cannot resurrect the missing-spec landmine.
+               gcs_table_storage_->ActorTaskSpecTable().Delete(
+                   id, {[](auto) {}, io_context_});
+             },
+             io_context_});
+      } else {
+        // Already permanently dead; its spec is expected absent. Clean up any
+        // residual spec with the other permanently-dead actors below.
+        dead_actors.push_back(actor_id);
+      }
+      // Populate the observability cache and bump the state counter.
+      destroyed_actor_observability_data_.emplace(actor_id, observability_data);
       actor_state_counter_->Increment(
-          {actor_table_data.state(), actor_table_data.class_name()});
+          {observability_data.state(), observability_data.class_name()});
       sorted_destroyed_actor_observability_list_.emplace_back(
-          actor_id, static_cast<int64_t>(actor_table_data.timestamp()));
+          actor_id, static_cast<int64_t>(observability_data.timestamp()));
     }
   }
   if (!dead_actors.empty()) {
@@ -1906,8 +2088,12 @@ void GcsActorManager::NotifyRayletToKillActor(const std::shared_ptr<GcsActor> &a
       [node_id = actor->GetNodeID(), actor_id = actor->GetActorID()](
           const ray::Status &status, rpc::KillLocalActorReply &&reply) {
         if (!status.ok()) {
-          RAY_LOG(INFO).WithField(actor_id).WithField(node_id)
-              << "Node with actor is already dead, return status: " << status.ToString();
+          RAY_LOG(INFO).WithField(actor_id).WithField(node_id) << absl::StrFormat(
+              "Failed to kill actor due to return status: %s. "
+              "Was the actor's node already dead? "
+              "Was the actor already killed? "
+              "Was the actor successfully created?",
+              status.ToString());
         } else {
           RAY_LOG(INFO).WithField(actor_id) << "Killed actor successfully.";
         }
@@ -2098,7 +2284,26 @@ void GcsActorManager::RecordMetrics() const {
     usage_stats_client_->RecordExtraUsageCounter(usage::TagKey::ACTOR_NUM_CREATED,
                                                  lifetime_num_created_actors_);
   }
+  // Re-assert every live actor state each tick, not just transitions: the metrics
+  // backend clears gauge observations after each export (#56405), so these gauge
+  // values would otherwise drop out between transitions. FlushOnChangeCallbacks
+  // still emits the final 0 for keys that just dropped to zero (erased from the
+  // counter, so ForEachEntry won't visit them).
   actor_state_counter_->FlushOnChangeCallbacks();
+  actor_state_counter_->ForEachEntry(
+      [this](const std::pair<rpc::ActorTableData::ActorState, std::string> &key,
+             int64_t value) { RecordActorState(key, value); });
+}
+
+void GcsActorManager::RecordActorState(
+    const std::pair<rpc::ActorTableData::ActorState, std::string> &key,
+    int64_t value) const {
+  actor_by_state_gauge_.Record(
+      value,
+      {{"State", rpc::ActorTableData::ActorState_Name(key.first)},
+       {"Name", key.second},
+       {"Source", "gcs"},
+       {"JobId", ""}});
 }
 
 }  // namespace gcs

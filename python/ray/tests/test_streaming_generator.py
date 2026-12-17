@@ -97,6 +97,37 @@ def test_streaming_object_ref_generator_basic_unit(mocked_worker):
                 generator._next_sync(timeout_s=0)
 
 
+def test_streaming_object_ref_generator_async_timeout_cleans_up_waiter(
+    mocked_worker,
+):
+    """A timed-out async poll must not leave an unresolved waiter task behind."""
+
+    async def run_test():
+        core_worker = mocked_worker.core_worker
+        generator_ref = ray.ObjectRef.from_random()
+        unresolved = asyncio.Event()
+
+        class UnresolvedRef:
+            def __await__(self):
+                return unresolved.wait().__await__()
+
+        core_worker.peek_object_ref_stream.return_value = (UnresolvedRef(), False)
+        generator = ObjectRefGenerator(generator_ref, mocked_worker)
+        baseline_tasks = asyncio.all_tasks()
+
+        for _ in range(3):
+            assert (await generator._next_async(timeout_s=0)).is_nil()
+
+        leaked_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in baseline_tasks and not task.done()
+        ]
+        assert leaked_tasks == []
+
+    asyncio.run(run_test())
+
+
 def test_streaming_object_ref_generator_consume_bulk_unit(mocked_worker):
     c = mocked_worker.core_worker
     generator_ref = ray.ObjectRef.from_random()
@@ -705,6 +736,223 @@ def test_streaming_generator_exception(shutdown_only):
 
     with pytest.raises(StopIteration):
         ray.get(next(g))
+
+
+# payload_size=0 keeps the error under the normal inline threshold; the large
+# payload pushes the serialized completion error above 100KB. Streaming-generator
+# completion errors are force-inlined at allocate time so the owner can copy them
+# onto eagerly peeked EOF refs without a plasma pin the owner would never free.
+@pytest.mark.parametrize("payload_size", [0, 200 * 1024])
+def test_streaming_generator_eager_peek_propagates_failed_dependency(
+    shutdown_only, payload_size
+):
+    ray.init()
+
+    @ray.remote
+    def fail():
+        raise ValueError("upstream failed" + "x" * payload_size)
+
+    @ray.remote(num_returns="streaming")
+    def downstream(value):
+        yield value
+
+    @ray.remote
+    def get_nested_ref(refs):
+        try:
+            ray.get(refs[0])
+        except ray.exceptions.RayTaskError as error:
+            return type(error.cause).__name__
+        return "NO_ERROR"
+
+    generator = downstream.remote(fail.remote())
+    [peeked_ref] = generator._get_next_ref_n(1)
+
+    # Dependency resolution fails before the generator executor can report its
+    # usual streamed exception item. The eagerly peeked ref must preserve the
+    # task's serialized RayTaskError instead of becoming a clean EOF ref.
+    with pytest.raises(ray.exceptions.RayTaskError) as peeked_error:
+        ray.get(peeked_ref)
+    assert isinstance(peeked_error.value.cause, ValueError)
+    assert ray.get(get_nested_ref.remote([peeked_ref])) == "ValueError"
+
+    with pytest.raises(ray.exceptions.RayTaskError) as completed_error:
+        ray.get(generator.completed())
+    assert isinstance(completed_error.value.cause, ValueError)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="sys.exit() actor death flaky on Windows"
+)
+def test_streaming_generator_eager_peek_propagates_failed_actor_dependency(
+    shutdown_only,
+):
+    # Actor variant of the failed-dependency test: the by-reference dependency
+    # resolves to an ActorDiedError (the upstream actor exits before returning)
+    # rather than an application ValueError. The downstream generator still fails
+    # before reporting a streamed exception item, so its eagerly peeked ref must
+    # preserve the serialized error whose cause is the ActorDiedError.
+    ray.init()
+
+    @ray.remote(max_restarts=0)
+    class Upstream:
+        def run(self):
+            sys.exit(0)
+
+    @ray.remote(num_returns="streaming")
+    def downstream(value):
+        yield value
+
+    @ray.remote
+    def get_nested_ref(refs):
+        try:
+            ray.get(refs[0])
+        except ray.exceptions.RayTaskError as error:
+            return type(error.cause).__name__
+        return "NO_ERROR"
+
+    upstream = Upstream.remote()
+    generator = downstream.remote(upstream.run.remote())
+    [peeked_ref] = generator._get_next_ref_n(1)
+
+    with pytest.raises(ray.exceptions.RayTaskError) as peeked_error:
+        ray.get(peeked_ref)
+    assert isinstance(peeked_error.value.cause, ray.exceptions.ActorDiedError)
+    assert ray.get(get_nested_ref.remote([peeked_ref])) == "ActorDiedError"
+
+    with pytest.raises(ray.exceptions.RayTaskError) as completed_error:
+        ray.get(generator.completed())
+    assert isinstance(completed_error.value.cause, ray.exceptions.ActorDiedError)
+
+
+# Small direct-call threshold so generator yields land in plasma and are lost
+# with the node that produced them, forcing a lineage replay.
+REPLAY_RECONSTRUCTION_CONFIG = {
+    "health_check_failure_threshold": 10,
+    "health_check_period_ms": 100,
+    "health_check_timeout_ms": 100,
+    "health_check_initial_delay_ms": 0,
+    "max_direct_call_object_size": 100,
+    "task_retry_delay_ms": 100,
+    "object_timeout_milliseconds": 200,
+    "fetch_warn_timeout_milliseconds": 1000,
+}
+
+
+def test_replay_reporting_no_stream_item_preserves_error(ray_start_cluster):
+    """A replay that reports no stream item must still surface its own error.
+
+    ``GeneratorExit`` is a ``BaseException``, so the generator executor never gets
+    to report it as a stream item and the replay finishes with zero stream returns
+    against the three pinned by the first attempt. Without the serialized
+    completion error that reads as a non-deterministic generator, and every ref
+    raises ``StreamingGeneratorReplayInconsistentError`` instead.
+    """
+    from ray.exceptions import RayTaskError
+
+    cluster = ray_start_cluster
+    cluster.add_node(
+        num_cpus=0,
+        resources={"head": 1},
+        _system_config=REPLAY_RECONSTRUCTION_CONFIG,
+        enable_object_reconstruction=True,
+    )
+    ray.init(address=cluster.address)
+    worker = cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    @ray.remote(num_cpus=0, resources={"head": 0.01})
+    class AttemptCounter:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def next(self) -> int:
+            self.n += 1
+            return self.n
+
+    AttemptCounter.options(name="counter", lifetime="detached").remote()
+
+    @ray.remote(num_returns="streaming", resources={"worker": 1}, max_retries=-1)
+    def gen():
+        if ray.get(ray.get_actor("counter").next.remote()) > 1:
+            # Not an Exception, so execute_streaming_generator_sync cannot report
+            # it: the replay produces no stream item at all.
+            raise GeneratorExit("intentional replay failure")
+        for i in range(3):
+            yield np.zeros(20_000, dtype=np.uint8) + i
+
+    gen_ref = gen.remote()
+    refs = list(gen_ref)
+    assert len(refs) == 3
+
+    # Drop the generator handle and kill the producing node so the objects are
+    # lost; the next ray.get has to replay the task on a fresh worker.
+    del gen_ref
+    cluster.remove_node(worker, allow_graceful=False)
+    cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    # Every pinned ref must terminate with the original error rather than with
+    # StreamingGeneratorReplayInconsistentError.
+    for ref in refs:
+        with pytest.raises(RayTaskError, match="intentional replay failure") as exc:
+            ray.get(ref, timeout=30)
+        assert isinstance(exc.value.cause, GeneratorExit), exc.value
+
+
+def test_streaming_generator_eager_peek_cancellation_propagates_to_remote_worker(
+    shutdown_only,
+):
+    ray.init(num_cpus=2)
+
+    @ray.remote(num_returns="streaming")
+    def blocked_generator():
+        time.sleep(30)
+        yield 1
+
+    @ray.remote
+    def get_nested_ref(refs):
+        try:
+            ray.get(refs[0])
+        except ray.exceptions.TaskCancelledError:
+            return True
+        return False
+
+    generator = blocked_generator.remote()
+    [eager_ref] = generator._get_next_ref_n(1)
+    ray.cancel(generator, force=True)
+
+    with pytest.raises(ray.exceptions.TaskCancelledError):
+        ray.get(eager_ref)
+    assert ray.get(get_nested_ref.remote([eager_ref]))
+
+
+def test_streaming_generator_eager_peek_actor_death_propagates_to_remote_worker(
+    shutdown_only,
+):
+    ray.init(num_cpus=2)
+
+    @ray.remote
+    class Actor:
+        def blocked_generator(self):
+            time.sleep(30)
+            yield 1
+
+    @ray.remote
+    def get_nested_ref(refs):
+        try:
+            ray.get(refs[0])
+        except ray.exceptions.ActorDiedError:
+            return True
+        return False
+
+    actor = Actor.remote()
+    generator = actor.blocked_generator.remote()
+    [eager_ref] = generator._get_next_ref_n(1)
+    ray.kill(actor)
+
+    with pytest.raises(ray.exceptions.ActorDiedError):
+        ray.get(eager_ref)
+    assert ray.get(get_nested_ref.remote([eager_ref]))
 
 
 def test_next_sync_timeout_when_generator_ref_unavailable(

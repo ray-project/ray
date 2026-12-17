@@ -10,10 +10,11 @@ import starlette
 from starlette.middleware import Middleware
 
 import ray
+import ray.serve._private.controller
 from ray import serve
 from ray._common.test_utils import wait_for_condition
 from ray.exceptions import RayActorError
-from ray.serve._private.test_utils import get_application_url
+from ray.serve._private.test_utils import get_application_url, skip_if_haproxy
 from ray.serve._private.utils import call_function_from_import_path
 from ray.serve.config import HTTPOptions, gRPCOptions
 from ray.serve.context import _get_global_client
@@ -21,6 +22,7 @@ from ray.serve.schema import (
     LoggingConfig,
     ProxyStatus,
     ServeInstanceDetails,
+    TracingConfig,
 )
 
 
@@ -186,6 +188,7 @@ def test_callback_fail(ray_instance):
         node_ip_address="127.0.0.1",
         node_id="123",
         logging_config=LoggingConfig(),
+        tracing_config=TracingConfig(),
         long_poll_client="fake_client",
     )
     with pytest.raises(RayActorError, match="this is from raise_error_callback"):
@@ -221,6 +224,7 @@ def test_http_proxy_return_aribitary_objects(ray_instance):
         node_ip_address="127.0.0.1",
         node_id="123",
         logging_config=LoggingConfig(),
+        tracing_config=TracingConfig(),
         long_poll_client="fake_client",
     )
     with pytest.raises(
@@ -237,6 +241,11 @@ def test_http_proxy_return_aribitary_objects(ray_instance):
         },
     ],
     indirect=True,
+)
+@skip_if_haproxy(
+    "under direct ingress the http_proxy_callback middleware runs on the replica "
+    "HTTP server, not a native proxy, so a failing callback restarts the replica "
+    "and this test's assertion that the proxy keeps restarting no longer applies"
 )
 def test_http_proxy_callback_failures(ray_instance, capsys):
     """Test http proxy keeps restarting when callback function fails"""

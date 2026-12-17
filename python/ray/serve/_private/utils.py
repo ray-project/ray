@@ -13,16 +13,28 @@ import zlib
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional, Set, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypeGuard,
+    TypeVar,
+    Union,
+    cast,
+)
 
-import requests
+import requests  # type: ignore[import-untyped]
 
 import ray
 import ray.util.serialization_addons
 from ray import cloudpickle
 from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray._common.utils import get_random_alphanumeric_string, import_attr
-from ray._raylet import MessagePackSerializer
+from ray._raylet import MessagePackSerializer  # type: ignore[attr-defined]
 from ray.actor import ActorHandle
 from ray.serve._private.common import DeploymentID, RequestMetadata, ServeComponentType
 from ray.serve._private.constants import (
@@ -37,16 +49,88 @@ from ray.util.serialization import StandaloneSerializationContext
 try:
     import pandas as pd
 except ImportError:
-    pd = None
+    pd = cast(Any, None)
 
 try:
     import numpy as np
 except ImportError:
-    np = None
+    np = cast(Any, None)
 
 FILE_NAME_REGEX = r"[^\x20-\x7E]|[<>:\"/\\|?*]"
 
 MESSAGE_PACK_OFFSET = 9
+
+# Attribute set on functions/methods decorated with `@serve.multiplexed`. The
+# `__serve_multiplex_wrapper` is only created lazily on the first call, so this
+# marker is used to detect multiplexing statically (e.g. at replica startup)
+# without invoking user code.
+MULTIPLEXED_FUNCTION_MARKER_ATTR = "_serve_multiplexed_function"
+
+
+def _callable_uses_multiplexing(callable_obj: Any) -> bool:
+    """Whether `callable_obj` is or defines an `@serve.multiplexed` function.
+
+    Accepts a standalone function, a class, or a class instance, so it can be used
+    both at build time (where the deployment's `func_or_class` is available) and at
+    runtime (where an initialized instance is available).
+
+    For an instance it also inspects instance attributes, so multiplexing that is
+    wired up dynamically at init time (e.g. ``self._load_model =
+    serve.multiplexed(...)(fn)``) is detected. This case can only be caught at
+    runtime, since it is not visible on the class statically.
+    """
+    # Static: a plain `getattr` on a `DeploymentHandle` runs `__getattr__`, which
+    # eagerly initializes its Router. `is True` guards against truthy impostors.
+    def _has_marker(obj: Any) -> bool:
+        try:
+            return (
+                inspect.getattr_static(obj, MULTIPLEXED_FUNCTION_MARKER_ATTR, False)
+                is True
+            )
+        except Exception:
+            return False
+
+    # Standalone function deployment decorated with `@serve.multiplexed`.
+    if _has_marker(callable_obj):
+        return True
+
+    # A class (or instance of one) with a method decorated with `@serve.multiplexed`.
+    klass = callable_obj if isinstance(callable_obj, type) else type(callable_obj)
+    for base in klass.__mro__:
+        for attr in base.__dict__.values():
+            if _has_marker(attr):
+                return True
+
+    # An instance that stored a multiplexed wrapper as an instance attribute.
+    if not isinstance(callable_obj, type):
+        # `getattr` falls back to `__getattr__` on a `__slots__` class;
+        # `getattr_static` returns the descriptor rather than the instance mapping.
+        try:
+            instance_vars = object.__getattribute__(callable_obj, "__dict__")
+        except AttributeError:
+            instance_vars = {}
+        for attr in instance_vars.values():
+            if _has_marker(attr):
+                return True
+
+    return False
+
+
+# Set by `serve._router_application`.
+ROUTER_APPLICATION_MARKER_ATTR = "_serve_router_application"
+
+
+def _is_router_application_class(obj: Any) -> bool:
+    """Whether `obj` is a class marked with `@serve._router_application`."""
+    if not isinstance(obj, type):
+        return False
+    # Walks the MRO, so the marker survives `@serve.ingress`'s wrapper subclass.
+    try:
+        return (
+            inspect.getattr_static(obj, ROUTER_APPLICATION_MARKER_ATTR, False) is True
+        )
+    except Exception:
+        return False
 
 
 def asyncio_grpc_exception_handler(loop, context):
@@ -243,11 +327,72 @@ def copy_class_metadata(wrapper_cls, target_cls) -> None:
     wrapper_cls.__wrapped__ = target_cls
 
 
+def _register_thread_lock_serializer(serialization_context):
+    """Make threading locks cloudpickle-serializable.
+
+    FastAPI >= 0.137 embeds a threading.Lock in the ASGI app object, which cloudpickle
+    cannot serialize ("cannot pickle '_thread.lock' object"). serve.ingress(app) pickles
+    the app to freeze it (and again to ship it to replicas), so both fail. A lock carries
+    no transferable state and the app is frozen/shipped before it serves any request, so
+    reconstruct a fresh, unlocked lock on deserialization.
+    """
+    import threading
+
+    for lock_factory in (threading.Lock, threading.RLock):
+        serialization_context._register_cloudpickle_serializer(
+            type(lock_factory()),
+            custom_serializer=lambda lock: None,
+            custom_deserializer=lambda _serialized, factory=lock_factory: factory(),
+        )
+
+
+def _register_pydantic_mock_serializer(serialization_context):
+    """Restore pydantic's MockValSer (an unbuilt model's placeholder) from its slots.
+
+    Its __getattr__ reads a slot that is still unset mid-unpickle, so unpickling recursed.
+    """
+    try:
+        from pydantic import BaseModel
+        from pydantic._internal._mock_val_ser import MockValSer
+    except ImportError:
+        return
+
+    # Nested so cloudpickle ships it by value and loading never imports ray.serve.
+    def restore(mock, state):
+        for name, value in state.items():
+            object.__setattr__(mock, name, value)
+        # cloudpickle restores a by-value model onto a built, field-less skeleton and
+        # omits its `__pydantic_complete__ = False` (BaseModel's object); undo both.
+        for cell in getattr(state["_attempt_rebuild"], "__closure__", None) or ():
+            owner = cell.cell_contents
+            if isinstance(owner, type) and issubclass(owner, BaseModel):
+                owner.__pydantic_complete__ = False
+                if "__pydantic_core_schema__" in owner.__dict__:
+                    del owner.__pydantic_core_schema__
+
+    serialization_context._register_cloudpickle_reducer(
+        MockValSer,
+        lambda mock: (
+            object.__new__,
+            (MockValSer,),
+            {name: getattr(mock, name) for name in MockValSer.__slots__},
+            None,
+            None,
+            restore,
+        ),
+    )
+
+
+# Serve pickles user code in many places, some before Ray starts, so register on import.
+_register_pydantic_mock_serializer(StandaloneSerializationContext())
+
+
 def ensure_serialization_context():
     """Ensure the serialization addons on registered, even when Ray has not
     been started."""
     ctx = StandaloneSerializationContext()
     ray.util.serialization_addons.apply(ctx)
+    _register_thread_lock_serializer(ctx)
 
 
 def msgpack_serialize(obj):
@@ -280,8 +425,7 @@ def merge_dict(dict1, dict2):
 
 
 def parse_import_path(import_path: str):
-    """
-    Takes in an import_path of form:
+    """Takes in an import_path of form:
 
     [subdirectory 1].[subdir 2]...[subdir n].[file name].[attribute name]
 
@@ -476,10 +620,17 @@ def extract_self_if_method_call(args: List[Any], func: Callable) -> Optional[obj
         The ``self`` object if it's a method call, else ``None``.
     """
     if len(args) > 0:
-        method = getattr(args[0], func.__name__, False)
+        method = getattr(args[0], func.__name__, None)
         if method:
-            wrapped = getattr(method, "__wrapped__", False)
-            if wrapped and wrapped == func:
+            # Follow the full ``__wrapped__`` chain set by ``functools.wraps``.
+            # The chain can be longer than one hop when ``@serve.batch`` is
+            # combined with other wrapping decorators, e.g.
+            # ``@other_decorator @serve.batch(...)``. See #47449.
+            # Stop at non-callables: ``DeploymentHandle`` fabricates ``__wrapped__``.
+            unwrapped = inspect.unwrap(
+                method, stop=lambda f: f is func or not callable(f)
+            )
+            if unwrapped is func:
                 return args[0]
 
     return None
@@ -548,31 +699,28 @@ def calculate_remaining_timeout(
 
 
 def get_all_live_placement_group_names() -> List[str]:
-    """Fetch and parse the Ray placement group table for live placement group names.
+    """Return the names of all live placement groups."""
+    return list(get_live_placement_group_names_by_id().values())
 
-    Placement groups are filtered based on their `scheduling_state`; any placement
-    group not in the "REMOVED" state is considered live.
-    """
-    placement_group_table = ray.util.placement_group_table()
 
-    live_pg_names = []
-    for entry in placement_group_table.values():
+def get_live_placement_group_names_by_id() -> Dict[str, str]:
+    """Map hex IDs to names for named placement groups that are still live."""
+    live_pg_names = {}
+    for pg_id, entry in ray.util.placement_group_table().items():
         pg_name = entry.get("name", "")
         if (
             pg_name
             and entry.get("stats", {}).get("scheduling_state", "UNKNOWN") != "REMOVED"
         ):
-            live_pg_names.append(pg_name)
+            live_pg_names[pg_id] = pg_name
 
     return live_pg_names
 
 
-def get_active_placement_group_ids() -> Set[str]:
-    """
-    Retrieve the set of placement group IDs referenced by alive Serve actors.
+def get_serve_actor_placement_groups() -> Tuple[Set[str], Dict[str, str]]:
+    """Return occupied PG IDs and the PG ID of each named, alive Serve actor.
 
-    Returns:
-        The set of placement group IDs referenced by alive Serve actors.
+    An unnamed actor can still occupy a placement group.
     """
     # TODO (jeffreywang): Move the imports to the top of the file.
     # https://github.com/ray-project/ray/issues/61330
@@ -589,11 +737,14 @@ def get_active_placement_group_ids() -> Set[str]:
         raise_on_missing_output=False,
     )
 
-    return {
-        actor.placement_group_id
-        for actor in actors
-        if actor.placement_group_id is not None
-    }
+    occupied_pg_ids = set()
+    pg_ids_by_actor_name = {}
+    for actor in actors:
+        if actor.placement_group_id is not None:
+            occupied_pg_ids.add(actor.placement_group_id)
+            if actor.name:
+                pg_ids_by_actor_name[actor.name] = actor.placement_group_id
+    return occupied_pg_ids, pg_ids_by_actor_name
 
 
 def get_current_actor_id() -> str:
@@ -629,6 +780,14 @@ def is_running_in_asyncio_loop() -> bool:
         return False
 
 
+def is_capacity_limited(target_capacity: Optional[float]) -> TypeGuard[float]:
+    """Whether `target_capacity` limits the number of replicas.
+
+    Unset and 100% mean no limit.
+    """
+    return target_capacity is not None and target_capacity < 100
+
+
 def get_capacity_adjusted_num_replicas(
     num_replicas: int, target_capacity: Optional[float]
 ) -> int:
@@ -640,7 +799,7 @@ def get_capacity_adjusted_num_replicas(
     Rather than using the default `round` behavior in Python, which rounds half to
     even, uses the `decimal` module to round half up (standard rounding behavior).
     """
-    if target_capacity is None or target_capacity == 100:
+    if not is_capacity_limited(target_capacity):
         return num_replicas
 
     if target_capacity == 0 or num_replicas == 0:
@@ -726,9 +885,12 @@ async def resolve_deployment_response(obj: Any, request_metadata: RequestMetadat
         raise GENERATOR_COMPOSITION_NOT_SUPPORTED_ERROR
     elif isinstance(obj, DeploymentResponse):
         if request_metadata._by_reference and obj.by_reference:
-            # If sending requests by reference, launch async task to
-            # convert DeploymentResponse to an object ref
-            return asyncio.create_task(obj._to_object_ref())
+
+            # Peek, then wait for presence only. Downstream fetches the value.
+            async def to_ready_ref():
+                return await (await obj._to_object_ref())._ready()
+
+            return asyncio.create_task(to_ready_ref())
         else:
             # Otherwise, resolve DeploymentResponse directly to result
             return asyncio.create_task(await_deployment_response(obj))

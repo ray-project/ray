@@ -51,7 +51,8 @@ Status PutSerializedObject(JNIEnv *env,
         data_size,
         nested_ids,
         out_object_id,
-        &data);
+        &data,
+        /*intended_put=*/true);
   } else {
     status = CoreWorkerProcess::GetCoreWorker().CreateExisting(
         native_ray_object->GetMetadata(),
@@ -73,8 +74,9 @@ Status PutSerializedObject(JNIEnv *env,
       memcpy(data->Data(), native_ray_object->GetData()->Data(), data->Size());
     }
     if (object_id.IsNil()) {
-      RAY_CHECK_OK(
-          CoreWorkerProcess::GetCoreWorker().SealOwned(*out_object_id, pin_object));
+      RAY_CHECK_OK(CoreWorkerProcess::GetCoreWorker().SealOwned(*out_object_id,
+                                                                pin_object,
+                                                                /*intended_put=*/true));
     } else {
       RAY_CHECK_OK(CoreWorkerProcess::GetCoreWorker().SealExisting(
           *out_object_id,
@@ -156,18 +158,6 @@ Java_io_ray_runtime_object_NativeObjectStore_nativeWait(JNIEnv *env,
         RAY_CHECK_JAVA_EXCEPTION(inner_env);
         return java_item;
       });
-}
-
-JNIEXPORT void JNICALL Java_io_ray_runtime_object_NativeObjectStore_nativeDelete(
-    JNIEnv *env, jclass, jobject objectIds, jboolean localOnly) {
-  std::vector<ObjectID> object_ids;
-  JavaListToNativeVector<ObjectID>(
-      env, objectIds, &object_ids, [](JNIEnv *inner_env, jobject id) {
-        return JavaByteArrayToId<ObjectID>(inner_env, static_cast<jbyteArray>(id));
-      });
-  auto status =
-      CoreWorkerProcess::GetCoreWorker().Delete(object_ids, static_cast<bool>(localOnly));
-  THROW_EXCEPTION_AND_RETURN_IF_NOT_OK(env, status, (void)0);
 }
 
 JNIEXPORT void JNICALL

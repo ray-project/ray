@@ -5,11 +5,11 @@ steps:
     wanda: ci/docker/base.test.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON: "{{array.python}}"
 
@@ -18,7 +18,6 @@ steps:
     wanda: ci/docker/base.build.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
     env:
@@ -27,14 +26,26 @@ steps:
     tags: cibase
 
   - name: oss-ci-base_test-aarch64
+    label: "wanda: oss-ci-base_test-aarch64-py{{array.python}}"
     wanda: ci/docker/base.test.aarch64.wanda.yaml
+    array:
+      python:
+        - "3.11"
+        - "3.12"
+    env:
+      PYTHON: "{{array.python}}"
     instance_type: builder-arm64
 
   - name: oss-ci-base_build-aarch64
+    label: "wanda: oss-ci-base_build-aarch64-py{{array.python}}"
     wanda: ci/docker/base.build.aarch64.wanda.yaml
-    depends_on: oss-ci-base_test-aarch64
+    array:
+      python:
+        - "3.11"
+        - "3.12"
     env:
-      PYTHON: "3.10"
+      PYTHON: "{{array.python}}"
+    depends_on: oss-ci-base_test-aarch64($)
     instance_type: builder-arm64
 
   - name: oss-ci-base_ml-multipy
@@ -42,7 +53,6 @@ steps:
     wanda: ci/docker/base.ml.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
     env:
@@ -54,7 +64,6 @@ steps:
     wanda: ci/docker/base.gpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
     env:
@@ -72,7 +81,7 @@ steps:
     wanda: ci/docker/base.cu130.wanda.yaml
     array:
       python:
-        - "3.10"
+        - "3.11"
         - "3.12"
     env:
       PYTHON: "{{array.python}}"

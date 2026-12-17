@@ -29,6 +29,7 @@ class HashShuffleAggregatorIssueDetectorConfig:
     min_wait_time_s: float = 300.0
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class HashShuffleAggregatorIssueDetector(IssueDetector):
     """Detector for hash shuffle aggregator health issues."""
 
@@ -63,7 +64,7 @@ class HashShuffleAggregatorIssueDetector(IssueDetector):
             config=ctx.issue_detectors_config.hash_shuffle_detector_config,
         )
 
-    def detect(self) -> List[Issue]:
+    def detect_periodic(self) -> List[Issue]:
         issues = []
         current_time = time.time()
 

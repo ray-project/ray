@@ -58,6 +58,14 @@ void TaskReceiver::HandleTaskExecutionResult(
     return_id_proto->set_object_id(object_id.Binary());
     return_id_proto->set_is_plasma_object(is_plasma_object);
   }
+  if (result.streaming_generator_completion_error != nullptr) {
+    // Reported out of band so the generator's return object keeps its None completion
+    // value. Whether to act on it is decided by TaskManager::CompletePendingTask, which
+    // ignores it unless the task already has a successful execution, i.e. for a replay.
+    SerializeReturnObject(task_spec.ReturnId(0),
+                          result.streaming_generator_completion_error,
+                          reply->mutable_streaming_generator_completion_error());
+  }
 
   bool objects_valid = result.return_objects.size() == task_spec.NumReturns();
   size_t empty_object_idx = 0;
@@ -141,6 +149,29 @@ void TaskReceiver::HandleTaskExecutionResult(
   }
 }
 
+void TaskReceiver::BeginActorTaskArgsFetch(const rpc::PushTaskRequest &request) {
+  RAY_CHECK_EQ(request.task_spec().type(), TaskType::ACTOR_TASK)
+      << "BeginActorTaskArgsFetch must only be called for actor tasks";
+
+  // Copy rather than move since `request` needs task_spec further down
+  TaskSpecification task_spec(request.task_spec());
+  const auto dependencies = task_spec.GetDependencies();
+  if (dependencies.empty()) {
+    return;
+  }
+  // The waiter keys this fetch by (task_id, attempt_number). This is safe because
+  // the executor receives a given (task_id, attempt_number) at most once per actor
+  // lifecycle:
+  // 1. each attempt is popped from the submit queue and sent exactly once
+  // 2. PushTask is not retried at the gRPC layer
+  // 3. Every resubmission (retry lineage reconstruction, or reconnect) increments the
+  // attempt number.
+  // So no two BeginArgsFetch/MarkReady calls ever collide on the same key.
+  waiter_.BeginArgsFetch(dependencies,
+                         task_spec.GetDependencyIsMove(),
+                         TaskAttempt{task_spec.TaskId(), task_spec.AttemptNumber()});
+}
+
 void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                                          rpc::PushTaskReply *reply,
                                          rpc::SendReplyCallback send_reply_callback) {
@@ -191,6 +222,7 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                                  task_execution_service_,
                                  waiter_,
                                  task_event_buffer_,
+                                 ray_task_event_recorder_,
                                  pool_manager_,
                                  fiber_state_manager_,
                                  is_asyncio_,
@@ -203,6 +235,7 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                                  task_execution_service_,
                                  waiter_,
                                  task_event_buffer_,
+                                 ray_task_event_recorder_,
                                  pool_manager_,
                                  RayConfig::instance()
                                      .actor_scheduling_queue_max_reorder_wait_seconds(),
@@ -232,6 +265,7 @@ void TaskReceiver::ExecuteTask(TaskToExecute &task) {
                               &result.return_objects,
                               &result.dynamic_return_objects,
                               &result.streaming_generator_returns,
+                              &result.streaming_generator_completion_error,
                               task.reply()->mutable_borrowed_refs(),
                               &result.is_retryable_error,
                               &result.actor_repr_name,
@@ -295,6 +329,26 @@ void TaskReceiver::SetupActor(bool is_asyncio,
   is_asyncio_ = is_asyncio;
   fiber_max_concurrency_ = fiber_max_concurrency;
   allow_out_of_order_execution_ = allow_out_of_order_execution;
+}
+
+void TaskReceiver::RunOnActorExecutor(const std::string &concurrency_group,
+                                      std::function<void()> fn) {
+  if (stopping_) {
+    return;
+  }
+  if (is_asyncio_) {
+    fiber_state_manager_
+        ->GetExecutor(concurrency_group, FunctionDescriptorBuilder::Empty())
+        ->EnqueueFiber(std::move(fn));
+    return;
+  }
+  std::shared_ptr<BoundedExecutor> pool =
+      pool_manager_->GetExecutor(concurrency_group, FunctionDescriptorBuilder::Empty());
+  if (pool == nullptr) {
+    fn();
+  } else {
+    pool->Post(std::move(fn));
+  }
 }
 
 void TaskReceiver::Stop() {

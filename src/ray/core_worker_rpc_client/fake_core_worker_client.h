@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/synchronization/mutex.h"
 #include "ray/common/status.h"
@@ -102,9 +103,6 @@ class FakeCoreWorkerClient : public CoreWorkerClientInterface {
   void LocalGC(const LocalGCRequest &request,
                const ClientCallback<LocalGCReply> &callback) override {}
 
-  void DeleteObjects(const DeleteObjectsRequest &request,
-                     const ClientCallback<DeleteObjectsReply> &callback) override {}
-
   void SpillObjects(const SpillObjectsRequest &request,
                     const ClientCallback<SpillObjectsReply> &callback) override {}
 
@@ -119,6 +117,11 @@ class FakeCoreWorkerClient : public CoreWorkerClientInterface {
   void PlasmaObjectReady(
       const PlasmaObjectReadyRequest &request,
       const ClientCallback<PlasmaObjectReadyReply> &callback) override {}
+
+  void OnObjectFreed(const OnObjectFreedRequest &request,
+                     const ClientCallback<OnObjectFreedReply> &callback) override {
+    on_object_freed_requests.push_back(request);
+  }
 
   void RayletNotifyGCSRestart(
       const RayletNotifyGCSRestartRequest &request,
@@ -164,6 +167,7 @@ class FakeCoreWorkerClient : public CoreWorkerClientInterface {
 
   std::list<ClientCallback<PushTaskReply>> callbacks_ ABSL_GUARDED_BY(mutex_);
   size_t num_kill_actor_requests = 0;
+  std::vector<OnObjectFreedRequest> on_object_freed_requests;
   absl::Mutex mutex_;
 };
 

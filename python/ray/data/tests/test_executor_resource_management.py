@@ -6,6 +6,7 @@ import ray
 from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.compute import ActorPoolStrategy, TaskPoolStrategy
 from ray.data._internal.execution.interfaces import ExecutionOptions, ExecutionResources
+from ray.data._internal.execution.interfaces.execution_options import sum_by_node
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -182,7 +183,11 @@ def test_scheduling_strategy_overrides(ray_start_10_cpus_shared, restore_data_co
         compute_strategy=TaskPoolStrategy(),
         ray_remote_args={"num_gpus": 2, "scheduling_strategy": "DEFAULT"},
     )
-    assert op._ray_remote_args == {"num_gpus": 2, "scheduling_strategy": "DEFAULT"}
+    assert op._ray_remote_args == {
+        "num_cpus": 1,
+        "num_gpus": 2,
+        "scheduling_strategy": "DEFAULT",
+    }
 
     ray.data.DataContext.get_current().scheduling_strategy = "DEFAULT"
     op = MapOperator.create(
@@ -193,7 +198,7 @@ def test_scheduling_strategy_overrides(ray_start_10_cpus_shared, restore_data_co
         compute_strategy=TaskPoolStrategy(),
         ray_remote_args={"num_gpus": 2},
     )
-    assert op._ray_remote_args == {"num_gpus": 2}
+    assert op._ray_remote_args == {"num_cpus": 1, "num_gpus": 2}
 
 
 def test_task_pool_resource_reporting(ray_start_10_cpus_shared):
@@ -404,11 +409,9 @@ def test_actor_pool_scheduling(ray_start_10_cpus_shared, restore_data_context):
 
     # Work is done, scale down the actor pool.
     for pool in op.get_autoscaling_actor_pools():
-        num_scaled_down = pool.scale(
-            ActorPoolScalingRequest(delta=-pool.current_size())
-        )
+        num_scaled_down = pool.scale(ActorPoolScalingRequest(delta=-pool.total_size()))
         # NOTE: Actor Pool will retain the min-size
-        assert num_scaled_down == pool.current_size() - pool.min_size()
+        assert num_scaled_down == pool.total_size() - pool.min_size()
 
         min_usage = min_usage.add(
             pool.per_actor_resource_usage().scale(pool.min_size())
@@ -429,11 +432,9 @@ def test_actor_pool_scheduling(ray_start_10_cpus_shared, restore_data_context):
 
     # Work is done, scale down the actor pool, and outputs have been consumed.
     for pool in op.get_autoscaling_actor_pools():
-        num_scaled_down = pool.scale(
-            ActorPoolScalingRequest(delta=-pool.current_size())
-        )
+        num_scaled_down = pool.scale(ActorPoolScalingRequest(delta=-pool.total_size()))
         # NOTE: Actor Pool will retain the min-size
-        assert num_scaled_down == pool.current_size() - pool.min_size()
+        assert num_scaled_down == pool.total_size() - pool.min_size()
 
     assert op.metrics.obj_store_mem_internal_inqueue == 0
     assert op.metrics.obj_store_mem_internal_outqueue == 0
@@ -600,11 +601,9 @@ def test_actor_pool_scheduling_with_bundling(
 
     # Work is done, scale down the actor pool.
     for pool in op.get_autoscaling_actor_pools():
-        num_scaled_down = pool.scale(
-            ActorPoolScalingRequest(delta=-pool.current_size())
-        )
+        num_scaled_down = pool.scale(ActorPoolScalingRequest(delta=-pool.total_size()))
         # NOTE: Actor Pool will retain the min-size
-        assert num_scaled_down == pool.current_size() - pool.min_size()
+        assert num_scaled_down == pool.total_size() - pool.min_size()
 
     assert op.metrics.obj_store_mem_internal_inqueue == 0
     assert op.metrics.obj_store_mem_internal_outqueue == pytest.approx(12000, rel=0.5)
@@ -619,11 +618,9 @@ def test_actor_pool_scheduling_with_bundling(
 
     # Work is done, scale down the actor pool, and outputs have been consumed.
     for pool in op.get_autoscaling_actor_pools():
-        num_scaled_down = pool.scale(
-            ActorPoolScalingRequest(delta=-pool.current_size())
-        )
+        num_scaled_down = pool.scale(ActorPoolScalingRequest(delta=-pool.total_size()))
         # NOTE: Actor Pool will retain the min-size
-        assert num_scaled_down == pool.current_size() - pool.min_size()
+        assert num_scaled_down == pool.total_size() - pool.min_size()
 
         min_usage = min_usage.add(
             pool.per_actor_resource_usage().scale(pool.min_size())
@@ -747,6 +744,32 @@ def test_execution_resources_combine():
     )
     # Empty -> None (no identity to seed a general fn with).
     assert ExecutionResources.combine([], operator.add) is None
+
+
+@pytest.mark.parametrize(
+    "parts, expected",
+    [
+        # No parts, or only empty ones.
+        ([], {}),
+        ([{}, {}], {}),
+        # Disjoint nodes are kept as they are.
+        (
+            [{"n1": ExecutionResources(cpu=1)}, {"n2": ExecutionResources(gpu=2)}],
+            {"n1": ExecutionResources(cpu=1), "n2": ExecutionResources(gpu=2)},
+        ),
+        # A node in several parts is summed.
+        (
+            [
+                {"n1": ExecutionResources(cpu=1, memory=4)},
+                {"n1": ExecutionResources(cpu=2, gpu=1)},
+                {"n1": ExecutionResources(object_store_memory=3)},
+            ],
+            {"n1": ExecutionResources(cpu=3, gpu=1, object_store_memory=3, memory=4)},
+        ),
+    ],
+)
+def test_sum_by_node(parts, expected):
+    assert sum_by_node(*parts) == expected
 
 
 if __name__ == "__main__":

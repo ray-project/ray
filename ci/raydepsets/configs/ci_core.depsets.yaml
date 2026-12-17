@@ -1,7 +1,7 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
+  py311:
+    PYTHON_VERSION: "3.11"
+    PYTHON_SHORT: "311"
   py312:
     PYTHON_VERSION: "3.12"
     PYTHON_SHORT: "312"
@@ -12,9 +12,9 @@ depsets:
     depsets:
       - ray_img_depset_${PYTHON_SHORT}
     requirements:
-      - python/requirements/ml/py313/core-requirements.txt
-      - python/requirements/py313/test-requirements.txt
-      - python/requirements/ml/py313/dl-cpu-requirements.txt
+      - python/requirements/ml/core-requirements.txt
+      - python/requirements/test-requirements.txt
+      - python/requirements/ml/dl-cpu-requirements.txt
     constraints:
       - /tmp/ray-deps/requirements_compiled_py3.13.txt
     output: python/deplocks/ci/core-build-ci_depset_py${PYTHON_VERSION}.lock
@@ -25,7 +25,7 @@ depsets:
       - --unsafe-package ray
       - --prerelease=allow
     build_arg_sets:
-      - py310
+      - py311
       - py312
     pre_hooks:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh 3.13
@@ -35,9 +35,9 @@ depsets:
     depsets:
       - ray_img_depset_${PYTHON_SHORT}
     requirements:
-      - python/requirements/ml/py313/core-requirements.txt
-      - python/requirements/py313/test-requirements.txt
-      - python/requirements/ml/py313/dl-gpu-requirements.txt
+      - python/requirements/ml/core-requirements.txt
+      - python/requirements/test-requirements.txt
+      - python/requirements/ml/dl-gpu-requirements.txt
     constraints:
       - /tmp/ray-deps/requirements_compiled_py3.13.txt
     output: python/deplocks/ci/core-gpubuild-ci_depset_py${PYTHON_VERSION}.lock
@@ -48,7 +48,7 @@ depsets:
       - --unsafe-package ray
       - --prerelease=allow
     build_arg_sets:
-      - py310
+      - py311
       - py312
 
   - name: core_cu130_ci_depset_${PYTHON_SHORT}
@@ -56,14 +56,14 @@ depsets:
     depsets:
       - ray_img_depset_${PYTHON_SHORT}
     requirements:
-      - python/requirements/ml/py313/core-requirements.txt
-      - python/requirements/py313/test-requirements.txt
-      - python/requirements/ml/py313/dl-gpu-requirements.txt
+      - python/requirements/ml/core-requirements.txt
+      - python/requirements/test-requirements.txt
+      - python/requirements/ml/dl-gpu-requirements.txt
     constraints:
       - /tmp/ray-deps/requirements_compiled_py3.13.txt
     output: python/deplocks/ci/core-gpu-cu130-build-ci_depset_py${PYTHON_VERSION}.lock
     append_flags:
-      # TODO(elliot): dl-gpu-requirements.txt pins torch==2.9.0+cu128, which forces
+      # TODO(elliot): dl-gpu-requirements.txt pins torch==2.10.0+cu128, which forces
       # cu128 wheels regardless of this index. Compiling with cu128 here matches
       # what the lock has always actually contained. Restore to cu130 once the
       # +cu128 local-version is stripped from dl-gpu-requirements.txt.
@@ -73,7 +73,7 @@ depsets:
       - --unsafe-package ray
       - --prerelease=allow
     build_arg_sets:
-      - py310
+      - py311
       - py312
     pre_hooks:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh 3.13

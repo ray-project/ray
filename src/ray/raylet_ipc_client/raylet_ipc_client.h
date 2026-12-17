@@ -96,7 +96,9 @@ class RayletIpcClient : public RayletIpcClientInterface {
   Status NotifyWorkerUnblocked() override;
 
   Status WaitForActorCallArgs(const std::vector<rpc::ObjectReference> &references,
-                              int64_t tag) override;
+                              const std::vector<bool> &is_move,
+                              const TaskID &task_id,
+                              int32_t attempt_number) override;
 
   Status PushError(const JobID &job_id,
                    const std::string &type,

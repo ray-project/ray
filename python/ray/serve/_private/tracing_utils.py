@@ -1,16 +1,20 @@
 import inspect
+import logging
 import os
 import threading
 from contextvars import ContextVar, Token
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
 from ray._common.utils import import_attr
 from ray.serve._private.constants import (
     DEFAULT_TRACING_EXPORTER_IMPORT_PATH,
-    RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH,
-    RAY_SERVE_TRACING_SAMPLING_RATIO,
+    SERVE_LOGGER_NAME,
 )
+
+if TYPE_CHECKING:
+    from ray.serve._private.common import ServeComponentType
+    from ray.serve.schema import TracingConfig
 
 try:
     from opentelemetry import trace
@@ -27,27 +31,31 @@ try:
     from opentelemetry.trace.status import Status, StatusCode
 
 except ImportError:
-    SpanProcessor = None
-    ConsoleSpanExporter = None
-    SimpleSpanProcessor = None
-    trace = None
-    SpanKind = None
-    TracerProvider = None
-    TraceIdRatioBased = None
-    Status = None
-    StatusCode = None
-    set_span_in_context = None
-    TraceContextTextMapPropagator = None
-    get_current = None
-    attach = None
-    detach = None
-    SpanAttributes = None
-    ParentBasedTraceIdRatio = None
+    SpanProcessor = cast(Any, None)
+    ConsoleSpanExporter = cast(Any, None)
+    SimpleSpanProcessor = cast(Any, None)
+    trace = cast(Any, None)
+    SpanKind = cast(Any, None)
+    TracerProvider = cast(Any, None)
+    TraceIdRatioBased = cast(Any, None)
+    Status = cast(Any, None)
+    StatusCode = cast(Any, None)
+    set_span_in_context = cast(Any, None)
+    TraceContextTextMapPropagator = cast(Any, None)
+    get_current = cast(Any, None)
+    attach = cast(Any, None)
+    detach = cast(Any, None)
+    SpanAttributes = cast(Any, None)
+    ParentBasedTraceIdRatio = cast(Any, None)
 
+
+logger = logging.getLogger(SERVE_LOGGER_NAME)
 
 TRACE_STACK: ContextVar[List[Any]] = ContextVar(
     "trace_stack"
 )  # Create tracer once at module level
+
+_tracing_enabled: bool = False
 
 _tracer = None
 _tracer_lock = threading.Lock()
@@ -131,7 +139,7 @@ class TraceContextManager:
 class BatchTraceContextManager:
     """Attach/detach a tracing context around a block to scope the span of a batch."""
 
-    def __init__(self, trace_context: Optional[object]):
+    def __init__(self, trace_context: Optional[Dict[str, str]]):
         self._enabled = is_tracing_enabled() and trace_context is not None
         self._trace_context = trace_context
         self._token: Optional[Token] = None
@@ -151,8 +159,7 @@ class BatchTraceContextManager:
 def tracing_decorator_factory(
     trace_name: str, span_kind: Optional[Any] = None
 ) -> Callable:
-    """
-    Factory function to create a tracing decorator for instrumenting functions/methods
+    """Factory function to create a tracing decorator for instrumenting functions/methods
     with distributed tracing.
 
     Args:
@@ -176,13 +183,15 @@ def tracing_decorator_factory(
     """
 
     def tracing_decorator(func):
-        if not is_tracing_enabled():
-            # if tracing is not enabled, we don't want to wrap the function
-            # with the tracing decorator.
-            return func
+        # NOTE: We check is_tracing_enabled() INSIDE each wrapper rather than
+        # at decoration time. Decorators are applied at import/class-definition
+        # time, before setup_tracing() has been called, so the check would
+        # always return False at decoration time.
 
         @wraps(func)
         def synchronous_wrapper(*args, **kwargs):
+            if not is_tracing_enabled():
+                return func(*args, **kwargs)
             with TraceContextManager(trace_name, span_kind):
                 result = func(*args, **kwargs)
 
@@ -190,18 +199,27 @@ def tracing_decorator_factory(
 
         @wraps(func)
         def generator_wrapper(*args, **kwargs):
+            if not is_tracing_enabled():
+                yield from func(*args, **kwargs)
+                return
             with TraceContextManager(trace_name, span_kind):
                 for item in func(*args, **kwargs):
                     yield item
 
         @wraps(func)
         async def asynchronous_wrapper(*args, **kwargs):
+            if not is_tracing_enabled():
+                return await func(*args, **kwargs)
             with TraceContextManager(trace_name, span_kind):
                 result = await func(*args, **kwargs)
             return result
 
         @wraps(func)
         async def asyc_generator_wrapper(*args, **kwargs):
+            if not is_tracing_enabled():
+                async for item in func(*args, **kwargs):
+                    yield item
+                return
             with TraceContextManager(trace_name, span_kind):
                 async for item in func(*args, **kwargs):
                     yield item
@@ -220,38 +238,94 @@ def tracing_decorator_factory(
     return tracing_decorator
 
 
-def setup_tracing(
-    component_name: str,
-    component_id: str,
-    component_type: Optional["ServeComponentType"] = None,  # noqa: F821
-    tracing_exporter_import_path: Optional[
-        str
-    ] = RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH,
-    tracing_sampling_ratio: Optional[float] = RAY_SERVE_TRACING_SAMPLING_RATIO,
-) -> bool:
+class InvalidTracingConfigError(ValueError):
+    """The tracing config is invalid, e.g. its exporter can't be imported or
+    has an invalid signature."""
+
+
+def check_tracing_exporter_import_path(
+    tracing_config: "TracingConfig", invoke_exporter: bool = True
+) -> None:
+    """Check that the configured tracing exporter works.
+
+    The exporter must import and, if custom, take no arguments. A custom
+    exporter is also called once, when ``invoke_exporter`` is True, and must
+    return a list of span processors, which are then shut down. The built-in
+    exporter isn't called, since it opens a span file.
     """
-    Set up tracing for a specific Serve component.
+    if not tracing_config.enabled:
+        return
+    _check_tracing_dependencies()
+    exporter = import_attr(tracing_config.exporter_import_path)
+    # The built-in exporter takes the span file name; custom ones take nothing.
+    if tracing_config.exporter_import_path == DEFAULT_TRACING_EXPORTER_IMPORT_PATH:
+        return
+    _validate_tracing_exporter(exporter)
+    if not invoke_exporter:
+        return
+    span_processors = exporter()
+    try:
+        _validate_tracing_exporter_processors(span_processors)
+    finally:
+        _shutdown_span_processors(span_processors)
 
-    Args:
-        component_name: The name of the component.
-        component_id: The unique identifier of the component.
-        component_type: The type of the component.
-        tracing_exporter_import_path: Path to tracing exporter function.
-        tracing_sampling_ratio: Sampling ratio for traces (0.0 to 1.0).
 
-    Returns:
-        bool: True if tracing setup is successful, False otherwise.
-    """
-    if tracing_exporter_import_path == "":
-        return False
-
-    # Check dependencies
+def _check_tracing_dependencies() -> None:
     if not trace:
         raise ImportError(
             "You must `pip install opentelemetry-api` and "
             "`pip install opentelemetry-sdk` "
             "to enable tracing on Ray Serve."
         )
+
+
+def _shutdown_span_processors(span_processors: Any) -> None:
+    """Shut down the span processors an exporter returned, logging failures.
+
+    Also handles a lone processor or a tuple, which fail validation but would
+    otherwise leak.
+    """
+    if isinstance(span_processors, SpanProcessor):
+        span_processors = [span_processors]
+    if not isinstance(span_processors, (list, tuple)):
+        return
+    for span_processor in span_processors:
+        if isinstance(span_processor, SpanProcessor):
+            try:
+                span_processor.shutdown()
+            except Exception:
+                logger.exception("Failed to shut down a tracing span processor.")
+
+
+def setup_tracing(
+    component_name: str,
+    component_id: str,
+    component_type: Optional["ServeComponentType"] = None,
+    *,
+    tracing_config: "TracingConfig",
+) -> bool:
+    """Set up tracing for a specific Serve component.
+
+    Args:
+        component_name: The name of the component.
+        component_id: The unique identifier of the component.
+        component_type: The type of the component.
+        tracing_config: The TracingConfig to set up tracing with, as resolved
+            by the controller.
+
+    Returns:
+        bool: True if tracing setup is successful, False otherwise.
+    """
+    global _tracing_enabled
+
+    if not tracing_config.enabled:
+        _tracing_enabled = False
+        return False
+
+    tracing_exporter_import_path = tracing_config.exporter_import_path
+    tracing_sampling_ratio = tracing_config.sampling_ratio
+
+    _check_tracing_dependencies()
 
     from ray.serve._private.utils import get_component_file_name
 
@@ -263,7 +337,7 @@ def setup_tracing(
     )
 
     span_processors = _load_span_processors(
-        tracing_exporter_import_path, tracing_file_name
+        cast(str, tracing_exporter_import_path), tracing_file_name
     )
 
     # Intialize tracing
@@ -278,10 +352,11 @@ def setup_tracing(
     for span_processor in span_processors:
         trace.get_tracer_provider().add_span_processor(span_processor)
 
+    _tracing_enabled = True
     return True
 
 
-def create_propagated_context() -> Dict[str, str]:
+def create_propagated_context() -> Optional[Dict[str, str]]:
     """Create context that can be used across services and processes.
 
     This function retrieves the current context and converts it
@@ -294,7 +369,7 @@ def create_propagated_context() -> Dict[str, str]:
     """
     trace_context = get_trace_context()
     if trace_context and TraceContextTextMapPropagator:
-        ctx = {}
+        ctx: Dict[str, str] = {}
         TraceContextTextMapPropagator().inject(ctx, trace_context)
         return ctx
 
@@ -311,10 +386,10 @@ def extract_propagated_context(
     return None
 
 
-def set_trace_context(trace_context: Dict[str, str]) -> Optional[Token]:
+def set_trace_context(trace_context: Optional[Dict[str, str]]) -> Optional[Token]:
     """Set the current trace context."""
     if attach is None:
-        return
+        return  # type: ignore[return-value]
 
     return attach(trace_context)
 
@@ -353,8 +428,7 @@ def set_rpc_span_attributes(
     status_code: Optional[str] = None,
     service: Optional[str] = None,
 ):
-    """
-    Use this function to set attributes for RPC spans.
+    """Use this function to set attributes for RPC spans.
     Only include attributes that are in the OpenTelemetry
     RPC span attributes spec https://opentelemetry.io/docs/specs/semconv/attributes-registry/rpc/.
     """
@@ -374,8 +448,7 @@ def set_http_span_attributes(
     status_code: Optional[str] = None,
     route: Optional[str] = None,
 ):
-    """
-    Use this function to set attributes for HTTP spans.
+    """Use this function to set attributes for HTTP spans.
     Only include attributes that are in the OpenTelemetry
     HTTP span attributes spec https://opentelemetry.io/docs/specs/semconv/attributes-registry/http/.
     """
@@ -400,7 +473,7 @@ def set_span_attributes(attributes: Dict[str, Any]):
             trace_stack[-1].set_attributes(attributes)
 
 
-def set_trace_status(is_error: bool, description: str = ""):
+def set_trace_status(is_error: bool, description: Optional[str] = ""):
     """Set the status for the current span in context."""
     trace_stack = TRACE_STACK.get([])
     if trace_stack:
@@ -414,7 +487,7 @@ def set_trace_status(is_error: bool, description: str = ""):
         )
 
 
-def set_span_exception(exc: Exception, escaped: bool = False):
+def set_span_exception(exc: BaseException, escaped: bool = False):
     """Set the exception for the current span in context."""
     trace_stack = TRACE_STACK.get([])
     if trace_stack:
@@ -422,7 +495,7 @@ def set_span_exception(exc: Exception, escaped: bool = False):
 
 
 def is_tracing_enabled() -> bool:
-    return RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH != "" and trace is not None
+    return _tracing_enabled and trace is not None
 
 
 def is_span_recording() -> bool:

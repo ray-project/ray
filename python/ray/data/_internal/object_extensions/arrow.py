@@ -6,11 +6,56 @@ import pyarrow as pa
 
 import ray.data._internal.object_extensions.pandas
 from ray._common.serialization import pickle_dumps
+from ray.data._internal.untrusted_unpickling import (  # noqa: F401  (re-exported)
+    AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
+    UntrustedUnpicklingError,
+    is_unpickling_forbidden,
+)
 from ray.data._internal.utils.arrow_utils import _check_pyarrow_version
 from ray.util.annotations import PublicAPI
 
 # First, assert Arrow version is w/in expected bounds
 _check_pyarrow_version()
+
+ARROW_PYTHON_OBJECT_EXTENSION_NAME = "ray.data.arrow_pickled_object"
+
+
+def raise_on_pickle_object_columns(table: "pa.Table") -> None:
+    """Raise if ``table`` has a pickled-object column and unpickling is forbidden.
+
+    For datasources handed tables that were built before the read (so the
+    extension type was never rebuilt under the guard), such as HuggingFace
+    datasets loaded by the user.
+    """
+    if not is_unpickling_forbidden():
+        return
+    pickle_cols = [
+        field.name for field in table.schema if _contains_pickle_object_type(field.type)
+    ]
+    if pickle_cols:
+        raise UntrustedUnpicklingError(
+            f"This data contains columns stored as "
+            f"'{ARROW_PYTHON_OBJECT_EXTENSION_NAME}': {pickle_cols}. Reading them "
+            f"requires unpickling, which can execute arbitrary code and is unsafe "
+            f"with untrusted data. If you trust the source of this data, set "
+            f"{AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR}=1 on all worker nodes "
+            f"(e.g. via 'runtime_env')."
+        )
+
+
+def _contains_pickle_object_type(dtype: "pa.DataType") -> bool:
+    """Return whether ``dtype`` is, or nests, the pickled-object extension type."""
+    if isinstance(dtype, pa.ExtensionType):
+        if dtype.extension_name == ARROW_PYTHON_OBJECT_EXTENSION_NAME:
+            return True
+        return _contains_pickle_object_type(dtype.storage_type)
+    # Dictionary-encoded columns report ``num_fields == 0``, so recurse explicitly.
+    if pa.types.is_dictionary(dtype):
+        return _contains_pickle_object_type(dtype.value_type)
+    return any(
+        _contains_pickle_object_type(dtype.field(i).type)
+        for i in range(dtype.num_fields)
+    )
 
 
 # Please see https://arrow.apache.org/docs/python/extending_types.html for more info
@@ -21,9 +66,27 @@ class ArrowPythonObjectType(pa.ExtensionType):
     take any arguments
     """
 
+    _instance: typing.Optional["ArrowPythonObjectType"] = None
+
+    def __new__(cls) -> "ArrowPythonObjectType":
+        # Every construction returns one long-lived instance. pyarrow keeps only a
+        # weak reference from the C++ type to its Python instance and, once that
+        # instance is gone, rebuilds it through ``__arrow_ext_deserialize__``. A
+        # rebuild that refuses inside ``forbid_untrusted_unpickling()`` from such
+        # an internal path (schema merge, repr) crashes the process, so the
+        # instance must never die. The module creates it at import.
+        if cls._instance is None:
+            instance = super().__new__(cls)
+            # Defines the underlying storage type as the PyArrow LargeBinary type
+            pa.ExtensionType.__init__(
+                instance, pa.large_binary(), ARROW_PYTHON_OBJECT_EXTENSION_NAME
+            )
+            cls._instance = instance
+        return cls._instance
+
     def __init__(self) -> None:
-        # Defines the underlying storage type as the PyArrow LargeBinary type
-        super().__init__(pa.large_binary(), "ray.data.arrow_pickled_object")
+        # ``__new__`` already initialized the shared instance.
+        pass
 
     def __arrow_ext_serialize__(self) -> bytes:
         # Since there are no type parameters, we are free to return empty
@@ -33,6 +96,21 @@ class ArrowPythonObjectType(pa.ExtensionType):
     def __arrow_ext_deserialize__(
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> "ArrowPythonObjectType":
+        # pyarrow calls this while parsing the schema of a file or stream. During
+        # a read that means untrusted bytes declare a column that unpickles on
+        # access, so refuse it. Ray's own transport rebuilds the type outside
+        # reads or under ``allow_unsafe_unpickling()``, where the flag is off.
+        if is_unpickling_forbidden():
+            raise UntrustedUnpicklingError(
+                f"This data contains a column stored as "
+                f"'{ARROW_PYTHON_OBJECT_EXTENSION_NAME}'. Reading it requires "
+                f"unpickling, which can execute arbitrary code and is unsafe with "
+                f"untrusted files. The read is refused even if it doesn't select "
+                f"that column, because pyarrow rebuilds the type of every column in "
+                f"the schema. If you trust the source of this data, set "
+                f"{AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR}=1 on all worker nodes "
+                f"(e.g. via 'runtime_env')."
+            )
         return ArrowPythonObjectType()
 
     def __arrow_ext_scalar_class__(self) -> type:
@@ -87,7 +165,7 @@ class ArrowPythonObjectArray(pa.ExtensionArray):
     """Array class for ArrowPythonObjectType"""
 
     def from_objects(
-        objects: typing.Union[np.ndarray, typing.Iterable[typing.Any]]
+        objects: typing.Union[np.ndarray, typing.Iterable[typing.Any]],
     ) -> "ArrowPythonObjectArray":
         if isinstance(objects, np.ndarray):
             objects = objects.tolist()
@@ -104,6 +182,16 @@ class ArrowPythonObjectArray(pa.ExtensionArray):
     def to_numpy(
         self, zero_copy_only: bool = False, writable: bool = False
     ) -> np.ndarray:
+        """Convert this array to a NumPy array of Python objects.
+
+        Args:
+            zero_copy_only: Unused. The objects are always unpickled into a new
+                array.
+            writable: Unused.
+
+        Returns:
+            A NumPy array with ``dtype=object`` that holds the unpickled objects.
+        """
         arr = np.empty(len(self), dtype=object)
         arr[:] = self.to_pylist()
         return arr

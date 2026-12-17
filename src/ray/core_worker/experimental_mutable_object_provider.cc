@@ -14,6 +14,7 @@
 
 #include "ray/core_worker/experimental_mutable_object_provider.h"
 
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -136,6 +137,21 @@ void MutableObjectProvider::HandlePushMutableObject(
   uint64_t offset = request.offset();
   uint64_t chunk_size = request.chunk_size();
 
+  // Drop a chunk that does not carry the bytes it claims or does not fit the data
+  // section. The totals must also fit the signed sizes checked against the allocation.
+  constexpr uint64_t kMaxSize = std::numeric_limits<int64_t>::max();
+  if (request.data().size() != chunk_size ||
+      request.metadata().size() != total_metadata_size || offset > total_data_size ||
+      chunk_size > total_data_size - offset || total_data_size > kMaxSize ||
+      total_metadata_size > kMaxSize - total_data_size) {
+    RAY_LOG(WARNING).WithField(writer_object_id)
+        << "Dropping an invalid mutable object chunk: offset " << offset
+        << ", chunk_size " << chunk_size << ", total_data_size " << total_data_size
+        << ", total_metadata_size " << total_metadata_size;
+    reply->set_done(false);
+    return;
+  }
+
   uint64_t tmp_written_so_far = 0;
   {
     absl::MutexLock guard(&written_so_far_lock_);
@@ -225,13 +241,25 @@ void MutableObjectProvider::PollWriterClosure(
   // The corresponding ReadRelease() will be automatically called when
   // `object` goes out of scope.
   Status status = object_manager_->ReadAcquire(writer_object_id, object);
-  // Check if the thread returned from ReadAcquire() because the process is exiting, not
-  // because there is something to read.
-  if (status.code() == StatusCode::ChannelError) {
-    // The process is exiting.
+  if (!status.ok()) {
+    // ChannelError is how ~MutableObjectProvider ends this thread. IntentionalSystemExit
+    // and Interrupted come from check_signals once the process is going away, during
+    // either ray.shutdown() or interpreter finalization. None of those leaves a value to
+    // push, so stop polling. Anything else is unexpected, and stopping is silent from a
+    // reader's point of view, so say so loudly enough to be found.
+    const bool expected = status.code() == StatusCode::ChannelError ||
+                          status.code() == StatusCode::IntentionalSystemExit ||
+                          status.code() == StatusCode::Interrupted;
+    if (expected) {
+      RAY_LOG(DEBUG).WithField(writer_object_id) << "Writer poll stopped: " << status;
+    } else {
+      RAY_LOG(WARNING).WithField(writer_object_id)
+          << "Writer poll stopped on an unexpected status, readers of this channel will "
+             "not receive further values: "
+          << status;
+    }
     return;
   }
-  RAY_CHECK_EQ(static_cast<int>(status.code()), static_cast<int>(StatusCode::OK));
 
   RAY_CHECK(object->GetData());
   RAY_CHECK(object->GetMetadata());

@@ -8,11 +8,11 @@ from ci.ray_ci.utils import logger
 bazel_workspace_dir = os.environ.get("BUILD_WORKSPACE_DIRECTORY", "")
 
 PYTHON_VERSIONS = [
-    "cp310-cp310",
     "cp311-cp311",
     "cp312-cp312",
     "cp313-cp313",
     "cp314-cp314",
+    "cp315-cp315",
 ]
 ALL_PLATFORMS = [
     "manylinux2014_x86_64",
@@ -52,9 +52,10 @@ def _get_wheel_names(ray_version: str) -> List[str]:
 
     for python_version in PYTHON_VERSIONS:
         for platform in ALL_PLATFORMS:
-            if (
-                python_version in ("cp313-cp313", "cp314-cp314")
-                and platform == "win_amd64"
+            # cp315 wheels are only built for Linux so far.
+            if python_version == "cp315-cp315" and platform in (
+                "macosx_12_0_arm64",
+                "win_amd64",
             ):
                 continue
             wheel_name = f"ray-{ray_version}-{python_version}-{platform}"

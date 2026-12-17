@@ -15,6 +15,9 @@
 #include "ray/core_worker/core_worker.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -33,6 +36,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "ray/asio/periodical_runner.h"
@@ -42,6 +46,7 @@
 #include "ray/common/runtime_env_common.h"
 #include "ray/common/task/task_util.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
+#include "ray/observability/ray_task_event_recorder.h"
 #include "ray/raylet_rpc_client/raylet_client_pool.h"
 #include "ray/rpc/event_aggregator_client.h"
 #include "ray/util/container_util.h"
@@ -54,9 +59,85 @@ using MessageType = ray::protocol::MessageType;
 
 namespace ray::core {
 
+/**
+ * @brief Per-request state for one CoreWorker::WaitAsync.
+ *
+ * Mutated under ``WaitAsyncRegistry::mu``. ``callback == nullptr`` means
+ * completed.
+ */
+struct WaitAsyncState {
+  ObjectID object_id;
+  void (*callback)(Status status, void *callback_arg) = nullptr;
+  void *callback_arg = nullptr;
+  CoreWorkerMemoryStore::AsyncGetCallbackId memory_callback_id = 0;
+};
+
+/**
+ * @brief In-flight WaitAsync table.
+ *
+ * GetAsync callbacks capture a shared_ptr to this, not ``CoreWorker``. A
+ * completion after destruction finds no handle and returns. Each wait stays
+ * ``unique_ptr``. ``memory_store`` is nulled in ``~CoreWorker`` so a late
+ * finish cannot CancelGetAsync on a destroyed store.
+ */
+struct WaitAsyncRegistry {
+  absl::Mutex mu;
+  uint64_t next_handle ABSL_GUARDED_BY(mu) = 0;
+  absl::flat_hash_map<uint64_t, std::unique_ptr<WaitAsyncState>> requests
+      ABSL_GUARDED_BY(mu);
+  bool shutdown ABSL_GUARDED_BY(mu) = false;
+  CoreWorkerMemoryStore *memory_store ABSL_GUARDED_BY(mu) = nullptr;
+};
+
 namespace {
 // Default capacity for serialization caches.
 constexpr size_t kDefaultSerializationCacheCap = 500;
+
+/**
+ * @brief Complete one WaitAsync request. No-op if ``handle`` is already gone.
+ *
+ * CancelGetAsync runs under ``registry.mu`` so ``~CoreWorker`` cannot null
+ * ``memory_store`` until this returns. The user callback runs after unlock
+ * (it may re-enter WaitAsync).
+ *
+ * @param[in,out] registry In-flight WaitAsync table. The matching request is
+ * erased under ``registry.mu``.
+ * @param[in] handle Token from ``CoreWorker::WaitAsync``. Zero or a missing
+ * handle is a no-op.
+ * @param[in] status Passed to the user callback (OK, cancel, or shutdown).
+ * @return None. Missing or already-completed handles return without invoking
+ * the user callback.
+ */
+void CompleteWaitAsync(WaitAsyncRegistry &registry, uint64_t handle, Status status) {
+  void (*callback)(Status status, void *callback_arg) = nullptr;
+  void *callback_arg = nullptr;
+  {
+    absl::MutexLock lock(&registry.mu);
+    absl::flat_hash_map<uint64_t, std::unique_ptr<WaitAsyncState>>::iterator it =
+        registry.requests.find(handle);
+    if (it == registry.requests.end()) {
+      return;
+    }
+    WaitAsyncState &state = *it->second;
+    if (state.callback == nullptr) {
+      return;
+    }
+    callback = state.callback;
+    callback_arg = state.callback_arg;
+    ObjectID object_id = state.object_id;
+    CoreWorkerMemoryStore::AsyncGetCallbackId memory_callback_id =
+        state.memory_callback_id;
+    state.callback = nullptr;
+    state.callback_arg = nullptr;
+    registry.requests.erase(it);
+    if (memory_callback_id != 0 && registry.memory_store != nullptr) {
+      registry.memory_store->CancelGetAsync(object_id, memory_callback_id);
+    }
+  }
+  if (callback != nullptr) {
+    callback(std::move(status), callback_arg);
+  }
+}
 
 // Implements setting the transient RUNNING_IN_RAY_GET and RUNNING_IN_RAY_WAIT states.
 // These states override the RUNNING state of a task.
@@ -169,67 +250,87 @@ TaskCounter::TaskCounter(ray::observability::MetricInterface &task_by_state_gaug
                          ray::observability::MetricInterface &actor_by_state_gauge)
     : task_by_state_gauge_(task_by_state_gauge),
       actor_by_state_gauge_(actor_by_state_gauge) {
+  // On change we only retract keys that just dropped to zero (emit their final 0).
+  // Live keys are re-asserted every tick by the ForEachEntry loop in RecordMetrics,
+  // so emitting them here too would double-record. This split keeps each key
+  // recorded exactly once per tick.
   counter_.SetOnChangeCallback(
-      [this](const std::tuple<std::string, TaskStatusType, bool>
-                 &key) ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_) mutable {
-        if (std::get<1>(key) != TaskStatusType::kRunning) {
-          return;
-        }
-        const auto &func_name = std::get<0>(key);
-        const auto is_retry = std::get<2>(key);
-        const int64_t running_total = counter_.Get(key);
-        const int64_t num_in_get = running_in_get_counter_.Get({func_name, is_retry});
-        const int64_t num_in_wait = running_in_wait_counter_.Get({func_name, is_retry});
-        const int64_t num_getting_pinning_args =
-            pending_getting_and_pinning_args_fetch_counter_.Get({func_name, is_retry});
-        const auto is_retry_label = is_retry ? "1" : "0";
-        // RUNNING_IN_RAY_GET/WAIT are sub-states of RUNNING, so we need to subtract
-        // them out to avoid double-counting.
-        task_by_state_gauge_.Record(
-            running_total - num_in_get - num_in_wait - num_getting_pinning_args,
-            {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING)},
-             {"Name", func_name},
-             {"IsRetry", is_retry_label},
-             {"JobId", job_id_},
-             {"Source", "executor"}});
-        // Negate the metrics recorded from the submitter process for these tasks.
-        task_by_state_gauge_.Record(
-            -running_total,
-            {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::SUBMITTED_TO_WORKER)},
-             {"Name", func_name},
-             {"IsRetry", is_retry_label},
-             {"JobId", job_id_},
-             {"Source", "executor"}});
-        // Record sub-state for get.
-        task_by_state_gauge_.Record(
-            num_in_get,
-            {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING_IN_RAY_GET)},
-             {"Name", func_name},
-             {"IsRetry", is_retry_label},
-             {"JobId", job_id_},
-             {"Source", "executor"}});
-        // Record sub-state for wait.
-        task_by_state_gauge_.Record(
-            num_in_wait,
-            {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING_IN_RAY_WAIT)},
-             {"Name", func_name},
-             {"IsRetry", is_retry_label},
-             {"JobId", job_id_},
-             {"Source", "executor"}});
-        // Record sub-state for pending args fetch.
-        task_by_state_gauge_.Record(
-            num_getting_pinning_args,
-            {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::GETTING_AND_PINNING_ARGS)},
-             {"Name", func_name},
-             {"IsRetry", is_retry_label},
-             {"JobId", job_id_},
-             {"Source", "executor"}});
-      });
+      [this](const std::tuple<std::string, TaskStatusType, bool> &key)
+          ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_) mutable {
+            if (counter_.Get(key) == 0) {
+              RecordRunningTaskBreakdown(key, /*running_total=*/0);
+            }
+          });
+}
+
+void TaskCounter::RecordRunningTaskBreakdown(
+    const std::tuple<std::string, TaskStatusType, bool> &key, int64_t running_total) {
+  if (std::get<1>(key) != TaskStatusType::kRunning) {
+    return;
+  }
+  const auto &func_name = std::get<0>(key);
+  const auto is_retry = std::get<2>(key);
+  const int64_t num_in_get = running_in_get_counter_.Get({func_name, is_retry});
+  const int64_t num_in_wait = running_in_wait_counter_.Get({func_name, is_retry});
+  const int64_t num_getting_pinning_args =
+      pending_getting_and_pinning_args_fetch_counter_.Get({func_name, is_retry});
+  const auto is_retry_label = is_retry ? "1" : "0";
+  // RUNNING_IN_RAY_GET/WAIT are sub-states of RUNNING, so we need to subtract
+  // them out to avoid double-counting.
+  task_by_state_gauge_.Record(
+      running_total - num_in_get - num_in_wait - num_getting_pinning_args,
+      {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING)},
+       {"Name", func_name},
+       {"IsRetry", is_retry_label},
+       {"JobId", job_id_},
+       {"Source", "executor"}});
+  // Negate the metrics recorded from the submitter process for these tasks.
+  task_by_state_gauge_.Record(
+      -running_total,
+      {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::SUBMITTED_TO_WORKER)},
+       {"Name", func_name},
+       {"IsRetry", is_retry_label},
+       {"JobId", job_id_},
+       {"Source", "executor"}});
+  // Record sub-state for get.
+  task_by_state_gauge_.Record(
+      num_in_get,
+      {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING_IN_RAY_GET)},
+       {"Name", func_name},
+       {"IsRetry", is_retry_label},
+       {"JobId", job_id_},
+       {"Source", "executor"}});
+  // Record sub-state for wait.
+  task_by_state_gauge_.Record(
+      num_in_wait,
+      {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::RUNNING_IN_RAY_WAIT)},
+       {"Name", func_name},
+       {"IsRetry", is_retry_label},
+       {"JobId", job_id_},
+       {"Source", "executor"}});
+  // Record sub-state for pending args fetch.
+  task_by_state_gauge_.Record(
+      num_getting_pinning_args,
+      {{"State", rpc::TaskStatus_Name(rpc::TaskStatus::GETTING_AND_PINNING_ARGS)},
+       {"Name", func_name},
+       {"IsRetry", is_retry_label},
+       {"JobId", job_id_},
+       {"Source", "executor"}});
 }
 
 void TaskCounter::RecordMetrics() {
   absl::MutexLock l(&mu_);
+  // Re-assert every live RUNNING-state entry each tick, not just transitions: the
+  // metrics backend clears gauge observations after each export (#56405), so a
+  // long-running task that hasn't transitioned would otherwise drop out of the
+  // gauge. FlushOnChangeCallbacks still emits the final 0 for keys that just
+  // dropped to zero (erased from the counter, so ForEachEntry won't visit them).
   counter_.FlushOnChangeCallbacks();
+  counter_.ForEachEntry([this](const std::tuple<std::string, TaskStatusType, bool> &key,
+                               int64_t running_total)
+                            ABSL_EXCLUSIVE_LOCKS_REQUIRED(&mu_) {
+                              RecordRunningTaskBreakdown(key, running_total);
+                            });
   if (IsActor()) {
     float running_tasks = 0.0;
     float idle = 0.0;
@@ -319,6 +420,7 @@ CoreWorker::CoreWorker(
     std::unique_ptr<ActorManager> actor_manager,
     instrumented_io_context &task_execution_service,
     std::unique_ptr<worker::TaskEventBuffer> task_event_buffer,
+    std::unique_ptr<observability::RayEventRecorderInterface> ray_task_event_recorder,
     uint32_t pid,
     ray::observability::MetricInterface &task_by_state_gauge,
     ray::observability::MetricInterface &actor_by_state_gauge,
@@ -365,6 +467,7 @@ CoreWorker::CoreWorker(
       max_direct_call_object_size_(RayConfig::instance().max_direct_call_object_size()),
       task_counter_(task_by_state_gauge, actor_by_state_gauge),
       task_event_buffer_(std::move(task_event_buffer)),
+      ray_task_event_recorder_(std::move(ray_task_event_recorder)),
       pid_(pid),
       actor_shutdown_callback_(options_.actor_shutdown_callback),
       runtime_env_json_serialization_cache_(kDefaultSerializationCacheCap),
@@ -377,7 +480,20 @@ CoreWorker::CoreWorker(
                               object_id]() { free_actor_object_callback(object_id); },
                              "CoreWorker.FreeActorObjectCallback");
           }),
+      max_free_local_objects_batch_size_(
+          static_cast<size_t>(RayConfig::instance().max_free_local_objects_batch_size())),
       clock_(clock) {
+  wait_async_ = std::make_shared<WaitAsyncRegistry>();
+  {
+    absl::MutexLock lock(&wait_async_->mu);
+    wait_async_->memory_store = memory_store_.get();
+  }
+  RAY_CHECK(RayConfig::instance().max_free_local_objects_batch_size() > 0)
+      << "max_free_local_objects_batch_size must be positive, got "
+      << RayConfig::instance().max_free_local_objects_batch_size();
+  RAY_CHECK(RayConfig::instance().free_local_objects_backlog_warn_objects_per_node() > 0)
+      << "free_local_objects_backlog_warn_objects_per_node must be positive, got "
+      << RayConfig::instance().free_local_objects_backlog_warn_objects_per_node();
   // Initialize task receivers.
   if (options_.worker_type == WorkerType::WORKER) {
     RAY_CHECK(options_.task_execution_callback != nullptr);
@@ -391,14 +507,20 @@ CoreWorker::CoreWorker(
                                   std::placeholders::_6,
                                   std::placeholders::_7,
                                   std::placeholders::_8,
-                                  std::placeholders::_9);
+                                  std::placeholders::_9,
+                                  std::placeholders::_10);
     actor_task_execution_arg_waiter_ = std::make_unique<ActorTaskExecutionArgWaiter>(
-        [this](const std::vector<rpc::ObjectReference> &args, int64_t tag) {
-          RAY_CHECK_OK(raylet_ipc_client_->WaitForActorCallArgs(args, tag))
+        [this](const std::vector<rpc::ObjectReference> &args,
+               const std::vector<bool> &is_move,
+               const TaskID &task_id,
+               int32_t attempt_number) {
+          RAY_CHECK_OK(raylet_ipc_client_->WaitForActorCallArgs(
+              args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
     task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
                                                     *task_event_buffer_,
+                                                    *ray_task_event_recorder_,
                                                     execute_task,
                                                     *actor_task_execution_arg_waiter_,
                                                     options_.initialize_thread_callback);
@@ -431,7 +553,8 @@ CoreWorker::CoreWorker(
     SetCurrentTaskId(task_id, /*attempt_number=*/0, "driver");
 
     // Add the driver task info.
-    if (task_event_buffer_->Enabled() &&
+    if ((task_event_buffer_->Enabled() ||
+         observability::RayTaskEventRecorder::Enabled()) &&
         !RayConfig::instance().task_events_skip_driver_for_test()) {
       auto spec = std::move(builder).ConsumeAndBuild();
       auto job_id = spec.JobId();
@@ -445,7 +568,12 @@ CoreWorker::CoreWorker(
           options_.session_name,
           GetCurrentNodeId(),
           std::make_shared<const TaskSpecification>(std::move(spec)));
-      task_event_buffer_->AddTaskEvent(std::move(task_event));
+      if (observability::RayTaskEventRecorder::Enabled()) {
+        ray_task_event_recorder_->AddEvents(task_event->ToRayEventInterfaces());
+      }
+      if (task_event_buffer_->Enabled()) {
+        task_event_buffer_->AddTaskEvent(std::move(task_event));
+      }
     }
   }
 
@@ -547,7 +675,18 @@ CoreWorker::CoreWorker(
 }
 
 CoreWorker::~CoreWorker() {
+  // Drain first so a completion already inside CompleteWaitAsync can finish
+  // CancelGetAsync while memory_store_ is still alive.
   WaitForShutdownComplete();
+  // Do not invoke the callbacks: this can run after Py_Finalize(). Graceful
+  // shutdown already cancelled pending waits (CancelAllWaitAsync). A
+  // non-empty map here means shutdown never ran; leak on process exit.
+  // Posted GetAsync still holds wait_async_; they miss the handle and return.
+  {
+    absl::MutexLock lock(&wait_async_->mu);
+    wait_async_->memory_store = nullptr;
+    wait_async_->requests.clear();
+  }
   RAY_LOG(INFO) << "Core worker is destructed";
 }
 
@@ -595,7 +734,8 @@ void CoreWorker::Disconnect(
   RecordMetrics();
 
   // Driver exiting.
-  if (options_.worker_type == WorkerType::DRIVER && task_event_buffer_->Enabled() &&
+  if (options_.worker_type == WorkerType::DRIVER &&
+      (task_event_buffer_->Enabled() || observability::RayTaskEventRecorder::Enabled()) &&
       !RayConfig::instance().task_events_skip_driver_for_test()) {
     auto task_event = std::make_unique<worker::TaskStatusEvent>(
         worker_context_->GetCurrentTaskID(),
@@ -606,7 +746,12 @@ void CoreWorker::Disconnect(
         /*is_actor_task_event=*/worker_context_->GetCurrentActorID().IsNil(),
         options_.session_name,
         GetCurrentNodeId());
-    task_event_buffer_->AddTaskEvent(std::move(task_event));
+    if (observability::RayTaskEventRecorder::Enabled()) {
+      ray_task_event_recorder_->AddEvents(task_event->ToRayEventInterfaces());
+    }
+    if (task_event_buffer_->Enabled()) {
+      task_event_buffer_->AddTaskEvent(std::move(task_event));
+    }
   }
 
   opencensus::stats::StatsExporter::ExportNow();
@@ -706,6 +851,10 @@ void CoreWorker::ForceExit(const rpc::WorkerExitType exit_type,
 
 const WorkerID &CoreWorker::GetWorkerID() const { return worker_context_->GetWorkerID(); }
 
+void CoreWorker::SetProducerFreedCallback(bool enabled, std::string concurrency_group) {
+  producer_freed_callback_ = {enabled, std::move(concurrency_group)};
+}
+
 void CoreWorker::SetCurrentTaskId(const TaskID &task_id,
                                   uint64_t attempt_number,
                                   const std::string &task_name) {
@@ -751,16 +900,83 @@ void CoreWorker::RegisterToGcs(int64_t worker_launch_time_ms,
   worker_data->set_worker_launched_time_ms(worker_launched_time_ms);
 
   gcs_client_->Workers().AsyncAdd(worker_data, nullptr);
+}
 
-  if (options_.worker_type == WorkerType::WORKER) {
-    // Watch for owner-worker death so finished streaming-generator tasks with
-    // unconsumed objects don't leak their actor-wide BP slot
-    gcs_client_->Workers().AsyncSubscribeToWorkerFailures(
-        [this](const rpc::WorkerDeltaData &worker_failure_data) {
-          HandleOwnerDied(WorkerID::FromBinary(worker_failure_data.worker_id()));
-        },
-        nullptr);
+void CoreWorker::SubscribeToOwnerWorkerFailure(const WorkerID &owner_worker_id) {
+  // The claim insert and the subscribe call happen under the same lock so
+  // they cannot interleave with HandleOwnerDied, which erases the claim and
+  // unsubscribes under mutex_ as well. Without this, a death sweep running
+  // between the insert and the subscribe could issue its unsubscribe first
+  // and tear down the watch this call is about to install (or leave an
+  // orphan watch whose claim is already gone). The accessor call only
+  // queues pubsub commands and never re-enters CoreWorker, so no callback
+  // can try to retake mutex_ from under us.
+  absl::MutexLock lock(&mutex_);
+  if (!subscribed_bp_owners_.insert(owner_worker_id).second) {
+    return;
   }
+  // Watch for this owner's death so its streaming-generator tasks parked in
+  // WaitUntilObjectConsumed / ReserveActorWideSlot get unblocked and finished
+  // tasks with unconsumed objects don't leak their actor-wide BP slot.
+  // Prefer weak_from_this over shared_from_this: we only need a weak
+  // capture (a strong one would cycle with gcs_client_), and
+  // shared_from_this can throw bad_weak_ptr.
+  std::weak_ptr<CoreWorker> weak_self = weak_from_this();
+  gcs_client_->Workers().AsyncSubscribeToWorkerFailure(
+      owner_worker_id,
+      [weak_self, owner_worker_id](const rpc::WorkerDeltaData &) {
+        std::shared_ptr<CoreWorker> self = weak_self.lock();
+        if (self != nullptr) {
+          self->HandleOwnerDied(owner_worker_id);
+        }
+      },
+      /*done=*/
+      [weak_self, owner_worker_id](const Status &subscribe_status) {
+        // The GCS does not replay messages published before the subscription
+        // was established. If the owner died in that window no notification
+        // will ever arrive, so fetch its liveness once to close the race.
+        // Also runs when AsyncResubscribe replays the subscription after a
+        // GCS failover, which can likewise drop a death notification.
+        //
+        // Keep the subscription bookkeeping when subscribe_status is non-OK:
+        // a failed subscribe usually means the GCS publisher died, and
+        // AsyncResubscribe replays the stored operation on reconnect.
+        // Releasing here would drop that replay entry and leave parked BP
+        // tasks unwatched.
+        std::shared_ptr<CoreWorker> self = weak_self.lock();
+        if (self == nullptr) {
+          return;
+        }
+        self->gcs_client_->Workers().AsyncGet(
+            owner_worker_id,
+            [weak_self, owner_worker_id, subscribe_status](
+                const Status &status,
+                const std::optional<rpc::WorkerTableData> &worker_data) {
+              std::shared_ptr<CoreWorker> fetch_self = weak_self.lock();
+              if (fetch_self == nullptr) {
+                return;
+              }
+              if (!status.ok()) {
+                // Transient Get failure. Keep the subscription: if the
+                // subscribe succeeded, death notifications still work; if it
+                // failed, AsyncResubscribe will retry.
+                return;
+              }
+              const bool definitely_dead =
+                  worker_data.has_value() && !worker_data->is_alive();
+              // Alive workers are always in the worker table (they add
+              // themselves on startup), but the table evicts old dead
+              // entries. A missing row after a successful subscribe therefore
+              // means dead-and-trimmed. If the subscribe failed, missing is
+              // ambiguous — keep the bookkeeping for AsyncResubscribe rather
+              // than sweeping BP state on no evidence.
+              const bool missing_after_successful_subscribe =
+                  !worker_data.has_value() && subscribe_status.ok();
+              if (definitely_dead || missing_after_successful_subscribe) {
+                fetch_self->HandleOwnerDied(owner_worker_id);
+              }
+            });
+      });
 }
 
 void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
@@ -779,11 +995,22 @@ void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
         to_erase.push_back(generator_id);
         // Mark the gen task canceled so the executor loop bails before the
         // next gen.send instead of running another iteration of user code.
+        absl::MutexLock canceled_lock(&canceled_tasks_mutex_);
         canceled_tasks_.insert(generator_id.TaskId());
       }
     }
     for (const auto &generator_id : to_erase) {
       generator_backpressure_states_.erase(generator_id);
+    }
+    if (subscribed_bp_owners_.erase(dead_owner) > 0) {
+      // The owner is dead; its keyed subscription can never fire again.
+      // Unsubscribe under mutex_ so this cannot interleave with a straggler
+      // SubscribeToOwnerWorkerFailure (which subscribes under mutex_ as
+      // well): a late unsubscribe landing after a fresh subscribe would tear
+      // down the new watch while its claim remains, leaving the owner
+      // unwatched. If a straggler registers after this sweep, its liveness
+      // fetch re-detects the death.
+      gcs_client_->Workers().AsyncUnsubscribeFromWorkerFailure(dead_owner);
     }
   }
   for (auto &entry : dead_entries) {
@@ -797,6 +1024,12 @@ void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
     if (entry.actor_metadata) {
       entry.actor_metadata->Teardown();
     }
+  }
+  // Wake every parked async streaming generator: the dead owner's tasks so they
+  // exit their now-disabled per-task waits, and any actor-wide reserver since
+  // the teardown above freed shared budget.
+  if (!dead_entries.empty()) {
+    NotifyAsyncGeneratorBackpressureUnblock(ObjectID::Nil(), /*notify_all=*/true);
   }
 }
 
@@ -1048,8 +1281,16 @@ Status CoreWorker::PutInLocalPlasmaStore(const RayObject &object,
                                          const ObjectID &object_id,
                                          bool pin_object) {
   bool object_exists = false;
-  RAY_RETURN_NOT_OK(plasma_store_provider_->Put(
-      object, object_id, /*owner_address=*/rpc_address_, &object_exists));
+  // producer_worker_id is populated to fire __on_object_freed__ callback when
+  // object generated by this actor is freed from this node.
+  // Task returns and Python's ray.put don't come here. Its callers store errors and
+  // re-executed tasks' returns, which this worker didn't produce, and C++ API puts,
+  // whose actors can't define `__on_object_freed__`.
+  RAY_RETURN_NOT_OK(plasma_store_provider_->Put(object,
+                                                object_id,
+                                                /*owner_address=*/rpc_address_,
+                                                /*producer_worker_id=*/WorkerID::Nil(),
+                                                &object_exists));
   if (!object_exists) {
     if (pin_object) {
       // Tell the raylet to pin the object **after** it is created.
@@ -1058,6 +1299,7 @@ Status CoreWorker::PutInLocalPlasmaStore(const RayObject &object,
           rpc_address_,
           {object_id},
           /*generator_id=*/ObjectID::Nil(),
+          /*producer_worker_id=*/WorkerID::Nil(),
           [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
             // RPC to the local raylet should never fail.
             if (!status.ok()) {
@@ -1097,6 +1339,7 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
     const std::vector<ObjectID> &contained_object_ids,
     ObjectID *object_id,
     std::shared_ptr<Buffer> *data,
+    bool intended_put,
     bool inline_small_object,
     const std::optional<std::string> &tensor_transport) {
   auto status = WaitForActorRegistered(contained_object_ids);
@@ -1122,13 +1365,15 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
                                                            free_actor_object_callback_);
   }
 
-  status = plasma_store_provider_->Create(metadata,
-                                          data_size,
-                                          *object_id,
-                                          /*owner_address=*/rpc_address_,
-                                          data,
-                                          /*created_by_worker=*/true,
-                                          is_experimental_mutable_object);
+  status = plasma_store_provider_->Create(
+      metadata,
+      data_size,
+      *object_id,
+      /*owner_address=*/rpc_address_,
+      intended_put ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
+      data,
+      /*created_by_worker=*/true,
+      is_experimental_mutable_object);
   if (!status.ok()) {
     RemoveLocalReference(*object_id);
     return status;
@@ -1149,7 +1394,13 @@ Status CoreWorker::CreateExisting(const std::shared_ptr<Buffer> &metadata,
                                   std::shared_ptr<Buffer> *data,
                                   bool created_by_worker) {
   return plasma_store_provider_->Create(
-      metadata, data_size, object_id, owner_address, data, created_by_worker);
+      metadata,
+      data_size,
+      object_id,
+      owner_address,
+      created_by_worker ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
+      data,
+      created_by_worker);
 }
 
 Status CoreWorker::ExperimentalChannelWriteAcquire(
@@ -1181,8 +1432,14 @@ Status CoreWorker::ExperimentalChannelSetError(const ObjectID &object_id) {
   return experimental_mutable_object_provider_->SetError(object_id);
 }
 
-Status CoreWorker::SealOwned(const ObjectID &object_id, bool pin_object) {
-  auto status = SealExisting(object_id, pin_object, ObjectID::Nil());
+Status CoreWorker::SealOwned(const ObjectID &object_id,
+                             bool pin_object,
+                             bool intended_put) {
+  auto status = SealExisting(object_id,
+                             pin_object,
+                             ObjectID::Nil(),
+                             /*owner_address=*/nullptr,
+                             /*record_producer=*/intended_put);
   if (status.ok()) {
     return status;
   }
@@ -1197,7 +1454,8 @@ Status CoreWorker::SealOwned(const ObjectID &object_id, bool pin_object) {
 Status CoreWorker::SealExisting(const ObjectID &object_id,
                                 bool pin_object,
                                 const ObjectID &generator_id,
-                                const std::unique_ptr<rpc::Address> &owner_address) {
+                                const std::unique_ptr<rpc::Address> &owner_address,
+                                bool record_producer) {
   RAY_RETURN_NOT_OK(plasma_store_provider_->Seal(object_id));
   if (pin_object) {
     // Tell the raylet to pin the object **after** it is created.
@@ -1206,6 +1464,7 @@ Status CoreWorker::SealExisting(const ObjectID &object_id,
         owner_address != nullptr ? *owner_address : rpc_address_,
         {object_id},
         generator_id,
+        record_producer ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
         [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.
           if (!status.ok()) {
@@ -1590,45 +1849,76 @@ Status CoreWorker::Wait(const std::vector<ObjectID> &ids,
   return Status::OK();
 }
 
-Status CoreWorker::Delete(const std::vector<ObjectID> &object_ids, bool local_only) {
-  absl::flat_hash_map<WorkerID, std::vector<ObjectID>> by_owner;
-  absl::flat_hash_map<WorkerID, rpc::Address> addresses;
-  // Group by owner id.
-  for (const auto &obj_id : object_ids) {
-    auto owner_address = GetOwnerAddressOrDie(obj_id);
-    auto worker_id = WorkerID::FromBinary(owner_address.worker_id());
-    by_owner[worker_id].push_back(obj_id);
-    addresses[worker_id] = owner_address;
+void CoreWorker::FinishWaitAsync(uint64_t handle, Status status) {
+  CompleteWaitAsync(*wait_async_, handle, std::move(status));
+}
+
+uint64_t CoreWorker::WaitAsync(const ObjectID &object_id,
+                               void (*callback)(Status status, void *callback_arg),
+                               void *callback_arg) {
+  rpc::Address owner_address;
+  Status owner_status = GetOwnerAddress(object_id, &owner_address);
+  if (!owner_status.ok()) {
+    callback(std::move(owner_status), callback_arg);
+    return 0;
   }
-  // Send a batch delete call per owner id.
-  for (const auto &entry : by_owner) {
-    if (entry.first != worker_context_->GetWorkerID()) {
-      RAY_LOG(INFO).WithField(entry.first)
-          << "Deleting remote objects " << entry.second.size();
-      auto conn = core_worker_client_pool_->GetOrConnect(addresses[entry.first]);
-      rpc::DeleteObjectsRequest request;
-      for (const auto &obj_id : entry.second) {
-        request.add_object_ids(obj_id.Binary());
+
+  uint64_t handle = 0;
+  {
+    absl::MutexLock lock(&wait_async_->mu);
+    // Once CancelAllWaitAsync has run, io_service_ is about to stop, so a new
+    // registration would never be posted. Fail fast instead of hanging.
+    if (!wait_async_->shutdown) {
+      // 0 is reserved for "already completed". Skip wraparound to 0.
+      ++wait_async_->next_handle;
+      if (wait_async_->next_handle == 0) {
+        ++wait_async_->next_handle;
       }
-      request.set_local_only(local_only);
-      conn->DeleteObjects(
-          request,
-          [object_ids](const Status &status, const rpc::DeleteObjectsReply &reply) {
-            if (status.ok()) {
-              RAY_LOG(INFO) << "Completed object delete request " << status;
-            } else {
-              RAY_LOG(ERROR) << "Failed to delete objects, status: " << status
-                             << ", object IDs: " << debug_string(object_ids);
-            }
+      handle = wait_async_->next_handle;
+      std::unique_ptr<WaitAsyncState> state = std::make_unique<WaitAsyncState>();
+      state->object_id = object_id;
+      state->callback = callback;
+      state->callback_arg = callback_arg;
+      wait_async_->requests[handle] = std::move(state);
+      // Store memory_callback_id under the lock so CancelWaitAsync cannot
+      // miss a queued GetAsync. The posted completion holds wait_async_, not
+      // ``this``; CompleteWaitAsync returns if the handle is already gone.
+      std::shared_ptr<WaitAsyncRegistry> registry = wait_async_;
+      wait_async_->requests[handle]->memory_callback_id = memory_store_->GetAsync(
+          object_id, [registry, handle](std::shared_ptr<RayObject>) {
+            CompleteWaitAsync(*registry, handle, Status::OK());
           });
     }
   }
-  // Also try to delete all objects locally.
-  Status status = DeleteImpl(object_ids, local_only);
-  if (status.IsIOError()) {
-    return Status::UnexpectedSystemExit(status.ToString());
-  } else {
-    return status;
+  if (handle == 0) {
+    callback(Status::Invalid("Core worker is shutting down."), callback_arg);
+    return 0;
+  }
+  return handle;
+}
+
+void CoreWorker::CancelWaitAsync(uint64_t handle) {
+  if (handle == 0) {
+    return;
+  }
+  FinishWaitAsync(handle, Status::Invalid("WaitAsync cancelled"));
+}
+
+void CoreWorker::CancelAllWaitAsync() {
+  // Collect handles under the lock, then finish outside it: CompleteWaitAsync
+  // takes registry.mu to unregister, so holding it here would deadlock.
+  std::vector<uint64_t> handles;
+  {
+    absl::MutexLock lock(&wait_async_->mu);
+    wait_async_->shutdown = true;
+    handles.reserve(wait_async_->requests.size());
+    for (const std::pair<const uint64_t, std::unique_ptr<WaitAsyncState>> &entry :
+         wait_async_->requests) {
+      handles.push_back(entry.first);
+    }
+  }
+  for (uint64_t handle : handles) {
+    FinishWaitAsync(handle, Status::Invalid("Core worker is shutting down."));
   }
 }
 
@@ -1713,7 +2003,7 @@ Status CoreWorker::GetLocationFromOwner(
   if (timeout_ms < 0) {
     ready_promise->get_future().wait();
   } else if (ready_promise->get_future().wait_for(
-                 std::chrono::microseconds(timeout_ms)) != std::future_status::ready) {
+                 std::chrono::milliseconds(timeout_ms)) != std::future_status::ready) {
     std::ostringstream stream;
     stream << "Failed querying object locations within " << timeout_ms
            << " milliseconds.";
@@ -2044,6 +2334,19 @@ std::vector<rpc::ObjectReference> CoreWorker::SubmitTask(
   return returned_refs;
 }
 
+std::optional<MoveState> CoreWorker::GetMoveState(const ObjectID &object_id) const {
+  return reference_counter_->GetMoveState(object_id);
+}
+
+std::vector<std::optional<MoveState>> CoreWorker::GetMoveStates(
+    const std::vector<ObjectID> &object_ids) const {
+  return reference_counter_->GetMoveStates(object_ids);
+}
+
+bool CoreWorker::HasConsumeOnceObjects() const {
+  return reference_counter_->HasConsumeOnceObjects();
+}
+
 Status CoreWorker::CreateActor(const RayFunction &function,
                                const std::vector<std::unique_ptr<TaskArg>> &args,
                                const ActorCreationOptions &actor_creation_options,
@@ -2243,6 +2546,12 @@ Status CoreWorker::CreateActor(const RayFunction &function,
     // for local driver. But the current code all go through the gcs right now.
     auto status = actor_creator_->RegisterActor(task_spec);
     if (!status.ok()) {
+      task_manager_->FailPendingTask(
+          task_spec.TaskId(), rpc::ErrorType::ACTOR_CREATION_FAILED, &status);
+      // Detached actor doesn't need ref counting.
+      if (!is_detached) {
+        RemoveActorHandleReference(actor_id);
+      }
       return status;
     }
     io_service_.post(
@@ -2265,6 +2574,17 @@ Status CoreWorker::CreatePlacementGroup(
         stream << kBundle_ResourceLabel << " is a system reserved resource, which is not "
                << "allowed to be used in placement group. ";
         return Status::Invalid(stream.str());
+      }
+      // Fractional demand >= 1 is invalid for unit-instance resources (GPU, TPU, etc.).
+      if (ResourceID(resource.first).IsUnitInstanceResource()) {
+        double value = resource.second;
+        if (value >= 1.0 && value != std::floor(value)) {
+          return Status::InvalidArgument(
+              absl::StrFormat("%s resource quantities >1 must be whole numbers. "
+                              "The specified quantity %g is invalid.",
+                              resource.first,
+                              value));
+        }
       }
     }
   }
@@ -2414,6 +2734,22 @@ Status CoreWorker::SubmitActorTask(
         actor_id.Hex()));
   }
 
+  // Nothing after this commit to MOVED fails the submit, so a committed move always has a
+  // consuming task. That task can still fail (for example, if the actor is dead), and the
+  // ref stays MOVED.
+  std::vector<ObjectID> arg_ids;
+  std::vector<size_t> arg_indices;
+  for (size_t i = 0; i < args.size(); i++) {
+    if (std::optional<ObjectID> arg_id = args[i]->GetReferenceId()) {
+      arg_ids.push_back(*arg_id);
+      arg_indices.push_back(i);
+    }
+  }
+  std::vector<bool> is_move;
+  if (!arg_ids.empty() && reference_counter_->HasConsumeOnceObjects()) {
+    RAY_ASSIGN_OR_RETURN(is_move, reference_counter_->TryCommitMoves(arg_ids));
+  }
+
   auto actor_handle = actor_manager_->GetActorHandle(actor_id);
   // Subscribe the actor state when we first submit the actor task. It is to reduce the
   // number of connections. The method is idempotent.
@@ -2464,6 +2800,11 @@ Status CoreWorker::SubmitActorTask(
                       /*label_selector=*/{},
                       /*fallback_strategy=*/{},
                       task_options.num_objects_per_yield);
+  for (size_t i = 0; i < is_move.size(); i++) {
+    if (is_move[i]) {
+      builder.SetArgIsMove(arg_indices[i]);
+    }
+  }
   // NOTE: placement_group_capture_child_tasks and runtime_env will
   // be ignored in the actor because we should always follow the actor's option.
 
@@ -2478,7 +2819,7 @@ Status CoreWorker::SubmitActorTask(
   TaskSpecification task_spec = std::move(builder).ConsumeAndBuild();
   RAY_LOG(DEBUG) << "Submitting actor task " << task_spec.DebugString();
   task_returns = task_manager_->AddPendingTask(
-      rpc_address_, task_spec, CurrentCallSite(), max_retries);
+      rpc_address_, task_spec, CurrentCallSite(), max_retries, task_options.consume_once);
   actor_task_submitter_->SubmitTask(task_spec);
   return Status::OK();
 }
@@ -2530,7 +2871,7 @@ Status CoreWorker::CancelTask(const ObjectID &object_id,
 bool CoreWorker::IsTaskCanceled(const TaskID &task_id) const {
   // Check if the task is canceled on executor side. Check the canceled_tasks_ which is
   // populated when CancelTask RPC is received.
-  absl::MutexLock lock(&mutex_);
+  absl::MutexLock lock(&canceled_tasks_mutex_);
   return canceled_tasks_.find(task_id) != canceled_tasks_.end();
 }
 
@@ -2726,6 +3067,7 @@ ResourceMappingType CoreWorker::GetResourceIDs() const {
 std::unique_ptr<worker::ProfileEvent> CoreWorker::CreateProfileEvent(
     const std::string &event_name) {
   return std::make_unique<worker::ProfileEvent>(*task_event_buffer_,
+                                                *ray_task_event_recorder_,
                                                 *worker_context_,
                                                 options_.node_ip_address,
                                                 event_name,
@@ -2787,11 +3129,23 @@ Status CoreWorker::AllocateReturnObject(const ObjectID &object_id,
           object_id, contained_object_ids, owner_address);
     }
 
+    // Force-inline a streaming generator's pre-yield completion error so the
+    // owner can copy it onto peeked EOF refs via the PushTask reply. Putting it
+    // in plasma would pin a copy the owner never learns to free (reply would
+    // look inlined). IsException() distinguishes this from the success None.
+    const std::shared_ptr<const TaskSpecification> current_task =
+        worker_context_->GetCurrentTask();
+    const bool inline_error = current_task != nullptr &&
+                              current_task->IsStreamingGenerator() &&
+                              object_id == current_task->ReturnId(0) &&
+                              RayObject(nullptr, metadata, {}).IsException();
+
     // Allocate a buffer for the return object.
-    if (static_cast<int64_t>(data_size) < max_direct_call_object_size_ &&
-        // ensure we don't exceed the limit if we allocate this object inline.
-        (*task_output_inlined_bytes + static_cast<int64_t>(data_size) <=
-         RayConfig::instance().task_rpc_inlined_bytes_limit())) {
+    if (inline_error ||
+        (static_cast<int64_t>(data_size) < max_direct_call_object_size_ &&
+         // ensure we don't exceed the limit if we allocate this object inline.
+         (*task_output_inlined_bytes + static_cast<int64_t>(data_size) <=
+          RayConfig::instance().task_rpc_inlined_bytes_limit()))) {
       data_buffer = std::make_shared<LocalMemoryBuffer>(data_size);
       *task_output_inlined_bytes += static_cast<int64_t>(data_size);
     } else {
@@ -2820,6 +3174,7 @@ Status CoreWorker::ExecuteTask(
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *return_objects,
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_return_objects,
     std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+    std::shared_ptr<RayObject> *streaming_generator_completion_error,
     ReferenceCounterInterface::ReferenceTableProto *borrowed_refs,
     bool *is_retryable_error,
     std::string *actor_repr_name,
@@ -2894,6 +3249,17 @@ Status CoreWorker::ExecuteTask(
                                                         rpc::TaskStatus::RUNNING,
                                                         /*include_task_info=*/false,
                                                         update));
+  worker::RecordTaskStatusEventToRecorderIfNeeded(*ray_task_event_recorder_,
+                                                  task_spec.TaskId(),
+                                                  task_spec.JobId(),
+                                                  task_spec.AttemptNumber(),
+                                                  task_spec,
+                                                  rpc::TaskStatus::RUNNING,
+                                                  clock_.NowUnixNanos(),
+                                                  options_.session_name,
+                                                  GetCurrentNodeId(),
+                                                  /*include_task_info=*/false,
+                                                  update);
 
   worker_context_->SetCurrentTask(task_spec);
   SetCurrentTaskId(task_spec.TaskId(), task_spec.AttemptNumber(), task_spec.GetName());
@@ -2984,6 +3350,7 @@ Status CoreWorker::ExecuteTask(
       return_objects,
       dynamic_return_objects,
       streaming_generator_returns,
+      streaming_generator_completion_error,
       creation_task_exception_pb_bytes,
       is_retryable_error,
       actor_repr_name,
@@ -3034,7 +3401,10 @@ Status CoreWorker::ExecuteTask(
     size_t erased = running_tasks_.erase(task_spec.TaskId());
     RAY_CHECK(erased == 1);
     // Clean up cancellation state for this task
-    canceled_tasks_.erase(task_spec.TaskId());
+    {
+      absl::MutexLock canceled_lock(&canceled_tasks_mutex_);
+      canceled_tasks_.erase(task_spec.TaskId());
+    }
     if (task_spec.IsNormalTask()) {
       resource_ids_.clear();
     }
@@ -3209,10 +3579,13 @@ bool CoreWorker::PinExistingReturnObject(const ObjectID &return_id,
     // Asynchronously ask the raylet to pin the object. Note that this can fail
     // if the raylet fails. We expect the owner of the object to handle that
     // case (e.g., by detecting the raylet failure and storing an error).
+    // The existing copy was created by an earlier execution, so this worker isn't its
+    // producer.
     local_raylet_rpc_client_->PinObjectIDs(
         owner_address,
         {return_id},
         generator_id,
+        /*producer_worker_id=*/WorkerID::Nil(),
         [return_id, pinned_return_object](const Status &pin_object_status,
                                           const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.
@@ -3293,11 +3666,19 @@ Status CoreWorker::ReportGeneratorItemReturns(
   const bool needs_consumed_updates =
       waiter->NeedsObjectConsumedUpdates() || actor_metadata != nullptr;
   if (needs_consumed_updates) {
-    absl::MutexLock lock(&mutex_);
-    auto &state = generator_backpressure_states_[generator_id];
-    state.waiter = waiter;
-    state.actor_metadata = actor_metadata;
-    state.owner_worker_id = WorkerID::FromBinary(owner_address.worker_id());
+    const auto owner_worker_id = WorkerID::FromBinary(owner_address.worker_id());
+    {
+      absl::MutexLock lock(&mutex_);
+      auto &state = generator_backpressure_states_[generator_id];
+      state.waiter = waiter;
+      state.actor_metadata = actor_metadata;
+      state.owner_worker_id = owner_worker_id;
+    }
+    // handles race where ReportGeneratorItemReturns is received after the owner has died.
+    // in this case generator_backpressure_states_ will be set but owner is dead.
+    // SubscribeToOwnerWorkerFailure ensures that the owner is alive and if not handle the
+    // cleanup by calling HandleOwnerDied again.
+    SubscribeToOwnerWorkerFailure(owner_worker_id);
   }
 
   client->ReportGeneratorItemReturns(
@@ -3308,6 +3689,7 @@ Status CoreWorker::ReportGeneratorItemReturns(
                        << "index: " << item_index;
         RAY_LOG(DEBUG) << "Total object consumed: " << waiter->TotalObjectConsumed()
                        << ". Total object generated: " << waiter->TotalObjectGenerated();
+        waiter->OnObjectReportAccepted();
         if (!status.ok()) {
           // If the request fails, we should just resume until task finishes without
           // backpressure.
@@ -3315,21 +3697,25 @@ Status CoreWorker::ReportGeneratorItemReturns(
               << "Failed to report streaming generator return "
                  "to the caller. The yield'ed ObjectRef may not be usable. "
               << status;
-        }
-        waiter->OnObjectReportAccepted();
-        if (!status.ok()) {
+
           waiter->OnObjectConsumed(waiter->TotalObjectGenerated());
           if (actor_metadata) {
             actor_metadata->Teardown();
           }
-          absl::MutexLock lock(&mutex_);
-          generator_backpressure_states_.erase(generator_id);
+          {
+            absl::MutexLock lock(&mutex_);
+            generator_backpressure_states_.erase(generator_id);
+          }
+          // The report to the owner failed, so we gave up on backpressure for
+          // this task (consumed == generated above). Wake it if an async
+          // generator is parked on the per-task wait, plus any actor-wide
+          // reserver since the Teardown above freed shared budget.
+          NotifyAsyncGeneratorBackpressureUnblock(
+              generator_id, /*notify_all=*/actor_metadata != nullptr);
         }
       });
 
-  // Backpressure if needed. See task_manager.h and search "backpressure" for protocol
-  // details.
-  return waiter->WaitUntilObjectConsumed();
+  return Status::OK();
 }
 
 void CoreWorker::RegisterGeneratorBackpressureState(
@@ -3337,17 +3723,23 @@ void CoreWorker::RegisterGeneratorBackpressureState(
     std::shared_ptr<TaskGeneratorBackpressureWaiter> waiter,
     std::shared_ptr<ActorTaskBackpressureMetadata> actor_metadata,
     const rpc::Address &owner_address) {
-  absl::MutexLock lock(&mutex_);
-  // Only insert if not present. The report path also writes this entry (with
-  // the same values); leaving an existing entry untouched avoids racing with
-  // any in-progress mutation there.
-  auto [it, inserted] = generator_backpressure_states_.try_emplace(generator_id);
-  if (!inserted) {
-    return;
+  {
+    absl::MutexLock lock(&mutex_);
+    // Only insert if not present. The report path also writes this entry (with
+    // the same values); leaving an existing entry untouched avoids racing with
+    // any in-progress mutation there.
+    auto [it, inserted] = generator_backpressure_states_.try_emplace(generator_id);
+    if (inserted) {
+      it->second.waiter = std::move(waiter);
+      it->second.actor_metadata = std::move(actor_metadata);
+      it->second.owner_worker_id = WorkerID::FromBinary(owner_address.worker_id());
+    }
   }
-  it->second.waiter = std::move(waiter);
-  it->second.actor_metadata = std::move(actor_metadata);
-  it->second.owner_worker_id = WorkerID::FromBinary(owner_address.worker_id());
+  // Any BP registration (per-task or actor-wide) needs owner-death sweeps:
+  // running tasks parked in WaitUntilObjectConsumed / ReserveActorWideSlot
+  // would otherwise hang, and finished actor-wide tasks would leak shared
+  // budget. call_once inside makes this cheap after the first registration.
+  SubscribeToOwnerWorkerFailure(WorkerID::FromBinary(owner_address.worker_id()));
 }
 
 void CoreWorker::MarkGeneratorBackpressureTaskFinished(const ObjectID &generator_id) {
@@ -3396,6 +3788,41 @@ bool CoreWorker::TeardownGeneratorBackpressureTask(const ObjectID &generator_id)
   return true;
 }
 
+void CoreWorker::SetAsyncGeneratorBackpressureUnblockNotify(const ObjectID &generator_id,
+                                                            void (*fn)(void *),
+                                                            void *ctx) {
+  absl::MutexLock lock(&generator_backpressure_notification_guard_);
+  generator_unblock_notifies_[generator_id] = std::make_pair(fn, ctx);
+}
+
+void CoreWorker::ClearAsyncGeneratorBackpressureUnblockNotify(
+    const ObjectID &generator_id) {
+  absl::MutexLock lock(&generator_backpressure_notification_guard_);
+  generator_unblock_notifies_.erase(generator_id);
+}
+
+void CoreWorker::NotifyAsyncGeneratorBackpressureUnblock(const ObjectID &generator_id,
+                                                         bool notify_all) {
+  // Hold generator_backpressure_notification_guard_ across the callback(s): this both
+  // excludes a concurrent ClearAsyncGeneratorBackpressureUnblockNotify (so the borrowed
+  // ctx stays valid for the duration of the call) and keeps a consistent lock
+  // order, since the mutex is always taken with the GIL released and the
+  // callback acquires the GIL only after.
+  absl::MutexLock lock(&generator_backpressure_notification_guard_);
+  if (notify_all) {
+    for (const auto &[id, cb] : generator_unblock_notifies_) {
+      if (cb.first != nullptr) {
+        cb.first(cb.second);
+      }
+    }
+  } else {
+    auto it = generator_unblock_notifies_.find(generator_id);
+    if (it != generator_unblock_notifies_.end() && it->second.first != nullptr) {
+      it->second.first(it->second.second);
+    }
+  }
+}
+
 void CoreWorker::HandleReportGeneratorItemReturns(
     rpc::ReportGeneratorItemReturnsRequest request,
     rpc::ReportGeneratorItemReturnsReply *reply,
@@ -3417,27 +3844,73 @@ void CoreWorker::HandleReportGeneratorItemReturns(
         send_reply_callback(status, nullptr, nullptr);
       },
       /*consumption_update_callback=*/
-      [this, worker_addr, generator_id = consumption_generator_id](
+      [this, worker_id, worker_addr, generator_id = consumption_generator_id](
           const Status &status, int64_t total_num_object_consumed) {
-        rpc::UpdateGeneratorBackpressureConsumedRequest update_request;
-        update_request.set_generator_id(generator_id.Binary());
-        update_request.set_total_num_object_consumed(
-            status.ok() ? total_num_object_consumed : -1);
-        auto client = core_worker_client_pool_->GetOrConnect(worker_addr);
-        client->UpdateGeneratorBackpressureConsumed(
-            std::move(update_request),
-            [generator_id](const Status &update_status,
-                           const rpc::UpdateGeneratorBackpressureConsumedReply &) {
-              if (!update_status.ok()) {
-                // The retryable RPC layer retries transient failures; a
-                // permanent failure usually means the executor is gone, in
-                // which case no one is blocked on the corresponding
-                // WaitUntilObjectConsumed. Still WARN so unexpected
-                // executor-side stalls (if any) are visible.
-                RAY_LOG(WARNING).WithField(generator_id)
-                    << "Failed to update generator consumed progress: " << update_status;
+        // This callback runs on every read from the stream, usually on the
+        // consumer's Python thread. Post the RPC to io_service_ so the gRPC send
+        // cost stays off that thread.
+        if (!status.ok()) {
+          // The stream was deleted. This teardown signal is never merged
+          // with consumed counts.
+          io_service_.post(
+              [this, worker_addr, generator_id]() {
+                SendGeneratorBackpressureConsumed(
+                    worker_addr, generator_id, /*total_num_object_consumed=*/-1);
+              },
+              "CoreWorker.UpdateGeneratorBackpressureConsumed");
+          return;
+        }
+        // While a send to this executor is still queued, a later read only raises
+        // the count that send will carry. The executor keeps the max consumed
+        // count, so it never needs the intermediate values. The key includes the
+        // worker because a retried task reports from a new worker, and its updates
+        // must not be merged into a send queued for the previous one.
+        const auto key = std::make_pair(generator_id, worker_id);
+        {
+          absl::MutexLock lock(&pending_consumed_updates_mu_);
+          auto [it, inserted] =
+              pending_consumed_updates_.try_emplace(key, total_num_object_consumed);
+          if (!inserted) {
+            it->second = std::max(it->second, total_num_object_consumed);
+            return;
+          }
+        }
+        io_service_.post(
+            [this, key, worker_addr]() {
+              int64_t latest_consumed;
+              {
+                absl::MutexLock lock(&pending_consumed_updates_mu_);
+                auto it = pending_consumed_updates_.find(key);
+                RAY_CHECK(it != pending_consumed_updates_.end());
+                latest_consumed = it->second;
+                pending_consumed_updates_.erase(it);
               }
-            });
+              SendGeneratorBackpressureConsumed(worker_addr, key.first, latest_consumed);
+            },
+            "CoreWorker.UpdateGeneratorBackpressureConsumed");
+      });
+}
+
+void CoreWorker::SendGeneratorBackpressureConsumed(const rpc::Address &worker_addr,
+                                                   const ObjectID &generator_id,
+                                                   int64_t total_num_object_consumed) {
+  rpc::UpdateGeneratorBackpressureConsumedRequest update_request;
+  update_request.set_generator_id(generator_id.Binary());
+  update_request.set_total_num_object_consumed(total_num_object_consumed);
+  auto client = core_worker_client_pool_->GetOrConnect(worker_addr);
+  client->UpdateGeneratorBackpressureConsumed(
+      std::move(update_request),
+      [generator_id](const Status &update_status,
+                     const rpc::UpdateGeneratorBackpressureConsumedReply &) {
+        if (!update_status.ok()) {
+          // The retryable RPC layer retries transient failures; a
+          // permanent failure usually means the executor is gone, in
+          // which case no one is blocked on the corresponding
+          // WaitUntilObjectConsumed. Still WARN so unexpected
+          // executor-side stalls (if any) are visible.
+          RAY_LOG(WARNING).WithField(generator_id)
+              << "Failed to update generator consumed progress: " << update_status;
+        }
       });
 }
 
@@ -3479,13 +3952,23 @@ void CoreWorker::HandleUpdateGeneratorBackpressureConsumed(
     const bool all_objects_consumed =
         waiter->TotalObjectConsumed() >= waiter->TotalObjectGenerated();
 
-    absl::MutexLock lock(&mutex_);
-    auto it = generator_backpressure_states_.find(generator_id);
-    if (it != generator_backpressure_states_.end() &&
-        (teardown || (it->second.task_finished &&
-                      (it->second.actor_metadata == nullptr || all_objects_consumed)))) {
-      generator_backpressure_states_.erase(it);
+    {
+      absl::MutexLock lock(&mutex_);
+      auto it = generator_backpressure_states_.find(generator_id);
+      if (it != generator_backpressure_states_.end() &&
+          (teardown ||
+           (it->second.task_finished &&
+            (it->second.actor_metadata == nullptr || all_objects_consumed)))) {
+        generator_backpressure_states_.erase(it);
+      }
     }
+
+    // Wake any async streaming generator parked on an asyncio.Event. Done after
+    // releasing mutex_ (the callback acquires the GIL). When this task uses
+    // the actor-wide cap, its consumption frees shared budget, so wake every
+    // registered async generator to re-check; otherwise only this one.
+    NotifyAsyncGeneratorBackpressureUnblock(generator_id,
+                                            /*notify_all=*/actor_metadata != nullptr);
   }
   send_reply_callback(Status::OK(), nullptr, nullptr);
 }
@@ -3613,7 +4096,11 @@ void CoreWorker::HandlePushTask(rpc::PushTaskRequest request,
   if (request.task_spec().type() == TaskType::ACTOR_CREATION_TASK ||
       request.task_spec().type() == TaskType::NORMAL_TASK) {
     auto job_id = JobID::FromBinary(request.task_spec().job_id());
-    worker_context_->MaybeInitializeJobInfo(job_id, request.task_spec().job_config());
+    if (worker_context_->MaybeInitializeJobInfo(job_id,
+                                                request.task_spec().job_config())) {
+      reference_counter_->SetLineagePinningEnabled(
+          worker_context_->ShouldPinObjectLineage());
+    }
     task_counter_.SetJobId(job_id);
   }
 
@@ -3627,6 +4114,9 @@ void CoreWorker::HandlePushTask(rpc::PushTaskRequest request,
   // For actor tasks, we just need to post a HandleActorTask instance to the task
   // execution service.
   if (request.task_spec().type() == TaskType::ACTOR_TASK) {
+    // Fire the args-fetch IPC eagerly on the gRPC handler thread so it is
+    // pipelined with any in-progress work on the task execution service.
+    task_receiver_->BeginActorTaskArgsFetch(request);
     task_execution_service_.post(
         [this,
          request = std::move(request),
@@ -3675,9 +4165,12 @@ void CoreWorker::HandleActorCallArgWaitComplete(
   // Post on the task execution event loop since this may trigger the
   // execution of a task that is now ready to run.
   task_execution_service_.post(
-      [this, tag = request.tag()] {
-        RAY_LOG(DEBUG) << "Actor task args are ready for tag: " << tag;
-        actor_task_execution_arg_waiter_->MarkReady(tag);
+      [this,
+       task_id = TaskID::FromBinary(request.task_id()),
+       attempt_number = request.attempt_number()] {
+        RAY_LOG(DEBUG).WithField(task_id)
+            << "Actor task args are ready for attempt " << attempt_number;
+        actor_task_execution_arg_waiter_->MarkReady(TaskAttempt{task_id, attempt_number});
       },
       "CoreWorker.MarkActorTaskArgsReady");
 
@@ -3893,6 +4386,24 @@ void CoreWorker::HandleUpdateObjectLocationBatch(
   for (const auto &object_location_update : object_location_updates) {
     const auto &object_id = ObjectID::FromBinary(object_location_update.object_id());
 
+    // Handle the primary moved update before the spill update if they are in the same
+    // message, since the owner records a spill only from the node that holds its primary
+    // copy. If promotion to primary and spilling both happen and are reported in the same
+    // message, we need to honor both.
+    if (object_location_update.has_primary_moved_to_node_id()) {
+      // The object was moved: the consumer's node now pins the primary copy,
+      // so the copy on the previous primary's node is freed.
+      const std::optional<NodeID> node_to_free =
+          reference_counter_->UpdateObjectPrimaryMoved(
+              object_id,
+              NodeID::FromBinary(object_location_update.primary_moved_to_node_id()));
+      if (node_to_free.has_value()) {
+        // TODO(CORE-4992): reconstruction on the previous primary's node while this
+        // free is pending there can lose the new copy.
+        FreeObjectOnNodesAsync(object_id, {*node_to_free});
+      }
+    }
+
     if (object_location_update.has_spilled_location_update()) {
       AddSpilledObjectLocationOwner(
           object_id,
@@ -3900,6 +4411,7 @@ void CoreWorker::HandleUpdateObjectLocationBatch(
           object_location_update.spilled_location_update().spilled_to_local_storage()
               ? node_id
               : NodeID::Nil(),
+          node_id,
           object_location_update.has_generator_id()
               ? std::optional<ObjectID>(
                     ObjectID::FromBinary(object_location_update.generator_id()))
@@ -3930,6 +4442,7 @@ void CoreWorker::AddSpilledObjectLocationOwner(
     const ObjectID &object_id,
     const std::string &spilled_url,
     const NodeID &spilled_node_id,
+    const NodeID &reporter_node_id,
     const std::optional<ObjectID> &generator_id) {
   RAY_LOG(DEBUG).WithField(object_id).WithField(spilled_node_id)
       << "Received object spilled location update for object, which has been spilled "
@@ -3950,8 +4463,8 @@ void CoreWorker::AddSpilledObjectLocationOwner(
     }
   }
 
-  auto reference_exists =
-      reference_counter_->HandleObjectSpilled(object_id, spilled_url, spilled_node_id);
+  auto reference_exists = reference_counter_->HandleObjectSpilled(
+      object_id, spilled_url, spilled_node_id, reporter_node_id);
   if (!reference_exists) {
     RAY_LOG(DEBUG).WithField(object_id) << "Object not found";
   }
@@ -3964,11 +4477,6 @@ void CoreWorker::AddObjectLocationOwner(const ObjectID &object_id,
         << "Attempting to add object location for a dead node. Ignoring this request.";
     return;
   }
-  auto reference_exists = reference_counter_->AddObjectLocation(object_id, node_id);
-  if (!reference_exists) {
-    RAY_LOG(DEBUG).WithField(object_id) << "Object not found";
-  }
-
   // For generator tasks where we haven't yet received the task reply, the
   // internal ObjectRefs may not be added yet, so we don't find out about these
   // until the task finishes.
@@ -3984,7 +4492,11 @@ void CoreWorker::AddObjectLocationOwner(const ObjectID &object_id,
       // ObjectID so that we can update its location.
       reference_counter_->AddDynamicReturn(object_id, maybe_generator_id);
     }
-    RAY_UNUSED(reference_counter_->AddObjectLocation(object_id, node_id));
+  }
+  if (!reference_counter_->AddObjectLocation(object_id, node_id)) {
+    // The ref may be dropped and free objects sent before this report arrives, so free
+    // the additional copies here.
+    FreeObjectOnNodesAsync(object_id, {node_id});
   }
 }
 
@@ -4142,6 +4654,7 @@ void CoreWorker::CancelTaskOnExecutor(TaskID task_id,
     requested_task_running = main_thread_task_id_ == task_id;
 
     if (requested_task_running) {
+      absl::MutexLock canceled_lock(&canceled_tasks_mutex_);
       canceled_tasks_.insert(task_id);
     }
   }
@@ -4198,6 +4711,7 @@ void CoreWorker::CancelActorTaskOnExecutor(WorkerID caller_worker_id,
         is_running = running_tasks_.find(task_id) != running_tasks_.end();
 
         if (is_running) {
+          absl::MutexLock canceled_lock(&canceled_tasks_mutex_);
           canceled_tasks_.insert(task_id);
         }
       }
@@ -4362,39 +4876,6 @@ void CoreWorker::HandleLocalGC(rpc::LocalGCRequest request,
     send_reply_callback(
         Status::NotImplemented("GC callback not defined"), nullptr, nullptr);
   }
-}
-
-void CoreWorker::HandleDeleteObjects(rpc::DeleteObjectsRequest request,
-                                     rpc::DeleteObjectsReply *reply,
-                                     rpc::SendReplyCallback send_reply_callback) {
-  std::vector<ObjectID> object_ids;
-  for (const auto &obj_id : request.object_ids()) {
-    object_ids.push_back(ObjectID::FromBinary(obj_id));
-  }
-  auto status = DeleteImpl(object_ids, request.local_only());
-  send_reply_callback(status, nullptr, nullptr);
-}
-
-Status CoreWorker::DeleteImpl(const std::vector<ObjectID> &object_ids, bool local_only) {
-  // Release the object from plasma. This does not affect the object's ref
-  // count. If this was called from a non-owning worker, then a warning will be
-  // logged and the object will not get released.
-  reference_counter_->FreePlasmaObjects(object_ids);
-
-  // Store an error in the in-memory store to indicate that the plasma value is
-  // no longer reachable.
-  memory_store_->Delete(object_ids);
-  for (const auto &object_id : object_ids) {
-    RAY_LOG(DEBUG).WithField(object_id) << "Freeing object";
-    memory_store_->Put(RayObject(rpc::ErrorType::OBJECT_FREED),
-                       object_id,
-                       reference_counter_->HasReference(object_id));
-  }
-
-  // We only delete from plasma, which avoids hangs (issue #7105). In-memory
-  // objects can only be deleted once the ref count goes to 0.
-  absl::flat_hash_set<ObjectID> plasma_object_ids(object_ids.begin(), object_ids.end());
-  return plasma_store_provider_->Delete(plasma_object_ids, local_only);
 }
 
 void CoreWorker::HandleSpillObjects(rpc::SpillObjectsRequest request,
@@ -4614,6 +5095,36 @@ void CoreWorker::HandlePlasmaObjectReady(rpc::PlasmaObjectReadyRequest request,
   send_reply_callback(Status::OK(), nullptr, nullptr);
 }
 
+void CoreWorker::HandleOnObjectFreed(rpc::OnObjectFreedRequest request,
+                                     rpc::OnObjectFreedReply *reply,
+                                     rpc::SendReplyCallback send_reply_callback) {
+  if (HandleWrongRecipient(WorkerID::FromBinary(request.intended_worker_id()),
+                           send_reply_callback)) {
+    return;
+  }
+  ScheduleOnObjectFreedHook(ObjectID::FromBinary(request.object_id()));
+  send_reply_callback(Status::OK(), nullptr, nullptr);
+}
+
+void CoreWorker::ScheduleOnObjectFreedHook(const ObjectID &object_id) {
+  // The hook's flag and concurrency group are set, and the actor's executors created, on
+  // the task execution thread, so they are read there.
+  task_execution_service_.post(
+      [this, object_id]() {
+        if (!producer_freed_callback_.enabled || task_receiver_ == nullptr ||
+            options_.on_object_freed_callback == nullptr) {
+          RAY_LOG(DEBUG).WithField(object_id)
+              << "Ignoring a freed object: this worker's actor has no "
+                 "__on_object_freed__ hook.";
+          return;
+        }
+        task_receiver_->RunOnActorExecutor(producer_freed_callback_.concurrency_group,
+                                           [callback = options_.on_object_freed_callback,
+                                            object_id]() { callback(object_id); });
+      },
+      "CoreWorker.ScheduleOnObjectFreedHook");
+}
+
 void CoreWorker::SetActorId(const ActorID &actor_id) {
   absl::MutexLock lock(&mutex_);
   RAY_CHECK(actor_id_.IsNil());
@@ -4730,6 +5241,18 @@ void CoreWorker::RecordTaskLogStart(const TaskID &task_id,
       rpc::TaskStatus::NIL,
       /*include_task_info=*/false,
       worker::TaskStatusEvent::TaskStateUpdate(task_log_info)));
+  worker::RecordTaskStatusEventToRecorderIfNeeded(
+      *ray_task_event_recorder_,
+      task_id,
+      worker_context_->GetCurrentJobID(),
+      attempt_number,
+      *current_task,
+      rpc::TaskStatus::NIL,
+      clock_.NowUnixNanos(),
+      options_.session_name,
+      GetCurrentNodeId(),
+      /*include_task_info=*/false,
+      worker::TaskStatusEvent::TaskStateUpdate(task_log_info));
 }
 
 void CoreWorker::RecordTaskLogEnd(const TaskID &task_id,
@@ -4751,6 +5274,18 @@ void CoreWorker::RecordTaskLogEnd(const TaskID &task_id,
       rpc::TaskStatus::NIL,
       /*include_task_info=*/false,
       worker::TaskStatusEvent::TaskStateUpdate(task_log_info)));
+  worker::RecordTaskStatusEventToRecorderIfNeeded(
+      *ray_task_event_recorder_,
+      task_id,
+      worker_context_->GetCurrentJobID(),
+      attempt_number,
+      *current_task,
+      rpc::TaskStatus::NIL,
+      clock_.NowUnixNanos(),
+      options_.session_name,
+      GetCurrentNodeId(),
+      /*include_task_info=*/false,
+      worker::TaskStatusEvent::TaskStateUpdate(task_log_info));
 }
 
 void CoreWorker::UpdateTaskIsDebuggerPaused(const TaskID &task_id,
@@ -4769,6 +5304,18 @@ void CoreWorker::UpdateTaskIsDebuggerPaused(const TaskID &task_id,
       rpc::TaskStatus::NIL,
       /*include_task_info=*/false,
       worker::TaskStatusEvent::TaskStateUpdate(is_debugger_paused)));
+  worker::RecordTaskStatusEventToRecorderIfNeeded(
+      *ray_task_event_recorder_,
+      task_id,
+      worker_context_->GetCurrentJobID(),
+      running_task_it->second.AttemptNumber(),
+      running_task_it->second,
+      rpc::TaskStatus::NIL,
+      clock_.NowUnixNanos(),
+      options_.session_name,
+      GetCurrentNodeId(),
+      /*include_task_info=*/false,
+      worker::TaskStatusEvent::TaskStateUpdate(is_debugger_paused));
 }
 
 void CoreWorker::AsyncRetryTask(TaskSpecification &spec, uint32_t delay_ms) {
@@ -4797,16 +5344,89 @@ std::shared_ptr<RayletClientInterface> CoreWorker::GetRayletRpcClient(
 
 void CoreWorker::FreeObjectOnNodesAsync(const ObjectID &object_id,
                                         const absl::flat_hash_set<NodeID> &locations) {
-  rpc::FreeLocalObjectsRequest request;
-  request.add_object_ids(object_id.Binary());
+  RAY_LOG(DEBUG) << absl::StrFormat("Freeing object %s asynchronously via request.",
+                                    object_id.Hex());
 
+  const size_t warn_backlog = static_cast<size_t>(
+      RayConfig::instance().free_local_objects_backlog_warn_objects_per_node());
   for (const auto &node_id : locations) {
-    auto client = GetRayletRpcClient(node_id);
-    if (client == nullptr) {
-      continue;
+    {
+      absl::MutexLock lock(&free_batch_mu_);
+      std::deque<ObjectID> &queue = free_pending_[node_id];
+      queue.push_back(object_id);
+      // Warn on first crossing the threshold, then every 1024 objects. Keep
+      // buffering; never drop.
+      if (queue.size() >= warn_backlog && (queue.size() - warn_backlog) % 1024 == 0) {
+        RAY_LOG(WARNING) << "FreeLocalObjects backlog for node " << node_id << " is "
+                         << queue.size()
+                         << " objects; it is draining slowly or is unreachable.";
+      }
     }
-    client->FreeLocalObjects(request);
+    SendFreeLocalObjectsBatchIfNeeded(node_id);
   }
+}
+
+void CoreWorker::SendFreeLocalObjectsBatchIfNeeded(const NodeID &node_id) {
+  rpc::FreeLocalObjectsRequest request;
+  {
+    absl::MutexLock lock(&free_batch_mu_);
+    if (free_in_flight_.contains(node_id)) {
+      // If there's an in-flight request, the queue will be sent once the request
+      // is replied from the raylet.
+      return;
+    }
+    absl::flat_hash_map<NodeID, std::deque<ObjectID>>::iterator it =
+        free_pending_.find(node_id);
+    if (it == free_pending_.end()) {
+      // No queue for this node; an entry is erased as soon as its queue drains, so
+      // a present entry is always non-empty.
+      return;
+    }
+    std::deque<ObjectID> &queue = it->second;
+    const size_t n = std::min(max_free_local_objects_batch_size_, queue.size());
+    request.mutable_object_ids()->Reserve(static_cast<int>(n));
+    for (size_t i = 0; i < n; i++) {
+      request.add_object_ids(queue.front().Binary());
+      queue.pop_front();
+    }
+    if (queue.empty()) {
+      free_pending_.erase(it);
+    }
+    free_in_flight_.insert(node_id);
+  }
+
+  std::shared_ptr<RayletClientInterface> client = GetRayletRpcClient(node_id);
+  if (client == nullptr) {
+    // Node is gone: clear in-flight and drop its queue so it cannot wedge.
+    absl::MutexLock lock(&free_batch_mu_);
+    free_in_flight_.erase(node_id);
+    free_pending_.erase(node_id);
+    return;
+  }
+  // Safe to capture `this`: the reply runs on io_service_, which is stopped
+  // before the CoreWorker is destroyed during shutdown.
+  client->FreeLocalObjects(
+      request, [this, node_id](const Status &status, const rpc::FreeLocalObjectsReply &) {
+        {
+          absl::MutexLock lock(&free_batch_mu_);
+          free_in_flight_.erase(node_id);
+          if (!status.ok()) {
+            // The retryable client only surfaces an error once the node is dead;
+            // its copies died with it, so drop the queue instead of wedging.
+            absl::flat_hash_map<NodeID, std::deque<ObjectID>>::iterator it =
+                free_pending_.find(node_id);
+            const size_t dropped = (it == free_pending_.end()) ? 0 : it->second.size();
+            if (it != free_pending_.end()) {
+              free_pending_.erase(it);
+            }
+            RAY_LOG(INFO).WithField(node_id)
+                << "FreeLocalObjects RPC failed (" << status << "); dropping " << dropped
+                << " buffered free request(s) for this node, which is likely dead.";
+            return;
+          }
+        }
+        SendFreeLocalObjectsBatchIfNeeded(node_id);
+      });
 }
 
 }  // namespace ray::core

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import os
 from typing import (
@@ -13,6 +14,10 @@ from typing import (
     Union,
 )
 
+from fastapi import HTTPException
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 import ray
 from ray import serve
 from ray._common.usage.usage_lib import TagKey, record_extra_usage_tag
@@ -23,10 +28,15 @@ from ray.llm._internal.serve.constants import (
     MODEL_RESPONSE_BATCH_TIMEOUT_MS,
     RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING,
     RAYLLM_VLLM_ENGINE_CLS_ENV,
+    get_llm_serve_runtime_env,
 )
 from ray.llm._internal.serve.core.configs.llm_config import (
     DiskMultiplexConfig,
     LLMConfig,
+)
+from ray.llm._internal.serve.core.configs.openai_api_models import (
+    ModelCard,
+    to_model_metadata,
 )
 from ray.llm._internal.serve.core.engine.protocol import LLMEngine
 from ray.llm._internal.serve.core.protocol import LLMServerProtocol, RawRequestInfo
@@ -39,6 +49,7 @@ from ray.llm._internal.serve.utils.lora_serve_utils import (
     LoraModelLoader,
 )
 from ray.llm._internal.serve.utils.server_utils import (
+    get_response_for_error,
     get_serve_request_id,
 )
 
@@ -63,6 +74,93 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 T = TypeVar("T")
+
+# Time a cancelled request has to unwind after the ASGI disconnect before it's cancelled.
+_DISCONNECT_UNWIND_TIMEOUT_S = 5.0
+
+
+class _DisconnectOnCancelMiddleware:
+    """Deliver a cancelled request to the native engine app as an ASGI disconnect.
+
+    Serve cancels the request task on client disconnect or request timeout. vLLM's
+    `with_cancellation` leaks its handler task when cancelled from outside, so the engine
+    keeps generating. vLLM aborts the engine request when it receives `http.disconnect`.
+    Remove once https://github.com/vllm-project/vllm/pull/55790 ships in the pinned vLLM.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        disconnected = asyncio.Event()
+
+        async def receive_or_disconnect() -> Message:
+            receive_task = asyncio.ensure_future(receive())
+            disconnect_task = asyncio.ensure_future(disconnected.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    [receive_task, disconnect_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                receive_task.cancel()
+                disconnect_task.cancel()
+            if receive_task in done:
+                return receive_task.result()
+            return {"type": "http.disconnect"}
+
+        async def send_until_disconnect(message: Message) -> None:
+            # Serve already responded to the client when it cancelled the request.
+            if not disconnected.is_set():
+                await send(message)
+
+        app_task = asyncio.create_task(
+            self.app(scope, receive_or_disconnect, send_until_disconnect)
+        )
+        try:
+            await asyncio.shield(app_task)
+        except asyncio.CancelledError:
+            disconnected.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(app_task, timeout=_DISCONNECT_UNWIND_TIMEOUT_S)
+            raise
+
+
+class _ResolveLoRAMiddleware:
+    """Resolve a requested LoRA before the native engine handles HTTP."""
+
+    def __init__(self, app: ASGIApp, *, server: "LLMServer") -> None:
+        self.app = app
+        self._server = server
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and serve.get_multiplexed_model_id():
+            try:
+                await self._server._maybe_resolve_lora_from_multiplex()
+            except HTTPException as exc:
+                # User middleware runs outside Starlette's ExceptionMiddleware.
+                error = get_response_for_error(exc, get_serve_request_id())
+                response = JSONResponse(
+                    error.model_dump(), status_code=exc.status_code, headers=exc.headers
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _add_middleware_to_built_app(app, middleware_cls, **options) -> None:
+    """Add a middleware to an app that already built its middleware stack.
+
+    vLLM's `build_app` eagerly builds the app stack, so calling `add_middleware` afterward fails.
+    Clearing the cached stack lets Starlette rebuild it lazily with the new middleware, while keeping
+    `app` as a FastAPI app so subclasses can still add routes.
+    """
+    app.middleware_stack = None
+    app.add_middleware(middleware_cls, **options)
 
 
 def _merge_replica_actor_and_child_actor_bundles(
@@ -99,6 +197,23 @@ def _merge_replica_actor_and_child_actor_bundles(
     return [merged_first_bundle] + [
         copy.copy(bundle) for bundle in child_actor_bundles[1:]
     ]
+
+
+def _add_openai_models_retrieve_route(app, llm_config: LLMConfig) -> None:
+    """Mount GET /v1/models/{id} on a native engine ASGI app.
+
+    Native engine apps (vLLM, SGLang) expose only GET /v1/models (list). Direct
+    streaming clients call openai_client.models.retrieve(...) like the
+    OpenAiIngress path, so add the single-model retrieve route here.
+    """
+    model_id = llm_config.model_id
+    model_card = to_model_metadata(model_id, llm_config)
+
+    @app.get("/v1/models/{model:path}", response_model=ModelCard)
+    async def _get_model(model: str):
+        if model != model_id:
+            raise HTTPException(status_code=404, detail=f"Unknown model: {model}")
+        return model_card
 
 
 class LLMServer(LLMServerProtocol):
@@ -198,27 +313,11 @@ class LLMServer(LLMServerProtocol):
             await asyncio.wait_for(self._start_engine(), timeout=ENGINE_START_TIMEOUT_S)
 
     async def __serve_build_asgi_app__(self):
-        from fastapi import HTTPException
-
-        from ray.llm._internal.serve.core.configs.openai_api_models import (
-            ModelCard,
-            to_model_metadata,
-        )
-
         app = await self.engine.build_asgi_app()
-
-        # vLLM's native ASGI app only exposes `GET /v1/models` (list); add
-        # `GET /v1/models/{id}` so direct-streaming clients can call
-        # `openai_client.models.retrieve(...)` like the OpenAiIngress path.
-        model_id = self._llm_config.model_id
-        model_card = to_model_metadata(model_id, self._llm_config)
-
-        @app.get("/v1/models/{model:path}", response_model=ModelCard)
-        async def _get_model(model: str):
-            if model != model_id:
-                raise HTTPException(status_code=404, detail=f"Unknown model: {model}")
-            return model_card
-
+        # Native vLLM ASGI handlers bypass LLMServer's LoRA-resolving methods.
+        _add_middleware_to_built_app(app, _ResolveLoRAMiddleware, server=self)
+        _add_middleware_to_built_app(app, _DisconnectOnCancelMiddleware)
+        _add_openai_models_retrieve_route(app, self._llm_config)
         return app
 
     def _init_multiplex_loader(
@@ -546,8 +645,7 @@ class LLMServer(LLMServerProtocol):
         )
 
     async def check_health(self) -> None:
-        """
-        Check the health of the replica. Does not return anything. Raise error when
+        """Check the health of the replica. Does not return anything. Raise error when
         the engine is dead and needs to be restarted.
         """
         if self.engine is None:
@@ -562,8 +660,8 @@ class LLMServer(LLMServerProtocol):
         """Serve request-router hook, polled by the controller.
 
         Surfaces this replica's routing stats (the engine's KV-events endpoint
-        for KV-aware routing); the deployment's ``KVRouterActor`` reads them off
-        the ``LongPoll`` replica snapshot to register the worker.
+        for KV-aware routing); the LLMRouter's own ``KVTokenTracker``
+        reads them off the ``LongPoll`` replica snapshot to register the worker.
         """
         if self.engine is None:
             return {}
@@ -733,6 +831,30 @@ class LLMServer(LLMServerProtocol):
     async def llm_config(self) -> Optional[LLMConfig]:
         return self._llm_config
 
+    async def __del__(self) -> None:
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            await engine.shutdown()
+
+    @staticmethod
+    def _maybe_update_with_engine_env_vars(engine_config, ray_actor_options: dict):
+        """Seed replica env_vars with engine-derived vars (e.g. fractional-GPU
+        VLLM_RAY_PER_WORKER_GPUS) so the engine subprocess inherits them.
+
+        Explicit user-provided env vars win over derived ones.
+        """
+        engine_env_vars = engine_config.get_runtime_env_with_local_env_vars().get(
+            "env_vars", {}
+        )
+        if not engine_env_vars:
+            return
+        runtime_env = ray_actor_options["runtime_env"]
+        # ``or {}`` guards an explicit ``env_vars: None`` in the user config.
+        runtime_env["env_vars"] = {
+            **engine_env_vars,
+            **(runtime_env.get("env_vars") or {}),
+        }
+
     @classmethod
     def get_deployment_options(cls, llm_config: "LLMConfig"):
         engine_config = llm_config.get_engine_config()
@@ -786,6 +908,13 @@ class LLMServer(LLMServerProtocol):
             **ray_actor_options.get("runtime_env", {}),
             **(llm_config.runtime_env if llm_config.runtime_env else {}),
         }
+
+        # Engine-derived vars before the replica defaults, so the precedence is
+        # user config > engine-derived > replica defaults.
+        cls._maybe_update_with_engine_env_vars(engine_config, ray_actor_options)
+        ray_actor_options["runtime_env"] = get_llm_serve_runtime_env(
+            ray_actor_options["runtime_env"]
+        )
         deployment_options["ray_actor_options"] = ray_actor_options
 
         return deployment_options

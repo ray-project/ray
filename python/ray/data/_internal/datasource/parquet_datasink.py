@@ -1,4 +1,5 @@
 import logging
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
@@ -19,7 +20,6 @@ from ray.data.datasource.filename_provider import FilenameProvider
 if TYPE_CHECKING:
     import pyarrow
 
-WRITE_FILE_MAX_ATTEMPTS = 10
 WRITE_FILE_RETRY_MAX_BACKOFF_SECONDS = 32
 FILE_FORMAT = "parquet"
 
@@ -179,6 +179,7 @@ class ParquetDatasink(_FileDatasink):
         arrow_parquet_args: Optional[Dict[str, Any]] = None,
         min_rows_per_file: Optional[int] = None,
         max_rows_per_file: Optional[int] = None,
+        min_bytes_per_file: Optional[int] = None,
         filesystem: Optional["pyarrow.fs.FileSystem"] = None,
         try_create_dir: bool = True,
         open_stream_args: Optional[Dict[str, Any]] = None,
@@ -196,7 +197,30 @@ class ParquetDatasink(_FileDatasink):
         self.arrow_parquet_args = arrow_parquet_args
         self.min_rows_per_file = min_rows_per_file
         self.max_rows_per_file = max_rows_per_file
+        self.min_bytes_per_file = min_bytes_per_file
         self.partition_cols = partition_cols
+
+        if self.partition_cols and self.min_rows_per_file is not None:
+            warnings.warn(
+                "Using `min_rows_per_file` with non-empty `partition_cols` is "
+                "deprecated and will no longer be supported after February 2027. "
+                "Use `repartition(num_blocks=..., keys=partition_cols)` and "
+                "`max_rows_per_file` instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+
+        if self.min_bytes_per_file is not None and self.min_bytes_per_file <= 0:
+            raise ValueError("min_bytes_per_file must be a positive integer")
+
+        if self.min_bytes_per_file is not None and any(
+            value is not None
+            for value in (self.min_rows_per_file, self.max_rows_per_file)
+        ):
+            raise ValueError(
+                "min_bytes_per_file cannot be used with min_rows_per_file or "
+                "max_rows_per_file"
+            )
 
         if self.min_rows_per_file is not None and self.max_rows_per_file is not None:
             if self.min_rows_per_file > self.max_rows_per_file:
@@ -296,7 +320,7 @@ class ParquetDatasink(_FileDatasink):
             write_blocks_to_path,
             description=f"write '{filename}' to '{self.path}'",
             match=self._data_context.retried_io_errors,
-            max_attempts=WRITE_FILE_MAX_ATTEMPTS,
+            max_attempts=self._data_context.io_retry_max_attempts,
             max_backoff_s=WRITE_FILE_RETRY_MAX_BACKOFF_SECONDS,
         )
 
@@ -310,13 +334,13 @@ class ParquetDatasink(_FileDatasink):
         # Check if filename is already templatized
         if "{i}" in filename:
             # Filename is already templatized, but may need file extension
-            if FILE_FORMAT not in filename:
+            if not filename.endswith(f".{FILE_FORMAT}"):
                 # Add file extension to templatized filename
                 basename_template = f"{filename}.{FILE_FORMAT}"
             else:
                 # Already has extension, use as-is
                 basename_template = filename
-        elif FILE_FORMAT not in filename:
+        elif not filename.endswith(f".{FILE_FORMAT}"):
             # No extension and not templatized, add extension and template
             basename_template = f"{filename}-{{i}}.{FILE_FORMAT}"
         else:
@@ -388,3 +412,7 @@ class ParquetDatasink(_FileDatasink):
     @property
     def min_rows_per_write(self) -> Optional[int]:
         return self.min_rows_per_file
+
+    @property
+    def min_bytes_per_write(self) -> Optional[int]:
+        return self.min_bytes_per_file

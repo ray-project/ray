@@ -27,6 +27,7 @@
 #include "ray/gcs_rpc_client/accessors/actor_info_accessor.h"
 #include "ray/gcs_rpc_client/rpc_client.h"
 #include "ray/observability/fake_metric.h"
+#include "ray/rpc/authentication/authentication_token_loader.h"
 #include "ray/util/network_util.h"
 #include "ray/util/path_utils.h"
 #include "ray/util/raii.h"
@@ -105,6 +106,9 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
         /*storage_operation_latency_in_ms_histogram=*/
         storage_operation_latency_in_ms_histogram_,
         /*storage_operation_count_counter=*/storage_operation_count_counter_,
+        /*redis_request_payload_bytes_sum=*/redis_request_payload_bytes_sum_,
+        /*redis_response_payload_bytes_sum=*/redis_response_payload_bytes_sum_,
+        /*redis_command_count_counter=*/redis_command_count_counter_,
         /*resource_usage_gauge=*/fake_resource_usage_gauge_,
         scheduler_placement_time_ms_histogram_,
         /*health_check_rpc_latency_ms_histogram=*/
@@ -134,22 +138,27 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
   }
 
   void TearDown() override {
-    client_io_service_->poll();
-    client_io_service_->stop();
-    client_io_service_thread_->join();
+    DrainAndStop(*client_io_service_, *client_io_service_thread_);
     gcs_client_->Disconnect();
     gcs_client_.reset();
 
-    server_io_service_->poll();
-    server_io_service_->stop();
+    DrainAndStop(*server_io_service_, *server_io_service_thread_);
     rpc::DrainServerCallExecutor();
-    server_io_service_thread_->join();
     gcs_server_->Stop();
     gcs_server_.reset();
     if (!no_redis_) {
       TestSetupUtil::FlushAllRedisServers();
     }
     rpc::ResetServerCallExecutor();
+  }
+
+  // Run the handlers already queued on `io_context`, then stop it, all on `thread`,
+  // which is inside run(). Calling poll() from the test thread instead would run
+  // those handlers there while `thread` keeps running others, so GCS handlers that
+  // check they are on the io thread would fail at random.
+  static void DrainAndStop(instrumented_io_context &io_context, std::thread &thread) {
+    io_context.post([&io_context]() { io_context.stop(); }, "GcsClientTest.DrainAndStop");
+    thread.join();
   }
 
   // Each GcsClient has its own const cluster_id, so to reconnect we re-create the client.
@@ -167,13 +176,12 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
 
   void StampContext(grpc::ClientContext &context) {
     context.AddMetadata(kClusterIdKey, gcs_client_->GetClusterId().Hex());
+    rpc::AuthenticationTokenLoader::instance().GetToken()->SetMetadata(context);
   }
 
   void RestartGcsServer() {
     RAY_LOG(INFO) << "Stopping GCS service, port = " << gcs_server_->GetPort();
-    server_io_service_->poll();
-    server_io_service_->stop();
-    server_io_service_thread_->join();
+    DrainAndStop(*server_io_service_, *server_io_service_thread_);
     gcs_server_->Stop();
     gcs_server_.reset();
     RAY_LOG(INFO) << "Finished stopping GCS service.";
@@ -200,6 +208,9 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
         /*storage_operation_latency_in_ms_histogram=*/
         storage_operation_latency_in_ms_histogram_,
         /*storage_operation_count_counter=*/storage_operation_count_counter_,
+        /*redis_request_payload_bytes_sum=*/redis_request_payload_bytes_sum_,
+        /*redis_response_payload_bytes_sum=*/redis_response_payload_bytes_sum_,
+        /*redis_command_count_counter=*/redis_command_count_counter_,
         /*resource_usage_gauge=*/fake_resource_usage_gauge_,
         scheduler_placement_time_ms_histogram_,
         /*health_check_rpc_latency_ms_histogram=*/
@@ -390,8 +401,15 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
     return WaitReady(promise.get_future(), timeout_ms_);
   }
 
-  void RegisterSelf(rpc::GcsNodeInfo local_node_info) {
-    gcs_client_->Nodes().RegisterSelf(std::move(local_node_info), nullptr);
+  // Waits for the reply: a caller that only sleeps can have its next request
+  // overtake the registration, e.g. when a gRPC connection left over from the
+  // previous test's server makes the registration retry about 1 s later.
+  bool RegisterSelf(rpc::GcsNodeInfo local_node_info) {
+    std::promise<bool> promise;
+    gcs_client_->Nodes().RegisterSelf(
+        std::move(local_node_info),
+        [&promise](Status status) { promise.set_value(status.ok()); });
+    return WaitReady(promise.get_future(), timeout_ms_);
   }
 
   bool RegisterNode(const rpc::GcsNodeInfo &node_info) {
@@ -444,6 +462,17 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
     std::promise<bool> promise;
     gcs_client_->Workers().AsyncSubscribeToWorkerFailures(
         subscribe, [&promise](Status status) { promise.set_value(status.ok()); });
+    return WaitReady(promise.get_future(), timeout_ms_);
+  }
+
+  bool SubscribeToWorkerFailure(
+      const WorkerID &worker_id,
+      const rpc::ItemCallback<rpc::WorkerDeltaData> &subscribe) {
+    std::promise<bool> promise;
+    gcs_client_->Workers().AsyncSubscribeToWorkerFailure(
+        worker_id, subscribe, [&promise](Status status) {
+          promise.set_value(status.ok());
+        });
     return WaitReady(promise.get_future(), timeout_ms_);
   }
 
@@ -500,6 +529,9 @@ class GcsClientTest : public ::testing::TestWithParam<bool> {
   observability::FakeGauge task_events_stored_gauge_;
   observability::FakeHistogram storage_operation_latency_in_ms_histogram_;
   observability::FakeCounter storage_operation_count_counter_;
+  observability::FakeCounter redis_request_payload_bytes_sum_;
+  observability::FakeCounter redis_response_payload_bytes_sum_;
+  observability::FakeCounter redis_command_count_counter_;
   observability::FakeCounter fake_dropped_events_counter_;
   observability::FakeGauge fake_resource_usage_gauge_;
   observability::FakeHistogram scheduler_placement_time_ms_histogram_;
@@ -527,6 +559,7 @@ TEST_P(GcsClientTest, TestCheckAlive) {
   request.add_node_ids(node_info2->node_id());
   {
     grpc::ClientContext context;
+    StampContext(context);
     context.set_deadline(std::chrono::system_clock::now() + 1s);
     rpc::CheckAliveReply reply;
     ASSERT_TRUE(stub->CheckAlive(&context, request, &reply).ok());
@@ -538,6 +571,7 @@ TEST_P(GcsClientTest, TestCheckAlive) {
   ASSERT_TRUE(RegisterNode(*node_info1));
   {
     grpc::ClientContext context;
+    StampContext(context);
     context.set_deadline(std::chrono::system_clock::now() + 1s);
     rpc::CheckAliveReply reply;
     ASSERT_TRUE(stub->CheckAlive(&context, request, &reply).ok());
@@ -565,6 +599,7 @@ TEST_P(GcsClientTest, TestGcsClientCheckAlive) {
     ASSERT_EQ(nodes_alive.size(), 2);
     ASSERT_FALSE(nodes_alive[0]);
     ASSERT_FALSE(nodes_alive[1]);
+    ASSERT_TRUE(gcs_client_->Nodes().IsGcsLeader());
   }
 
   ASSERT_TRUE(RegisterNode(*node_info1));
@@ -575,6 +610,7 @@ TEST_P(GcsClientTest, TestGcsClientCheckAlive) {
     ASSERT_EQ(nodes_alive.size(), 2);
     ASSERT_TRUE(nodes_alive[0]);
     ASSERT_FALSE(nodes_alive[1]);
+    ASSERT_TRUE(gcs_client_->Nodes().IsGcsLeader());
   }
 }
 
@@ -641,7 +677,7 @@ TEST_P(GcsClientTest, TestNodeInfo) {
   ASSERT_TRUE(SubscribeToNodeAddressAndLivenessChange(on_subscribe));
 
   // Register local node to GCS.
-  RegisterSelf(*gcs_node1_info);
+  ASSERT_TRUE(RegisterSelf(*gcs_node1_info));
   std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
   // Register a node to GCS.
@@ -664,7 +700,7 @@ TEST_P(GcsClientTest, TestUnregisterNode) {
   NodeID node_id = NodeID::FromBinary(gcs_node_info->node_id());
 
   // Register local node to GCS.
-  RegisterSelf(*gcs_node_info);
+  ASSERT_TRUE(RegisterSelf(*gcs_node_info));
   std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
   // Unregister local node from GCS.
@@ -730,6 +766,44 @@ TEST_P(GcsClientTest, TestWorkerInfo) {
   // Report a worker failure to GCS when this worker is actually exist.
   ASSERT_TRUE(ReportWorkerFailure(worker_data));
   WaitForExpectedCount(worker_failure_count, 2);
+}
+
+TEST_P(GcsClientTest, TestWorkerFailureKeyedSubscription) {
+  // A keyed subscription must only deliver failures of the subscribed
+  // worker, so a worker death fans out to the subscribers interested in that
+  // worker instead of every subscriber on the channel.
+  const auto owner_worker_id = WorkerID::FromRandom();
+  std::atomic<int> owner_failure_count(0);
+  auto on_owner_failure = [&owner_failure_count,
+                           owner_worker_id](const rpc::WorkerDeltaData &delta) {
+    // Any misrouted delivery of another worker's failure fails here.
+    EXPECT_EQ(WorkerID::FromBinary(delta.worker_id()), owner_worker_id);
+    ++owner_failure_count;
+  };
+  ASSERT_TRUE(SubscribeToWorkerFailure(owner_worker_id, on_owner_failure));
+
+  // Report failures of unrelated workers first, then the subscribed one.
+  // Publishes are processed in order, so once the subscribed worker's
+  // failure arrives, any (erroneous) delivery of the earlier unrelated
+  // failures would already have fired the EXPECT_EQ above.
+  for (int i = 0; i < 10; i++) {
+    auto worker_data = GenWorkerTableData();
+    worker_data->mutable_worker_address()->set_worker_id(WorkerID::FromRandom().Binary());
+    ASSERT_TRUE(ReportWorkerFailure(worker_data));
+  }
+  auto owner_data = GenWorkerTableData();
+  owner_data->mutable_worker_address()->set_worker_id(owner_worker_id.Binary());
+  ASSERT_TRUE(ReportWorkerFailure(owner_data));
+  WaitForExpectedCount(owner_failure_count, 1);
+
+  // After unsubscribing and resubscribing, delivery resumes exactly once per
+  // failure. The unsubscribe and subsequent subscribe commands are sequenced
+  // through the same command queue, so this also verifies the unsubscribe
+  // path leaves the channel in a clean state.
+  gcs_client_->Workers().AsyncUnsubscribeFromWorkerFailure(owner_worker_id);
+  ASSERT_TRUE(SubscribeToWorkerFailure(owner_worker_id, on_owner_failure));
+  ASSERT_TRUE(ReportWorkerFailure(owner_data));
+  WaitForExpectedCount(owner_failure_count, 2);
 }
 
 TEST_P(GcsClientTest, TestJobTableResubscribe) {
@@ -1059,6 +1133,21 @@ TEST_P(GcsClientTest, TestRegisterHeadNode) {
       ASSERT_TRUE(node.state() == rpc::GcsNodeInfo::DEAD);
     }
   }
+}
+
+TEST_P(GcsClientTest, TestReregisterSameHeadNode) {
+  auto head_node_info = GenNodeInfo(1);
+  head_node_info->set_is_head_node(true);
+  ASSERT_TRUE(RegisterNode(*head_node_info));
+
+  // A retry after losing the registration reply must not treat this head as
+  // a different head replacing the existing one.
+  ASSERT_TRUE(RegisterNode(*head_node_info));
+
+  const auto nodes = GetNodeInfoList();
+  ASSERT_EQ(nodes.size(), 1);
+  EXPECT_EQ(nodes[0].node_id(), head_node_info->node_id());
+  EXPECT_EQ(nodes[0].state(), rpc::GcsNodeInfo::ALIVE);
 }
 
 TEST_P(GcsClientTest, TestInternalKVDelByPrefix) {

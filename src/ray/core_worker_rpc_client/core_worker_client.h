@@ -158,12 +158,6 @@ class CoreWorkerClient : public std::enable_shared_from_this<CoreWorkerClient>,
                          override)
 
   VOID_RPC_CLIENT_METHOD(CoreWorkerService,
-                         DeleteObjects,
-                         grpc_client_,
-                         /*method_timeout_ms*/ -1,
-                         override)
-
-  VOID_RPC_CLIENT_METHOD(CoreWorkerService,
                          SpillObjects,
                          grpc_client_,
                          /*method_timeout_ms*/ -1,
@@ -183,6 +177,12 @@ class CoreWorkerClient : public std::enable_shared_from_this<CoreWorkerClient>,
 
   VOID_RPC_CLIENT_METHOD(CoreWorkerService,
                          PlasmaObjectReady,
+                         grpc_client_,
+                         /*method_timeout_ms*/ -1,
+                         override)
+
+  VOID_RPC_CLIENT_METHOD(CoreWorkerService,
+                         OnObjectFreed,
                          grpc_client_,
                          /*method_timeout_ms*/ -1,
                          override)

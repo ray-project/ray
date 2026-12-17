@@ -1,42 +1,68 @@
 import logging
+import math
 import os
 import threading
 import time
 import typing
 from typing import Dict, List, Optional, Tuple
 
+import ray
 from ray.data._internal.actor_autoscaler import (
     create_actor_autoscaler,
 )
-from ray.data._internal.cluster_autoscaler import create_cluster_autoscaler
+from ray.data._internal.cluster_autoscaler import (
+    ClusterAutoscaler,
+    create_cluster_autoscaler,
+)
 from ray.data._internal.execution import create_ranker
 from ray.data._internal.execution.backpressure_policy import (
     BackpressurePolicy,
     get_backpressure_policies,
 )
-from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.block_ref_counter import (
+    BlockRefCounter,
+    NoOpBlockRefCounter,
+)
+from ray.data._internal.execution.bundle_queue import ExactMultipleSize
 from ray.data._internal.execution.dataset_state import DatasetState
 from ray.data._internal.execution.execution_callback import ExecutionCallback
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
+from ray.data._internal.execution.external_consumer_tasks import (
+    ExternalConsumerTasks,
+)
 from ray.data._internal.execution.interfaces import (
+    ExecutionOptions,
     Executor,
     OutputIterator,
     PhysicalOperator,
     RefBundle,
 )
+from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.metadata_fetcher import make_metadata_fetcher
+from ray.data._internal.execution.no_progress_guard import NoProgressGuard
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+)
+from ray.data._internal.execution.operators.map_operator import MapOperator
+from ray.data._internal.execution.operators.output_splitter import OutputSplitter
+from ray.data._internal.execution.resource_bank import ResourceBank, ResourceBankBase
 from ray.data._internal.execution.resource_manager import (
     ResourceManager,
 )
 from ray.data._internal.execution.streaming_executor_state import (
+    WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+    CompletedTasks,
     OpState,
     OutputBackpressureGuard,
     Topology,
     build_streaming_topology,
     format_op_state_summary,
     process_completed_tasks,
+    process_external_consumer_tasks,
     select_operator_to_run,
     update_operator_states,
 )
@@ -55,11 +81,16 @@ from ray.data._internal.operator_schema_exporter import (
 )
 from ray.data._internal.progress import get_progress_manager
 from ray.data._internal.stats import DatasetStats, Timer, _StatsManager
+from ray.data._internal.stats_summary_actor import report_stats_summary
 from ray.data.context import OK_PREFIX, WARN_PREFIX, DataContext
+from ray.exceptions import UserCodeException
 from ray.util.debug import log_once
 from ray.util.metrics import Gauge
 
 if typing.TYPE_CHECKING:
+    from ray.data._internal.execution.interfaces.op_runtime_metrics import (
+        OpRuntimeMetrics,
+    )
     from ray.data._internal.issue_detection.issue_detector_manager import (
         IssueDetectorManager,
     )
@@ -101,6 +132,110 @@ def _log_ray_data_env_vars() -> None:
         logger.debug("No RAY_DATA environment variables set.")
 
 
+def _reconstruction_unsupported_reason(
+    dag: PhysicalOperator,
+    options: ExecutionOptions,
+    tracks_external_consumer_tasks: bool = False,
+) -> Optional[str]:
+    """Why Ray Data lineage reconstruction can't run this plan, or ``None``.
+
+    Only plans made entirely of map operators fed by a source are supported,
+    optionally ending in a split whose consumers report the tasks that consume
+    its outputs.
+
+    A map operator whose bundler slices blocks (strict streaming repartition) is
+    not supported either: it splits one block across several tasks, but the
+    lineage graph records whole-block dependencies, so reconstructing any of
+    those tasks would drop or duplicate rows. An equal split also slices blocks,
+    but in a task that writes each slice to a new block. The lineage graph has
+    no record of those blocks, so losing one fails the dataset instead.
+
+    ``preserve_order`` is not supported either. A reconstruction attempt is
+    submitted under a fresh task index, so the ordered output queue would emit
+    the re-produced rows after every task submitted before it.
+
+    Args:
+        dag: The physical plan's output operator.
+        options: The execution options of the dataset being executed.
+        tracks_external_consumer_tasks: Whether the executor's external
+            consumers report every task that consumes its outputs. See
+            ``StreamingExecutor.enable_external_consumer_tasks``.
+
+    Returns:
+        A reason for the warning log, or ``None`` if the plan is supported.
+    """
+    if options.preserve_order:
+        return "it runs with preserve_order=True"
+    for op in dag.post_order_iter():
+        if isinstance(op, InputDataBuffer):
+            continue
+        if isinstance(op, MapOperator) and not isinstance(
+            op._block_ref_bundler._strategy, ExactMultipleSize
+        ):
+            continue
+        # A split's outputs are only covered when its consumers report the
+        # tasks that consume them, so a pull-based split stays unsupported.
+        if isinstance(op, OutputSplitter) and tracks_external_consumer_tasks:
+            continue
+        return f"it contains operator {op.name!r}"
+    return None
+
+
+def _disable_data_reconstruction_if_unsupported(
+    dag: PhysicalOperator,
+    options: ExecutionOptions,
+    dataset_id: str,
+    tracks_external_consumer_tasks: bool = False,
+) -> bool:
+    """Whether Ray Data lineage reconstruction must be disabled for this plan
+    (see ``_reconstruction_unsupported_reason``).
+
+    Warns once per dataset when disabling, since Ray Core lineage reconstruction
+    is also off for this job and a lost object will fail the dataset.
+
+    Args:
+        dag: The physical plan's output operator.
+        options: The execution options of the dataset being executed.
+        dataset_id: The ID of the dataset being executed.
+        tracks_external_consumer_tasks: Whether the executor's external
+            consumers report every task that consumes its outputs. See
+            ``StreamingExecutor.enable_external_consumer_tasks``.
+
+    Returns:
+        True if the plan contains an operator reconstruction does not support,
+        or requires ordered output.
+    """
+    reason = _reconstruction_unsupported_reason(
+        dag, options, tracks_external_consumer_tasks
+    )
+    if reason is None:
+        return False
+    if log_once(f"ray_data_reconstruction_unsupported_{dataset_id}"):
+        logger.warning(
+            f"Ray Data lineage reconstruction is disabled for dataset "
+            f"{dataset_id}: {reason}, which reconstruction doesn't support. Ray "
+            "Core lineage reconstruction is also disabled for this job, so a lost "
+            "object will fail the dataset."
+        )
+    return True
+
+
+def _mark_external_consumer_producer(dag: PhysicalOperator) -> None:
+    """Mark the operator whose outputs leave the executor to external consumer
+    tasks, so its reconstructed outputs aren't released to an operator.
+
+    Args:
+        dag: The physical plan's output operator.
+    """
+    if isinstance(dag, OutputSplitter):
+        producer = dag.input_dependencies[0]
+    else:
+        producer = dag
+    # A producer that isn't lineage-tracked runs no tasks to reconstruct.
+    if isinstance(producer, LineageReconstructionMixin):
+        producer.set_has_external_consumer()
+
+
 class StreamingExecutor(Executor, threading.Thread):
     """A streaming Dataset executor.
 
@@ -115,8 +250,23 @@ class StreamingExecutor(Executor, threading.Thread):
         self,
         data_context: DataContext,
         dataset_id: str = "unknown_dataset",
+        has_external_consumer: bool = True,
     ):
+        """Initialize the executor.
+
+        Args:
+            data_context: The DataContext for this execution.
+            dataset_id: The ID of the dataset being executed.
+            has_external_consumer: Whether an external consumer (an iterator
+                or ``streaming_split``) pulls the output. False when the caller
+                drains every output bundle itself (``Dataset.materialize`` and
+                ``write_datasink``); the terminal operator's output reads then
+                skip the resource-budget limit.
+        """
         self._data_context = data_context
+        self._has_external_consumer = has_external_consumer
+        # Resolved once so the backend can't change mid-execution.
+        self._actor_only_backend = actor_only_backend_enabled(data_context)
         self._ranker = create_ranker()
         self._start_time: Optional[float] = None
         self._initial_stats: Optional[DatasetStats] = None
@@ -128,6 +278,10 @@ class StreamingExecutor(Executor, threading.Thread):
         self._shutdown_lock = threading.RLock()
         self._execution_started = False
         self._shutdown = False
+        # Wakes the scheduling loop from its end-of-step wait. Set by consumer
+        # activity, by the metadata fetcher publishing results, and by
+        # shutdown().
+        self._scheduler_wakeup = threading.Event()
 
         # Internal execution state shared across thread boundaries. We run the control
         # loop on a separate thread so that it doesn't become stalled between
@@ -136,6 +290,17 @@ class StreamingExecutor(Executor, threading.Thread):
         self._output_node: Optional[Tuple[PhysicalOperator, OpState]] = None
         self._backpressure_policies: List[BackpressurePolicy] = []
         self._op_schema: Dict[PhysicalOperator, Schema] = {}
+        self._lineage_tracker: Optional[LineageTracker] = None
+        # Live object-store accounting. Only the actor-only backend feeds it, so
+        # it stays None (and every ResourceBank method is unreachable) otherwise.
+        self._resource_bank: Optional[ResourceBankBase] = (
+            ResourceBank(
+                data_context=data_context,
+                has_external_consumer=self._has_external_consumer,
+            )
+            if self._actor_only_backend
+            else None
+        )
 
         self._dataset_id = dataset_id
         # Set by IssueDetectionExecutionCallback when issue detection is registered;
@@ -164,6 +329,21 @@ class StreamingExecutor(Executor, threading.Thread):
             tag_keys=("dataset",),
         )
 
+        # Resolves pulled (block_ref, meta_ref) pairs into emitted RefBundles.
+        # The threaded fetcher (default) fetches metadata on a background thread
+        # so the scheduling loop never blocks on ``ray.get(meta_refs)``; the
+        # inline fetcher reproduces the synchronous, master-identical path.
+        # Its published results wake the end-of-step wait, so they're emitted
+        # without waiting out the timeout.
+        self._metadata_fetcher = make_metadata_fetcher(
+            on_results=self._scheduler_wakeup.set
+        )
+
+        # Tasks outside the executor that consume its outputs, such
+        # as the push-based split's delivery of a block to a train worker. None
+        # unless `enable_external_consumer_tasks` was called.
+        self._external_consumer_tasks: Optional[ExternalConsumerTasks] = None
+
         Executor.__init__(self, self._data_context.execution_options)
         thread_name = f"StreamingExecutor-{self._dataset_id}"
         threading.Thread.__init__(self, daemon=True, name=thread_name)
@@ -172,6 +352,12 @@ class StreamingExecutor(Executor, threading.Thread):
     def issue_detector_manager(self) -> Optional["IssueDetectorManager"]:
         """The issue detector manager, or None if issue detection isn't registered."""
         return self._issue_detector_manager
+
+    @property
+    def ray_data_reconstruction_enabled(self) -> bool:
+        """Whether this execution runs Ray Data lineage reconstruction: the
+        context requested it and the DAG supports it. False before ``execute``."""
+        return self._lineage_tracker is not None
 
     def execute(
         self,
@@ -220,10 +406,60 @@ class StreamingExecutor(Executor, threading.Thread):
                 )
 
         # Setup the streaming DAG topology and start the runner thread.
-        self._block_ref_counter = BlockRefCounter()
-        self._topology = build_streaming_topology(
-            dag, self._options, self._block_ref_counter
+        self._lineage_tracker = None
+        if (
+            self._data_context.enable_ray_data_reconstruction
+            and not _disable_data_reconstruction_if_unsupported(
+                dag,
+                self._options,
+                self._dataset_id,
+                self._external_consumer_tasks is not None,
+            )
+        ):
+            self._lineage_tracker = LineageTracker()
+            if self._external_consumer_tasks is not None:
+                _mark_external_consumer_producer(dag)
+        self._block_ref_counter = (
+            NoOpBlockRefCounter() if self._actor_only_backend else BlockRefCounter()
         )
+        self._topology = build_streaming_topology(
+            dag,
+            self._options,
+            self._block_ref_counter,
+            self._lineage_tracker,
+            resource_bank=self._resource_bank,
+        )
+
+        if self._actor_only_backend:
+            # Reject shuffle / all-to-all ops and unsupported options here,
+            # while the topology is still just a plan: the actor-only backend
+            # has no implementation for them and would otherwise stall midway.
+            from ray.data._internal.experimental.execution.topology_validation import (
+                validate_actor_only_supported_topology,
+            )
+
+            validate_actor_only_supported_topology(self._topology, self._options)
+            # Actors are never restarted, so only Ray Data lineage
+            # reconstruction can recover a lost actor or node. Without it the
+            # dataset still runs, but the first such loss fails it. A plan
+            # reconstruction doesn't support (split, union, mix, limit) also
+            # runs without it; `_disable_data_reconstruction_if_unsupported`
+            # already warned.
+            if not self._data_context.enable_ray_data_reconstruction and log_once(
+                f"ray_data_actor_only_without_reconstruction_{self._dataset_id}"
+            ):
+                logger.warning(
+                    f"Dataset {self._dataset_id} runs on the actor-only backend "
+                    "without Ray Data lineage reconstruction. Its actors are never "
+                    "restarted, so losing an actor or node fails the dataset. To "
+                    "recover from such losses, start Ray with ray.init(job_config="
+                    "JobConfig(_disable_job_level_lineage_reconstruction=True))."
+                )
+        else:
+            # Actor-only operators switch their DataContext to grouped
+            # block + metadata yields. If the same context later runs with the
+            # backend off, workers must go back to one object per yield.
+            self._data_context._use_grouped_streaming_generator_yields = False
 
         self._resource_manager = ResourceManager(
             self._topology,
@@ -231,14 +467,18 @@ class StreamingExecutor(Executor, threading.Thread):
             lambda: self._cluster_autoscaler.get_total_resources(),
             self._data_context,
             self._block_ref_counter,
+            has_external_consumer=self._has_external_consumer,
         )
 
         # Constructed once per executor (not per scheduling iteration) so the
         # guard's idle-detection state accumulates across scheduling iterations.
         self._output_backpressure_guard = OutputBackpressureGuard(
-            self._topology, self._resource_manager
+            self._topology,
+            self._resource_manager,
+            release_interval_s=(
+                self._data_context.output_backpressure_guard_release_interval_s
+            ),
         )
-
         # Setup progress manager
         self._progress_manager = get_progress_manager(
             self._data_context,
@@ -251,25 +491,22 @@ class StreamingExecutor(Executor, threading.Thread):
         self._backpressure_policies = get_backpressure_policies(
             self._data_context, self._topology, self._resource_manager
         )
-        self._cluster_autoscaler = create_cluster_autoscaler(
-            self._topology,
-            self._resource_manager,
-            self._data_context,
-            execution_id=self._dataset_id,
-        )
+        self._cluster_autoscaler = self._create_cluster_autoscaler()
         self._actor_autoscaler = create_actor_autoscaler(
             self._topology,
             self._resource_manager,
             config=self._data_context.autoscaling_config,
+        )
+        self._no_progress_guard = NoProgressGuard(
+            self._topology,
+            self._data_context.execution_no_progress_timeout_s,
         )
 
         self._has_op_completed = dict.fromkeys(self._topology, False)
 
         self._output_node = dag, self._topology[dag]
 
-        op_to_id = {
-            op: self._get_operator_id(op, i) for i, op in enumerate(self._topology)
-        }
+        op_to_id = {op: op_state.op_tag() for op, op_state in self._topology.items()}
         _StatsManager.register_dataset_to_stats_actor(
             self._dataset_id,
             self._get_operator_tags(),
@@ -279,10 +516,26 @@ class StreamingExecutor(Executor, threading.Thread):
         for callback in self._callbacks:
             callback.before_execution_starts(self)
 
+        self.bootstrap()
+
         self.start()
         self._execution_started = True
 
         return _ClosingIterator(self)
+
+    def _create_cluster_autoscaler(self) -> ClusterAutoscaler:
+        """Build this executor's cluster autoscaler."""
+        assert self._topology is not None
+        return create_cluster_autoscaler(
+            self._topology,
+            self._resource_manager,
+            self._data_context,
+            execution_id=self._dataset_id,
+        )
+
+    def bootstrap(self):
+        """Additional code to run before streaming execution starts"""
+        pass
 
     def __del__(self):
         # NOTE: Upon garbage-collection we're allowing running tasks
@@ -299,9 +552,16 @@ class StreamingExecutor(Executor, threading.Thread):
 
             start = time.perf_counter()
 
-            status_detail = (
-                f"failed with {exception}" if exception else "completed successfully"
-            )
+            if exception is None:
+                status_detail = "completed successfully"
+            elif isinstance(exception, UserCodeException):
+                # For a user-code error, str(exception) is the (already-logged)
+                # user traceback, so interpolating it here just re-dumps the stack
+                # a third time. Log only the exception type. Genuine internal /
+                # system errors keep the full exception below for diagnostics.
+                status_detail = f"failed with {type(exception).__name__}"
+            else:
+                status_detail = f"failed with {exception}"
 
             logger.debug(
                 f"Shutting down executor for dataset {self._dataset_id} "
@@ -310,8 +570,17 @@ class StreamingExecutor(Executor, threading.Thread):
 
             _num_shutdown += 1
             self._shutdown = True
+            self._scheduler_wakeup.set()
             # Give the scheduling loop some time to finish processing.
             self.join(timeout=2.0)
+            # Stop the metadata fetcher (after the loop thread that feeds it has
+            # been joined). No-op for the inline fetcher.
+            self._metadata_fetcher.stop()
+
+            if not ray.is_initialized():
+                self._shutdown_without_ray(force, exception)
+                return
+
             self._update_stats_metrics(
                 state=DatasetState.FINISHED.name
                 if exception is None
@@ -320,9 +589,10 @@ class StreamingExecutor(Executor, threading.Thread):
             )
             # Freeze the stats and save it.
             self._final_stats = self._generate_stats()
-            stats_summary_string = self._final_stats.to_summary().to_string(
-                include_parent=False
-            )
+            final_summary = self._final_stats.to_summary()
+            if self._data_context.enable_stats_summary_collection:
+                report_stats_summary(final_summary)
+            stats_summary_string = final_summary.to_string(include_parent=False)
             # Reset the scheduling loop duration gauge + resource manager budgets/usages.
             self._resource_manager.update_usages()
             self.update_metrics(0)
@@ -348,9 +618,6 @@ class StreamingExecutor(Executor, threading.Thread):
                 op.shutdown(timer, force=force)
 
             self._clear_topology_queues_post_shutdown(force, exception)
-            # Queues have been drained; any remaining Ray Core callbacks that fire
-            # after this point should be no-ops.
-            self._block_ref_counter.clear()
 
             min_ = round(timer.min(), 3)
             max_ = round(timer.max(), 3)
@@ -382,6 +649,32 @@ class StreamingExecutor(Executor, threading.Thread):
                 unregister_dataset_logger(self._dataset_id)
             )
 
+    def _shutdown_without_ray(
+        self, force: bool, exception: Optional[Exception] = None
+    ) -> None:
+        """Release driver-local state only, for a shutdown that runs after
+        ``ray.shutdown()``.
+
+        The rest of ``shutdown`` talks to the cluster (stats actor, autoscaling
+        coordinator, task cancellation, actor kills). With Ray down, calls like
+        ``ray.wait`` and ``ray.kill`` would auto-start a new cluster, which hangs
+        when this runs from a finalizer at interpreter exit. The tasks and actors
+        of this execution already went away with the driver's connection.
+        """
+        logger.debug(
+            f"Ray is shut down; skipping cluster cleanup for dataset "
+            f"{self._dataset_id}."
+        )
+        self._progress_manager.close_with_finishing_description(
+            f"{WARN_PREFIX} Dataset {self._dataset_id} execution stopped by "
+            "ray.shutdown()",
+            False,
+        )
+        self._clear_topology_queues_post_shutdown(force, exception)
+        self._data_context.set_dataset_logger_id(
+            unregister_dataset_logger(self._dataset_id)
+        )
+
     def _clear_topology_queues_post_shutdown(
         self, force: bool, exception: Optional[Exception] = None
     ) -> None:
@@ -408,6 +701,7 @@ class StreamingExecutor(Executor, threading.Thread):
         Results are returned via the output node's outqueue.
         """
         exc: Optional[Exception] = None
+        self._metadata_fetcher.start()
         try:
             # Run scheduling loop until complete.
             while True:
@@ -426,8 +720,15 @@ class StreamingExecutor(Executor, threading.Thread):
 
                 for callback in self._callbacks:
                     callback.on_execution_step(self)
-                if not continue_sched or self._shutdown:
+                if self._shutdown:
                     break
+                if not continue_sched:
+                    # An output taken by an external consumer is not done until
+                    # the task consuming it completes. If it is lost, the
+                    # executor must still be running to reconstruct it.
+                    if not self._has_unresolved_external_consumer_tasks():
+                        break
+                    time.sleep(0.05)
         except Exception as e:
             # Propagate it to the result iterator.
             exc = e
@@ -451,10 +752,54 @@ class StreamingExecutor(Executor, threading.Thread):
         else:
             return self._generate_stats()
 
+    def enable_external_consumer_tasks(self) -> ExternalConsumerTasks:
+        """Track every task outside the executor that consumes its outputs,
+        and return what the external consumer reports those tasks to.
+
+        Call before ``execute``, since it decides whether the plan supports
+        lineage reconstruction. The executor keeps running while any external
+        task is unresolved, so a lost input can still be reconstructed.
+        """
+        assert self._topology is None, "Enable before execute()."
+        assert (
+            self._external_consumer_tasks is None
+        ), "External consumer tasks are already enabled."
+        self._external_consumer_tasks = ExternalConsumerTasks()
+        return self._external_consumer_tasks
+
+    def _output_splitter(self) -> Optional[OutputSplitter]:
+        output_op, _ = self._output_node
+        return output_op if isinstance(output_op, OutputSplitter) else None
+
+    def _has_unresolved_external_consumer_tasks(self) -> bool:
+        external_tasks = self._external_consumer_tasks
+        if external_tasks is None:
+            return False
+        if external_tasks.has_unresolved():
+            return True
+        # Outputs still waiting in the output queue count too. The operators can
+        # all complete long before a slow consumer drains the queue, and a block
+        # in the queue can be lost like a taken one.
+        output_op, output_state = self._output_node
+        if isinstance(output_op, OutputSplitter):
+            finished_splits = external_tasks.finished_splits()
+            return any(
+                output_state.output_queue.has_next(i)
+                for i in range(output_op.num_output_splits())
+                if i not in finished_splits
+            )
+        return output_state.output_queue.has_next()
+
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
         if self._resource_manager is not None:
+            # Iterators report after every batch, usually with an unchanged
+            # count. Only a decrease can free output budget, so only it wakes
+            # the scheduling loop.
+            freed = num_bytes < self._resource_manager.get_external_consumer_bytes()
             self._resource_manager.set_external_consumer_bytes(num_bytes)
+            if freed:
+                self._scheduler_wakeup.set()
 
     def _generate_stats(self) -> DatasetStats:
         """Create a new stats object reflecting execution status so far."""
@@ -491,19 +836,35 @@ class StreamingExecutor(Executor, threading.Thread):
         Returns:
             True if we should continue running the scheduling loop.
         """
+        # Clear before update_usages() reads the output queue and consumer state,
+        # so any consumer activity from here on cuts the end-of-step wait short.
+        self._scheduler_wakeup.clear()
         self._resource_manager.update_usages()
         # Note: calling process_completed_tasks() is expensive since it incurs
         # ray.wait() overhead, so make sure to allow multiple dispatch per call for
         # greater parallelism.
-        num_errored_blocks = process_completed_tasks(
+        completed = process_completed_tasks(
             topology,
             self._backpressure_policies,
             self._max_errored_blocks,
             output_backpressure_guard=self._output_backpressure_guard,
+            lineage_tracker=self._lineage_tracker,
+            metadata_fetcher=self._metadata_fetcher,
         )
         if self._max_errored_blocks > 0:
-            self._max_errored_blocks -= num_errored_blocks
-        self._num_errored_blocks += num_errored_blocks
+            self._max_errored_blocks -= completed.num_errored_blocks
+        self._num_errored_blocks += completed.num_errored_blocks
+        if self._external_consumer_tasks is not None:
+            num_errored_blocks = process_external_consumer_tasks(
+                topology,
+                self._lineage_tracker,
+                self._external_consumer_tasks,
+                self._output_splitter(),
+                self._max_errored_blocks,
+            )
+            if self._max_errored_blocks > 0:
+                self._max_errored_blocks -= num_errored_blocks
+            self._num_errored_blocks += num_errored_blocks
 
         self._resource_manager.update_usages()
         # Dispatch as many operators as we can for completed tasks.
@@ -536,6 +897,23 @@ class StreamingExecutor(Executor, threading.Thread):
         self._cluster_autoscaler.try_trigger_scaling()
         self._actor_autoscaler.try_trigger_scaling()
 
+        return self._finalize_scheduling_loop_step(topology, completed, i)
+
+    def _finalize_scheduling_loop_step(
+        self,
+        topology: Topology,
+        completed: CompletedTasks,
+        num_dispatched: int,
+    ) -> bool:
+        """Shared tail of a scheduling-loop step.
+
+        Updates operator states, refreshes progress/stats,
+        exports schemas, logs newly-completed operators, and returns whether the
+        loop should keep running. Factored out so the actor-only
+        ``ExperimentalStreamingExecutor`` can reuse it after its own (different)
+        task-dispatch phase.
+        """
+
         update_operator_states(topology)
         self._refresh_progress_manager(topology)
 
@@ -543,6 +921,7 @@ class StreamingExecutor(Executor, threading.Thread):
         if time.time() - self._last_debug_log_time >= DEBUG_LOG_INTERVAL_SECONDS:
             _log_op_metrics(topology)
             _debug_dump_topology(topology, self._resource_manager)
+            self._maybe_warn_output_splitter_memory_constrained()
             self._last_debug_log_time = time.time()
 
         for op, state in topology.items():
@@ -563,8 +942,37 @@ class StreamingExecutor(Executor, threading.Thread):
                 self._has_op_completed[op] = True
                 self._validate_operator_queues_empty(op, state)
 
-        # Keep going until all operators run to completion.
-        return not all(op.has_completed() for op in topology)
+        # Check until all oprators have completed.
+        should_continue = not all(op.has_completed() for op in topology)
+        self._no_progress_guard.check()
+
+        if should_continue and self._made_no_progress(
+            topology, completed, num_dispatched
+        ):
+            self._scheduler_wakeup.wait(WAIT_FOR_TASK_COMPLETION_TIMEOUT_S)
+        return should_continue
+
+    def _get_operator_progress_extra(self, op_state: OpState) -> str:
+        return ""
+
+    def _made_no_progress(
+        self, topology: Topology, completed: CompletedTasks, num_dispatched: int
+    ) -> bool:
+        """Whether this step had nothing to wait on and read, dispatched and
+        pulled nothing, so running the next step right away would spin.
+
+        Consumer activity and shutdown end the wait early. Changes nothing
+        signals, such as cluster resources, actor restarts or the liveness
+        guard's release interval, are picked up when the wait times out.
+        Checking ``_shutdown`` here covers a shutdown whose wakeup landed before
+        this step cleared it.
+        """
+        return (
+            completed.idle
+            and num_dispatched == 0
+            and not self._shutdown
+            and not any(op.has_next() for op in topology)
+        )
 
     def _refresh_progress_manager(self, topology: Topology):
         # Update the progress manager to reflect scheduling decisions.
@@ -572,7 +980,9 @@ class StreamingExecutor(Executor, threading.Thread):
             for op_state in topology.values():
                 if not isinstance(op_state.op, InputDataBuffer):
                     self._progress_manager.update_operator_progress(
-                        op_state, self._resource_manager
+                        op_state,
+                        self._resource_manager,
+                        extra_summary=self._get_operator_progress_extra(op_state),
                     )
             self._progress_manager.refresh()
 
@@ -627,6 +1037,25 @@ class StreamingExecutor(Executor, threading.Thread):
                 "External Input", op.name, len(input_q)
             )
 
+    def _maybe_warn_output_splitter_memory_constrained(self) -> None:
+        """Let a terminal OutputSplitter (from `Dataset.streaming_split`) warn if
+        the blocks training workers need to have prefetched can take up a large
+        share of an operator's share of the object store."""
+        output_op, _ = self._output_node
+        if not isinstance(output_op, OutputSplitter):
+            return
+        limit = self._resource_manager.get_global_limits().object_store_memory
+        num_eligible_ops = sum(
+            self._resource_manager.is_op_eligible(op) for op in self._topology
+        )
+        # A limit of 0 means it isn't known yet (e.g., the cluster autoscaler
+        # hasn't reserved resources yet).
+        if not num_eligible_ops or math.isinf(limit) or limit <= 0:
+            return
+        output_op.maybe_warn_memory_constrained(
+            object_store_memory_share_per_op=limit / num_eligible_ops,
+        )
+
     def _report_current_usage(self) -> None:
         # running_usage is the amount of resources that have been requested but
         # not necessarily available
@@ -664,14 +1093,17 @@ class StreamingExecutor(Executor, threading.Thread):
 
         self._progress_manager.update_total_resource_status(resources_status)
 
-    def _get_operator_id(self, op: PhysicalOperator, topology_index: int) -> str:
-        return f"{op.name}_{topology_index}"
-
     def _get_operator_tags(self):
         """Returns a list of operator tags."""
-        return [
-            f"{self._get_operator_id(op, i)}" for i, op in enumerate(self._topology)
-        ]
+        return [f"{op_state.op_tag()}" for op_state in self._topology.values()]
+
+    def _get_phase_metrics(self) -> Dict[str, Dict[str, "OpRuntimeMetrics"]]:
+        """Returns each multi-phase operator's phase metrics, keyed by its tag."""
+        return {
+            op_state.op_tag(): phase_metrics
+            for op, op_state in self._topology.items()
+            if (phase_metrics := op.get_phase_metrics())
+        }
 
     def _get_state_dict(self, state):
         last_op, last_state = list(self._topology.items())[-1]
@@ -684,7 +1116,7 @@ class StreamingExecutor(Executor, threading.Thread):
             if state in (DatasetState.FINISHED.name, DatasetState.FAILED.name)
             else None,
             "operators": {
-                f"{self._get_operator_id(op, i)}": {
+                f"{op_state.op_tag()}": {
                     "name": op.name,
                     "progress": op_state.num_completed_tasks,
                     "total": op.num_outputs_total(),
@@ -709,8 +1141,33 @@ class StreamingExecutor(Executor, threading.Thread):
                 [op.metrics for op in self._topology],
                 self._get_operator_tags(),
                 self._get_state_dict(state=state),
+                phase_metrics=self._get_phase_metrics(),
             )
             self._metrics_last_updated = now
+
+
+def get_streaming_executor_cls(
+    data_context: Optional[DataContext] = None,
+) -> type:
+    """Return the ``StreamingExecutor`` class to instantiate.
+
+    Under the actor-only backend this returns the
+    ``ExperimentalStreamingExecutor`` subclass (which overrides the scheduling
+    loop for the pull-based actor design); otherwise the base
+    ``StreamingExecutor``. A dataset's ``_actor_only_backend_override`` wins
+    over the process-wide flag, matching ``actor_only_backend_enabled``. This
+    is the executor-selection wiring seam, mirroring the operator factories in
+    ``operators/__init__.py``.
+    """
+    from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
+
+    if actor_only_backend_enabled(data_context):
+        from ray.data._internal.experimental.execution.streaming_executor import (
+            ExperimentalStreamingExecutor,
+        )
+
+        return ExperimentalStreamingExecutor
+    return StreamingExecutor
 
 
 def _debug_dump_topology(topology: Topology, resource_manager: ResourceManager) -> None:
@@ -756,7 +1213,14 @@ class _ClosingIterator(OutputIterator):
     def get_next(self, output_split_idx: Optional[int] = None) -> RefBundle:
         try:
             op, state = self._executor._output_node
-            bundle = state.get_output_blocking(output_split_idx)
+            bundle = state.get_output_blocking(
+                output_split_idx, self._executor._scheduler_wakeup
+            )
+            external_tasks = self._executor._external_consumer_tasks
+            if external_tasks is not None:
+                external_tasks.track_output_awaiting_submission(
+                    bundle, output_split_idx
+                )
 
             # Update progress-bars
             if self._executor._progress_manager:

@@ -1,4 +1,3 @@
-import copy
 import multiprocessing
 import sys
 from collections import defaultdict
@@ -19,18 +18,6 @@ from ray._private.test_utils import (
     wait_for_dashboard_agent_available,
 )
 
-METRIC_CONFIG = {
-    "_system_config": {
-        "metrics_report_interval_ms": 100,
-    }
-}
-
-SLOW_METRIC_CONFIG = {
-    "_system_config": {
-        "metrics_report_interval_ms": 3000,
-    }
-}
-
 
 def tasks_by_state(info, timeseries: PrometheusTimeseries, flush: bool = False) -> dict:
     if flush:
@@ -42,6 +29,29 @@ def tasks_by_name_and_state(info, timeseries: PrometheusTimeseries) -> dict:
     return tasks_breakdown(
         info, lambda s: (s.labels["Name"], s.labels["State"]), timeseries
     )
+
+
+def _assert_nested_task_breakdown(
+    info, timeseries: PrometheusTimeseries, wrapper_state: str
+) -> None:
+    """Check the per-name task metrics of the nested-task tests.
+
+    The wrapper submits ten 1-CPU tasks (a, b and eight c) on a 2-CPU node.
+    Which two of them hold the CPUs depends on the order their leases are
+    granted, so this checks the totals per name and that each task is either
+    running or waiting for a node, not which names are running.
+    """
+    by_name_and_state = tasks_by_name_and_state(info, timeseries)
+    by_name = defaultdict(float)
+    for (name, state), count in by_name_and_state.items():
+        if count == 0:
+            continue
+        by_name[name] += count
+        if name == "wrapper":
+            assert state == wrapper_state, by_name_and_state
+        else:
+            assert state in ("RUNNING", "PENDING_NODE_ASSIGNMENT"), by_name_and_state
+    assert by_name == {"wrapper": 1.0, "a": 1.0, "b": 1.0, "c": 8.0}, by_name_and_state
 
 
 def tasks_by_all(info, timeseries: PrometheusTimeseries) -> dict:
@@ -69,8 +79,9 @@ def tasks_breakdown(info, key_fn, timeseries: PrometheusTimeseries) -> dict:
 
 # TODO(ekl) in all these tests, we use run_string_as_driver_nonblocking to work around
 # stats reporting issues if Ray is repeatedly restarted in unit tests.
-def test_task_basic(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_basic(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
 
     driver = """
 import time
@@ -119,7 +130,7 @@ ray.get(refs + [c.remote() for _ in range(8)])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows.")
-def test_task_custom_name_metrics(shutdown_only):
+def test_task_custom_name_metrics(monkeypatch, shutdown_only):
     """Verify that custom task names set via .options(name=...) are used in metrics.
 
     This tests that RUNNING tasks use the custom name consistently with
@@ -127,7 +138,8 @@ def test_task_custom_name_metrics(shutdown_only):
     the function name (FunctionDescriptor->CallString()) but FINISHED/FAILED used
     the custom name (TaskSpec::GetName()).
     """
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
 
     driver = """
 import ray
@@ -172,8 +184,9 @@ ray.get(a)
     proc.kill()
 
 
-def test_task_job_ids(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_job_ids(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -214,8 +227,9 @@ ray.get(a)
         proc.kill()
 
 
-def test_task_nested(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_nested(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -251,24 +265,25 @@ ray.get(w)
     }
 
     def check_task_state():
-        assert tasks_by_state(info, timeseries) == expected
+        # Flush each poll: PrometheusTimeseries only merges samples and never
+        # drops series that disappear from /metrics. After gauge TTL (#64633),
+        # a mid-transition PENDING=9 observation can outlive the agent's series
+        # (especially with a poll interval >= TTL) and pin the sum at 9 forever.
+        assert tasks_by_state(info, timeseries, flush=True) == expected
 
     wait_for_assertion(
         check_task_state,
         timeout=30,
-        retry_interval_ms=2000,
+        retry_interval_ms=500,
     )
-    assert tasks_by_name_and_state(info, timeseries) == {
-        ("wrapper", "RUNNING_IN_RAY_GET"): 1.0,
-        ("a", "RUNNING"): 1.0,
-        ("b", "RUNNING"): 1.0,
-        ("c", "PENDING_NODE_ASSIGNMENT"): 8.0,
-    }
+    timeseries.flush()
+    _assert_nested_task_breakdown(info, timeseries, "RUNNING_IN_RAY_GET")
     proc.kill()
 
 
-def test_task_nested_wait(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_nested_wait(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -304,19 +319,17 @@ ray.get(w)
     }
 
     def check_task_state():
-        assert tasks_by_state(info, timeseries) == expected
+        # See test_task_nested: flush so TTL-evicted gauge series cannot stick
+        # in PrometheusTimeseries and keep PENDING_NODE_ASSIGNMENT at 9.
+        assert tasks_by_state(info, timeseries, flush=True) == expected
 
     wait_for_assertion(
         check_task_state,
         timeout=30,
-        retry_interval_ms=2000,
+        retry_interval_ms=500,
     )
-    assert tasks_by_name_and_state(info, timeseries) == {
-        ("wrapper", "RUNNING_IN_RAY_WAIT"): 1.0,
-        ("a", "RUNNING"): 1.0,
-        ("b", "RUNNING"): 1.0,
-        ("c", "PENDING_NODE_ASSIGNMENT"): 8.0,
-    }
+    timeseries.flush()
+    _assert_nested_task_breakdown(info, timeseries, "RUNNING_IN_RAY_WAIT")
     proc.kill()
 
 
@@ -370,8 +383,9 @@ def test_task_fetch_args(ray_start_cluster):
     assert p.exitcode == 0
 
 
-def test_task_wait_on_deps(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_wait_on_deps(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -408,8 +422,9 @@ ray.get(a)
     proc.kill()
 
 
-def test_actor_tasks_queued(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_actor_tasks_queued(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -446,8 +461,9 @@ ray.get(z)
     proc.kill()
 
 
-def test_task_finish(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_finish(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -485,8 +501,9 @@ time.sleep(999)
     proc.kill()
 
 
-def test_task_retry(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_retry(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -538,8 +555,9 @@ time.sleep(999)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows. Timing out.")
-def test_actor_task_retry(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_actor_task_retry(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -592,8 +610,9 @@ time.sleep(999)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows.")
-def test_task_failure(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_task_failure(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -628,8 +647,9 @@ time.sleep(999)
     proc.kill()
 
 
-def test_concurrent_actor_tasks(shutdown_only):
-    info = ray.init(num_cpus=2, **METRIC_CONFIG)
+def test_concurrent_actor_tasks(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -661,10 +681,10 @@ ray.get([a.f.remote() for _ in range(40)])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows.")
-def test_metrics_export_now(shutdown_only, ray_start_cluster):
+def test_metrics_export_now(monkeypatch, shutdown_only, ray_start_cluster):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "3000")
     cluster = ray_start_cluster
     cluster.add_node(
-        **SLOW_METRIC_CONFIG,
         num_cpus=2,
     )
     wait_for_dashboard_agent_available(cluster)
@@ -702,8 +722,9 @@ ray.get(a)
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="Flaky on macos")
-def test_pull_manager_stats(shutdown_only):
-    info = ray.init(num_cpus=2, object_store_memory=100_000_000, **METRIC_CONFIG)
+def test_pull_manager_stats(monkeypatch, shutdown_only):
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2, object_store_memory=100_000_000)
     timeseries = PrometheusTimeseries()
     driver = """
 import ray
@@ -770,7 +791,8 @@ def test_stale_view_cleanup_when_job_exits(monkeypatch, shutdown_only):
     timeseries = PrometheusTimeseries()
     with monkeypatch.context() as m:
         m.setenv(RAY_WORKER_TIMEOUT_S, 5)
-        info = ray.init(num_cpus=2, **METRIC_CONFIG)
+        m.setenv("RAY_metrics_report_interval_ms", "100")
+        info = ray.init(num_cpus=2)
         print(info)
 
         driver = """
@@ -788,6 +810,7 @@ ray.get(g.remote())
     """
 
         proc = run_string_as_driver_nonblocking(driver)
+        print(f"Process pid: {proc.pid} is running.")
         expected = {
             "RUNNING": 1.0,
         }
@@ -808,11 +831,10 @@ ray.get(g.remote())
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows. Timing out.")
-def test_metrics_batch(shutdown_only):
+def test_metrics_batch(monkeypatch, shutdown_only):
     """Verify metrics_report_batch_size works correctly without data loss."""
-    config_copy = copy.deepcopy(METRIC_CONFIG)
-    config_copy["_system_config"].update({"metrics_report_batch_size": 1})
-    info = ray.init(num_cpus=2, **config_copy)
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "100")
+    info = ray.init(num_cpus=2, _system_config={"metrics_report_batch_size": 1})
     timeseries = PrometheusTimeseries()
     driver = """
 import ray

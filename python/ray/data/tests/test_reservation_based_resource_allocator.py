@@ -4,6 +4,7 @@ import pytest
 
 import ray
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.execution_options import (
     ExecutionOptions,
     ExecutionResources,
@@ -11,6 +12,12 @@ from ray.data._internal.execution.interfaces.execution_options import (
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.map_operator import MapOperator
+from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (
+    ShuffleMapOp,
+)
+from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_operator import (
+    ShuffleReduceOp,
+)
 from ray.data._internal.execution.resource_manager import (
     ReservationOpResourceAllocator,
     ResourceManager,
@@ -40,6 +47,12 @@ class TestReservationOpResourceAllocator:
             new="V1",
         ):
             yield
+
+    @pytest.fixture(autouse=True)
+    def dont_wait_for_min_actors(self, restore_data_context):
+        # The tests mock usage and limits and never run an actor, so starting
+        # an actor-pool operator must not wait for its actors.
+        restore_data_context.wait_for_min_actors_s = -1
 
     def test_basic(self, restore_data_context):
         DataContext.get_current().op_resource_reservation_enabled = True
@@ -1113,69 +1126,64 @@ class TestReservationOpResourceAllocator:
         resource_manager._update_allocated_budgets()
 
         """
+        UnionOperator (o6) has throttling disabled, so only o8 gets budget allocation.
         global_limits (20 CPU, 2000 mem) - o2 usage (2 CPU, 150 mem) - o3 usage (2 CPU, 50 mem) - o5 usage (3 CPU, 100 mem) - o7 usage (1 CPU, 100 mem) = remaining (12 CPU, 1600 mem)
         +-----+------------------+------------------+--------------+
         |     | _op_reserved     | _reserved_for    | used shared  |
         |     | (used/remaining) | _op_outputs      | resources    |
         |     |                  | (used/remaining) |              |
         +-----+------------------+------------------+--------------+
-        | op6 | 0/200            | 0/200            | 0            |
-        +-----+------------------+------------------+--------------+
-        | op8 | 0/200            | 0/200            | 0            |
+        | op8 | 0/400            | 0/400            | 0            |
         +-----+------------------+------------------+--------------+
         """
         allocator = resource_manager._op_resource_allocator
 
-        assert set(allocator._op_budgets.keys()) == {o6, o8}
-        assert set(allocator._op_reserved.keys()) == {o6, o8}
-        assert allocator._op_reserved[o6] == ExecutionResources(
-            cpu=3, object_store_memory=200
-        )
+        assert set(allocator._op_budgets.keys()) == {o8}
+        assert set(allocator._op_reserved.keys()) == {o8}
         assert allocator._op_reserved[o8] == ExecutionResources(
-            cpu=3, object_store_memory=200
+            cpu=6, object_store_memory=400
         )
-        assert allocator._reserved_for_op_outputs[o6] == 200
-        assert allocator._reserved_for_op_outputs[o8] == 200
+        assert allocator._reserved_for_op_outputs[o8] == 400
         assert allocator._total_shared == ExecutionResources(
             cpu=6, object_store_memory=800
         )
-        assert allocator._op_budgets[o6] == ExecutionResources(
-            cpu=6, object_store_memory=600
-        )
         # object_store_memory budget is unlimited, since join is a materializing
-        # operator
+        # operator. CPU budget gets all remaining 12 CPU.
         assert allocator._op_budgets[o8] == ExecutionResources(
-            cpu=6, object_store_memory=float("inf")
+            cpu=12, object_store_memory=float("inf")
         )
 
         # Test when resources are used.
-        op_usages[o6] = ExecutionResources(2, 0, 500)
-        op_internal_usage[o6] = 300
-        op_outputs_usages[o6] = 200
+        op_usages[o6] = ExecutionResources.zero()
+        op_internal_usage[o6] = 0
+        op_outputs_usages[o6] = 0
         op_usages[o8] = ExecutionResources(2, 0, 100)
         op_internal_usage[o8] = 50
         op_outputs_usages[o8] = 50
+
         """
+        global_limits (20 CPU, 2000 mem) - o2 usage (2 CPU, 150 mem) - o3 usage (2 CPU, 50 mem) - o5 usage (3 CPU, 100 mem) - o7 usage (1 CPU, 100 mem) = remaining (12 CPU, 1600 mem)
         +-----+------------------+------------------+--------------+
         |     | _op_reserved     | _reserved_for    | used shared  |
         |     | (used/remaining) | _op_outputs      | resources    |
         |     |                  | (used/remaining) |              |
         +-----+------------------+------------------+--------------+
-        | op6 | 200/0            | 200/0            | 100          |
-        +-----+------------------+------------------+--------------+
-        | op8 | 50/150           | 50/150           | 0            |
+        | op8 | 50/350           | 50/350           | 0            |
         +-----+------------------+------------------+--------------+
         """
-
         resource_manager._update_allocated_budgets()
 
-        assert allocator._op_budgets[o6] == ExecutionResources(
-            cpu=4, object_store_memory=350
+        assert allocator._op_reserved[o8] == ExecutionResources(
+            cpu=6, object_store_memory=400
+        )
+        assert allocator._reserved_for_op_outputs[o8] == 400
+        assert allocator._total_shared == ExecutionResources(
+            cpu=6, object_store_memory=800
         )
         # object_store_memory budget is unlimited, since join is a materializing
-        # operator
+        # operator. CPU budget = 12 - 2 (o8 internal) = 10
         assert allocator._op_budgets[o8] == ExecutionResources(
-            cpu=4, object_store_memory=float("inf")
+            cpu=10, object_store_memory=float("inf")
         )
 
         # Test when completed ops update the usage.
@@ -1190,33 +1198,74 @@ class TestReservationOpResourceAllocator:
         |     | (used/remaining) | _op_outputs      | resources    |
         |     |                  | (used/remaining) |              |
         +-----+------------------+------------------+--------------+
-        | op6 | 213/0            | 200/13           | 300-213=87   |
-        +-----+------------------+------------------+--------------+
-        | op8 | 50/163           | 50/163           | 0            |
+        | op8 | 50/375           | 50/375           | 0            |
         +-----+------------------+------------------+--------------+
         """
-        assert set(allocator._op_budgets.keys()) == {o6, o8}
-        assert set(allocator._op_reserved.keys()) == {o6, o8}
-        assert allocator._op_reserved[o6] == ExecutionResources(
-            cpu=3.75, object_store_memory=213
-        )
+        assert set(allocator._op_budgets.keys()) == {o8}
+        assert set(allocator._op_reserved.keys()) == {o8}
         assert allocator._op_reserved[o8] == ExecutionResources(
-            cpu=3.75, object_store_memory=213
+            cpu=7.5, object_store_memory=425
         )
-        assert allocator._reserved_for_op_outputs[o6] == 212
-        assert allocator._reserved_for_op_outputs[o8] == 212
+        assert allocator._reserved_for_op_outputs[o8] == 425
         assert allocator._total_shared == ExecutionResources(
             cpu=7.5, object_store_memory=850
         )
-        # object_store_memory budget = 0 + (850 - 87) / 2 = 381 (rounded down)
-        assert allocator._op_budgets[o6] == ExecutionResources(
-            cpu=5.5, object_store_memory=381
-        )
         # object_store_memory budget is unlimited, since join is a materializing
-        # operator
+        # operator. CPU budget = 15 - 2 (o8 internal) = 13
         assert allocator._op_budgets[o8] == ExecutionResources(
-            cpu=5.5, object_store_memory=float("inf")
+            cpu=13, object_store_memory=float("inf")
         )
+
+
+class TestDefaultResourceRequirements:
+    def test_default_max_caps_only_unused_gpu(self, restore_data_context):
+        class CpuOnlyOp(PhysicalOperator):
+            def min_scheduling_resources(self):
+                return ExecutionResources(cpu=1)
+
+        ctx = DataContext.get_current()
+        op = CpuOnlyOp("CpuOnlyOp", [InputDataBuffer(ctx, [])], ctx)
+
+        _, max_usage = op.min_max_resource_requirements()
+
+        assert max_usage.gpu == 0
+        assert max_usage.cpu == float("inf")
+        assert max_usage.memory == float("inf")
+        assert max_usage.object_store_memory == float("inf")
+
+    def test_default_max_keeps_gpu_for_gpu_operator(self, restore_data_context):
+        class GpuOp(PhysicalOperator):
+            def min_scheduling_resources(self):
+                return ExecutionResources(gpu=1)
+
+        ctx = DataContext.get_current()
+        op = GpuOp("GpuOp", [InputDataBuffer(ctx, [])], ctx)
+
+        _, max_usage = op.min_max_resource_requirements()
+
+        assert max_usage.gpu == float("inf")
+
+    def test_default_max_keeps_gpu_for_gpu_shuffle_reduce(self, restore_data_context):
+        ctx = DataContext.get_current()
+        shuffle_map = ShuffleMapOp(
+            InputDataBuffer(ctx, []),
+            ctx,
+            num_partitions=8,
+            partition_fn=MagicMock(),
+        )
+        reduce_op = ShuffleReduceOp(
+            shuffle_map,
+            ctx,
+            num_partitions=8,
+            reduce_fn=MagicMock(),
+            reduce_ray_remote_args={"num_gpus": 1},
+        )
+
+        _, map_max_usage = shuffle_map.min_max_resource_requirements()
+        _, reduce_max_usage = reduce_op.min_max_resource_requirements()
+
+        assert map_max_usage.gpu == 0
+        assert reduce_max_usage.gpu == float("inf")
 
 
 if __name__ == "__main__":

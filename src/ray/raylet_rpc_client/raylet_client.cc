@@ -325,6 +325,7 @@ void RayletClient::PinObjectIDs(
     const rpc::Address &caller_address,
     const std::vector<ObjectID> &object_ids,
     const ObjectID &generator_id,
+    const WorkerID &producer_worker_id,
     const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) {
   rpc::PinObjectIDsRequest request;
   request.mutable_owner_address()->CopyFrom(caller_address);
@@ -333,6 +334,9 @@ void RayletClient::PinObjectIDs(
   }
   if (!generator_id.IsNil()) {
     request.set_generator_id(generator_id.Binary());
+  }
+  if (!producer_worker_id.IsNil()) {
+    request.set_producer_worker_id(producer_worker_id.Binary());
   }
 
   // NOTE: this callback can execute after the RayletClient instance is destroyed, so
@@ -559,17 +563,22 @@ void RayletClient::CancelLocalTask(
                             /*method_timeout_ms*/ -1);
 }
 
-void RayletClient::FreeLocalObjects(const rpc::FreeLocalObjectsRequest &request) {
+void RayletClient::FreeLocalObjects(
+    const rpc::FreeLocalObjectsRequest &request,
+    const rpc::ClientCallback<rpc::FreeLocalObjectsReply> &callback) {
   INVOKE_RETRYABLE_RPC_CALL(
       retryable_grpc_client_,
       NodeManagerService,
       FreeLocalObjects,
       request,
-      [](const Status &status, rpc::FreeLocalObjectsReply &&reply /*unused*/) {
+      [callback](const Status &status, rpc::FreeLocalObjectsReply &&reply) {
         if (!status.ok()) {
           RAY_LOG(WARNING)
               << "Error freeing local objects from raylet, the raylet may have died: "
               << status;
+        }
+        if (callback != nullptr) {
+          callback(status, std::move(reply));
         }
       },
       grpc_client_,

@@ -24,7 +24,7 @@ ENV LANG=C.UTF-8
 ENV PATH "/home/ray/anaconda3/bin:$PATH:/usr/local/nvidia/bin"
 ENV LD_LIBRARY_PATH "$LD_LIBRARY_PATH:/usr/local/nvidia/lib64"
 ARG DEBIAN_FRONTEND=noninteractive
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.11
 ARG CONSTRAINTS_FILE="python/requirements_compiled_py${PYTHON_VERSION}.txt"
 ARG PYTHON_DEPSET="python/deplocks/base_deps/ray_base_deps_py${PYTHON_VERSION}.lock"
 
@@ -100,12 +100,20 @@ wget --quiet \
 $HOME/anaconda3/bin/conda init
 echo 'export PATH=$HOME/anaconda3/bin:$PATH' >> $HOME/.bashrc
 rm /tmp/miniforge.sh
-$HOME/anaconda3/bin/conda install -y libgcc-ng python=$PYTHON_VERSION
-$HOME/anaconda3/bin/conda install -y -c conda-forge libffi=3.4.6
+# libffi needs a floor (>=3.4.6), not an exact pin, and must be solved
+# together with python: an exact pin in a separate step re-solves the env and
+# downgrades python to whatever patch release tolerates that libffi — on 3.14
+# that's 3.14.0, which fatally crashes Ray async actors running on fiber
+# stacks (python/cpython#141944, fixed upstream in 3.14.2).
+#
+# Pin certifi and pip to their eMudhra CA fix releases. certifi matches the pin
+# in the lock files, so the lock install below leaves conda's copy in place.
+# CVE-2026-111497: brotli-python < 1.2.1 is vulnerable.
+$HOME/anaconda3/bin/conda install -y libgcc-ng python=$PYTHON_VERSION "libffi>=3.4.6" "certifi=2026.10.19" "pip=26.2.2" "brotli-python>=1.2.1"
 $HOME/anaconda3/bin/conda clean -y --all
 
 # Install uv
-wget -qO- https://astral.sh/uv/install.sh | sudo -E env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
+wget -qO- https://astral.sh/uv/0.13.4/install.sh | sudo -E env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
 
 # Set up Conda as system Python
 export PATH=$HOME/anaconda3/bin:$PATH

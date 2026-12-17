@@ -66,10 +66,19 @@ ctypedef void (*ray_callback_function) \
 ctypedef void (*plasma_callback_function) \
     (CObjectID object_id, int64_t data_size, int64_t metadata_size)
 
+ctypedef void (*wait_async_callback) \
+    (CRayStatus status, void *callback_arg)
+
 # NOTE: This ctypedef is needed, because Cython doesn't compile
 # "pair[shared_ptr[const CActorHandle], CRayStatus]".
 # This is a bug of cython: https://github.com/cython/cython/issues/3967.
 ctypedef shared_ptr[const CActorHandle] ActorHandleSharedPtr
+
+cdef extern from "ray/core_worker/reference_counter_interface.h" nogil:
+    cdef enum class CMoveState "ray::core::MoveState":
+        NOT_MOVABLE
+        MOVABLE
+        MOVED
 
 cdef extern from "ray/core_worker/profile_event.h" nogil:
     cdef cppclass CProfileEvent "ray::core::worker::ProfileEvent":
@@ -104,6 +113,9 @@ cdef extern from "ray/core_worker/generator_waiter.h" nogil:
                 int64_t generator_backpressure_num_objects,
                 (CRayStatus() nogil) check_signals)
         CRayStatus WaitAllObjectsReported()
+        CRayStatus WaitUntilObjectConsumed()
+        c_bool IsBackpressured()
+        c_bool NeedsObjectConsumedUpdates()
 
     cdef cppclass CActorWideGeneratorBackpressureWaiter "ray::core::ActorWideGeneratorBackpressureWaiter":  # noqa
         pass
@@ -112,8 +124,8 @@ cdef extern from "ray/core_worker/generator_waiter.h" nogil:
         CActorTaskBackpressureMetadata(
                 shared_ptr[CActorWideGeneratorBackpressureWaiter] actor_waiter)
         CRayStatus ReserveSlot(int64_t num_objects)
+        c_bool TryReserveSlot(int64_t num_objects)
         void ReleaseSlot(int64_t num_objects)
-        void OnReport(int64_t total)
         void Teardown()
 
 cdef extern from "ray/core_worker/core_worker.h" nogil:
@@ -145,6 +157,10 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             c_string serialized_retry_exception_allowlist,
             c_string call_site,
             const CTaskID current_task_id)
+        c_bool HasConsumeOnceObjects() const
+        optional[CMoveState] GetMoveState(const CObjectID &object_id)
+        c_vector[optional[CMoveState]] GetMoveStates(
+            const c_vector[CObjectID] &object_ids)
         CRayStatus CreateActor(
             const CRayFunction &function,
             const c_vector[unique_ptr[CTaskArg]] &args,
@@ -234,6 +250,10 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
         c_bool GetCurrentTaskRetryExceptions()
         CPlacementGroupID GetCurrentPlacementGroupId() const
         CWorkerID GetWorkerID()
+        void SetProducerFreedCallback(c_bool enabled, c_string concurrency_group)
+        void ScheduleOnObjectFreedHook(const CObjectID &object_id)
+        c_bool ProducerFreedCallbackEnabled() const
+        const c_string &ProducerFreedCallbackConcurrencyGroup() const
         c_bool ShouldCaptureChildTasksInPlacementGroup()
         CActorID GetActorId() const
         const c_string GetActorName()
@@ -287,6 +307,7 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
                     const size_t data_size,
                     const c_vector[CObjectID] &contained_object_ids,
                     CObjectID *object_id, shared_ptr[CBuffer] *data,
+                    c_bool intended_put,
                     c_bool inline_small_object,
                     const optional[c_string] &tensor_transport)
         CRayStatus CreateExisting(const shared_ptr[CBuffer] &metadata,
@@ -313,7 +334,8 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
         CRayStatus ExperimentalRegisterMutableObjectReaderRemote(
                 const CObjectID &object_id,
                 const c_vector[CReaderRefInfo] &remote_reader_ref_info)
-        CRayStatus SealOwned(const CObjectID &object_id, c_bool pin_object)
+        CRayStatus SealOwned(const CObjectID &object_id, c_bool pin_object,
+                             c_bool intended_put)
         CRayStatus SealExisting(const CObjectID &object_id, c_bool pin_object,
                                 const CObjectID &generator_id,
                                 const unique_ptr[CAddress] &owner_address)
@@ -327,8 +349,9 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
         CRayStatus Wait(const c_vector[CObjectID] &object_ids, int num_objects,
                         int64_t timeout_ms, c_vector[c_bool] *results,
                         c_bool fetch_local)
-        CRayStatus Delete(const c_vector[CObjectID] &object_ids,
-                          c_bool local_only)
+        uint64_t WaitAsync(const CObjectID &object_id,
+                           wait_async_callback callback, void *callback_arg)
+        void CancelWaitAsync(uint64_t handle)
         CRayStatus GetLocalObjectLocations(
                 const c_vector[CObjectID] &object_ids,
                 c_vector[optional[CObjectLocation]] *results)
@@ -354,6 +377,15 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             shared_ptr[CTaskGeneratorBackpressureWaiter] waiter,
             shared_ptr[CActorTaskBackpressureMetadata] actor_metadata,
             const CAddress &owner_address)
+        void SetAsyncGeneratorBackpressureUnblockNotify(
+            const CObjectID &generator_id,
+            (void(void *) noexcept nogil) fn,
+            void *ctx)
+        void ClearAsyncGeneratorBackpressureUnblockNotify(
+            const CObjectID &generator_id)
+        void NotifyAsyncGeneratorBackpressureUnblock(
+            const CObjectID &generator_id,
+            c_bool notify_all)
         shared_ptr[CActorWideGeneratorBackpressureWaiter] GetActorGeneratorWaiter() const
 
         # Param output contains the usage string if successful.
@@ -430,6 +462,7 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
             c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
             c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+            shared_ptr[CRayObject] *streaming_generator_completion_error,
             shared_ptr[LocalMemoryBuffer]
             &creation_task_exception_pb_bytes,
             c_bool *is_retryable_error,
@@ -445,6 +478,7 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
             optional[c_string] tensor_transport
         ) nogil) task_execution_callback
         (void(const CObjectID &) nogil) free_actor_object_callback
+        (void(const CObjectID &) nogil) on_object_freed_callback
         (void(const CObjectID &, const c_string &) nogil) set_direct_transport_metadata
         (function[void()]() nogil) initialize_thread_callback
         (CRayStatus() nogil) check_signals
@@ -486,6 +520,9 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
 
         @staticmethod
         CCoreWorker &GetCoreWorker()
+
+        @staticmethod
+        optional[c_bool] ShouldInterruptTaskForCancellation()
 
         @staticmethod
         void Shutdown()

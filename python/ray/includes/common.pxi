@@ -51,6 +51,7 @@ from ray.exceptions import (
     AsyncioActorExit,
     PendingCallsLimitExceeded,
     RpcError,
+    GcsPassiveError,
     ObjectRefStreamEndOfStreamError,
 )
 
@@ -107,6 +108,8 @@ cdef int check_status(const CRayStatus& status) except -1 nogil:
         raise GetTimeoutError(message)
     elif status.IsNotFound():
         raise ValueError(message)
+    elif status.IsGcsPassive():
+        raise GcsPassiveError(message, rpc_code=CGrpcStatusCode.UNAVAILABLE)
     elif status.IsObjectNotFound():
         raise ValueError(message)
     elif status.IsObjectUnknownOwner():

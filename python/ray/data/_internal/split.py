@@ -23,16 +23,22 @@ def _calculate_blocks_rows(
 ) -> List[int]:
     """Calculate the number of rows for a list of blocks with metadata."""
     get_num_rows = cached_remote_fn(_get_num_rows)
-    block_rows = []
-    for block, metadata in blocks_with_metadata:
-        if metadata.num_rows is None:
-            # Need to fetch number of rows.
-            num_rows = ray.get(get_num_rows.remote(block))
-            metadata = replace(metadata, num_rows=num_rows)
-        else:
-            num_rows = metadata.num_rows
-        block_rows.append(num_rows)
-    return block_rows
+    missing_indices = [
+        i
+        for i, (_, metadata) in enumerate(blocks_with_metadata)
+        if metadata.num_rows is None
+    ]
+    if missing_indices:
+        fetched_num_rows = ray.get(
+            [get_num_rows.remote(blocks_with_metadata[i][0]) for i in missing_indices]
+        )
+        for i, num_rows in zip(missing_indices, fetched_num_rows):
+            block, metadata = blocks_with_metadata[i]
+            blocks_with_metadata[i] = (
+                block,
+                replace(metadata, num_rows=num_rows),
+            )
+    return [metadata.num_rows for _, metadata in blocks_with_metadata]
 
 
 def _generate_valid_indices(
@@ -121,11 +127,9 @@ def _split_single_block(
         stats = BlockExecStats.builder()
         split_block = block_accessor.slice(prev_index, index)
         accessor = BlockAccessor.for_block(split_block)
-        _meta = BlockMetadata(
-            num_rows=accessor.num_rows(),
-            size_bytes=accessor.size_bytes(),
+        _meta = accessor.get_metadata(
             input_files=meta.input_files,
-            exec_stats=stats.build(),
+            block_exec_stats=stats.build(),
         )
         split_meta.append(_meta)
         split_blocks.append(split_block)
@@ -155,7 +159,6 @@ def _drop_empty_block_split(block_split_indices: List[int], num_rows: int) -> Li
 def _split_all_blocks(
     blocks_with_metadata: List[Tuple[ObjectRef[Block], BlockMetadata]],
     per_block_split_indices: List[List[int]],
-    owned_by_consumer: bool,
     label_selector: Optional[Dict[str, str]] = None,
 ) -> Iterable[Tuple[ObjectRef[Block], BlockMetadata]]:
     """Split all the input blocks based on the split indices"""
@@ -204,15 +207,10 @@ def _split_all_blocks(
             assert len(meta) == len(block_refs)
             all_blocks_split_results[block_id] = zip(block_refs, meta)
 
-    # We make a copy for the blocks that have been splitted, so the input blocks
-    # can be cleared if they are owned by consumer (consumer-owned blocks will
-    # only be consumed by the owner).
-    if owned_by_consumer:
-        for b in blocks_splitted:
-            trace_deallocation(b, "split._split_all_blocks")
-    else:
-        for b in blocks_splitted:
-            trace_deallocation(b, "split._split_all_blocks", free=False)
+    # Record the deallocation of the original (now split) blocks for memory
+    # tracing. Reclamation is handled by Ray reference counting.
+    for b in blocks_splitted:
+        trace_deallocation(b, "split._split_all_blocks")
 
     return itertools.chain.from_iterable(all_blocks_split_results)
 
@@ -252,7 +250,6 @@ def _generate_global_split_results(
 def _split_at_indices(
     blocks_with_metadata: List[Tuple[ObjectRef[Block], BlockMetadata]],
     indices: List[int],
-    owned_by_consumer: bool,
     block_rows: List[int] = None,
     label_selector: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[List[ObjectRef[Block]]], List[List[BlockMetadata]]]:
@@ -261,7 +258,6 @@ def _split_at_indices(
     Args:
         blocks_with_metadata: Block futures to split, including the associated metadata.
         indices: The (global) indices at which to split the blocks.
-        owned_by_consumer: Whether the provided blocks are owned by the consumer.
         block_rows: The number of rows for each block, in case it has already been
             computed.
         label_selector: Optional label selector applied to the split remote tasks.
@@ -289,7 +285,6 @@ def _split_at_indices(
     ] = _split_all_blocks(
         blocks_with_metadata,
         per_block_split_indices,
-        owned_by_consumer,
         label_selector=label_selector,
     )
 

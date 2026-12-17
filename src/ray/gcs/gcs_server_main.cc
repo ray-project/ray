@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -94,6 +95,13 @@ int main(int argc, char *argv[]) {
                                          /*log_rotation_file_num=*/1);
   ray::RayLog::InstallFailureSignalHandler(argv[0]);
   ray::RayLog::InstallTerminateHandler();
+#ifndef _WIN32
+  // A write to a Redis connection that the peer already closed must fail with
+  // EPIPE rather than kill the process: an in-place reconnect can land on a
+  // proxy that accepts and then closes while Redis is down, and the TLS
+  // handshake writes to that socket a second time.
+  signal(SIGPIPE, SIG_IGN);
+#endif
 
   RAY_LOG(INFO)
           .WithField("ray_version", kRayVersion)
@@ -177,6 +185,14 @@ int main(int argc, char *argv[]) {
   gcs_server_config.log_dir = log_dir;
   gcs_server_config.raylet_config_list = config_list;
   gcs_server_config.session_name = session_name;
+  gcs_server_config.enable_gcs_leader_election =
+      RayConfig::instance().ENABLE_GCS_LEADER_ELECTION();
+  if (gcs_server_config.enable_gcs_leader_election) {
+    RAY_LOG(WARNING)
+        << "RAY_ENABLE_GCS_LEADER_ELECTION is set. Active-passive GCS leader election "
+           "is experimental: this GCS starts passive and is promoted only after it "
+           "acquires the Kubernetes leader lease.";
+  }
 
   // Create individual metrics
   auto actor_by_state_gauge = ray::GetActorByStateGaugeMetric();
@@ -200,6 +216,11 @@ int main(int argc, char *argv[]) {
       ray::gcs::GetGcsStorageOperationLatencyInMsHistogramMetric();
   auto storage_operation_count_counter =
       ray::gcs::GetGcsStorageOperationCountCounterMetric();
+  auto redis_request_payload_bytes_sum =
+      ray::gcs::GetGcsRedisRequestPayloadBytesSumMetric();
+  auto redis_response_payload_bytes_sum =
+      ray::gcs::GetGcsRedisResponsePayloadBytesSumMetric();
+  auto redis_command_count_counter = ray::gcs::GetGcsRedisCommandCountCounterMetric();
   auto resource_usage_gauge = ray::raylet::GetResourceUsageGaugeMetric();
   auto health_check_rpc_latency_ms_histogram =
       ray::gcs::GetHealthCheckRpcLatencyMsHistogramMetric();
@@ -230,6 +251,9 @@ int main(int argc, char *argv[]) {
       /*storage_operation_latency_in_ms_histogram=*/
       storage_operation_latency_in_ms_histogram,
       /*storage_operation_count_counter=*/storage_operation_count_counter,
+      /*redis_request_payload_bytes_sum=*/redis_request_payload_bytes_sum,
+      /*redis_response_payload_bytes_sum=*/redis_response_payload_bytes_sum,
+      /*redis_command_count_counter=*/redis_command_count_counter,
       resource_usage_gauge,
       scheduler_placement_time_ms_histogram,
       health_check_rpc_latency_ms_histogram,

@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from os import urandom
 from typing import Callable, Iterator
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -13,8 +14,14 @@ import pyarrow as pa
 import pytest
 
 import ray
-from ray.data._internal.block_batching.interfaces import Batch, BatchMetadata
+from ray.data._internal.block_batching.interfaces import (
+    Batch,
+    BatchMetadata,
+    FinalizedData,
+    ResolvedBlock,
+)
 from ray.data._internal.block_batching.util import (
+    WaitBlockPrefetcher,
     _calculate_ref_hits,
     blocks_to_batches,
     collate,
@@ -23,6 +30,8 @@ from ray.data._internal.block_batching.util import (
     iter_threaded,
     resolve_block_refs,
 )
+from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.stats import DatasetStats
 from ray.data._internal.util import make_async_gen
 
 logger = logging.getLogger(__file__)
@@ -37,7 +46,45 @@ def test_resolve_block_refs(ray_start_regular_shared):
     block_refs = [ray.put(0), ray.put(1), ray.put(2)]
 
     resolved_iter = resolve_block_refs(iter(block_refs))
-    assert list(resolved_iter) == [0, 1, 2]
+    resolved = list(resolved_iter)
+    assert all(isinstance(b, ResolvedBlock) for b in resolved)
+    assert [b.block for b in resolved] == [0, 1, 2]
+
+
+def test_resolve_block_refs_accumulates_data_transfer_timer(
+    ray_start_regular_shared,
+):
+    """resolve_block_refs accumulates ray.get() time into iter_get_s and
+    captures a per-block data_transfer TimeSpan."""
+    block_refs = [ray.put(i) for i in range(3)]
+
+    stats = DatasetStats(metadata={}, parent=None)
+    resolved = list(resolve_block_refs(iter(block_refs), stats=stats))
+
+    assert len(resolved) == 3
+
+    # data_transfer TimeSpan captured per block.
+    for r in resolved:
+        assert r.stage_timings is not None
+        assert r.stage_timings.data_transfer is not None
+        assert r.stage_timings.data_transfer.duration >= 0.0
+
+
+def test_resolve_block_refs_captures_production_wait_span(
+    ray_start_regular_shared,
+):
+    """resolve_block_refs captures a per-block production_wait TimeSpan
+    around ``next(block_ref_iter)`` (manual capture, no Timer accumulation)."""
+    block_refs = [ray.put(i) for i in range(3)]
+
+    stats = DatasetStats(metadata={}, parent=None)
+    resolved = list(resolve_block_refs(iter(block_refs), stats=stats))
+
+    assert len(resolved) == 3
+    for r in resolved:
+        assert r.stage_timings is not None
+        assert r.stage_timings.production_wait is not None
+        assert r.stage_timings.production_wait.duration >= 0.0
 
 
 @pytest.mark.parametrize("block_size", [1, 10])
@@ -45,10 +92,12 @@ def test_resolve_block_refs(ray_start_regular_shared):
 def test_blocks_to_batches(block_size, drop_last):
     num_blocks = 5
     block_iter = block_generator(num_rows=block_size, num_blocks=num_blocks)
+    # Wrap raw blocks in ResolvedBlock (stage_timings=None) as blocks_to_batches now expects
+    wrapped_blocks = (ResolvedBlock(block=b) for b in block_iter)
 
     batch_size = 3
     batch_iter = list(
-        blocks_to_batches(block_iter, batch_size=batch_size, drop_last=drop_last)
+        blocks_to_batches(wrapped_blocks, batch_size=batch_size, drop_last=drop_last)
     )
 
     if drop_last:
@@ -71,6 +120,18 @@ def test_blocks_to_batches(block_size, drop_last):
     assert [batch.metadata.batch_idx for batch in batch_iter] == list(
         range(len(batch_iter))
     )
+
+
+def test_blocks_to_batches_propagates_build_error(monkeypatch):
+    source = pa.table({"value": pa.chunked_array([[0, 1], [2, 3]])})
+    error = pa.ArrowMemoryError("batch allocation failed")
+    build = Mock(side_effect=error)
+    monkeypatch.setattr(DelegatingBlockBuilder, "build", build)
+    batches = blocks_to_batches(iter([ResolvedBlock(block=source)]), batch_size=3)
+    with pytest.raises(pa.ArrowMemoryError, match="batch allocation failed") as exc:
+        next(batches)
+    assert exc.value is error
+    build.assert_called_once()
 
 
 @pytest.mark.parametrize("batch_format", ["pandas", "numpy", "pyarrow"])
@@ -112,7 +173,7 @@ def test_collate():
 
 def test_finalize():
     def finalize_fn(batch):
-        return pa.table({"bar": [1] * 2})
+        return FinalizedData(data=pa.table({"bar": [1] * 2}))
 
     batches = [
         Batch(BatchMetadata(batch_idx=i), data)
@@ -436,6 +497,28 @@ def test_calculate_ref_hits(ray_start_regular_shared):
         ctx.enable_get_object_locations_for_metrics = (
             prev_enable_get_object_locations_for_metrics
         )
+
+
+def test_wait_block_prefetcher_releases_blocks_while_idle(ray_start_regular_shared):
+    """Once a prefetch request is served, the parked prefetcher thread must not
+    keep the blocks alive. A thread that holds them can pin them in the object
+    store, and in their spill files, indefinitely."""
+    prefetcher = WaitBlockPrefetcher()
+    try:
+        block_ref = ray.put(np.zeros(1024, dtype=np.uint8))
+        # ``get_all_reference_counts`` is keyed by the hex object ID as bytes.
+        block_id = block_ref.hex().encode()
+        prefetcher.prefetch_blocks([block_ref])
+        del block_ref
+
+        core_worker = ray._private.worker.global_worker.core_worker
+        deadline = time.monotonic() + 5
+        while block_id in core_worker.get_all_reference_counts():
+            if time.monotonic() > deadline:
+                pytest.fail("The idle prefetcher thread still references the block.")
+            time.sleep(0.05)
+    finally:
+        prefetcher.stop()
 
 
 def _identity(it: Iterator[int]) -> Iterator[int]:

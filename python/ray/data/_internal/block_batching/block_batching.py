@@ -1,5 +1,9 @@
 from typing import Callable, Iterator, Optional, TypeVar
 
+import pyarrow as pa
+
+from ray.data._internal.arrow_ops.transform_pyarrow import numpy_copy_is_deep
+from ray.data._internal.block_batching.interfaces import ResolvedBlock
 from ray.data._internal.block_batching.util import (
     _MappingIterator,
     blocks_to_batches,
@@ -17,7 +21,7 @@ def batch_blocks(
     *,
     stats: Optional[DatasetStats] = None,
     batch_size: Optional[int] = None,
-    batch_format: str = "default",
+    batch_format: Optional[str] = "default",
     drop_last: bool = False,
     collate_fn: Optional[Callable[[DataBatch], DataBatch]] = None,
     shuffle_buffer_min_size: Optional[int] = None,
@@ -29,16 +33,23 @@ def batch_blocks(
     This function takes in an iterator of already fetched blocks. Consequently, this
     function doesn't support block prefetching.
     """
+    # TODO: make stage timings optional at _BatchingIterator so this
+    # shim can be removed. map() avoids holding block references.
+    wrapped_blocks = map(lambda b: ResolvedBlock(block=b), blocks)
+
     # Build the processing pipeline
     batch_iter = format_batches(
         blocks_to_batches(
-            block_iter=blocks,
+            block_iter=wrapped_blocks,
             stats=stats,
             batch_size=batch_size,
             drop_last=drop_last,
             shuffle_buffer_min_size=shuffle_buffer_min_size,
             shuffle_seed=shuffle_seed,
             ensure_copy=ensure_copy,
+            # format_batches copies NumPy batches when ensure_copy is set, so
+            # the block copy is redundant when that copy is already complete.
+            skip_copy=_numpy_copy_is_deep if batch_format == "numpy" else None,
         ),
         batch_format=batch_format,
         stats=stats,
@@ -51,6 +62,10 @@ def batch_blocks(
     return _UserTimingIterator(
         _MappingIterator(batch_iter, lambda batch: batch.data), stats
     )
+
+
+def _numpy_copy_is_deep(block: Block) -> bool:
+    return isinstance(block, pa.Table) and numpy_copy_is_deep(block)
 
 
 class _UserTimingIterator(Iterator[DataBatch]):

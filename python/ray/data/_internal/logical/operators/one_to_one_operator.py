@@ -1,11 +1,10 @@
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorPreservesSchema,
-    LogicalOperatorSupportsPredicatePassThrough,
-    PredicatePassThroughBehavior,
+    LogicalOperatorSupportsProjectionPassThrough,
 )
 from ray.data.block import BlockMetadata
 
@@ -88,10 +87,14 @@ class AbstractOneToOne(LogicalOperator):
 @dataclass(frozen=True, repr=False, eq=False)
 class Limit(
     AbstractOneToOne,
-    LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
     LogicalOperatorPreservesSchema,
 ):
-    """Logical operator for limit."""
+    """Logical operator for limit.
+
+    Predicates cannot pass through: filtering before limiting changes which rows
+    are selected by the limit.
+    """
 
     limit: int
     input_dependencies: List[LogicalOperator] = field(repr=False, kw_only=True)
@@ -100,6 +103,11 @@ class Limit(
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
         object.__setattr__(self, "_name", f"limit={self.limit}")
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        return [required_output_columns]
 
     def infer_metadata(self) -> BlockMetadata:
         return BlockMetadata(
@@ -122,11 +130,6 @@ class Limit(
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
         assert isinstance(self.input_dependencies[0], LogicalOperator)
         return self.input_dependencies[0].infer_metadata().input_files
-
-    def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
-        # Pushing filter through limit is safe: Filter(Limit(data, n), pred)
-        # becomes Limit(Filter(data, pred), n), which filters earlier
-        return PredicatePassThroughBehavior.PASSTHROUGH
 
 
 @dataclass(frozen=True, repr=False, eq=False)

@@ -32,7 +32,7 @@ import time
 from typing import Optional
 
 import numpy as np
-from benchmark import Benchmark
+from benchmark import Benchmark, benchmark_job_config
 
 import ray
 from ray.data import DataContext
@@ -128,14 +128,28 @@ def build_and_run_pipeline(
     if all_to_all_shuffle:
         ds = ds.random_shuffle()
 
-    ds = ds.map_batches(gen_data, batch_size=gen_batch_size, memory=gen_memory)
+    # The GPU nodes have CPUs for the GPU stage's actors; keep the CPU stages
+    # on the small-memory CPU nodes this test is about. Merged with the
+    # tenant's subcluster selector, if any.
+    cpu_nodes = {"node-pool": "cpu"}
+    ds = ds.map_batches(
+        gen_data,
+        batch_size=gen_batch_size,
+        memory=gen_memory,
+        label_selector=cpu_nodes,
+    )
 
-    ds = ds.map_batches(cpu_process, batch_size=cpu_batch_size, memory=cpu_memory)
+    ds = ds.map_batches(
+        cpu_process,
+        batch_size=cpu_batch_size,
+        memory=cpu_memory,
+        label_selector=cpu_nodes,
+    )
 
     ds = ds.map_batches(
         FakeGPUInference,
         batch_size=gpu_batch_size,
-        num_cpus=0,
+        num_cpus=1,
         num_gpus=1,
         concurrency=gpu_concurrency,
     )
@@ -153,22 +167,6 @@ def build_and_run_pipeline(
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-
-def main(args):
-    build_and_run_pipeline(
-        num_rows=args.num_rows,
-        gen_batch_size=args.gen_batch_size,
-        cpu_batch_size=args.cpu_batch_size,
-        gpu_batch_size=args.gpu_batch_size,
-        gpu_concurrency=args.gpu_concurrency,
-        set_memory=args.set_memory,
-    )
-
-    return {
-        "num_rows_input": int(args.num_rows),
-        "gpu_concurrency": int(args.gpu_concurrency),
-    }
 
 
 def parse_args():
@@ -192,7 +190,24 @@ def parse_args():
 
 
 if __name__ == "__main__":
+    # Start Ray explicitly so the job config applies (see benchmark_job_config).
+    ray.init(job_config=benchmark_job_config())
     args = parse_args()
     benchmark = Benchmark()
-    benchmark.run_fn("heterogeneous-memory-batch-inference", main, args)
+    benchmark.run_fn(
+        "heterogeneous-memory-batch-inference",
+        build_and_run_pipeline,
+        num_rows=args.num_rows,
+        gen_batch_size=args.gen_batch_size,
+        cpu_batch_size=args.cpu_batch_size,
+        gpu_batch_size=args.gpu_batch_size,
+        gpu_concurrency=args.gpu_concurrency,
+        set_memory=args.set_memory,
+    )
+    benchmark.result["heterogeneous-memory-batch-inference"].update(
+        {
+            "num_rows_input": int(args.num_rows),
+            "gpu_concurrency": int(args.gpu_concurrency),
+        }
+    )
     benchmark.write_result()

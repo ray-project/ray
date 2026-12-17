@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.3-labs
 
-ARG DOCKER_IMAGE_BASE_BUILD=cr.ray.io/rayproject/oss-ci-base_ml-py3.10
+ARG DOCKER_IMAGE_BASE_BUILD=cr.ray.io/rayproject/oss-ci-base_ml-py3.11
 FROM $DOCKER_IMAGE_BASE_BUILD
 
 ARG RAYCI_IS_GPU_BUILD
@@ -21,7 +21,7 @@ set -euo pipefail
 
 # Install system packages required for gymnasium rendering (MuJoCo, OpenGL, GLFW)
 sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends \
-    libosmesa6-dev libgl1 libglfw3 patchelf
+    libosmesa6-dev libgl1 libglfw3
 rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies from depset lock file

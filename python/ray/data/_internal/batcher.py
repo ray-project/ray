@@ -1,16 +1,33 @@
+import copy
+import logging
 import warnings
-from typing import Optional
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Optional, Set, Tuple
 
 import numpy as np
+import pyarrow as pa
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.arrow_ops import transform_pyarrow
-from ray.data._internal.arrow_ops.transform_pyarrow import try_combine_chunked_columns
+from ray.data._internal.block_batching.arrow_block_cursor import (
+    ArrowBlockCursor,
+    create_arrow_block_cursor,
+)
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.execution.util import memory_string
+from ray.data._internal.tensor_extensions.chunked_tensor_take import (
+    PreparedTensorTake,
+    try_prepare_chunked_tensor_take,
+)
 from ray.data._internal.util import get_total_obj_store_mem_on_node
+from ray.data._internal.utils.transform_pyarrow import (
+    _is_multi_chunk_extension_column,
+)
 from ray.data.block import Block, BlockAccessor
 from ray.util import log_once
+
+logger = logging.getLogger(__name__)
 
 # Delay compaction until the shuffle buffer has reached this ratio over the min
 # shuffle buffer size. Setting this to 1 minimizes memory usage, at the cost of
@@ -22,6 +39,137 @@ SHUFFLE_BUFFER_COMPACTION_RATIO = 1.5
 # compaction (and re-shuffling of indices) is triggered. Experiments show 0.5
 # is a good trade-off between throughput and randomness.
 SHUFFLE_BUFFER_COMPACTION_THRESHOLD = 0.5
+
+
+def _prepare_local_shuffle_arrow_table(
+    table: pa.Table,
+) -> Tuple[pa.Table, Dict[int, PreparedTensorTake]]:
+    """Prepare an Arrow table for repeated local-shuffle row takes.
+
+    Args:
+        table: Arrow shuffle buffer to prepare.
+    Returns:
+        A table with unsupported multi-chunk columns combined and a mapping of
+        column positions to reusable prepared tensor takes.
+    """
+    if not any(column.num_chunks > 1 for column in table.columns):
+        return table, {}
+
+    prepared_takes = {}
+    columns = []
+    for index, column in enumerate(table.columns):
+        if column.num_chunks <= 1:
+            columns.append(column)
+        elif _is_multi_chunk_extension_column(column):
+            try:
+                take_plan = try_prepare_chunked_tensor_take(
+                    column, max_output_rows=table.num_rows
+                )
+            except Exception:
+                logger.warning(
+                    "Shuffle tensor preparation failed for column %s; combining column",
+                    index,
+                    exc_info=True,
+                )
+                take_plan = None
+            if take_plan is not None:
+                prepared_takes[index] = take_plan
+                columns.append(column)
+            else:
+                columns.append(transform_pyarrow.combine_chunked_array(column))
+        else:
+            columns.append(transform_pyarrow.combine_chunked_array(column))
+    return pa.Table.from_arrays(columns, schema=table.schema), prepared_takes
+
+
+@dataclass
+class _ShuffleBufferState:
+    """One logical shuffle-buffer generation and its consumption state.
+
+    The block, permutation, cursor, and prepared tensor takes must always refer
+    to the same generation. Replacing this object atomically starts a new
+    generation and prevents partially reset combinations of those fields.
+    """
+
+    block: Block
+    shuffled_indices: np.ndarray
+    prepared_tensor_takes: Dict[int, PreparedTensorTake]
+    batch_head: int = 0
+    # A failed plan stays disabled even if combining its source column raises.
+    failed_tensor_columns: Set[int] = field(default_factory=set)
+
+    @property
+    def remaining_rows(self) -> int:
+        """Return the number of rows not yet yielded from this generation."""
+        return len(self.shuffled_indices) - self.batch_head
+
+    def materialize_remaining(self) -> Block:
+        """Copy unyielded rows in permutation order for the next generation."""
+        assert self.remaining_rows > 0
+        return self._take(self.shuffled_indices[self.batch_head :])
+
+    def take_next(self, batch_size: int) -> Block:
+        """Take the next batch and advance this generation's cursor."""
+        assert self.remaining_rows > 0
+        rows_to_take = min(batch_size, self.remaining_rows)
+        indices = self.shuffled_indices[
+            self.batch_head : self.batch_head + rows_to_take
+        ]
+        result = self._take(indices)
+        self.batch_head += rows_to_take
+        return result
+
+    def _take(self, indices: np.ndarray) -> Block:
+        """Take rows through the implementation chosen for this generation."""
+        if not self.prepared_tensor_takes and not self.failed_tensor_columns:
+            return self._take_standard(indices)
+        return self._take_arrow(indices)
+
+    def _combine_failed_tensor_column(self, index: int) -> pa.ChunkedArray:
+        """Persist the standard representation before clearing a failed column."""
+        column = transform_pyarrow.combine_chunked_array(self.block.column(index))
+        self.block = self.block.set_column(
+            index, self.block.schema.field(index), column
+        )
+        self.failed_tensor_columns.remove(index)
+        return self.block.column(index)
+
+    def _take_arrow(self, indices: np.ndarray) -> pa.Table:
+        """Reuse plans, permanently replacing failed columns with standard storage.
+
+        Standard operations run outside the exception handler. If combining a
+        failed column also raises, its pending marker prevents re-preparation
+        on retry. Once combined, later batches reuse the replacement source.
+        """
+        assert isinstance(self.block, pa.Table)
+        columns = []
+        for index, column in enumerate(self.block.columns):
+            take_plan = self.prepared_tensor_takes.get(index)
+            if take_plan is None:
+                if index in self.failed_tensor_columns:
+                    column = self._combine_failed_tensor_column(index)
+                result = column.take(indices)
+            else:
+                try:
+                    result = take_plan.take(indices)
+                except Exception:
+                    logger.warning(
+                        "Shuffle tensor take failed for column %s; using standard take",
+                        index,
+                        exc_info=True,
+                    )
+                    self.failed_tensor_columns.add(index)
+                    del self.prepared_tensor_takes[index]
+                    take_plan = None
+                if take_plan is None:
+                    column = self._combine_failed_tensor_column(index)
+                    result = column.take(indices)
+            columns.append(result)
+        return pa.Table.from_arrays(columns, schema=self.block.schema)
+
+    def _take_standard(self, indices) -> Block:
+        """Take rows through the standard block accessor path."""
+        return BlockAccessor.for_block(self.block).take(indices)
 
 
 class BatcherInterface:
@@ -54,32 +202,84 @@ class BatcherInterface:
         raise NotImplementedError()
 
 
+class _BufferedBlock:
+    """One input block with staged views and a committed row offset."""
+
+    def __init__(
+        self,
+        block: Block,
+        accessor: BlockAccessor,
+        batch_size: Optional[int],
+    ):
+        # Reuse the decoded accessor for IPC byte inputs when batching.
+        self._block = block if batch_size is None else accessor.to_block()
+        self._accessor = accessor
+        self._num_rows = accessor.num_rows()
+        self._offset = 0
+        self._batch_size = batch_size
+        self._prepared = False
+        self._cursor: Optional[ArrowBlockCursor] = None
+
+    @property
+    def remaining_rows(self) -> int:
+        return self._num_rows - self._offset
+
+    def peek(self, num_rows: int) -> Block:
+        assert 0 < num_rows <= self.remaining_rows
+        if not self._prepared:
+            if (
+                self._batch_size is not None
+                and self._num_rows > self._batch_size
+                and isinstance(self._accessor, ArrowBlockAccessor)
+            ):
+                table = self._accessor.to_arrow()
+                if any(column.num_chunks > 1 for column in table.columns):
+                    self._cursor = create_arrow_block_cursor(table)
+            self._prepared = True
+        if self._cursor is not None:
+            return self._cursor.peek(num_rows)
+        if self._offset == 0 and num_rows == self._num_rows:
+            return self._block
+        return self._accessor.slice(self._offset, self._offset + num_rows, copy=False)
+
+    def advance(self, num_rows: int) -> None:
+        # Single-chunk and non-Arrow inputs use accessor slices without a cursor.
+        if self._cursor is not None:
+            self._cursor.advance(num_rows)
+        self._offset += num_rows
+
+
 class Batcher(BatcherInterface):
     """Chunks blocks into batches."""
 
-    # Implementation Note: When there are multiple batches per block, this batcher will
-    # slice off and return each batch and add the remaining block back to the buffer
-    # instead of optimally slicing and returning all batches from the block at once.
-    # This will result in extra (and nested) block slicing. However, since slices are
-    # zero-copy views, we sacrifice what should be a small performance hit for better
-    # readability.
+    # Stage forward-only views; commit consumption only after output succeeds.
 
-    def __init__(self, batch_size: Optional[int], ensure_copy: bool = False):
-        """
-        Construct a batcher that yields batches of batch_sizes rows.
+    def __init__(
+        self,
+        batch_size: Optional[int],
+        ensure_copy: bool = False,
+        skip_copy: Optional[Callable[[Block], bool]] = None,
+    ):
+        """Construct a batcher that yields batches of batch_sizes rows.
 
         Args:
             batch_size: The size of batches to yield.
             ensure_copy: Whether batches are always copied from the underlying base
                 blocks (not zero-copy views).
+            skip_copy: Called on each batch when ``ensure_copy`` is set. If it
+                returns True, the batch isn't copied, because the caller makes
+                its own full copy later.
         """
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
-        self._buffer = []
+        self._buffer: deque[_BufferedBlock] = deque()
         self._buffer_size = 0
         self._done_adding = False
         self._ensure_copy = ensure_copy
+        self._skip_copy = skip_copy
 
-    def add(self, block: Block):
+    def add(self, block: Block) -> None:
         """Add a block to the block buffer.
 
         Note empty block is not added to buffer.
@@ -87,9 +287,11 @@ class Batcher(BatcherInterface):
         Args:
             block: Block to add to the block buffer.
         """
-        if BlockAccessor.for_block(block).num_rows() > 0:
-            self._buffer.append(block)
-            self._buffer_size += BlockAccessor.for_block(block).num_rows()
+        accessor = BlockAccessor.for_block(block)
+        if accessor.num_rows() > 0:
+            buffered = _BufferedBlock(block, accessor, self._batch_size)
+            self._buffer.append(buffered)
+            self._buffer_size += buffered.remaining_rows
 
     def done_adding(self) -> bool:
         """Indicate to the batcher that no more blocks will be added to the batcher."""
@@ -116,54 +318,43 @@ class Batcher(BatcherInterface):
         # If no batch size, short-circuit.
         if self._batch_size is None:
             assert len(self._buffer) == 1
-            block = self._buffer[0]
-            if needs_copy:
-                # Copy block if needing to ensure fresh batch copy.
-                block = BlockAccessor.for_block(block)
-                block = block.slice(0, block.num_rows(), copy=True)
-            self._buffer = []
+            block = self._buffer[0].peek(self._buffer_size)
+            if needs_copy and not self._caller_copies(block):
+                accessor = BlockAccessor.for_block(block)
+                block = accessor.slice(0, accessor.num_rows(), copy=True)
+            self._buffer.clear()
             self._buffer_size = 0
             return block
         output = DelegatingBlockBuilder()
-        leftover = []
-        needed = self._batch_size
-        for block in self._buffer:
-            accessor = BlockAccessor.for_block(block)
-            if needed <= 0:
-                # We already have a full batch, so add this block to
-                # the leftovers.
-                leftover.append(block)
-            elif accessor.num_rows() <= needed:
-                output.add_block(accessor.to_block())
-                needed -= accessor.num_rows()
-            else:
-                # Try de-fragmenting table in case its columns
-                # have too many chunks (potentially hindering performance of
-                # subsequent slicing operation)
-                if isinstance(accessor, ArrowBlockAccessor):
-                    accessor = BlockAccessor.for_block(
-                        transform_pyarrow.try_combine_chunked_columns(
-                            block, min_chunks_to_combine=1
-                        )
-                    )
+        rows_to_take = min(self._batch_size, self._buffer_size)
+        needed = rows_to_take
+        selected = []
+        for buffered in self._buffer:
+            num_rows = min(needed, buffered.remaining_rows)
+            output.add_block(buffered.peek(num_rows))
+            selected.append((buffered, num_rows))
+            needed -= num_rows
+            if needed == 0:
+                break
+        assert needed == 0
 
-                # We only need part of the block to fill out a batch.
-                output.add_block(accessor.slice(0, needed, copy=False))
-                # Add the rest of the block to the leftovers.
-                leftover.append(accessor.slice(needed, accessor.num_rows(), copy=False))
-                needed = 0
-
-        # Move the leftovers into the block buffer so they're the first
-        # blocks consumed on the next batch extraction.
-        self._buffer = leftover
-        self._buffer_size -= self._batch_size
         needs_copy = needs_copy and not output.will_build_yield_copy()
         batch = output.build()
-        if needs_copy:
-            # Need to ensure that the batch is a fresh copy.
-            batch = BlockAccessor.for_block(batch)
-            batch = batch.slice(0, batch.num_rows(), copy=True)
+        if needs_copy and not self._caller_copies(batch):
+            accessor = BlockAccessor.for_block(batch)
+            batch = accessor.slice(0, accessor.num_rows(), copy=True)
+
+        # Commit only after all staging, construction, and copies succeed.
+        for buffered, num_rows in selected:
+            buffered.advance(num_rows)
+            if buffered.remaining_rows == 0:
+                consumed = self._buffer.popleft()
+                assert consumed is buffered
+        self._buffer_size -= rows_to_take
         return batch
+
+    def _caller_copies(self, batch: Block) -> bool:
+        return self._skip_copy is not None and self._skip_copy(batch)
 
 
 class ShufflingBatcher(BatcherInterface):
@@ -212,6 +403,8 @@ class ShufflingBatcher(BatcherInterface):
         """
         if batch_size is None:
             raise ValueError("Must specify a batch_size if using a local shuffle.")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
         self._rng = np.random.default_rng(shuffle_seed)
         if shuffle_buffer_min_size < batch_size:
@@ -220,16 +413,19 @@ class ShufflingBatcher(BatcherInterface):
             shuffle_buffer_min_size = batch_size
         self._shuffle_buffer_min_size = shuffle_buffer_min_size
 
+        # At least one full batch, otherwise half the shuffle buffer. The 0.5
+        # watermark is when to keep using the current permutation; it must not
+        # fall below ``batch_size`` or a compacted remainder can be sliced into
+        # a short batch while more rows are waiting.
         self._min_rows_to_yield_batch = max(
-            1, int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD)
+            self._batch_size,
+            int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD),
         )
         self._min_rows_to_trigger_compaction = int(
             shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_RATIO
         )
         self._builder = DelegatingBlockBuilder()
-        self._shuffle_buffer: Block = None
-        self._shuffled_indices: Optional[np.ndarray] = None
-        self._batch_head = 0
+        self._buffer_state: Optional[_ShuffleBufferState] = None
         self._done_adding = False
 
         self._total_object_store_nbytes = get_total_obj_store_mem_on_node()
@@ -322,13 +518,42 @@ class ShufflingBatcher(BatcherInterface):
 
     def _num_compacted_rows(self) -> int:
         """Return number of unyielded rows in the compacted buffer."""
-        if self._shuffle_buffer is None:
-            return 0
-        return max(0, len(self._shuffled_indices) - self._batch_head)
+        return self._buffer_state.remaining_rows if self._buffer_state else 0
 
     def _num_uncompacted_rows(self) -> int:
         """Return number of unyielded rows in the uncompacted buffer."""
         return self._builder.num_rows()
+
+    def _start_new_shuffle_generation(self) -> None:
+        """Prepare a generation locally and publish it only after success."""
+        additional_blocks = []
+        if self._buffer_state is not None and self._buffer_state.remaining_rows > 0:
+            additional_blocks.append(self._buffer_state.materialize_remaining())
+
+        # Combine pending blocks and carry-over together: an intermediate build
+        # can copy the payload and perform irreversible dtype promotion.
+        block = self._builder.build(additional_blocks=additional_blocks)
+        accessor = BlockAccessor.for_block(block)
+        prepared_takes = {}
+        if isinstance(accessor, ArrowBlockAccessor):
+            block, prepared_takes = _prepare_local_shuffle_arrow_table(block)
+            accessor = BlockAccessor.for_block(block)
+
+        # Failed preparation must leave both pending rows and random state intact.
+        next_rng = copy.deepcopy(self._rng)
+        shuffled_indices = next_rng.permutation(accessor.num_rows()).astype(
+            np.int64, copy=False
+        )
+        next_state = _ShuffleBufferState(
+            block=block,
+            shuffled_indices=shuffled_indices,
+            prepared_tensor_takes=prepared_takes,
+        )
+        self._rng, self._builder, self._buffer_state = (
+            next_rng,
+            DelegatingBlockBuilder(),
+            next_state,
+        )
 
     def next_batch(self) -> Block:
         """Get the next shuffled batch from the shuffle buffer.
@@ -341,35 +566,7 @@ class ShufflingBatcher(BatcherInterface):
             self._done_adding
             or self._num_compacted_rows() <= self._min_rows_to_yield_batch
         ):
-            if self._shuffle_buffer is not None and self._batch_head < len(
-                self._shuffled_indices
-            ):
-                remaining_indices = self._shuffled_indices[self._batch_head :]
-                remaining_block = BlockAccessor.for_block(self._shuffle_buffer).take(
-                    remaining_indices
-                )
-                self._builder.add_block(remaining_block)
-            self._shuffle_buffer = self._builder.build()
+            self._start_new_shuffle_generation()
 
-            accessor = BlockAccessor.for_block(self._shuffle_buffer)
-            if isinstance(accessor, ArrowBlockAccessor):
-                self._shuffle_buffer = try_combine_chunked_columns(
-                    self._shuffle_buffer, min_chunks_to_combine=1
-                )
-                accessor = BlockAccessor.for_block(self._shuffle_buffer)
-
-            num_rows = accessor.num_rows()
-            self._shuffled_indices = self._rng.permutation(num_rows)
-
-            self._builder = DelegatingBlockBuilder()
-            self._batch_head = 0
-
-        assert self._shuffle_buffer is not None
-        assert self._shuffled_indices is not None
-        remaining = len(self._shuffled_indices) - self._batch_head
-        batch_size = min(self._batch_size, remaining)
-        batch_indices = self._shuffled_indices[
-            self._batch_head : self._batch_head + batch_size
-        ]
-        self._batch_head += batch_size
-        return BlockAccessor.for_block(self._shuffle_buffer).take(batch_indices)
+        assert self._buffer_state is not None
+        return self._buffer_state.take_next(self._batch_size)

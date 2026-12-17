@@ -14,19 +14,21 @@
 
 #include "ray/gcs/gcs_placement_group_manager.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "mock/ray/gcs/gcs_node_manager.h"
-#include "mock/ray/pubsub/publisher.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/asio/periodical_runner.h"
 #include "ray/common/test_utils.h"
+#include "ray/gcs/fake_gcs_node_manager.h"
 #include "ray/gcs/store_client/in_memory_store_client.h"
 #include "ray/observability/fake_metric.h"
+#include "ray/pubsub/fake_publisher.h"
 #include "ray/raylet/scheduling/cluster_resource_manager.h"
 #include "ray/util/clock.h"
 #include "ray/util/counter_map.h"
@@ -34,36 +36,52 @@
 namespace ray {
 namespace gcs {
 
-using ::testing::_;
+using ::testing::ElementsAre;
 
-class MockPlacementGroupScheduler : public gcs::GcsPlacementGroupSchedulerInterface {
+// Hand-written fake scheduler. Records calls in public vectors so tests can
+// assert on them.
+class FakePlacementGroupScheduler : public gcs::GcsPlacementGroupSchedulerInterface {
  public:
-  MockPlacementGroupScheduler() = default;
+  FakePlacementGroupScheduler() = default;
 
   void ScheduleUnplacedBundles(const SchedulePgRequest &request) override {
     placement_groups_.push_back(request.placement_group);
+    // Count from the table data rather than `GetUnplacedBundles()`, which would fill
+    // the bundle cache that `TestPlacementGroupBundleCache` expects to be empty.
+    const auto &bundles = request.placement_group->GetPlacementGroupTableData().bundles();
+    unplaced_bundle_counts_.push_back(
+        std::count_if(bundles.begin(), bundles.end(), [](const rpc::Bundle &bundle) {
+          return NodeID::FromBinary(bundle.node_id()).IsNil();
+        }));
   }
 
-  MOCK_METHOD1(DestroyPlacementGroupBundleResourcesIfExists,
-               void(const PlacementGroupID &placement_group_id));
+  void DestroyPlacementGroupBundleResourcesIfExists(
+      const PlacementGroupID &placement_group_id) override {
+    destroy_bundle_resources_calls_.push_back(placement_group_id);
+  }
 
-  MOCK_METHOD1(MarkScheduleCancelled, void(const PlacementGroupID &placement_group_id));
+  void MarkScheduleCancelled(const PlacementGroupID &placement_group_id) override {
+    mark_schedule_cancelled_calls_.push_back(placement_group_id);
+  }
 
-  MOCK_METHOD1(
-      ReleaseUnusedBundles,
-      void(const absl::flat_hash_map<NodeID, std::vector<rpc::Bundle>> &node_to_bundles));
+  void ReleaseUnusedBundles(const absl::flat_hash_map<NodeID, std::vector<rpc::Bundle>>
+                                &node_to_bundles) override {
+    ++release_unused_bundles_calls_;
+  }
 
-  MOCK_METHOD2(
-      Initialize,
-      void(const absl::flat_hash_map<PlacementGroupID,
-                                     std::vector<std::shared_ptr<BundleSpecification>>>
-               &group_to_bundles,
-           const std::vector<SchedulePgRequest> &prepared_pgs));
+  void Initialize(
+      const absl::flat_hash_map<PlacementGroupID,
+                                std::vector<std::shared_ptr<BundleSpecification>>>
+          &group_to_bundles,
+      const std::vector<SchedulePgRequest> &prepared_pgs) override {
+    initialize_group_to_bundles_calls_.push_back(group_to_bundles);
+    initialize_prepared_pgs_calls_.push_back(prepared_pgs);
+  }
 
-  MOCK_METHOD((absl::flat_hash_map<PlacementGroupID, std::vector<int64_t>>),
-              GetBundlesOnNode,
-              (const NodeID &node_id),
-              (const, override));
+  absl::flat_hash_map<PlacementGroupID, std::vector<int64_t>> GetBundlesOnNode(
+      const NodeID &node_id) const override {
+    return {};
+  }
 
   absl::flat_hash_map<PlacementGroupID, std::vector<int64_t>> GetAndRemoveBundlesOnNode(
       const NodeID &node_id) override {
@@ -77,23 +95,36 @@ class MockPlacementGroupScheduler : public gcs::GcsPlacementGroupSchedulerInterf
   PlacementGroupID group_on_dead_node_;
   std::vector<int64_t> bundles_on_dead_node_;
   std::vector<std::shared_ptr<gcs::GcsPlacementGroup>> placement_groups_;
+
+  // The number of unplaced bundles at each `ScheduleUnplacedBundles` call. The real
+  // bundle scheduling policies `RAY_CHECK` that this is non-zero.
+  std::vector<size_t> unplaced_bundle_counts_;
+
+  // Recorded calls for tests to assert on.
+  std::vector<PlacementGroupID> destroy_bundle_resources_calls_;
+  std::vector<PlacementGroupID> mark_schedule_cancelled_calls_;
+  int release_unused_bundles_calls_ = 0;
+  std::vector<absl::flat_hash_map<PlacementGroupID,
+                                  std::vector<std::shared_ptr<BundleSpecification>>>>
+      initialize_group_to_bundles_calls_;
+  std::vector<std::vector<SchedulePgRequest>> initialize_prepared_pgs_calls_;
 };
 
 class GcsPlacementGroupManagerTest : public ::testing::Test {
  public:
   GcsPlacementGroupManagerTest()
-      : mock_placement_group_scheduler_(new MockPlacementGroupScheduler()),
+      : fake_placement_group_scheduler_(new FakePlacementGroupScheduler()),
         cluster_resource_manager_(PeriodicalRunner::Create(io_service_)) {
     gcs_publisher_ = std::make_shared<pubsub::GcsPublisher>(
-        std::make_unique<ray::pubsub::MockPublisher>());
+        std::make_unique<ray::pubsub::FakePublisher>());
     gcs_table_storage_ =
         std::make_unique<gcs::GcsTableStorage>(std::make_unique<InMemoryStoreClient>());
-    gcs_node_manager_ = std::make_shared<gcs::MockGcsNodeManager>();
+    gcs_node_manager_ = std::make_shared<gcs::FakeGcsNodeManager>();
     gcs_resource_manager_ = std::make_shared<gcs::GcsResourceManager>(
         io_service_, cluster_resource_manager_, *gcs_node_manager_, NodeID::FromRandom());
     gcs_placement_group_manager_.reset(new gcs::GcsPlacementGroupManager(
         io_service_,
-        mock_placement_group_scheduler_.get(),
+        fake_placement_group_scheduler_.get(),
         gcs_table_storage_.get(),
         *gcs_resource_manager_,
         [this](const JobID &job_id) { return job_namespace_table_[job_id]; },
@@ -133,7 +164,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
 
   // Mock receiving prepare request for a placement group and update the committed
   // resources for each bundle
-  void MockReceivePrepareRequest(
+  void FakeReceivePrepareRequest(
       const std::shared_ptr<gcs::GcsPlacementGroup> &placement_group) {
     int bundles_size = placement_group->GetPlacementGroupTableData().bundles_size();
     for (int bundle_index = 0; bundle_index < bundles_size; bundle_index++) {
@@ -144,7 +175,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
 
   // Mock receiving prepare request for specific bundle in a placement group
   // and update the committed resources for the specific bundles
-  void MockReceivePrepareRequestWithBundleIndexes(
+  void FakeReceivePrepareRequestWithBundleIndexes(
       const std::shared_ptr<gcs::GcsPlacementGroup> &placement_group,
       const std::vector<int> &bundle_indices) {
     for (const auto &bundle_index : bundle_indices) {
@@ -157,7 +188,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
   void PrepareBundleResources(
       const std::shared_ptr<gcs::GcsPlacementGroup> &placement_group) {
     // mock all bundles of pg have prepared and committed resource.
-    MockReceivePrepareRequest(placement_group);
+    FakeReceivePrepareRequest(placement_group);
 
     // A placement group must first become PREPARED then it can become CREATED.
     // Normally transition to PREPARED is performed by
@@ -170,7 +201,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
       const std::shared_ptr<gcs::GcsPlacementGroup> &placement_group,
       const std::vector<int> &bundle_indices) {
     // mock prepare resource bundles with committed resource for specific bundle indexes
-    MockReceivePrepareRequestWithBundleIndexes(placement_group, bundle_indices);
+    FakeReceivePrepareRequestWithBundleIndexes(placement_group, bundle_indices);
 
     // A placement group must first become PREPARED then it can become CREATED.
     // Normally transition to PREPARED is performed by
@@ -215,7 +246,7 @@ class GcsPlacementGroupManagerTest : public ::testing::Test {
 
   ExponentialBackoff GetExpBackOff() { return ExponentialBackoff(0, 1); }
 
-  std::shared_ptr<MockPlacementGroupScheduler> mock_placement_group_scheduler_;
+  std::shared_ptr<FakePlacementGroupScheduler> fake_placement_group_scheduler_;
   std::unique_ptr<gcs::GcsPlacementGroupManager> gcs_placement_group_manager_;
   absl::flat_hash_map<JobID, std::string> job_namespace_table_;
   std::shared_ptr<CounterMap<rpc::PlacementGroupTableData::PlacementGroupState>> counter_;
@@ -246,8 +277,8 @@ TEST_F(GcsPlacementGroupManagerTest, TestPlacementGroupBundleCache) {
                            ++registered_placement_group_count;
                          });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   ASSERT_TRUE(placement_group->cached_bundle_specs_.empty());
   // Fill the cache and verify it.
   const auto &bundle_specs = placement_group->GetBundles();
@@ -266,11 +297,11 @@ TEST_F(GcsPlacementGroupManagerTest, TestBasic) {
                            ++registered_placement_group_count;
                          });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   ASSERT_EQ(counter_->Get(rpc::PlacementGroupTableData::PENDING), 1);
   ASSERT_EQ(counter_->Get(rpc::PlacementGroupTableData::CREATED), 0);
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
   ASSERT_EQ(counter_->Get(rpc::PlacementGroupTableData::PENDING), 0);
@@ -298,6 +329,54 @@ TEST_F(GcsPlacementGroupManagerTest, TestBasic) {
   ASSERT_EQ(scheduling_latency_tag_to_value.size(), 1);
 }
 
+// A placement-group state must stay visible in the `placement_groups` gauge on every
+// RecordMetrics() tick (not just on transitions), and be retracted to 0 once no PG is
+// in that state. The metrics backend clears gauge observations after each export
+// (#56405).
+TEST_F(GcsPlacementGroupManagerTest, TestPlacementGroupStateGaugeReEmitsAndRetracts) {
+  gcs_placement_group_manager_->SetUsageStatsClient(nullptr);
+  // Returns the placement_groups gauge value for the given State tag, or -1 if absent.
+  auto value_for_state = [this](const std::string &state) -> double {
+    for (const auto &[tags, value] : fake_placement_group_gauge_.GetTagToValue()) {
+      if (tags.at("State") == state) {
+        return value;
+      }
+    }
+    return -1;
+  };
+
+  // Create through the production entry point so the manager builds the placement
+  // group with its own state counter (the one RecordMetrics() reads), rather than
+  // the fixture's separate counter_.
+  auto request = GenCreatePlacementGroupRequest();
+  rpc::CreatePlacementGroupReply reply;
+  std::promise<void> promise;
+  auto callback = [&promise](Status, std::function<void()>, std::function<void()>) {
+    promise.set_value();
+  };
+  gcs_placement_group_manager_->HandleCreatePlacementGroup(request, &reply, callback);
+  RunIOService();
+  promise.get_future().get();
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
+
+  gcs_placement_group_manager_->RecordMetrics();
+  ASSERT_EQ(value_for_state("PENDING"), 1);
+
+  // Re-emit across a tick with no transition.
+  fake_placement_group_gauge_.Clear();
+  gcs_placement_group_manager_->RecordMetrics();
+  ASSERT_EQ(value_for_state("PENDING"), 1)
+      << "pending placement group must persist without a transition";
+
+  // The PG is created: PENDING drops to 0, CREATED becomes 1.
+  OnPlacementGroupCreationSuccess(placement_group);
+  gcs_placement_group_manager_->RecordMetrics();
+  ASSERT_EQ(value_for_state("CREATED"), 1);
+  ASSERT_EQ(value_for_state("PENDING"), 0)
+      << "PENDING gauge must be retracted to 0 after creation";
+}
+
 TEST_F(GcsPlacementGroupManagerTest, TestSchedulingFailed) {
   auto request = GenCreatePlacementGroupRequest();
   std::atomic<int> registered_placement_group_count(0);
@@ -307,9 +386,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulingFailed) {
                          });
 
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   ASSERT_EQ(placement_group->GetStats().scheduling_attempt(), 1);
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
@@ -320,9 +399,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulingFailed) {
 
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 1);
   ASSERT_EQ(placement_group->GetStats().scheduling_attempt(), 2);
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Check that the placement_group is in state `CREATED`.
   OnPlacementGroupCreationSuccess(placement_group);
@@ -339,9 +418,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestGetPlacementGroupIDByName) {
   });
 
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
 
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
@@ -359,9 +438,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemoveNamedPlacementGroup) {
                          });
 
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
 
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
@@ -381,18 +460,20 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemovedPlacementGroupNotReportedAsLoad)
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::PENDING);
 
   // Placement group is in leasing state.
   const auto &placement_group_id = placement_group->GetPlacementGroupID();
-  EXPECT_CALL(*mock_placement_group_scheduler_, MarkScheduleCancelled(placement_group_id))
-      .Times(1);
+  fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.clear();
   gcs_placement_group_manager_->RemovePlacementGroup(placement_group_id,
                                                      [](const Status &status) {});
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->mark_schedule_cancelled_calls_[0],
+            placement_group_id);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::REMOVED);
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
       placement_group, GetExpBackOff(), true);
@@ -409,9 +490,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestRescheduleWhenNodeAdd) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
 
   // If the creation of placement group fails, it will be rescheduled after a short time.
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
@@ -419,7 +500,7 @@ TEST_F(GcsPlacementGroupManagerTest, TestRescheduleWhenNodeAdd) {
   ASSERT_TRUE(WaitForCondition(
       [this]() {
         RunIOService();
-        return mock_placement_group_scheduler_->GetPlacementGroupCount() == 1;
+        return fake_placement_group_scheduler_->GetPlacementGroupCount() == 1;
       },
       10 * 1000));
 }
@@ -431,9 +512,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemovingPendingPlacementGroup) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
       placement_group, GetExpBackOff(), true);
@@ -451,8 +532,8 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemovingPendingPlacementGroup) {
 
   // Make sure it is not rescheduled
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Make sure we can re-remove again.
   gcs_placement_group_manager_->RemovePlacementGroup(
@@ -470,26 +551,28 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemovingLeasingPlacementGroup) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::PENDING);
 
   // Placement group is in leasing state.
   const auto &placement_group_id = placement_group->GetPlacementGroupID();
-  EXPECT_CALL(*mock_placement_group_scheduler_, MarkScheduleCancelled(placement_group_id))
-      .Times(1);
+  fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.clear();
   gcs_placement_group_manager_->RemovePlacementGroup(placement_group_id,
                                                      [](const Status &status) {});
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->mark_schedule_cancelled_calls_[0],
+            placement_group_id);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::REMOVED);
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
       placement_group, GetExpBackOff(), true);
 
   // Make sure it is not rescheduled
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Make sure we can re-remove again.
   gcs_placement_group_manager_->RemovePlacementGroup(
@@ -506,29 +589,40 @@ TEST_F(GcsPlacementGroupManagerTest, TestRemovingCreatedPlacementGroup) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
 
   // We have ensured that this operation is synchronized.
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
 
   const auto &placement_group_id = placement_group->GetPlacementGroupID();
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(1);
-  EXPECT_CALL(*mock_placement_group_scheduler_, MarkScheduleCancelled(placement_group_id))
-      .Times(0);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
+  fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.clear();
+  // The listener is called once the removal is stored, before the bundles are released.
+  std::vector<PlacementGroupID> removed_placement_groups;
+  gcs_placement_group_manager_->AddPlacementGroupRemovedListener(
+      [&](const PlacementGroupID &removed_placement_group_id) {
+        ASSERT_TRUE(
+            fake_placement_group_scheduler_->destroy_bundle_resources_calls_.empty());
+        removed_placement_groups.push_back(removed_placement_group_id);
+      });
   gcs_placement_group_manager_->RemovePlacementGroup(placement_group_id,
                                                      [](const Status &status) {});
+  ASSERT_TRUE(removed_placement_groups.empty());
   RunIOService();
+  ASSERT_EQ(removed_placement_groups, std::vector<PlacementGroupID>{placement_group_id});
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_[0],
+            placement_group_id);
+  ASSERT_EQ(fake_placement_group_scheduler_->mark_schedule_cancelled_calls_.size(), 0);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::REMOVED);
 
   // Make sure it is not rescheduled
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Make sure we can re-remove again.
   gcs_placement_group_manager_->RemovePlacementGroup(
@@ -549,36 +643,41 @@ TEST_F(GcsPlacementGroupManagerTest, TestReschedulingRetry) {
   RegisterPlacementGroup(request1, [&registered_placement_group_count](Status status) {
     ++registered_placement_group_count;
   });
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
 
   // Placement group is now rescheduled because bundles are killed.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
   const auto &bundles =
-      mock_placement_group_scheduler_->placement_groups_[0]->GetBundles();
+      fake_placement_group_scheduler_->placement_groups_[0]->GetBundles();
   EXPECT_TRUE(NodeID::FromBinary(bundles[0]->GetMessage().node_id()).IsNil());
   EXPECT_FALSE(NodeID::FromBinary(bundles[1]->GetMessage().node_id()).IsNil());
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   // Rescheduling failed. It should be retried.
-  placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
       placement_group, GetExpBackOff(), true);
+  // The failure doesn't trigger another attempt by itself.
+  RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 0);
+  // It's retried on the next scheduling trigger, e.g. Tick.
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
   ASSERT_TRUE(WaitForCondition(
       [this]() {
         RunIOService();
-        return mock_placement_group_scheduler_->GetPlacementGroupCount() == 1;
+        return fake_placement_group_scheduler_->GetPlacementGroupCount() == 1;
       },
       10 * 1000));
   // Verify the pg scheduling is retried when its state is RESCHEDULING.
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
 }
 
@@ -593,22 +692,22 @@ TEST_F(GcsPlacementGroupManagerTest, TestRescheduleWhenNodeDead) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
 
   // If a node dies, we will set the bundles above it to be unplaced and reschedule the
   // placement group. The placement group state is set to `RESCHEDULING`
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
   const auto &bundles = placement_group->GetBundles();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   EXPECT_TRUE(NodeID::FromBinary(bundles[0]->GetMessage().node_id()).IsNil());
   EXPECT_FALSE(NodeID::FromBinary(bundles[1]->GetMessage().node_id()).IsNil());
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
@@ -629,16 +728,16 @@ TEST_F(GcsPlacementGroupManagerTest, TestNodeDeadBeforePlacementGroupCreated) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   PrepareBundleResources(placement_group);
 
   // Node dies before the placement group is created.
   // Expect the placement group state continues to be PREPARED.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
   const auto &bundles = placement_group->GetBundles();
@@ -648,9 +747,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestNodeDeadBeforePlacementGroupCreated) {
 
   // Test placement group rescheduling success.
   CommitBundleResources(placement_group);
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   OnPlacementGroupCreationSuccess(placement_group);
@@ -672,20 +771,20 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
 
   // Node 1 dies. Assuming Node 1 has bundle 0. Node 2 has bundle 1.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   const auto &bundles1 = placement_group->GetBundles();
   EXPECT_TRUE(NodeID::FromBinary(bundles1[0]->GetMessage().node_id()).IsNil());
   EXPECT_FALSE(NodeID::FromBinary(bundles1[1]->GetMessage().node_id()).IsNil());
@@ -696,10 +795,10 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::PREPARED);
 
   // Node 2 dies.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
   const auto &bundles2 = placement_group->GetBundles();
@@ -710,9 +809,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
   // Complete the placement group creation for bundles in node1
   // Placement group state should be set to RESCHEDULING to reschedule bundles on node2
   CommitBundleResources(placement_group);
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   // Complete the placement group creation for bundles in node2
@@ -735,36 +834,36 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
 
   // Node 1 dies. Assuming Node 1 has bundle 0. Node 2 has bundle 1.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   const auto &bundles1 = placement_group->GetBundles();
   EXPECT_TRUE(NodeID::FromBinary(bundles1[0]->GetMessage().node_id()).IsNil());
   EXPECT_FALSE(NodeID::FromBinary(bundles1[1]->GetMessage().node_id()).IsNil());
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   // All prepare requests returned.
-  MockReceivePrepareRequestWithBundleIndexes(placement_group, {0});
+  FakeReceivePrepareRequestWithBundleIndexes(placement_group, {0});
 
   // Node 2 dies.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
   const auto &bundles2 = placement_group->GetBundles();
   EXPECT_FALSE(NodeID::FromBinary(bundles2[0]->GetMessage().node_id()).IsNil());
   EXPECT_TRUE(NodeID::FromBinary(bundles2[1]->GetMessage().node_id()).IsNil());
@@ -774,9 +873,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
   placement_group->UpdateState(rpc::PlacementGroupTableData::PREPARED);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::PREPARED);
   CommitBundleResources(placement_group);
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   // Complete the placement group creation for bundles in Node 2
@@ -797,33 +896,33 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
 
   // Node 1 dies. Assuming Node 1 has bundle 0. Node 2 has bundle 1.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(0);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_[0]->GetPlacementGroupID(),
             placement_group->GetPlacementGroupID());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   const auto &bundles1 = placement_group->GetBundles();
   EXPECT_TRUE(NodeID::FromBinary(bundles1[0]->GetMessage().node_id()).IsNil());
   EXPECT_FALSE(NodeID::FromBinary(bundles1[1]->GetMessage().node_id()).IsNil());
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
 
   // Node 2 dies.
-  mock_placement_group_scheduler_->group_on_dead_node_ =
+  fake_placement_group_scheduler_->group_on_dead_node_ =
       placement_group->GetPlacementGroupID();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
-  mock_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
+  fake_placement_group_scheduler_->bundles_on_dead_node_.pop_back();
+  fake_placement_group_scheduler_->bundles_on_dead_node_.push_back(1);
   gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
   RunIOService();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
   const auto &bundles2 = placement_group->GetBundles();
   EXPECT_TRUE(NodeID::FromBinary(bundles2[0]->GetMessage().node_id()).IsNil());
   EXPECT_TRUE(NodeID::FromBinary(bundles2[1]->GetMessage().node_id()).IsNil());
@@ -832,6 +931,321 @@ TEST_F(GcsPlacementGroupManagerTest, TestTwoNodesWithBundlesFromSamePlacementGro
   // Complete the placement group creation for both bundles
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+}
+
+TEST_F(GcsPlacementGroupManagerTest,
+       TestDelayedCreationCallbackDoesNotScheduleEmptyGroup) {
+  ///
+  /// A creation success persists the group to storage and checks for unplaced
+  /// bundles only in the storage callback, which runs later. If a node dies and the
+  /// next attempt has started before that callback runs, the group must not be
+  /// queued a second time. Otherwise the extra queue entry runs after every bundle
+  /// is placed and asks the scheduler to place zero bundles, which fails a
+  /// `RAY_CHECK` in the real bundle scheduling policies and kills the GCS.
+  ///
+  /// pg scheduled (attempt A) -> A succeeds, storage callback delayed -> node 1 dead
+  /// -> attempt B starts -> A's storage callback runs -> B succeeds -> node 2 dead
+  /// -> attempt C -> C succeeds -> no further scheduling.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/3);
+  RegisterPlacementGroup(request, [](Status status) {});
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  const auto placement_group_id = placement_group->GetPlacementGroupID();
+  fake_placement_group_scheduler_->group_on_dead_node_ = placement_group_id;
+
+  // Attempt A succeeds. The io service is not run, so its storage callback waits.
+  PrepareBundleResources(placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+
+  // Node 1, holding bundle 0, dies. Attempt B starts before A's storage callback.
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  int wait_callback_count = 0;
+  gcs_placement_group_manager_->WaitPlacementGroup(placement_group_id,
+                                                   [&wait_callback_count](Status status) {
+                                                     RAY_CHECK_OK(status);
+                                                     ++wait_callback_count;
+                                                   });
+
+  // A's storage callback runs while B is in flight.
+  RunIOService();
+
+  // B succeeds, then node 2, holding bundle 1, dies. Attempt C starts.
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {1};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 3);
+
+  // C succeeds. Nothing is left to place, so nothing else may be scheduled.
+  PrepareBundleResourcesWithIndex(placement_group, {1});
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  RunIOService();
+
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(3, 1, 1));
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  EXPECT_EQ(wait_callback_count, 1);
+}
+
+TEST_F(GcsPlacementGroupManagerTest,
+       TestDelayedCreationCallbackDoesNotAnswerWaitersDuringNewerAttempt) {
+  ///
+  /// A creation success's storage callback can run while a newer attempt for the
+  /// same group is in flight. The group still has unplaced bundles then, so the
+  /// callback must not answer `WaitPlacementGroup` callers. The newer attempt's
+  /// success answers them.
+  ///
+  /// pg scheduled (attempt A) -> A succeeds, storage callback delayed -> node dead
+  /// -> attempt B starts -> A's storage callback runs -> B succeeds.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/2);
+  RegisterPlacementGroup(request, [](Status status) {});
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  const auto placement_group_id = placement_group->GetPlacementGroupID();
+  fake_placement_group_scheduler_->group_on_dead_node_ = placement_group_id;
+
+  // Attempt A succeeds. The io service is not run, so its storage callback waits.
+  PrepareBundleResources(placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+
+  // The node holding bundle 0 dies, and attempt B starts.
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  int wait_callback_count = 0;
+  gcs_placement_group_manager_->WaitPlacementGroup(placement_group_id,
+                                                   [&wait_callback_count](Status status) {
+                                                     RAY_CHECK_OK(status);
+                                                     ++wait_callback_count;
+                                                   });
+
+  // A's storage callback runs while B is in flight. Bundle 0 is still unplaced.
+  RunIOService();
+  EXPECT_EQ(wait_callback_count, 0);
+
+  // B succeeds and places bundle 0, which answers the waiter.
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  RunIOService();
+  EXPECT_EQ(wait_callback_count, 1);
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(2, 1));
+}
+
+TEST_F(GcsPlacementGroupManagerTest,
+       TestDelayedCreationCallbackDoesNotAnswerWaitersDuringNewerCommit) {
+  ///
+  /// A newer attempt gives every bundle a node when its prepare phase succeeds, before
+  /// it commits. A creation success's storage callback that runs during that commit
+  /// must still not answer `WaitPlacementGroup` callers, because the commit can fail
+  /// and send the group back to the queue.
+  ///
+  /// pg scheduled (attempt A) -> A succeeds, storage callback delayed -> node dead
+  /// -> attempt B starts -> B prepared -> A's storage callback runs -> B's commit
+  /// fails -> attempt C -> C succeeds.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/2);
+  RegisterPlacementGroup(request, [](Status status) {});
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  const auto placement_group_id = placement_group->GetPlacementGroupID();
+  fake_placement_group_scheduler_->group_on_dead_node_ = placement_group_id;
+
+  // Attempt A succeeds. The io service is not run, so its storage callback waits.
+  PrepareBundleResources(placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+
+  // The node holding bundle 0 dies, and attempt B starts.
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  int wait_callback_count = 0;
+  gcs_placement_group_manager_->WaitPlacementGroup(placement_group_id,
+                                                   [&wait_callback_count](Status status) {
+                                                     RAY_CHECK_OK(status);
+                                                     ++wait_callback_count;
+                                                   });
+
+  // B prepares bundle 0, so every bundle has a node. A's callback runs while B
+  // commits.
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+  RunIOService();
+  EXPECT_EQ(wait_callback_count, 0);
+
+  // B's commit fails. The scheduler takes the node back and reports a failure,
+  // which queues the group for attempt C.
+  placement_group->GetMutableBundle(0)->clear_node_id();
+  placement_group->UpdateState(rpc::PlacementGroupTableData::RESCHEDULING);
+  gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
+      placement_group, GetExpBackOff(), /*is_feasible=*/true);
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 3);
+  EXPECT_EQ(wait_callback_count, 0);
+
+  // C succeeds, which answers the waiter.
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  RunIOService();
+  EXPECT_EQ(wait_callback_count, 1);
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(2, 1, 1));
+}
+
+TEST_F(GcsPlacementGroupManagerTest,
+       TestDelayedCreationCallbackKeepsPreparedStateOfNewerAttempt) {
+  ///
+  /// A creation success's storage callback can run after a newer attempt for the
+  /// same group has reached PREPARED. If another node died in the meantime, the
+  /// group has unplaced bundles again. The callback must not move the group to
+  /// RESCHEDULING, because the newer attempt's commit needs it to be PREPARED.
+  ///
+  /// pg scheduled (attempt A) -> A succeeds, storage callback delayed -> node 1 dead
+  /// -> attempt B starts -> B prepared -> node 2 dead -> A's storage callback runs
+  /// -> B succeeds -> attempt C places the rest.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/2);
+  RegisterPlacementGroup(request, [](Status status) {});
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  const auto placement_group_id = placement_group->GetPlacementGroupID();
+  fake_placement_group_scheduler_->group_on_dead_node_ = placement_group_id;
+
+  // Attempt A succeeds. The io service is not run, so its storage callback waits.
+  PrepareBundleResources(placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+
+  // Node 1, holding bundle 0, dies, and attempt B starts and prepares bundle 0.
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+
+  // Node 2, holding bundle 1, dies while B is PREPARED. Then A's callback runs.
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {1};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  RunIOService();
+  ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::PREPARED);
+
+  // B commits. Its success path queues bundle 1 for attempt C.
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  RunIOService();
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(2, 1, 1));
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
+}
+
+TEST_F(GcsPlacementGroupManagerTest, TestQueuedGroupWithNoUnplacedBundlesIsNotScheduled) {
+  ///
+  /// A queued group whose bundles all got placed before its queue entry ran must not
+  /// be handed to the scheduler, which cannot schedule zero bundles. It must end up
+  /// CREATED, its waiters must be answered, and later groups must still schedule.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/2);
+  RegisterPlacementGroup(request, [](Status status) {});
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  OnPlacementGroupCreationSuccess(placement_group);
+
+  // The node holding bundle 0 dies. The group is RESCHEDULING and queued.
+  fake_placement_group_scheduler_->group_on_dead_node_ =
+      placement_group->GetPlacementGroupID();
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
+  int wait_callback_count = 0;
+  gcs_placement_group_manager_->WaitPlacementGroup(placement_group->GetPlacementGroupID(),
+                                                   [&wait_callback_count](Status status) {
+                                                     RAY_CHECK_OK(status);
+                                                     ++wait_callback_count;
+                                                   });
+
+  // Bundle 0 is placed before the queue entry runs.
+  FakeReceivePrepareRequestWithBundleIndexes(placement_group, {0});
+  RunIOService();
+
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_, ElementsAre(2));
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  EXPECT_EQ(wait_callback_count, 1);
+
+  RegisterPlacementGroup(GenCreatePlacementGroupRequest(), [](Status status) {});
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(2, 2));
+}
+
+TEST_F(GcsPlacementGroupManagerTest,
+       TestDelayedCreationCallbackDoesNotAnswerWaitersWhileQueued) {
+  ///
+  /// A creation success's storage callback can run while the same group sits in the
+  /// pending queue with unplaced bundles: a node died after the success, and the
+  /// queue entry has not run yet because another group is being scheduled. The
+  /// callback must not answer `WaitPlacementGroup` callers then. The queue entry's
+  /// success answers them.
+  ///
+  /// pg 1 scheduled (attempt A), pg 2 queued -> A succeeds, storage callback delayed
+  /// -> pg 2 scheduled -> node dead, pg 1 queued -> A's storage callback runs -> pg 2
+  /// succeeds -> pg 1 scheduled (attempt B) -> B succeeds.
+  ///
+  auto request = GenCreatePlacementGroupRequest(
+      "", rpc::PlacementStrategy::STRICT_SPREAD, /*bundles_count=*/2);
+  RegisterPlacementGroup(request, [](Status status) {});
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  const auto placement_group_id = placement_group->GetPlacementGroupID();
+  RegisterPlacementGroup(GenCreatePlacementGroupRequest(), [](Status status) {});
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+
+  // Attempt A succeeds. The io service is not run, so its storage callback waits.
+  PrepareBundleResources(placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+
+  // Pg 2 starts scheduling, so pg 1's queue entry cannot run while it is in flight.
+  gcs_placement_group_manager_->SchedulePendingPlacementGroups();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  auto other_placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+
+  // The node holding bundle 0 of pg 1 dies, which queues pg 1.
+  fake_placement_group_scheduler_->group_on_dead_node_ = placement_group_id;
+  fake_placement_group_scheduler_->bundles_on_dead_node_ = {0};
+  gcs_placement_group_manager_->OnNodeDead(NodeID::FromRandom());
+  int wait_callback_count = 0;
+  gcs_placement_group_manager_->WaitPlacementGroup(placement_group_id,
+                                                   [&wait_callback_count](Status status) {
+                                                     RAY_CHECK_OK(status);
+                                                     ++wait_callback_count;
+                                                   });
+
+  // A's storage callback runs while pg 1 is queued. Bundle 0 is still unplaced.
+  RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 2);
+  EXPECT_EQ(wait_callback_count, 0);
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::RESCHEDULING);
+
+  // Pg 2 succeeds, so pg 1's queue entry runs as attempt B.
+  PrepareBundleResources(other_placement_group);
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(other_placement_group);
+  RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 3);
+  EXPECT_EQ(wait_callback_count, 0);
+
+  // B succeeds and places bundle 0, which answers the waiter.
+  PrepareBundleResourcesWithIndex(placement_group, {0});
+  gcs_placement_group_manager_->OnPlacementGroupCreationSuccess(placement_group);
+  RunIOService();
+  EXPECT_EQ(wait_callback_count, 1);
+  EXPECT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  EXPECT_THAT(fake_placement_group_scheduler_->unplaced_bundle_counts_,
+              ElementsAre(2, 2, 1));
 }
 
 /// TODO(sang): Currently code is badly structured that it is difficult to test
@@ -858,12 +1272,12 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulerReinitializeAfterGcsRestart) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
 
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   placement_group->GetMutableBundle(0)->set_node_id(NodeID::FromRandom().Binary());
   placement_group->GetMutableBundle(1)->set_node_id(NodeID::FromRandom().Binary());
-  mock_placement_group_scheduler_->placement_groups_.pop_back();
+  fake_placement_group_scheduler_->placement_groups_.pop_back();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
   // Reinitialize the placement group manager and test the node dead case.
@@ -872,13 +1286,18 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulerReinitializeAfterGcsRestart) {
   EXPECT_TRUE(
       gcs_init_data->PlacementGroups().find(placement_group->GetPlacementGroupID()) !=
       gcs_init_data->PlacementGroups().end());
-  EXPECT_CALL(*mock_placement_group_scheduler_, ReleaseUnusedBundles(_)).Times(1);
-  EXPECT_CALL(
-      *mock_placement_group_scheduler_,
-      Initialize(testing::Contains(testing::Key(placement_group->GetPlacementGroupID())),
-                 /*prepared_pgs=*/testing::IsEmpty()))
-      .Times(1);
+  fake_placement_group_scheduler_->release_unused_bundles_calls_ = 0;
+  fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.clear();
+  fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.clear();
   gcs_placement_group_manager_->Initialize(*gcs_init_data);
+  ASSERT_EQ(fake_placement_group_scheduler_->release_unused_bundles_calls_, 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.size(),
+            1);
+  ASSERT_TRUE(
+      fake_placement_group_scheduler_->initialize_group_to_bundles_calls_[0].contains(
+          placement_group->GetPlacementGroupID()));
+  ASSERT_EQ(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.size(), 1);
+  ASSERT_TRUE(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_[0].empty());
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
 }
 
@@ -898,24 +1317,23 @@ TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenActorDeadAndJobDead
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   auto placement_group_id = placement_group->GetPlacementGroupID();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
-  // When both job and actor is dead, placement group should be destroyed.
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(0);
+  // Placement group shouldn't be cleaned when only an actor is killed.
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenActorDead(actor_id);
   RunIOService();
-  // Placement group shouldn't be cleaned when only an actor is killed.
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 0);
   // When both job and actor is dead, placement group should be destroyed.
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(1);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_[0],
+            placement_group_id);
 }
 
 TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenActorAndJobDead) {
@@ -934,20 +1352,17 @@ TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenActorAndJobDead) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   auto placement_group_id = placement_group->GetPlacementGroupID();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(0);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 0);
   // Placement group shouldn't be cleaned when only an actor is killed.
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(1);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   // This method should ensure idempotency.
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenActorDead(actor_id);
   RunIOService();
@@ -955,6 +1370,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenActorAndJobDead) {
   RunIOService();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenActorDead(actor_id);
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_[0],
+            placement_group_id);
 }
 
 TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenOnlyJobDead) {
@@ -972,14 +1390,12 @@ TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenOnlyJobDead) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   auto placement_group_id = placement_group->GetPlacementGroupID();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(1);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   // This method should ensure idempotency.
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   RunIOService();
@@ -987,6 +1403,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestAutomaticCleanupWhenOnlyJobDead) {
   RunIOService();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_[0],
+            placement_group_id);
 }
 
 TEST_F(GcsPlacementGroupManagerTest,
@@ -1006,15 +1425,12 @@ TEST_F(GcsPlacementGroupManagerTest,
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  auto placement_group_id = placement_group->GetPlacementGroupID();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
   // This shouldn't have been called.
-  EXPECT_CALL(*mock_placement_group_scheduler_,
-              DestroyPlacementGroupBundleResourcesIfExists(placement_group_id))
-      .Times(0);
+  fake_placement_group_scheduler_->destroy_bundle_resources_calls_.clear();
   // This method should ensure idempotency.
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(different_job_id);
   RunIOService();
@@ -1022,6 +1438,7 @@ TEST_F(GcsPlacementGroupManagerTest,
   RunIOService();
   gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(different_job_id);
   RunIOService();
+  ASSERT_EQ(fake_placement_group_scheduler_->destroy_bundle_resources_calls_.size(), 0);
 }
 
 TEST_F(GcsPlacementGroupManagerTest, TestSchedulingCanceledWhenPgIsInfeasible) {
@@ -1033,9 +1450,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulingCanceledWhenPgIsInfeasible) {
                          });
 
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Mark it non-retryable.
   gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
@@ -1045,17 +1462,17 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulingCanceledWhenPgIsInfeasible) {
 
   // Schedule twice to make sure it will not be scheduled afterward.
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
   gcs_placement_group_manager_->SchedulePendingPlacementGroups();
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 0);
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 0);
 
   // Add a node and make sure it will reschedule the infeasible placement group.
   const auto &node_id = NodeID::FromRandom();
   gcs_placement_group_manager_->OnNodeAdd(node_id);
   RunIOService();
 
-  ASSERT_EQ(mock_placement_group_scheduler_->placement_groups_.size(), 1);
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->placement_groups_.size(), 1);
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
@@ -1076,9 +1493,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestRayNamespace) {
     });
 
     ASSERT_EQ(registered_placement_group_count, 1);
-    ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-    auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-    mock_placement_group_scheduler_->placement_groups_.pop_back();
+    ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+    auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+    fake_placement_group_scheduler_->placement_groups_.pop_back();
 
     OnPlacementGroupCreationSuccess(placement_group);
     ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
@@ -1094,9 +1511,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestRayNamespace) {
     });
 
     ASSERT_EQ(registered_placement_group_count, 1);
-    ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-    auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-    mock_placement_group_scheduler_->placement_groups_.pop_back();
+    ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+    auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+    fake_placement_group_scheduler_->placement_groups_.pop_back();
 
     OnPlacementGroupCreationSuccess(placement_group);
     ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
@@ -1135,9 +1552,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestStats) {
                          });
 
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   /// Feasible, but still failing.
   {
@@ -1149,11 +1566,11 @@ TEST_F(GcsPlacementGroupManagerTest, TestStats) {
     ASSERT_TRUE(WaitForCondition(
         [this]() {
           RunIOService();
-          return mock_placement_group_scheduler_->GetPlacementGroupCount() == 1;
+          return fake_placement_group_scheduler_->GetPlacementGroupCount() == 1;
         },
         10 * 1000));
-    auto last_placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-    mock_placement_group_scheduler_->placement_groups_.clear();
+    auto last_placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+    fake_placement_group_scheduler_->placement_groups_.clear();
     ASSERT_EQ(last_placement_group->GetStats().scheduling_state(),
               rpc::PlacementGroupStats::NO_RESOURCES);
     ASSERT_EQ(last_placement_group->GetStats().scheduling_attempt(), 2);
@@ -1164,14 +1581,16 @@ TEST_F(GcsPlacementGroupManagerTest, TestStats) {
     placement_group->UpdateState(rpc::PlacementGroupTableData::RESCHEDULING);
     gcs_placement_group_manager_->OnPlacementGroupCreationFailed(
         placement_group, GetExpBackOff(), /*is_feasible*/ true);
+    // A failed RESCHEDULING placement group is retried on the next scheduling trigger.
+    gcs_placement_group_manager_->SchedulePendingPlacementGroups();
     ASSERT_TRUE(WaitForCondition(
         [this]() {
           RunIOService();
-          return mock_placement_group_scheduler_->GetPlacementGroupCount() == 1;
+          return fake_placement_group_scheduler_->GetPlacementGroupCount() == 1;
         },
         10 * 1000));
-    auto last_placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-    mock_placement_group_scheduler_->placement_groups_.clear();
+    auto last_placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+    fake_placement_group_scheduler_->placement_groups_.clear();
     ASSERT_EQ(last_placement_group->GetStats().scheduling_state(),
               rpc::PlacementGroupStats::FAILED_TO_COMMIT_RESOURCES);
     ASSERT_EQ(last_placement_group->GetStats().scheduling_attempt(), 3);
@@ -1194,9 +1613,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestStatsCreationTime) {
                          [&registered_placement_group_count](const Status &status) {
                            ++registered_placement_group_count;
                          });
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
-  mock_placement_group_scheduler_->placement_groups_.clear();
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
+  fake_placement_group_scheduler_->placement_groups_.clear();
 
   // Advance time to simulate delay before scheduling retry.
   clock_.AdvanceTime(absl::Milliseconds(100));
@@ -1208,7 +1627,7 @@ TEST_F(GcsPlacementGroupManagerTest, TestStatsCreationTime) {
   ASSERT_TRUE(WaitForCondition(
       [this]() {
         RunIOService();
-        return mock_placement_group_scheduler_->GetPlacementGroupCount() == 1;
+        return fake_placement_group_scheduler_->GetPlacementGroupCount() == 1;
       },
       10 * 1000));
 
@@ -1242,7 +1661,7 @@ TEST_F(GcsPlacementGroupManagerTest, TestGetAllPlacementGroupInfoLimit) {
                              ++registered_placement_group_count;
                            });
   }
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
 
   {
     rpc::GetAllPlacementGroupRequest request;
@@ -1289,9 +1708,9 @@ TEST_F(GcsPlacementGroupManagerTest, TestCheckCreatorJobIsDeadWhenGcsRestart) {
     ++registered_placement_group_count;
   });
   ASSERT_EQ(registered_placement_group_count, 1);
-  ASSERT_EQ(mock_placement_group_scheduler_->GetPlacementGroupCount(), 1);
+  ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
 
-  auto placement_group = mock_placement_group_scheduler_->placement_groups_.back();
+  auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
   OnPlacementGroupCreationSuccess(placement_group);
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
   // Reinitialize the placement group manager and the job is dead.
@@ -1300,12 +1719,16 @@ TEST_F(GcsPlacementGroupManagerTest, TestCheckCreatorJobIsDeadWhenGcsRestart) {
   EXPECT_TRUE(
       gcs_init_data->PlacementGroups().find(placement_group->GetPlacementGroupID()) !=
       gcs_init_data->PlacementGroups().end());
-  EXPECT_CALL(
-      *mock_placement_group_scheduler_,
-      Initialize(testing::Contains(testing::Key(placement_group->GetPlacementGroupID())),
-                 /*prepared_pgs=*/testing::IsEmpty()))
-      .Times(1);
+  fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.clear();
+  fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.clear();
   gcs_placement_group_manager_->Initialize(*gcs_init_data);
+  ASSERT_EQ(fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.size(),
+            1);
+  ASSERT_TRUE(
+      fake_placement_group_scheduler_->initialize_group_to_bundles_calls_[0].contains(
+          placement_group->GetPlacementGroupID()));
+  ASSERT_EQ(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.size(), 1);
+  ASSERT_TRUE(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_[0].empty());
   // Make sure placement group is removed after gcs restart for the creator job is dead
   ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::REMOVED);
 }
