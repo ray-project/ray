@@ -479,8 +479,8 @@ def test_record_histogram_aggregated_batch_node_level_aggregation(
         )
 
         name = "ray_grpc_client_network_latency_ms"
-        assert REGISTRY.get_sample_value(f"{name}_count", node_tags) == 2
-        assert REGISTRY.get_sample_value(f"{name}_sum", node_tags) == 5.5
+        assert _sample_value_without_otel_scope_labels(f"{name}_count", node_tags) == 2
+        assert _sample_value_without_otel_scope_labels(f"{name}_sum", node_tags) == 5.5
 
 
 @patch("opentelemetry.metrics.set_meter_provider")
