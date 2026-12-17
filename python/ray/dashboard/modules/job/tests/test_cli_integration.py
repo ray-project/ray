@@ -196,6 +196,16 @@ class TestRayAddress:
         assert "hello" in stdout
         assert "succeeded" in stdout
 
+    def test_address_flag_wins_over_env(self, ray_start_stop):
+        """An explicit --address is used even when the environment names another one."""
+        with set_env_var("RAY_ADDRESS", "http://127.0.0.1:9999"):
+            with set_env_var("RAY_API_SERVER_ADDRESS", "http://127.0.0.1:9999"):
+                stdout, _ = _run_cmd(
+                    "ray job submit --address http://127.0.0.1:8265 -- echo hello"
+                )
+        assert "hello" in stdout
+        assert "succeeded" in stdout
+
 
 class TestJobSubmit:
     def test_basic_submit(self, ray_start_stop):
