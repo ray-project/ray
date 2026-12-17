@@ -30,7 +30,7 @@ These variables must be set in the Ray node and Dashboard Reporter process envir
 (gpu-health-monitoring)=
 ## Monitor NVIDIA GPU health
 
-Ray reads the GPU hardware health metrics, from `ray_node_gpu_ecc_errors` to `ray_node_gpu_clock_event_reason`, from NVIDIA GPUs through NVML. A GPU reports only the metrics that it supports. For example, GPUs without error-correcting code (ECC) memory report no ECC errors, and only A100 and newer data center GPUs remap rows. Ray reports no health metrics for Multi-Instance GPU (MIG) devices, or for devices whose name matches a known PPU device-name pattern.
+Ray reads the GPU hardware health metrics, from `ray_node_gpu_ecc_errors` to `ray_node_gpu_clock_event_reason`, from NVIDIA GPUs through NVML. A GPU reports only the metrics that it supports. For example, GPUs without error-correcting code (ECC) memory report no ECC errors, and only GPUs of the NVIDIA Ampere architecture and later, such as the A100 and the A10, remap rows. Earlier GPUs retire memory pages instead. Ray reports no health metrics for Multi-Instance GPU (MIG) devices, or for devices whose name matches a known PPU device-name pattern.
 
 The GPU keeps each count itself, and a count can reset, for example when the driver reloads. Ray therefore exports each count as a gauge that holds the GPU's own cumulative value. A `ray_node_gpu_clock_event_reason` series returns to `0` when its reason clears or its GPU disappears.
 
