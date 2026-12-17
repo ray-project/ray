@@ -1492,8 +1492,7 @@ class TPUAcceleratorManager(AcceleratorManager):
         annotations: Optional[Dict[str, str]] = None,
         group_name: Optional[str] = None,
     ) -> Optional[Dict[str, int]]:
-        """Derive TPU additional resources (`TPU-<pod-type>-head`,
-        `accelerator_type:TPU-<GEN>`) for a TPU node group."""
+        """Derive TPU head and accelerator-type resources for a TPU node group."""
         resolved = _resolve_gke_tpu_node_group(
             resources, node_selector, annotations, group_name=group_name
         )

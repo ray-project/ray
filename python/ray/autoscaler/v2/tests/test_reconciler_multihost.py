@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from ray._common.utils import binary_to_hex
+from ray.autoscaler._private.kuberay.autoscaling_config import (
+    _derive_autoscaling_config_from_ray_cr,
+)
 from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
     KUBERAY_LABEL_KEY_REPLICA_NAME,
     KubeRayProvider,
@@ -5325,14 +5328,12 @@ class TestReconcilerMultiHost:
     def test_kuberay_cr_accelerator_type_resource_constraints_and_single_host_seam(
         self,
     ):
-        """KubeRay CR derivation supplies accelerator_type:TPU-<GEN>: 1 on all
-        replica hosts so cluster resource constraints scale multi-slice groups in
-        parallel and single-host TPU groups scale from zero without head resources,
-        while mismatched generations and explicit zero overrides remain infeasible."""
-        from ray.autoscaler._private.kuberay.autoscaling_config import (
-            _derive_autoscaling_config_from_ray_cr,
-        )
+        """Verify KubeRay CR derivation enables accelerator_type scheduling seams.
 
+        Checks parallel multi-slice scale-up via cluster resource constraints,
+        single-host TPU scale-from-zero without head resources, and infeasibility
+        for mismatched generations or explicit zero overrides.
+        """
         ray_cr = get_basic_ray_cr()
         ray_cr["metadata"]["namespace"] = "default"
         ray_cr["spec"]["headGroupSpec"]["rayStartParams"] = {"num-cpus": "0"}
