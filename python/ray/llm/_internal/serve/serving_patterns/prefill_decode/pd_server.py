@@ -490,11 +490,26 @@ class PDOrchestratorMixin:
         Start from the engine-native app (same as non-P/D direct streaming)
         and re-point only ``/v1/chat/completions`` and ``/v1/completions`` at
         this server's ``chat`` / ``completions``, which run remote prefill
-        then local decode. All other routes stay engine-native.
+        then local decode. If the engine-native app has
+        ``/reset_prefix_cache`` (vLLM registers it only under
+        ``VLLM_SERVER_DEV_MODE``), it is re-pointed at ``reset_prefix_cache``,
+        which resets every replica of the P/D app. All other routes stay
+        engine-native.
         """
         app = await super().__serve_build_asgi_app__()
         _strip_routes(app, "/v1/chat/completions")
         _strip_routes(app, "/v1/completions")
+
+        if any(
+            isinstance(r, APIRoute) and r.path == "/reset_prefix_cache"
+            for r in app.routes
+        ):
+            _strip_routes(app, "/reset_prefix_cache")
+
+            @app.post("/reset_prefix_cache")
+            async def _pd_reset_prefix_cache():
+                await self.reset_prefix_cache()
+                return JSONResponse(content={"success": True})
 
         @app.post("/v1/chat/completions")
         async def _pd_chat(body: ChatCompletionRequest, request: Request):
@@ -743,6 +758,30 @@ class PDDecodeServer(PDOrchestratorMixin, LLMServer):
         raw_request_info: Optional[RawRequestInfo] = None,
     ) -> AsyncGenerator[Union[str, CompletionResponse, ErrorResponse], None]:
         return self._pd_handle_request(request, raw_request_info)
+
+    async def reset_prefix_cache(self) -> None:
+        """Reset the prefix and KV connector caches of the whole P/D app.
+
+        Call on one decode replica. It pauses every decode replica with
+        ``mode="abort"``, so in-flight requests are aborted, including those
+        waiting for a remote KV transfer, then pauses and resumes every
+        prefill replica, then resumes decode. Each pause clears its engine's
+        prefix and connector caches. Pausing all decode replicas together also
+        satisfies the vLLM data-parallel pause, which completes only once
+        every rank has paused.
+        """
+        context = serve.get_replica_context()
+        decode_handle = serve.get_deployment_handle(
+            context.deployment, context.app_name
+        )
+        try:
+            await asyncio.to_thread(broadcast, decode_handle, "pause")
+            try:
+                await asyncio.to_thread(broadcast, self._prefill_handle, "pause")
+            finally:
+                await asyncio.to_thread(broadcast, self._prefill_handle, "resume")
+        finally:
+            await asyncio.to_thread(broadcast, decode_handle, "resume")
 
 
 # ---------------------------------------------------------------------------
