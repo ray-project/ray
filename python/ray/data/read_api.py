@@ -6927,21 +6927,20 @@ def read_delta(
         ``read_delta`` reads through the DataSourceV2 pipeline. It opens the
         table once, on the driver, when ``read_delta`` is called, which pins
         the version and loads the file list. It skips files using the
-        statistics in the Delta log, and splits files into row-group read
-        units. It raises ``NotImplementedError`` for tables that need a reader
-        feature other than ``timestampNtz``, ``columnMapping``,
+        statistics in the Delta log, splits files into row-group read units,
+        and drops the rows deletion vectors delete. It raises
+        ``NotImplementedError`` for tables that need a reader feature other
+        than ``timestampNtz``, ``columnMapping``, ``deletionVectors``,
         ``v2Checkpoint`` and ``vacuumProtocolCheck``, or that have binary
-        partition columns, ``RuntimeError`` for tables with deletion vectors,
-        and ``ValueError`` if ``columns`` names a column twice, if
-        ``include_paths`` would replace the table's own ``path`` column or,
-        once the dataset runs, if the log names data files outside the table
-        directory, as a shallow clone's does. With ``preserve_order``, it
-        reads the files in path order, not in the log's order, and
-        ``Dataset.input_files()`` returns an empty list, as with
-        ``read_parquet()``. The driver and the worker nodes
-        need read access to the table; credentials in ``storage_options`` are
-        passed to the Ray tasks that list and read its files. To read with
-        the V1 reader, set
+        partition columns, and ``ValueError`` if ``columns`` names a column
+        twice, if ``include_paths`` would replace the table's own ``path``
+        column or, once the dataset runs, if the log names data files outside
+        the table directory, as a shallow clone's does. With
+        ``preserve_order``, it reads the files in path order, not in the log's
+        order, and ``Dataset.input_files()`` returns an empty list, as with
+        ``read_parquet()``. The driver and the worker nodes need read access
+        to the table; credentials in ``storage_options`` are passed to the Ray
+        tasks that list and read its files. To read with the V1 reader, set
         ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
         Ray). This shared setting also affects ``read_parquet()`` and
