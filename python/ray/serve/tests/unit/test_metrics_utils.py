@@ -346,6 +346,31 @@ class TestAggregateTimeseries:
             == 5.0
         )
 
+    def test_aggregate_timeseries_max_min_count_value_in_effect_at_window_open(self):
+        """With window_start between events, MAX/MIN must count the value
+        already in effect at the open (like MEAN), not only in-window events."""
+        # In effect at 0.3 is 6; the total then falls to 1.
+        series = [
+            TimeStampedValue(0.1, 6.0),
+            TimeStampedValue(0.5, 1.0),
+            TimeStampedValue(0.9, 1.0),
+        ]
+        assert (
+            aggregate_timeseries(
+                series, AggregationFunction.MAX, window_start=0.3, last_window_s=1.0
+            )
+            == 6.0
+        )
+        # In effect at 0.3 is 6; the total then rises to 16.
+        series[1] = TimeStampedValue(0.5, 16.0)
+        series[2] = TimeStampedValue(0.9, 16.0)
+        assert (
+            aggregate_timeseries(
+                series, AggregationFunction.MIN, window_start=0.3, last_window_s=1.0
+            )
+            == 6.0
+        )
+
     def test_exclude_early_partial_period_when_aligned_start_equals_last_timestamp(
         self,
     ):
