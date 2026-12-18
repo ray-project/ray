@@ -1,4 +1,5 @@
 import sys
+import threading
 from typing import List
 
 import pytest
@@ -54,6 +55,30 @@ class DynamicDeployment:
         result_a = await handle_a.remote(x)
         result_b = await handle_b.process.remote(x)
         return result_a + result_b
+
+
+class LazyClient:
+    """Init arg that creates an unpicklable resource on first use.
+
+    This stands in for a client that holds an SSLContext or an event loop.
+    """
+
+    def __init__(self):
+        self.lock = None
+
+    def connect(self):
+        self.lock = threading.Lock()
+
+
+@serve.deployment
+class UpstreamWithLazyClient:
+    def __init__(self, handle_a: DeploymentHandle, client: LazyClient):
+        self.handle_a = handle_a
+        self.client = client
+
+    async def __call__(self, x: int) -> int:
+        self.client.connect()
+        return x
 
 
 def get_replica_actor_handle(deployment_name: str, app_name: str):
@@ -190,6 +215,34 @@ class TestListOutboundDeployments:
         app_names = {dep_id.app_name for dep_id in outbound_deployments}
         assert "app1" in app_names
         assert "app2" in app_names
+
+    async def test_unpicklable_init_arg(self, serve_instance):
+        """A failed scan of the init args must not make the call raise.
+
+        A new controller calls list_outbound_deployments on live replicas when it
+        recovers them. By then the init args can hold objects that cannot be
+        pickled. The call must return the handles found before the failure and
+        keep the replica alive.
+        """
+        app_name = "test_unpicklable_init_arg"
+
+        app = UpstreamWithLazyClient.bind(DownstreamA.bind(), LazyClient())
+        handle = serve.run(app, name=app_name)
+
+        # The first request makes the init arg hold a lock, which cannot be pickled.
+        assert await handle.remote(1) == 1
+
+        replica_actor = get_replica_actor_handle("UpstreamWithLazyClient", app_name)
+
+        outbound_deployments: List[DeploymentID] = ray.get(
+            replica_actor.list_outbound_deployments.remote()
+        )
+        # The handle comes before the client in the init args, so the scan finds
+        # it before it fails on the lock.
+        assert [dep_id.name for dep_id in outbound_deployments] == ["DownstreamA"]
+
+        # The replica is still healthy.
+        assert await handle.remote(2) == 2
 
 
 if __name__ == "__main__":
