@@ -53,8 +53,9 @@ class FakeHealthManager:
 
     worker_probes = []
 
-    def __init__(self, inflight_checks):
+    def __init__(self, inflight_checks, event_exporter=None):
         self.inflight_checks = inflight_checks
+        self.event_exporter = event_exporter
         self.decisions = []
         self.on_demand_checks = []
         self.worker_statuses = None
@@ -217,7 +218,11 @@ def test_health_callback_resets_each_attempt():
     callback = HealthCallback(health_manager, preflight_checks=[])
     worker_group = _worker_group("b", "a", "b")
     callback.after_worker_group_start(worker_group)
-    health_manager.reset.assert_called_once_with(["a", "b"], worker_group)
+    health_manager.reset.assert_called_once_with(
+        ["a", "b"],
+        worker_group,
+        attempt_id=worker_group.get_worker_group_context().run_attempt_id,
+    )
     health_manager.start_on_demand_checks.assert_not_called()
 
     callback.before_worker_group_shutdown(worker_group)
@@ -350,6 +355,11 @@ def test_the_nccl_hang_detector_adds_its_check(monkeypatch, with_health_config):
     (evaluator,) = checks[-1].evaluator_creator()
     assert isinstance(evaluator, NCCLHangEvaluator)
     assert _has_health_callback(controller)
+    # The detector and the HealthManager share the run's exporter.
+    exporter = controller._health_event_exporter
+    assert exporter is not None
+    assert controller._health_manager.event_exporter is exporter
+    assert evaluator._event_exporter is exporter
 
 
 def test_no_health_checks_without_a_health_config_or_the_detector(monkeypatch):
@@ -357,6 +367,9 @@ def test_no_health_checks_without_a_health_config_or_the_detector(monkeypatch):
     controller = _controller_with(None)
     assert controller._health_manager is None
     assert not _has_health_callback(controller)
+    # Nothing to export, so the process's event recorder is left alone.
+    assert controller._health_event_exporter is None
+    controller._shutdown_health_events()
 
 
 if __name__ == "__main__":

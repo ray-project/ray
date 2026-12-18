@@ -27,6 +27,10 @@ from typing import (
     Union,
 )
 
+from ray.core.generated.events_health_event_pb2 import (
+    HealthArtifact,
+    HealthCheckerStopped,
+)
 from ray.train.health.check import HealthCheck
 from ray.train.health.decision import Diagnose, HealthDecision, Noop, Reattempt
 from ray.train.health.evaluator import Evaluator
@@ -44,6 +48,7 @@ from ray.train.health.nccl_ras.constants import (
     UNSAFE_FILENAME_CHARS,
     NCCLHangDetectorState,
 )
+from ray.train.health.nccl_ras.probe_utils import RASQueryError
 from ray.train.health.nccl_ras.probes import (
     FlightRecorderProbe,
     NCCLRASProbe,
@@ -66,6 +71,7 @@ from ray.train.v2._internal.constants import (
     TORCH_FR_BUFFER_SIZE_ENV_VAR,
 )
 from ray.train.v2._internal.execution.storage import _upload_to_fs_path
+from ray.train.v2._internal.health.event_exporter import make_subject
 from ray.train.v2._internal.metrics.base import (
     RUN_ID_TAG_KEY,
     RUN_NAME_TAG_KEY,
@@ -75,11 +81,49 @@ from ray.train.v2._internal.metrics.base import (
 )
 
 if TYPE_CHECKING:
+    import pyarrow.fs
+
     from ray.train.v2._internal.execution.context import TrainRunContext
     from ray.train.v2._internal.execution.storage import StorageContext
     from ray.train.v2._internal.execution.worker_group import Worker, WorkerGroup
+    from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 
 logger = logging.getLogger(__name__)
+
+# The NCCL hang detector's HealthEvents: its checker_name, the kind of its
+# findings, and the schemas of its config and finding details.
+NCCL_HANG_CHECKER_NAME = "nccl_hang_detector"
+NCCL_HANG_FINDING_KIND = "nccl_hang"
+NCCL_HANG_CONFIG_SCHEMA = "ray.train.nccl_hang_config/v1"
+NCCL_HANG_DETAILS_SCHEMA = "ray.train.nccl_hang/v1"
+NCCL_COMMUNICATOR_SUBJECT = "nccl_communicator"
+# HealthSubject.state of a stalled communicator.
+SUSPECTED = "SUSPECTED"
+CONFIRMED = "CONFIRMED"
+
+# The summary of a resolved NCCL hang finding.
+_RESOLVED_SUMMARY = "Every stalled NCCL communicator resumed progress."
+
+# URI schemes of the pyarrow filesystems, by `FileSystem.type_name`.
+_URI_SCHEMES = {"s3": "s3", "gcs": "gs", "hdfs": "hdfs"}
+
+
+def _to_uri(filesystem: "pyarrow.fs.FileSystem", fs_path: str) -> str:
+    """The URI of a path on a run's storage filesystem, or the path itself if
+    the filesystem has no known URI scheme.
+
+    Args:
+        filesystem: The storage filesystem.
+        fs_path: A path on it, without a URI scheme.
+
+    Returns:
+        The URI, e.g. ``s3://bucket/exp/hang_detector/stack_traces``.
+    """
+    type_name = getattr(filesystem, "type_name", None)
+    if type_name == "local":
+        return Path(fs_path).as_uri()
+    scheme = _URI_SCHEMES.get(type_name) if isinstance(type_name, str) else None
+    return f"{scheme}://{fs_path}" if scheme else fs_path
 
 
 # --------------------------
@@ -113,6 +157,9 @@ class NCCLHangEvaluator(Evaluator):
             diagnostics.
         get_worker_group: Returns the attempt's worker group, whose workers
             name the ranks.
+        event_exporter: Exports the detector's HealthEvents: one finding per
+            hang, from its first suspicion until every communicator recovers,
+            with each stalled communicator as a subject.
     """
 
     def __init__(
@@ -122,12 +169,14 @@ class NCCLHangEvaluator(Evaluator):
         action: str,
         train_run_context: "TrainRunContext",
         get_worker_group: Callable[[], Optional["WorkerGroup"]],
+        event_exporter: Optional["HealthEventExporter"] = None,
     ):
         self._poll_interval_s = poll_interval_s
         self._confirm_duration_s = confirm_duration_s
         self._action = action
         self._storage_context = train_run_context.run_config.storage_context
         self._get_worker_group = get_worker_group
+        self._event_exporter = event_exporter
 
         # Escalation milestones, in polls
         self._confirm_poll_counts = math.ceil(confirm_duration_s / poll_interval_s)
@@ -193,6 +242,25 @@ class NCCLHangEvaluator(Evaluator):
         # Disabled for the rest of the run, such as after a missing binary.
         self._is_ras_degraded = False
 
+        # HealthEvents
+        # Whether checker_started was exported, once for the run.
+        self._checker_started = False
+        # The open finding of the current hang, if any.
+        self._finding_id: Optional[str] = None
+        # The (communicator, state) subjects of its latest event.
+        self._finding_subjects: List[Tuple[str, str]] = []
+        # When each frozen communicator stalled: the time of the last report in
+        # which it still progressed.
+        self._stalled_since_s: Dict[str, float] = {}
+        # When the previous report was taken.
+        self._prev_report_timestamp_s: Optional[float] = None
+        # Whether a confirmed hang's diagnostics run: from when the
+        # HealthManager starts its Diagnose until they're uploaded.
+        self._diagnosing = False
+        # Whether every communicator recovered while they run, so the finding
+        # resolves once they're attached to it.
+        self._resolve_when_diagnosed = False
+
     def on_reset(self) -> None:
         self.prev_report = None
         self.ras_history.clear()
@@ -201,6 +269,28 @@ class NCCLHangEvaluator(Evaluator):
         self._report_timestamp_s = None
         self._unparsed_timestamps_s = {}
         self.record_detector_metrics()
+        # The exporter STOPs the previous attempt's finding.
+        self._finding_id = None
+        self._finding_subjects = []
+        self._prev_report_timestamp_s = None
+        self._diagnosing = False
+        self._resolve_when_diagnosed = False
+        if not self._checker_started and not self._is_ras_degraded:
+            self._checker_started = True
+            self._export(
+                "checker_started",
+                lambda exporter: exporter.emit_checker_started(
+                    NCCL_HANG_CHECKER_NAME,
+                    config_schema=NCCL_HANG_CONFIG_SCHEMA,
+                    config={
+                        "poll_interval_s": self._poll_interval_s,
+                        "suspect_after_s": max(self._suspicion_polls, 1)
+                        * self._poll_interval_s,
+                        "confirm_duration_s": self._confirm_duration_s,
+                        "action": self._action,
+                    },
+                ),
+            )
 
     def on_shutdown(self) -> None:
         # Clear the gauges so a finished run doesn't keep showing its last state.
@@ -212,6 +302,7 @@ class NCCLHangEvaluator(Evaluator):
         self.comm_deadlock_count = {}
         self._diagnosed_comms = set()
         self._pending_diagnose = None
+        self._stalled_since_s = {}
 
     def evaluate(self, state: HealthState) -> HealthDecision:
         if self._is_ras_degraded:
@@ -219,14 +310,33 @@ class NCCLHangEvaluator(Evaluator):
         # Detection must never fail the run.
         try:
             return self._evaluate(state)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             logger.exception(
                 "The Ray Train NCCL hang detector hit an unexpected error, therefore, "
                 "disabling it for the rest of this training run."
             )
-            self._is_ras_degraded = True
-            self.record_detector_metrics()
+            self._degrade(HealthCheckerStopped.Reason.INTERNAL_ERROR, error=e)
             return Noop()
+
+    def _degrade(self, reason: int, error: Optional[Exception]) -> None:
+        """Disable detection for the rest of the run, and export that the
+        checker stopped, which STOPs its open finding.
+
+        Args:
+            reason: A HealthCheckerStopped.Reason value.
+            error: The error that stopped the detector, if known.
+        """
+        self._is_ras_degraded = True
+        self.record_detector_metrics()
+        self._finding_id = None
+        self._export(
+            "checker_stopped",
+            lambda exporter: exporter.emit_checker_stopped(
+                NCCL_HANG_CHECKER_NAME,
+                reason,
+                detail=str(error) if error is not None else "",
+            ),
+        )
 
     def _evaluate(self, state: HealthState) -> HealthDecision:
         result = self.next_result(
@@ -243,8 +353,12 @@ class NCCLHangEvaluator(Evaluator):
                 "`ncclras` returns %s.",
                 result,
             )
-            self._is_ras_degraded = True
-            self.record_detector_metrics()
+            reason = (
+                HealthCheckerStopped.Reason.DEPENDENCY_UNAVAILABLE
+                if isinstance(result, RASQueryError)
+                else HealthCheckerStopped.Reason.INTERNAL_ERROR
+            )
+            self._degrade(reason, error=result)
             return Noop()
 
         self.ras_history.append(result)
@@ -255,7 +369,9 @@ class NCCLHangEvaluator(Evaluator):
             self.log_recovered_comms(frozen_counts={})
             self.reset_hang_counters()
             self.record_detector_metrics()
+        self.export_finding(result)
         self.prev_report = result
+        self._prev_report_timestamp_s = self._report_timestamp_s
         return decision
 
     def next_result(
@@ -471,8 +587,15 @@ class NCCLHangEvaluator(Evaluator):
             message,
             list(self.ras_history),
             self._action,
-            on_done=lambda: self._on_diagnosed(confirmed_comm_hangs),
+            on_done=lambda uploads: self._on_diagnosed(confirmed_comm_hangs, uploads),
         )
+
+        def start_diagnosis() -> List[Evaluator]:
+            # The HealthManager creates the evaluators as it starts the
+            # Diagnose, and not for one it drops.
+            self._diagnosing = True
+            return [diagnostics]
+
         self._pending_diagnose = Diagnose(
             reason=(
                 f"NCCL hang confirmed in {len(confirmed_comm_hangs)} "
@@ -481,25 +604,57 @@ class NCCLHangEvaluator(Evaluator):
             checks=[
                 HealthCheck(
                     probe_creator=lambda: probes,
-                    evaluator_creator=lambda: [diagnostics],
+                    evaluator_creator=start_diagnosis,
                 )
             ],
         )
         return self._pending_diagnose
 
-    def _on_diagnosed(self, comm_ids: List[str]) -> bool:
-        """Called once a confirmed hang's diagnostics are back. Marks its
+    def _on_diagnosed(self, comm_ids: List[str], uploads: Dict[str, str]) -> bool:
+        """Called once a confirmed hang's diagnostics are uploaded. Marks its
         communicators that are still hung as diagnosed, so that their hang
         isn't diagnosed again. One that made progress since can be confirmed
-        again.
+        again. The uploads are attached to the hang's finding, which resolves
+        with them if every communicator recovered meanwhile.
 
         Args:
             comm_ids: The communicators whose hang was confirmed.
+            uploads: ``{tool: fs_path}`` of the diagnostics uploaded.
 
         Returns:
             Whether any of them is still hung.
         """
         self._pending_diagnose = None
+        self._diagnosing = False
+        finding_id = self._finding_id
+        filesystem = self._storage_context.storage_filesystem
+        artifacts = [
+            HealthArtifact(
+                name=tool,
+                uri=_to_uri(filesystem, fs_path),
+                content_type="inode/directory",
+            )
+            for tool, fs_path in sorted(uploads.items())
+        ]
+        if finding_id is not None and self._resolve_when_diagnosed:
+            self._finding_id = None
+            self._resolve_when_diagnosed = False
+            self._export(
+                "resolved finding",
+                lambda exporter: exporter.emit_resolved_finding(
+                    finding_id,
+                    summary=_RESOLVED_SUMMARY,
+                    subjects=[],
+                    artifacts=artifacts,
+                ),
+            )
+        elif finding_id is not None and artifacts:
+            self._export(
+                "diagnostics",
+                lambda exporter: exporter.emit_updated_finding(
+                    finding_id, artifacts=artifacts
+                ),
+            )
         still_hung = [
             comm_id
             for comm_id in comm_ids
@@ -574,6 +729,183 @@ class NCCLHangEvaluator(Evaluator):
 
     def _mark_ras_text_logged(self) -> None:
         self._ras_text_logged = True
+
+    def _export(self, what: str, emit: Callable[["HealthEventExporter"], Any]) -> None:
+        """Export a HealthEvent. Never raises: exporting must not affect
+        detection.
+
+        Args:
+            what: What is exported, for the log.
+            emit: Emits the event through the exporter.
+        """
+        if self._event_exporter is None:
+            return
+        try:
+            emit(self._event_exporter)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Failed to export the NCCL hang detector's %s event.",
+                what,
+                exc_info=True,
+            )
+
+    def export_finding(self, report: RASReport) -> None:
+        """Export the current hang as a finding: OPEN once a communicator is
+        suspected, updated whenever a communicator is suspected, confirmed or
+        recovers, and RESOLVED once none is stalled. Never raises.
+
+        Args:
+            report: The report just evaluated.
+        """
+        if self._event_exporter is None:
+            return
+        try:
+            self._export_finding(report)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Failed to export the NCCL hang detector's finding.", exc_info=True
+            )
+
+    def _export_finding(self, report: RASReport) -> None:
+        observed_at = self._report_timestamp_s
+        for comm_id in list(self._stalled_since_s):
+            if comm_id not in self.comm_deadlock_count:
+                del self._stalled_since_s[comm_id]
+        for comm_id in self.comm_deadlock_count:
+            self._stalled_since_s.setdefault(
+                comm_id, self._prev_report_timestamp_s or observed_at
+            )
+
+        suspect_polls = max(self._suspicion_polls, 1)
+        stalled = {
+            comm_id: CONFIRMED if count >= self._confirm_poll_counts else SUSPECTED
+            for comm_id, count in sorted(self.comm_deadlock_count.items())
+            if count >= suspect_polls
+        }
+        subjects_key = list(stalled.items())
+        if subjects_key == self._finding_subjects:
+            return
+        self._finding_subjects = subjects_key
+        finding_id = self._finding_id
+
+        if not stalled:
+            if finding_id is None:
+                return
+            if self._diagnosing:
+                # Resolved once the diagnostics running now are attached.
+                self._resolve_when_diagnosed = True
+                self._export(
+                    "finding",
+                    lambda exporter: exporter.emit_updated_finding(
+                        finding_id,
+                        summary=(
+                            f"{_RESOLVED_SUMMARY} Waiting for the hang's "
+                            "diagnostics."
+                        ),
+                        subjects=[],
+                        observed_at=observed_at,
+                    ),
+                )
+                return
+            self._finding_id = None
+            self._export(
+                "resolved finding",
+                lambda exporter: exporter.emit_resolved_finding(
+                    finding_id,
+                    summary=_RESOLVED_SUMMARY,
+                    subjects=[],
+                    observed_at=observed_at,
+                ),
+            )
+            return
+        self._resolve_when_diagnosed = False
+
+        subjects = [
+            make_subject(
+                NCCL_COMMUNICATOR_SUBJECT,
+                comm_id,
+                state,
+                since=self._stalled_since_s[comm_id],
+            )
+            for comm_id, state in stalled.items()
+        ]
+        num_confirmed = sum(state == CONFIRMED for state in stalled.values())
+        summary = f"{len(stalled)} NCCL communicator(s) stalled" + (
+            f", {num_confirmed} confirmed hung." if num_confirmed else "."
+        )
+        details = self._finding_details(report, list(stalled))
+
+        def emit(exporter: "HealthEventExporter") -> None:
+            if finding_id is None:
+                self._finding_id = exporter.emit_new_finding(
+                    NCCL_HANG_CHECKER_NAME,
+                    kind=NCCL_HANG_FINDING_KIND,
+                    summary=summary,
+                    started_at=min(s.since.ToNanoseconds() for s in subjects) / 1e9,
+                    subjects=subjects,
+                    details_schema=NCCL_HANG_DETAILS_SCHEMA,
+                    details=details,
+                    observed_at=observed_at,
+                )
+            else:
+                exporter.emit_updated_finding(
+                    finding_id,
+                    summary=summary,
+                    subjects=subjects,
+                    details_schema=NCCL_HANG_DETAILS_SCHEMA,
+                    details=details,
+                    observed_at=observed_at,
+                )
+
+        self._export("finding", emit)
+
+    def _finding_details(
+        self, report: RASReport, comm_ids: List[str]
+    ) -> Dict[str, Any]:
+        """The ``ray.train.nccl_hang/v1`` details of the stalled communicators:
+        their ranks, and the launch counts of each mismatched collective, by
+        communicator rank and Ray Train world rank where it's known.
+
+        Args:
+            report: The report just evaluated.
+            comm_ids: The stalled communicators.
+
+        Returns:
+            ``{"communicators": [{"id", "comm_ranks", "train_ranks",
+            "launch_counts": [{"op", "count", "comm_ranks", "train_ranks"}]}]}``.
+        """
+        workers = self._workers()
+
+        def train_ranks(comm_ranks, train_rank_of):
+            return sorted(train_rank_of[r] for r in comm_ranks if r in train_rank_of)
+
+        communicators = []
+        for comm_id in comm_ids:
+            train_rank_of = translate_ras_ranks_to_train(
+                workers, report.comm_rank_processes.get(comm_id, {})
+            )
+            comm_ranks = sorted(report.comm_op_counts.get(comm_id, {}))
+            launch_counts = [
+                {
+                    "op": op,
+                    "count": count,
+                    "comm_ranks": sorted(ranks),
+                    "train_ranks": train_ranks(ranks, train_rank_of),
+                }
+                for op, ranks_by_count in sorted(
+                    report.mismatched_op_ranks(comm_id).items()
+                )
+                for count, ranks in sorted(ranks_by_count.items(), reverse=True)
+            ]
+            communicators.append(
+                {
+                    "id": comm_id,
+                    "comm_ranks": comm_ranks,
+                    "train_ranks": train_ranks(comm_ranks, train_rank_of),
+                    "launch_counts": launch_counts,
+                }
+            )
+        return {"communicators": communicators}
 
     def _workers(self) -> List["Worker"]:
         worker_group = self._get_worker_group()
@@ -703,8 +1035,9 @@ class ConfirmedHangEvaluator(Evaluator):
         message: What the detector saw.
         ras_history: The latest RAS reports.
         action: ``"fail"`` or ``"observe"``.
-        on_done: Called once the diagnostics are back. Returns whether any of
-            the communicators is still hung.
+        on_done: Called with ``{tool: fs_path}`` of the uploaded diagnostics
+            once they are uploaded. Returns whether any of the communicators
+            is still hung.
     """
 
     def __init__(
@@ -714,7 +1047,7 @@ class ConfirmedHangEvaluator(Evaluator):
         message: str,
         ras_history: List[RASReport],
         action: str,
-        on_done: Callable[[], bool],
+        on_done: Callable[[Dict[str, str]], bool],
     ):
         self._storage_context = storage_context
         self._node_ips = node_ips
@@ -724,7 +1057,6 @@ class ConfirmedHangEvaluator(Evaluator):
         self._on_done = on_done
 
     def evaluate(self, state: HealthState) -> HealthDecision:
-        still_hung = self._on_done()
         results = state.probe_results
         flight_recorder_dir = self.upload_flight_recorder(
             results.get(FlightRecorderProbe.probe_name(), {})
@@ -738,6 +1070,17 @@ class ConfirmedHangEvaluator(Evaluator):
         stack_trace_dir = self.upload_stack_traces(
             results.get(StackTraceProbe.probe_name(), {})
         )
+        uploads = {
+            tool: fs_path
+            for tool, fs_path in [
+                (FLIGHT_RECORDER_TOOL, flight_recorder_dir),
+                (NVIDIA_SMI_TOOL, nvidia_smi_dir),
+                (NCCL_RAS_TOOL, ras_history_dir),
+                (STACK_TRACES_TOOL, stack_trace_dir),
+            ]
+            if fs_path
+        }
+        still_hung = self._on_done(uploads)
 
         message = self._message
         debug_steps = []
