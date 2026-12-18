@@ -89,6 +89,10 @@ SERVER_FORK_FEATURE = "fork_environment"
 SERVER_EGRESS_FEATURE = "egress_policy"
 # The server gives an environment created without egress_policy its default.
 SERVER_DEFAULT_EGRESS_FEATURE = "default_egress_policy"
+# Bounded TTL for cached GetServerInfo feature lists so rolling out
+# -default-egress-policy-file on a live ate-env-api is picked up by long-lived
+# workers without requiring a process restart.
+_SERVER_FEATURES_TTL_S = 60.0
 # Prefix of the environment ids (cleanup tooling matches it).
 _ID_PREFIX = "rsb"
 # Test hook, not a supported setting: ``package.module:attr``, a callable that
@@ -324,7 +328,8 @@ def _init_process_state() -> None:
     _used_handles = _BoundedDict(
         name="used-up substrate:// handles (they could be restored again)"
     )
-    # The GetServerInfo features of each client's server, asked once.
+    # Cached (monotonic_ts, features) from GetServerInfo per client,
+    # refreshed after _SERVER_FEATURES_TTL_S.
     _server_features = weakref.WeakKeyDictionary()
     # Locks of the substrate:// handles of this process, while in use.
     _handle_locks = weakref.WeakValueDictionary()
@@ -992,24 +997,34 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         return _shared_client(self.settings)
 
     def _features(self, client: Any) -> Tuple[str, ...]:
-        """The server's GetServerInfo features, asked once per client."""
+        """The server's GetServerInfo features, cached per client with a bounded TTL."""
+        now = time.monotonic()
         with _lock:
-            features = _server_features.get(client)
-        if features is not None:
-            return features
+            cached = _server_features.get(client)
+        if cached is not None and now - cached[0] < _SERVER_FEATURES_TTL_S:
+            return cached[1]
         info = self._run(client.server_info())
         features = tuple(getattr(info, "features", ()) or ())
         with _lock:
-            _server_features[client] = features
+            _server_features[client] = (time.monotonic(), features)
         return features
 
     def _egress_policy(self, client: Any) -> Dict[str, Any]:
         """The create argument that denies all egress (``network="none"``).
 
-        Sent when the server takes ``egress_policy`` and the SDK can send
-        it. Otherwise nothing is sent, which an ate-env-api with a default
-        egress policy would turn into that policy: such a server, with an SDK
-        that can't send one, is refused.
+        Sent only when the server advertises ``default_egress_policy`` (meaning
+        an environment created without an explicit policy would inherit the
+        server's default egress policy). When ``default_egress_policy`` is
+        absent, nothing is sent because Substrate's ``ActorTemplate`` has no
+        egress policy and ``atenet-egress`` fails closed; skipping the redundant
+        empty policy avoids per-sandbox Postgres writes at scale. ``_features()``
+        refreshes ``GetServerInfo`` every ``_SERVER_FEATURES_TTL_S`` seconds so
+        enabling ``-default-egress-policy-file`` on a live server is picked up
+        automatically (for a zero fail-open rollout, pause sandbox creates
+        until all ``ate-env-api`` replicas advertise ``default_egress_policy``,
+        then restart workers or call ``shutdown()``). If the server advertises
+        ``default_egress_policy`` and the SDK can't send an ``EgressPolicy``,
+        creation is refused.
         """
         try:
             features = self._features(client)
@@ -1020,11 +1035,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     f"{type(err).__name__}: {err})"
                 ) from err
             features = ()  # a server that predates GetServerInfo
-        if SERVER_EGRESS_FEATURE in features:
-            policy = _egress_policy_type(client)
-            if policy is not None:
-                return {"egress_policy": policy()}
         if SERVER_DEFAULT_EGRESS_FEATURE in features:
+            if SERVER_EGRESS_FEATURE in features:
+                policy = _egress_policy_type(client)
+                if policy is not None:
+                    return {"egress_policy": policy()}
             raise SandboxCreationError(
                 f"ate-env-api at {self.settings.endpoint} gives an environment "
                 "created without an egress policy its default one, and "
@@ -1035,7 +1050,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         return {}
 
     def _require_fork(self) -> None:
-        """Check, once per client, that the SDK and the server can fork."""
+        """Check via TTL-cached server features that SDK and server can fork."""
         client = self.client
         need = (
             "(ForkEnvironment), which copy restores and "
