@@ -322,8 +322,9 @@ class SizingPolicy:
         *,
         landed: LandedUpscales,
     ) -> None:
-        """Adapt each op's upscale step to the actors that actually started,
-        as op -> ``SizeChange`` from ``OpStatusMachine.on_tick``."""
+        """Record each op's upscale step once its actors started, as op ->
+        ``SizeChange`` from ``OpStatusMachine.on_tick``. An upscale whose
+        actors all expired records nothing."""
         for op, change in landed.items():
             self.steps.record(
                 op=op,
