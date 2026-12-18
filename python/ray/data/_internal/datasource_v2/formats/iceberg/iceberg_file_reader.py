@@ -33,6 +33,7 @@ nulls: each becomes three stand-in rows, as Parquet's row groups do (see
 from __future__ import annotations
 
 from collections import Counter
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -289,8 +290,6 @@ def _live_rows_from_deletes(
         deleted = delete_files.cardinality(
             puffin_path=puffin.file_path, data_path=data_file.file_path
         )
-        if deleted is None:
-            return None
     else:
         return None
     return data_file.record_count - int(deleted)
@@ -307,34 +306,37 @@ class _DeleteFiles:
         self._io = io
         self._data_paths = [task.file.file_path for task in tasks]
         self._uses = Counter(d.file_path for task in tasks for d in task.delete_files)
-        # Delete file path -> data file path -> its positions or its cardinality.
-        self._read: Dict[str, Dict[str, Any]] = {}
+        # Parquet delete file path -> data file path -> the positions it names.
+        self._positions: Dict[str, Dict[str, np.ndarray]] = {}
+        # Puffin file path -> data file path -> its deletion vector's cardinality.
+        self._cardinalities: Dict[str, Dict[str, int]] = {}
 
     def positions(self, delete_path: str, data_path: str) -> np.ndarray:
         """The positions a Parquet position delete file names for ``data_path``."""
-        if delete_path not in self._read:
-            self._read[delete_path] = _deleted_positions(
+        if delete_path not in self._positions:
+            self._positions[delete_path] = _deleted_positions(
                 io=self._io, delete_path=delete_path, data_paths=self._data_paths
             )
-        return self._read[delete_path].get(data_path, np.empty(0, np.int64))
+        return self._positions[delete_path].get(data_path, np.empty(0, np.int64))
 
-    def cardinality(self, puffin_path: str, data_path: str) -> Optional[int]:
+    def cardinality(self, puffin_path: str, data_path: str) -> int:
         """How many rows the Puffin file's deletion vector for ``data_path`` deletes.
 
-        0 if no vector names the file, ``None`` if its cardinality isn't a count.
+        0 if no vector names the file.
         """
-        if puffin_path not in self._read:
-            self._read[puffin_path] = _deletion_vector_cardinalities(
+        if puffin_path not in self._cardinalities:
+            self._cardinalities[puffin_path] = _deletion_vector_cardinalities(
                 io=self._io, puffin_path=puffin_path
             )
-        return self._read[puffin_path].get(data_path, 0)
+        return self._cardinalities[puffin_path].get(data_path, 0)
 
     def release(self, task: "FileScanTask") -> None:
         """Drops each delete file ``task`` was the last file to need."""
         for delete in task.delete_files:
             self._uses[delete.file_path] -= 1
             if not self._uses[delete.file_path]:
-                self._read.pop(delete.file_path, None)
+                self._positions.pop(delete.file_path, None)
+                self._cardinalities.pop(delete.file_path, None)
 
 
 def _deleted_positions(
@@ -367,25 +369,29 @@ def _deleted_positions(
     }
 
 
-def _deletion_vector_cardinalities(
-    io: "FileIO", puffin_path: str
-) -> Dict[str, Optional[int]]:
+class _DeletionVectorBlob(StrEnum):
+    """Names from https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type."""
+
+    TYPE = "deletion-vector-v1"
+    CARDINALITY = "cardinality"
+    REFERENCED_DATA_FILE = "referenced-data-file"
+
+
+def _deletion_vector_cardinalities(io: "FileIO", puffin_path: str) -> Dict[str, int]:
     """Each deletion vector's data file and cardinality, from the Puffin footer.
 
-    Without listing positions; ``None`` where the cardinality isn't a count.
+    Without listing positions. Both properties are required by the spec.
     """
     from pyiceberg.table.puffin import PuffinFile
 
     with io.new_input(puffin_path).open() as file:
         footer = PuffinFile(file.read()).footer
-    cardinalities: Dict[str, Optional[int]] = {}
-    # Names from https://iceberg.apache.org/puffin-spec/#deletion-vector-v1-blob-type
+    cardinalities: Dict[str, int] = {}
     for blob in footer.blobs:
-        if blob.type == "deletion-vector-v1":
-            cardinality = blob.properties.get("cardinality", "")
-            data_path = blob.properties.get("referenced-data-file", "")
-            cardinalities[data_path] = (
-                int(cardinality) if cardinality.isdigit() else None
+        if blob.type == _DeletionVectorBlob.TYPE:
+            data_path = blob.properties[_DeletionVectorBlob.REFERENCED_DATA_FILE]
+            cardinalities[data_path] = int(
+                blob.properties[_DeletionVectorBlob.CARDINALITY]
             )
     return cardinalities
 
