@@ -30,6 +30,9 @@ from ray.data._internal.datasource_v2.formats.parquet.decoded_size.arrow_layout 
     _UNSUPPORTED,
     _leaf_layout,
 )
+from ray.data._internal.datasource_v2.formats.parquet.decoded_size.footer_counts import (
+    LeafChunk,
+)
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size.schema_pin import (
     _pinned_walk,
 )
@@ -263,7 +266,8 @@ def test_estimate_against_pyarrow(tmp_path, case):
 
 
 def test_inexact_leaves_without_size_statistics_fall_back(tmp_path):
-    """Without SizeStatistics, string and list leaves fall back; the int64 stays exact."""
+    """Without SizeStatistics, a list leaf and a string leaf with no min, max or
+    distinct count fall back; the int64 stays exact."""
     table = pa.table(
         {
             "i": pa.array(np.arange(N, dtype="int64")),
@@ -271,7 +275,7 @@ def test_inexact_leaves_without_size_statistics_fall_back(tmp_path):
             "l": pa.array([[i] * (i % 3) for i in range(N)]),
         }
     )
-    path = _write(table, tmp_path / "f.parquet")
+    path = _write(table, tmp_path / "f.parquet", write_statistics=["i"])
 
     assert _estimate(path, size_statistics=_no_size_statistics) == _allocated(
         path, columns=["i"]
@@ -296,6 +300,148 @@ def test_strings_without_a_dictionary_are_bounded_by_the_footer(
 
     estimate = _estimate(path, size_statistics=_no_size_statistics)
     assert _allocated(path) <= estimate <= slack * _allocated(path)
+
+
+@pytest.mark.parametrize(
+    "values, slack",
+    [
+        # A few values of similar lengths: each is charged the longest's bytes.
+        (
+            [
+                None if i % 7 == 0 else ("GET", "DELETE", "OPTIONS")[i % 3]
+                for i in range(N)
+            ],
+            1.3,
+        ),
+        # Every value distinct: the dictionary page holds them all.
+        ([f"value-{i}" for i in range(N)], 1.5),
+        ([None] * N, 1.01),
+    ],
+    ids=["few values", "all distinct", "all null"],
+)
+def test_strings_with_a_dictionary_are_guessed_from_min_and_max(
+    tmp_path, values, slack
+):
+    """Without SizeStatistics, a string chunk with a dictionary page is sized from
+    the footer's min and max."""
+    path = _write(_table(values, pa.string()), tmp_path / "f.parquet")
+
+    estimate = _estimate(path, size_statistics=_no_size_statistics)
+    assert _allocated(path) <= estimate <= slack * _allocated(path)
+
+
+class _DistinctCountOnly:
+    """A chunk with the statistics PyArrow 25 reads from a DuckDB file: a distinct
+    count, but no min and max. A count of ``None`` is one the writer left unset."""
+
+    def __init__(self, chunk, distinct_count):
+        self._chunk = chunk
+        self.statistics = SimpleNamespace(
+            has_min_max=False,
+            has_distinct_count=distinct_count is not None,
+            distinct_count=distinct_count,
+            has_null_count=True,
+            null_count=chunk.statistics.null_count,
+        )
+
+    def __getattr__(self, name):
+        # Everything but the statistics is the real chunk's.
+        return getattr(self._chunk, name)
+
+
+def _distinct_count_leaf(path, distinct_count):
+    """``path``'s one leaf in its one row group, its chunk a ``_DistinctCountOnly``."""
+    metadata = pq.read_metadata(str(path))
+    row_group = metadata.row_group(0)
+    profiles = build_leaf_profiles(
+        parquet_schema=metadata.schema,
+        pinned_schema=None,
+        format_kwargs=None,
+        file_metadata=metadata,
+    )
+    assert profiles is not None
+    profile = profiles[0]
+    assert profile is not None
+    leaf = LeafChunk(
+        index=0,
+        profile=profile,
+        chunk=_DistinctCountOnly(
+            chunk=row_group.column(0), distinct_count=distinct_count
+        ),
+        stats=None,
+        num_rows=row_group.num_rows,
+    )
+    return row_group, leaf
+
+
+@pytest.mark.parametrize("compression", ["NONE", "SNAPPY", "LZ4"])
+@pytest.mark.parametrize(
+    "distinct_values, slack",
+    [
+        (["GET", "DELETE", "OPTIONS"], 1.3),
+        ([f"code-{i:04d}" for i in range(300)], 2.2),
+    ],
+    ids=["few values", "many values"],
+)
+def test_strings_with_a_dictionary_are_guessed_from_the_distinct_count(
+    tmp_path, distinct_values, slack, compression
+):
+    """Without SizeStatistics or min and max, a string chunk with a dictionary page
+    is sized from the footer's distinct count."""
+    values = [
+        None if i % 7 == 0 else distinct_values[i % len(distinct_values)]
+        for i in range(N)
+    ]
+    path = _write(
+        _table(values, pa.string()), tmp_path / "f.parquet", compression=compression
+    )
+    row_group, leaf = _distinct_count_leaf(
+        path=path, distinct_count=len(distinct_values)
+    )
+
+    assert leaf.modelled()
+    estimate = estimate_row_group(row_group=row_group, leaves=[leaf], read=Read())
+    assert _allocated(path) <= estimate <= slack * _allocated(path)
+
+
+@pytest.mark.parametrize(
+    "compression, distinct_count",
+    [("ZSTD", 300), ("SNAPPY", 0), ("SNAPPY", None)],
+    ids=["heavy codec", "zero count", "unset count"],
+)
+def test_strings_with_an_unusable_distinct_count_fall_back(
+    tmp_path, compression, distinct_count
+):
+    """A dictionary page under a heavy codec may shrink too far to guess from, and
+    a distinct count of zero or one left unset says nothing: all fall back."""
+    values = [f"code-{i % 300:04d}" for i in range(N)]
+    path = _write(
+        _table(values, pa.string()), tmp_path / "f.parquet", compression=compression
+    )
+    _, leaf = _distinct_count_leaf(path=path, distinct_count=distinct_count)
+
+    assert not leaf.modelled()
+
+
+def test_distinct_count_past_the_dictionary_page_stays_bounded(tmp_path):
+    """Once the dictionary outgrows its page the rest of the values are written
+    PLAIN, so the distinct count covers values the page doesn't hold: the chunk's
+    uncompressed bytes keep the estimate from going under."""
+    values = [f"value-{i}" for i in range(N)]
+    path = _write(
+        _table(values, pa.string()),
+        tmp_path / "f.parquet",
+        compression="NONE",
+        dictionary_pagesize_limit=1024,
+    )
+    row_group, leaf = _distinct_count_leaf(path=path, distinct_count=N)
+    chunk = row_group.column(0)
+    # Too small a page to hold a 4-byte length for each of the N values.
+    assert chunk.data_page_offset - chunk.dictionary_page_offset < 4 * N
+
+    assert leaf.modelled()
+    estimate = estimate_row_group(row_group=row_group, leaves=[leaf], read=Read())
+    assert _allocated(path) <= estimate <= 1.5 * _allocated(path)
 
 
 def _with(stats_for_leaf_0):

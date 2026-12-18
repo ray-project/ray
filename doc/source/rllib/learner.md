@@ -60,11 +60,11 @@ The following algorithms support {py:class}`~ray.rllib.core.learner.learner.Lear
 * - Algorithm
   - Supported framework
 * - **PPO**
-  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch"> <img src="images/tensorflow.png" class="inline-figure" width="16" alt="tensorflow">
+  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch">
 * - **IMPALA**
-  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch"> <img src="images/tensorflow.png" class="inline-figure" width="16" alt="tensorflow">
+  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch">
 * - **APPO**
-  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch"> <img src="images/tensorflow.png" class="inline-figure" width="16" alt="tensorflow">
+  - <img src="images/pytorch.png" class="inline-figure" width="16" alt="pytorch">
 ```
 
 :::

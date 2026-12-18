@@ -1,3 +1,4 @@
+import datetime
 import gzip
 import json
 import os
@@ -25,6 +26,7 @@ from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.mock_http_server import *  # noqa
 from ray.data.tests.mock_http_server import json_file, json_num_rows
+from ray.data.tests.util import snappy_compress
 from ray.exceptions import RayTaskError
 from ray.tests.conftest import *  # noqa
 
@@ -379,6 +381,86 @@ def test_json_write(
     assert rows_same(input_df, output_df)
 
 
+@pytest.mark.parametrize("block_format", ["arrow", "pandas"])
+@pytest.mark.parametrize(
+    "pandas_json_args, expected_ts, expected_td",
+    [({}, 1704110400000, 90000), ({"date_unit": "s"}, 1704110400, 90)],
+)
+def test_json_write_non_nanosecond_temporal_columns(
+    ray_start_regular_shared,
+    tmp_path,
+    block_format,
+    pandas_json_args,
+    expected_ts,
+    expected_td,
+):
+    # Regression test for https://github.com/ray-project/ray/issues/42920.
+    ts = datetime.datetime(2024, 1, 1, 12)
+    td = datetime.timedelta(seconds=90)
+    units = ["s", "ms", "us", "ns"]
+    table = pa.table(
+        {
+            **{f"ts_{u}": pa.array([ts, None], pa.timestamp(u)) for u in units},
+            # The sub-millisecond part is truncated, as pandas does.
+            "ts_us_submillis": pa.array(
+                [ts + datetime.timedelta(microseconds=500), None], pa.timestamp("us")
+            ),
+            "ts_us_utc": pa.array([ts, None], pa.timestamp("us", tz="UTC")),
+            **{f"td_{u}": pa.array([td, None], pa.duration(u)) for u in units},
+        }
+    )
+    block = table if block_format == "arrow" else table.to_pandas()
+
+    ray.data.from_blocks([block]).write_json(tmp_path, **pandas_json_args)
+
+    [filename] = os.listdir(tmp_path)
+    with open(os.path.join(tmp_path, filename)) as f:
+        rows = [json.loads(line) for line in f]
+    expected = {
+        name: expected_ts if name.startswith("ts_") else expected_td
+        for name in table.column_names
+    }
+    assert rows == [expected, dict.fromkeys(table.column_names)]
+
+
+@pytest.mark.parametrize("block_format", ["arrow", "pandas"])
+@pytest.mark.parametrize(
+    "pandas_json_args, expected",
+    [
+        ({}, {"ts": 253402214400000, "td": 90000}),
+        (
+            {"date_format": "iso"},
+            {"ts": "9999-12-31T00:00:00.000", "td": "P0DT0H1M30S"},
+        ),
+        # orient="table" writes ISO dates by default.
+        (
+            {"orient": "table", "lines": False},
+            {"ts": "9999-12-31T00:00:00.000", "td": "P0DT0H1M30S"},
+        ),
+    ],
+)
+def test_json_write_date_outside_nanosecond_range(
+    ray_start_regular_shared, tmp_path, block_format, pandas_json_args, expected
+):
+    # 9999-12-31 can't be stored in nanoseconds, so it must be written without
+    # converting the column to nanoseconds.
+    table = pa.table(
+        {
+            "ts": pa.array([datetime.datetime(9999, 12, 31)], pa.timestamp("us")),
+            "td": pa.array([datetime.timedelta(seconds=90)], pa.duration("s")),
+        }
+    )
+    block = table if block_format == "arrow" else table.to_pandas()
+
+    ray.data.from_blocks([block]).write_json(tmp_path, **pandas_json_args)
+
+    [filename] = os.listdir(tmp_path)
+    with open(os.path.join(tmp_path, filename)) as f:
+        written = json.loads(f.read())
+    [row] = written["data"] if "data" in written else [written]
+    assert {"ts": row["ts"], "td": row["td"]} == expected
+
+
 @pytest.mark.parametrize("override_num_blocks", [None, 2])
 def test_json_roundtrip(
     ray_start_regular_shared,
@@ -679,22 +761,77 @@ def test_read_json_uses_v2(ray_start_regular_shared, tmp_path, datasource_v2, li
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "kwargs,match",
     [
-        pytest.param({"arrow_open_stream_args": {"compression": "gzip"}}, id="stream"),
-        pytest.param({"memory_pool": pa.default_memory_pool()}, id="memory_pool"),
+        pytest.param(
+            {"arrow_open_stream_args": {"foo": 1}},
+            r"arrow_open_stream_args \['foo'\].*\['buffer_size', 'compression'\]",
+            id="stream",
+        ),
+        pytest.param(
+            {"memory_pool": pa.default_memory_pool()},
+            r"arrow_json_args \['memory_pool'\].*\['parse_options', 'read_options'\]",
+            id="memory_pool",
+        ),
     ],
 )
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_json_falls_back_to_v1_for_v1_only_args(
-    ray_start_regular_shared, tmp_path, datasource_v2, kwargs
-):
+def test_read_json_v2_rejects_unsupported_args(tmp_path, datasource_v2, kwargs, match):
     path = tmp_path / "data.jsonl"
     path.write_text('{"id": 1}\n')
 
-    ds = ray.data.read_json(str(path), **kwargs)
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_json(str(path), **kwargs)
 
-    assert not isinstance(ds._logical_plan.dag, ReadFiles)
+
+# Larger than every test file, so each is read whole.
+_MiB = str(1024 * 1024)
+_IDS_JSONL = "".join(json.dumps({"id": i}) + "\n" for i in range(100)).encode()
+
+
+@pytest.mark.parametrize(
+    "filename,compress,open_stream_args,chunk_bytes",
+    [
+        # Only ``.jsonl`` files are split when ``lines=False``.
+        pytest.param(
+            "data.jsonl", gzip.compress, {"compression": "gzip"}, "64", id="gzip_split"
+        ),
+        pytest.param(
+            "data.json",
+            gzip.compress,
+            {"compression": "gzip", "buffer_size": 1024},
+            _MiB,
+            id="gzip_whole",
+        ),
+        pytest.param(
+            "data.json",
+            snappy_compress,
+            {"compression": "snappy"},
+            _MiB,
+            id="snappy",
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_json_v2_decompresses_with_given_compression(
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    monkeypatch,
+    filename,
+    compress,
+    open_stream_args,
+    chunk_bytes,
+):
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", chunk_bytes)
+    # No codec extension, so only ``compression`` names the codec.
+    path = tmp_path / filename
+    path.write_bytes(compress(_IDS_JSONL))
+
+    ds = ray.data.read_json(str(path), arrow_open_stream_args=open_stream_args)
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles)
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(100))
 
 
 @pytest.mark.parametrize("datasource_v2", [False], indirect=True)
