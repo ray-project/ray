@@ -19,18 +19,25 @@ False`` trades the other way, passing the whole unit in one call as V1 does.
 A read of no columns (``count()``) opens no row the listing marked
 ``fully_matched``: their row counts are exact, so they become one block of
 that many null rows, and only the other rows are read.
+
+A read for a global ``min()`` or ``max()`` (``min_max_from_bounds``) opens no
+file whose manifest bounds and null counts give its columns' min, max and
+nulls: each becomes three stand-in rows, as Parquet's row groups do (see
+``pushdown_min_max_files``), and only the other files are read.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+import numpy as np
 import pyarrow as pa
 
 from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
     ArrowBlockAccessor,
 )
+from ray.data._internal.datasource_v2.common.column_statistics import MinMaxNulls
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
 )
@@ -47,7 +54,9 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.schema import Schema
+    from pyiceberg.table import FileScanTask
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.types import IcebergType, NestedField
 
     from ray.data.expressions import Expr
 
@@ -75,6 +84,7 @@ class IcebergFileReader(Reader[FileManifest]):
         drop_all_columns: bool = False,
         after_read_filter: Optional["Expr"] = None,
         output_columns: Optional[List[str]] = None,
+        min_max_from_bounds: bool = False,
     ):
         self._table_metadata = table_metadata
         self._io = io
@@ -88,6 +98,9 @@ class IcebergFileReader(Reader[FileManifest]):
         self._after_read_filter = after_read_filter
         # The columns to keep after reading, ``None`` for all of them.
         self._output_columns = output_columns
+        # Only a global ``min()`` or ``max()`` reads the columns, so files whose
+        # bounds give them are answered with stand-in rows; see ``read``.
+        self._min_max_from_bounds = min_max_from_bounds
 
     def _scan(self, limit: Optional[int]) -> "ArrowScan":
         from pyiceberg.io.pyarrow import ArrowScan
@@ -118,6 +131,14 @@ class IcebergFileReader(Reader[FileManifest]):
             if matched_rows:
                 yield _null_rows(matched_rows)
                 rows_yielded = matched_rows
+        if self._min_max_from_bounds:
+            input_split, stand_ins = _answer_from_bounds(
+                manifest=input_split,
+                fields=self._projected_schema.fields,
+                schema=target_schema,
+            )
+            if stand_ins is not None:
+                yield stand_ins
         # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
         # then; this loop stops instead.
         limit = (
@@ -189,3 +210,131 @@ def _null_rows(num_rows: int) -> pa.Table:
     ``FileReader``'s null stub column.
     """
     return pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
+
+
+def exact_bound_size(field_type: "IcebergType") -> Optional[int]:
+    """The byte length of a bound of ``field_type`` that is the exact value.
+
+    ``None`` for types whose bounds may be rounded or truncated (decimals,
+    strings, binary) or that Ray doesn't take from bounds.
+    """
+    from pyiceberg import types
+
+    # Bytes per bound, from Iceberg's binary single-value serialization:
+    # https://iceberg.apache.org/spec/#binary-single-value-serialization
+    sizes: Dict[type, int] = {
+        types.BooleanType: 1,
+        types.IntegerType: 4,
+        types.DateType: 4,
+        types.FloatType: 4,
+        types.LongType: 8,
+        types.DoubleType: 8,
+        types.TimeType: 8,
+        types.TimestampType: 8,
+        types.TimestamptzType: 8,
+    }
+    return sizes.get(type(field_type))
+
+
+def _answer_from_bounds(
+    manifest: FileManifest, fields: Sequence["NestedField"], schema: pa.Schema
+) -> Tuple[FileManifest, Optional[pa.Table]]:
+    """Stand-in rows for the files whose bounds give ``fields``, and the rest.
+
+    Args:
+        manifest: The read task's files.
+        fields: The columns read.
+        schema: The read's Arrow schema, with exactly ``fields``.
+
+    Returns:
+        A manifest of the files left to read, and the stand-in rows of the
+        others, ``None`` if there are none.
+    """
+    values: Dict[str, List[Any]] = {field.name: [] for field in fields}
+    keep = []
+    for task in scan_tasks_from_manifest(manifest=manifest):
+        stats = _min_max_nulls_from_bounds(task=task, fields=fields)
+        keep.append(stats is None)
+        for name, field_stats in (stats or {}).items():
+            values[name].extend(field_stats.stand_in_values())
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    remaining = FileManifest(block.filter(pa.array(keep, pa.bool_())))
+    if not values[fields[0].name]:
+        return remaining, None
+    # The read's schema, so the block keeps ``not null`` and field metadata.
+    stand_ins = pa.Table.from_arrays(
+        [
+            pa.array(values[field.name], type=schema.field(field.name).type)
+            for field in fields
+        ],
+        schema=schema,
+    )
+    return remaining, stand_ins
+
+
+def _min_max_nulls_from_bounds(
+    task: "FileScanTask", fields: Sequence["NestedField"]
+) -> Optional[Dict[str, MinMaxNulls]]:
+    """The min, max and nulls of each field in the file, from its bounds.
+
+    Empty if the file has no rows. ``None`` if the file isn't Parquet, the read
+    could drop rows (delete files, a residual filter) or a field's null count or
+    bounds are missing or may not be exact.
+    """
+    from pyiceberg.conversions import from_bytes
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.manifest import FileFormat
+    from pyiceberg.types import DoubleType, FloatType
+
+    data_file = task.file
+    # Parquet bounds come from exact footer statistics; ORC writers round
+    # timestamp bounds to milliseconds.
+    if (
+        data_file.file_format != FileFormat.PARQUET
+        or task.delete_files
+        or not isinstance(task.residual, AlwaysTrue)
+    ):
+        return None
+    if data_file.record_count == 0:
+        return {}
+    result = {}
+    for field in fields:
+        field_id = field.field_id
+        nulls = (data_file.null_value_counts or {}).get(field_id)
+        lower = (data_file.lower_bounds or {}).get(field_id)
+        upper = (data_file.upper_bounds or {}).get(field_id)
+        if nulls is None:
+            return None
+        if lower is not None and upper is not None:
+            # A file written before a type promotion (int to long) has bounds
+            # of the old size.
+            size = exact_bound_size(field_type=field.field_type)
+            if len(lower) != size or len(upper) != size:
+                return None
+            # Bounds leave NaN out.
+            if isinstance(field.field_type, (FloatType, DoubleType)) and (
+                (data_file.nan_value_counts or {}).get(field_id) != 0
+            ):
+                return None
+            lo = from_bytes(field.field_type, lower)
+            hi = from_bytes(field.field_type, upper)
+            if isinstance(lo, float):
+                # Arrow writes the largest finite float as the min of only +inf,
+                # and its negative as the max of only -inf.
+                width = (
+                    np.float32
+                    if isinstance(field.field_type, FloatType)
+                    else np.float64
+                )
+                largest = float(np.finfo(width).max)
+                if lo == largest or hi == -largest:
+                    return None
+                # Writers store a zero min as -0.0 whichever zero the rows hold.
+                lo += 0.0
+        elif nulls == data_file.record_count:
+            lo = hi = None
+        else:
+            return None
+        result[field.name] = MinMaxNulls(min=lo, max=hi, has_nulls=nulls > 0)
+    return result

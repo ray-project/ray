@@ -42,10 +42,10 @@ def test_context_override_scopes_backend_selection(monkeypatch):
     task_pool = TaskPoolStrategy()
     assert maybe_promote_compute_strategy(task_pool, ctx) is task_pool
 
-    assert actor_only_backend_enabled()
     assert actor_only_backend_enabled(DataContext.get_current())
     assert not isinstance(
-        maybe_promote_compute_strategy(TaskPoolStrategy()), TaskPoolStrategy
+        maybe_promote_compute_strategy(TaskPoolStrategy(), DataContext.get_current()),
+        TaskPoolStrategy,
     )
     assert os.environ[_AO_ENV] == "1"
 
@@ -56,7 +56,7 @@ def test_id_column_loader_runs_under_actor_only_backend(
     """``load_checkpoint`` must succeed with the actor-only backend enabled: its
     internal dataset repartitions (an AllToAll), which the actor-only executor
     rejects, so the loader must run classic."""
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(DataContext.get_current())
     checkpoint_dir = tmp_path / "checkpoint"
     checkpoint_dir.mkdir()
     ids = [3, 1, 2, 5, 4]
@@ -79,7 +79,7 @@ def test_id_column_loader_runs_under_actor_only_backend(
     assert sorted(loaded.tolist()) == sorted(ids)
     assert size_bytes == loaded.nbytes
     # The loader's backend override is scoped to its own dataset.
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(DataContext.get_current())
     assert os.environ[_AO_ENV] == "1"
 
 
@@ -101,7 +101,7 @@ def test_generated_id_loader_runs_under_actor_only_backend(
         ROW_ID_FIELD,
     )
 
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(DataContext.get_current())
     checkpoint_dir = tmp_path / "checkpoint"
     checkpoint_dir.mkdir()
 
@@ -150,7 +150,7 @@ def test_generated_id_loader_runs_under_actor_only_backend(
     # One fully-checkpointed file, and no partly done row groups.
     assert len(checkpoint.done_unit_ids) == 1
     assert checkpoint.partial_masks.num_rows == 0
-    assert actor_only_backend_enabled()
+    assert actor_only_backend_enabled(DataContext.get_current())
 
 
 if __name__ == "__main__":

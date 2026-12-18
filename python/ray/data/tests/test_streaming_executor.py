@@ -75,6 +75,7 @@ from ray.data._internal.logical.operators import (
     ReadFiles,
     Write,
 )
+from ray.data._internal.stats import Timer
 from ray.data._internal.util import MiB
 from ray.data.block import BlockAccessor, BlockMetadataWithSchema, TaskExecWorkerStats
 from ray.data.context import EXECUTION_CALLBACKS_ENV_VAR, DataContext
@@ -2867,6 +2868,41 @@ def test_threaded_metadata_fetcher_propagates_unexpected_thread_failure():
             assert "injected metadata wait failure" in str(exc_info.value.__cause__)
     finally:
         fetcher.stop()
+
+
+def test_executor_shutdown_skips_cluster_cleanup_when_ray_is_down(
+    ray_start_regular_shared,
+):
+    """After ``ray.shutdown()``, a Ray call such as ``ray.wait`` or ``ray.kill``
+    auto-starts a new cluster, so the executor's shutdown must only release
+    driver-local state."""
+    executors = []
+    execute = StreamingExecutor.execute
+
+    def capture_executor(self, *args, **kwargs):
+        executors.append(self)
+        return execute(self, *args, **kwargs)
+
+    ds = ray.data.range(100, override_num_blocks=10).map(lambda row: row)
+    with patch.object(StreamingExecutor, "execute", capture_executor):
+        rows = iter(ds.iter_rows())
+        next(rows)
+    (executor,) = executors
+
+    with patch("ray.is_initialized", return_value=False), patch.object(
+        executor._cluster_autoscaler, "on_executor_shutdown"
+    ) as on_executor_shutdown:
+        executor.shutdown(force=True)
+
+    on_executor_shutdown.assert_not_called()
+    assert not any(op._shutdown for op in executor._topology)
+    _, output_state = executor._output_node
+    assert not output_state.output_queue.has_next()
+
+    # Ray is in fact still running, so do the cleanup the shutdown skipped.
+    for op in executor._topology:
+        op.shutdown(Timer(), force=True)
+    rows.close()
 
 
 if __name__ == "__main__":

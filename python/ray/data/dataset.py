@@ -589,6 +589,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -995,6 +996,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         if num_cpus is not None:
@@ -2041,6 +2043,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -2268,6 +2271,7 @@ class Dataset:
                 fn=None,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
         else:
             warnings.warn(
@@ -2290,6 +2294,7 @@ class Dataset:
                 fn_constructor_args=fn_constructor_args,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
 
         # Create Filter operator with explicitly typed arguments
