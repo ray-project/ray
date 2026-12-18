@@ -73,9 +73,13 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         super().__init__(*args, **kwargs)
 
     @abc.abstractmethod
-    def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
+    def _enqueue_reconstruction_output(
+        self, bundle: RefBundle, task_index: Optional[int]
+    ):
         """Add a released reconstruction input bundle to this operator's output
-        queue, on behalf of the task with ``task_index``."""
+        queue, on behalf of the task with ``task_index``. ``task_index`` is None
+        when no task of this operator released it: a failed child's reused
+        inputs complete its input set (see ``_release_child_if_ready``)."""
         ...
 
     def _is_seed_operator(self) -> bool:
@@ -399,7 +403,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         child_task_id: LineageTaskId,
         parent_block_dependencies: List[ParentBlockOutput],
         reconstruction_plan_ids: Iterable[ReconstructionPlanId],
-        task_index: int,
+        task_index: Optional[int],
     ) -> bool:
         """Release one child reconstruction task's input set for every plan in
         ``reconstruction_plan_ids`` that withholds all of it.
@@ -427,6 +431,8 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 task, in the order to check them.
             task_index: The index of the parent task. A released bundle is added to
                 the output queue under this key, so it is ordered with that task's outputs.
+                None when no task of this operator is running for the release: the
+                failed child's reused inputs, withheld here, complete its input set.
 
         Returns:
             True if any plan was released, either by joining a queued reconstruction

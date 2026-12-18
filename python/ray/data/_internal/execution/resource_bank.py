@@ -630,6 +630,30 @@ class ActorRegistry(TracksObjStore):
         ):
             self.task_info_map.pop(task_info.task_id, None)
 
+    def on_adopted_output(
+        self,
+        *,
+        actor_id: ActorId,
+        task_id: Any,
+        node_id: NodeIdStr,
+        bm: BlockMetadata,
+    ) -> None:
+        """Charge ``actor_id`` for one block it did not produce, through a
+        completed placeholder task ``task_id`` that holds only that block. The
+        consume path then releases it like any completed task's output."""
+        task_info = TaskInfo(
+            actor_id=actor_id,
+            task_id=task_id,
+            node_id=node_id,
+            completed=True,
+            num_outputs_generated=1,
+        )
+        task_info.live.on_new_output(bm=bm)
+        self.task_info_map[task_id] = task_info
+        actor_info = self._actor_for_task(task_info=task_info)
+        if actor_info is not None:
+            actor_info.live.on_new_output(bm=bm)
+
     def charge_withheld_block(
         self, *, bm: BlockMetadata, task_id: ray.TaskID | None, delta: int
     ) -> None:
@@ -962,6 +986,28 @@ class ClusterStats:
         for scope in (op_stats, node_stats, op_node_stats):
             scope.on_new_output(bm=bm, task_id=task_id)
 
+    def on_adopted_output(
+        self,
+        *,
+        op: PhysicalOperator,
+        actor_id: ActorId,
+        task_id: Any,
+        bm: BlockMetadata,
+    ) -> None:
+        """Charge ``actor_id`` of ``op`` for a live block it did not produce.
+        Only the live counters change: the block was counted in the cumulative
+        output statistics when it was made."""
+        node_id = bm.node_id
+        for scope in (
+            self.on_register_op(op=op),
+            self.on_register_node(node_id=node_id),
+            self.on_register_op_node(op=op, node_id=node_id),
+        ):
+            scope.actors.on_adopted_output(
+                actor_id=actor_id, task_id=task_id, node_id=node_id, bm=bm
+            )
+            scope.live.on_new_output(bm=bm)
+
     def maybe_release_actor(
         self,
         *,
@@ -1185,6 +1231,17 @@ class ResourceBankBase(ABC):
         raise NotImplementedError
 
     def deregister_actor(self, *, actor_id: ActorId) -> None:
+        raise NotImplementedError
+
+    def producer_actor_id(self, *, ref: ObjectRef[Block]) -> ActorId | None:
+        raise NotImplementedError
+
+    def can_charge_actor(self, *, actor_id: ActorId) -> bool:
+        raise NotImplementedError
+
+    def adopt_orphan_block(
+        self, *, ref: ObjectRef[Block], bm: BlockMetadata, actor_id: ActorId
+    ) -> None:
         raise NotImplementedError
 
     def get_actor_id_from_task_id(
@@ -1603,6 +1660,67 @@ class ResourceBank(ResourceBankBase):
         if op_stats is None:
             return None
         return op_stats.actors.task_to_actor(task_id=task_id)
+
+    @override
+    def producer_actor_id(self, *, ref: ObjectRef[Block]) -> ActorId | None:
+        """The actor a live output block is charged to, or None if the block
+        is not tracked or no actor is charged for it."""
+        if not actor_only_backend_enabled(self._data_context):
+            raise NotImplementedError
+
+        unique_bm = self.live_block_refs.get(
+            ref.hex()  # pyrefly: ignore[missing-attribute]
+        )
+        if unique_bm is None:
+            return None
+        return self.get_actor_id_from_task_id(
+            op=unique_bm.op, task_id=unique_bm.task_id
+        )
+
+    @override
+    def can_charge_actor(self, *, actor_id: ActorId) -> bool:
+        """Whether ``actor_id`` is registered and not downscaled, so blocks can
+        be charged to it."""
+        if not actor_only_backend_enabled(self._data_context):
+            raise NotImplementedError
+
+        op_stats = self.stats.actor_to_operator.get(actor_id)
+        return op_stats is not None and actor_id in op_stats.actors.actor_info_map
+
+    @override
+    def adopt_orphan_block(
+        self, *, ref: ObjectRef[Block], bm: BlockMetadata, actor_id: ActorId
+    ) -> None:
+        """Charge an orphan block (a live block no actor is charged for) to
+        ``actor_id`` as if the actor had produced it. The caller decides which
+        actor may adopt which block.
+
+        A failed task's same-node inputs are orphans: the bank stopped charging
+        them when the task took them. Lineage reconstruction keeps one for the
+        task's re-run by having a producer actor adopt it until it is consumed.
+
+        The bank links a block to its actor through the task that made it, and
+        the consume path releases the charge through that task. A completed
+        placeholder task stands in for it, so the adopted block is released
+        like any other output. Only the live counters change: the block was
+        counted in the cumulative output statistics when it was made.
+        """
+        if not actor_only_backend_enabled(self._data_context):
+            raise NotImplementedError
+
+        op_stats = self.stats.actor_to_operator.get(actor_id)
+        assert op_stats is not None, actor_id
+        ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
+        assert ref_key not in self.live_block_refs, ref_key
+        placeholder_task_id = f"adopted:{ref_key}"
+        self.stats.on_adopted_output(
+            op=op_stats.op, actor_id=actor_id, task_id=placeholder_task_id, bm=bm
+        )
+        self.live_block_refs[ref_key] = UniqueBlockMetadata(
+            op=op_stats.op,
+            bm=bm,
+            task_id=placeholder_task_id,  # pyrefly: ignore[bad-argument-type]
+        )
 
     @override
     def set_node_view(self, *, node_view: Dict[NodeIdStr, ExecutionResources]) -> None:

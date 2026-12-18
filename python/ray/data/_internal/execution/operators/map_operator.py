@@ -689,7 +689,13 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         pass
 
     @override
-    def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
+    def _enqueue_reconstruction_output(
+        self, bundle: RefBundle, task_index: Optional[int]
+    ):
+        # Only the actor-only operator releases inputs it reused without a
+        # running task, and its output queue takes a bundle without a key. An
+        # ordered queue needs the producing task's index.
+        assert task_index is not None, bundle
         self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
 
