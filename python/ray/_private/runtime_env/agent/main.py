@@ -14,6 +14,9 @@ from ray._private.authentication.http_token_authentication import (
     get_token_auth_middleware,
 )
 from ray._private.process_watcher import create_check_raylet_task
+from ray._private.runtime_env.image_uri import (
+    remove_worker_containers_from_earlier_sessions,
+)
 from ray._raylet import RUNTIME_ENV_AGENT_PORT_NAME, GcsClient, persist_port
 from ray.core.generated import (
     runtime_env_agent_pb2,
@@ -215,6 +218,18 @@ if __name__ == "__main__":
             body=reply.SerializeToString(), content_type="application/octet-stream"
         )
 
+    # POST /remove_worker_container
+    # body is serialized protobuf RemoveWorkerContainerRequest
+    # reply is serialized protobuf RemoveWorkerContainerReply
+    async def remove_worker_container(request: web.Request) -> web.Response:
+        data = await request.read()
+        request = runtime_env_agent_pb2.RemoveWorkerContainerRequest()
+        request.ParseFromString(data)
+        reply = await agent.RemoveWorkerContainer(request)
+        return web.Response(
+            body=reply.SerializeToString(), content_type="application/octet-stream"
+        )
+
     app = web.Application(middlewares=[get_token_auth_middleware(aiohttp)])
 
     app.router.add_post("/get_or_create_runtime_env", get_or_create_runtime_env)
@@ -222,8 +237,17 @@ if __name__ == "__main__":
         "/delete_runtime_env_if_possible", delete_runtime_env_if_possible
     )
     app.router.add_post("/get_runtime_envs_info", get_runtime_envs_info)
+    app.router.add_post("/remove_worker_container", remove_worker_container)
 
     loop = get_or_create_event_loop()
+    # Not awaited; the variable keeps the task from being garbage collected.
+    remove_containers_task = loop.create_task(
+        remove_worker_containers_from_earlier_sessions(
+            # The session directory is named after the session.
+            os.path.basename(os.path.normpath(args.session_dir)),
+            agent._logger,
+        )
+    )
     check_raylet_task = None
     if sys.platform not in ["win32", "cygwin"]:
 

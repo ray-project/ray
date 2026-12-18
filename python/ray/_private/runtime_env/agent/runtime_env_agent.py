@@ -19,7 +19,10 @@ from ray._private.ray_logging import setup_component_logger
 from ray._private.runtime_env.conda import CondaPlugin
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.runtime_env.default_impl import get_image_uri_plugin_cls
-from ray._private.runtime_env.image_uri import ContainerPlugin
+from ray._private.runtime_env.image_uri import (
+    ContainerPlugin,
+    remove_worker_container,
+)
 from ray._private.runtime_env.java_jars import JavaJarsPlugin
 from ray._private.runtime_env.nsight import NsightPlugin
 from ray._private.runtime_env.pip import PipPlugin
@@ -380,6 +383,8 @@ class RuntimeEnvAgent:
         # to prevent multiple concurrent installs of the same env.
         self._env_locks: Dict[str, asyncio.Lock] = dict()
         self._gcs_client = gcs_client
+        # Holds container removal tasks so they aren't garbage collected.
+        self._container_removal_tasks: Set[asyncio.Task] = set()
 
         self._pip_plugin = PipPlugin(self._runtime_env_dir)
         self._uv_plugin = UvPlugin(self._runtime_env_dir)
@@ -754,6 +759,36 @@ class RuntimeEnvAgent:
             )
 
         return runtime_env_agent_pb2.DeleteRuntimeEnvIfPossibleReply(
+            status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
+        )
+
+    async def RemoveWorkerContainer(self, request):
+        """Starts removing the container of a worker that missed its timeout.
+
+        Replies without waiting for the removal, which retries for a minute.
+        """
+        try:
+            # from_hex returns the nil ID instead of raising on a malformed hex string.
+            worker_id = ray.WorkerID.from_hex(request.worker_id)
+            if worker_id.is_nil():
+                raise ValueError(f"Malformed worker ID {request.worker_id!r}.")
+            worker_id = worker_id.hex()
+            runtime_env = RuntimeEnv.deserialize(request.serialized_runtime_env)
+        except Exception as e:
+            return runtime_env_agent_pb2.RemoveWorkerContainerReply(
+                status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
+                error_message=f"{self._node_prefix}Invalid request: {e}",
+            )
+
+        if runtime_env.image_uri() or runtime_env.py_container_image():
+            self._logger.info("Removing the container of worker %s.", worker_id)
+            task = get_or_create_event_loop().create_task(
+                remove_worker_container(worker_id, self._logger)
+            )
+            self._container_removal_tasks.add(task)
+            task.add_done_callback(self._container_removal_tasks.discard)
+
+        return runtime_env_agent_pb2.RemoveWorkerContainerReply(
             status=runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
         )
 

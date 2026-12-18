@@ -14,6 +14,56 @@ from ray.util.annotations import DeveloperAPI
 
 logger = logging.getLogger(__name__)
 
+# Each container worker carries this label, set to its session name, so the
+# runtime env agent can remove containers that earlier sessions left behind.
+WORKER_CONTAINER_SESSION_LABEL = "ray.worker_container_session"
+
+
+def worker_container_name(worker_id: str) -> str:
+    """Returns the Podman container name of the worker with this hex ID."""
+    return f"ray-worker-{worker_id}"
+
+
+def check_run_options(run_options: List[str], expanded: bool = True) -> None:
+    """Raises ValueError on run options that conflict with how Ray starts workers.
+
+    Ray names each worker container so it can remove the container if the
+    worker fails to start, and starts it with `--rm`, which Podman refuses
+    together with a restart policy other than `no`.
+
+    Args:
+        run_options: The `container.run_options` items.
+        expanded: False before `$NAME` expansion, when a policy that references
+            a variable can't be checked yet.
+    """
+    if any(o == "--name" or o.startswith("--name=") for o in run_options):
+        raise ValueError(
+            "container.run_options can't contain --name. Ray names each worker "
+            "container so it can remove the container if the worker fails to start."
+        )
+    for i, option in enumerate(run_options):
+        if option == "--restart":
+            policy = run_options[i + 1] if i + 1 < len(run_options) else ""
+        elif option.startswith("--restart="):
+            policy = option[len("--restart=") :]
+        else:
+            continue
+        if policy != "no" and (expanded or "$" not in policy):
+            raise ValueError(
+                "container.run_options can't contain --restart other than "
+                "--restart=no. Ray starts each worker container with --rm, which "
+                "Podman doesn't allow together with a restart policy."
+            )
+
+
+def _worker_arg(passthrough_args: List[str], flag: str) -> str:
+    prefix = f"{flag}="
+    for arg in passthrough_args:
+        if arg.startswith(prefix):
+            return arg[len(prefix) :]
+    raise ValueError(f"The worker command has no {flag} argument.")
+
+
 _RUN_OPTION_REFERENCE = re.compile(
     r"\$(?:(\$)|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|(\{))"
 )
@@ -170,6 +220,19 @@ class RuntimeEnvContext:
         container_env.update(self.container["env_vars"])
 
         cmd = list(self.container["command"])
+        # The runtime env agent removes the container by this name when its
+        # worker misses the registration timeout, because the raylet kills only
+        # the podman client and leaves the container running.
+        cmd.extend(
+            [
+                "--rm",
+                "--name",
+                worker_container_name(_worker_arg(passthrough_args, "--worker-id")),
+                "--label",
+                f"{WORKER_CONTAINER_SESSION_LABEL}="
+                f"{_worker_arg(passthrough_args, '--session-name')}",
+            ]
+        )
         for name, value in container_env.items():
             cmd.extend(["--env", name if value is None else f"{name}={value}"])
         # After the --env flags, so a user's `--env NAME=VALUE` wins, as podman
@@ -177,8 +240,12 @@ class RuntimeEnvContext:
         # environment plus the values the container gets, with the job's
         # env_vars as written, without the ${VAR} expansion update_envs applies.
         run_option_env = {**launcher_env, **self.env_vars, **self.container["env_vars"]}
-        for run_option in self.container["run_options"]:
-            cmd.append(expand_run_option(run_option, run_option_env))
+        run_options = [
+            expand_run_option(run_option, run_option_env)
+            for run_option in self.container["run_options"]
+        ]
+        check_run_options(run_options)
+        cmd.extend(run_options)
         cmd.extend(
             [
                 "--entrypoint",

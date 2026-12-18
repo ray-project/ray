@@ -294,6 +294,10 @@ class RuntimeEnv(dict):
             https://docs.docker.com/engine/reference/run/
             Each `run_options` item is passed as exactly one argument, so
             write a flag and its value as `--flag=value` or as two items.
+            Ray names each worker container itself, so `run_options` can't
+            contain `--name`, and starts it with `--rm`, so Podman removes
+            the container when its worker exits and `run_options` can't set
+            a `--restart` policy other than `no`.
             `$NAME` and `${NAME}` in an item are expanded from the node's
             whole environment, the job's `env_vars` as written, and the values
             Ray sets for the container, such as the mounted
