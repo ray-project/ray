@@ -220,6 +220,263 @@ def test_launcher_sets_oom_priority_before_exec(
     execute.assert_called_once_with("workload", ["workload"])
 
 
+def test_cpu_window_rotates_over_the_nodes_cpus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each sandbox without a CPU limit gets the next window of the CPUs this
+    process may use, so sandboxes spread over the node and share windows only
+    once every window is taken."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: {8, 9, 10, 11, 12, 13}, raising=False
+    )
+    monkeypatch.setattr(cgroup, "_window_next", 0)
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    windows = [cgroup.unlimited_cpu_window() for _ in range(4)]
+    assert windows == [[8, 9, 10, 11], [12, 13, 8, 9], [10, 11, 12, 13], [8, 9, 10, 11]]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(None, None), ("", None), ("0", None), ("6", None), ("64", None), ("1", [8, 9])],
+)
+def test_cpu_window_leaves_every_cpu_unless_it_is_smaller_than_the_node(
+    monkeypatch: pytest.MonkeyPatch, value, expected
+) -> None:
+    """Unset, zero, or as many CPUs as the node has: the sandbox keeps every
+    CPU. A window is never smaller than the two CPUs gVisor needs."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: {8, 9, 10, 11, 12, 13}, raising=False
+    )
+    monkeypatch.setattr(cgroup, "_window_next", 0)
+    if value is None:
+        monkeypatch.delenv("RAY_SANDBOX_CPU_WINDOW", raising=False)
+    else:
+        monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", value)
+    assert cgroup.unlimited_cpu_window() == expected
+
+
+@pytest.mark.parametrize("value", ["eight", "-2", "2.5"])
+def test_cpu_window_rejects_a_value_that_is_not_a_cpu_count(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", value)
+    with pytest.raises(ValueError, match="RAY_SANDBOX_CPU_WINDOW"):
+        cgroup.unlimited_cpu_window()
+
+
+def test_launcher_runs_an_unlimited_sandbox_on_its_cpu_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The window reaches the launcher as an affinity, with no cgroup to join."""
+    command = cgroup.wrap_command(["workload"], cpus=[3, 2])
+    assert command[3:6] == ["", "--cpus", "2,3"]
+    affinity = Mock()
+    execute = Mock()
+    monkeypatch.setattr(sys, "argv", command[2:])
+    monkeypatch.setattr(os, "execvp", execute)
+    monkeypatch.setattr(os, "sched_setaffinity", affinity, raising=False)
+    cgroup_launcher.main()
+    affinity.assert_called_once_with(0, {2, 3})
+    execute.assert_called_once_with("workload", ["workload"])
+
+
+def test_a_cgroups_cpus_take_precedence_over_the_window(tmp_path: Path) -> None:
+    group = cgroup.SandboxCgroup(tmp_path, {}, [0, 1])
+    command = cgroup.wrap_command(["workload"], group, cpus=[6, 7])
+    assert command[4:6] == ["--cpus", "0,1"]
+
+
+def test_a_sandbox_with_only_a_memory_limit_gets_a_cpu_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A memory limit gives a sandbox a cgroup but no CPU limit, so the window
+    applies, and the launcher joins the cgroup and sets the window. A CPU
+    limit keeps the window away, even when its cgroup chose no CPUs because
+    the limit covers the whole pool."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(16)), raising=False
+    )
+    monkeypatch.setattr(cgroup, "_window_next", 0)
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    memory_only = cgroup.SandboxCgroup(tmp_path, {"memory.max": "1073741824"})
+    window = cgroup.unlimited_cpu_window(memory_only)
+    assert window == [0, 1, 2, 3]
+    command = cgroup.wrap_command(["workload"], memory_only, cpus=window)
+    assert command[3:6] == [str(tmp_path), "--cpus", "0,1,2,3"]
+    whole_pool = cgroup.SandboxCgroup(tmp_path, {"cpu.max": "1600000 100000"})
+    assert cgroup.unlimited_cpu_window(whole_pool) is None
+    assert cgroup.wrap_command(["workload"], whole_pool)[3:] == [
+        str(tmp_path),
+        "workload",
+    ]
+    # The backend launches each sandbox on the window it chose for it.
+    launched = []
+
+    def popen(args, **kwargs):
+        launched.append(list(args))
+        raise OSError("stop here")
+
+    monkeypatch.setattr(gvisor.subprocess, "Popen", popen)
+    backend = GVisorSandboxBackend()
+    config = SandboxConfig(image="busybox:latest")
+    for group in (memory_only, whole_pool):
+        with pytest.raises(OSError):
+            backend._run_until_running(
+                config,
+                "sb-1",
+                str(tmp_path),
+                group,
+                cpu_window=cgroup.unlimited_cpu_window(group),
+            )
+    assert launched[0][3:6] == [str(tmp_path), "--cpus", "4,5,6,7"]
+    assert "--cpus" not in launched[1]
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "many")
+    with pytest.raises(ValueError, match="RAY_SANDBOX_CPU_WINDOW"):
+        cgroup.unlimited_cpu_window(whole_pool)
+
+
+def test_a_cpu_window_comes_from_the_cpus_of_the_sandboxs_cgroup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The launcher joins the sandbox's cgroup before it sets the affinity,
+    and the cgroup's cpuset can be narrower than this process's CPUs. A
+    window outside it would fail the launch, or leave fewer CPUs than gVisor
+    needs."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(16)), raising=False
+    )
+    monkeypatch.setattr(cgroup, "_window_next", 0)
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "2")
+    (tmp_path / "cpuset.cpus.effective").write_text("10-13")
+    memory_only = cgroup.SandboxCgroup(tmp_path, {"memory.max": "1073741824"})
+    windows = [cgroup.unlimited_cpu_window(memory_only) for _ in range(3)]
+    assert windows == [[10, 11], [12, 13], [10, 11]]
+    # A window as large as the cpuset restricts nothing.
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    assert cgroup.unlimited_cpu_window(memory_only) is None
+
+
+def test_processes_start_at_whole_cpu_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each process starts at a random window, a multiple of the size, so the
+    windows of processes that host one sandbox each coincide or don't
+    overlap, instead of overlapping in part."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(16)), raising=False
+    )
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    starts = set()
+    for _ in range(64):
+        monkeypatch.setattr(cgroup, "_window_next", None)
+        window = cgroup.unlimited_cpu_window()
+        assert window == list(range(window[0], window[0] + 4))
+        starts.add(window[0])
+    assert starts <= {0, 4, 8, 12} and len(starts) > 1
+
+
+def test_a_bad_cpu_window_fails_a_create_before_the_image_pull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node's bad RAY_SANDBOX_CPU_WINDOW fails every create early, one with
+    a CPU limit too, and the preflight that the HTTP API runs."""
+    from ray.experimental.sandbox.runtime import SandboxRuntime
+
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "many")
+    monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    images = Mock()
+    backend = GVisorSandboxBackend(image_manager=images)
+    for cpu in (0, 1):
+        with pytest.raises(SandboxCreationError, match="RAY_SANDBOX_CPU_WINDOW"):
+            backend.create_sandbox(SandboxConfig(image="busybox:latest", cpu=cpu))
+    assert images.mock_calls == []
+    with pytest.raises(SandboxCreationError, match="RAY_SANDBOX_CPU_WINDOW"):
+        SandboxRuntime(backend=backend).check_resources()
+
+
+def test_a_sandbox_without_limits_boots_on_the_nodes_cpu_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With RAY_SANDBOX_CPU_WINDOW set, the launch command of a sandbox
+    without a cgroup goes through the launcher with the window's CPUs."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(16)), raising=False
+    )
+    monkeypatch.setattr(cgroup, "_window_next", 4)
+    launched = []
+
+    def popen(args, **kwargs):
+        launched.append(list(args))
+        raise OSError("stop here")
+
+    monkeypatch.setattr(gvisor.subprocess, "Popen", popen)
+    backend = GVisorSandboxBackend()
+    config = SandboxConfig(image="busybox:latest")
+    for value in ("4", ""):
+        monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", value)
+        with pytest.raises(OSError):
+            backend._run_until_running(
+                config,
+                "sb-1",
+                str(tmp_path),
+                None,
+                cpu_window=cgroup.unlimited_cpu_window(),
+            )
+    assert len(launched) == 2
+    assert launched[0][1] == "-S" and launched[0][3:6] == ["", "--cpus", "4,5,6,7"]
+    assert "--cpus" not in launched[1]
+
+
+def test_a_sandbox_with_a_cpu_window_keeps_runsc_off_cgroups(bundles, monkeypatch):
+    """runsc sizes a sandbox from the CPUs of the cgroup that it puts the
+    sandbox in, unless it leaves cgroups alone. So on a node with a CPU
+    window, every runsc call for a sandbox without a CPU limit, the reclaim's
+    included, passes --ignore-cgroups. Without a window nothing changes."""
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    backend = GVisorSandboxBackend(image_manager=Mock())
+    unlimited = SandboxConfig("busybox")
+    started = []
+
+    def start(config, sandbox_id, root_dir, owner_file, sandbox_cgroup):
+        backend._sandbox_metadata[sandbox_id] = {"config": config}
+        started.append((config, sandbox_id))
+        owner_file.close()
+
+    for window in ("4", ""):
+        monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", window)
+        backend._provision(unlimited, None, start)
+    for (config, sandbox_id), ignored in zip(started, (True, False)):
+        assert ("--ignore-cgroups" in backend._runsc_base_args(config)) == ignored
+        owner = json.loads((bundles / sandbox_id / gvisor._OWNER_FILE).read_text())
+        assert owner["ignore_cgroups"] == ignored
+    # The caller's config is left alone.
+    assert "--ignore-cgroups" not in backend._runsc_base_args(unlimited)
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_cpu_window_override_stays_out_of_checkpoint_config(
+    bundles, monkeypatch, requested
+):
+    monkeypatch.delenv("RAY_SANDBOX_IGNORE_CGROUPS", raising=False)
+    backend = GVisorSandboxBackend(image_manager=Mock())
+
+    def start(config, sandbox_id, root_dir, owner_file, group):
+        backend._sandbox_metadata[sandbox_id] = {"config": config}
+        owner_file.close()
+
+    monkeypatch.setenv("RAY_SANDBOX_CPU_WINDOW", "4")
+    config = SandboxConfig("busybox", _ignore_cgroups=requested)
+    sid = backend._provision(config, None, start)
+    meta = backend._sandbox_metadata[sid]
+    assert meta["config"]._ignore_cgroups
+    manifest = gvisor.create_manifest(
+        sid, meta["checkpoint_config"], "/", False, node_id="source"
+    )
+    assert manifest["config"]["_ignore_cgroups"] is requested
+
+    monkeypatch.delenv("RAY_SANDBOX_CPU_WINDOW")
+    restored = backend._provision(SandboxConfig(**manifest["config"]), None, start)
+    assert backend._sandbox_metadata[restored]["config"]._ignore_cgroups is requested
+
+
 def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
