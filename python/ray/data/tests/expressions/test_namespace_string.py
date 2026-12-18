@@ -293,6 +293,19 @@ class TestStringTransform:
             None,
         ]
 
+    @pytest.mark.parametrize(
+        "method_name,method_args",
+        [("split", (" ",)), ("split_regex", (" +",)), ("split_whitespace", ())],
+    )
+    def test_split(
+        self, ray_start_regular_shared, dataset_format, method_name, method_args
+    ):
+        """Test str.split*() returns lists on both Arrow and pandas blocks."""
+        ds = _create_dataset([{"val": "a b"}, {"val": "c d e"}], dataset_format)
+        method = getattr(col("val").str, method_name)
+        result = ds.with_column("parts", method(*method_args)).take_all()
+        assert [list(row["parts"]) for row in result] == [["a", "b"], ["c", "d", "e"]]
+
     def test_repeat(self, ray_start_regular_shared, dataset_format):
         """Test str.repeat() repeats strings."""
         data = [{"val": "A"}]
