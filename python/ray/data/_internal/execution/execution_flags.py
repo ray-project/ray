@@ -90,7 +90,7 @@ PER_ACTOR_INPUT_BACKPRESSURE_LIMIT: int = env_integer(
 # up. Before any task finishes the duration is unknown and counts as slow.
 # Unset (the default) disables the cap: every pool keeps its configured limit.
 ACTOR_ONLY_SLOW_TASK_THRESHOLD_S: Optional[float] = env_float(
-    "RAY_DATA_ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", None
+    "RAY_DATA_ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", 10
 )
 
 # Seconds a PENDING actor may stay not-ready before the pool releases it,
