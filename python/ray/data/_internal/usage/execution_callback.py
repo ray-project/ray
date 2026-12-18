@@ -236,6 +236,7 @@ class UsageCallback(ExecutionCallback):
                     object_reconstruction_attempts=object_reconstruction_attempts,
                     num_object_lost_task_failures=self._num_object_lost_task_failures,
                 ),
+                checkpoint=collector.collect_checkpoint_info(self._executor),
             )
         return UsageInfo(
             id=self._execution_id,

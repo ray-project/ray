@@ -33,6 +33,11 @@ class LoadCheckpointCallback(ExecutionCallback):
         self._config = config
         self._delete_on_execution_success = delete_on_execution_success
         self._generated_id_checkpoint: Optional[GeneratedIdCheckpoint] = None
+        # Set while planning an ``id_column`` resume, for usage stats: whether
+        # a non-empty checkpoint was loaded, and how many IDs it holds
+        # (``None`` from a custom manager that doesn't report it).
+        self.id_checkpoint_restored = False
+        self.num_checkpointed_ids: Optional[int] = None
 
     def before_execution_starts(self, executor: StreamingExecutor):
         assert self._config is executor._data_context.checkpoint_config

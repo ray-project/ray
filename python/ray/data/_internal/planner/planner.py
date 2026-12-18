@@ -402,7 +402,7 @@ class Planner:
                 # Dynamically set the plan functions for checkpointing because they
                 # need to a reference to the checkpoint ref.
                 self._plan_fns_for_checkpointing = self._get_plan_fns_for_checkpointing(
-                    data_file_dir, data_file_fs
+                    data_file_dir, data_file_fs, checkpoint_callback=checkpoint_callback
                 )
 
         elif checkpoint_config is not None:
@@ -610,15 +610,20 @@ class Planner:
         self,
         data_file_dir: Optional[str] = None,
         data_file_filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+        checkpoint_callback: Optional[LoadCheckpointCallback] = None,
     ) -> Dict[Type[LogicalOperator], PlanLogicalOpFn]:
         plan_fns = {
             Read: partial(
-                plan_read_op_with_checkpoint_filter, data_file_dir, data_file_filesystem
+                plan_read_op_with_checkpoint_filter,
+                data_file_dir,
+                data_file_filesystem,
+                checkpoint_callback=checkpoint_callback,
             ),
             ReadFiles: partial(
                 plan_read_files_op_with_checkpoint_filter,
                 data_file_dir,
                 data_file_filesystem,
+                checkpoint_callback=checkpoint_callback,
             ),
             Write: plan_write_op_with_checkpoint_writer,
         }

@@ -4,6 +4,8 @@ import json
 import sys
 from unittest.mock import MagicMock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -48,6 +50,7 @@ def executor():
     executor = MagicMock()
     executor.issue_detector_manager = None
     executor.ray_data_reconstruction_enabled = False
+    executor.checkpoint_config = None
     return executor
 
 
@@ -130,6 +133,7 @@ def test_memory_and_object_lost_stats_in_payload(reset_collector, mock_record):
     executor = MagicMock()
     executor.issue_detector_manager = None
     executor.ray_data_reconstruction_enabled = False
+    executor.checkpoint_config = None
     executor._topology = {map_op: None, shuffle_op: None}
 
     ds = ray.data.range(1).map_batches(lambda b: b)
@@ -313,6 +317,71 @@ def test_checkpoint_settings_off_without_checkpointed_write(
     assert context["checkpoint_write_num_threads"] is None
 
 
+def _resume_twice(monkeypatch, mock_record, write, **config_kwargs):
+    """Run ``write`` twice, the second time resuming from the first run's
+    checkpoint, and return the checkpoint info each run recorded."""
+    for _ in range(2):
+        # A fresh config per run, like a resumed job: a successful run turns
+        # off restoring on the config it ran with.
+        monkeypatch.setattr(
+            ray.data.DataContext.get_current(),
+            "checkpoint_config",
+            CheckpointConfig(delete_checkpoint_on_success=False, **config_kwargs),
+        )
+        write()
+    _, payload_json = mock_record[-1]
+    return [
+        e["performance"]["checkpoint"]
+        for e in json.loads(payload_json)["executions"]
+        if "checkpoint" in e.get("performance", {})
+    ]
+
+
+def test_checkpoint_restore_recorded_for_id_column(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The resumed run loads the 10 IDs the first run committed."""
+    infos = _resume_twice(
+        monkeypatch,
+        mock_record,
+        lambda: ray.data.range(10).write_parquet(str(tmp_path / "out")),
+        id_column="id",
+        checkpoint_path=str(tmp_path / "ckpt"),
+    )
+    assert infos == [
+        {"checkpoint_restored": False, "checkpoint_committed_ids": 0},
+        {"checkpoint_restored": True, "checkpoint_committed_ids": 10},
+    ]
+
+
+def test_checkpoint_restore_recorded_for_generated_id_column(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The resumed run finds the one source file fully done."""
+    src = tmp_path / "src"
+    src.mkdir()
+    pq.write_table(pa.table({"x": range(10)}), src / "data.parquet")
+    infos = _resume_twice(
+        monkeypatch,
+        mock_record,
+        lambda: ray.data.read_parquet(str(src)).write_parquet(str(tmp_path / "out")),
+        generated_id_column="generated_id",
+        checkpoint_path=str(tmp_path / "ckpt"),
+    )
+    assert infos == [
+        {
+            "checkpoint_restored": False,
+            "checkpoint_done_read_units": 0,
+            "checkpoint_partial_row_groups": 0,
+        },
+        {
+            "checkpoint_restored": True,
+            "checkpoint_done_read_units": 1,
+            "checkpoint_partial_row_groups": 0,
+        },
+    ]
+
+
 def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):
     """Detected issues are recorded as (issue_type, operator) pairs, serialized
     as a list of ``{"issue_type", "operator"}`` objects in the payload."""
@@ -322,6 +391,7 @@ def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):
         lambda operator, usage_id_map=None, op_name_fn=None: operator,
     )
     executor = MagicMock()
+    executor.checkpoint_config = None
     executor.issue_detector_manager.get_detected_issues.return_value = [
         (IssueType.HANGING, "MapBatches"),
         (IssueType.HIGH_MEMORY, "ReadRange"),
