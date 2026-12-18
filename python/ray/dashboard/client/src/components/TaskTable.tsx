@@ -7,6 +7,7 @@ import {
   TableCell,
   TableHead,
   TableRow,
+  TableSortLabel,
   TextField,
   TextFieldProps,
   Tooltip,
@@ -14,7 +15,8 @@ import {
 } from "@mui/material";
 import Autocomplete from "@mui/material/Autocomplete";
 import Pagination from "@mui/material/Pagination";
-import React, { useState } from "react";
+import { sortBy } from "lodash";
+import React, { useMemo, useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import { CodeDialogButton } from "../common/CodeDialogButton";
 import { DurationText } from "../common/DurationText";
@@ -25,6 +27,7 @@ import {
   TaskMemoryProfilingButton,
 } from "../common/ProfilingLink";
 import rowStyles from "../common/RowStyles";
+import { Order } from "../common/tableUtils";
 import { sliceToPage } from "../common/util";
 import { Task } from "../type/task";
 import { useFilter } from "../util/hook";
@@ -56,12 +59,31 @@ const TaskTable = ({
   });
   const [taskIdFilterValue, setTaskIdFilterValue] = useState(filterToTaskId);
   const [pageSize, setPageSize] = useState(10);
-  const taskList = tasks.filter(filterFunc);
+  const [durationOrder, setDurationOrder] = useState<Order | false>(false);
+  const sortedTasks = useMemo(() => {
+    if (!durationOrder) {
+      return tasks;
+    }
+    const now = Date.now();
+    return sortBy(tasks, ({ start_time_ms, end_time_ms }) => {
+      if (!start_time_ms || start_time_ms <= 0) {
+        return Infinity;
+      }
+      const duration = (end_time_ms || now) - start_time_ms;
+      return durationOrder === "desc" ? -duration : duration;
+    });
+  }, [tasks, durationOrder]);
+  const taskList = sortedTasks.filter(filterFunc);
   const {
     items: list,
     constrainedPage,
     maxPage,
   } = sliceToPage(taskList, pageNo, pageSize);
+
+  const toggleDurationOrder = () => {
+    setDurationOrder((order) => (order === "desc" ? "asc" : "desc"));
+    setPageNo(1);
+  };
 
   const columns = [
     { label: "ID" },
@@ -86,7 +108,7 @@ const TaskTable = ({
         </Typography>
       ),
     },
-    { label: "Duration" },
+    { label: "Duration", sortable: true },
     { label: "Function or class name" },
     { label: "Node ID" },
     { label: "Actor ID" },
@@ -198,14 +220,28 @@ const TaskTable = ({
         <Table>
           <TableHead>
             <TableRow>
-              {columns.map(({ label, helpInfo }) => (
-                <TableCell align="center" key={label}>
+              {columns.map(({ label, helpInfo, sortable }) => (
+                <TableCell
+                  align="center"
+                  key={label}
+                  sortDirection={sortable && durationOrder}
+                >
                   <Box
                     display="flex"
                     justifyContent="center"
                     alignItems="center"
                   >
-                    {label}
+                    {sortable ? (
+                      <TableSortLabel
+                        active={Boolean(durationOrder)}
+                        direction={durationOrder || "desc"}
+                        onClick={toggleDurationOrder}
+                      >
+                        {label}
+                      </TableSortLabel>
+                    ) : (
+                      label
+                    )}
                     {helpInfo && (
                       <HelpInfo sx={{ marginLeft: 1 }}>{helpInfo}</HelpInfo>
                     )}
@@ -233,7 +269,7 @@ const TaskTable = ({
                 label_selector,
               } = task;
               return (
-                <TableRow key={task_id}>
+                <TableRow key={`${task_id}-${task.attempt_number}`}>
                   <TableCell align="center">
                     <Tooltip title={task_id} arrow>
                       <Link
