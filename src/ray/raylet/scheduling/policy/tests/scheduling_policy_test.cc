@@ -80,7 +80,9 @@ class SchedulingPolicyTest : public ::testing::Test {
     static instrumented_io_context io_context;
     auto cluster_resource_manager =
         std::make_unique<ClusterResourceManager>(PeriodicalRunner::Create(io_context));
-    cluster_resource_manager->nodes_ = nodes_map;
+    for (const auto &[node_id, node] : nodes_map) {
+      cluster_resource_manager->AddOrUpdateNode(node_id, node.GetLocalView());
+    }
     return cluster_resource_manager;
   }
 
@@ -914,6 +916,131 @@ TEST_F(SchedulingPolicyTest, GpuDomainSchedulingInfeasibleTest) {
 
   ASSERT_TRUE(result.status.IsInfeasible());
   ASSERT_FALSE(result.selected_topology_assignment.has_value());
+}
+
+TEST_F(SchedulingPolicyTest, HybridPolicyInvertedIndexAndSemantics) {
+  auto make_node = [](double avail_cpu,
+                      double total_cpu,
+                      double avail_gpu,
+                      double total_gpu,
+                      const absl::flat_hash_map<std::string, double> &custom) {
+    NodeResources res =
+        CreateNodeResources(avail_cpu, total_cpu, 0, 0, avail_gpu, total_gpu);
+    for (const auto &[k, v] : custom) {
+      res.total.Set(scheduling::ResourceID(k), FixedPoint(v));
+      res.SetAvailableResource(scheduling::ResourceID(k), FixedPoint(v));
+    }
+    return res;
+  };
+
+  const auto n_local = scheduling::NodeID("idx_local");
+  const auto n_unavail = scheduling::NodeID("idx_unavail");
+  const auto n_gpu = scheduling::NodeID("idx_gpu");
+  const auto n_remote = scheduling::NodeID("idx_remote");
+
+  // Node layout:
+  // - n_local: non-GPU, available, has custom_wide + custom_shared
+  // - n_unavail: non-GPU, unavailable CPU, has custom_wide + custom_gpu_fallback +
+  //              custom_only_unavail
+  // - n_gpu: GPU node, available, has custom_wide + custom_narrow + custom_gpu_fallback
+  // - n_remote: non-GPU, available, has custom_wide + custom_shared
+  nodes.emplace(n_local,
+                make_node(10, 10, 0, 0, {{"custom_wide", 1}, {"custom_shared", 1}}));
+  nodes.emplace(
+      n_unavail,
+      make_node(
+          0,
+          10,
+          0,
+          0,
+          {{"custom_wide", 1}, {"custom_gpu_fallback", 1}, {"custom_only_unavail", 1}}));
+  nodes.emplace(
+      n_gpu,
+      make_node(10,
+                10,
+                1,
+                1,
+                {{"custom_wide", 1}, {"custom_narrow", 1}, {"custom_gpu_fallback", 1}}));
+  nodes.emplace(n_remote,
+                make_node(10, 10, 0, 0, {{"custom_wide", 1}, {"custom_shared", 1}}));
+
+  auto crm = MockClusterResourceManager(nodes);
+  int alive_calls = 0;
+  CompositeSchedulingPolicy policy(n_local, *crm, [&](scheduling::NodeID) {
+    alive_calls++;
+    return true;
+  });
+
+  // 1) Missing custom/PG resource: O(1) Infeasible with 0 is_node_alive calls even
+  // with avoid_gpu_nodes=true (2-pass).
+  alive_calls = 0;
+  ResourceRequest missing_req =
+      ResourceMapToResourceRequest({{"CPU", 1}, {"bundle_group_0_missing", 1}}, false);
+  auto missing_res =
+      policy.Schedule(missing_req, HybridOptions(0.5, false, false, /*avoid_gpu=*/true));
+  EXPECT_TRUE(missing_res.IsInfeasible());
+  EXPECT_EQ(missing_res.node_id, scheduling::NodeID::Nil());
+  EXPECT_EQ(alive_calls, 0);
+
+  // 2) Multi-resource request picks smallest candidate set (custom_narrow -> {n_gpu}).
+  // With avoid_gpu_nodes=true, pass 1 checks n_gpu (filtered out as GPU) and
+  // pass 2 checks n_gpu (selected) -> 2 calls total instead of 8.
+  alive_calls = 0;
+  ResourceRequest narrow_req = ResourceMapToResourceRequest(
+      {{"CPU", 1}, {"custom_wide", 1}, {"custom_narrow", 1}}, false);
+  auto narrow_res =
+      policy.Schedule(narrow_req, HybridOptions(0.5, false, false, /*avoid_gpu=*/true));
+  EXPECT_TRUE(narrow_res.IsScheduled());
+  EXPECT_EQ(narrow_res.node_id, n_gpu);
+  EXPECT_EQ(alive_calls, 2);
+
+  // 3) Indexed resource on a feasible-but-unavailable node returns NoNodeAvailable
+  // (not Infeasible) when require_node_available=true.
+  alive_calls = 0;
+  ResourceRequest unavail_req =
+      ResourceMapToResourceRequest({{"CPU", 1}, {"custom_only_unavail", 1}}, false);
+  auto unavail_res = policy.Schedule(
+      unavail_req,
+      HybridOptions(0.5, false, /*require_available=*/true, /*avoid_gpu=*/true));
+  EXPECT_TRUE(unavail_res.IsNoNodeAvailable());
+  EXPECT_EQ(alive_calls, 2);
+
+  // 4) avoid_gpu_nodes 2-pass fallback: n_unavail (non-GPU) is unavailable, so pass 2
+  // selects available GPU node n_gpu.
+  ResourceRequest fallback_req =
+      ResourceMapToResourceRequest({{"CPU", 1}, {"custom_gpu_fallback", 1}}, false);
+  auto fallback_res =
+      policy.Schedule(fallback_req, HybridOptions(0.5, false, false, /*avoid_gpu=*/true));
+  EXPECT_TRUE(fallback_res.IsScheduled());
+  EXPECT_EQ(fallback_res.node_id, n_gpu);
+
+  // 5) preferred_node and force_spillback (avoid_local_node) with indexed resource.
+  ResourceRequest shared_req =
+      ResourceMapToResourceRequest({{"CPU", 1}, {"custom_shared", 1}}, false);
+  // Default preferred_node is n_local -> picks n_local.
+  auto local_res =
+      policy.Schedule(shared_req, HybridOptions(0.5, /*avoid_local=*/false, false, true));
+  EXPECT_TRUE(local_res.IsScheduled());
+  EXPECT_EQ(local_res.node_id, n_local);
+  // force_spillback=true avoids n_local -> picks n_remote.
+  auto spill_res =
+      policy.Schedule(shared_req, HybridOptions(0.5, /*avoid_local=*/true, false, true));
+  EXPECT_TRUE(spill_res.IsScheduled());
+  EXPECT_EQ(spill_res.node_id, n_remote);
+  // Explicit preferred_node = n_remote -> picks n_remote.
+  auto pref_opts = HybridOptions(0.5, /*avoid_local=*/false, false, true);
+  pref_opts.preferred_node_id_ = n_remote.Binary();
+  auto pref_res = policy.Schedule(shared_req, pref_opts);
+  EXPECT_TRUE(pref_res.IsScheduled());
+  EXPECT_EQ(pref_res.node_id, n_remote);
+
+  // 6) Implicit resource (default value 1 on every node) still schedules normally.
+  ResourceRequest implicit_req = ResourceMapToResourceRequest(
+      {{"CPU", 1}, {std::string(kImplicitResourcePrefix) + "default_one", 0.5}}, false);
+  auto implicit_res =
+      policy.Schedule(implicit_req, HybridOptions(0.5, false, false, true));
+  EXPECT_TRUE(implicit_res.IsScheduled());
+  EXPECT_EQ(implicit_res.node_id, n_local);
 }
 
 }  // namespace raylet

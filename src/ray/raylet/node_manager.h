@@ -465,7 +465,7 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// Handler for the addition or updation of a resource in the GCS
   /// \param node_id ID of the node that created or updated resources.
   /// \param createUpdatedResources Created or updated resources.
-  /// \return Whether the update is applied.
+  /// \return Whether any resource capacity changed or a new node entry was added.
   bool ResourceCreateUpdated(const NodeID &node_id,
                              const ResourceRequest &createUpdatedResources);
 
@@ -480,6 +480,17 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   bool UpdateResourceUsage(
       const NodeID &id,
       const syncer::ResourceViewSyncMessage &resource_view_sync_message);
+
+  /// Apply a batch of RESOURCE_VIEW sync messages to `ClusterResourceManager`.
+  ///
+  /// \param messages The RESOURCE_VIEW sync messages to apply.
+  /// \param[out] feasibility_changed Optional; if non-null, set to true if any
+  ///     message changed a node's labels, total resource capacities, or cleared its
+  ///     draining state.
+  /// \return True if any message updated the resource view.
+  bool ApplyResourceViewSyncMessages(
+      const std::vector<std::shared_ptr<const syncer::RaySyncMessage>> &messages,
+      bool *feasibility_changed);
 
   /// Cleanup any lease resources and state for a worker that was granted a lease.
   ///

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "ray/asio/periodical_runner_interface.h"
 #include "ray/common/scheduling/cluster_resource_data.h"
 #include "ray/common/scheduling/fixed_point.h"
@@ -76,7 +77,8 @@ class ClusterResourceManager {
   /// \param node_id: Node whose resource we want to update.
   /// \param resource_id: Resource which we want to update.
   /// \param resource_total: New capacity of the resource.
-  void UpdateResourceCapacity(scheduling::NodeID node_id,
+  /// \return True if the node was newly added or its total capacity changed.
+  bool UpdateResourceCapacity(scheduling::NodeID node_id,
                               scheduling::ResourceID resource_id,
                               double resource_total);
 
@@ -139,8 +141,23 @@ class ClusterResourceManager {
   /// Record metrics for the cluster resource manager.
   void RecordMetrics() const;
 
-  void SetNodeLabels(const scheduling::NodeID &node_id,
+  /// Set labels for the given node.
+  ///
+  /// \return True if the node was newly added or its labels changed.
+  bool SetNodeLabels(const scheduling::NodeID &node_id,
                      absl::flat_hash_map<std::string, std::string> labels);
+
+  /// Return the set of nodes with positive total capacity for an indexed
+  /// (non-predefined, non-implicit) resource, or nullptr if none exist.
+  const absl::flat_hash_set<scheduling::NodeID> *GetNodesWithResource(
+      scheduling::ResourceID resource_id) const;
+
+  /// Return the smallest indexed candidate node set among all positive
+  /// non-predefined, non-implicit resources in `resource_request`.
+  /// Returns an empty set if any such resource is absent on every node.
+  /// Returns nullptr if `resource_request` has no indexed positive resources.
+  const absl::flat_hash_set<scheduling::NodeID> *GetCandidateNodes(
+      const ResourceRequest &resource_request) const;
 
   /// Get the labels for a given node.
   ///
@@ -187,9 +204,23 @@ class ClusterResourceManager {
   /// If node_id not found, return false; otherwise return true.
   bool GetNodeResources(scheduling::NodeID node_id, NodeResources *ret_resources) const;
 
+  void AddToResourceIndex(scheduling::NodeID node_id, scheduling::ResourceID resource_id);
+  void RemoveFromResourceIndex(scheduling::NodeID node_id,
+                               scheduling::ResourceID resource_id);
+  void IndexNodeResources(scheduling::NodeID node_id, const NodeResourceSet &total);
+  void UnindexNodeResources(scheduling::NodeID node_id, const NodeResourceSet &total);
+  void UpdateNodeResourceIndex(scheduling::NodeID node_id,
+                               const NodeResourceSet &old_total,
+                               const NodeResourceSet &new_total);
+
   /// List of nodes in the clusters and their resources organized as a map.
   /// The key of the map is the node ID.
   absl::flat_hash_map<scheduling::NodeID, Node> nodes_;
+
+  /// Inverted index mapping each non-predefined, non-implicit resource ID to the
+  /// non-empty set of nodes whose `total` capacity for that resource is > 0.
+  absl::flat_hash_map<scheduling::ResourceID, absl::flat_hash_set<scheduling::NodeID>>
+      resource_to_nodes_;
 
   /// Resource message updated
   absl::flat_hash_map<scheduling::NodeID, NodeResources> received_node_resources_;

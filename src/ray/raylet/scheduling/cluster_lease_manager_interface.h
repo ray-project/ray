@@ -27,8 +27,15 @@ class ClusterLeaseManagerInterface {
  public:
   virtual ~ClusterLeaseManagerInterface() = default;
 
-  // Schedule and dispatch leases.
-  virtual void ScheduleAndGrantLeases() = 0;
+  // Schedule and dispatch leases, including re-checking infeasible leases.
+  void ScheduleAndGrantLeases() {
+    ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
+  }
+
+  // Schedule and dispatch leases. Only re-checks infeasible leases when
+  // `try_schedule_infeasible` is true (e.g., after cluster capacity, labels, or
+  // node liveness changed).
+  virtual void ScheduleAndGrantLeases(bool try_schedule_infeasible) = 0;
 
   /// Populate the relevant parts of the heartbeat table. This is intended for
   /// sending raylet <-> gcs heartbeats. In particular, this should fill in

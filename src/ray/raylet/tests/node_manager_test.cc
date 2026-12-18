@@ -62,13 +62,18 @@ constexpr double kTestObjectStoreMemory = 1024 * 1024 * 1024;  // 1 GiB
 class CountingClusterLeaseManager : public ClusterLeaseManager {
  public:
   using ClusterLeaseManager::ClusterLeaseManager;
+  using ClusterLeaseManager::ScheduleAndGrantLeases;
 
-  void ScheduleAndGrantLeases() override {
+  void ScheduleAndGrantLeases(bool try_schedule_infeasible) override {
     ++num_schedule_and_grant_leases;
-    ClusterLeaseManager::ScheduleAndGrantLeases();
+    if (try_schedule_infeasible) {
+      ++num_infeasible_rescan_passes;
+    }
+    ClusterLeaseManager::ScheduleAndGrantLeases(try_schedule_infeasible);
   }
 
   int num_schedule_and_grant_leases = 0;
+  int num_infeasible_rescan_passes = 0;
 };
 
 class FakeLocalObjectManager : public LocalObjectManagerInterface {
@@ -2416,6 +2421,195 @@ TEST_F(NodeManagerTest, TestExitingWorkerReleasesPinnedLeaseArgs) {
 
   EXPECT_EQ(leased_workers_.size(), 0u);
   EXPECT_EQ(local_lease_manager_->GetPinnedLeaseArgumentsBytes(), 0);
+}
+
+TEST_F(NodeManagerTest, TestConsumeSyncMessagesInfeasibleRescanTriggers) {
+  node_manager_->RegisterGcs();
+  auto &on_node_change =
+      fake_gcs_client_->fake_node_accessor->node_address_and_liveness_subscribe;
+  ASSERT_TRUE(on_node_change);
+
+  auto make_sync_msg = [](const NodeID &nid,
+                          double total_cpu,
+                          double avail_cpu,
+                          const absl::flat_hash_map<std::string, double> &extra_total,
+                          const absl::flat_hash_map<std::string, double> &extra_avail,
+                          const absl::flat_hash_map<std::string, std::string> &labels) {
+    syncer::ResourceViewSyncMessage payload;
+    (*payload.mutable_resources_total())["CPU"] = total_cpu;
+    (*payload.mutable_resources_available())["CPU"] = avail_cpu;
+    for (const auto &[k, v] : extra_total) {
+      (*payload.mutable_resources_total())[k] = v;
+    }
+    for (const auto &[k, v] : extra_avail) {
+      (*payload.mutable_resources_available())[k] = v;
+    }
+    for (const auto &[k, v] : labels) {
+      (*payload.mutable_labels())[k] = v;
+    }
+    std::string serialized;
+    RAY_CHECK(payload.SerializeToString(&serialized));
+    auto msg = std::make_shared<syncer::RaySyncMessage>();
+    msg->set_node_id(nid.Binary());
+    msg->set_message_type(syncer::MessageType::RESOURCE_VIEW);
+    msg->set_sync_message(serialized);
+    return msg;
+  };
+
+  // Remote node 1: already alive, starts with 4 CPUs and no custom bundle.
+  const NodeID remote_node_1 = NodeID::FromRandom();
+  rpc::GcsNodeAddressAndLiveness remote_info_1;
+  remote_info_1.set_node_id(remote_node_1.Binary());
+  remote_info_1.set_node_manager_address("10.0.0.11");
+  remote_info_1.set_node_manager_port(10011);
+  remote_info_1.set_state(GcsNodeInfo::ALIVE);
+  fake_gcs_client_->fake_node_accessor->AddAliveNode(remote_node_1);
+  fake_gcs_client_->fake_node_accessor->SetNodeAddressAndLiveness(remote_node_1,
+                                                                  remote_info_1);
+
+  // Remote node 2: starts NOT alive; its RESOURCE_VIEW arrives before NodeAdded.
+  const NodeID remote_node_2 = NodeID::FromRandom();
+  rpc::GcsNodeAddressAndLiveness remote_info_2;
+  remote_info_2.set_node_id(remote_node_2.Binary());
+  remote_info_2.set_node_manager_address("10.0.0.12");
+  remote_info_2.set_node_manager_port(10012);
+  remote_info_2.set_state(GcsNodeInfo::ALIVE);
+  fake_gcs_client_->fake_node_accessor->SetNodeAddressAndLiveness(remote_node_2,
+                                                                  remote_info_2);
+
+  // Register remote_node_1's initial resource view.
+  node_manager_->ConsumeSyncMessages(
+      syncer::MessageType::RESOURCE_VIEW,
+      {make_sync_msg(remote_node_1, 4.0, 4.0, {}, {}, {{"tier", "base"}})});
+
+  // Queue four infeasible leases:
+  //   1) predefined-only CPU:100
+  //   2) custom PG bundle on remote_node_1 (tests total-resource addition trigger)
+  //   3) label-constrained lease (tests label update trigger)
+  //   4) custom PG bundle on remote_node_2 (tests NodeAdded liveness false->true trigger)
+  auto submit_lease = [&](const std::unordered_map<std::string, double> &resources,
+                          const absl::flat_hash_map<std::string, std::string> &label_in,
+                          rpc::RequestWorkerLeaseReply *reply,
+                          bool *replied) {
+    auto spec = BuildLeaseSpec(resources);
+    if (!label_in.empty()) {
+      auto *selector = spec.GetMutableMessage().mutable_label_selector();
+      for (const auto &[k, v] : label_in) {
+        auto *constraint = selector->add_label_constraints();
+        constraint->set_label_key(k);
+        constraint->set_operator_(rpc::LABEL_OPERATOR_IN);
+        constraint->add_label_values(v);
+      }
+      // Rebuild LeaseSpecification so cached SchedulingClass includes label_selector.
+      spec = LeaseSpecification(spec.GetMessage());
+    }
+    rpc::RequestWorkerLeaseRequest req;
+    req.mutable_lease_spec()->CopyFrom(spec.GetMessage());
+    node_manager_->HandleRequestWorkerLease(
+        req, reply, [replied](Status, std::function<void()>, std::function<void()>) {
+          *replied = true;
+        });
+  };
+
+  rpc::RequestWorkerLeaseReply cpu_reply, pg1_reply, label_reply, pg2_reply;
+  bool cpu_replied = false, pg1_replied = false, label_replied = false,
+       pg2_replied = false;
+  submit_lease({{"CPU", 100.0}}, {}, &cpu_reply, &cpu_replied);
+  submit_lease({{"CPU", 1.0}, {"bundle_group_0_pg1", 1.0}}, {}, &pg1_reply, &pg1_replied);
+  submit_lease({{"CPU", 1.0}}, {{"tier", "special"}}, &label_reply, &label_replied);
+  submit_lease({{"CPU", 1.0}, {"bundle_group_0_pg2", 1.0}}, {}, &pg2_reply, &pg2_replied);
+  ASSERT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 4u);
+
+  // A) Batch of available-only RESOURCE_VIEW updates for remote_node_1:
+  //    runs one scheduling pass without re-scanning infeasible leases.
+  const int passes_before_avail = cluster_lease_manager_->num_schedule_and_grant_leases;
+  const int rescans_before_avail = cluster_lease_manager_->num_infeasible_rescan_passes;
+  std::vector<std::shared_ptr<const syncer::RaySyncMessage>> avail_batch;
+  for (int i = 0; i < 5; ++i) {
+    avail_batch.push_back(
+        make_sync_msg(remote_node_1, 4.0, 4.0 - (i % 4), {}, {}, {{"tier", "base"}}));
+  }
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, avail_batch);
+  EXPECT_EQ(cluster_lease_manager_->num_schedule_and_grant_leases,
+            passes_before_avail + 1);
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes, rescans_before_avail);
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 4u);
+
+  // B) Mixed batch (available-only update + bundle capacity addition): runs one pass
+  //    with try_schedule_infeasible=true and schedules pg1 on remote_node_1.
+  const int passes_before_pg1 = cluster_lease_manager_->num_schedule_and_grant_leases;
+  const int rescans_before_pg1 = cluster_lease_manager_->num_infeasible_rescan_passes;
+  node_manager_->ConsumeSyncMessages(
+      syncer::MessageType::RESOURCE_VIEW,
+      {make_sync_msg(remote_node_1, 4.0, 3.0, {}, {}, {{"tier", "base"}}),
+       make_sync_msg(remote_node_1,
+                     4.0,
+                     3.0,
+                     {{"bundle_group_0_pg1", 1.0}},
+                     {{"bundle_group_0_pg1", 1.0}},
+                     {{"tier", "base"}})});
+  EXPECT_EQ(cluster_lease_manager_->num_schedule_and_grant_leases, passes_before_pg1 + 1);
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes, rescans_before_pg1 + 1);
+  EXPECT_TRUE(pg1_replied);
+  EXPECT_EQ(pg1_reply.retry_at_raylet_address().node_id(), remote_node_1.Binary());
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 3u);
+
+  // C) Label update on remote_node_1 triggers infeasible rescan and schedules
+  //    label_reply.
+  const int rescans_before_label = cluster_lease_manager_->num_infeasible_rescan_passes;
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {make_sync_msg(remote_node_1,
+                                                    4.0,
+                                                    3.0,
+                                                    {{"bundle_group_0_pg1", 1.0}},
+                                                    {{"bundle_group_0_pg1", 1.0}},
+                                                    {{"tier", "special"}})});
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes,
+            rescans_before_label + 1);
+  EXPECT_TRUE(label_replied);
+  EXPECT_EQ(label_reply.retry_at_raylet_address().node_id(), remote_node_1.Binary());
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 2u);
+
+  // D) NodeAdded liveness transition false -> true:
+  //    First consume remote_node_2's RESOURCE_VIEW while IsNodeAlive == false.
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {make_sync_msg(remote_node_2,
+                                                    4.0,
+                                                    4.0,
+                                                    {{"bundle_group_0_pg2", 1.0}},
+                                                    {{"bundle_group_0_pg2", 1.0}},
+                                                    {})});
+  EXPECT_FALSE(pg2_replied);
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 2u);
+
+  // Drain any queued startup periodic callbacks (e.g., the periodic
+  // ScheduleAndGrantLeases timer), verifying they do not trigger infeasible rescans.
+  const int rescans_before_drain = cluster_lease_manager_->num_infeasible_rescan_passes;
+  io_service_.poll();
+  io_service_.restart();
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes, rescans_before_drain);
+  EXPECT_FALSE(pg2_replied);
+
+  // Now IsNodeAlive flips false -> true and NodeAdded fires (even though total/labels
+  // in ClusterResourceManager did not change).
+  fake_gcs_client_->fake_node_accessor->AddAliveNode(remote_node_2);
+  const int passes_before_node_added =
+      cluster_lease_manager_->num_schedule_and_grant_leases;
+  const int rescans_before_node_added =
+      cluster_lease_manager_->num_infeasible_rescan_passes;
+  // Run NodeAdded on io_service_ (as in production) because RaySyncer::GetSyncMessage
+  // uses boost::asio::dispatch on io_service_.
+  io_service_.post([&]() { on_node_change(remote_node_2, remote_info_2); },
+                   "test.node_added");
+  io_service_.poll();
+  io_service_.restart();
+  EXPECT_EQ(cluster_lease_manager_->num_schedule_and_grant_leases,
+            passes_before_node_added + 1);
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes,
+            rescans_before_node_added + 1);
+  EXPECT_TRUE(pg2_replied);
+  EXPECT_EQ(pg2_reply.retry_at_raylet_address().node_id(), remote_node_2.Binary());
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 1u);
 }
 
 }  // namespace ray::raylet
