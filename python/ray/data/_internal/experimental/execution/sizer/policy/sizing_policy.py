@@ -54,7 +54,9 @@ straight back into an upscale.
 free capacity in priority order: min sizes first, then ops leaving Held this
 tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
-downscale frees.
+downscale frees. A bottleneck or busy upscale takes at most half of the free
+room left when its turn comes (``_STEP_UPSCALE_FREE_SHARE``), so the ops
+after it in the order still find room that tick.
 """
 
 from __future__ import annotations
@@ -152,6 +154,17 @@ _RULE_RANK = {
     OpRule.RELEASE_POOL: 6,
     OpRule.NONE: 7,
 }
+
+# One step upscale takes at most this fraction of the free room left in a
+# tick. A step can double an op, so without this cap the first op in priority
+# order could take all the free room and leave none for the next.
+_STEP_UPSCALE_FREE_SHARE = 0.5
+# ``_STEP_UPSCALE_FREE_SHARE`` caps every step upscale. It does not cap a min
+# size, a released hold or a warmup share: those rules take no step, and the
+# op is owed each of them in full.
+_FREE_SHARE_CAPPED_RULES = frozenset(
+    rule for rule, direction in STEP_RULE_DIRECTION.items() if direction is Direction.UP
+)
 
 
 class SizingPolicy:
@@ -629,12 +642,18 @@ def _grant_upscale(
     """``decision`` with its upscale cut to what still fits and granted in the
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
     actors on, and the part that did not fit kept as ``unmet``. An upscale
-    with no room left keeps its rule but drops its request."""
+    with no room left keeps its rule but drops its request. A step upscale
+    takes at most ``_STEP_UPSCALE_FREE_SHARE`` of the free room left."""
     want = decision.request
     if want is None:
         return decision
     assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
-    granted = ctx.capacity.grant_op_up_to(op, want)
+    free_share_fraction = (
+        _STEP_UPSCALE_FREE_SHARE if decision.rule in _FREE_SHARE_CAPPED_RULES else None
+    )
+    granted = ctx.capacity.grant_op_up_to(
+        op, want, free_share_fraction=free_share_fraction
+    )
     if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)
     return OpDecision(decision.rule, request=granted, unmet=want.delta - granted.delta)
