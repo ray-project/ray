@@ -106,7 +106,7 @@ As a rule of thumb, keep partitions large, but not so large that they cause out-
 ## Configure the number of aggregators
 
 :::{warning}
-Aggregators belong to the deprecated `ShuffleStrategy.HASH_SHUFFLE` strategy. The default {ref}`shuffle v2 <shuffle-v2>` runs joins as reduce tasks and has no aggregator actors, so it ignores `DataContext.max_hash_shuffle_aggregators`, and Ray 2.64 removes that setting together with `HASH_SHUFFLE`.
+Aggregators belong to the deprecated `ShuffleStrategy.HASH_SHUFFLE` strategy. The default {ref}`shuffle v2 <shuffle-v2>` runs joins as reduce tasks and has no aggregator actors, so it ignores `DataContext.max_hash_shuffle_aggregators`. That setting is deprecated and will be removed in Ray 2.64 together with `HASH_SHUFFLE`.
 :::
 
 *Aggregators* are worker actors that perform the joins, aggregations, and shuffling. They receive individual partition chunks from the incoming blocks and aggregate them as the operation requires.
