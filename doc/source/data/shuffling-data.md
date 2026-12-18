@@ -235,16 +235,6 @@ To find the best tradeoff between preprocessing time and cost and per-epoch shuf
 
 As long as your data loading and shuffling throughput is higher than your training throughput, your GPU should saturate. If your model is shuffle-sensitive, push the shuffle quality higher until you reach this threshold.
 
-(shuffle_performance_tips)=
-(disk-shuffle-performance)=
-
-### Disk-based shuffle performance
-
-Shuffle v2 writes intermediate data to local disk and never spills it through the object store, so its run time scales with disk and network bandwidth instead of object-store memory.
-
-There's no knob for map-side parallelism in disk-based shuffle. The map phase runs one task per input bundle and the reduce phase one task per output partition, so the partition count you pass as `num_blocks` to `repartition()` or `num_partitions` to `join()` is what sets reduce-side parallelism. {ref}`Tune shuffle v2 <tuning-shuffle-v2>` lists the settings it does read.
-
-(enabling-push-based-shuffle)=
 
 ### Enable push-based shuffle
 

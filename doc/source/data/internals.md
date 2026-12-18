@@ -90,7 +90,7 @@ Ray Data can't split rows, so if your dataset contains large rows, such as large
 
 In data processing, *shuffling* is the process of redistributing a dataset's partitions. Ray Data calls these partitions {ref}`blocks <data_key_concepts>`.
 
-Ray Data ships one CPU shuffle backend, {ref}`shuffle v2 <shuffle-v2>`, which moves intermediate data through files on each node's local disk. It replaces the deprecated {ref}`hash-shuffling <hash-shuffle>` and {ref}`range-partitioning <range-partitioning-shuffle>` backends, which the end of this section still describes for reference.
+Ray Data provides several shuffle backends. {ref}`Shuffle v2 <shuffle-v2>` is the default and replaces the classical {ref}`hash-shuffling <hash-shuffle>` and {ref}`range-partitioning <range-partitioning-shuffle>` backends.
 
 :::{warning}
 `ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64, leaving `ShuffleStrategy.SHUFFLE_V2` as the only CPU shuffle strategy.
