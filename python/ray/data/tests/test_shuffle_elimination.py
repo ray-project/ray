@@ -37,12 +37,17 @@ from ray.data._internal.planner import create_planner
 from ray.data.aggregate import (
     AbsMax,
     AggregateFn,
+    AsList,
     Count,
     CountDistinct,
     Max,
     Mean,
+    Quantile,
+    Std,
     Sum,
+    TopKUnique,
     Unique,
+    ValueCounter,
 )
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
@@ -574,12 +579,35 @@ def _filter_join_sum_add_column() -> Dataset:
     return _sum_every_column(joined, ["id"]).with_column("lval2", col("lval") * 2)
 
 
+def _join_with_remote_args_overwrite_column_sum() -> Dataset:
+    joined = _left().join(
+        _right(),
+        on=("id",),
+        right_on=("rid",),
+        join_type="inner",
+        num_partitions=NUM_PARTITIONS,
+        aggregator_ray_remote_args={"num_cpus": 0.01},
+    )
+    # Overwrites a column, so losing this map changes the sums, not the schema.
+    return (
+        joined.with_column("lval", col("lval") * 100)
+        .groupby("id")
+        .aggregate(Sum(on="lval", alias_name="s"))
+    )
+
+
 @pytest.mark.parametrize(
     "build",
     [
         # The filter runs in its own tasks. The map after the group-by fuses
         # into the restored reduce.
         pytest.param(_filter_join_sum_add_column, id="map_between_join_and_groupby"),
+        # The join's remote args keep the map out of its reduce, so the map
+        # fuses into the restored shuffle's map op instead.
+        pytest.param(
+            _join_with_remote_args_overwrite_column_sum,
+            id="map_fused_into_restored_shuffle_map",
+        ),
         # TPC-H q18 shape: with a limit downstream, FuseOperators doesn't fuse
         # into the reduce, so the select stays between the join and the group-by.
         pytest.param(
@@ -671,8 +699,20 @@ def test_global_aggregation_keeps_shuffle(ray_start_regular_shared_2_cpus):
         (("k",), (CountDistinct(on="v"),), False),
         (("k",), (Unique(on="v"),), False),
         (("k",), (Sum(on="v"), CountDistinct(on="v")), False),
+        (
+            ("k",),
+            (
+                AbsMax(on="v"),
+                Std(on="v"),
+                AsList(on="v"),
+                Quantile(on="v"),
+                ValueCounter(on="v"),
+                TopKUnique(on="v", k=2),
+            ),
+            True,
+        ),
         # Python engine.
-        (("k",), (AbsMax(on="v"),), False),
+        (("k",), (TopKUnique(on="v", k=2, encode_lists=True),), False),
     ],
 )
 def test_complete_aggregation_support(
