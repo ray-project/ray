@@ -181,8 +181,8 @@ class _NullRejectionVisitor(_ExprVisitor[_NullRejection]):
         )
 
     def visit_literal(self, expr: LiteralExpr) -> _NullRejection:
-        if expr.value is None:
-            return _NullRejection.NULL
+        # pandas evaluates literals as Python scalars, so None == None is True.
+        # Only a substituted column can establish a definitely-null operand.
         if expr.value is False:
             return _NullRejection.FALSE_OR_NULL
         return _NullRejection.UNKNOWN
