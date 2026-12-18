@@ -1012,19 +1012,20 @@ class TPUAcceleratorManager(AcceleratorManager):
         if tpu_visible_chips is None:
             return None
 
-        if tpu_visible_chips == "":
+        # libtpu treats TPU_VISIBLE_CHIPS as a set: it opens the listed chips in
+        # ascending index order and ignores tokens that are not a chip index.
+        # Use the same order so Raylet slot i maps to the i-th lowest visible
+        # chip, whatever order the variable lists them in (GKE can permute it).
+        chips = sorted(set(_parse_indices(tpu_visible_chips)))
+        if not chips:
             return []
 
         resource_per_chip = get_tpu_resource_per_chip()
-        if resource_per_chip == 1:
-            return list(tpu_visible_chips.split(","))
-
         # Ray allocates one ID per logical device, so expand each physical chip
-        # index into the device IDs it hosts.
+        # index into the device IDs it hosts (identity when resource_per_chip == 1).
         return [
-            str(int(chip) * resource_per_chip + device)
-            for chip in tpu_visible_chips.split(",")
-            if chip.strip()
+            str(chip * resource_per_chip + device)
+            for chip in chips
             for device in range(resource_per_chip)
         ]
 

@@ -20,6 +20,7 @@ def test_file_chunk_defaults():
         "unit_rows": (),
         "peak_decoded_memory_bytes": None,
         "matched_rows": None,
+        "unit_fully_matched": (),
         "uncompressed_size_bytes": None,
         "unit_uncompressed_sizes": (),
     }

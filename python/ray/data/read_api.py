@@ -79,6 +79,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
     HiveReadSpec,
 )
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
@@ -492,6 +493,10 @@ def _resolve_read_remote_args(
     if (
         "scheduling_strategy" not in ray_remote_args
         and "label_selector" not in ray_remote_args
+        # The actor-only backend places actors itself and ignores this default.
+        # Rules that copy the read's args, such as the count pushdown, would
+        # carry it to operators that reject a string strategy.
+        and not actor_only_backend_enabled(ctx)
     ):
         ray_remote_args["scheduling_strategy"] = ctx.scheduling_strategy
     return merge_resources_to_ray_remote_args(
@@ -1717,7 +1722,7 @@ def read_parquet(
     partitioning: Optional[Partitioning] = Partitioning("hive"),
     merge_schema: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
-    include_paths: bool = False,
+    include_paths: Union[bool, str] = False,
     include_row_hash: bool = False,
     file_extensions: Optional[List[str]] = ParquetDatasource._FILE_EXTENSIONS,
     ignore_missing_paths: bool = False,
@@ -1819,9 +1824,9 @@ def read_parquet(
         columns: A list of column names to read. Only the specified columns are
             read during the file scan. Deprecated — use
             :meth:`~ray.data.Dataset.select_columns` on the returned dataset
-            instead. To downselect when ``include_paths`` and/or
-            ``include_row_hash`` are ``True``, list the synthetic ``'path'``
-            / ``'row_hash'`` columns explicitly in your
+            instead. To downselect when ``include_paths`` or
+            ``include_row_hash`` is enabled, list the synthetic path column
+            (``'path'`` by default) and/or ``'row_hash'`` explicitly in your
             ``select_columns([...])`` call to retain them.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
@@ -1848,11 +1853,22 @@ def read_parquet(
         shuffle: If setting to "files", randomly shuffle input files order before read.
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
-        include_paths: If ``True``, include the path to each file. File paths are
-            stored in the ``'path'`` column. To downselect to fewer columns,
-            use :meth:`~ray.data.Dataset.select_columns` on the returned
-            dataset and include ``'path'`` explicitly in the list to retain
-            it.
+        include_paths: If ``True``, include each file's path in the ``'path'``
+            column. With DataSourceV2, pass a nonempty string to use it as the
+            column name instead. Empty and reserved names raise ``ValueError``; a
+            nonempty string with DataSourceV1 raises ``NotImplementedError``.
+            ``False`` omits the path column. The path column overwrites a
+            same-named file column. For an unpartitioned
+            file, ``include_paths="source_file"`` preserves an existing
+            ``'path'`` column and stores file paths in ``'source_file'``. A
+            custom name other than ``'path'`` raises ``ValueError`` if it
+            matches a path-derived partition column or ``'row_hash'`` when
+            ``include_row_hash=True``. An enabled checkpoint generated ID
+            column must have a distinct name; a collision raises
+            ``InvalidCheckpointingConfig`` when the execution plan is built.
+            To downselect to fewer columns, use
+            :meth:`~ray.data.Dataset.select_columns` and
+            include the chosen path column name explicitly to retain it.
         include_row_hash: If ``True``, include a deterministic hash for each row.
             The hash is a uint64 computed from the source file path and the row's
             output position, making it reproducible across repeated reads of the
@@ -1977,6 +1993,19 @@ def read_parquet(
     schema = arrow_parquet_args.pop("schema", None)
 
     ctx = DataContext.get_current()
+    if isinstance(include_paths, str):
+        if not include_paths:
+            raise ValueError("`include_paths` column name must be nonempty.")
+        if not ctx.use_datasource_v2:
+            raise NotImplementedError(
+                "A string `include_paths` column name requires DataSourceV2. "
+                "Enable `DataContext.get_current().use_datasource_v2` or set "
+                "`RAY_DATA_USE_DATASOURCE_V2=1` before importing Ray."
+            )
+        path_column_name = include_paths
+    else:
+        path_column_name = "path"
+
     if merge_schema and schema is not None:
         raise ValueError("`merge_schema=True` cannot be combined with `schema`.")
     if merge_schema and not ctx.use_datasource_v2:
@@ -2030,16 +2059,13 @@ def read_parquet(
             # ``list()`` below would split a bare string into characters.
             if isinstance(columns, str):
                 raise TypeError("`columns` must be a list of strings.")
-            # V1 ``columns=[...]`` implicitly retained the synthetic
-            # ``"path"`` / ``"row_hash"`` columns when ``include_paths``
-            # / ``include_row_hash`` were set (see
-            # ``ParquetDatasource.get_current_projection``).
-            # ``select_columns([...])`` is literal, so preserve V1's
-            # behavior by appending those columns when applying the
-            # projection on the caller's behalf.
+            # The deprecated ``columns=`` retains synthesized columns
+            # implicitly, while ``select_columns([...])`` is literal. Append
+            # their configured names to keep that behavior for the default
+            # and custom path column names.
             select_columns_after_read = list(columns)
-            if include_paths and "path" not in select_columns_after_read:
-                select_columns_after_read.append("path")
+            if include_paths and path_column_name not in select_columns_after_read:
+                select_columns_after_read.append(path_column_name)
             if include_row_hash and "row_hash" not in select_columns_after_read:
                 select_columns_after_read.append("row_hash")
             warnings.warn(
@@ -2364,7 +2390,9 @@ def read_json(
 
         With ``lines=False`` it parses with ``pyarrow.json``, inferring column
         types per piece, so a column of whole numbers early in a file and
-        decimals later is int64 in some blocks and double in others. Pass
+        decimals later is int64 in some blocks and double in others. Pieces
+        parse in parallel and each infers its own types, as V1 infers per file,
+        so no piece waits on another to agree on a type. Pass
         ``parse_options=pyarrow.json.ParseOptions(explicit_schema=...)`` to pin
         the types. A ``.jsonl`` file is expected to hold newline-delimited JSON
         objects, one per line. A top-level JSON array, where the whole file is
@@ -2379,6 +2407,13 @@ def read_json(
         integer columns with nulls become floats. Nested objects stay Python
         objects, and a line that is an array becomes a row with columns ``"0"``,
         ``"1"``, and so on.
+
+        Files are listed once, before the read, and a large file is split by
+        the sizes from that listing. Don't update or replace files while the
+        dataset executes: a split file that grows is read only up to its listed
+        size, and fails the read if that cuts its last line, a split file that
+        shrinks fails the read, and a replacement of the same size goes
+        unnoticed.
 
         It supports only ``compression`` and ``buffer_size`` in
         ``arrow_open_stream_args``, and only ``read_options`` and
@@ -2634,10 +2669,20 @@ def read_csv(
         Column types are inferred per piece, so :meth:`Dataset.schema` before
         execution is a guess from the first about 1 MiB of up to 16 sampled
         files, and one file's pieces can produce different types for the same
-        column. By default, a boundary between pieces that falls inside a quoted
-        value raises ``ValueError``. PyArrow handles the final record at EOF.
+        column. Pieces parse in parallel and each infers its own types, as V1
+        infers per file, so no piece waits on another to agree on a type. By
+        default, a boundary between pieces that falls inside a quoted value
+        raises ``ValueError``. PyArrow handles the final record at EOF.
         Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
         to read files containing quoted newlines without splitting them.
+
+        Files are listed once, before the read, and a large file is split by
+        the sizes from that listing. Don't update or replace files while the
+        dataset executes: a split file that grows is read only up to its listed
+        size, and fails the read if that cuts its last line, a split file that
+        shrinks fails the read, and a replacement of the same size goes
+        unnoticed.
+
         It supports only ``compression`` and ``buffer_size`` in
         ``arrow_open_stream_args``, and only ``read_options``,
         ``parse_options`` and ``convert_options`` in ``**arrow_csv_args``. Any
@@ -3220,7 +3265,8 @@ def read_orc(
         If you encounter a DataSourceV2 limitation, use the V1 reader by
         setting ``ray.data.DataContext.get_current().use_datasource_v2 = False``,
         or ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray. This shared setting also affects ``read_parquet()``.
+        Ray. This shared setting also affects ``read_parquet()`` and
+        ``read_delta()``.
 
     Examples:
         Read an ORC file in remote storage or local storage.
@@ -4599,8 +4645,11 @@ def read_hive(
         block errors, execution can skip failed output and return an
         incomplete result. For table reads, Ray pushes required columns and
         ``Dataset.limit()`` into HiveServer2 when the operation order permits.
-        Dataset filters run in Ray and prevent a later limit from moving ahead
-        of them. Ray sends query SQL unchanged.
+        Ray pushes supported parts of top-level AND predicates, including integer
+        comparisons, equality between Hive STRING columns and string literals,
+        and null checks on simple column names. OR and NOT expressions must be
+        translatable as a whole. Ray evaluates remaining filters before any later
+        limit. Ray sends query SQL unchanged.
         The ``limit`` argument adds a SQL ``LIMIT`` for table reads.
         The HiveServer2 reader ignores ``override_num_blocks`` with a warning
         to preserve streaming. Output blocks follow Ray's normal block-sizing
@@ -6902,20 +6951,45 @@ def read_delta(
 ):
     """Creates a :class:`~ray.data.Dataset` from a Delta Lake table.
 
-    This reader uses the ``deltalake`` library to read the Delta transaction
-    log and constructs a PyArrow dataset that preserves the table's unified
-    schema, partition information, and column statistics. This enables:
+    ``read_delta`` reads the table's transaction log with the ``deltalake``
+    library, then reads its Parquet data files with Ray Data. It supports:
 
-    - Schema evolution support (older files with missing columns are null-filled)
-    - Correct handling of cloud storage URIs (Azure, S3, GCS)
-    - Column statistics from the Delta log for row-group pruning
-    - Authentication via ``storage_options``
+    - Schema evolution: columns that older files lack are filled with nulls
+    - Tables in cloud storage (Azure, S3, GCS), with credentials from
+      ``storage_options``
+    - Skipping files with the column statistics in the Delta log, and row
+      groups with the statistics in each file's footer
 
     .. note::
 
         Tables with column mapping (``delta.columnMapping.mode`` set to
         ``name`` or ``id``) aren't supported yet, and ``read_delta`` raises
         ``NotImplementedError`` for them.
+
+    .. note::
+
+        ``read_delta`` reads through the DataSourceV2 pipeline. It opens the
+        table once, on the driver, when ``read_delta`` is called, which pins
+        the version and loads the file list. It skips files using the
+        statistics in the Delta log, and splits files into row-group read
+        units. It raises ``NotImplementedError`` for tables that need a reader
+        feature other than ``timestampNtz``, ``v2Checkpoint``,
+        ``vacuumProtocolCheck`` and ``columnMapping`` (with the mode
+        ``none``), or that have binary partition columns, ``RuntimeError``
+        for tables with deletion vectors, and ``ValueError`` if ``columns``
+        names a column twice, if ``include_paths`` would replace the table's
+        own ``path`` column or, once the dataset runs, if the log names data
+        files outside the table directory, as a shallow clone's does. With
+        ``preserve_order``, it reads the files in path order, not in the
+        log's order, and ``Dataset.input_files()`` returns an empty list, as
+        with ``read_parquet()``. The driver and the worker nodes
+        need read access to the table; credentials in ``storage_options`` are
+        passed to the Ray tasks that list and read its files. To read with
+        the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray). This shared setting also affects ``read_parquet()`` and
+        ``read_orc()``.
 
     Examples:
 
@@ -7020,7 +7094,12 @@ def read_delta(
         **arrow_parquet_args: Other parquet read options to pass to PyArrow. For the full
             set of arguments, see the `PyArrow API <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.dataset.Scanner.html\
-                    #pyarrow.dataset.Scanner.from_fragment>`_
+                    #pyarrow.dataset.Scanner.from_fragment>`_. The DataSourceV2
+            reader accepts only ``batch_size``, ``batch_readahead``,
+            ``fragment_readahead``, ``use_threads``, ``cache_metadata`` and
+            ``memory_pool``, and ignores them; it raises ``ValueError`` for
+            any other option. Use :meth:`~ray.data.Dataset.filter` instead of
+            ``filter``.
 
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified
@@ -7071,83 +7150,58 @@ def read_delta(
             _, normalized_path = pafs.FileSystem.from_uri(path)
             filesystem = pafs.SubTreeFileSystem(normalized_path, resolved.filesystem)
 
+    from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
+        DeltaDatasourceV2,
+        check_column_mapping,
+        check_delta_scan_options,
+        deletion_vectors_error,
+        open_delta_table,
+    )
+
     ctx = DataContext.get_current()
-    v1_version = version
-    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
-        from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
-            DeltaDatasourceV2,
-            open_delta_table,
+    if ctx.use_datasource_v2:
+        check_delta_scan_options(arrow_parquet_args)
+        # Opens the table once, and puts its file list in the object store for
+        # the listing.
+        table_info, loaded_add_actions = open_delta_table(
+            path,
+            version=version,
+            storage_options=storage_options,
+            partition_filters=partition_filters,
+            include_paths=include_paths,
+        )
+        datasource_v2 = DeltaDatasourceV2(
+            table_info,
+            loaded_add_actions=loaded_add_actions,
+            storage_options=storage_options,
+            filesystem=filesystem,
+            columns=columns,
+            include_paths=include_paths,
+            shuffle=shuffle,
+            version_pinned_by_caller=version is not None,
+            partition_filters=partition_filters,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
         )
 
-        if arrow_parquet_args:
-            unsupported_reason = (
-                f"PyArrow scan options were passed: {sorted(arrow_parquet_args)}"
-            )
-        else:
-            # Opens the table once, and puts its file list in the object store
-            # for the listing.
-            table_info, loaded_add_actions = open_delta_table(
-                path,
-                version=version,
-                storage_options=storage_options,
-                partition_filters=partition_filters,
-                include_paths=include_paths,
-            )
-            unsupported_reason = table_info.unsupported_reason
-            if unsupported_reason is None:
-                datasource_v2 = DeltaDatasourceV2(
-                    table_info,
-                    loaded_add_actions=loaded_add_actions,
-                    storage_options=storage_options,
-                    filesystem=filesystem,
-                    columns=columns,
-                    include_paths=include_paths,
-                    shuffle=shuffle,
-                    version_pinned_by_caller=version is not None,
-                    partition_filters=partition_filters,
-                )
-                return _read_datasource_v2(
-                    datasource_v2,
-                    parallelism=_get_num_output_blocks(
-                        parallelism, override_num_blocks
-                    ),
-                    num_cpus=num_cpus,
-                    num_gpus=num_gpus,
-                    memory=memory,
-                    ray_remote_args=ray_remote_args,
-                    label_selector=label_selector,
-                    fallback_strategy=fallback_strategy,
-                    max_calls=max_calls,
-                    resources=resources,
-                    accelerator_type=accelerator_type,
-                    runtime_env=runtime_env,
-                    concurrency=concurrency,
-                )
-            # V1 reads the version that was checked.
-            v1_version = table_info.version
-        logger.info(
-            "Reading Delta table %r with the V1 reader: %s.", path, unsupported_reason
-        )
-
-    dt = DeltaTable(path, version=v1_version, storage_options=storage_options)
-    # The data files of a column-mapped table name their columns with physical
-    # names (such as ``col-<uuid>``) that only the log maps to the table's
-    # column names. ``to_pyarrow_dataset`` doesn't apply that mapping, and some
-    # deltalake versions (1.6.4 to 1.6.6) don't reject the table either, so the
-    # columns read back as nulls. Check the table property rather than the
-    # protocol: reader 2 / writer 5 tables declare no reader features.
-    column_mapping_mode = (dt.metadata().configuration or {}).get(
-        "delta.columnMapping.mode"
-    ) or "none"
-    if column_mapping_mode.lower() != "none":
-        raise NotImplementedError(
-            "This Delta table uses column mapping (`delta.columnMapping.mode` is "
-            f"{column_mapping_mode!r}), which `ray.data.read_delta` doesn't "
-            "support yet. Its data files store columns under physical names that "
-            "only the Delta log maps to the table's column names, so reading "
-            "them would return nulls or wrong columns. Follow "
-            "https://github.com/ray-project/ray/issues/64854 for support."
-        )
+    dt = DeltaTable(path, version=version, storage_options=storage_options)
+    # ``to_pyarrow_dataset`` doesn't apply column mapping, and some deltalake
+    # versions (1.6.4 to 1.6.6) don't reject the table either, so the columns
+    # would read back as nulls.
+    check_column_mapping(dt.metadata().configuration)
     partition_filter_kwargs = (
         _delta_partition_filter_kwargs(dt, partition_filters)
         if partition_filters is not None
@@ -7161,38 +7215,9 @@ def read_delta(
         error_msg = str(e)
         # from: https://github.com/delta-io/delta-rs/blob/main/python/deltalake/table.py
         if "deletionVectors" in error_msg:
-            # No deltalake version lifts this: the restriction is specific to
-            # `to_pyarrow_dataset`, which hands raw Parquet fragments to pyarrow.
-            # pyarrow cannot apply the deletion-vector bitmaps, so honouring them
-            # is impossible on that path and deltalake refuses rather than
-            # returning deleted rows. It refuses on the *declared* reader feature,
-            # so a table with deletion vectors enabled but none written is
-            # rejected too. Don't suggest upgrading -- it will not help.
-            raise RuntimeError(
-                "This Delta table declares the `deletionVectors` reader "
-                "feature, which deltalake cannot honour when reading through "
-                "pyarrow datasets -- the path `ray.data.read_delta` uses. "
-                "Upgrading deltalake will not change this, and note the table "
-                "is rejected for *declaring* the feature, whether or not any "
-                "deletion vectors have actually been written.\n"
-                "\n"
-                "Reading it with Ray Data needs the `delta.enableDeletionVectors"
-                "` table property turned off and the feature dropped from the "
-                "table's protocol. That rewrites data files and changes what "
-                "other readers and writers see, so it is worth reading your "
-                "Delta engine's documentation on removing the feature before "
-                "doing it -- some engines, Databricks included, enable deletion "
-                "vectors by default. If the property is already off, the "
-                "declaration can linger until existing deletion vectors are "
-                "purged and the feature is dropped.\n"
-                "\n"
-                "If reading deletion-vector tables directly matters to you, "
-                "please open or comment on a Ray issue -- it would need a read "
-                "path that does not go through pyarrow datasets, and knowing "
-                "there is demand helps us prioritise it.\n"
-                "\n"
-                f"Underlying error: {error_msg}"
-            ) from e
+            # `to_pyarrow_dataset` hands raw Parquet fragments to pyarrow, which
+            # can't apply the deletion-vector bitmaps, so deltalake refuses.
+            raise deletion_vectors_error(error_msg) from e
         raise
 
     datasource = ParquetDatasource.from_pyarrow_dataset(

@@ -27,7 +27,7 @@ def test_split_from_buffer_updates_resource_bank(ray_start_regular_shared):
     bundles = make_ref_bundles([[0, 1, 2]])
     input_op = InputDataBuffer(DataContext.get_current(), bundles)
     op = OutputSplitter(input_op, 2, equal=True, data_context=DataContext.get_current())
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     op.start(ExecutionOptions(), noop_counter(), resource_bank=bank)
 
     original = input_op.get_next()
