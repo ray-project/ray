@@ -94,6 +94,66 @@ TEST_F(TaskResourceUsageTrackerTest, PeakCpuIsTheBusiestSecond) {
   EXPECT_NEAR(usage->peak_cpu_cores(), 3, 1e-9);
 }
 
+TEST_F(TaskResourceUsageTrackerTest, PeakCpuCoversExactlyOneSecond) {
+  tracker_.StartTask();
+  // Busy at the start and the end, which no window of one second covers both of.
+  RunFor(absl::Milliseconds(100), /*cores=*/8, /*memory_bytes=*/100);
+  for (int i = 0; i < 9; i++) {
+    RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  }
+  Advance(absl::Milliseconds(100), /*cores=*/8, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_NEAR(usage->avg_cpu_cores(), 1.6 / 1.1, 1e-9);
+  // Lower than the average, since the task is longer than a second.
+  EXPECT_NEAR(usage->peak_cpu_cores(), 0.8, 1e-9);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, PeakCpuWindowCanStartBetweenReadings) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(100), /*cores=*/10, /*memory_bytes=*/100);
+  for (int i = 0; i < 9; i++) {
+    RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
+  }
+  // The last window starts halfway through the busy 100 ms, so it covers half of them.
+  Advance(absl::Milliseconds(50), /*cores=*/0, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_NEAR(usage->peak_cpu_cores(), 1, 1e-9);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, PeakCpuAroundOneSecond) {
+  for (const double seconds : {0.999, 1.0, 1.001}) {
+    tracker_.StartTask();
+    RunFor(absl::Milliseconds(100), /*cores=*/3, /*memory_bytes=*/100);
+    Advance(absl::Seconds(seconds - 0.1), /*cores=*/1, /*memory_bytes=*/100);
+    const auto usage = tracker_.FinishTask();
+    ASSERT_TRUE(usage.has_value());
+    // Durations are in whole nanoseconds.
+    EXPECT_NEAR(usage->avg_cpu_cores(), (0.2 + seconds) / seconds, 1e-6);
+    if (seconds < 1) {
+      EXPECT_DOUBLE_EQ(usage->peak_cpu_cores(), usage->avg_cpu_cores());
+    } else {
+      // The window starts in the first 100 ms, which used 3 cores.
+      EXPECT_NEAR(usage->peak_cpu_cores(), 3.2 - 2 * seconds, 1e-6) << seconds;
+    }
+  }
+}
+
+TEST_F(TaskResourceUsageTrackerTest, OmitsPeakCpuIfReadingsAreFarApart) {
+  tracker_.StartTask();
+  for (const double cores : {0, 4, 0, 0}) {
+    RunFor(absl::Milliseconds(990), cores, /*memory_bytes=*/100);
+  }
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_NEAR(usage->avg_cpu_cores(), 1, 1e-9);
+  // A window starting between two readings would spread their CPU time evenly.
+  EXPECT_FALSE(usage->has_peak_cpu_cores());
+  // Close enough together to have seen the memory.
+  EXPECT_EQ(usage->peak_memory_bytes(), 100);
+}
+
 TEST_F(TaskResourceUsageTrackerTest, IncludesTheReadingAtTheEnd) {
   tracker_.StartTask();
   for (int i = 0; i < 20; i++) {
@@ -160,6 +220,31 @@ TEST_F(TaskResourceUsageTrackerTest, DetectsChildrenTooShortToUseCpu) {
   const auto usage = tracker_.FinishTask();
   ASSERT_TRUE(usage.has_value());
   EXPECT_TRUE(usage->has_avg_cpu_cores());
+  EXPECT_FALSE(usage->has_peak_memory_bytes());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, OmitsPeaksIfASampleSawAChild) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  usage_->has_unaccounted_children = true;
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  // Another thread waits for the child, but its usage doesn't show up by the end.
+  usage_->has_unaccounted_children = false;
+  Advance(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_FALSE(usage->has_peak_cpu_cores());
+  EXPECT_FALSE(usage->has_peak_memory_bytes());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, DetectsChildrenByTheirCpuAlone) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  usage_->exited_children_cpu += absl::Milliseconds(50);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1.5);
+  EXPECT_FALSE(usage->has_peak_cpu_cores());
   EXPECT_FALSE(usage->has_peak_memory_bytes());
 }
 

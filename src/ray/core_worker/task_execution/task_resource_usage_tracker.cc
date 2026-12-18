@@ -38,9 +38,13 @@ namespace {
 /// The window that peak_cpu_cores is averaged over.
 constexpr absl::Duration kCpuWindow = absl::Seconds(1);
 
-/// If sampling paused for longer than this, e.g. because the sampling thread waited for
-/// the GIL, a peak could have been missed.
+/// If sampling paused for longer than this, e.g. because the sampling thread was busy,
+/// a memory peak could have been missed.
 constexpr absl::Duration kMaxSampleGap = absl::Seconds(1);
+
+/// A window that starts between two readings counts the CPU time between them as if it
+/// were spread evenly. Readings further apart than this make that too rough a guess.
+constexpr absl::Duration kMaxCpuWindowGap = absl::Milliseconds(250);
 
 }  // namespace
 
@@ -93,6 +97,9 @@ std::optional<ProcessUsage> ReadProcessUsage() {
   struct timespec now;
   struct rusage self;
   struct rusage exited_children;
+  // Before reading the children's usage. Otherwise another thread could wait for a child
+  // in between, and its usage would be in neither.
+  const bool has_unaccounted_children = HasUnaccountedChildren();
   const auto memory_bytes = ReadMemoryBytes();
   if (!memory_bytes.has_value() || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
       getrusage(RUSAGE_SELF, &self) != 0 ||
@@ -104,7 +111,7 @@ std::optional<ProcessUsage> ReadProcessUsage() {
   usage.cpu = CpuTime(self);
   usage.exited_children_cpu = CpuTime(exited_children);
   usage.exited_children_page_faults = exited_children.ru_minflt;
-  usage.has_unaccounted_children = HasUnaccountedChildren();
+  usage.has_unaccounted_children = has_unaccounted_children;
   usage.memory_bytes = *memory_bytes;
   return usage;
 }
@@ -123,6 +130,8 @@ void TaskResourceUsageTracker::StartTask() {
   num_samples_ = 0;
   peak_memory_bytes_ = 0;
   peak_cpu_cores_ = 0;
+  cpu_window_too_coarse_ = false;
+  saw_children_ = false;
   longest_gap_ = absl::ZeroDuration();
   if (usage.has_value()) {
     AddReading(*usage);
@@ -137,6 +146,7 @@ void TaskResourceUsageTracker::Sample() {
   // Read while holding the lock, so that the reading belongs to the running task.
   if (const auto usage = read_usage_(); usage.has_value()) {
     AddReading(*usage);
+    saw_children_ |= usage->has_unaccounted_children;
     num_samples_++;
   }
 }
@@ -154,7 +164,8 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   }
   // A sample can land in a shorter task by chance. Reporting those would favor the
   // longest runs of a short task.
-  if (end->time - start->time < absl::Milliseconds(kSampleIntervalMs)) {
+  const absl::Duration duration = end->time - start->time;
+  if (duration < absl::Milliseconds(kSampleIntervalMs)) {
     return std::nullopt;
   }
   AddReading(*end);
@@ -162,15 +173,22 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   rpc::TaskResourceUsage result;
   const double avg_cpu_cores = absl::FDivDuration(
       end->cpu - start->cpu + end->exited_children_cpu - start->exited_children_cpu,
-      end->time - start->time);
+      duration);
   result.set_avg_cpu_cores(avg_cpu_cores);
 
-  const bool ran_children =
-      end->exited_children_page_faults != start->exited_children_page_faults;
-  // The samples don't cover child processes, so they'd be too low if there were any.
-  if (!ran_children && longest_gap_ <= kMaxSampleGap) {
-    // Tasks shorter than the window have no other value.
-    result.set_peak_cpu_cores(std::max(peak_cpu_cores_, avg_cpu_cores));
+  // The samples don't cover child processes, so the peaks would be too low.
+  if (saw_children_ ||
+      end->exited_children_page_faults != start->exited_children_page_faults ||
+      end->exited_children_cpu != start->exited_children_cpu) {
+    return result;
+  }
+  if (duration < kCpuWindow) {
+    // No whole window, so the average is the only value.
+    result.set_peak_cpu_cores(avg_cpu_cores);
+  } else if (!cpu_window_too_coarse_) {
+    result.set_peak_cpu_cores(peak_cpu_cores_);
+  }
+  if (longest_gap_ <= kMaxSampleGap) {
     result.set_start_memory_bytes(start->memory_bytes);
     result.set_peak_memory_bytes(peak_memory_bytes_);
   }
@@ -182,17 +200,29 @@ void TaskResourceUsageTracker::AddReading(const ProcessUsage &usage) {
     longest_gap_ = std::max(longest_gap_, usage.time - recent_.back().time);
   }
   recent_.push_back(usage);
-  // Keep the latest reading that is at least one window old, and those after it.
-  while (recent_.size() > 1 && usage.time - recent_[1].time >= kCpuWindow) {
+  peak_memory_bytes_ = std::max(peak_memory_bytes_, usage.memory_bytes);
+
+  // The window that ends with this reading. Keep the latest reading at or before its
+  // start, and those after it.
+  const absl::Duration window_start = usage.time - kCpuWindow;
+  while (recent_.size() > 1 && recent_[1].time <= window_start) {
     recent_.pop_front();
   }
-  const ProcessUsage &window_start = recent_.front();
-  if (usage.time - window_start.time >= kCpuWindow) {
-    peak_cpu_cores_ = std::max(
-        peak_cpu_cores_,
-        absl::FDivDuration(usage.cpu - window_start.cpu, usage.time - window_start.time));
+  if (recent_.front().time > window_start) {
+    return;  // The task hasn't run for a whole window yet.
   }
-  peak_memory_bytes_ = std::max(peak_memory_bytes_, usage.memory_bytes);
+  const ProcessUsage &before = recent_[0];
+  const ProcessUsage &after = recent_[1];
+  if (after.time - before.time > kMaxCpuWindowGap) {
+    cpu_window_too_coarse_ = true;
+    return;
+  }
+  const absl::Duration cpu_at_window_start =
+      before.cpu +
+      (after.cpu - before.cpu) *
+          absl::FDivDuration(window_start - before.time, after.time - before.time);
+  peak_cpu_cores_ = std::max(
+      peak_cpu_cores_, absl::FDivDuration(usage.cpu - cpu_at_window_start, kCpuWindow));
 }
 
 }  // namespace core

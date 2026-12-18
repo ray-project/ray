@@ -27,9 +27,13 @@ TASK_RESOURCE_USAGE_METRICS: List[str] = [
     "task_memory_growth_bytes",
     "task_memory_peak_bytes",
 ]
-# How many task names the metrics agent keeps for each of these metrics. Every process
-# that submits tasks can report names of its own, so a node could collect any number.
+# How many label sets the metrics agent keeps for these metrics, including the one for
+# overflow. Every process that submits tasks can report names of its own, so a node could
+# collect any number.
 MAX_TASK_RESOURCE_USAGE_SERIES = 500
+# The task name of the series that names beyond the limit are recorded under. Owners use
+# the same name, see kOtherName in src/ray/core_worker/task_resource_usage_metrics.h.
+TASK_RESOURCE_USAGE_OVERFLOW_NAME = "(other)"
 
 _CARDINALITY_LEVEL = None
 _HIGH_CARDINALITY_LABELS: Dict[str, List[str]] = {}
@@ -123,9 +127,10 @@ class MetricCardinality(str, Enum):
 
     @staticmethod
     def get_max_histogram_series(metric_name: str) -> Optional[int]:
-        """Get the number of series to keep for a histogram. None means no limit."""
-        # At the legacy level, every worker has its own series, so a limit could drop
-        # series that are in use.
+        """Get the number of label sets of a histogram that the metrics agent keeps,
+        including the one for overflow. None means no limit."""
+        # At the legacy level, every worker has its own series, so a limit would group
+        # the workers of the same task name.
         if (
             metric_name in TASK_RESOURCE_USAGE_METRICS
             and MetricCardinality.get_cardinality_level() != MetricCardinality.LEGACY

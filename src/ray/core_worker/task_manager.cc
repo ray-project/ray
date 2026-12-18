@@ -1524,9 +1524,11 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
   }
 
   // A failed or canceled attempt may have stopped early, so its usage says little about
-  // what the task needs. Cancellation isn't reported as an application error.
-  if (reply.has_resource_usage() && !is_application_error && !is_canceled) {
-    task_resource_usage_metrics_.Add(spec.GetName(), reply.resource_usage());
+  // what the task needs. Cancellation isn't reported as an application error. Count a
+  // task once, not again when lineage reconstruction runs it to recover its results.
+  if (task_resource_usage_metrics_ != nullptr && reply.has_resource_usage() &&
+      first_execution && !is_application_error && !is_canceled) {
+    task_resource_usage_metrics_->Add(spec.GetName(), reply.resource_usage());
   }
 
   RemoveFinishedTaskReferences(spec, release_lineage, worker_addr, reply.borrowed_refs());
@@ -2321,7 +2323,9 @@ void TaskManager::FillTaskInfo(rpc::GetCoreWorkerStatsReply *reply,
 
 void TaskManager::RecordMetrics() {
   // Before taking mu_, so that recording a batch doesn't hold up completing tasks.
-  task_resource_usage_metrics_.Flush();
+  if (task_resource_usage_metrics_ != nullptr) {
+    task_resource_usage_metrics_->Flush();
+  }
   absl::MutexLock lock(&mu_);
   total_lineage_bytes_gauge_.Record(total_lineage_footprint_bytes_);
   // Re-assert every live owner-side task state each tick, not just transitions:

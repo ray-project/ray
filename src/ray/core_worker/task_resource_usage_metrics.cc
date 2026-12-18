@@ -89,6 +89,10 @@ std::unique_ptr<TaskResourceUsageMetrics> CreateTaskResourceUsageMetrics() {
   for (int i = 0; i <= 26; i++) {
     memory_bounds.push_back(std::round(64.0 * 1024 * 1024 * std::pow(2, i / 2.0)));
   }
+  // Many tasks don't grow the worker's memory at all. Without a bucket for that,
+  // percentiles would put them anywhere up to 64 MiB.
+  std::vector<double> growth_bounds = {0};
+  growth_bounds.insert(growth_bounds.end(), memory_bounds.begin(), memory_bounds.end());
   return std::make_unique<TaskResourceUsageMetrics>(
       std::make_unique<stats::Histogram>(
           /*name=*/"task_cpu_cores_avg",
@@ -109,7 +113,7 @@ std::unique_ptr<TaskResourceUsageMetrics> CreateTaskResourceUsageMetrics() {
           "How far the worker's memory, excluding the object store, rose above its level "
           "at the start of a task.",
           /*unit=*/"bytes",
-          memory_bounds,
+          growth_bounds,
           tag_keys),
       std::make_unique<stats::Histogram>(
           /*name=*/"task_memory_peak_bytes",

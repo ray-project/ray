@@ -155,7 +155,7 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
   - Histogram of the average number of CPU cores that each successful normal task used, including child processes. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
 * - `ray_task_cpu_cores_peak`
   - `Name`
-  - Histogram of the number of CPU cores that each successful normal task used in its busiest second. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+  - Histogram of the average number of CPU cores over each successful normal task's busiest second, estimated from samples every 100 ms. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
 * - `ray_task_memory_growth_bytes`
   - `Name`
   - Histogram of how far the worker's memory, excluding the object store, rose above its level at the start of each successful normal task. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.

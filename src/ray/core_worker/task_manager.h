@@ -321,7 +321,7 @@ class TaskManager : public TaskManagerInterface {
       ray::observability::MetricInterface &task_by_state_counter,
       ray::observability::MetricInterface &total_lineage_bytes_gauge,
       ray::observability::MetricInterface &task_retry_submissions_counter,
-      TaskResourceUsageMetrics &task_resource_usage_metrics,
+      TaskResourceUsageMetrics *task_resource_usage_metrics,
       FreeActorObjectCallback free_actor_object_callback,
       SetDirectTransportMetadata set_direct_transport_metadata,
       FreeObjectOnNodesCallback free_stale_unconsumed_generator_objects_async,
@@ -1234,8 +1234,8 @@ class TaskManager : public TaskManagerInterface {
   /// Counts task resubmissions, tagged by Reason and Name.
   observability::MetricInterface &task_retry_submissions_counter_;
 
-  /// Records the resources that successful tasks used.
-  TaskResourceUsageMetrics &task_resource_usage_metrics_;
+  /// Records the resources that successful tasks used. Null if that's disabled.
+  TaskResourceUsageMetrics *const task_resource_usage_metrics_;
 
   /// Callback to free GPU object from the in-actor RDT store.
   FreeActorObjectCallback free_actor_object_callback_;

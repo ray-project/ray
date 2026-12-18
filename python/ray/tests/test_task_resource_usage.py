@@ -32,32 +32,45 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def ray_with_usage():
-    yield ray.init(
-        num_cpus=4,
-        _system_config={
-            "enable_task_resource_usage": True,
-            "metrics_report_interval_ms": 1000,
-        },
-    )
+@pytest.fixture(scope="module", autouse=True)
+def _shutdown_ray():
+    yield
     ray.shutdown()
 
 
-def _samples(suffix: str) -> Dict[str, Dict[str, float]]:
-    """Return the value of each task resource usage metric by task name."""
+@pytest.fixture
+def ray_with_usage():
+    """A cluster that measures tasks, shared by the tests in this module.
+
+    test_off_by_default shuts it down, so start it again if needed.
+    """
+    if not ray.is_initialized():
+        ray.init(
+            num_cpus=4,
+            _system_config={
+                "enable_task_resource_usage": True,
+                "metrics_report_interval_ms": 1000,
+            },
+        )
+
+
+def _samples(*suffixes: str) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """Return the value of each task resource usage metric by suffix and task name,
+    all from one scrape."""
     node = ray.nodes()[0]
     address = build_address(node["NodeManagerAddress"], node["MetricsExportPort"])
     samples = fetch_prometheus_metrics([address])
     result = {}
-    for metric in TASK_RESOURCE_USAGE_METRICS:
-        result[metric] = {}
-        for sample in samples.get(f"ray_{metric}_{suffix}", []):
-            # The agent merges the series of all workers.
-            assert "WorkerId" not in sample.labels
-            name = sample.labels["Name"]
-            assert name not in result[metric]
-            result[metric][name] = sample.value
+    for suffix in suffixes:
+        result[suffix] = {}
+        for metric in TASK_RESOURCE_USAGE_METRICS:
+            result[suffix][metric] = {}
+            for sample in samples.get(f"ray_{metric}_{suffix}", []):
+                # The agent merges the series of all workers.
+                assert "WorkerId" not in sample.labels
+                name = sample.labels["Name"]
+                assert name not in result[suffix][metric]
+                result[suffix][metric][name] = sample.value
     return result
 
 
@@ -71,7 +84,7 @@ def _wait_until_exported():
     name = f"marker_{time.time_ns()}"
     ray.get(_marker.options(name=name).remote())
     wait_for_condition(
-        lambda: name in _samples("count")["task_cpu_cores_avg"], timeout=30
+        lambda: name in _samples("count")["count"]["task_cpu_cores_avg"], timeout=30
     )
 
 
@@ -81,7 +94,8 @@ def _usage(name: str) -> Dict[str, Optional[float]]:
     The value is None if nothing was reported.
     """
     _wait_until_exported()
-    sums, counts = _samples("sum"), _samples("count")
+    samples = _samples("sum", "count")
+    sums, counts = samples["sum"], samples["count"]
     return {
         metric: sums[metric][name] / counts[metric][name]
         if name in counts[metric]
@@ -237,11 +251,11 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
     ray.get(Actor.options(name="actor").remote().method.remote())
 
     _wait_until_exported()
-    names = set(_samples("count")["task_cpu_cores_avg"])
+    names = set(_samples("count")["count"]["task_cpu_cores_avg"])
     assert not {name for name in names if "Actor" in name}
     assert not names & {"fails", "canceled", "method"}
     # The first task in each worker can take longer, because it loads the function.
-    assert _samples("count")["task_cpu_cores_avg"].get("short", 0) < 10
+    assert _samples("count")["count"]["task_cpu_cores_avg"].get("short", 0) < 10
 
 
 def test_generator_and_single_use_worker(ray_with_usage):
@@ -258,7 +272,7 @@ def test_generator_and_single_use_worker(ray_with_usage):
     assert [ray.get(ref) for ref in generator.remote()] == [0, 1, 2]
     ray.get([single_use.remote() for _ in range(3)])
     assert None not in _usage("generator").values()
-    assert _samples("count")["task_cpu_cores_avg"]["single_use"] == 3
+    assert _samples("count")["count"]["task_cpu_cores_avg"]["single_use"] == 3
 
 
 def test_keeps_usage_of_a_driver_that_exits_right_away(ray_with_usage):
@@ -266,7 +280,7 @@ def test_keeps_usage_of_a_driver_that_exits_right_away(ray_with_usage):
         f"""
 import time
 import ray
-ray.init(address="{ray_with_usage.address_info["gcs_address"]}")
+ray.init(address="{ray.get_runtime_context().gcs_address}")
 
 @ray.remote
 def in_short_job():
@@ -276,7 +290,8 @@ ray.get([in_short_job.remote() for _ in range(8)])
 """
     )
     wait_for_condition(
-        lambda: _samples("count")["task_cpu_cores_avg"].get("in_short_job") == 8,
+        lambda: _samples("count")["count"]["task_cpu_cores_avg"].get("in_short_job")
+        == 8,
         timeout=30,
     )
 
@@ -297,7 +312,6 @@ def test_cardinality_levels(monkeypatch):
 
 
 def test_off_by_default():
-    # Runs after the tests that use the shared cluster.
     ray.shutdown()
     ray.init(num_cpus=1, _system_config={"metrics_report_interval_ms": 1000})
     try:
