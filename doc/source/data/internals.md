@@ -84,6 +84,7 @@ ray.data.context.MAX_SAFE_BLOCK_SIZE_FACTOR = 1.5
 Ray Data can't split rows, so if your dataset contains large rows, such as large images, Ray Data can't bound the block size.
 
 (shuffle-algorithms)=
+(shuffle-v2)=
 
 ### What shuffle algorithms does Ray Data provide?
 
@@ -95,19 +96,9 @@ Ray Data ships one CPU shuffle backend, {ref}`shuffle v2 <shuffle-v2>`, which mo
 `ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64, leaving `ShuffleStrategy.SHUFFLE_V2` as the only CPU shuffle strategy.
 :::
 
-(shuffle-v2)=
-
-#### How does shuffle v2 work?
-
-:::{note}
-Shuffle v2, `ShuffleStrategy.SHUFFLE_V2`, is the default strategy. As of Ray 2.62 it runs every shuffle-based operation in Ray Data: aggregations, group-bys, key-based repartitioning, joins, sorts, and random shuffles.
-:::
-
-Shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default.
-
 (disk-based-shuffle)=
 
-##### Disk-based shuffle
+#### Disk-based shuffle
 
 Shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default.
 
@@ -126,14 +117,13 @@ A disk-based shuffle runs in three stages.
 
 Because a reducer fetches one file per node, the number of fetch locations and the amount of metadata the driver tracks grow with nodes times partitions, not map tasks times partitions. Ray Data writes the shuffle files under the node's temporary directory and deletes them when the shuffle completes.
 
-
 :::{warning}
 The object-store transport, selected with `DataContext.use_disk_based_hash_shuffle=False` or `RAY_DATA_ENABLE_DISK_SHUFFLE=0`, is deprecated and will be removed in Ray 2.64. On that path, `random_shuffle()` falls back to the deprecated {ref}`range-partitioning shuffle <range-partitioning-shuffle>` and `sort()` runs a separate sampling stage before its map tasks.
 :::
 
 (sort-and-random-shuffle-on-disk)=
 
-##### Sort and random shuffle on disk
+#### Sort and random shuffle on disk
 
 Sort and random shuffle use the same disk transport with their own map and reduce functions.
 
@@ -147,7 +137,7 @@ For {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, there are 
 
 (adaptive-partial-aggregation)=
 
-##### Adaptive partial aggregation
+#### Adaptive partial aggregation
 
 Before shuffling, the map tasks of a group-by combine rows that share a key into partial results, such as one sum per key, so reducers receive less data. When most rows have distinct keys, though, that step adds hashing work without shrinking anything. To avoid paying for it, each map task samples rows spread across its input and estimates the number of distinct keys. If the estimated distinct keys divided by the input rows exceeds a threshold, the task skips partial aggregation and ships the raw rows, keeping only the columns the aggregation needs, and the reducers combine raw rows and partial results in a single group-by.
 
@@ -159,18 +149,7 @@ There are three knobs to configure this behavior:
 
 (shuffle-optimizer-rules)=
 
-##### Optimizer rules that shrink shuffles
-
-Ray Data applies four logical optimizer rules by default that cut the bytes a shuffle moves:
-
-- **Projection pushdown through joins.** The optimizer tracks which columns downstream operators need and pushes that requirement through joins, aggregations, and sorts toward the reads, so you don't need to call `select_columns` on each input yourself.
-- **Join predicate pushdown.** A filter after a join that only references one side moves below the join on that side. A filter that references both sides stays after the join to preserve the exact result, but the optimizer derives the weaker predicate each side can check on its own and pushes that down.
-- **Top-N rewrite.** For `sort(...).limit(n)`, Ray Data keeps the top `n` rows from each block before the shuffle and merges those candidates instead of sorting every row. The rewrite applies only when `n` is at most `DataContext.top_n_rewrite_max_limit`, 10,000 by default, and you can turn it off with `DataContext.enable_top_n_rewrite`.
-- **Aggregation shuffle elimination.** When a group-by uses the same keys as the join before it, the join has already placed every row with a given key in the same partition, so Ray Data aggregates within the join partitions and skips the second shuffle. You can turn this off with `DataContext.enable_aggregate_shuffle_elimination`.
-
-(tuning-shuffle-v2)=
-
-##### Tune shuffle v2
+#### Tune shuffle v2
 
 Disk-based shuffle, the default, reads two settings. `DataContext.shuffle_compression`, or the `RAY_DATA_SHUFFLE_COMPRESSION` environment variable, picks the codec for the intermediate records: `lz4` by default, `zstd` for smaller files at a higher CPU cost, or `none` to turn compression off. `DataContext.use_disk_based_hash_shuffle`, or `RAY_DATA_ENABLE_DISK_SHUFFLE`, defaults to `True`. Set it to `False` to select the deprecated object-store transport.
 
