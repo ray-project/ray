@@ -39,6 +39,8 @@ from ray.serve._private.constants import (
 from ray.serve._private.deployment_info import DeploymentInfo
 from ray.serve._private.gang_scheduling_autoscaling_policy import (
     GangSchedulingAutoscalingPolicy,
+    normalize_context_for_gang_scaling,
+    round_up_to_gang_size,
 )
 from ray.serve._private.metrics_utils import (
     aggregate_timeseries,
@@ -321,6 +323,7 @@ class DeploymentAutoscalingState:
         # user defined policy returns a dictionary of state that is persisted between autoscaling decisions
         # content of the dictionary is determined by the user defined policy
         self._policy_state: Optional[Dict[str, Any]] = None
+        self._gang_size: Optional[int] = None
         self._running_replicas: List[ReplicaID] = []
         self._cached_running_replica_strs: Set[str] = set()
         self._target_capacity: Optional[float] = None
@@ -395,6 +398,7 @@ class DeploymentAutoscalingState:
         gang_size = getattr(
             info.deployment_config.gang_scheduling_config, "gang_size", None
         )
+        self._gang_size = gang_size
         if gang_size is not None and gang_size > 1:
             self._policy = GangSchedulingAutoscalingPolicy(self._policy, gang_size)
         self._target_capacity = info.target_capacity
@@ -411,6 +415,11 @@ class DeploymentAutoscalingState:
             ServeUsageTag.CUSTOM_AUTOSCALING_POLICY_USED.record("1")
 
         return self.apply_bounds(target_num_replicas)
+
+    @property
+    def gang_size(self) -> Optional[int]:
+        """Configured gang size for this deployment, if gang scheduling is enabled."""
+        return self._gang_size
 
     def on_replica_stopped(self, replica_id: ReplicaID):
         if replica_id in self._replica_metrics:
@@ -1177,11 +1186,14 @@ class ApplicationAutoscalingState:
         if self.has_policy():
             # Using app-level policy
             autoscaling_contexts = {
-                deployment_id: state.get_autoscaling_context(
-                    deployment_to_target_num_replicas[deployment_id],
-                    self._policy_state.get(deployment_id, {})
-                    if self._policy_state
-                    else {},
+                deployment_id: normalize_context_for_gang_scaling(
+                    state.get_autoscaling_context(
+                        deployment_to_target_num_replicas[deployment_id],
+                        self._policy_state.get(deployment_id, {})
+                        if self._policy_state
+                        else {},
+                    ),
+                    state.gang_size,
                 )
                 for deployment_id, state in self._deployment_autoscaling_states.items()
                 if deployment_id in deployment_to_target_num_replicas
@@ -1218,18 +1230,19 @@ class ApplicationAutoscalingState:
                 deployment_autoscaling_state = self._deployment_autoscaling_states[
                     deployment_id
                 ]
+                num_replicas = round_up_to_gang_size(
+                    num_replicas, deployment_autoscaling_state.gang_size
+                )
                 deployment_autoscaling_state.record_autoscaling_metrics(
-                    num_replicas,  # type: ignore[arg-type]
+                    num_replicas,
                     autoscaling_contexts[deployment_id].total_num_requests,
                     policy_execution_time_ms,
                     "application",
                 )
                 results[deployment_id] = (
-                    self._deployment_autoscaling_states[deployment_id].apply_bounds(
-                        math.ceil(num_replicas)
-                    )
+                    deployment_autoscaling_state.apply_bounds(num_replicas)
                     if not _skip_bound_check
-                    else math.ceil(num_replicas)
+                    else num_replicas
                 )
             return results
         else:
