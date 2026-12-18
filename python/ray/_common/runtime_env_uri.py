@@ -3,7 +3,7 @@ import hashlib
 import pathlib
 import re
 import urllib.parse
-from typing import Tuple
+from typing import Optional, Tuple
 from urllib.parse import urlparse
 
 from ray._common.runtime_env_package import (
@@ -69,6 +69,48 @@ def _is_path(path_or_uri: str) -> bool:
         raise TypeError(f"Unsupported path type: {type(parsed_path).__name__}")
 
 
+class InvalidURIHashError(ValueError):
+    """The URI has a malformed or unsupported SHA-256 fragment."""
+
+
+def split_uri_sha256(pkg_uri: str) -> Tuple[str, Optional[str]]:
+    """Separate an optional SHA-256 pin from a remote archive URI.
+
+    The reserved fragment is ``#sha256=<64 hexadecimal characters>``. Other
+    fragments retain their existing meaning. Keep the original URI, including
+    the pin, as the cache key. Use the returned URI for downloading.
+
+    Args:
+        pkg_uri: Package URI with an optional SHA-256 fragment.
+
+    Returns:
+        The download URI and the expected lowercase digest, or ``None`` when
+        the URI doesn't include a SHA-256 fragment.
+
+    Raises:
+        InvalidURIHashError: If the digest is malformed or the package doesn't support
+            SHA-256 fragments.
+    """
+    uri = urlparse(pkg_uri)
+    if not uri.fragment.startswith("sha256="):
+        return pkg_uri, None
+
+    expected = uri.fragment[len("sha256=") :]
+    if re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
+        raise InvalidURIHashError(
+            "URI SHA-256 must contain exactly 64 hexadecimal characters"
+        )
+    if uri.scheme not in _REMOTE_PROTOCOLS:
+        raise InvalidURIHashError(
+            "URI SHA-256 is only supported for remote archive packages"
+        )
+    if uri.path.endswith(WHEEL_EXTENSION):
+        raise InvalidURIHashError("URI SHA-256 is not supported for wheel packages")
+
+    # Preserve signed query parameters and URL escaping byte for byte.
+    return pkg_uri.split("#", 1)[0], expected.lower()
+
+
 def parse_uri(pkg_uri: str) -> Tuple[Protocol, str]:
     """Parse package uri into protocol and package name based on its format.
     Note that the output of this function is not for handling actual IO, it's
@@ -90,7 +132,8 @@ def parse_uri(pkg_uri: str) -> Tuple[Protocol, str]:
     if _is_path(pkg_uri):
         raise ValueError(f"Expected URI but received path {pkg_uri}")
 
-    uri = urlparse(pkg_uri)
+    source_uri, expected_sha256 = split_uri_sha256(pkg_uri)
+    uri = urlparse(source_uri)
     try:
         protocol = Protocol(uri.scheme)
     except ValueError as e:
@@ -146,7 +189,8 @@ def parse_uri(pkg_uri: str) -> Tuple[Protocol, str]:
             suffix = get_package_extension(raw, COMPOUND_ARCHIVE_EXTENSIONS)
             if suffix is None:
                 suffix = pathlib.Path(raw).suffix
-            digest = hashlib.sha1(pkg_uri.encode("utf-8")).hexdigest()
+            hash_uri = hashlib.sha256 if expected_sha256 else hashlib.sha1
+            digest = hash_uri(pkg_uri.encode("utf-8")).hexdigest()
             package_name = f"{protocol.value}_{digest}{suffix}"
     else:
         package_name = uri.netloc
