@@ -58,6 +58,7 @@ steps:
         --architecture x86_64
         --platform {{array.platform}}
         --image ray:3.11 --image ray:3.12 --image ray:3.13 --image ray:3.14
+        --image ray:3.15
         --image ray-extra:3.11 --image ray-extra:3.12
         --image ray-extra:3.13 --image ray-extra:3.14
     array:
@@ -121,6 +122,7 @@ steps:
         --architecture aarch64
         --platform {{array.platform}}
         --image ray:3.11 --image ray:3.12 --image ray:3.13 --image ray:3.14
+        --image ray:3.15
         --image ray-extra:3.11 --image ray-extra:3.12
         --image ray-extra:3.13 --image ray-extra:3.14
     array:
@@ -140,50 +142,6 @@ steps:
       - trivy_db
       - ray_images_push_aarch64(*)
       - ray_extra_images_push_aarch64(*)
-      - forge
-
-  # Python 3.15 only has cpu images for now (no CUDA or TPU), so it can't
-  # share the platform arrays above.
-  - label: ":shield: trivy: scan ray py3.15 cpu (x86_64)"
-    key: images_scan_py315
-    if: build.env("RAYCI_IMAGE_SCAN") == "1"
-    instance_type: medium
-    soft_fail: true
-    timeout_in_minutes: 60
-    allow_dependency_failure: true
-    tags:
-      - docker
-      - oss
-      - skip-on-premerge
-    commands:
-      - bazel run //ci/ray_ci/automation/trivy:scan_images --
-        --architecture x86_64
-        --platform cpu
-        --image ray:3.15
-    depends_on:
-      - trivy_db
-      - ray_images_py315_push(*)
-      - forge
-
-  - label: ":shield: trivy: scan ray py3.15 cpu (aarch64)"
-    key: images_scan_py315_aarch64
-    if: build.env("RAYCI_IMAGE_SCAN") == "1"
-    instance_type: medium
-    soft_fail: true
-    timeout_in_minutes: 60
-    allow_dependency_failure: true
-    tags:
-      - docker
-      - oss
-      - skip-on-premerge
-    commands:
-      - bazel run //ci/ray_ci/automation/trivy:scan_images --
-        --architecture aarch64
-        --platform cpu
-        --image ray:3.15
-    depends_on:
-      - trivy_db
-      - ray_images_py315_push_aarch64(*)
       - forge
 
   # One step per architecture, so each waits only on its own publish steps.
@@ -255,8 +213,6 @@ steps:
       - images_scan(*)
       - images_scan_tpu(*)
       - images_scan_aarch64(*)
-      - images_scan_py315
-      - images_scan_py315_aarch64
       - images_scan_llm
       - images_scan_llm_aarch64
       - forge
