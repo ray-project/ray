@@ -648,6 +648,188 @@ def test_external_consumer_task_is_released_without_an_owning_operator(
     assert producer._reconstruction_outputs == {}
 
 
+def _three_seeds_into_one_child(
+    producer: MapOperator,
+    consumer: MapOperator,
+    tracker: LineageTracker,
+    num_leaves: int = 0,
+):
+    """Record a first run in which three seed tasks each feed one block to one
+    child task, in seed order, and the child fans ``num_leaves`` blocks out to
+    downstream leaf tasks.
+
+    Args:
+        producer: The seed operator.
+        consumer: The operator that owns the child task.
+        tracker: The lineage tracker to record the first run in.
+        num_leaves: How many leaf tasks the child feeds, one block each.
+
+    Returns:
+        The seed task IDs and the child task ID.
+    """
+    seed_task_ids = [producer._lineage_task_id_for(index) for index in range(3)]
+    child_task_id = consumer._lineage_task_id_for(0)
+    seed_block_ids = []
+    for seed_task_id in seed_task_ids:
+        block_id = f"{seed_task_id}/0"
+        tracker.register_task_submission(seed_task_id, [])
+        tracker.register_block_output(seed_task_id, block_id, 0)
+        tracker.register_block_queued(seed_task_id, 0)
+        tracker.register_task_complete(seed_task_id, num_outputs=1)
+        seed_block_ids.append(block_id)
+    tracker.register_task_submission(
+        child_task_id, tracker.resolve_dependencies(seed_block_ids)
+    )
+    for output_index in range(num_leaves):
+        child_block_id = f"{child_task_id}/{output_index}"
+        tracker.register_block_output(child_task_id, child_block_id, output_index)
+        tracker.register_block_queued(child_task_id, output_index)
+        tracker.register_task_submission(
+            f"leaf:{output_index}", tracker.resolve_dependencies([child_block_id])
+        )
+    return seed_task_ids, child_task_id
+
+
+def test_child_of_three_parents_is_released_once_when_its_last_input_arrives(
+    ray_start_regular_shared,  # noqa: F405
+):
+    """A child of three seed tasks is lost, and the seeds re-run concurrently.
+
+    The re-runs stream the child's inputs out of order, and the first finishes
+    before the last input arrives. Nothing is queued until the last input is
+    withheld. Then the child is released once, with its inputs in the order of
+    its first attempt, and the last seed's completion does not release it again.
+    """
+    from ray.data._internal.execution.interfaces.physical_operator import (
+        TaskExecDriverStats,
+    )
+
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids, child_task_id = _three_seeds_into_one_child(
+        producer, consumer, tracker
+    )
+    lost_seed_task_ids, plan = tracker.register_task_failed(child_task_id)
+    assert lost_seed_task_ids == seed_task_ids
+
+    tasks = []
+    for seed_task_id in seed_task_ids:
+        submitted = set(producer._data_tasks)
+        producer._submit_data_task(
+            MagicMock(),
+            producer.stamp_seed_reconstruction_task(seed_task_id, {plan}, seed_input),
+        )
+        (task_index,) = set(producer._data_tasks) - submitted
+        tasks.append(producer._data_tasks[task_index])
+    a, b, c = _produced_bundles([[1], [2], [3]])
+    done = TaskExecDriverStats(task_output_backpressure_s=0.0)
+
+    # The first and last seeds stream their inputs, and the first completes. The
+    # completion fallback finds the child's input incomplete and releases nothing.
+    tasks[0]._output_ready_callback(a)
+    tasks[2]._output_ready_callback(c)
+    tasks[0]._task_done_callback(None, None, done, False)
+    assert not producer.has_next()
+
+    # The middle seed's input completes the set before its stream ends.
+    tasks[1]._output_ready_callback(b)
+    (released,) = _drain(producer)
+    assert released.block_refs == a.block_refs + b.block_refs + c.block_refs
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+    assert consumer._queued_input_block_ids == {
+        child_task_id: frozenset(
+            ref.hex()  # pyrefly: ignore[missing-attribute]
+            for ref in released.block_refs
+        )
+    }
+
+    # The remaining completions release nothing more.
+    tasks[1]._task_done_callback(None, None, done, False)
+    tasks[2]._task_done_callback(None, None, done, False)
+    assert not producer.has_next()
+
+
+def test_release_child_batches_ready_plans_and_leaves_incomplete_plans_withheld(
+    ray_start_regular_shared, monkeypatch  # noqa: F405
+):
+    """Three plans each need a child of three seeds. Two hold the child's whole
+    input and one is still missing an input.
+
+    One release serves both complete plans: one bundle in the first attempt's
+    input order, stamped with both plans. The second complete plan's own copies
+    are dropped. The incomplete plan keeps its blocks withheld and its slots owed,
+    and a later release completes it.
+    """
+    from ray.data._internal.execution.lineage_tracker import ParentBlockOutput
+
+    producer, consumer, _, tracker = _seed_and_consumer_ops()
+    dropped = []
+    monkeypatch.setattr(producer, "_on_withheld_outputs_dropped", dropped.extend)
+    seed_task_ids, child_task_id = _three_seeds_into_one_child(
+        producer, consumer, tracker, num_leaves=3
+    )
+    plan_a, plan_b, plan_c = (
+        tracker.register_task_failed(f"leaf:{output_index}")[1]
+        for output_index in range(3)
+    )
+    slots = [ParentBlockOutput(seed_task_id, 0) for seed_task_id in seed_task_ids]
+    assert tracker.get_pending_children(seed_task_ids[0], plan_a) == {
+        child_task_id: slots
+    }
+
+    copies = {
+        plan_id: _produced_bundles([[1], [2], [3]])
+        for plan_id in (plan_a, plan_b, plan_c)
+    }
+    for plan_id, bundles in copies.items():
+        for slot, bundle in zip(slots, bundles):
+            if plan_id == plan_c and slot == slots[1]:
+                continue
+            assert producer._store_withheld_output(plan_id, slot, bundle) is None
+
+    assert producer._release_child_if_ready(
+        child_task_id, slots, [plan_a, plan_b, plan_c], task_index=0
+    )
+    (released,) = _drain(producer)
+    assert released.block_refs == [
+        ref for bundle in copies[plan_a] for ref in bundle.block_refs
+    ]
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan_a, plan_b})
+    )
+    assert dropped == [ref for bundle in copies[plan_b] for ref in bundle.block_refs]
+    assert producer._reconstruction_outputs == {
+        plan_c: {slots[0]: copies[plan_c][0], slots[2]: copies[plan_c][2]}
+    }
+    assert tracker.get_pending_children(seed_task_ids[0], plan_c) == {
+        child_task_id: slots
+    }
+
+    # The incomplete plan is not released until its missing input is withheld.
+    assert not producer._release_child_if_ready(
+        child_task_id, slots, [plan_c], task_index=0
+    )
+    assert not producer.has_next()
+
+    # A re-produced copy of a held slot replaces the earlier copy.
+    (replacement,) = _produced_bundles([[1]])
+    assert (
+        producer._store_withheld_output(plan_c, slots[0], replacement)
+        is copies[plan_c][0]
+    )
+    producer._store_withheld_output(plan_c, slots[1], copies[plan_c][1])
+
+    # The child is still queued from the first release, so the last plan joins it.
+    assert producer._release_child_if_ready(
+        child_task_id, slots, [plan_c], task_index=0
+    )
+    assert not producer.has_next()
+    assert consumer._batched_plans == {child_task_id: {plan_c}}
+    assert producer._reconstruction_outputs == {}
+
+
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     ray_start_regular_shared,  # noqa: F405
 ):

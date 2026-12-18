@@ -46,7 +46,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # task has produced the required blocks, and the child reconstruction task(s) can be scheduled with
         # the complete set(s) of input blocks. For each reconstruction plan ID, whichever parent task produces its last
         # withheld output last hands over the input set for that plan as one bundle carrying the child reconstruction task's `ReconstructionStamp`.
-        # See `_release_reconstruction_blocks_to_child` for more details.
+        # See `_release_child_if_ready` for more details.
         self._reconstruction_outputs: Dict[
             ReconstructionPlanId, Dict[ParentBlockOutput, RefBundle]
         ] = {}
@@ -319,31 +319,43 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             f"No downstream operator of {self.name} owns child reconstruction task {child_task_id}."
         )
 
+    def _store_withheld_output(
+        self,
+        reconstruction_plan_id: ReconstructionPlanId,
+        slot: ParentBlockOutput,
+        output: RefBundle,
+    ) -> Optional[RefBundle]:
+        """Withhold ``output`` in ``slot`` for ``reconstruction_plan_id`` until the
+        child reconstruction task that needs it can be released.
+
+        Args:
+            reconstruction_plan_id: The plan the output is withheld for.
+            slot: The parent task output the bundle re-produces.
+            output: The one-block bundle to withhold.
+
+        Returns:
+            The bundle this replaced in the same slot, or ``None``. A re-run that
+            re-produces a slot replaces the earlier copy, which no consumer reads.
+        """
+        held = self._reconstruction_outputs.setdefault(reconstruction_plan_id, {})
+        displaced = held.get(slot)
+        held[slot] = output
+        return displaced
+
     def _release_reconstruction_blocks_to_child(
         self,
         lineage_task_id: str,
         reconstruction_plan_ids: FrozenSet[ReconstructionPlanId],
         task_index: int,
     ) -> None:
-        """Release the reconstruction blocks that are now ready to be consumed by a child reconstruction task,
-        for the reconstruction plans the parent task serves. Called when the parent produces its last withheld output,
-        and again from the parent's task completed callback as a fallback.
+        """Release the child reconstruction tasks of a parent task whose whole input
+        set is now withheld, for the reconstruction plans the parent task serves.
+        Called when the parent produces its last withheld output, and again from the
+        parent's task completed callback as a fallback.
 
-        We 'release' blocks when the required block inputs for a downstream child reconstruction task are now ready to be consumed.
-        We do this in the following steps for each pending child reconstruction task:
-        1. Find the plans whose withheld blocks hold the child reconstruction task's whole input set
-        2. Pop the child reconstruction task's blocks from the withheld outputs of each of those plans
-        3. Merge the blocks into a single RefBundle, stamped with the child reconstruction task and all of those plans
-        4. Add the bundle to the operator's output queue, so the child reconstruction task can be scheduled.
-
-        A child reconstruction task is scheduled, and consumes the bundle from the operator's output queue. On discovering that it is a
-        reconstruction task (from the stamp attribute on the bundle), the child reconstruction task knows the correct task ID to register
-        with and which reconstruction plans it serves.
-
-        For a downstream child reconstruction task, the parent task that produces its last withheld output last for a plan
-        holds the full input set of reconstruction blocks for that plan. Plans whose input sets complete at the same time
-        share one release, so the child reconstruction task runs once for all of them. A plan that is still missing blocks keeps them withheld,
-        and is released when its last parent produces its last withheld output.
+        This finds the pending child reconstruction tasks that depend on the parent
+        and groups the plans waiting on each child. ``_release_child_if_ready``
+        then releases each child whose input set is complete.
 
         Args:
             lineage_task_id: The lineage task ID of the parent task.
@@ -374,110 +386,149 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     reconstruction_plan_id
                 )
 
-        # Each child reconstruction task's blocks come back in its first attempt's input order, across all
+        for child_task_id in sorted(child_to_parent_block_dependencies):
+            self._release_child_if_ready(
+                child_task_id,
+                child_to_parent_block_dependencies[child_task_id],
+                child_to_plans[child_task_id],
+                task_index,
+            )
+
+    def _release_child_if_ready(
+        self,
+        child_task_id: LineageTaskId,
+        parent_block_dependencies: List[ParentBlockOutput],
+        reconstruction_plan_ids: Iterable[ReconstructionPlanId],
+        task_index: int,
+    ) -> bool:
+        """Release one child reconstruction task's input set for every plan in
+        ``reconstruction_plan_ids`` that withholds all of it.
+
+        We 'release' blocks when the required block inputs for a downstream child reconstruction task are now ready to be consumed.
+        We do this in the following steps:
+        1. Find the plans whose withheld blocks hold the child reconstruction task's whole input set
+        2. Pop the child reconstruction task's blocks from the withheld outputs of each of those plans
+        3. Join a queued reconstruction task of the child if there is one. Otherwise merge the blocks into
+           a single RefBundle, stamped with the child reconstruction task and all of those plans, and
+           add it to the operator's output queue, so the child reconstruction task can be scheduled.
+
+        A child reconstruction task is scheduled, and consumes the bundle from the operator's output queue. On discovering that it is a
+        reconstruction task (from the stamp attribute on the bundle), the child reconstruction task knows the correct task ID to register
+        with and which reconstruction plans it serves.
+
+        Plans whose input sets complete at the same time share one release, so the child reconstruction task runs once for all of them.
+        A plan that is still missing blocks keeps them withheld, and is released by a later call once its last block is withheld.
+
+        Args:
+            child_task_id: The lineage task ID of the child reconstruction task.
+            parent_block_dependencies: The child reconstruction task's input slots,
+                in its first attempt's input order, across all of its parents.
+            reconstruction_plan_ids: The plans waiting on the child reconstruction
+                task, in the order to check them.
+            task_index: The index of the parent task. A released bundle is added to
+                the output queue under this key, so it is ordered with that task's outputs.
+
+        Returns:
+            True if any plan was released, either by joining a queued reconstruction
+            task or by queueing a new one. False if no plan has the whole input set yet.
+        """
+        lineage_tracker = self._lineage_tracker
+        assert lineage_tracker is not None
+        # The child reconstruction task's blocks come back in its first attempt's input order, across all
         # of its parents. Re-running the child reconstruction task on that exact order keeps every output
         # index holding the rows it held originally, which output reuse relies on.
-        for child_task_id in sorted(child_to_parent_block_dependencies):
-            parent_block_dependencies = child_to_parent_block_dependencies[
-                child_task_id
+        ready_plan_ids = []
+        for reconstruction_plan_id in reconstruction_plan_ids:
+            held_blocks = self._reconstruction_outputs.get(reconstruction_plan_id, {})
+            missing = [
+                parent_block_dependency
+                for parent_block_dependency in parent_block_dependencies
+                if parent_block_dependency not in held_blocks
             ]
-            ready_plan_ids = []
-            for reconstruction_plan_id in child_to_plans[child_task_id]:
-                held_blocks = self._reconstruction_outputs.get(
-                    reconstruction_plan_id, {}
-                )
-                missing = [
-                    parent_block_dependency
-                    for parent_block_dependency in parent_block_dependencies
-                    if parent_block_dependency not in held_blocks
-                ]
-                if missing:
-                    # Some parent of this child reconstruction task has not re-produced its share for this plan yet. Wait.
-                    # Every parent serving the plan runs this at its last withheld output, so
-                    # whichever parent reaches it last holds the whole set. Submitting now would
-                    # run the child reconstruction task against part of its input and silently emit a subset of its rows.
-                    logger.debug(
-                        "[lineage-reconstruction] Child reconstruction task %s of plan %s is not ready: %d of "
-                        "its input blocks are still pending (missing %s, held %s).",
-                        child_task_id,
-                        reconstruction_plan_id,
-                        len(missing),
-                        missing,
-                        sorted(
-                            held_blocks,
-                            key=lambda parent_block_dependency: (
-                                parent_block_dependency.parent_lineage_task_id,
-                                parent_block_dependency.output_index,
-                            ),
+            if missing:
+                # Some parent of this child reconstruction task has not re-produced its share for this plan yet. Wait.
+                # Every parent serving the plan runs this at its last withheld output, so
+                # whichever parent reaches it last holds the whole set. Submitting now would
+                # run the child reconstruction task against part of its input and silently emit a subset of its rows.
+                logger.debug(
+                    "[lineage-reconstruction] Child reconstruction task %s of plan %s is not ready: %d of "
+                    "its input blocks are still pending (missing %s, held %s).",
+                    child_task_id,
+                    reconstruction_plan_id,
+                    len(missing),
+                    missing,
+                    sorted(
+                        held_blocks,
+                        key=lambda parent_block_dependency: (
+                            parent_block_dependency.parent_lineage_task_id,
+                            parent_block_dependency.output_index,
                         ),
-                    )
-                    continue
-                ready_plan_ids.append(reconstruction_plan_id)
-            if not ready_plan_ids:
-                continue
-
-            # Pop the child reconstruction task's blocks from every ready plan. Plans that shared a parent's
-            # reconstruction task hold the same blocks. Otherwise each plan holds its own copy of
-            # the same rows, so the first plan's blocks serve all of them.
-            blocks_per_plan = [
-                [
-                    self._reconstruction_outputs[plan_id].pop(parent_block_dependency)
-                    for parent_block_dependency in parent_block_dependencies
-                ]
-                for plan_id in ready_plan_ids
-            ]
-            # Register with the lineage tracker that all the blocks for this task are now
-            # queued for each of the plans
-            for reconstruction_plan_id in ready_plan_ids:
-                for parent_block_dependency in parent_block_dependencies:
-                    lineage_tracker.register_block_queued(
-                        parent_block_dependency.parent_lineage_task_id,
-                        parent_block_dependency.output_index,
-                        reconstruction_plan_id,
-                    )
-                if not self._reconstruction_outputs[reconstruction_plan_id]:
-                    del self._reconstruction_outputs[reconstruction_plan_id]
-            # If the child reconstruction task is already queued, batch these plans into
-            # it instead of queueing it again. The queued input holds the same
-            # rows, so these blocks are dropped -- except the ones that are the
-            # very refs in that queued input, which stay live. An external
-            # consumer task is never queued in an operator, so there is nothing
-            # to join or queue.
-            consumer = (
-                None
-                if self._has_external_consumer
-                else self._consumer_of(child_task_id)
-            )
-            if consumer is not None and consumer.join_queued_reconstruction_task(
-                child_task_id, ready_plan_ids
-            ):
-                self._drop_withheld_outputs(
-                    blocks_per_plan,
-                    queued=consumer._queued_input_block_ids.get(
-                        child_task_id, frozenset()
                     ),
                 )
                 continue
-            self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])
-            # Create a complete RefBundle containing all reconstruction blocks withheld for a child reconstruction task,
-            # stamp it with the child reconstruction task's lineage task ID and every plan it serves.
-            inputs = replace(
-                RefBundle.merge_ref_bundles(blocks_per_plan[0]),
-                reconstruction_stamp=ReconstructionStamp(
-                    lineage_task_id=child_task_id,
-                    reconstruction_plan_ids=frozenset(ready_plan_ids),
+            ready_plan_ids.append(reconstruction_plan_id)
+        if not ready_plan_ids:
+            return False
+
+        # Pop the child reconstruction task's blocks from every ready plan. Plans that shared a parent's
+        # reconstruction task hold the same blocks. Otherwise each plan holds its own copy of
+        # the same rows, so the first plan's blocks serve all of them.
+        blocks_per_plan = [
+            [
+                self._reconstruction_outputs[plan_id].pop(parent_block_dependency)
+                for parent_block_dependency in parent_block_dependencies
+            ]
+            for plan_id in ready_plan_ids
+        ]
+        # Register with the lineage tracker that all the blocks for this task are now
+        # queued for each of the plans
+        for reconstruction_plan_id in ready_plan_ids:
+            for parent_block_dependency in parent_block_dependencies:
+                lineage_tracker.register_block_queued(
+                    parent_block_dependency.parent_lineage_task_id,
+                    parent_block_dependency.output_index,
+                    reconstruction_plan_id,
+                )
+            if not self._reconstruction_outputs[reconstruction_plan_id]:
+                del self._reconstruction_outputs[reconstruction_plan_id]
+        # If the child reconstruction task is already queued, batch these plans into
+        # it instead of queueing it again. The queued input holds the same
+        # rows, so these blocks are dropped -- except the ones that are the
+        # very refs in that queued input, which stay live. An external
+        # consumer task is never queued in an operator, so there is nothing
+        # to join or queue.
+        consumer = (
+            None if self._has_external_consumer else self._consumer_of(child_task_id)
+        )
+        if consumer is not None and consumer.join_queued_reconstruction_task(
+            child_task_id, ready_plan_ids
+        ):
+            self._drop_withheld_outputs(
+                blocks_per_plan,
+                queued=consumer._queued_input_block_ids.get(child_task_id, frozenset()),
+            )
+            return True
+        self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])
+        # Create a complete RefBundle containing all reconstruction blocks withheld for a child reconstruction task,
+        # stamp it with the child reconstruction task's lineage task ID and every plan it serves.
+        inputs = replace(
+            RefBundle.merge_ref_bundles(blocks_per_plan[0]),
+            reconstruction_stamp=ReconstructionStamp(
+                lineage_task_id=child_task_id,
+                reconstruction_plan_ids=frozenset(ready_plan_ids),
+            ),
+        )
+        if consumer is not None:
+            consumer._queue_reconstruction_task(
+                child_task_id,
+                frozenset(
+                    ref.hex()  # pyrefly: ignore[missing-attribute]
+                    for ref in inputs.block_refs
                 ),
             )
-            if consumer is not None:
-                consumer._queue_reconstruction_task(
-                    child_task_id,
-                    frozenset(
-                        ref.hex()  # pyrefly: ignore[missing-attribute]
-                        for ref in inputs.block_refs
-                    ),
-                )
-            # Add to the output queue of the current task
-            self._enqueue_reconstruction_output(inputs, task_index)
+        # Add to the output queue of the current task
+        self._enqueue_reconstruction_output(inputs, task_index)
+        return True
 
     def _drop_withheld_outputs(
         self,
