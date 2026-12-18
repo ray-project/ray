@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "Ray Data performance benchmarks across image, document, audio, and video workloads, with methodology and comparisons to Daft."
+    description: "Ray Data performance benchmarks across image, document, audio, and video workloads with comparisons to Daft, and shuffle benchmarks for joins, aggregations, sort, random shuffle, and TPC-H."
 ---
 
 # Ray Data benchmarks
@@ -147,3 +147,83 @@ This experiment compares Ray Data with Daft on the video object detection worklo
     - 747.5 ± 13.4
     - 771.3 ± 25.6
 ```
+
+---
+
+(shuffle-benchmarks)=
+
+## Shuffle benchmarks
+
+These benchmarks compare Ray 2.62, which runs every shuffle through {ref}`disk-based shuffle <disk-based-shuffle>`, with Ray 2.58, which shuffled through the Ray object store, across joins, aggregations, sort, random shuffle, and the 22 queries of TPC-H. All TPC-H runs use scale factor 1000, or SF1000, which is about 1 TB of input data.
+
+Every workload ran on eight `m5d.4xlarge` workers, each with 16 vCPUs, 64 GiB of RAM, and two 300 GB local NVMe disks, plus an `m5d.2xlarge` head node, which adds up to 128 vCPUs and 512 GiB of RAM across the workers. Each workload ran twice and the table reports the faster time. For TPC-H, Spark 4.2.0 ran on a Databricks cluster with the same worker instance type and count, with adaptive query execution and broadcast joins turned off. Disk-based shuffle completed every run without spilling a single object. The TPC-H query scripts live under [release/nightly_tests/dataset/tpch](https://github.com/ray-project/ray/tree/master/release/nightly_tests/dataset/tpch).
+
+:::{note}
+These results are a point-in-time snapshot of Ray 2.62 and Ray 2.58.
+:::
+
+### Summary
+
+The following table lists the run time of each workload in seconds and the speedup of Ray 2.62 over Ray 2.58:
+
+```{list-table}
+:header-rows: 1
+:stub-columns: 1
+:name: shuffle-benchmark-summary
+-   - Workload
+    - Ray 2.58 (object store)
+    - Ray 2.62 (disk shuffle)
+    - Speedup
+-   - TPC-H SF1000, 22 queries total
+    - 3,190
+    - **1,204**
+    - 2.65x
+-   - TPC-H SF1000, 22 queries geometric mean
+    - 94.5
+    - **48.6**
+    - 1.94x
+-   - Joins on TPC-H SF1000, 4 join types
+    - 593 to 631
+    - **306.0 to 308.1**
+    - 2x
+-   - High-cardinality aggregation on TPC-H SF1000
+    - 158
+    - **90.6**
+    - 1.74x
+-   - Sort, 1 TB generated data
+    - 1,110.5
+    - **479.0**
+    - 2.32x
+-   - Random shuffle, 1 TB generated data
+    - 541.1
+    - **369.2**
+    - 1.47x
+```
+
+### TPC-H
+
+![Bar chart of total run time for all 22 TPC-H SF1000 queries on Ray 2.62, Ray 2.58, and Spark 4.2.0, where lower is better](/data/images/disk_shuffle/tpch_totals.png)
+
+Across all 22 queries, Ray 2.62 finished in 1,204 seconds against 3,190 on Ray 2.58, a 2.65x speedup. Twenty-one queries got faster and Q1 stayed flat, with the biggest gains on shuffle-heavy queries such as Q17, Q18, Q3, and Q9, topping out at 6.75x on Q17. Spark 4.2.0 took 2,115 seconds, which puts Ray 2.62 1.76x ahead overall and faster on 18 of the 22 queries.
+
+![Bar chart of per-query run time for the 22 TPC-H SF1000 queries on Ray 2.62, Ray 2.58, and Spark 4.2.0, where lower is better](/data/images/disk_shuffle/tpch_per_query.png)
+
+By geometric mean, Ray 2.62 averages 48.6 seconds per query, versus 94.5 on Ray 2.58 and 70.9 on Spark 4.2.0.
+
+### Sort and random shuffle
+
+![Line chart of sort and random shuffle run time on 100 GB to 1 TB of generated data on Ray 2.62 with disk-based shuffle and Ray 2.58 with the object store, where lower is better](/data/images/disk_shuffle/sort_random_shuffle.png)
+
+Ray 2.58 spilled at every input size, reaching 2.70 TB on the 1 TB sort and 1.81 TB on the 1 TB random shuffle, while disk-based shuffle spilled nothing. The sort speedup grew with input size, from 1.63x at 100 GB to 2.32x at 1 TB, and random shuffle held steady between 1.44x and 1.49x.
+
+### Joins
+
+![Bar chart of inner, left outer, right outer, and full outer join run time on Ray 2.62 and Ray 2.58, where lower is better](/data/images/disk_shuffle/join_by_type.png)
+
+Across the four join types, Ray 2.58 took about 600 seconds and spilled roughly 0.6 TB per run, while Ray 2.62 took about 307 seconds without spilling.
+
+### Aggregations
+
+![Bar chart of high-cardinality groupby aggregation run time on Ray 2.62 and Ray 2.58, where lower is better](/data/images/disk_shuffle/agg_high_cardinality.png)
+
+On a high-cardinality group-by, disk-based shuffle cut the run time from 158 seconds to 90.6, a 1.74x speedup. Part of that comes from {ref}`adaptive partial aggregation <adaptive-partial-aggregation>`, which skips map-side pre-aggregation when most keys are distinct.

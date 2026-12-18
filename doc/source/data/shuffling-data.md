@@ -185,10 +185,10 @@ ds = ds.randomize_block_order()
 
 Ray Data provides the following options for shuffling all rows globally across the whole dataset:
 
-- **Random shuffling**: Call {meth}`~ray.data.Dataset.random_shuffle` to shuffle individual rows from the existing blocks into new blocks. You can optionally provide a seed. With {ref}`disk-based shuffle <disk-based-shuffle>` enabled (the default) under the {ref}`shuffle v2 <shuffle-v2>` strategy, random shuffle runs as a map and reduce operator pair that streams its input through the map step.
+- **Random shuffling**: Call {meth}`~ray.data.Dataset.random_shuffle` to shuffle individual rows from the existing blocks into new blocks. You can optionally provide a seed.
 - **Key-based repartitioning**: Call {meth}`~ray.data.Dataset.repartition` with the `keys` parameter to shuffle the rows based on the hash of the values in the key columns you provide. This operation co-locates rows with the same key values deterministically. Ray 2.46 introduced this option.
 
-A shuffle is an expensive operation. It requires materializing the whole dataset in memory, and it acts as a synchronization barrier, so subsequent operators can't start executing until the shuffle completes.
+A shuffle is an expensive operation. Its map tasks stream through the input and write it to local disk, but no reduce task can start until every map task has finished, which makes the shuffle a synchronization barrier: downstream operators wait until the reduce tasks start producing output.
 
 The following example shuffles rows randomly with a seed:
 
@@ -215,7 +215,7 @@ hash_shuffled_ds.materialize()
 :::{tip}
 By default, key-based repartitioning uses {ref}`shuffle v2 <shuffle-v2>`, which is `ShuffleStrategy.SHUFFLE_V2`. For the available settings, see {ref}`Tune shuffle v2 <tuning-shuffle-v2>`.
 
-The previous {ref}`hash-shuffle <hash-shuffle>` implementation, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated. Setting `DataContext.shuffle_strategy` to it emits a deprecation warning, and Ray 2.64 removes it.
+The previous {ref}`hash-shuffle <hash-shuffle>` implementation, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated and will be removed in Ray 2.64.
 :::
 
 (optimizing_shuffles)=
@@ -236,85 +236,20 @@ To find the best tradeoff between preprocessing time and cost and per-epoch shuf
 As long as your data loading and shuffling throughput is higher than your training throughput, your GPU should saturate. If your model is shuffle-sensitive, push the shuffle quality higher until you reach this threshold.
 
 (shuffle_performance_tips)=
+(disk-shuffle-performance)=
+
+### Disk-based shuffle performance
+
+Shuffle v2 writes intermediate data to local disk and never spills it through the object store, so its run time scales with disk and network bandwidth instead of object-store memory.
+
+There's no knob for map-side parallelism in disk-based shuffle. The map phase runs one task per input bundle and the reduce phase one task per output partition, so the partition count you pass as `num_blocks` to `repartition()` or `num_partitions` to `join()` is what sets reduce-side parallelism. {ref}`Tune shuffle v2 <tuning-shuffle-v2>` lists the settings it does read.
+
 (enabling-push-based-shuffle)=
 
-### Enable push-based shuffle
+### Push-based shuffle
 
 :::{warning}
-Push-based shuffle, `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`, and the pull-based sort shuffle, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, are deprecated and Ray 2.64 removes them, along with `DataContext.use_push_based_shuffle`, the `RAY_DATA_PUSH_BASED_SHUFFLE` environment variable, and the `debug_limit_shuffle_execution_to_num_blocks` config that this section uses. Selecting either strategy emits a deprecation warning. The default {ref}`shuffle v2 <shuffle-v2>` runs {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, {meth}`Dataset.sort <ray.data.Dataset.sort>`, and {meth}`Dataset.groupby <ray.data.Dataset.groupby>` through {ref}`disk-based shuffle <disk-based-shuffle>`, which isn't bounded by object-store memory, so it replaces push-based shuffle for large shuffles too.
+Push-based shuffle, `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`, and the pull-based sort shuffle, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, are deprecated and will be removed in Ray 2.64. Use the default {ref}`shuffle v2 <shuffle-v2>`, which runs every shuffle through {ref}`disk-based shuffle <disk-based-shuffle>`.
 :::
 
-Some Dataset operations require a *shuffle* operation, which shuffles data from all of the input partitions to all of the output partitions. These operations include {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, {meth}`Dataset.sort <ray.data.Dataset.sort>`, and {meth}`Dataset.groupby <ray.data.Dataset.groupby>`. For example, a sort operation reorders data between blocks, so it requires shuffling across partitions. Shuffling can be hard to scale to large data sizes and clusters, especially when the total dataset size doesn't fit in memory.
-
-Ray Data provides an alternative shuffle implementation called push-based shuffle to improve large-scale performance. Try it if your dataset has more than 1,000 blocks or is larger than 1 TB.
-
-To try it locally or on a cluster, start with the [nightly release test](https://github.com/ray-project/ray/blob/master/release/nightly_tests/dataset/random_shuffle_benchmark.py) that Ray runs for {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`. The following chart shows run time results for {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>` on 1 to 10 TB of data, which gives an idea of the performance you can expect. The benchmark ran on 20 m5.4xlarge AWS EC2 instances, each with 16 vCPUs and 64 GB of RAM.
-
-```{image} https://docs.google.com/spreadsheets/d/e/2PACX-1vQvBWpdxHsW0-loasJsBpdarAixb7rjoo-lTgikghfCeKPQtjQDDo2fY51Yc1B6k_S4bnYEoChmFrH2/pubchart?oid=598567373&format=image
-:alt: Run time of Dataset.random_shuffle on 1 to 10 TB of data
-:align: center
-```
-
-To try push-based shuffle, set the `RAY_DATA_DEFAULT_SHUFFLE_STRATEGY=sort_shuffle_push_based` environment variable when you run your application:
-
-```bash
-wget https://raw.githubusercontent.com/ray-project/ray/master/release/nightly_tests/dataset/random_shuffle_benchmark.py
-RAY_DATA_DEFAULT_SHUFFLE_STRATEGY=sort_shuffle_push_based python random_shuffle_benchmark.py --num-partitions=10 --partition-size=1e7
-```
-
-You can also set the shuffle strategy while your program runs with `DataContext.shuffle_strategy`:
-
-```{testcode}
-:hide:
-
-import ray
-ray.shutdown()
-```
-
-```{testcode}
-import ray
-
-from ray.data.context import ShuffleStrategy
-
-ctx = ray.data.DataContext.get_current()
-ctx.shuffle_strategy = ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED
-
-ds = (
-    ray.data.range(1000)
-    .random_shuffle()
-)
-```
-
-Large-scale shuffles can take a while to finish. For debugging, you can execute only part of a sort-based shuffle, so that you can collect an execution profile more quickly. The following example limits a random shuffle operation to two output blocks. The `debug_limit_shuffle_execution_to_num_blocks` config only applies to the deprecated sort-based strategies; shuffle v2 ignores it.
-
-```{testcode}
-:hide:
-
-import ray
-ray.shutdown()
-```
-
-```{testcode}
-import ray
-
-ctx = ray.data.DataContext.get_current()
-ctx.set_config(
-    "debug_limit_shuffle_execution_to_num_blocks", 2
-)
-
-ds = (
-    ray.data.range(1000, override_num_blocks=10)
-    .random_shuffle()
-    .materialize()
-)
-print(ds.stats())
-```
-
-```{testoutput}
-:options: +MOCK
-
-Operator 1 ReadRange->RandomShuffle: executed in 0.08s
-
-    Suboperator 0 ReadRange->RandomShuffleMap: 2/2 blocks executed
-    ...
-```
+Push-based shuffle was a variant of the deprecated {ref}`range-partitioning shuffle <range-partitioning-shuffle>` that merged map outputs on the receiving nodes so a reduce task had fewer objects to fetch. Shuffle v2 gets the same effect from its shared per-node partition files, which a reduce task fetches one per node.

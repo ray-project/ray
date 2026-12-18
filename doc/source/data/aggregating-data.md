@@ -169,6 +169,14 @@ class Mean(AggregateFnV2):
         return [None if v is None else [v, 1] for v in values.to_pylist()]
 ```
 
-:::{note}
-Hash-based shuffling can improve aggregation performance in some cases. For more information, see this [comparison of hash-based and range-based shuffling](https://www.anyscale.com/blog/ray-data-joins-hash-shuffle#performance-benchmarks).
+(aggregation-shuffle)=
+
+## How aggregations shuffle
+
+Group-bys and aggregations run on {ref}`shuffle v2 <shuffle-v2>`, the default `ShuffleStrategy.SHUFFLE_V2`. Map tasks hash-partition rows by the group keys and write each partition to local disk, and one reduce task per partition finalizes the groups. {ref}`Disk-based shuffle <disk-based-shuffle>` explains the transport.
+
+Before shuffling, each map task combines rows that share a key into partial results, such as one running sum per key, so reduce tasks receive less data. When most keys are distinct that step adds work without shrinking anything, so each map task samples its input and skips partial aggregation when the estimated number of distinct keys exceeds 80% of the sampled rows. You can force the step on or off with `DataContext.partial_aggregation_mode`, and {ref}`Adaptive partial aggregation <adaptive-partial-aggregation>` covers the other settings.
+
+:::{warning}
+`ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64.
 :::
