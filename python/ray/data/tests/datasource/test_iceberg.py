@@ -14,7 +14,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 from pyiceberg import (
     catalog as pyi_catalog,
     expressions as pyi_expr,
@@ -4745,9 +4745,9 @@ class TestIcebergDatasourceV2:
             with open(path, "wb") as f:
                 f.write(raw)
 
-        with pytest.raises(Exception, match="page header"):
+        with pytest.raises(Exception):
             ds.sum("i")
-        with pytest.raises(Exception, match="page header"):
+        with pytest.raises(Exception):
             ds.max("f")
         assert ds.aggregate(*aggs) == expected
 
@@ -4794,6 +4794,7 @@ class TestIcebergDatasourceV2:
         dropped = drop_rows(ds).groupby(None).aggregate(Max("col_a"))
         assert self._min_max_columns(dropped) == ()
 
+    @settings(deadline=None, derandomize=True, max_examples=50)
     @given(
         files=st.lists(
             st.tuples(

@@ -1,7 +1,6 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -31,6 +30,7 @@ from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
     ArrowBlockAccessor,
 )
+from ray.data._internal.datasource_v2.common.column_statistics import MinMaxNulls
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -250,23 +250,11 @@ _EXACT_STATISTICS_PHYSICAL_TYPES = frozenset(
 _StatValue = Optional[Union[bool, int, float]]
 
 
-@dataclass(frozen=True)
-class _MinMaxNulls:
-    """A column's min, max and whether it has nulls in one row group.
-
-    ``min`` and ``max`` are ``None`` when every row is null.
-    """
-
-    min: _StatValue
-    max: _StatValue
-    has_nulls: bool
-
-
 def _min_max_nulls_from_stats(
     row_group: pq.RowGroupMetaData,
     leaves: Dict[str, int],
     raw: Dict[str, pa.DataType],
-) -> Optional[Dict[str, _MinMaxNulls]]:
+) -> Optional[Dict[str, MinMaxNulls]]:
     """The min, max and nulls of each column in ``leaves`` from the row group's
     statistics.
 
@@ -292,7 +280,7 @@ def _min_max_nulls_from_stats(
             lo = hi = None
         else:
             return None
-        result[column] = _MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
+        result[column] = MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
     return result
 
 
@@ -728,11 +716,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 to_read.append(row_group.id)
                 continue
             for column, stats in column_stats.items():
-                # Min and max over these three rows equal min and max over the
-                # row group's rows: its min, its max, and a null if it has nulls.
-                values[column].extend(
-                    [stats.min, stats.max, None if stats.has_nulls else stats.min]
-                )
+                values[column].extend(stats.stand_in_values())
 
         answered = None
         if values[self._min_max_columns[0]]:

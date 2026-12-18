@@ -37,6 +37,7 @@ from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
     ArrowBlockAccessor,
 )
+from ray.data._internal.datasource_v2.common.column_statistics import MinMaxNulls
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
 )
@@ -243,7 +244,7 @@ def _answer_from_bounds(
     Args:
         manifest: The read task's files.
         fields: The columns read.
-        schema: Their Arrow types.
+        schema: The read's Arrow schema, with exactly ``fields``.
 
     Returns:
         A manifest of the files left to read, and the stand-in rows of the
@@ -252,43 +253,52 @@ def _answer_from_bounds(
     values: Dict[str, List[Any]] = {field.name: [] for field in fields}
     keep = []
     for task in scan_tasks_from_manifest(manifest=manifest):
-        rows = _stand_in_rows(task=task, fields=fields)
-        keep.append(rows is None)
-        for name, column_rows in (rows or {}).items():
-            values[name].extend(column_rows)
+        stats = _min_max_nulls_from_bounds(task=task, fields=fields)
+        keep.append(stats is None)
+        for name, field_stats in (stats or {}).items():
+            values[name].extend(field_stats.stand_in_values())
     block = manifest.as_block()
     assert isinstance(block, pa.Table)
     remaining = FileManifest(block.filter(pa.array(keep, pa.bool_())))
     if not values[fields[0].name]:
         return remaining, None
-    stand_ins = pa.table(
-        {
-            name: pa.array(column_values, type=schema.field(name).type)
-            for name, column_values in values.items()
-        }
+    # The read's schema, so the block keeps ``not null`` and field metadata.
+    stand_ins = pa.Table.from_arrays(
+        [
+            pa.array(values[field.name], type=schema.field(field.name).type)
+            for field in fields
+        ],
+        schema=schema,
     )
     return remaining, stand_ins
 
 
-def _stand_in_rows(
+def _min_max_nulls_from_bounds(
     task: "FileScanTask", fields: Sequence["NestedField"]
-) -> Optional[Dict[str, List[Any]]]:
-    """Three rows per field with the file's min, max and nulls: its min, its
-    max, and a null if it has nulls, else its min again.
+) -> Optional[Dict[str, MinMaxNulls]]:
+    """The min, max and nulls of each field in the file, from its bounds.
 
-    ``None`` if the read could drop rows (delete files, a residual filter) or a
-    field's null count or bounds are missing or may not be exact.
+    Empty if the file has no rows. ``None`` if the file isn't Parquet, the read
+    could drop rows (delete files, a residual filter) or a field's null count or
+    bounds are missing or may not be exact.
     """
     from pyiceberg.conversions import from_bytes
     from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.manifest import FileFormat
     from pyiceberg.types import DoubleType, FloatType
 
     data_file = task.file
-    if task.delete_files or not isinstance(task.residual, AlwaysTrue):
+    # Parquet bounds come from exact footer statistics; ORC writers round
+    # timestamp bounds to milliseconds.
+    if (
+        data_file.file_format != FileFormat.PARQUET
+        or task.delete_files
+        or not isinstance(task.residual, AlwaysTrue)
+    ):
         return None
     if data_file.record_count == 0:
-        return {field.name: [] for field in fields}
-    rows = {}
+        return {}
+    result = {}
     for field in fields:
         field_id = field.field_id
         nulls = (data_file.null_value_counts or {}).get(field_id)
@@ -326,5 +336,5 @@ def _stand_in_rows(
             lo = hi = None
         else:
             return None
-        rows[field.name] = [lo, hi, None if nulls else lo]
-    return rows
+        result[field.name] = MinMaxNulls(min=lo, max=hi, has_nulls=nulls > 0)
+    return result
