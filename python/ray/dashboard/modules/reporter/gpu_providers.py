@@ -403,6 +403,7 @@ class NvidiaGpuProvider(GpuProvider):
 
             self._detect_ppu_devices(num_gpus)
 
+            all_gpus_read = True
             for i in range(num_gpus):
                 gpu_handle = self._pynvml.nvmlDeviceGetHandleByIndex(i)
 
@@ -422,8 +423,13 @@ class NvidiaGpuProvider(GpuProvider):
                 gpu_info = self._get_gpu_info(gpu_handle, i)
                 if gpu_info:
                     gpu_utilizations.append(gpu_info)
+                else:
+                    all_gpus_read = False
 
-            self._forget_health_of_missing_gpus()
+            # A GPU that couldn't be read this cycle is still attached, and
+            # its UUID is unknown here, so keep every GPU's health state.
+            if all_gpus_read:
+                self._forget_health_of_missing_gpus()
 
         except Exception as e:
             self._count_collection_error("gpu_usage", e)

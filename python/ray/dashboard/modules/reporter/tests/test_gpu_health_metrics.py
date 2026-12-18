@@ -382,5 +382,43 @@ def test_health_state_of_missing_gpu_is_dropped(make_provider):
     assert set(provider._health_unsupported_queries) == {"GPU-0"}
 
 
+def test_health_state_survives_a_failed_read_of_the_gpu(make_provider):
+    """Test that a GPU that can't be read for one cycle keeps its health state."""
+    provider, fake_pynvml = make_provider(
+        ["NVIDIA A100", "NVIDIA A100"],
+        env={RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS: "1"},
+    )
+    fake_pynvml.nvmlDeviceGetRemappedRows.side_effect = FakeNVMLError(
+        fake_pynvml.NVML_ERROR_NOT_SUPPORTED
+    )
+    assert len(provider.get_gpu_utilization()) == 2
+    call_counts = health_call_counts(fake_pynvml)
+
+    # GPU 1 fails a read that comes before its health queries.
+    memory_info = fake_pynvml.nvmlDeviceGetMemoryInfo.return_value
+    fake_pynvml.nvmlDeviceGetMemoryInfo.side_effect = [
+        memory_info,
+        FakeNVMLError(fake_pynvml.NVML_ERROR_UNKNOWN),
+    ]
+    assert [gpu["uuid"] for gpu in provider.get_gpu_utilization()] == ["GPU-0"]
+    assert set(provider._health_cache) == {"GPU-0", "GPU-1"}
+    assert set(provider._health_unsupported_queries) == {"GPU-0", "GPU-1"}
+
+    # GPU 1 answers again, and one of its health queries now fails.
+    fake_pynvml.nvmlDeviceGetMemoryInfo.side_effect = None
+    fake_pynvml.nvmlDeviceGetPcieReplayCounter.side_effect = [
+        9,
+        FakeNVMLError(fake_pynvml.NVML_ERROR_UNKNOWN),
+    ]
+    gpus = provider.get_gpu_utilization()
+
+    assert gpus[1]["health"]["pcie_replay_count"] == 9
+    # The unsupported query wasn't asked again for either GPU.
+    assert (
+        health_call_counts(fake_pynvml)["nvmlDeviceGetRemappedRows"]
+        == call_counts["nvmlDeviceGetRemappedRows"]
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
