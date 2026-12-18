@@ -375,6 +375,15 @@ def test_image_manager_config_parsing(tmp_path):
     assert mgr.get_workdir(str(local_tar)) == "/app"
     assert mgr.get_envs(str(local_tar)) == ["PATH=/usr/bin", "FOO=bar", "BAZ=123"]
 
+    # Go writes a config without any of its fields as null.
+    with open(
+        os.path.join(extracted_dir, ".image_config.json"), "w", encoding="utf-8"
+    ) as f:
+        json.dump({"config": None}, f)
+
+    assert mgr.get_workdir(str(local_tar)) is None
+    assert mgr.get_envs(str(local_tar)) == []
+
 
 def test_image_manager_config_from_docker_save_archive(tmp_path):
     """A ``docker save`` archive's own config supplies the sandbox's default

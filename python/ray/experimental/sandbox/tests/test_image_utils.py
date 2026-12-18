@@ -1,8 +1,11 @@
+import bz2
 import contextlib
+import gzip
 import hashlib
 import http.server
 import io
 import json
+import lzma
 import mmap
 import os
 import re
@@ -11,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -907,6 +911,8 @@ def test_pull_image_archive_applies_its_layers_in_order(tmp_path, layout, gzip_l
 
 
 _SAVE_MANIFEST = json.dumps([{"Config": "cfg.json", "Layers": ["app/run.sh"]}])
+_MISSING_DIGEST = "sha256:" + "0" * 64
+_INDEX_OF_MISSING_BLOB = json.dumps({"manifests": [{"digest": _MISSING_DIGEST}]})
 
 
 @pytest.mark.parametrize(
@@ -914,32 +920,33 @@ _SAVE_MANIFEST = json.dumps([{"Config": "cfg.json", "Layers": ["app/run.sh"]}])
     [
         {"manifest.json": b"not json"},
         {"manifest.json": json.dumps({"name": "app"}).encode()},
-        {"manifest.json": _SAVE_MANIFEST.encode()},
         {"oci-layout": _OCI_LAYOUT, "index.json": b"[]"},
-        {
-            "oci-layout": _OCI_LAYOUT,
-            "index.json": json.dumps(
-                {"manifests": [{"digest": "sha256:" + "0" * 64}]}
-            ).encode(),
-        },
         {
             "etc/hostname": b"app",
             "cfg.json": b"{}",
             "manifest.json": _SAVE_MANIFEST.encode(),
         },
+        {"manifest.json": _SAVE_MANIFEST.encode(), "etc/hostname": b"app"},
+        {
+            "oci-layout": _OCI_LAYOUT,
+            "index.json": _INDEX_OF_MISSING_BLOB.encode(),
+            "etc/hostname": b"app",
+        },
     ],
     ids=[
         "manifest-not-json",
         "manifest-not-a-list",
-        "manifest-config-missing",
         "index-not-an-object",
-        "index-blobs-missing",
         "rootfs-dir-first",
+        "save-manifest-before-rootfs-dir",
+        "oci-index-before-rootfs-dir",
     ],
 )
 def test_pull_flat_tar_with_image_archive_files_stays_flat(tmp_path, files):
     """A root filesystem that ships its own /manifest.json, or /oci-layout and
-    /index.json, is not mistaken for an image archive."""
+    /index.json, is not mistaken for an image archive: those files aren't
+    shaped like an image archive's, or a root filesystem directory such as
+    /etc sits beside them."""
     files = {**files, "app/run.sh": b"sh"}
     archive = tmp_path / "rootfs.tar"
     with tarfile.open(str(archive), "w") as tar:
@@ -952,6 +959,34 @@ def test_pull_flat_tar_with_image_archive_files_stays_flat(tmp_path, files):
     for name, data in files.items():
         assert _image_file(image_dir, name) == data
     assert not os.path.exists(os.path.join(image_dir, ".image_config.json"))
+
+
+@pytest.mark.parametrize(
+    "files, error",
+    [
+        ({"manifest.json": _SAVE_MANIFEST.encode()}, "has no file 'cfg.json'"),
+        (
+            {"oci-layout": _OCI_LAYOUT, "index.json": _INDEX_OF_MISSING_BLOB.encode()},
+            "holds none of the manifests its index.json lists",
+        ),
+    ],
+    ids=["save-config-missing", "oci-manifest-missing"],
+)
+def test_pull_rejects_an_image_archive_cut_short(tmp_path, files, error):
+    """An image archive missing the config or manifest its metadata names
+    fails the pull instead of extracting as a flat root filesystem."""
+    archive = tmp_path / "app.tar"
+    with tarfile.open(str(archive), "w") as tar:
+        for name, data in {**files, "blobs/sha256/layer": b"layer"}.items():
+            _add_member(tar, name, data)
+
+    with pytest.raises(
+        SandboxCreationError,
+        match=rf"Failed to extract local image archive .*{re.escape(error)}",
+    ):
+        pull_and_extract_container_image(
+            str(archive), images_dir=str(tmp_path / "images")
+        )
 
 
 def _write_two_tag_save_archive(path, same_image):
@@ -1006,6 +1041,52 @@ def test_pull_rejects_an_archive_of_several_images(tmp_path):
         )
 
 
+@pytest.mark.parametrize("untagged_in_index", [False, True])
+def test_pull_rejects_a_save_archive_of_a_tagged_and_an_untagged_image(
+    tmp_path, untagged_in_index
+):
+    """``docker save app <image ID>`` lists both images in manifest.json, but
+    in index.json lists the untagged one unnamed or not at all; the pull
+    fails instead of taking the tagged one."""
+    configs = [json.dumps({"config": {}, "id": n}).encode() for n in (1, 2)]
+    layers = [_layer({"a.txt": b"a"}), _layer({"b.txt": b"b"})]
+    manifests = [_oci_manifest(c, [layer]) for c, layer in zip(configs, layers)]
+    entries = [
+        _descriptor(
+            manifests[0],
+            _OCI_MANIFEST,
+            annotations=_image_name("docker.io/library/app:latest"),
+        )
+    ]
+    if untagged_in_index:
+        entries.append(_descriptor(manifests[1], _OCI_MANIFEST))
+    files = {_blob_name(blob): blob for blob in [*configs, *layers, *manifests]}
+    files["index.json"] = json.dumps({"manifests": entries}).encode()
+    files["oci-layout"] = _OCI_LAYOUT
+    files["manifest.json"] = json.dumps(
+        [
+            {
+                "Config": _blob_name(config),
+                "RepoTags": tags,
+                "Layers": [_blob_name(layer)],
+            }
+            for config, layer, tags in zip(configs, layers, [["app:latest"], None])
+        ]
+    ).encode()
+    archive = tmp_path / "two.tar"
+    with tarfile.open(str(archive), "w") as tar:
+        for name, data in files.items():
+            _add_member(tar, name, data)
+
+    with pytest.raises(
+        SandboxCreationError,
+        match=r"holds 2 images \(app:latest, untagged\); save one image per archive",
+    ):
+        pull_and_extract_container_image(
+            str(archive), images_dir=str(tmp_path / "images")
+        )
+
+
 @pytest.mark.parametrize(
     "damage, error", [("missing", "has no file"), ("truncated", "layer")]
 )
@@ -1043,10 +1124,11 @@ def test_pull_fails_on_a_broken_layer(tmp_path, damage, error):
     [
         (b"not json", "is not valid JSON"),
         (b"[]", "is not a JSON object"),
+        ({"config": ["PATH=/bin"]}, "is not an object"),
         ({"architecture": _OTHER_ARCH}, f"holds a linux/{_OTHER_ARCH} image"),
         ({"os": "windows"}, f"holds a windows/{get_platform_arch()} image"),
     ],
-    ids=["not-json", "not-an-object", "other-arch", "other-os"],
+    ids=["not-json", "not-an-object", "config-not-an-object", "other-arch", "other-os"],
 )
 @pytest.mark.parametrize("layout", ["docker", "legacy"])
 def test_pull_rejects_an_image_config_it_cannot_run(tmp_path, layout, config, error):
@@ -1094,14 +1176,18 @@ def _write_archive_saved_on_another_host(path):
     )
 
 
-def _write_platform_save_archive(path, arch):
+def _write_platform_save_archive(path, arch, referrer_fields=None):
     """An archive as ``docker save --platform`` writes it: index.json lists
     the image's manifest for ``arch``, named, and beside it the image's
-    attestation manifest, unnamed and without a platform."""
+    attestation manifest, unnamed, without a platform, and with the image as
+    its subject, or with ``referrer_fields`` instead."""
     config = json.dumps({"architecture": arch}).encode()
     layer = _layer({"app.txt": b"app"})
     manifest = _oci_manifest(config, [layer])
     attestation = _oci_manifest(b"{}", [])
+    if referrer_fields is None:
+        subject = _descriptor(manifest, _OCI_MANIFEST)["digest"]
+        referrer_fields = {"annotations": {"io.containerd.manifest.subject": subject}}
     _write_oci_archive(
         path,
         [config, layer, manifest, attestation],
@@ -1112,14 +1198,26 @@ def _write_platform_save_archive(path, arch):
                 platform=_platform(arch),
                 annotations={"io.containerd.image.name": "docker.io/library/app:1"},
             ),
-            _descriptor(attestation, _OCI_MANIFEST),
+            _descriptor(attestation, _OCI_MANIFEST, **referrer_fields),
         ],
     )
 
 
-def test_pull_archive_saved_for_this_platform(tmp_path):
+@pytest.mark.parametrize(
+    "referrer_fields",
+    [
+        None,
+        {"artifactType": "application/vnd.dev.cosign.artifact.sig.v1+json"},
+        {"platform": {"os": "unknown", "architecture": "unknown"}},
+        {"annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+    ],
+    ids=["subject", "artifact-type", "unknown-platform", "docker-attestation"],
+)
+def test_pull_archive_saved_for_this_platform(tmp_path, referrer_fields):
+    """A referrer listed beside the image in index.json, such as its
+    attestation or signature, isn't taken for a second image."""
     archive = tmp_path / "app.tar"
-    _write_platform_save_archive(archive, get_platform_arch())
+    _write_platform_save_archive(archive, get_platform_arch(), referrer_fields)
 
     image_dir = pull_and_extract_container_image(
         str(archive), images_dir=str(tmp_path / "images")
@@ -1214,8 +1312,8 @@ def test_pull_reads_no_more_of_a_manifest_json_than_the_cap(tmp_path, monkeypatc
 
 def _write_two_entry_oci_archive(path, annotations, platforms, same_digest=False):
     """An OCI layout whose index.json lists two entries, with ``annotations``
-    and ``platforms``: the first holds first.txt, the second second.txt, or
-    first.txt too with ``same_digest``."""
+    and ``platforms`` (None writes null): the first holds first.txt, the
+    second second.txt, or first.txt too with ``same_digest``."""
     config = json.dumps({"config": {}}).encode()
     layers = [_layer({"first.txt": b"1"}), _layer({"second.txt": b"2"})]
     manifests = [_oci_manifest(config, [layer]) for layer in layers]
@@ -1253,14 +1351,39 @@ _APP = "docker.io/library/app:latest"
             False,
         ),
         (
+            [_ref_name("ghcr.io/org/app:v1")] * 2,
+            [_platform(get_platform_arch()), _platform(_OTHER_ARCH)],
+            False,
+        ),
+        (
+            [_ref_name("latest")] * 2,
+            [_platform(get_platform_arch()), _platform(_OTHER_ARCH)],
+            False,
+        ),
+        (
+            [None, None],
+            [_platform(get_platform_arch()), _platform(_OTHER_ARCH)],
+            False,
+        ),
+        (
             [_ref_name("a"), _ref_name("b")],
             [_platform(get_platform_arch())] * 2,
             True,
         ),
     ],
-    ids=["platform-variants", "platforms-under-one-name", "two-tags-one-digest"],
+    ids=[
+        "platform-variants",
+        "platforms-under-one-name",
+        "platforms-under-one-ref-name",
+        "platforms-under-one-tag",
+        "unnamed-platforms",
+        "two-tags-one-digest",
+    ],
 )
 def test_pull_oci_layout_of_one_image(tmp_path, annotations, platforms, same_digest):
+    """Manifests listed directly in index.json, as skopeo or crane can write
+    a multi-platform image, are one image's platform variants when each is
+    for its own platform and all have the same name, or none."""
     archive = tmp_path / "app.tar"
     _write_two_entry_oci_archive(archive, annotations, platforms, same_digest)
 
@@ -1288,38 +1411,30 @@ def test_pull_oci_layout_of_one_image(tmp_path, annotations, platforms, same_dig
             "docker.io/library/bar:latest, docker.io/library/foo:latest",
         ),
         (
-            [_ref_name("latest"), _ref_name("latest")],
+            [_image_name(_APP), None],
             [_platform(get_platform_arch()), _platform(_OTHER_ARCH)],
-            "latest",
-        ),
-        (
-            [_ref_name("latest"), _ref_name("latest")],
-            [
-                _platform(get_platform_arch(), "v1"),
-                _platform(get_platform_arch(), "v2"),
-            ],
-            "latest",
+            f"{_APP}, untagged",
         ),
         (
             [_image_name(_APP), _image_name(_APP)],
             [_platform(get_platform_arch())] * 2,
             _APP,
         ),
+        ([None, None], [None, None], "untagged"),
     ],
     ids=[
         "distinct-tags",
         "distinct-names-one-tag",
-        "platforms-under-one-tag",
-        "variants-under-one-tag",
+        "named-beside-unnamed",
         "one-name-one-platform",
+        "unnamed-without-platforms",
     ],
 )
 def test_pull_rejects_an_oci_layout_of_several_images(
     tmp_path, annotations, platforms, names
 ):
-    """Distinct manifests are distinct images unless they share a full image
-    name and each is for its own platform: a tag alone, which two images can
-    share, doesn't make them one."""
+    """Distinct manifests are distinct images unless each is for its own
+    platform and all have the same name, or none."""
     archive = tmp_path / "app.tar"
     _write_two_entry_oci_archive(archive, annotations, platforms)
 
@@ -1390,6 +1505,88 @@ def test_pull_rejects_a_malformed_oci_layout(tmp_path, manifest):
         pull_and_extract_container_image(
             str(archive), images_dir=str(tmp_path / "images")
         )
+
+
+def test_pull_oci_layout_with_null_fields(tmp_path):
+    """Go exporters write unset descriptor and config fields as null or
+    empty strings, which read as unset."""
+    config = {"architecture": "", "os": "", "config": None}
+    config_bytes = json.dumps(config).encode()
+    layer = _layer({"app.txt": b"app"})
+    manifest = _oci_manifest(config_bytes, [layer])
+    archive = tmp_path / "app.tar"
+    _write_oci_archive(
+        archive,
+        [config_bytes, layer, manifest],
+        [_descriptor(manifest, _OCI_MANIFEST, annotations=None, platform=None)],
+    )
+
+    image_dir = pull_and_extract_container_image(
+        str(archive), images_dir=str(tmp_path / "images")
+    )
+    assert _image_file(image_dir, "app.txt") == b"app"
+    with open(os.path.join(image_dir, ".image_config.json"), encoding="utf-8") as f:
+        assert json.load(f) == config
+
+
+def _spy_on_temporary_files(monkeypatch) -> list:
+    """The ``dir`` of every temporary file image_utils creates from here on."""
+    dirs = []
+    temporary_file = tempfile.TemporaryFile
+
+    def spy(*args, **kwargs):
+        dirs.append(kwargs.get("dir"))
+        return temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(image_utils.tempfile, "TemporaryFile", spy)
+    return dirs
+
+
+@pytest.mark.parametrize(
+    "compress",
+    [None, gzip.compress, bz2.compress, lzma.compress],
+    ids=["uncompressed", "gzip", "bz2", "xz"],
+)
+def test_pull_compressed_image_archive(tmp_path, monkeypatch, compress):
+    """A compressed image archive is decompressed once into a temporary file
+    in the images dir, rather than again for each layer read out of order;
+    an uncompressed one is read in place."""
+    layers = [_layer({f"{n}.txt": str(n).encode()}) for n in range(3)]
+    archive = tmp_path / "app.tar"
+    _write_image_archive(archive, layers, {"config": {"Env": ["PATH=/bin"]}})
+    if compress is not None:
+        archive.write_bytes(compress(archive.read_bytes()))
+    images_dir = tmp_path / "images"
+    temporary_file_dirs = _spy_on_temporary_files(monkeypatch)
+
+    image_dir = pull_and_extract_container_image(
+        str(archive), images_dir=str(images_dir)
+    )
+    for n in range(3):
+        assert _image_file(image_dir, f"{n}.txt") == str(n).encode()
+    assert temporary_file_dirs.count(str(images_dir)) == (compress is not None)
+
+
+@pytest.mark.parametrize("first", ["app/run.sh", "bin/sh"])
+def test_pull_compressed_flat_tar_streams(tmp_path, monkeypatch, first):
+    """A gzipped flat root filesystem extracts from the compressed stream
+    without a temporary copy, whether or not it starts with a root
+    filesystem directory."""
+    files = {first: b"first", "bin/ls": b"ls", "etc/hostname": b"app"}
+    archive = tmp_path / "rootfs.tar.gz"
+    with tarfile.open(str(archive), "w:gz") as tar:
+        for name, data in files.items():
+            _add_member(tar, name, data)
+    images_dir = tmp_path / "images"
+    temporary_file_dirs = _spy_on_temporary_files(monkeypatch)
+
+    image_dir = pull_and_extract_container_image(
+        str(archive), images_dir=str(images_dir)
+    )
+    for name, data in files.items():
+        assert _image_file(image_dir, name) == data
+    assert not os.path.exists(os.path.join(image_dir, ".image_config.json"))
+    assert str(images_dir) not in temporary_file_dirs
 
 
 def test_extract_tar_layer_usr_merge(tmp_path):

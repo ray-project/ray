@@ -418,7 +418,7 @@ class ImageManager(BaseImageManager):
             Configured working directory string, or None if not specified.
         """
         cfg = self.get_image_config(image)
-        return cfg.get("config", {}).get("WorkingDir")
+        return (cfg.get("config") or {}).get("WorkingDir")
 
     def get_envs(self, image: str) -> List[str]:
         """Extract the default environment variables list from the container image configuration.
@@ -430,7 +430,7 @@ class ImageManager(BaseImageManager):
             List of 'KEY=VALUE' environment variable strings.
         """
         cfg = self.get_image_config(image)
-        return cfg.get("config", {}).get("Env") or []
+        return (cfg.get("config") or {}).get("Env") or []
 
     def create_oci_spec(
         self,
