@@ -17,10 +17,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _cursor_to_block(cursor) -> Block:
+def _cursor_to_block(cursor, max_rows: Optional[int] = None) -> Block:
     import pyarrow as pa
 
-    rows = cursor.fetchall()
+    if max_rows is None:
+        rows = cursor.fetchall()
+    elif max_rows <= 0:
+        rows = []
+    else:
+        # Rows past a pushed-down limit would be dropped by the read task anyway,
+        # so don't fetch them from the database.
+        rows = cursor.fetchmany(max_rows)
     # Each `column_description` is a 7-element sequence. The first element is the column
     # name. To learn more, read https://peps.python.org/pep-0249/#description.
     columns = [column_description[0] for column_description in cursor.description]
@@ -149,13 +156,17 @@ class SQLDatasource(Datasource):
             """Read all data in a single block without sharding."""
             with _connect(self.connection_factory) as cursor:
                 _execute(cursor, self.sql, self.sql_params)
-                return [_cursor_to_block(cursor)]
+                return [_cursor_to_block(cursor, per_task_row_limit)]
 
         # A single task or a read without shard keys never needs a sharding probe.
         # Fall back to reading all data in a single task without counting rows.
         if parallelism <= 1 or self.shard_keys is None:
             metadata = BlockMetadata(None, None, None, None)
-            return [ReadTask(fallback_read_fn, metadata)]
+            return [
+                ReadTask(
+                    fallback_read_fn, metadata, per_task_row_limit=per_task_row_limit
+                )
+            ]
 
         if not self.supports_sharding(parallelism):
             logger.info(
@@ -163,7 +174,11 @@ class SQLDatasource(Datasource):
                 "Falling back to reading all data in a single task."
             )
             metadata = BlockMetadata(None, None, None, None)
-            return [ReadTask(fallback_read_fn, metadata)]
+            return [
+                ReadTask(
+                    fallback_read_fn, metadata, per_task_row_limit=per_task_row_limit
+                )
+            ]
 
         # Only perform the expensive COUNT(*) query if sharding is supported
         num_rows_total = self._get_num_rows()
@@ -182,7 +197,7 @@ class SQLDatasource(Datasource):
             num_rows = num_rows_per_block
             if i < num_blocks_with_extra_row:
                 num_rows += 1
-            read_fn = self._create_parallel_read_fn(i, parallelism)
+            read_fn = self._create_parallel_read_fn(i, parallelism, per_task_row_limit)
             metadata = BlockMetadata(
                 num_rows=num_rows,
                 size_bytes=None,
@@ -200,7 +215,9 @@ class SQLDatasource(Datasource):
             _execute(cursor, f"SELECT COUNT(*) FROM ({self.sql}) as T", self.sql_params)
             return cursor.fetchone()[0]
 
-    def _create_parallel_read_fn(self, task_id: int, parallelism: int):
+    def _create_parallel_read_fn(
+        self, task_id: int, parallelism: int, max_rows: Optional[int] = None
+    ):
         hash_fn = self.shard_hash_fn
         query = (
             f"SELECT * FROM ({self.sql}) as T "
@@ -210,7 +227,7 @@ class SQLDatasource(Datasource):
         def read_fn() -> Iterable[Block]:
             with _connect(self.connection_factory) as cursor:
                 _execute(cursor, query, self.sql_params)
-                block = _cursor_to_block(cursor)
+                block = _cursor_to_block(cursor, max_rows)
                 return [block]
 
         return read_fn
