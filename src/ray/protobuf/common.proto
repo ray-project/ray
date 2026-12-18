@@ -1026,8 +1026,8 @@ message TaskResourceUsage {
   optional int64 start_memory_bytes = 3;
   // The highest value of the same memory while the task ran, sampled every 100 ms.
   optional int64 peak_memory_bytes = 4;
-  // Bytes read from and written to disk, including by child processes that the task started
-  // and waited for. Excludes reads that the page cache served, and network traffic.
+  // Bytes read from and written to disk, including by child processes that the task
+  // started and waited for. Excludes network traffic and reads from the page cache.
   optional int64 disk_read_bytes = 5;
   optional int64 disk_write_bytes = 6;
 }
