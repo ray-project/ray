@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import MockDate from "mockdate";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import React from "react";
+import { PER_JOB_PAGE_REFRESH_INTERVAL_MS } from "../common/constants";
 import { Task, TypeTaskStatus, TypeTaskType } from "../type/task";
 import { TEST_APP_WRAPPER } from "../util/test-utils";
 import TaskTable from "./TaskTable";
@@ -37,12 +37,14 @@ const visibleTaskIds = () =>
     .map((link) => link.textContent);
 
 describe("TaskTable duration sorting", () => {
-  afterEach(() => MockDate.reset());
+  afterEach(() => {
+    jest.useRealTimers();
+  });
 
   it("sorts all matching tasks and returns to the first page", () => {
     const tasks = [
       task("task-match-mid", 1000, 1500),
-      { ...task("task-excluded", 1000, 9000), job_id: "other" },
+      { ...task("task-excluded", 1000, 9000), job_id: "other", name: "long" },
       task("task-match-short", 2000, 2010),
       task("task-match-long", 1000, 2500),
     ];
@@ -64,10 +66,54 @@ describe("TaskTable duration sorting", () => {
     fireEvent.click(button);
     expect(header).toHaveAttribute("aria-sort", "ascending");
     expect(visibleTaskIds()).toEqual(["task-match-short", "task-match-mid"]);
+
+    const nameFilter = screen.getByRole("combobox", { name: "Name" });
+    fireEvent.focus(nameFilter);
+    fireEvent.change(nameFilter, { target: { value: "long" } });
+    expect(visibleTaskIds()).toEqual(["task-match-long"]);
+    fireEvent.change(nameFilter, { target: { value: "" } });
+    expect(visibleTaskIds()).toEqual(["task-match-short", "task-match-mid"]);
+  });
+
+  it("moves a running task onto the first page when its duration overtakes a finished task", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(20000);
+    const tasks = [
+      task("task-finished", 1000, 11000),
+      { ...task("task-running", 15000, null), state: TypeTaskStatus.RUNNING },
+    ];
+    render(<TaskTable tasks={tasks} />, { wrapper: TEST_APP_WRAPPER });
+    fireEvent.change(screen.getByLabelText("Page Size"), {
+      target: { value: "1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Duration" }));
+    expect(visibleTaskIds()).toEqual(["task-finished"]);
+
+    act(() => {
+      jest.advanceTimersByTime(PER_JOB_PAGE_REFRESH_INTERVAL_MS);
+    });
+    expect(visibleTaskIds()).toEqual(["task-running"]);
+  });
+
+  it("keeps the state counters in place when sorting", () => {
+    const tasks = [
+      task("task-short", 1000, 2000),
+      { ...task("task-long", 1000, 4000), state: TypeTaskStatus.FAILED },
+    ];
+    render(<TaskTable tasks={tasks} />, { wrapper: TEST_APP_WRAPPER });
+    const counterOrder = () =>
+      screen
+        .getAllByText(/^(FINISHED|FAILED)$/, { ignore: "table *" })
+        .map((node) => node.textContent);
+    expect(counterOrder()).toEqual(["FINISHED", "FAILED"]);
+    fireEvent.click(screen.getByRole("button", { name: "Duration" }));
+    expect(visibleTaskIds()).toEqual(["task-long", "task-short"]);
+    expect(counterOrder()).toEqual(["FINISHED", "FAILED"]);
   });
 
   it("uses elapsed time for running tasks, keeps ties stable and missing durations last", () => {
-    MockDate.set(3000);
+    jest.useFakeTimers();
+    jest.setSystemTime(3000);
     const tasks = [
       {
         ...task("task-pending", null, null),
@@ -96,9 +142,14 @@ describe("TaskTable duration sorting", () => {
       "task-pending",
     ]);
 
-    MockDate.set(5000);
+    jest.setSystemTime(5000);
     rerender(<TaskTable tasks={tasks} />);
-    expect(visibleTaskIds()[0]).toBe("task-running");
+    expect(visibleTaskIds()).toEqual([
+      "task-first",
+      "task-second",
+      "task-running",
+      "task-pending",
+    ]);
     rerender(<TaskTable tasks={[...tasks, task("task-zero", 1000, 1000)]} />);
     expect(visibleTaskIds()).toEqual([
       "task-zero",

@@ -16,9 +16,11 @@ import {
 import Autocomplete from "@mui/material/Autocomplete";
 import Pagination from "@mui/material/Pagination";
 import { sortBy } from "lodash";
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
+import { useInterval } from "usehooks-ts";
 import { CodeDialogButton } from "../common/CodeDialogButton";
+import { PER_JOB_PAGE_REFRESH_INTERVAL_MS } from "../common/constants";
 import { DurationText } from "../common/DurationText";
 import { ActorLink, NodeLink } from "../common/links";
 import {
@@ -60,25 +62,37 @@ const TaskTable = ({
   const [taskIdFilterValue, setTaskIdFilterValue] = useState(filterToTaskId);
   const [pageSize, setPageSize] = useState(10);
   const [durationOrder, setDurationOrder] = useState<Order | false>(false);
-  const sortedTasks = useMemo(() => {
-    if (!durationOrder) {
-      return tasks;
-    }
+  const [, setRefreshCount] = useState(0);
+  const filteredTasks = tasks.filter(filterFunc);
+
+  // SWR can reuse the task list while running durations keep increasing.
+  const refreshDurations =
+    durationOrder &&
+    filteredTasks.some(
+      ({ start_time_ms, end_time_ms }) =>
+        start_time_ms && start_time_ms > 0 && !end_time_ms,
+    );
+  useInterval(
+    () => setRefreshCount((count) => count + 1),
+    refreshDurations ? PER_JOB_PAGE_REFRESH_INTERVAL_MS : null,
+  );
+
+  let sortedTasks = filteredTasks;
+  if (durationOrder) {
     const now = Date.now();
-    return sortBy(tasks, ({ start_time_ms, end_time_ms }) => {
+    sortedTasks = sortBy(filteredTasks, ({ start_time_ms, end_time_ms }) => {
       if (!start_time_ms || start_time_ms <= 0) {
         return Infinity;
       }
       const duration = (end_time_ms || now) - start_time_ms;
       return durationOrder === "desc" ? -duration : duration;
     });
-  }, [tasks, durationOrder]);
-  const taskList = sortedTasks.filter(filterFunc);
+  }
   const {
     items: list,
     constrainedPage,
     maxPage,
-  } = sliceToPage(taskList, pageNo, pageSize);
+  } = sliceToPage(sortedTasks, pageNo, pageSize);
 
   const toggleDurationOrder = () => {
     setDurationOrder((order) => (order === "desc" ? "asc" : "desc"));
@@ -213,7 +227,7 @@ const TaskTable = ({
           />
         </div>
         <div>
-          <StateCounter type="task" list={taskList} />
+          <StateCounter type="task" list={filteredTasks} />
         </div>
       </div>
       <Box sx={{ overflowX: "scroll" }}>
@@ -224,7 +238,7 @@ const TaskTable = ({
                 <TableCell
                   align="center"
                   key={label}
-                  sortDirection={sortable && durationOrder}
+                  sortDirection={sortable ? durationOrder : false}
                 >
                   <Box
                     display="flex"
