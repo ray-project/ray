@@ -240,10 +240,12 @@ if __name__ == "__main__":
     app.router.add_post("/remove_worker_container", remove_worker_container)
 
     loop = get_or_create_event_loop()
-    # No need to await this task. The session directory is named after the session.
+    # Not awaited; the variable keeps the task from being garbage collected.
     remove_containers_task = loop.create_task(
         remove_worker_containers_from_earlier_sessions(
-            os.path.basename(os.path.normpath(args.session_dir)), agent._logger
+            # The session directory is named after the session.
+            os.path.basename(os.path.normpath(args.session_dir)),
+            agent._logger,
         )
     )
     check_raylet_task = None

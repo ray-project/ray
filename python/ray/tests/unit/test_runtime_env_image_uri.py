@@ -11,12 +11,14 @@ import pytest
 
 from ray._private.authentication_test_utils import reset_auth_token_state
 from ray._private.runtime_env import image_uri
+from ray._private.runtime_env.agent import runtime_env_agent
 from ray._private.runtime_env.context import RuntimeEnvContext, expand_run_option
 from ray._private.runtime_env.image_uri import (
     _modify_context_impl,
     remove_worker_container,
     remove_worker_containers_from_earlier_sessions,
 )
+from ray.core.generated import runtime_env_agent_pb2
 from ray.core.generated.common_pb2 import Language
 
 TOKEN = "secret-token-value"
@@ -371,15 +373,79 @@ def test_user_container_name_fails_setup(auth_env, run_options):
         )
 
 
+def test_expanded_container_name_fails_launch(auth_env):
+    context = RuntimeEnvContext(env_vars={"OPT": "--name=mine"})
+
+    with pytest.raises(ValueError, match="can.t contain --name"):
+        _launch(context, run_options=["$OPT"])
+
+
+@pytest.mark.parametrize(
+    "run_options",
+    [["--restart=always"], ["--restart", "on-failure"], ["--restart=on-failure:3"]],
+)
+def test_restart_policy_fails_setup(auth_env, run_options):
+    with pytest.raises(ValueError, match="can't contain --restart"):
+        _modify_context_impl(
+            "fake-image",
+            "/fake/default_worker.py",
+            run_options,
+            RuntimeEnvContext(),
+            logging.getLogger(__name__),
+            "/tmp/ray",
+        )
+
+
+@pytest.mark.parametrize(
+    "run_options,expected",
+    [
+        (["--restart=no"], ["--restart=no"]),
+        (["--restart", "no"], ["--restart", "no"]),
+        (["--restart=$POLICY"], ["--restart=no"]),
+        (["--restart", "${POLICY}"], ["--restart", "no"]),
+    ],
+)
+def test_restart_no_is_allowed(auth_env, run_options, expected):
+    context = RuntimeEnvContext(env_vars={"POLICY": "no"})
+
+    argv, _ = _launch(context, run_options=run_options)
+
+    start = argv.index(expected[0])
+    assert argv[start : start + len(expected)] == expected
+
+
+def test_expanded_restart_policy_fails_launch(auth_env):
+    context = RuntimeEnvContext(env_vars={"POLICY": "always"})
+
+    with pytest.raises(ValueError, match="can't contain --restart"):
+        _launch(context, run_options=["--restart=$POLICY"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
+def test_containers_from_earlier_sessions_are_logged(fake_podman, monkeypatch, caplog):
+    monkeypatch.setenv("FAKE_PODMAN_STDOUT", "c0ffee\nbeef\n")
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(
+            remove_worker_containers_from_earlier_sessions(
+                SESSION_NAME, logging.getLogger(__name__)
+            )
+        )
+
+    assert "c0ffee" in caplog.text
+    assert "beef" in caplog.text
+
+
 @pytest.fixture
-def fake_podman(monkeypatch, tmp_path):
+def fake_podman(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Puts a `podman` on PATH that appends its arguments to the returned file."""
     calls = tmp_path / "podman_calls"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     podman = bin_dir / "podman"
     podman.write_text(
-        f'#!/bin/sh\necho "$@" >> {calls}\nexit "${{FAKE_PODMAN_EXIT:-0}}"\n'
+        f'#!/bin/sh\necho "$@" >> {calls}\nprintf "%s" "$FAKE_PODMAN_STDOUT"\n'
+        'exit "${FAKE_PODMAN_EXIT:-0}"\n'
     )
     podman.chmod(podman.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
@@ -391,7 +457,7 @@ def test_remove_worker_container_retries_by_name(fake_podman, monkeypatch):
     waits = []
     real_sleep = asyncio.sleep
 
-    async def record_sleep(delay_s):
+    async def record_sleep(delay_s: float) -> None:
         waits.append(delay_s)
         await real_sleep(0)
 
@@ -435,15 +501,93 @@ def test_failed_container_removal_is_logged(fake_podman, monkeypatch, caplog):
     assert "exit code 125" in caplog.text
 
 
-def test_no_removal_without_podman(monkeypatch, tmp_path):
+def test_no_removal_without_podman(monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("PATH", str(tmp_path))
 
-    # Must not raise: a node without Podman starts normally.
-    asyncio.run(
-        remove_worker_containers_from_earlier_sessions(
-            SESSION_NAME, logging.getLogger(__name__)
+    # A node without Podman starts normally, without trying to run it.
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(
+            remove_worker_containers_from_earlier_sessions(
+                SESSION_NAME, logging.getLogger(__name__)
+            )
         )
+
+    assert [r for r in caplog.records if r.name == __name__] == []
+
+
+@pytest.mark.parametrize("missing_flag", ["--worker-id", "--session-name"])
+def test_launch_without_worker_arg_fails(auth_env, missing_flag):
+    context = RuntimeEnvContext()
+    _modify_context_impl(
+        "fake-image",
+        "/fake/default_worker.py",
+        [],
+        context,
+        logging.getLogger(__name__),
+        "/tmp/ray",
     )
+    args = [arg for arg in WORKER_ARGS if not arg.startswith(f"{missing_flag}=")]
+
+    with mock.patch.object(os, "execvpe") as execvpe:
+        with pytest.raises(ValueError, match=missing_flag):
+            context.exec_worker(args, Language.PYTHON)
+    execvpe.assert_not_called()
+
+
+def _remove_worker_container_request(
+    worker_id: str, runtime_env: str
+) -> Tuple[int, List[str]]:
+    """Returns the reply status and the worker IDs whose removal started."""
+    removed = []
+
+    async def fake_remove(worker_id: str, logger: logging.Logger) -> None:
+        removed.append(worker_id)
+
+    agent = mock.Mock(
+        _logger=logging.getLogger(__name__),
+        _node_prefix="",
+        _container_removal_tasks=set(),
+    )
+    request = runtime_env_agent_pb2.RemoveWorkerContainerRequest(
+        worker_id=worker_id, serialized_runtime_env=runtime_env
+    )
+
+    async def call() -> runtime_env_agent_pb2.RemoveWorkerContainerReply:
+        reply = await runtime_env_agent.RuntimeEnvAgent.RemoveWorkerContainer(
+            agent, request
+        )
+        await asyncio.gather(*agent._container_removal_tasks)
+        return reply
+
+    with mock.patch.object(runtime_env_agent, "remove_worker_container", fake_remove):
+        reply = asyncio.run(call())
+    return reply.status, removed
+
+
+@pytest.mark.parametrize(
+    "runtime_env,removes",
+    [
+        ('{"image_uri": "fake-image"}', True),
+        ('{"container": {"image": "fake-image"}}', True),
+        ('{"pip": ["requests"]}', False),
+    ],
+)
+def test_agent_removes_only_container_workers(runtime_env, removes):
+    status, removed = _remove_worker_container_request(WORKER_ID, runtime_env)
+
+    assert status == runtime_env_agent_pb2.AGENT_RPC_STATUS_OK
+    assert removed == ([WORKER_ID] if removes else [])
+
+
+@pytest.mark.parametrize(
+    "worker_id,runtime_env",
+    [("not-hex", '{"image_uri": "fake-image"}'), (WORKER_ID, "not json")],
+)
+def test_agent_rejects_invalid_remove_request(worker_id, runtime_env):
+    status, removed = _remove_worker_container_request(worker_id, runtime_env)
+
+    assert status == runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED
+    assert removed == []
 
 
 if __name__ == "__main__":

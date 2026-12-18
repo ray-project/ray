@@ -18,12 +18,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
@@ -149,6 +151,9 @@ static int GetReferenceCount(const std::string &serialized_runtime_env) {
 static bool hold_runtime_env_replies = false;
 static int num_held_runtime_env_requests = 0;
 
+// Written on the io thread, read on the test thread.
+static std::mutex removed_container_worker_ids_mutex;
+static std::condition_variable removed_container_worker_ids_changed;
 static std::vector<WorkerID> removed_container_worker_ids;
 
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
@@ -186,7 +191,9 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
 
   void RemoveWorkerContainer(const WorkerID &worker_id,
                              const std::string &serialized_runtime_env) override {
+    std::lock_guard<std::mutex> lock(removed_container_worker_ids_mutex);
     removed_container_worker_ids.push_back(worker_id);
+    removed_container_worker_ids_changed.notify_all();
   };
 };
 
@@ -2428,8 +2435,16 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer) {
-  removed_container_worker_ids.clear();
+  {
+    std::lock_guard<std::mutex> lock(removed_container_worker_ids_mutex);
+    removed_container_worker_ids.clear();
+  }
   PopWorkerStatus status;
+  // A worker without a runtime env never runs in a container. It starts first, so its
+  // registration timeout has already fired when the container worker's removal is
+  // recorded, and the single recorded ID below shows it asked for no removal.
+  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
   const LeaseSpecification container_lease_spec =
       ExampleLeaseSpec(ActorID::Nil(),
                        Language::PYTHON,
@@ -2437,18 +2452,18 @@ TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer
                        {},
                        LeaseID::FromRandom(),
                        ExampleRuntimeEnvInfoFromString(R"({"image_uri": "fake"})"));
-
   ASSERT_EQ(worker_pool_->PopWorkerSync(container_lease_spec, false, &status), nullptr);
   ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
-  const WorkerID timed_out_worker_id =
+  const WorkerID container_worker_id =
       worker_pool_->GetWorkerId(worker_pool_->LastStartedWorkerProcess()->GetId());
-  ASSERT_EQ(removed_container_worker_ids, std::vector<WorkerID>{timed_out_worker_id});
 
-  // A worker without a runtime env never runs in a container.
-  removed_container_worker_ids.clear();
-  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
-  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
-  ASSERT_TRUE(removed_container_worker_ids.empty());
+  // The pop request's timer can fire before the worker's registration timer.
+  std::unique_lock<std::mutex> lock(removed_container_worker_ids_mutex);
+  ASSERT_TRUE(
+      removed_container_worker_ids_changed.wait_for(lock, std::chrono::seconds(10), [] {
+        return !removed_container_worker_ids.empty();
+      }));
+  ASSERT_EQ(removed_container_worker_ids, std::vector<WorkerID>{container_worker_id});
   worker_pool_->ClearProcesses();
 }
 

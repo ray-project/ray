@@ -24,6 +24,38 @@ def worker_container_name(worker_id: str) -> str:
     return f"ray-worker-{worker_id}"
 
 
+def check_run_options(run_options: List[str], expanded: bool = True) -> None:
+    """Raises ValueError on run options that conflict with how Ray starts workers.
+
+    Ray names each worker container so it can remove the container if the
+    worker fails to start, and starts it with `--rm`, which Podman refuses
+    together with a restart policy other than `no`.
+
+    Args:
+        run_options: The `container.run_options` items.
+        expanded: False before `$NAME` expansion, when a policy that references
+            a variable can't be checked yet.
+    """
+    if any(o == "--name" or o.startswith("--name=") for o in run_options):
+        raise ValueError(
+            "container.run_options can't contain --name. Ray names each worker "
+            "container so it can remove the container if the worker fails to start."
+        )
+    for i, option in enumerate(run_options):
+        if option == "--restart":
+            policy = run_options[i + 1] if i + 1 < len(run_options) else ""
+        elif option.startswith("--restart="):
+            policy = option[len("--restart=") :]
+        else:
+            continue
+        if policy != "no" and (expanded or "$" not in policy):
+            raise ValueError(
+                "container.run_options can't contain --restart other than "
+                "--restart=no. Ray starts each worker container with --rm, which "
+                "Podman doesn't allow together with a restart policy."
+            )
+
+
 def _worker_arg(passthrough_args: List[str], flag: str) -> str:
     prefix = f"{flag}="
     for arg in passthrough_args:
@@ -208,8 +240,12 @@ class RuntimeEnvContext:
         # environment plus the values the container gets, with the job's
         # env_vars as written, without the ${VAR} expansion update_envs applies.
         run_option_env = {**launcher_env, **self.env_vars, **self.container["env_vars"]}
-        for run_option in self.container["run_options"]:
-            cmd.append(expand_run_option(run_option, run_option_env))
+        run_options = [
+            expand_run_option(run_option, run_option_env)
+            for run_option in self.container["run_options"]
+        ]
+        check_run_options(run_options)
+        cmd.extend(run_options)
         cmd.extend(
             [
                 "--entrypoint",

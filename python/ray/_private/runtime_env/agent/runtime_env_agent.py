@@ -768,7 +768,11 @@ class RuntimeEnvAgent:
         Replies without waiting for the removal, which retries for a minute.
         """
         try:
-            worker_id = ray.WorkerID.from_hex(request.worker_id).hex()
+            # from_hex returns the nil ID instead of raising on a malformed hex string.
+            worker_id = ray.WorkerID.from_hex(request.worker_id)
+            if worker_id.is_nil():
+                raise ValueError(f"Malformed worker ID {request.worker_id!r}.")
+            worker_id = worker_id.hex()
             runtime_env = RuntimeEnv.deserialize(request.serialized_runtime_env)
         except Exception as e:
             return runtime_env_agent_pb2.RemoveWorkerContainerReply(
