@@ -594,7 +594,9 @@ class TestExperimentalActorPool(unittest.TestCase):
             "_recompute_output_backpressure",
             lambda _id: (backpressured["value"], backpressured["value"]),
         ):
-            pool.refresh_actor_state()
+            # An idle actor's budget changes only through its outputs, which
+            # report it; ``refresh_actor_state`` re-syncs only busy actors.
+            pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
             # Its output is consumed: budget freed.
