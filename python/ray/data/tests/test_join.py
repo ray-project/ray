@@ -2580,6 +2580,45 @@ def test_join_condition_requires_keys(ray_start_regular_shared_2_cpus):
         left.join(right, "inner", num_partitions=4, on=("k",), condition="a == b")
 
 
+def test_join_missing_payload_keeps_suffixes(ray_start_regular_shared_2_cpus):
+    import pyarrow as pa
+
+    left = ray.data.from_arrow(
+        [pa.table({"k": [1], "score": [7]}), pa.table({"k": [2, 3, 4, 5]})]
+    )
+    right = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4, 5], "score": [9] * 5}))
+    result = left.join(
+        right,
+        join_type="inner",
+        on=("k",),
+        num_partitions=4,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).take_all()
+    expected = [
+        {"k": k, "score_l": 7 if k == 1 else None, "score_r": 9} for k in range(1, 6)
+    ]
+    assert sorted(result, key=lambda row: row["k"]) == expected
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_join_scan_filter_prunes_entire_input(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"k": [1]}), tmp_path / "left.parquet")
+    pq.write_table(pa.table({"k": [1], "score": [5]}), tmp_path / "right.parquet")
+    left = ray.data.read_parquet(str(tmp_path / "left.parquet"))
+    right = ray.data.read_parquet(str(tmp_path / "right.parquet"))
+    result = left.join(right, join_type="inner", on=("k",), num_partitions=2).filter(
+        expr=col("score") > 10
+    )
+    assert result.take_all() == []
+    assert result.schema().names == ["k", "score"]
+
+
 if __name__ == "__main__":
     import sys
 
