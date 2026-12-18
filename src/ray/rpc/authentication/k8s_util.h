@@ -34,6 +34,11 @@ extern std::once_flag k8s_client_config_flag;
 /// Initializes the Kubernetes client configuration from the in-cluster environment.
 void InitK8sClientConfig();
 
+/// Makes the client read the service account CA certificate and token from these paths
+/// instead of the in-cluster ones.
+/// Testing only. Call it before InitK8sClientConfig.
+void SetServiceAccountPaths(std::string ca_cert_path, std::string sa_token_path);
+
 /// Performs an HTTP POST request to the Kubernetes API server.
 /// \param path The API path for the request.
 /// \param body The JSON body of the request.
