@@ -38,7 +38,11 @@ from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
     MapTransformer,
 )
-from ray.data._internal.execution.resource_bank import LiveObjStore, ResourceBankBase
+from ray.data._internal.execution.resource_bank import (
+    ActorOutputCounts,
+    LiveObjStore,
+    ResourceBankBase,
+)
 from ray.data._internal.experimental.execution.operators import (
     actor_pool as pool_mod,
     actor_pool_map_operator as op_mod,
@@ -2439,16 +2443,16 @@ def test_slot_usage_leaves_out_actors_blocked_only_by_withheld_outputs():
 def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, expected):
     """Withheld outputs count as pulled; leaving them out gives back their
     bytes and blocks."""
-    live = SimpleNamespace(
+    live = LiveObjStore(
         num_pulled_output_bytes=100,
         num_pulled_output_blocks=4,
-        num_prebuffered_output_bytes=0,
-        num_prebuffered_output_blocks=0,
         num_withheld_output_bytes=60,
         num_withheld_output_blocks=3,
     )
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
-    pool._resource_bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    pool._resource_bank = SimpleNamespace(
+        get_actor_output_counts=lambda actor_id: ActorOutputCounts.from_live(live)
+    )
     pool.output_bytes_limit = lambda actor_id: 100
     pool.output_count_limit = lambda actor_id: 4
 

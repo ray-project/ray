@@ -83,7 +83,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     TaskPullRequest,
 )
 from ray.data._internal.execution.resource_bank import (
-    LiveObjStore,
+    ActorOutputCounts,
     ResourceBankBase,
     is_cross_node_transfer,
 )
@@ -405,26 +405,26 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         have once its plans release them."""
         return self._pull_budget(
             actor_id,
-            self.resource_bank.live_object_store(actor_id=actor_id),
+            self.resource_bank.get_actor_output_counts(actor_id=actor_id),
             count_withheld=count_withheld,
         )
 
     def _pull_budget(
-        self, actor_id: ActorId, live: LiveObjStore, *, count_withheld: bool
+        self, actor_id: ActorId, counts: ActorOutputCounts, *, count_withheld: bool
     ) -> TaskPullRequest:
-        """``output_pull_budget`` from the actor's live object store use."""
-        pulled_bytes = live.num_pulled_output_bytes
-        pulled_blocks = live.num_pulled_output_blocks
+        """``output_pull_budget`` from the actor's output counts."""
+        pulled_bytes = counts.pulled_bytes
+        pulled_blocks = counts.pulled_blocks
         if not count_withheld:
             # Withheld outputs are part of the pulled counts; take them out.
             # Clamp at zero so a negative difference can't inflate the budget.
-            pulled_bytes = max(0, pulled_bytes - live.num_withheld_output_bytes)
-            pulled_blocks = max(0, pulled_blocks - live.num_withheld_output_blocks)
+            pulled_bytes = max(0, pulled_bytes - counts.withheld_bytes)
+            pulled_blocks = max(0, pulled_blocks - counts.withheld_blocks)
         max_bytes_to_read = max(
             0.0,
             self.output_bytes_limit(actor_id=actor_id)
             - pulled_bytes
-            - live.num_prebuffered_output_bytes,
+            - counts.prebuffered_bytes,
         )
         # NOTE: This can go below 0 when the user specified a max_output_per_actor
         # less than _generator_backpressure_num_objects
@@ -432,7 +432,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             0.0,
             self.output_count_limit(actor_id=actor_id)
             - pulled_blocks
-            - live.num_prebuffered_output_blocks,
+            - counts.prebuffered_blocks,
         )
         return TaskPullRequest(
             bytes_to_read=max_bytes_to_read,
@@ -458,19 +458,17 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Whether ``actor_id`` is output-backpressured with withheld outputs
         counted, and with them left out, from one read of its object store
         use."""
-        live = self.resource_bank.live_object_store(actor_id=actor_id)
+        counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
         zero = TaskPullRequest.zero()
         counted = not self._pull_budget(
-            actor_id, live, count_withheld=True
+            actor_id, counts, count_withheld=True
         ).all_fields_gt(zero)
         # Leaving withheld outputs out only adds budget, so it changes the
         # answer only for a backpressured actor that withholds some.
-        if not counted or (
-            live.num_withheld_output_bytes == 0 and live.num_withheld_output_blocks == 0
-        ):
+        if not counted or (counts.withheld_bytes == 0 and counts.withheld_blocks == 0):
             return counted, counted
         left_out = not self._pull_budget(
-            actor_id, live, count_withheld=False
+            actor_id, counts, count_withheld=False
         ).all_fields_gt(zero)
         return counted, left_out
 
@@ -1438,13 +1436,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         if state.num_tasks_in_flight > 0:
             return False
-        live = self.resource_bank.live_object_store(actor_id=state.actor_id)
-        return live.all_outputs_consumed()
+        return self._num_outstanding_outputs(state) == 0
 
     def _num_outstanding_outputs(self, state: _ExperimentalActorState) -> int:
         """Output blocks the ResourceBank still counts against this actor."""
-        live = self.resource_bank.live_object_store(actor_id=state.actor_id)
-        return live.get_output_blocks()
+        return self.resource_bank.get_actor_output_counts(
+            actor_id=state.actor_id
+        ).output_blocks()
 
     def _cancel_draining(self, actor: ActorHandle, cause: str) -> None:
         """Return a draining actor to the normal lifecycle.
@@ -1882,11 +1880,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ]
         unused_by_lender: Dict[ActorId, int] = {}
         for lender in lenders:
-            lender_live = self.resource_bank.live_object_store(actor_id=lender.actor_id)
+            lender_counts = self.resource_bank.get_actor_output_counts(
+                actor_id=lender.actor_id
+            )
             unused_by_lender[lender.actor_id] = int(
                 lender.max_num_output_bytes
-                - lender_live.num_pulled_output_bytes
-                - lender_live.num_prebuffered_output_bytes
+                - lender_counts.pulled_bytes
+                - lender_counts.prebuffered_bytes
             )
         # Draining peers lend first: their budget is leaving the node anyway,
         # so the loan costs nothing that stays. Then the most unused, so a
