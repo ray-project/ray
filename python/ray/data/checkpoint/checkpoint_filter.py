@@ -191,6 +191,10 @@ class CheckpointManager(abc.ABC):
     checkpoint filter operator is not added to the plan.
     """
 
+    # Declared on the class so subclasses whose ``__init__`` doesn't call this
+    # one still have it.
+    _num_loaded_ids: Optional[int] = None
+
     def __init__(
         self,
         checkpoint_config: CheckpointConfig,
@@ -217,6 +221,13 @@ class CheckpointManager(abc.ABC):
             checkpoint_config.checkpoint_path
         )
         self._data_context = data_context
+
+    @property
+    def num_loaded_ids(self) -> Optional[int]:
+        """Number of IDs in the checkpoint the last ``load_checkpoint`` call
+        loaded, for usage stats. ``None`` before a load, and for managers that
+        don't record it."""
+        return self._num_loaded_ids
 
     def load_checkpoint(
         self,
@@ -246,7 +257,7 @@ class CheckpointManager(abc.ABC):
         loaded = self._load_checkpoint_block(data_file_dir, data_file_filesystem)
         if loaded is None:
             return None, 0
-        block_ref, schema = loaded
+        block_ref, schema, self._num_loaded_ids = loaded
 
         # Convert arrow-typed ids to sorted numpy-typed ids.
         # Note: the convert is very time-consuming.
@@ -276,7 +287,7 @@ class CheckpointManager(abc.ABC):
         self,
         data_file_dir: Optional[str] = None,
         data_file_filesystem: Optional["pyarrow.fs.FileSystem"] = None,
-    ) -> Optional[Tuple[ObjectRef[Block], Schema]]:
+    ) -> Optional[Tuple[ObjectRef[Block], Schema, int]]:
         """Clean pending checkpoints, then load the committed IDs as one block.
 
         The IDs pass through :meth:`_preprocess_data_pipeline` first. Shared by
@@ -289,8 +300,8 @@ class CheckpointManager(abc.ABC):
                 :meth:`load_checkpoint`.
 
         Returns:
-            The block ref and its schema, or None when there are no committed
-            checkpoint rows.
+            The block ref, its schema and its row count, or None when there
+            are no committed checkpoint rows.
         """
         logger.info(
             "Loading checkpoint from %s, this could take a while.", self.checkpoint_path
@@ -368,7 +379,7 @@ class CheckpointManager(abc.ABC):
         metadata: BlockMetadata = ref_bundle.blocks[0].metadata
         # Validate the loaded checkpoint
         self._validate_loaded_checkpoint(schema, metadata)
-        return block_ref, schema
+        return block_ref, schema, ref_bundle.num_rows()
 
     def _clean_pending_checkpoints(
         self,
@@ -528,7 +539,7 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
         loaded = self._load_checkpoint_block(data_file_dir, data_file_filesystem)
         if loaded is None:
             return GeneratedIdCheckpoint()
-        block_ref, _ = loaded
+        block_ref, _, _ = loaded
         compacted = BlockAccessor.for_block(ray.get(block_ref)).to_arrow()
         checkpoint = _checkpoint_from_compacted(compacted)
         logger.info(

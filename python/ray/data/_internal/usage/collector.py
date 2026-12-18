@@ -135,6 +135,26 @@ class LineageReconstructionInfo:
 
 
 @dataclass(frozen=True)
+class CheckpointInfo:
+    """How much work the checkpoint already covered when this execution
+    started, read from the loaded checkpoint rather than from task metrics."""
+
+    # Whether this run resumed from a checkpoint with committed rows.
+    checkpoint_restored: bool
+    # ``id_column`` checkpoints: number of IDs in the loaded checkpoint. ``None`` for
+    # ``generated_id_column`` checkpoints, and from a custom checkpoint manager
+    # that doesn't report it.
+    checkpoint_num_committed_ids: Optional[int] = None
+    # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of
+    # files or row groups the loaded checkpoint records as fully committed. ``None``
+    # for ``id_column`` checkpoints.
+    checkpoint_num_done_read_units: Optional[int] = None
+    # ``generated_id_column`` checkpoints: number of row groups the loaded
+    # checkpoint records as partly committed. ``None`` for ``id_column`` checkpoints.
+    checkpoint_num_partial_row_groups: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class PipelinePerf:
     bytes_spilled: Optional[int]
     oom_kills: Optional[int] = None
@@ -147,6 +167,8 @@ class PipelinePerf:
     # Peak USS (heap) memory of each finished task, across all operators.
     task_max_uss_bytes: Optional[MemoryStats] = None
     lineage_reconstruction: Optional[LineageReconstructionInfo] = None
+    # Set only when the planner enabled checkpointing for this execution.
+    checkpoint: Optional[CheckpointInfo] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +203,16 @@ OpConfigFn = Callable[[LogicalOperator], Optional[OpConfig]]
 # Allows subclasses to add custom anonymization logic.
 OpNameFn = Callable[[LogicalOperator], str]
 
+
+def _checkpoint_write_num_threads(executor: "StreamingExecutor") -> Optional[int]:
+    config = executor.checkpoint_config
+    # ``CheckpointConfig`` doesn't validate this argument, so record it only
+    # when it's an int. Any other value could be free-form user data.
+    if config is None or not isinstance(config.write_num_threads, int):
+        return None
+    return config.write_num_threads
+
+
 # Settings the ``StreamingExecutor`` ran with, recorded with each execution and
 # keyed by name. Each maps to how to read it off the executor. Only add fields
 # whose values are not user-defined data (no paths, names, or free-form strings).
@@ -188,6 +220,11 @@ _EXECUTION_SETTINGS: Dict[str, Callable[["StreamingExecutor"], Any]] = {
     "enable_ray_data_reconstruction": lambda executor: (
         executor.ray_data_reconstruction_enabled
     ),
+    "checkpoint_enabled": lambda executor: executor.checkpoint_config is not None,
+    "checkpoint_storage_backend": lambda executor: (
+        config.backend.value if (config := executor.checkpoint_config) else None
+    ),
+    "checkpoint_write_num_threads": _checkpoint_write_num_threads,
 }
 
 
@@ -357,6 +394,38 @@ def _logical_op_name_with_id(
         if usage_id is not None:
             return f"{name}-{usage_id}"
     return name
+
+
+def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[CheckpointInfo]:
+    """How this execution resumed from its checkpoint, or ``None`` when the
+    planner didn't enable checkpointing. Only counts, never read unit ids
+    (which hold file paths)."""
+    # Lazy import: importing it at module load is circular with ``ray.data``.
+    from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
+
+    config = executor.checkpoint_config
+    if config is None:
+        return None
+    callback = next(
+        cb for cb in executor._callbacks if isinstance(cb, LoadCheckpointCallback)
+    )
+    if config.has_generated_id_column:
+        checkpoint = callback._generated_id_checkpoint
+        # The checkpoint isn't loaded on runs that don't restore (e.g. later
+        # epochs).
+        num_done = len(checkpoint.done_unit_ids) if checkpoint else 0
+        num_partial = checkpoint.partial_masks.num_rows if checkpoint else 0
+        return CheckpointInfo(
+            checkpoint_restored=num_done + num_partial > 0,
+            checkpoint_num_done_read_units=num_done,
+            checkpoint_num_partial_row_groups=num_partial,
+        )
+    if not callback.id_checkpoint_restored:
+        return CheckpointInfo(checkpoint_restored=False, checkpoint_num_committed_ids=0)
+    return CheckpointInfo(
+        checkpoint_restored=True,
+        checkpoint_num_committed_ids=callback.num_checkpointed_ids,
+    )
 
 
 def collect_memory_stats(
