@@ -948,7 +948,9 @@ Compared with {func}`~ray.data.read_sql`, the default HS2 mode fetches results i
 (native-hive-file-reads)=
 #### Native Hive file reads
 
-Use `read_mode="direct"` to read supported Parquet or ORC Hive tables without partitions using native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, partitions, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+Use `read_mode="direct"` to read supported Parquet or ORC Hive tables with native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+
+For partitioned tables, the driver resolves every registered partition and its actual location through HiveServer2, including multiple keys, escaped values, and custom locations. Only registered locations are listed; duplicate or overlapping locations are rejected. Workers append declared typed partition columns after the data columns. The default-partition marker stays literal for string keys, becomes `TRUE` for the standard BOOLEAN marker, follows `true` or `false` for custom BOOLEAN markers, and becomes `NULL` for other key types, matching the supported HiveServer2 profile. Construction performs a full partition metadata lookup, and partition-column filters apply after the read in this implementation.
 
 Driver and workers need independent storage access. Pass a configured PyArrow `filesystem` when needed. See {func}`~ray.data.read_hive` for client requirements, column mapping, type compatibility, and schema-checking costs.
 
