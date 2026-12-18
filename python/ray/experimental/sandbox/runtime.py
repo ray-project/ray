@@ -1,11 +1,18 @@
 import asyncio
+import collections
+import dataclasses
+import functools
 import json
+import logging
 import os
+import queue
 import tempfile
 import threading
-from typing import Callable, Dict, List, Optional, Union
+import time
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from ray.experimental.sandbox._internal import image_push
+from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
@@ -17,11 +24,384 @@ from ray.experimental.sandbox.backend.registry import (
 )
 from ray.experimental.sandbox.config import (
     SandboxConfig,
+    parse_memory_bytes,
     pop_removed_readonly,
 )
 from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
 from ray.experimental.sandbox.image_manager import ImageManager
 from ray.util.annotations import PublicAPI
+
+logger = logging.getLogger(__name__)
+
+# Warm-pool boots run a few at a time, so filling a pool leaves CPU for the
+# creates that boot cold meanwhile.
+_WARM_BOOT_CONCURRENCY = 4
+# After a warm-pool boot fails (say, its image can't be pulled), its profile
+# boots nothing for a while, and then a timer refills it: a second after the
+# first failure, so that a passing error costs little, then twice as long
+# after each failure that follows, up to this long.
+_WARM_MAX_RETRY_SECONDS = 30.0
+_WARM_FIRST_RETRY_SECONDS = 1.0
+
+
+def _boot_key(cfg: SandboxConfig) -> Optional[tuple]:
+    """What a booted sandbox must share with a create to stand in for it.
+
+    Everything that is fixed when the sandbox boots; ``env``, ``ttl_seconds``
+    and ``timeout_seconds`` are not, except that a GPU sandbox's
+    ``NVIDIA_DRIVER_CAPABILITIES`` sets the driver capabilities runsc allows
+    it at boot. The image counts by its cache entry, so every spelling of
+    one image matches. None for a create no booted sandbox can serve (a
+    custom OCI spec transform).
+    """
+    if cfg._oci_spec_transform_fn is not None:
+        return None
+    return (
+        image_cache_name(cfg.image),
+        float(cfg.cpu or 0.0),
+        parse_memory_bytes(cfg.memory) or 0,
+        cfg.workdir,
+        bool(cfg.rootless),
+        cfg.network,
+        tuple(cfg.dns) if cfg.dns is not None else None,
+        tuple(cfg.cidr_allowlist) if cfg.cidr_allowlist is not None else None,
+        tuple(cfg.capabilities) if cfg.capabilities is not None else None,
+        cfg.shell,
+        parse_memory_bytes(cfg.disk) or 0,
+        bool(cfg._ignore_cgroups),
+        tuple(cfg.gpu_ids or ()),
+        tuple(sorted((cfg.mounts or {}).items())),
+        cfg.oom_score_adj,
+        (cfg.env or {}).get("NVIDIA_DRIVER_CAPABILITIES") if cfg.gpu_ids else None,
+    )
+
+
+# The states of a warm-pool slot.
+_EMPTY = "empty"
+_BOOTING = "booting"
+_READY = "ready"
+_CLAIMED = "claimed"
+_DELETING = "deleting"
+
+
+class _Slot:
+    """A place for one sandbox in a warm pool.
+
+    A slot is empty, booting, ready (booted and not handed out), claimed
+    (handed to a create) or deleting (its sandbox died while ready). It
+    holds one sandbox at a time and boots the next only once the last one
+    is deleted.
+    """
+
+    __slots__ = ("key", "state", "sandbox_id")
+
+    def __init__(self, key: tuple):
+        self.key = key
+        self.state = _EMPTY
+        self.sandbox_id: Optional[str] = None
+
+
+class _WarmPool:
+    """A fixed number of sandbox slots per profile, booted ahead of creates.
+
+    A create that matches a profile takes the sandbox of a ready slot, and
+    the slot stays that sandbox's until it's deleted; only then does the
+    pool boot a new one in it. So a profile never holds more than its size
+    of sandboxes, ready or in use, and creates that find none ready boot
+    outside the pool.
+    """
+
+    def __init__(self, runtime: "SandboxRuntime", profiles: List[Dict[str, Any]]):
+        self._runtime = runtime
+        self._lock = threading.Lock()
+        # Notified whenever a slot fills or empties, and on close, for wait_full.
+        self._changed = threading.Condition(self._lock)
+        # Boot key -> the SandboxConfig its slots boot with.
+        self._profiles: Dict[tuple, SandboxConfig] = {}
+        self._slots: Dict[tuple, List[_Slot]] = {}
+        # Boot key -> its ready slots, in the order they became ready.
+        self._ready: Dict[tuple, collections.deque] = {}
+        # Sandbox ID -> the slot holding it, ready or claimed.
+        self._held: Dict[str, _Slot] = {}
+        self._failed_at: Dict[tuple, float] = {}
+        # Boot key -> how many pauses in a row its failed boots have caused.
+        self._failures: Dict[tuple, int] = {}
+        # Boot key -> the timer that refills a profile once the pause after
+        # its failed boot is over.
+        self._retries: Dict[tuple, threading.Timer] = {}
+        self._closed = False
+        for profile in profiles:
+            kwargs = dict(profile)
+            size = kwargs.pop("size", 0)
+            if kwargs.pop("ttl_seconds", None) is not None:
+                raise ValueError(
+                    f"Invalid warm_pool profile {profile!r}: a profile takes no "
+                    "'ttl_seconds'. A sandbox's TTL starts when a create takes "
+                    "it, so pass ttl_seconds to each create()."
+                )
+            pop_removed_readonly(kwargs)
+            cfg = SandboxConfig(**kwargs)
+            key = _boot_key(cfg)
+            if (
+                key is None
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+                or size <= 0
+            ):
+                raise ValueError(
+                    f"Invalid warm_pool profile {profile!r}: it needs a positive "
+                    "integer 'size' and no _oci_spec_transform_fn."
+                )
+            if key in self._profiles:
+                raise ValueError(
+                    f"Invalid warm_pool profile {profile!r}: an earlier profile "
+                    "boots the same sandboxes (only env and timeout_seconds "
+                    "differ)."
+                )
+            self._profiles[key] = cfg
+            self._slots[key] = [_Slot(key) for _ in range(size)]
+            self._ready[key] = collections.deque()
+        # Boots queue here and run a few at a time. So do the deletes of
+        # sandboxes that died while ready: a pool whose sandboxes died
+        # together would otherwise delete them all at once. The threads are
+        # daemons, so a process that exits without closing its pool starts
+        # none of the boots still queued.
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        total = sum(len(slots) for slots in self._slots.values())
+        self._workers = [
+            threading.Thread(target=self._work, name="sandbox-warm-pool", daemon=True)
+            for _ in range(min(_WARM_BOOT_CONCURRENCY, total))
+        ]
+        for worker in self._workers:
+            worker.start()
+        self.refill_all()
+
+    def _work(self) -> None:
+        """Run queued boots and discards until close queues a None."""
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:
+                # The thread has the jobs behind this one to run.
+                logger.exception("A warm-pool boot or delete failed")
+
+    def with_profile_env(self, cfg: SandboxConfig) -> SandboxConfig:
+        """Give a create that matches a profile the profile's env, under its own.
+
+        A sandbox of the pool booted with its profile's env. A create that
+        finds none ready boots cold, and it gets the same env this way, so a
+        create's env doesn't depend on whether a booted sandbox was free.
+        """
+        profile = self._profiles.get(_boot_key(cfg))
+        if profile is None or not profile.env:
+            return cfg
+        return dataclasses.replace(cfg, env={**profile.env, **(cfg.env or {})})
+
+    def take(self, cfg: SandboxConfig) -> Optional[str]:
+        """Claim a booted sandbox for ``cfg``, or return None.
+
+        The sandbox's slot stays claimed until the sandbox is deleted, so
+        taking one boots nothing.
+        """
+        key = _boot_key(cfg)
+        if key not in self._profiles:
+            return None
+        taken = None
+        with self._lock:
+            ready = self._ready[key]
+            while ready and taken is None:
+                slot = ready.popleft()
+                if slot.state != _READY:  # deleted while it waited
+                    continue
+                if self._runtime.get_status(slot.sandbox_id) == SandboxStatus.RUNNING:
+                    slot.state = _CLAIMED
+                    taken = slot.sandbox_id
+                else:
+                    # Died while ready: free what it holds. Queued under the
+                    # lock, so none lands after close has stopped the workers.
+                    slot.state = _DELETING
+                    self._jobs.put(functools.partial(self._discard, slot.sandbox_id))
+        return taken
+
+    def _discard(self, instance_id: str) -> None:
+        """Delete a sandbox that died while ready, then boot its slot again."""
+        self._delete_quietly(instance_id, "dead warm-pool")
+        self.release(instance_id)
+
+    def _delete_quietly(self, instance_id: str, what: str) -> None:
+        try:
+            self._runtime._backend.delete_sandbox(instance_id)
+        except Exception as exc:
+            logger.warning("Failed to delete %s sandbox %s: %s", what, instance_id, exc)
+
+    def release(self, instance_id: str) -> None:
+        """Empty the slot of a pooled sandbox that's been deleted, and refill it.
+
+        Sandboxes the pool didn't boot are ignored.
+        """
+        with self._lock:
+            slot = self._held.pop(instance_id, None)
+            if slot is None:
+                return
+            slot.state = _EMPTY
+            slot.sandbox_id = None
+            self._changed.notify_all()
+        self.refill(slot.key)
+
+    def _paused_for(self, key: tuple) -> float:
+        """Seconds until a profile whose boot failed boots again, else <= 0."""
+        failed_at = self._failed_at.get(key)
+        if failed_at is None:
+            return 0.0
+        return failed_at + self._retry_delay(key) - time.monotonic()
+
+    def _retry_delay(self, key: tuple) -> float:
+        """How long a profile pauses after its latest failed boot."""
+        doublings = min(self._failures.get(key, 1) - 1, 16)
+        return min(_WARM_MAX_RETRY_SECONDS, _WARM_FIRST_RETRY_SECONDS * 2**doublings)
+
+    def _refill_later(self, key: tuple, delay: float) -> None:
+        """Refill a profile after ``delay`` seconds, unless a timer already will.
+
+        The caller holds the lock.
+        """
+        if self._closed or key in self._retries:
+            return
+        timer = threading.Timer(delay, self._retry, args=(key,))
+        timer.daemon = True
+        self._retries[key] = timer
+        timer.start()
+
+    def _retry(self, key: tuple) -> None:
+        with self._lock:
+            self._retries.pop(key, None)
+        self.refill(key)
+
+    def refill(self, key: tuple) -> None:
+        """Boot a sandbox in each of a profile's empty slots."""
+        with self._lock:
+            if self._closed:
+                return
+            paused_for = self._paused_for(key)
+            if paused_for > 0:
+                self._refill_later(key, paused_for)
+                return
+            for slot in self._slots[key]:
+                if slot.state == _EMPTY:
+                    slot.state = _BOOTING
+                    # Queued under the lock, so none lands after close has
+                    # stopped the workers.
+                    self._jobs.put(functools.partial(self._boot, slot))
+
+    def refill_all(self) -> None:
+        for key in self._profiles:
+            self.refill(key)
+
+    def _boot(self, slot: _Slot) -> None:
+        instance_id = None
+        failed = False
+        with self._lock:
+            # Another boot of this profile failed while this one queued: the
+            # timer that failure started refills the profile.
+            boot = not self._closed and self._paused_for(slot.key) <= 0
+        if boot:
+            try:
+                instance_id = self._runtime._backend.create_sandbox(
+                    self._profiles[slot.key]
+                )
+            except Exception as exc:
+                logger.warning("A warm-pool sandbox failed to boot: %s", exc)
+                failed = True
+        refill = False
+        with self._lock:
+            # Boots that started together fail together: they cause one
+            # pause, not one each.
+            if failed and self._paused_for(slot.key) <= 0:
+                self._failures[slot.key] = self._failures.get(slot.key, 0) + 1
+                self._failed_at[slot.key] = time.monotonic()
+            if instance_id is not None and not self._closed:
+                # A boot that works ends the profile's pause: the slots that
+                # a failed boot left empty refill now, not when the pause's
+                # timer fires.
+                refill = self._failed_at.pop(slot.key, None) is not None
+                self._failures.pop(slot.key, None)
+                timer = self._retries.pop(slot.key, None)
+                if timer is not None:
+                    timer.cancel()
+                slot.state = _READY
+                slot.sandbox_id = instance_id
+                self._held[instance_id] = slot
+                self._ready[slot.key].append(slot)
+                instance_id = None
+            else:
+                slot.state = _EMPTY
+                # Whoever empties a slot sees that it boots again: after the
+                # pause, or at once if the profile isn't paused, which a boot
+                # that worked since this one failed or was skipped may have
+                # seen to.
+                paused_for = self._paused_for(slot.key)
+                if paused_for > 0:
+                    self._refill_later(slot.key, paused_for)
+                else:
+                    refill = not self._closed
+            self._changed.notify_all()
+        if instance_id is not None:  # closed while it booted
+            self._delete_quietly(instance_id, "warm-pool")
+        if refill:
+            self.refill(slot.key)
+
+    def _full(self) -> bool:
+        return all(
+            slot.state in (_READY, _CLAIMED)
+            for slots in self._slots.values()
+            for slot in slots
+        )
+
+    def wait_full(self, timeout_seconds: float) -> bool:
+        """Wait until every slot holds a booted sandbox; False on timeout or close."""
+        deadline = time.monotonic() + timeout_seconds
+        with self._changed:
+            while not self._full():
+                remaining = deadline - time.monotonic()
+                if self._closed or remaining <= 0:
+                    return False
+                self._changed.wait(remaining)
+        return True
+
+    def close(self) -> List[str]:
+        """Stop refilling; the ready sandboxes, for the caller to delete.
+
+        Claimed sandboxes stay their creates'. Deleting them later boots
+        nothing.
+        """
+        with self._lock:
+            self._closed = True
+            ready = []
+            for ready_slots in self._ready.values():
+                for slot in ready_slots:
+                    if slot.state == _READY:
+                        ready.append(slot.sandbox_id)
+                        self._held.pop(slot.sandbox_id, None)
+                        slot.state = _EMPTY
+                        slot.sandbox_id = None
+                ready_slots.clear()
+            retries = list(self._retries.values())
+            self._retries.clear()
+            self._changed.notify_all()
+        for timer in retries:
+            timer.cancel()
+        # Queued boots find the pool closed and boot nothing. One already
+        # booting deletes its sandbox when it finishes, and close waits for
+        # it, and for the deletes of sandboxes that died: once it returns,
+        # the pool holds nothing.
+        for _ in self._workers:
+            self._jobs.put(None)
+        for worker in self._workers:
+            worker.join()
+        return ready
 
 
 def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
@@ -44,23 +424,55 @@ def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
 
 @PublicAPI(stability="alpha")
 class SandboxRuntime:
-    """Low-level interface for managing local sandbox runtime environments."""
+    """Low-level interface for managing local sandbox runtime environments.
 
-    def __init__(self, backend: Union[str, BaseSandboxBackend, None] = None):
-        """Create a runtime on a sandbox backend.
+    Args:
+        backend: A backend instance, or the name of one (see
+            ``ray.experimental.sandbox.backend.registry``). None reads
+            the ``RAY_SANDBOX_BACKEND`` environment variable and
+            defaults to gVisor.
+        warm_pool: Sandboxes to keep booted ahead of creates: a list of
+            profiles, each the ``create()`` keyword arguments of one boot
+            configuration plus its pool ``"size"``. A profile takes no
+            ``ttl_seconds``: a TTL belongs to each create. None or empty
+            keeps no pool.
 
-        Args:
-            backend: A backend instance, or the name of one (see
-                ``ray.experimental.sandbox.backend.registry``). None reads
-                the ``RAY_SANDBOX_BACKEND`` environment variable and
-                defaults to gVisor.
-        """
+            * What must match: every argument but ``env``, ``ttl_seconds``
+              and ``timeout_seconds``, and a GPU sandbox's
+              ``NVIDIA_DRIVER_CAPABILITIES`` in ``env``, since it's fixed at
+              boot. A create that matches a profile takes one of its booted
+              sandboxes at once.
+            * What may differ: ``env``, ``ttl_seconds`` and
+              ``timeout_seconds``. The sandbox runs every command with the
+              create's ``env`` on top of the profile's.
+            * What a miss does: a matching create that finds no sandbox
+              ready boots cold, outside the pool, with the same ``env``.
+
+            A profile holds at most ``size`` sandboxes, ready or in use: the
+            runtime boots a new one when a sandbox it handed out is deleted,
+            not when it's handed out.
+    """
+
+    def __init__(
+        self,
+        backend: Union[str, BaseSandboxBackend, None] = None,
+        *,
+        warm_pool: Optional[List[Dict[str, Any]]] = None,
+    ):
         if backend is None or isinstance(backend, str):
             self._backend = resolve_backend_factory(backend)()
         else:
             self._backend = backend
         self._image_manager = self._backend.image_manager
+        if warm_pool and getattr(type(self._backend), "assign_config", None) in (
+            None,
+            BaseSandboxBackend.assign_config,
+        ):
+            raise ValueError(
+                f"{type(self._backend).__name__} does not support warm pools."
+            )
         self._ttl_timers: Dict[str, threading.Timer] = {}
+        self._warm = _WarmPool(self, warm_pool) if warm_pool else None
 
     @property
     def image_manager(self) -> ImageManager:
@@ -211,7 +623,34 @@ class SandboxRuntime:
             disk=disk,
             **kwargs,
         )
-        instance_id = self._backend.create_sandbox(cfg)
+        if self._warm is not None:
+            cfg = self._warm.with_profile_env(cfg)
+        instance_id = self._warm.take(cfg) if self._warm is not None else None
+        if instance_id is not None:
+            # It booted for its profile; from here on its config, with the
+            # env and the TTL, is this create's.
+            try:
+                self._backend.assign_config(instance_id, cfg)
+            except Exception as exc:
+                # Say it died since take checked it. Deleting it frees its
+                # slot, and the create boots cold instead.
+                logger.warning(
+                    "Couldn't hand warm-pool sandbox %s to a create, which boots "
+                    "cold: %s",
+                    instance_id,
+                    exc,
+                )
+                try:
+                    self.delete(instance_id)
+                except Exception as delete_exc:
+                    logger.warning(
+                        "Failed to delete warm-pool sandbox %s: %s",
+                        instance_id,
+                        delete_exc,
+                    )
+                instance_id = None
+        if instance_id is None:
+            instance_id = self._backend.create_sandbox(cfg)
         if cfg.ttl_seconds is not None and cfg.ttl_seconds > 0:
             timer = threading.Timer(cfg.ttl_seconds, self._expire, args=(instance_id,))
             timer.daemon = True
@@ -487,22 +926,53 @@ class SandboxRuntime:
         Returns:
             Absolute path to the checkpoint directory.
         """
-        res = self._backend.checkpoint_sandbox(
-            sandbox_id=instance_id,
-            checkpoint_path=checkpoint_path,
-            leave_running=leave_running,
-            remote=remote,
-            timeout_seconds=timeout_seconds,
-            **kwargs,
-        )
+        try:
+            res = self._backend.checkpoint_sandbox(
+                sandbox_id=instance_id,
+                checkpoint_path=checkpoint_path,
+                leave_running=leave_running,
+                remote=remote,
+                timeout_seconds=timeout_seconds,
+                **kwargs,
+            )
+        except BaseException:
+            self._forget_if_deleted(instance_id)
+            raise
         if not leave_running:
             timer = self._ttl_timers.pop(instance_id, None)
             if timer is not None:
                 timer.cancel()
+            # The backend deleted the stopped sandbox.
+            if self._warm is not None:
+                self._warm.release(instance_id)
 
         if isinstance(res, dict) and "checkpoint_path" in res:
             return res["checkpoint_path"]
         return checkpoint_path or ""
+
+    def _forget_if_deleted(self, instance_id: str) -> None:
+        """Cancel the TTL and free the warm-pool slot of a sandbox that a failed
+        checkpoint deleted anyway.
+
+        A stop-checkpoint can fail after the backend deleted the sandbox. A
+        sandbox that a checkpoint stopped and couldn't restore is still
+        tracked: it holds its bundle, cgroup and image until it's deleted,
+        and so does its slot, as for any sandbox that dies.
+        """
+        try:
+            deleted = (
+                self._backend.get_status(instance_id) == SandboxStatus.TERMINATED
+                and self._backend.get_termination_reason(instance_id) is None
+            )
+        except Exception:
+            return
+        if not deleted:
+            return
+        timer = self._ttl_timers.pop(instance_id, None)
+        if timer is not None:
+            timer.cancel()
+        if self._warm is not None:
+            self._warm.release(instance_id)
 
     def restore(
         self,
@@ -607,7 +1077,44 @@ class SandboxRuntime:
         timer = self._ttl_timers.pop(instance_id, None)
         if timer is not None:
             timer.cancel()
-        self._backend.delete_sandbox(instance_id)
+        try:
+            self._backend.delete_sandbox(instance_id)
+        finally:
+            # The backend forgets a sandbox before it frees it, so a failed
+            # delete still empties the sandbox's warm-pool slot.
+            if self._warm is not None:
+                self._warm.release(instance_id)
+
+    def wait_for_warm_pool(self, timeout_seconds: float = 300.0) -> bool:
+        """Wait until every warm-pool slot holds a booted sandbox, ready or in use.
+
+        Args:
+            timeout_seconds: How long to wait.
+
+        Returns:
+            True once the pools are full, or at once for a runtime with no
+            pool, which has nothing to wait for; False on timeout, or if the
+            pool is closed before it is full.
+        """
+        if self._warm is None:
+            return True
+        return self._warm.wait_full(timeout_seconds)
+
+    def close(self) -> None:
+        """Delete the warm pool's ready sandboxes, and stop refilling it.
+
+        Waits for the boots that are under way, which delete their sandboxes
+        when they end. Sandboxes that ``create`` returned stay; delete them
+        with ``delete``, which then boots nothing in their place.
+        """
+        if self._warm is not None:
+            for instance_id in self._warm.close():
+                try:
+                    self._backend.delete_sandbox(instance_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to delete warm-pool sandbox %s: %s", instance_id, exc
+                    )
 
     def terminate(self, instance_id: str) -> None:
         """Clean up and terminate the sandbox instance.
