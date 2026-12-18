@@ -1,7 +1,9 @@
 import json
 import os
 import random
+import secrets
 import socket
+import subprocess
 import sys
 import unittest
 from contextlib import contextmanager
@@ -11,8 +13,12 @@ from unittest import mock
 import pytest
 import requests
 
-from ray._common.network_utils import build_address
+from ray._common.network_utils import build_address, find_free_port
+from ray._common.test_utils import wait_for_condition
 from ray._common.utils import get_default_ray_temp_dir
+from ray._private.authentication.authentication_constants import (
+    TOKEN_AUTH_ERROR_MESSAGE,
+)
 from ray._private.authentication.http_token_authentication import (
     get_auth_headers_if_auth_enabled,
 )
@@ -422,6 +428,38 @@ def _coordinator_server(list_of_node_ips: List[str]) -> Iterator[str]:
             os.remove(COORDINATOR_STATE_PATH)
 
 
+@contextmanager
+def _coordinator_server_process(env: Dict[str, str]) -> Iterator[str]:
+    port = find_free_port()
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "ray.autoscaler.local.coordinator_server",
+            "--ips=10.0.0.1",
+            "--host=127.0.0.1",
+            f"--port={port}",
+        ],
+        env={**os.environ, **env},
+    )
+    try:
+        wait_for_condition(lambda: _accepts_connections(port), timeout=30)
+        yield build_address("127.0.0.1", port)
+    finally:
+        proc.terminate()
+        proc.wait()
+        if os.path.exists(COORDINATOR_STATE_PATH):
+            os.remove(COORDINATOR_STATE_PATH)
+
+
+def _accepts_connections(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
 def _call(
     address: str, body: bytes, headers: Optional[Dict[str, str]] = None
 ) -> requests.Response:
@@ -493,8 +531,7 @@ def test_coordinator_sender_raises_auth_error_on_rejected_token(
     create_auth_token,
 ) -> None:
     with _coordinator_server(["10.0.0.1"]) as address, mock.patch(
-        "ray.autoscaler._private.local.coordinator_node_provider."
-        "get_auth_headers_if_auth_enabled",
+        "ray.autoscaler._private.local.coordinator_node_provider._get_auth_headers",
         return_value={"authorization": "Bearer wrong-token"},
     ):
         provider = CoordinatorSenderNodeProvider(
@@ -502,6 +539,30 @@ def test_coordinator_sender_raises_auth_error_on_rejected_token(
         )
         with pytest.raises(AuthenticationError, match="Authentication failed"):
             provider.non_terminated_nodes({})
+
+
+@pytest.mark.parametrize("coordinator_auth_mode", ["disabled", "token"])
+def test_coordinator_sender_without_a_token(
+    cleanup_auth_token_env, tmp_path, coordinator_auth_mode: str
+) -> None:
+    set_auth_mode("token")
+    reset_auth_token_state()
+    env = {"RAY_AUTH_MODE": coordinator_auth_mode}
+    if coordinator_auth_mode == "token":
+        token_path = tmp_path / "auth_token"
+        token_path.write_text(secrets.token_hex(32))
+        token_path.chmod(0o600)
+        env["RAY_AUTH_TOKEN_PATH"] = str(token_path)
+    with _coordinator_server_process(env) as address:
+        provider = CoordinatorSenderNodeProvider(
+            {"coordinator_address": address}, "cluster"
+        )
+        if coordinator_auth_mode == "disabled":
+            assert provider.non_terminated_nodes({}) == []
+        else:
+            with pytest.raises(AuthenticationError) as exc_info:
+                provider.non_terminated_nodes({})
+            assert TOKEN_AUTH_ERROR_MESSAGE in str(exc_info.value)
 
 
 if __name__ == "__main__":

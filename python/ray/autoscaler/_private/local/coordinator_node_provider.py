@@ -1,10 +1,11 @@
 import json
 import logging
 from http.client import RemoteDisconnected
+from typing import Dict
 
+from ray._private.authentication.authentication_utils import is_token_auth_enabled
 from ray._private.authentication.http_token_authentication import (
     format_authentication_http_error,
-    get_auth_headers_if_auth_enabled,
 )
 from ray.autoscaler.node_provider import NodeProvider
 from ray.autoscaler.tags import TAG_RAY_CLUSTER_NAME
@@ -13,6 +14,16 @@ from ray.exceptions import AuthenticationError
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT_S = 60
+
+
+def _get_auth_headers() -> Dict[str, str]:
+    if not is_token_auth_enabled():
+        return {}
+    from ray._raylet import AuthenticationTokenLoader
+
+    return AuthenticationTokenLoader.instance().get_token_for_http_header(
+        ignore_auth_mode=True
+    )
 
 
 class CoordinatorSenderNodeProvider(NodeProvider):
@@ -32,7 +43,7 @@ class CoordinatorSenderNodeProvider(NodeProvider):
     def _get_http_response(self, request):
         headers = {
             "Content-Type": "application/json",
-            **get_auth_headers_if_auth_enabled({}),
+            **_get_auth_headers(),
         }
         request_message = json.dumps(request).encode()
         http_coordinator_address = "http://" + self.coordinator_address
