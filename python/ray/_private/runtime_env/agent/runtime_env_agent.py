@@ -253,7 +253,7 @@ class ReferenceTable:
         unused_uris = list()
         for uri, uri_type in uris:
             key = (uri, uri_type)
-            if self._uri_reference[key] > 0:
+            if self._uri_reference.get(key, 0) > 0:
                 self._uri_reference[key] -= 1
                 if self._uri_reference[key] == 0:
                     unused_uris.append(key)
