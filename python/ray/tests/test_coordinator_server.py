@@ -25,6 +25,7 @@ from ray._private.authentication.http_token_authentication import (
 from ray._private.authentication_test_utils import (
     reset_auth_token_state,
     set_auth_mode,
+    set_auth_token_path,
 )
 from ray.autoscaler._private.local import config as local_config
 from ray.autoscaler._private.local.coordinator_node_provider import (
@@ -590,6 +591,22 @@ def test_coordinator_sender_without_a_token(
             with pytest.raises(AuthenticationError) as exc_info:
                 provider.non_terminated_nodes({})
             assert TOKEN_AUTH_ERROR_MESSAGE in str(exc_info.value)
+
+
+@pytest.mark.parametrize("client_auth_mode", ["token", "disabled"])
+def test_coordinator_sender_sends_its_token_in_any_auth_mode(
+    cleanup_auth_token_env, tmp_path, client_auth_mode: str
+) -> None:
+    token_path = tmp_path / "auth_token"
+    set_auth_token_path(secrets.token_hex(32), token_path)
+    token_path.chmod(0o600)
+    set_auth_mode(client_auth_mode)
+    reset_auth_token_state()
+    with _coordinator_server_process({"RAY_AUTH_MODE": "token"}) as address:
+        provider = CoordinatorSenderNodeProvider(
+            {"coordinator_address": address}, "cluster"
+        )
+        assert provider.non_terminated_nodes({}) == []
 
 
 if __name__ == "__main__":

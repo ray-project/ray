@@ -3,7 +3,6 @@ import logging
 from http.client import RemoteDisconnected
 from typing import Dict
 
-from ray._private.authentication.authentication_utils import is_token_auth_enabled
 from ray._private.authentication.http_token_authentication import (
     format_authentication_http_error,
 )
@@ -17,8 +16,6 @@ _REQUEST_TIMEOUT_S = 60
 
 
 def _get_auth_headers() -> Dict[str, str]:
-    if not is_token_auth_enabled():
-        return {}
     from ray._raylet import AuthenticationTokenLoader
 
     return AuthenticationTokenLoader.instance().get_token_for_http_header(
