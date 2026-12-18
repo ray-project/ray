@@ -4660,14 +4660,14 @@ class TestApplicationLevelAutoscaling:
     def test_app_level_autoscaling_with_decorator_applies_delays(
         self, mocked_application_state_manager
     ):
-        """Delay logic uses wall-clock time in _apply_delay_logic, not iteration count.
+        """Delay logic uses elapsed time in _apply_delay_logic, not iteration count.
 
         Autoscale() runs in a tight test loop, so real time between calls is ~0.
         We patch ``ray.serve.autoscaling_policy.time`` so each policy evaluation
         advances a fake clock by CONTROL_LOOP_INTERVAL_S (matching controller cadence).
 
         Wait counts use math.ceil(delay / interval): int() undercounts when
-        float division yields 5.999... for 0.6/0.1, and wall-clock needs enough
+        float division yields 5.999... for 0.6/0.1, and the delay logic needs enough
         ticks that elapsed >= delay_s. Fake times use tick/ticks_per_second (not
         tick * interval) so timestamp subtraction stays exact in IEEE 754.
         """
@@ -4723,7 +4723,7 @@ class TestApplicationLevelAutoscaling:
             return t
 
         with patch("ray.serve.autoscaling_policy.time") as mock_time:
-            mock_time.time = _advance_time
+            mock_time.monotonic = _advance_time
 
             for _ in range(wait_ticks_before_upscale):
                 app_state.autoscale()
