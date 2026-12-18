@@ -181,6 +181,16 @@ OpConfigFn = Callable[[LogicalOperator], Optional[OpConfig]]
 # Allows subclasses to add custom anonymization logic.
 OpNameFn = Callable[[LogicalOperator], str]
 
+
+def _checkpoint_write_num_threads(executor: "StreamingExecutor") -> Optional[int]:
+    config = executor.checkpoint_config
+    # ``CheckpointConfig`` doesn't validate this argument, so record it only
+    # when it's an int. Any other value could be free-form user data.
+    if config is None or not isinstance(config.write_num_threads, int):
+        return None
+    return config.write_num_threads
+
+
 # Settings the ``StreamingExecutor`` ran with, recorded with each execution and
 # keyed by name. Each maps to how to read it off the executor. Only add fields
 # whose values are not user-defined data (no paths, names, or free-form strings).
@@ -188,6 +198,11 @@ _EXECUTION_SETTINGS: Dict[str, Callable[["StreamingExecutor"], Any]] = {
     "enable_ray_data_reconstruction": lambda executor: (
         executor.ray_data_reconstruction_enabled
     ),
+    "checkpoint_enabled": lambda executor: executor.checkpoint_config is not None,
+    "checkpoint_backend": lambda executor: (
+        config.backend.value if (config := executor.checkpoint_config) else None
+    ),
+    "checkpoint_write_num_threads": _checkpoint_write_num_threads,
 }
 
 

@@ -21,6 +21,8 @@ from ray.data._internal.usage.actor import (
     get_or_create_usage_collection_actor,
 )
 from ray.data._internal.usage.execution_callback import UsageCallback
+from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
 
 
 @pytest.fixture
@@ -216,7 +218,7 @@ def test_context_records_ray_data_reconstruction(
 
     _, payload_json = mock_record[-1]
     context = json.loads(payload_json)["executions"][0]["env"]["context"]
-    assert context == {"enable_ray_data_reconstruction": enabled}
+    assert context["enable_ray_data_reconstruction"] is enabled
 
 
 def test_executor_reconstruction_enabled_follows_lineage_tracker():
@@ -225,6 +227,16 @@ def test_executor_reconstruction_enabled_follows_lineage_tracker():
     tracked = StreamingExecutor(ctx)
     tracked._lineage_tracker = LineageTracker()
     assert tracked.ray_data_reconstruction_enabled is True
+
+
+def test_executor_checkpoint_config_follows_checkpoint_callback(tmp_path):
+    config = CheckpointConfig("id", str(tmp_path / "ckpt"))
+    ctx = ray.data.DataContext.get_current().copy()
+    ctx.checkpoint_config = config
+    assert StreamingExecutor(ctx).checkpoint_config is None
+    checkpointed = StreamingExecutor(ctx)
+    checkpointed._callbacks = [LoadCheckpointCallback(config)]
+    assert checkpointed.checkpoint_config is config
 
 
 def test_execution_setting_missing_on_executor_recorded_as_none():
@@ -239,14 +251,66 @@ def test_execution_setting_missing_on_executor_recorded_as_none():
         collector.collect_context(MagicMock(), {"field": fail})
 
 
-def test_execution_settings_read_real_executor(reset_collector, mock_record):
-    """Every execution setting reader works against a real ``StreamingExecutor``."""
-    ray.data.range(1).materialize()
+def _checkpointed_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(),
+        "checkpoint_config",
+        CheckpointConfig("id", str(tmp_path / "ckpt")),
+    )
+    ray.data.range(10).write_parquet(str(tmp_path / "out"))
 
+
+def _recorded_contexts(mock_record):
     _, payload_json = mock_record[-1]
-    context = json.loads(payload_json)["executions"][0]["env"]["context"]
+    return [e["env"]["context"] for e in json.loads(payload_json)["executions"]]
+
+
+def test_execution_settings_read_real_executor(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """Every execution setting reader works against a real ``StreamingExecutor``."""
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (context,) = _recorded_contexts(mock_record)
     assert context.keys() == collector._EXECUTION_SETTINGS.keys()
     assert None not in context.values()
+
+
+def test_checkpoint_settings_recorded(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (context,) = _recorded_contexts(mock_record)
+    assert context["checkpoint_enabled"] is True
+    assert context["checkpoint_backend"] == "FILE_STORAGE"
+    assert context["checkpoint_write_num_threads"] == 3
+
+
+def test_checkpoint_write_num_threads_records_only_ints():
+    executor = MagicMock()
+    executor.checkpoint_config.write_num_threads = "s3://bucket/x"
+    assert collector._checkpoint_write_num_threads(executor) is None
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_checkpoint_settings_off_without_checkpointed_write(
+    reset_collector, mock_record, tmp_path, monkeypatch, configured
+):
+    """Checkpointing is recorded as off when it isn't configured, and when it's
+    configured but the plan doesn't support it (the planner disables it)."""
+    if configured:
+        monkeypatch.setattr(
+            ray.data.DataContext.get_current(),
+            "checkpoint_config",
+            CheckpointConfig("id", str(tmp_path / "ckpt")),
+        )
+    ray.data.range(1).materialize()
+
+    context = _recorded_contexts(mock_record)[-1]
+    assert context["checkpoint_enabled"] is False
+    assert context["checkpoint_backend"] is None
+    assert context["checkpoint_write_num_threads"] is None
 
 
 def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):

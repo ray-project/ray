@@ -96,6 +96,7 @@ if typing.TYPE_CHECKING:
     )
     from ray.data._internal.progress.base_progress import BaseExecutionProgressManager
     from ray.data.block import Schema
+    from ray.data.checkpoint import CheckpointConfig
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,18 @@ class StreamingExecutor(Executor, threading.Thread):
         """Whether this execution runs Ray Data lineage reconstruction: the
         context requested it and the DAG supports it. False before ``execute``."""
         return self._lineage_tracker is not None
+
+    @property
+    def checkpoint_config(self) -> Optional["CheckpointConfig"]:
+        """The checkpoint config this execution runs with, or ``None`` when the
+        planner didn't enable checkpointing (no config, or a plan that doesn't
+        support it). ``None`` before ``execute``."""
+        # Lazy import: ``load_checkpoint_callback`` imports this module.
+        from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
+
+        if any(isinstance(cb, LoadCheckpointCallback) for cb in self._callbacks):
+            return self._data_context.checkpoint_config
+        return None
 
     def execute(
         self,
