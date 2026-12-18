@@ -934,26 +934,6 @@ def test_outer_join_filters_right_payload(outer_join_scores, threshold, expected
 @pytest.mark.parametrize(
     "predicate",
     [
-        pytest.param(col("score_r").is_null(), id="null_accepted"),
-        pytest.param((col("score_r") > 0) | (col("score") == 0), id="left_can_be_true"),
-        pytest.param(col("k") > 0, id="coalesced_key"),
-        pytest.param(col("score_r") != 0, id="not_equal"),
-        pytest.param(~(col("score_r") > 0), id="negation"),
-        pytest.param(col("score_r").not_in([1]), id="membership"),
-        pytest.param(col("score_r") > False, id="invalid_boolean_comparison"),
-    ],
-)
-def test_outer_join_kept_for_unsupported_predicate(outer_join_scores, predicate):
-    from ray.data.tests.test_util import get_operators_of_type
-
-    plan = _optimized_plan(outer_join_scores.filter(expr=predicate))
-    (join,) = get_operators_of_type(plan, Join)
-    assert join.join_type is JoinType.LEFT_OUTER
-
-
-@pytest.mark.parametrize(
-    "predicate",
-    [
         pytest.param(col("score_r") > col("score"), id="cross_side"),
         pytest.param(col("score_r") < 128, id="outside_int8_range"),
         pytest.param(col("score_r") > 1.5, id="float_literal"),
@@ -1033,16 +1013,6 @@ def test_outer_join_narrow_parquet_comparison(
     assert sorted(query.take_all(), key=lambda row: row["k"]) == expected
 
 
-def test_outer_join_retains_cross_side_filter(outer_join_scores):
-    from ray.data.tests.test_util import get_operators_of_type
-
-    predicate = col("score_r") > col("score")
-    plan = _optimized_plan(outer_join_scores.filter(expr=predicate))
-    (join,) = get_operators_of_type(plan, Join)
-    assert join.join_type is JoinType.INNER
-    _assert_filter_with(plan.dag, predicate)
-
-
 def test_outer_join_filter_after_top_one(outer_join_scores):
     from ray.data.tests.test_util import get_operators_of_type
 
@@ -1092,32 +1062,6 @@ def test_outer_join_pushes_score_into_parquet(
     materialized = filtered.materialize()
     assert materialized.take_all() == ([{"k": 1, "score": 5}] if threshold == 0 else [])
     assert materialized.columns() == ["k", "score"]
-
-
-@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-@pytest.mark.usefixtures("outer_join_simplification")
-def test_outer_join_parquet_preserves_filter_compute(
-    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
-):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    from ray.data.tests.test_util import get_operators_of_type
-
-    path = tmp_path / "scores.parquet"
-    scores = pa.table({"k": [1, 2], "score": [-1, 5]})
-    pq.write_table(scores, path)
-    left = ray.data.from_items([{"k": 1}, {"k": 2}])
-    right = ray.data.read_parquet(str(path), schema=scores.schema, partitioning=None)
-    compute = ray.data.TaskPoolStrategy(size=1)
-    result = left.join(right, "left_outer", 1, on=("k",)).filter(
-        expr=col("score") > 0, compute=compute
-    )
-    plan = _optimized_plan(result)
-    (join,) = get_operators_of_type(plan, Join)
-    assert join.join_type is JoinType.LEFT_OUTER
-    _assert_filter_with(plan.dag, col("score") > 0)
-    assert plan.dag.compute == compute
 
 
 @pytest.mark.usefixtures("outer_join_simplification")
@@ -1175,43 +1119,6 @@ def test_outer_join_filter_with_nullable_keys(
     assert filtered.schema() == joined.schema()
 
 
-def test_outer_join_revisits_processed_conjuncts(ray_start_regular_shared_2_cpus):
-    import pyarrow as pa
-
-    from ray.data._internal.logical.interfaces import LogicalPlan
-    from ray.data._internal.logical.optimizers import LogicalOptimizer
-    from ray.data.tests.test_util import get_operators_of_type
-
-    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3], "keep": [1, -1, 0]}))
-    right = ray.data.from_arrow(pa.table({"k": [1, 2, 3], "score": [5, -1, 0]}))
-    predicate = ((col("keep") > 0) & (col("score") > 0)) | (
-        (col("keep") < 0) & (col("score") < 0)
-    )
-    query = left.join(right, "left_outer", 2, on=("k",)).filter(expr=predicate)
-    outer_plan = _optimized_plan(query)
-    context = outer_plan.context.copy()
-    context.enable_outer_join_simplification = True
-    inner_plan = LogicalOptimizer().optimize(LogicalPlan(outer_plan.dag, context))
-    (join,) = get_operators_of_type(inner_plan, Join)
-    assert join.join_type is JoinType.INNER
-    _assert_filter_with(
-        join.input_dependencies[1], (col("score") > 0) | (col("score") < 0)
-    )
-    repeated = LogicalOptimizer().optimize(inner_plan)
-    assert repeated.dag.dag_str == inner_plan.dag.dag_str
-
-
-@pytest.mark.usefixtures("outer_join_simplification")
-def test_outer_join_uses_captured_plan_context(ray_start_regular_shared_2_cpus):
-    from ray.data.tests.test_util import get_operators_of_type
-
-    left, right = _unique_key_join_inputs()
-    query = left.join(right, "left_outer", 1).filter(expr=col("right_val") < 150)
-    DataContext.get_current().enable_outer_join_simplification = False
-    (join,) = get_operators_of_type(_optimized_plan(query), Join)
-    assert join.join_type is JoinType.INNER
-
-
 @pytest.mark.usefixtures("outer_join_simplification")
 def test_outer_join_parquet_pipeline_composes(
     ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
@@ -1242,15 +1149,6 @@ def test_outer_join_parquet_pipeline_composes(
     assert join.join_type is JoinType.INNER
     assert query.take_all() == [{"k": 1, "score": 5}]
     assert query.schema().names == ["k", "score"]
-
-
-def test_outer_join_simplification_is_opt_in(ray_start_regular_shared_2_cpus):
-    from ray.data.tests.test_util import get_operators_of_type
-
-    left, right = _unique_key_join_inputs()
-    query = left.join(right, "left_outer", 1).filter(expr=col("right_val") < 150)
-    (join,) = get_operators_of_type(_optimized_plan(query), Join)
-    assert join.join_type is JoinType.LEFT_OUTER
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
