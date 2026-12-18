@@ -254,11 +254,7 @@ def _resolve_read_columns(
 
 
 def _bounds_convert_exactly(arrow_type: pa.DataType) -> bool:
-    """Whether ``Statistics.min``/``max`` hold this type's footer bounds exactly.
-
-    ``time64[ns]`` bounds become ``datetime.time``, which drops nanoseconds, so a
-    max could fall below the values it bounds and drop matching rows.
-    """
+    """Whether ``Statistics.min``/``max`` hold this type's footer bounds exactly."""
     t = arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
     return (
         pa.types.is_boolean(t)
@@ -269,7 +265,5 @@ def _bounds_convert_exactly(arrow_type: pa.DataType) -> bool:
         or pa.types.is_large_string(t)
         or pa.types.is_binary(t)
         or pa.types.is_large_binary(t)
-        or pa.types.is_date32(t)
-        or pa.types.is_timestamp(t)
         or pa.types.is_decimal(t)
     )
