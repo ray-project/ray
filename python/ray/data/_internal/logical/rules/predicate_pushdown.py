@@ -2,6 +2,7 @@ import copy
 from dataclasses import dataclass, is_dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
+from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     derive_implied_predicate,
@@ -21,6 +22,7 @@ from ray.data._internal.logical.operators import (
     Filter,
     Join,
     JoinSide,
+    JoinType,
     Limit,
     Project,
     RandomShuffle,
@@ -31,7 +33,14 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
     get_column_references,
 )
-from ray.data.expressions import Expr, Operation, col
+from ray.data.expressions import (
+    BinaryExpr,
+    ColumnExpr,
+    Expr,
+    LiteralExpr,
+    Operation,
+    col,
+)
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -396,6 +405,7 @@ class PredicatePushdown(Rule):
                 ),
             )
 
+        movable_conjuncts = []
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
@@ -408,7 +418,9 @@ class PredicatePushdown(Rule):
                 )
                 for side in JoinSide
             )
-            if not movable:
+            if movable:
+                movable_conjuncts.append(conjunct)
+            else:
                 residual.append(conjunct)
                 if any(
                     conjunct.structurally_equals(done)
@@ -423,6 +435,14 @@ class PredicatePushdown(Rule):
                 )
                 if weaker_one_side_conjunct is not None:
                     push(side, weaker_one_side_conjunct)
+
+        # The inferred predicates already reference the right input. Passing them
+        # through push() would rebind them as if they were join output names.
+        if movable_conjuncts and filter_op.per_block_limit is None:
+            for inferred in cls._infer_join_key_predicates(
+                conditional_op, output_to_input_by_side, movable_conjuncts
+            ):
+                append_unique_predicate(pushed[JoinSide.RIGHT.value], inferred)
 
         if not any(pushed):
             return filter_op
@@ -456,6 +476,100 @@ class PredicatePushdown(Rule):
             input_dependencies=[new_op],
             processed_join_conjuncts=tuple(residual),
         )
+
+    @staticmethod
+    def _infer_join_key_predicates(
+        join: Join,
+        mappings: Tuple[Dict[str, str], Dict[str, str]],
+        movable_conjuncts: List[Expr],
+    ) -> List[Expr]:
+        """For L.a = R.b and L.a = c, every matching right row satisfies R.b = c.
+
+        Inner joins coalesce the keys under the left name. Only infer from
+        that output: the old right name may now denote an unrelated payload.
+        """
+        import numpy as np
+        import pyarrow as pa
+
+        if (
+            join.join_type is not JoinType.INNER
+            or len(join.left_key_columns) != 1
+            or join.condition is not None
+            or join.left_condition_key_columns
+            or join.right_condition_key_columns
+        ):
+            return []
+
+        left_key = join.left_key_columns[0]
+        right_key = join.right_key_columns[0]
+        left_map, right_map = mappings
+        if (
+            left_key == right_key
+            or left_map.get(left_key) != left_key
+            or left_key in right_map
+        ):
+            return []
+
+        values = []
+        for expr in movable_conjuncts:
+            if not isinstance(expr, BinaryExpr) or expr.op != Operation.EQ:
+                continue
+            column, literal = expr.left, expr.right
+            if isinstance(column, LiteralExpr):
+                column, literal = literal, column
+            if (
+                isinstance(column, ColumnExpr)
+                and column.name == left_key
+                and isinstance(literal, LiteralExpr)
+                and isinstance(literal.value, (int, np.integer))
+                # NumPy classifies timedelta64 as an integer too.
+                and not isinstance(literal.value, (bool, np.timedelta64))
+            ):
+                values.append(literal.value)
+        if not values:
+            return []
+
+        left, right = join.input_dependencies
+        # Do not introduce a new filter fusion that could discard options on
+        # an existing right filter.
+        if isinstance(right, Filter) and (
+            right.ray_remote_args
+            or right.ray_remote_args_fn is not None
+            or right.per_block_limit is not None
+            or right.compute != TaskPoolStrategy()
+        ):
+            return []
+
+        # Infer the output schema only once, after finding a candidate.
+        types = []
+        for op, name in ((left, left_key), (right, right_key), (join, left_key)):
+            schema = op.infer_schema()
+            if not isinstance(schema, pa.Schema) or schema.get_field_index(name) < 0:
+                return []
+            types.append(schema.field(name).type)
+        dtype = types[0]
+        if not pa.types.is_signed_integer(dtype) or any(t != dtype for t in types):
+            return []
+
+        current = None
+        if isinstance(right, Filter):
+            current = right.predicate_expr
+        elif isinstance(right, LogicalOperatorSupportsPredicatePushdown):
+            current = right.get_current_predicate()
+        existing = (
+            list(_flatten_and_split_predicate_chain(current, Operation.AND))
+            if current is not None
+            else []
+        )
+        bound = 1 << (dtype.bit_width - 1)
+        inferred = []
+        for value in values:
+            # Compare in Python to avoid NumPy signed/unsigned promotion.
+            if -bound <= int(value) < bound:
+                predicate = col(right_key) == value
+                if not any(predicate.structurally_equals(p) for p in existing):
+                    inferred.append(predicate)
+        return inferred
 
     @classmethod
     def _can_push_to_side(
