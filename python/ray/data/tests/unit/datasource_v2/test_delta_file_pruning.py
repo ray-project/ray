@@ -17,8 +17,9 @@ from ray.data.expressions import Expr, col, lit
 
 
 def _actions(**stats) -> pa.Table:
-    """Add actions for three files, with the given ``min.``/``max.`` columns."""
-    columns = {"path": ["f0", "f1", "f2"]}
+    """Add actions for three files of 10 rows, with the given ``min.``/``max.``
+    columns."""
+    columns = {"path": ["f0", "f1", "f2"], "num_records": [10, 10, 10]}
     for name, values in stats.items():
         columns[name.replace("__", ".")] = values
     return pa.table(columns)
@@ -49,9 +50,10 @@ def _kept(actions: pa.Table, predicate: Expr) -> List[str]:
         (col("x").is_in([5, 25]), ["f0", "f2"]),
         ((col("x") > 5) & (col("x") < 12), ["f0", "f1"]),
         ((col("x") < 5) | (col("x") > 25), ["f0", "f2"]),
+        # A null fails both ``x > 19`` and its negation.
+        (~(col("x") > 19), ["f0", "f1"]),
         # Nothing a range can rule out.
         (col("x") != 15, ["f0", "f1", "f2"]),
-        (~(col("x") > 19), ["f0", "f1", "f2"]),
         (col("x").is_null(), ["f0", "f1", "f2"]),
         (col("x").not_in([15]), ["f0", "f1", "f2"]),
         (col("x") > col("y"), ["f0", "f1", "f2"]),
@@ -209,6 +211,7 @@ def test_never_drops_a_file_with_a_matching_row(seed):
     actions = pa.table(
         {
             "path": [f"f{i}" for i in range(len(files))],
+            "num_records": [len(f) for f in files],
             "min.x": pa.array([stat(f, min) for f in files], pa.int64()),
             "max.x": pa.array([stat(f, max) for f in files], pa.int64()),
         }
