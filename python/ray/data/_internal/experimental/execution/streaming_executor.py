@@ -80,15 +80,12 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # inside it at this cadence so the display keeps moving.
     PROGRESS_REFRESH_INTERVAL_S: float = 1.0
 
+    # Handles actor pool sizing and placement
     _sizer: Optional[OperatorSizer] = None
-    # Built in ``_create_cluster_autoscaler`` (which the base ``execute`` runs
-    # before ``bootstrap``) because the autoscaler's utilization gauge reads
-    # through it; ``bootstrap`` hands the same instance to the sizer.
     _resource_reporter: Optional[ActorOnlyResourceReporter] = None
     _actor_only_metrics: Optional[ActorOnlyMetrics] = None
-    # Set (under ``_shutdown_lock``) by the one shutdown call that runs the
-    # final metrics flush and bank finalize.
-    _finalize_claimed: bool = False
+    # Used to ensure shutting down the executor is thread-safe
+    _finalized: bool = False
     # Whether this step's escape hatch raised an output limit.
     _escape_hatch_relieved: bool = False
 
@@ -104,8 +101,11 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             subcluster_selector=self._data_context.execution_options.label_selector,
         )
         self._resource_reporter = ActorOnlyResourceReporter(
-            self._topology, coordinator, self._resource_bank
+            topology=self._topology,
+            autoscaling_coordinator=coordinator,
+            resource_bank=self._resource_bank,
         )
+        self._resource_reporter.bootstrap()
         return create_cluster_autoscaler(
             self._topology,
             self._resource_manager,
@@ -113,7 +113,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             execution_id=self._dataset_id,
             autoscaling_coordinator=coordinator,
             resource_utilization_calculator=RollingLogicalUtilizationGauge(
-                self._resource_reporter, execution_id=self._dataset_id
+                resource_reporter=self._resource_reporter,
+                execution_id=self._dataset_id,
             ),
         )
 
@@ -121,23 +122,19 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     def bootstrap(self) -> None:
         assert self._topology is not None
         assert self._resource_reporter is not None
-        # Start the hatch's clock now, so its first scan waits one interval:
-        # nothing can be stuck before the loop has run.
+        # 1. IDLE detection logic
         self._last_detection_timestamp: float = time.perf_counter()
         self._last_progress_refresh_timestamp: float = 0.0
         self._idle_detection_interval_s: float = 1.0
 
-        # The cluster autoscaler owns the coordinator request's lifecycle; the
-        # sizer only reads allocations through the reporter.
-        self._sizer = OperatorSizer(
-            dataset_id=self._dataset_id,
-            topology=self._topology,
-            resource_reporter=self._resource_reporter,
-        )
-        self._sizer.initial_sizing_request()
+        # 2. Sizing
+        self._sizer = OperatorSizer(dataset_id=self._dataset_id)
+        self._sizer.bootstrap(topology=self._topology)
 
+        # 3. Metrics
         self._actor_only_metrics = ActorOnlyMetrics(
-            dataset_id=self._dataset_id, update_interval=self.UPDATE_METRICS_INTERVAL_S
+            dataset_id=self._dataset_id,
+            update_interval=self.UPDATE_METRICS_INTERVAL_S,
         )
         for op, op_state in self._topology.items():
             if isinstance(op, ExperimentalActorPoolMapOperator):
@@ -157,14 +154,16 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # short.
         self._scheduler_wakeup.clear()
 
-        # One cluster read for this whole step, shared by the bank and the
-        # sizer, so they never disagree about capacity within a step.
-        cluster_view = self._resource_reporter.get_cluster_view(
-            include_labels=True, include_draining_nodes=True
-        )
+        # 1. Get the cluster snapshot view. This holds current, pending
+        # pg, and other node resource usage. A failed actor placement (step 3)
+        # asks for a recomputed one, which a later step's view picks up.
+        cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
+        if self._external_consumer_waiting():
+            self._resource_bank.release_taken_sink_outputs()
 
+        # 2. Update running tasks state to completed.
         completed = process_completed_tasks(
             topology=topology,
             max_errored_blocks=self._max_errored_blocks,
@@ -175,30 +174,72 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
+        # 3. If an actor placement failed, ask for a recomputed
+        # reservation. The step doesn't wait for it.
+        if self._any_placement_failed(topology):
+            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
+
+        # 4. If there are any operators that are IDLE, execute escape hatch
         self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
-        self._sizer.perform_sizing_decision(
-            cluster_view=cluster_view,
-            seconds_since_allocation_change=(
-                self._resource_reporter.seconds_since_allocation_change()
-            ),
-        )
+        # 5. Build a cluster snapshot if ready for sizing decision. Sizing
+        # waits while a recomputed reservation is on its way: this step's view
+        # may still list the node a placement just failed on. Tasks
+        # keep launching meanwhile.
+        if not cluster_view.recompute_inflight:
+            cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
+                cluster_view=cluster_view,
+                seconds_since_allocation_change=(
+                    self._resource_reporter.seconds_since_allocation_change()
+                ),
+            )
+            if cluster_state_snapshot is not None:
+                self._sizer.perform_sizing_decision(
+                    cluster_state_snapshot=cluster_state_snapshot
+                )
+
+        # TODO(Justin): This is only here until the old backend is gone, but otherwise,
+        # this can be shunted inside op.refresh_state() in the base class.
         self._expire_pending_actors(topology)
-
-        self._resource_bank.drain_consumed_blocks()
         self._release_drained_actors_of_completed_ops(topology)
-        num_launched = self._launch_tasks()
-        self._sample_output_backpressure(topology)
+        self._resource_bank.drain_consumed_blocks()
 
+        # 6. Launch tasks
+        num_launched = self._launch_tasks()
+
+        # 7. Update metrics and logs
+        self._sizer.observe_after_launch()
+        self._sample_output_backpressure(topology)
         self._actor_only_metrics.maybe_update(
             topology=topology, resource_bank=self._resource_bank
         )
         self._report_current_usage()
 
-        # Node-level autoscaling only; actor-pool sizing belongs to the sizer.
+        # 8. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
+
+    @staticmethod
+    def _any_placement_failed(topology: Topology) -> bool:
+        """Whether any op had an actor placement fail since the last step.
+        Clears every op's flag.
+
+        Args:
+            topology: The operators to check.
+
+        Returns:
+            True if at least one op's placement failed.
+        """
+        # A list, not ``any()``: every op's flag must be taken (and so
+        # cleared), or one left set would ask for another recompute later.
+        failed = [
+            op
+            for op in topology
+            if isinstance(op, ExperimentalActorPoolMapOperator)
+            and op.get_and_reset_placement_failed_flag()
+        ]
+        return bool(failed)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:
@@ -267,7 +308,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # must not count those as still withheld.
         self._resource_bank.drain_consumed_blocks()
         relieved_op = relieve_output_deadlock(
-            output_operator=self._output_node[0], resource_bank=self._resource_bank
+            output_operator=self._output_node[0],
+            resource_bank=self._resource_bank,
+            external_consumer_waiting=self._external_consumer_waiting(),
         )
         # The operator records its own grant metric, by deadlock kind.
         if relieved_op is not None:
@@ -281,12 +324,30 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._last_detection_timestamp = now
         return relieved_op is not None
 
+    def _external_consumer_waiting(self) -> bool:
+        assert self._output_node is not None
+        output_op_state = self._output_node[1]
+        # Outputs queued for a paused split are backpressure, not a stall, so a
+        # waiting consumer counts only when nothing is queued for anyone.
+        return (
+            output_op_state.num_waiting_consumers > 0
+            and not output_op_state.has_pending_output_bundles()
+        )
+
     def _launch_tasks(self) -> int:
         """Launch on every actor-pool operator until each declines. Returns
-        the number of tasks launched."""
+        the number of tasks launched.
+
+        Operators go in reverse topological order, consumers before their
+        producers. A consumer's tasks consume its producers' outputs, and
+        draining those reports after each operator frees the producers' output
+        budget before they launch, so a producer actor that was
+        output-backpressured can take a task in the same step.
+        """
         assert self._topology is not None
+        assert self._resource_bank is not None
         num_launched = 0
-        for op in self._topology:
+        for op in reversed(self._topology):
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
             while op.can_submit_task():
@@ -300,26 +361,29 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                     self._refresh_progress_manager(self._topology)
                     self._last_progress_refresh_timestamp = now
             # Classic metric, kept for backwards compatibility: a ready bundle
-            # no running actor will take is this backend's submission
-            # backpressure. While no actor is running yet the op is starting
+            # no serving actor will take is this backend's submission
+            # backpressure. While no actor is serving yet the op is starting
             # up, not backpressured (matching the output-backpressure sample).
             op.notify_in_task_submission_backpressure(
-                op.has_queued_bundle() and op.actor_pool.num_running_actors() > 0,
+                op.has_queued_bundle() and op.actor_pool.num_serving_actors() > 0,
                 "ActorAdmission",
             )
+            self._resource_bank.drain_consumed_blocks()
 
         return num_launched
 
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
-        compatibility: an op is backpressured when all its running actors are
+        compatibility: an op is backpressured when all its serving actors are
         blocked on their output budget."""
         for op in topology:
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
-            blocked, running = op.cached_output_backpressured_actors()
+            pool = op.actor_pool
+            blocked = pool.num_output_backpressured_actors()
+            serving = pool.num_serving_actors()
             op.notify_in_task_output_backpressure(
-                not op.has_completed() and running > 0 and blocked == running,
+                not op.has_completed() and serving > 0 and blocked == serving,
                 "Output",
             )
 
@@ -333,10 +397,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             should_finalize = (
                 self._topology is not None
                 and self._execution_started
-                and not self._finalize_claimed
+                and not self._finalized
             )
             if should_finalize:
-                self._finalize_claimed = True
+                self._finalized = True
         try:
             return super().shutdown(force, exception)
         finally:
