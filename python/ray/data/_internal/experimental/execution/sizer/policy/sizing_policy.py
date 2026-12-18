@@ -23,13 +23,9 @@ rule (``OpRule``):
     otherwise                                             NONE
 
 Every upscale but UPSCALE_TO_MIN is cut to the op's upscale ceiling
-(``ceiling.upscale_ceiling``): its pool's max size, and what its backlog
-can use: the actors that hold its whole
-backlog with every actor full, grown by the op's next upscale step. This
-holds in every phase. So a warmup share, a released hold or a step does not
-grow an op far past the work in front of it, and a pool whose every actor is
-full can still take its whole step. A downstream op in warmup grows as its
-input arrives, not ahead of it.
+(``ceiling.upscale_ceiling``), in every phase: its serving actors plus the
+actors its waiting tasks need. An op with no waiting tasks does not grow, so
+a downstream op in warmup grows as its input arrives.
 
 UPSCALE_TO_WARMUP_SHARE asks for the op's warmup share minus its committed
 size, recomputed every tick and cut to the upscale ceiling. Because the delta
@@ -39,9 +35,9 @@ expired, a static-PG op (it holds no room), or an allocation that grew.
 
 Every op starts Held with its warmup share reserved
 (``OperatorSizer._reserve_for_held_ops``). On the tick an op leaves Held,
-UPSCALE_RELEASED_HOLD pays out the hold with the same request, cut to what
-the op's backlog can use; the rest of the hold goes back to the free map.
-It fires in either phase (after warmup, only for a release after the warmup timeout),
+UPSCALE_RELEASED_HOLD pays out the hold with the same request, cut to the
+upscale ceiling; the rest of the hold goes back to the free map. It fires in
+either phase (after warmup, only for a release after the warmup timeout),
 and it ranks right after min sizes, ahead of every other upscale: the room
 the op held is handed back to the free map that tick, and another op must
 not take it first.
@@ -494,7 +490,6 @@ class SizingPolicy:
                     op=op,
                     want=ActorPoolScalingRequest.upscale(delta=delta, reason=reason),
                     ctx=ctx,
-                    upscale_step=self.steps.upscale_fraction(op),
                 )
                 return (
                     OpDecision(rule, want)
@@ -539,12 +534,7 @@ class SizingPolicy:
             cluster_capacity=ctx.snapshot.get_global_limits(),
             pg_slots=ctx.snapshot.pg_slots,
         )
-        want = _cap_at_ceiling(
-            op=op,
-            want=want,
-            ctx=ctx,
-            upscale_step=self.steps.upscale_fraction(op),
-        )
+        want = _cap_at_ceiling(op=op, want=want, ctx=ctx)
         if want is None:
             return None
         if op in self._statuses.released_holds():
@@ -614,15 +604,13 @@ def _cap_at_ceiling(
     op: "ExperimentalActorPoolMapOperator",
     want: Optional[ActorPoolScalingRequest],
     ctx: DecisionContext,
-    upscale_step: float,
 ) -> Optional[ActorPoolScalingRequest]:
-    """Cut an upscale to ``op``'s upscale ceiling, or None if it is there.
-    ``upscale_step`` is the op's next upscale step (see
-    ``upscale_ceiling``)."""
+    """Cut an upscale to ``op``'s upscale ceiling, or None if the op is
+    already there."""
     if want is None or want.delta <= 0:
         return want
     allowed = (
-        upscale_ceiling(op=op, op_state=ctx.topology[op], upscale_step=upscale_step)
+        upscale_ceiling(op=op, op_state=ctx.topology[op])
         - op.actor_pool.committed_size()
     )
     if allowed <= 0:

@@ -313,6 +313,11 @@ class _FakePool:
     def max_tasks_in_flight_per_actor(self):
         return self.max_tasks_in_flight
 
+    def num_tasks_waiting_at_actors(self):
+        # Tasks spread evenly over the running actors: those beyond the
+        # actors' task slots wait.
+        return max(0, self.in_flight - self.running * self.concurrency)
+
     def cap_tasks_in_flight_per_actor(self, cap):
         self.tasks_in_flight_cap = cap
 
@@ -729,11 +734,12 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
 @pytest.mark.parametrize(
     "queued, payout",
     [
-        # 20 blocks fill 10 actors (2 tasks each); grown by the 0.5 step that
-        # is 15, more than the share, so the whole share pays out.
+        # No task has finished, so tasks count as slow: one actor per waiting
+        # task. 20 waiting tasks want 20 actors, more than the share, so the
+        # whole share pays out.
         pytest.param(20, 5, id="backlog-takes-the-whole-share"),
-        # 2 blocks fill 1 actor; grown by the step, 2. The rest of the hold
-        # goes back to the free map instead of starting idle actors.
+        # 2 waiting tasks want 2 actors. The rest of the hold goes back to the
+        # free map instead of starting idle actors.
         pytest.param(2, 2, id="small-first-input-takes-what-it-can-use"),
     ],
 )
@@ -938,6 +944,9 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
 
 
 _SLOW_TASK_THRESHOLD_S = 10.0
+# Task durations on either side of the default slow-task threshold.
+_SLOW_TASK_S = 60.0
+_FAST_TASK_S = 0.1
 
 
 @pytest.mark.parametrize(
@@ -1420,22 +1429,23 @@ def test_sizer_measures_core_placed_caps(pg, uses_fn, pool_kwargs, expected_cap)
 
 def test_warmup_equal_share_targets():
     ops, topo = _linear_pipeline(running=1)
+    # Enough waiting tasks that the upscale ceiling does not cut the shares.
+    for key in ("a", "b", "write"):
+        topo[ops[key]]._enqueued = 100
     sizer = _make_sizer(topo, cpu=100.0, gpu=4.0)
     result = _tick(sizer)
     # min_reserved_cpu = 3 (a, b, write at min 1 x 1 cpu); 3 autoscaled cpu
     # ops. ceiling = (100 - 3) * 0.8 / 3 = 25.87 -> target 25 -> delta 24.
-    # Only the source grows to it: b and write have no backlog yet, so the
-    # backlog keeps them at min size until their input arrives.
-    assert result[ops["a"]].delta == 24
-    for key in ("b", "write"):
-        assert ops[key] not in result, key
+    for key in ("a", "b", "write"):
+        assert result[ops[key]].delta == 24, key
     # Fixed GPU pool at size: no resize request.
     assert ops["infer"] not in result
 
 
 def test_warmup_upscale_is_capped_at_the_backlog():
-    """32 queued tasks fill 16 actors (2 tasks each); grown by the 0.5 step,
-    24. So the op grows by 4, not to its full share of (100 - 1) x 0.8 = 79."""
+    """4 waiting tasks, slow (none has finished), want 4 more actors than the
+    20 serving. So the op grows by 4, not to its full share of
+    (100 - 1) x 0.8 = 79."""
     upstream = _FakeOp(
         "ListFiles",
         _FakePool(min_size=1, max_size=200, cpu=1, running=1),
@@ -1448,31 +1458,30 @@ def test_warmup_upscale_is_capped_at_the_backlog():
         _FakePool(min_size=1, max_size=500, cpu=1, running=20),
         inputs=(upstream,),
     )
-    sizer, _ = _bootstrapped(upstream, op, enqueued=32, cpu=100.0, gpu=0.0)
+    sizer, _ = _bootstrapped(upstream, op, enqueued=4, cpu=100.0, gpu=0.0)
 
     assert _tick(sizer)[op].delta == 4
 
 
 @pytest.mark.parametrize(
-    "in_flight, enqueued, upscale_step, max_size, expected",
+    "task_s, in_flight, enqueued, max_size, expected",
     [
-        # 20 full actors (2 tasks each), nothing queued: the backlog fills 20,
-        # and the cap is the whole 0.5 step, 30.
-        pytest.param(40, 0, 0.5, 500, 30, id="full-pool-takes-its-step"),
-        pytest.param(40, 0, 1.0, 500, 40, id="full-pool-takes-a-doubled-step"),
-        # 4 tasks over 20 actors fill 2: the cap is 3, below the pool.
-        pytest.param(4, 0, 0.5, 500, 3, id="idle-pool-stops-growing"),
-        # 40 queued tasks fill 20 actors: the cap is 30.
-        pytest.param(0, 40, 0.5, 500, 30, id="queued-input-counts"),
-        pytest.param(0, 40, 0.5, 10, 10, id="pool-max-is-lower"),
+        # 20 actors, 1 task slot each. Fast tasks: each new actor takes 2
+        # waiting tasks (its max in flight).
+        pytest.param(_FAST_TASK_S, 20, 0, 500, 20, id="fast-nothing-waiting"),
+        pytest.param(_FAST_TASK_S, 40, 0, 500, 30, id="fast-waiting-at-actors"),
+        pytest.param(_FAST_TASK_S, 40, 10, 500, 35, id="fast-waiting-and-queued"),
+        # Slow tasks: each new actor takes 1 waiting task (its task slots).
+        pytest.param(_SLOW_TASK_S, 20, 0, 500, 20, id="slow-nothing-waiting"),
+        pytest.param(_SLOW_TASK_S, 20, 3, 500, 23, id="slow-queued"),
+        pytest.param(_SLOW_TASK_S, 20, 40, 30, 30, id="pool-max-is-lower"),
     ],
 )
-def test_upscale_ceiling_is_the_backlog_grown_by_the_step(
-    in_flight, enqueued, upscale_step, max_size, expected
+def test_upscale_ceiling_is_serving_actors_plus_waiting_tasks(
+    task_s, in_flight, enqueued, max_size, expected
 ):
-    """One ceiling bounds every upscale: the actors that hold the op's
-    backlog with every actor full, grown by its upscale step, and at most
-    the pool's max size."""
+    """The ceiling adds the actors the op's waiting tasks need to its serving
+    actors: more for slow tasks (parallelism) than for fast ones (locality)."""
     upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
     op = _FakeOp(
         "Map",
@@ -1481,10 +1490,9 @@ def test_upscale_ceiling_is_the_backlog_grown_by_the_step(
         ),
         inputs=(upstream,),
     )
+    op.metrics.average_total_task_completion_time_s = task_s
     topo = _topology(upstream, op, enqueued=enqueued)
-    assert (
-        upscale_ceiling(op=op, op_state=topo[op], upscale_step=upscale_step) == expected
-    )
+    assert upscale_ceiling(op=op, op_state=topo[op]) == expected
 
 
 def test_warmup_share_survives_float_division():
@@ -1790,14 +1798,25 @@ def test_source_op_not_released_at_startup():
 # --- decisions after warmup ----------------------------------------------------
 
 
-def test_backlog_actor_target_formula():
-    # ceil((in_flight + ceil(enqueued/avg)) / max_tasks_in_flight_per_actor).
+@pytest.mark.parametrize(
+    "task_s, expected",
+    [
+        # 30 waiting tasks, 1 per new actor (its task slots).
+        pytest.param(_SLOW_TASK_S, 30, id="slow"),
+        # 30 waiting tasks, 2 per new actor (its max in flight).
+        pytest.param(_FAST_TASK_S, 15, id="fast"),
+    ],
+)
+def test_backlog_actor_target_formula(task_s, expected):
+    # ceil((ceil(enqueued / avg) + tasks waiting at actors) / per new actor).
     op = _FakeOp(
         "A", _FakePool(min_size=1, max_size=500, cpu=1, running=10, in_flight=20)
     )
     op._fake_metrics.average_num_inputs_per_task = 2
-    topo = _topology(op, enqueued=40)  # 20 tasks; total 40, 2 per actor
-    assert backlog_actor_target(op=op, op_state=topo[op]) == 20
+    op.metrics.average_total_task_completion_time_s = task_s
+    # 20 queued tasks, plus 10 in flight behind the 10 running ones.
+    topo = _topology(op, enqueued=40)
+    assert backlog_actor_target(op=op, op_state=topo[op]) == expected
 
 
 def test_label_aware_caps_constrained_op_to_its_eligible_nodes():

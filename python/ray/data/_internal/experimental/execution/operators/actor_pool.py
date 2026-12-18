@@ -584,6 +584,17 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     def num_tasks_in_flight(self) -> int:
         return self._total_num_tasks_in_flight
 
+    def num_tasks_waiting_at_actors(self) -> int:
+        """Tasks in flight on serving actors that wait behind a running task:
+        each actor's tasks in flight beyond its task slots. Leaves out
+        draining actors, since no other actor can take their tasks."""
+        slots = self.slots_per_actor()
+        return sum(
+            max(0, state.num_tasks_in_flight - slots)
+            for state in self._running_actors.values()
+            if state.status is not ActorStatus.DRAINING
+        )
+
     @override
     def scale(self, req: ActorPoolScalingRequest) -> int:
         """Apply a ``ScaleUpRequest`` / ``ScaleDownRequest``; returns the

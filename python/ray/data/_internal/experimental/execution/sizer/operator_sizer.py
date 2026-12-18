@@ -78,6 +78,9 @@ from ray.data._internal.experimental.execution.sizer.op_status import (
 from ray.data._internal.experimental.execution.sizer.placement_view import (
     SnapshotPlacement,
 )
+from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
+    tasks_are_slow,
+)
 from ray.data._internal.experimental.execution.sizer.policy.context import (
     DecisionContext,
 )
@@ -386,19 +389,16 @@ class OperatorSizer:
         Does nothing while ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S`` is unset:
         every pool keeps its configured limit.
         """
-        threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
-        if threshold_s is None:
+        if execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S is None:
             return
         for op in self._profiles.actor_pool_ops:
             pool = op.actor_pool
-            duration_s = op.metrics.average_total_task_completion_time_s
-            tasks_are_slow = duration_s is None or duration_s >= threshold_s
             may_gain_actors = (
                 pool.num_pending_actors() > 0 or self.phase is SizerPhase.WARMUP
             )
             pool.cap_tasks_in_flight_per_actor(
                 pool.max_actor_concurrency()
-                if tasks_are_slow and may_gain_actors
+                if tasks_are_slow(op) and may_gain_actors
                 else pool.max_tasks_in_flight_per_actor()
             )
 

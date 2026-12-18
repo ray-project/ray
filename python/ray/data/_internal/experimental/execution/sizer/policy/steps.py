@@ -86,10 +86,6 @@ class StepSizes:
                 return -actors
         raise AssertionError(f"Invalid direction {direction} to scale")
 
-    def upscale_fraction(self, op: "ExperimentalActorPoolMapOperator") -> float:
-        """The fraction ``op``'s next upscale step grows it by. Only reads."""
-        return self._next_step_fraction(op=op, direction=Direction.UP)
-
     def record(
         self,
         *,
