@@ -518,6 +518,33 @@ def test_coordinator_server_serves_while_a_connection_stalls(
             assert _call(address, body).status_code == 200
 
 
+def test_coordinator_server_drops_idle_connections(create_auth_token) -> None:
+    with mock.patch(
+        "ray.autoscaler.local.coordinator_server._CONNECTION_TIMEOUT_S", 0.5
+    ), _coordinator_server(["10.0.0.1"]) as address:
+        host, port = address.rsplit(":", 1)
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            assert sock.recv(1) == b""
+
+
+@pytest.mark.parametrize(
+    "headers,expected_warnings",
+    [({}, 0), ({"Authorization": "Bearer some-token"}, 1)],
+)
+def test_auth_disabled_coordinator_server_warns_once_of_a_token(
+    headers: Dict[str, str], expected_warnings: int
+) -> None:
+    with hold_test_auth_mode(False), _coordinator_server(
+        ["10.0.0.1"]
+    ) as address, mock.patch(
+        "ray.autoscaler.local.coordinator_server.logger.warning"
+    ) as warning:
+        body = json.dumps({"type": "non_terminated_nodes", "args": [{}]}).encode()
+        for _ in range(2):
+            assert _call(address, body, headers).status_code == 200
+        assert warning.call_count == expected_warnings
+
+
 def test_coordinator_server_needs_a_token_in_token_mode(
     cleanup_auth_token_env,
 ) -> None:

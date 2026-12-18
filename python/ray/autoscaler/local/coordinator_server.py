@@ -27,6 +27,8 @@ from ray.autoscaler._private.local.node_provider import LocalNodeProvider
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
+_CONNECTION_TIMEOUT_S = 60
+
 # The calls CoordinatorSenderNodeProvider sends.
 _NODE_PROVIDER_METHODS = frozenset(
     {
@@ -63,6 +65,7 @@ def _parse_call(raw_data: str) -> Optional[Tuple[str, list]]:
 
 def runner_handler(node_provider):
     lock = threading.Lock()
+    warned_of_ignored_token = threading.Event()
 
     class Handler(SimpleHTTPRequestHandler):
         """A custom handler for OnPremCoordinatorServer.
@@ -70,6 +73,8 @@ def runner_handler(node_provider):
         Handles all requests and responses coming into and from the
         remote CoordinatorSenderNodeProvider.
         """
+
+        timeout = _CONNECTION_TIMEOUT_S
 
         def _do_header(
             self,
@@ -104,6 +109,17 @@ def runner_handler(node_provider):
                 if not validate_request_token(auth_header):
                     self.send_error(403, "Invalid authentication token")
                     return
+            elif (
+                self.headers.get(AUTHORIZATION_HEADER_NAME)
+                and not warned_of_ignored_token.is_set()
+            ):
+                warned_of_ignored_token.set()
+                logger.warning(
+                    "A client sent an auth token, but this coordinator has token "
+                    "authentication disabled and accepts every request. If its "
+                    "clusters use token authentication, restart it without "
+                    "RAY_AUTH_MODE=disabled."
+                )
             if self.headers["content-length"]:
                 raw_data = (
                     self.rfile.read(int(self.headers["content-length"]))
