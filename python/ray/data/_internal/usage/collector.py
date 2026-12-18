@@ -141,17 +141,17 @@ class CheckpointInfo:
 
     # Whether this run resumed from a checkpoint with committed rows.
     checkpoint_restored: bool
-    # ``id_column`` checkpoints: IDs in the loaded checkpoint. ``None`` for
+    # ``id_column`` checkpoints: number of IDs in the loaded checkpoint. ``None`` for
     # ``generated_id_column`` checkpoints, and from a custom checkpoint manager
     # that doesn't report it.
-    checkpoint_committed_ids: Optional[int] = None
-    # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): files
-    # or row groups the loaded checkpoint records as fully committed. ``None``
+    checkpoint_num_committed_ids: Optional[int] = None
+    # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of
+    # files or row groups the loaded checkpoint records as fully committed. ``None``
     # for ``id_column`` checkpoints.
-    checkpoint_done_read_units: Optional[int] = None
-    # ``generated_id_column`` checkpoints: row groups the loaded checkpoint
-    # records as partly committed. ``None`` for ``id_column`` checkpoints.
-    checkpoint_partial_row_groups: Optional[int] = None
+    checkpoint_num_done_read_units: Optional[int] = None
+    # ``generated_id_column`` checkpoints: number of row groups the loaded
+    # checkpoint records as partly committed. ``None`` for ``id_column`` checkpoints.
+    checkpoint_num_partial_row_groups: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -417,14 +417,14 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
         num_partial = checkpoint.partial_masks.num_rows if checkpoint else 0
         return CheckpointInfo(
             checkpoint_restored=num_done + num_partial > 0,
-            checkpoint_done_read_units=num_done,
-            checkpoint_partial_row_groups=num_partial,
+            checkpoint_num_done_read_units=num_done,
+            checkpoint_num_partial_row_groups=num_partial,
         )
     if not callback.id_checkpoint_restored:
-        return CheckpointInfo(checkpoint_restored=False, checkpoint_committed_ids=0)
+        return CheckpointInfo(checkpoint_restored=False, checkpoint_num_committed_ids=0)
     return CheckpointInfo(
         checkpoint_restored=True,
-        checkpoint_committed_ids=callback.num_checkpointed_ids,
+        checkpoint_num_committed_ids=callback.num_checkpointed_ids,
     )
 
 
