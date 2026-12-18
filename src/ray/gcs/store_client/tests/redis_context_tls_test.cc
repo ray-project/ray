@@ -298,6 +298,7 @@ class RedisContextTlsTest : public ::testing::Test {
   void TearDown() override {
     RayConfig::instance().REDIS_CA_CERT() = "";
     RayConfig::instance().REDIS_SERVER_NAME() = "";
+    RayConfig::instance().REDIS_VERIFY_SERVER_NAME() = true;
   }
 
   Status Connect(const std::string &host, int port) {
@@ -354,6 +355,22 @@ TEST_F(RedisContextTlsTest, ServerNameReplacesTheHost) {
   status = Connect("localhost", wrong.port());
   ASSERT_TRUE(status.IsRedisError()) << status.ToString();
   EXPECT_NE(status.message().find("expecting a certificate for other.example"),
+            std::string::npos)
+      << status.ToString();
+}
+
+TEST_F(RedisContextTlsTest, SkipsTheNameCheckWhenTurnedOff) {
+  RayConfig::instance().REDIS_VERIFY_SERVER_NAME() = false;
+
+  FakeTlsRedis server(LocalhostEndpoint(), kOtherCert, kOtherKey);
+  Status status = Connect("localhost", server.port());
+  EXPECT_TRUE(status.ok()) << status.ToString();
+
+  // The chain is still checked: kLocalhostCert didn't sign kOtherCert.
+  std::ofstream(ca_cert_path_) << kLocalhostCert;
+  status = Connect("localhost", server.port());
+  ASSERT_TRUE(status.IsRedisError()) << status.ToString();
+  EXPECT_NE(status.message().find("unable to get local issuer certificate"),
             std::string::npos)
       << status.ToString();
 }

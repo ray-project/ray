@@ -446,7 +446,7 @@ class RedisContext {
   std::string TlsServerName(const std::string &host) const;
 
   /// Start TLS on a connected `context`, checking the server's certificate
-  /// against TlsServerName(host).
+  /// against TlsServerName(host) unless REDIS_VERIFY_SERVER_NAME is off.
   Status InitiateTls(redisContext *context, const std::string &host);
 
   /// Run an arbitrary Redis command synchronously.

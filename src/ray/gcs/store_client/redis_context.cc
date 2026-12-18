@@ -699,11 +699,14 @@ Status RedisContext::InitiateTls(redisContext *context, const std::string &host)
   if (ssl == nullptr) {
     return Status::RedisError("Failed to create an SSL object for Redis");
   }
-  const bool name_set =
-      IsIpAddress(name)
-          ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), name.c_str())
-          : SSL_set_tlsext_host_name(ssl.get(), name.c_str()) &&
-                SSL_set1_host(ssl.get(), name.c_str());
+  const bool check_name = RayConfig::instance().REDIS_VERIFY_SERVER_NAME();
+  bool name_set = true;
+  if (!IsIpAddress(name)) {
+    name_set = SSL_set_tlsext_host_name(ssl.get(), name.c_str()) &&
+               (!check_name || SSL_set1_host(ssl.get(), name.c_str()));
+  } else if (check_name) {
+    name_set = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), name.c_str());
+  }
   if (!name_set) {
     return Status::RedisError(absl::StrCat("Invalid Redis TLS server name: ", name));
   }
@@ -712,11 +715,11 @@ Status RedisContext::InitiateTls(redisContext *context, const std::string &host)
     if (const long result = SSL_get_verify_result(ssl.get()); result != X509_V_OK) {
       absl::StrAppend(&error, ": ", X509_verify_cert_error_string(result));
     }
-    return Status::RedisError(
-        absl::StrCat("Failed to set up TLS with Redis expecting a certificate for ",
-                     name,
-                     ": ",
-                     error));
+    return Status::RedisError(absl::StrCat(
+        "Failed to set up TLS with Redis",
+        check_name ? absl::StrCat(" expecting a certificate for ", name) : "",
+        ": ",
+        error));
   }
   // hiredis frees it with the connection.
   ssl.release();

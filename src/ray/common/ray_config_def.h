@@ -1107,6 +1107,9 @@ RAY_CONFIG(std::string, REDIS_CLIENT_KEY, "")
 /// For an IP address that a Sentinel or a MOVED reply gives, it's the host in
 /// the Redis address, if that is a name.
 RAY_CONFIG(std::string, REDIS_SERVER_NAME, "")
+/// Whether to check each Redis server's certificate against the name above.
+/// The certificate must chain to a trusted CA either way.
+RAY_CONFIG(bool, REDIS_VERIFY_SERVER_NAME, true)
 
 /// grpc delay testing flags
 ///  To use this,
