@@ -3722,6 +3722,10 @@ class Dataset:
 
         Joins require the ``polars`` package.
 
+        Non-key columns declared by an input schema but missing from a shuffle
+        partition are filled with nulls before joining. This keeps their output
+        names and suffixes consistent across partitions.
+
         .. tip::
 
             Joins hash-shuffle both input datasets by key. Under
