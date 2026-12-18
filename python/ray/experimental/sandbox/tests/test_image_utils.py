@@ -107,10 +107,53 @@ def test_image_cache_name_normalizes_registry_spellings():
     assert image_cache_name("localhost:5000/app").startswith(
         "localhost_5000_app_latest-"
     )
-    # Local archives keep their file name.
-    assert (
-        image_cache_name("/tmp/ray/sandbox/images/ubuntu_22.04.tar") == "ubuntu_22.04"
+    # Local archives keep their file name, then a hash of their path.
+    assert image_cache_name("/tmp/ray/sandbox/images/ubuntu_22.04.tar").startswith(
+        "ubuntu_22.04-"
     )
+    assert image_cache_name("/data/app.tar.gz").startswith("app.tar.gz-")
+
+
+def test_image_cache_name_keeps_local_archives_apart(tmp_path, monkeypatch):
+    """Archives of one name in different directories get their own cache
+    entries, and one path gets one entry however it's spelled, from any
+    working directory."""
+    assert image_cache_name("/a/app.tar") != image_cache_name("/b/app.tar")
+    names = set()
+    for cwd in (tmp_path, tmp_path.parent):
+        monkeypatch.chdir(cwd)
+        names.update(
+            image_cache_name(spelling)
+            for spelling in ("app.tar", "./app.tar", "sub/../app.tar")
+        )
+    assert len(names) == 1
+    assert image_cache_name("/").startswith("_-")
+    # A long path gets a name that leaves room for the ``.tmp.<uuid>``
+    # directory a pull stages it in.
+    name = image_cache_name("/data/" + "a" * 240 + ".tar.gz")
+    assert len(f"{name}.tmp.{'0' * 32}") <= 255
+
+
+@pytest.mark.parametrize(
+    "image, local",
+    [
+        ("/data/app", True),
+        ("./app", True),
+        ("../app", True),
+        ("app.tar", True),
+        ("sub/app.tar.gz", True),
+        ("app.tgz", True),
+        ("app.tar.bz2", True),
+        ("app.tar.xz", True),
+        ("app.tar.zst", True),
+        ("myrepo/app:1.0.tgz", False),
+        ("app@sha256:" + "0" * 64, False),
+        ("busybox", False),
+        ("python:3.12-slim", False),
+    ],
+)
+def test_is_local_archive(image, local):
+    assert image_utils.is_local_archive(image) == local
 
 
 def test_image_cache_name_keeps_references_apart():
@@ -468,15 +511,15 @@ def test_eviction_takes_an_image_with_a_long_name(tmp_path):
 
 
 def test_eviction_takes_an_image_whose_name_ends_in_tar(tmp_path):
-    """An archive named foo.tar.tar caches as foo.tar, which eviction still
-    takes for a cached image."""
+    """An archive named foo.tar.tar caches under a name starting foo.tar,
+    which eviction still takes for a cached image."""
     local_tar = tmp_path / "sample.tar.tar"
     _write_sample_tar(local_tar)
     images_dir = tmp_path / "images"
     image_dir = pull_and_extract_container_image(
         str(local_tar), images_dir=str(images_dir)
     )
-    assert os.path.basename(image_dir) == "sample.tar"
+    assert os.path.basename(image_dir).startswith("sample.tar-")
 
     image_utils.evict_least_recently_used_images(str(images_dir), 0)
     assert not os.path.exists(image_dir)
@@ -710,12 +753,27 @@ def test_pull_nonexistent_image(tmp_path, fake_docker_hub):
         )
 
 
-def test_pull_nonexistent_local_tar(tmp_path):
-    images_dir = tmp_path / "images"
+def test_pull_a_directory_as_a_local_archive(tmp_path):
+    with pytest.raises(SandboxCreationError, match="is a directory"):
+        pull_and_extract_container_image(
+            str(tmp_path), images_dir=str(tmp_path / "images")
+        )
+
+
+@pytest.mark.parametrize(
+    "image", ["/tmp/nonexistent_image.tar", "missing.tar.gz", "sub/missing.tgz"]
+)
+def test_pull_nonexistent_local_tar(tmp_path, monkeypatch, image):
+    """A missing local archive, compressed or relative, fails as not found
+    rather than as a registry pull."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        image_utils, "parse_image_ref", MagicMock(side_effect=AssertionError)
+    )
     with pytest.raises(SandboxCreationError, match="not found"):
         pull_and_extract_container_image(
-            "/tmp/nonexistent_image.tar",
-            images_dir=str(images_dir),
+            image,
+            images_dir=str(tmp_path / "images"),
             timeout_seconds=5.0,
         )
 
@@ -1088,6 +1146,78 @@ def test_pull_rejects_a_save_archive_of_a_tagged_and_an_untagged_image(
 
 
 @pytest.mark.parametrize(
+    "index_entries", [[], [{"digest": _MISSING_DIGEST}]], ids=["empty", "unheld"]
+)
+def test_pull_save_archive_whose_index_lists_none_of_its_manifests(
+    tmp_path, index_entries
+):
+    """Docker can leave an image saved by ID out of index.json; its
+    manifest.json then names the image."""
+    config = json.dumps({"config": {"Env": ["A=1"]}}).encode()
+    layer = _layer({"app.txt": b"app"})
+    archive = tmp_path / "app.tar"
+    with tarfile.open(str(archive), "w") as tar:
+        for blob in (config, layer):
+            _add_member(tar, _blob_name(blob), blob)
+        _add_member(
+            tar,
+            "manifest.json",
+            json.dumps(
+                [{"Config": _blob_name(config), "Layers": [_blob_name(layer)]}]
+            ).encode(),
+        )
+        _add_member(
+            tar, "index.json", json.dumps({"manifests": index_entries}).encode()
+        )
+        _add_member(tar, "oci-layout", _OCI_LAYOUT)
+
+    image_dir = pull_and_extract_container_image(
+        str(archive), images_dir=str(tmp_path / "images")
+    )
+    assert _image_file(image_dir, "app.txt") == b"app"
+
+
+_ZSTD_FRAME = b"\x28\xb5\x2f\xfd" + b"\0" * 64
+
+
+@pytest.mark.skipif(
+    "zst" in tarfile.TarFile.OPEN_METH, reason="this Python's tarfile reads zstd"
+)
+@pytest.mark.parametrize("compressed", ["archive", "layer"])
+def test_pull_names_zstd_on_a_python_without_it(tmp_path, compressed):
+    """tarfile reads zstd from Python 3.14 only; before that, a zstd archive
+    or layer fails naming zstd, not with tarfile's list of what it tried."""
+    archive = tmp_path / "app.tar"
+    if compressed == "archive":
+        archive.write_bytes(_ZSTD_FRAME)
+    else:
+        config = json.dumps({"config": {}}).encode()
+        with tarfile.open(str(archive), "w") as tar:
+            for blob in (config, _ZSTD_FRAME):
+                _add_member(tar, _blob_name(blob), blob)
+            _add_member(
+                tar,
+                "manifest.json",
+                json.dumps(
+                    [
+                        {
+                            "Config": _blob_name(config),
+                            "Layers": [_blob_name(_ZSTD_FRAME)],
+                        }
+                    ]
+                ).encode(),
+            )
+
+    with pytest.raises(
+        SandboxCreationError,
+        match="compressed with zstd, which needs Python 3.14 or later",
+    ):
+        pull_and_extract_container_image(
+            str(archive), images_dir=str(tmp_path / "images")
+        )
+
+
+@pytest.mark.parametrize(
     "damage, error", [("missing", "has no file"), ("truncated", "layer")]
 )
 def test_pull_fails_on_a_broken_layer(tmp_path, damage, error):
@@ -1125,10 +1255,22 @@ def test_pull_fails_on_a_broken_layer(tmp_path, damage, error):
         (b"not json", "is not valid JSON"),
         (b"[]", "is not a JSON object"),
         ({"config": ["PATH=/bin"]}, "is not an object"),
+        ({"config": {"Env": "PATH=/bin"}}, "Env of its image config"),
+        ({"config": {"Env": [1]}}, "Env of its image config"),
+        ({"config": {"WorkingDir": ["/app"]}}, "WorkingDir of its image config"),
         ({"architecture": _OTHER_ARCH}, f"holds a linux/{_OTHER_ARCH} image"),
         ({"os": "windows"}, f"holds a windows/{get_platform_arch()} image"),
     ],
-    ids=["not-json", "not-an-object", "config-not-an-object", "other-arch", "other-os"],
+    ids=[
+        "not-json",
+        "not-an-object",
+        "config-not-an-object",
+        "env-not-a-list",
+        "env-not-strings",
+        "workdir-not-a-string",
+        "other-arch",
+        "other-os",
+    ],
 )
 @pytest.mark.parametrize("layout", ["docker", "legacy"])
 def test_pull_rejects_an_image_config_it_cannot_run(tmp_path, layout, config, error):
@@ -1505,6 +1647,40 @@ def test_pull_rejects_a_malformed_oci_layout(tmp_path, manifest):
         pull_and_extract_container_image(
             str(archive), images_dir=str(tmp_path / "images")
         )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"artifactType": None},
+        {"annotations": {"io.containerd.manifest.subject": None}},
+    ],
+    ids=["artifact-type", "subject"],
+)
+def test_pull_oci_layout_whose_null_fields_mark_no_referrer(tmp_path, fields):
+    """A null ``artifactType`` or subject, as Go writes an unset one, doesn't
+    make an image manifest a referrer."""
+    config = json.dumps({"architecture": get_platform_arch()}).encode()
+    layer = _layer({"app.txt": b"app"})
+    manifest = _oci_manifest(config, [layer])
+    archive = tmp_path / "app.tar"
+    _write_oci_archive(
+        archive,
+        [config, layer, manifest],
+        [
+            _descriptor(
+                manifest,
+                _OCI_MANIFEST,
+                platform=_platform(get_platform_arch()),
+                **fields,
+            )
+        ],
+    )
+
+    image_dir = pull_and_extract_container_image(
+        str(archive), images_dir=str(tmp_path / "images")
+    )
+    assert _image_file(image_dir, "app.txt") == b"app"
 
 
 def test_pull_oci_layout_with_null_fields(tmp_path):

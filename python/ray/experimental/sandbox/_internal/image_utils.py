@@ -186,6 +186,35 @@ def parse_image_ref(image_ref: str) -> Tuple[str, str, str]:
 # Keeps a cache entry's name, and the ``.lock`` and ``.tmp.<uuid>`` names
 # derived from it, well under the 255-byte limit on a file name.
 _CACHE_NAME_READABLE_CHARS = 128
+# Suffixes of the tar archives, compressed or not, that a local image can be.
+_ARCHIVE_SUFFIXES = (
+    ".tar",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz2",
+    ".tar.xz",
+    ".txz",
+    ".tar.zst",
+    ".tzst",
+)
+
+
+def is_local_archive(image: str) -> bool:
+    """Whether ``image`` names a local tar archive, not a registry image.
+
+    By its spelling only: a path, or a name with a tar archive's suffix and
+    no tag or digest, which ``app:1.0.tgz`` has. A file in the caller's
+    directory named like an image, such as ``python``, says nothing about
+    the node that reads it.
+    """
+    if image.startswith(("/", "./", "../")):
+        return True
+    return (
+        image.endswith(_ARCHIVE_SUFFIXES)
+        and "@" not in image
+        and ":" not in image.rpartition("/")[2]
+    )
 
 
 def image_cache_name(image: str) -> str:
@@ -197,10 +226,13 @@ def image_cache_name(image: str) -> str:
     pulling and building its own. The name is the normalized reference made
     safe for a file name, then a hash of the reference: the first part turns
     ``/``, ``:`` and ``@`` all into ``_``, so ``repo@sha256:<hex>`` and a tag
-    named ``sha256_<hex>`` differ only in the hash.
+    named ``sha256_<hex>`` differ only in the hash. A local archive's name is
+    its file name, then a hash of its normalized path, so archives of one
+    name in different directories get their own entries.
 
-    The name depends on the string alone, not on which files exist, so the
-    pin a pull takes and its later release always agree on it.
+    The name depends on the string alone, not on which files exist or the
+    working directory, so the pin a pull takes and its later release always
+    agree on it, whichever process releases it.
 
     Args:
         image: Container image reference or path to a local ``docker save``
@@ -209,13 +241,13 @@ def image_cache_name(image: str) -> str:
     Returns:
         A name that is safe as a directory and file name.
     """
-    if (
-        not isinstance(image, str)
-        or not image.strip()
-        or image.endswith(".tar")
-        or image.startswith(("/", "./", "../"))
-    ):
+    if not isinstance(image, str) or not image.strip():
         return sanitize_image_name(image)
+    if is_local_archive(image):
+        path = os.path.normpath(image)
+        readable = sanitize_image_name(os.path.basename(path) or path)
+        path_hash = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
+        return f"{readable[:_CACHE_NAME_READABLE_CHARS]}-{path_hash}"
     registry, repo, reference = parse_image_ref(image)
     if registry == "registry-1.docker.io":
         registry = "docker.io"
@@ -1841,8 +1873,14 @@ def _read_image_config(
     config = _read_json_member(tar, members, path)
     if not isinstance(config, dict):
         raise ValueError(f"its image config '{path}' is not a JSON object")
-    if not isinstance(config.get("config") or {}, dict):
+    image_config = config.get("config") or {}
+    if not isinstance(image_config, dict):
         raise ValueError(f"the 'config' of its image config '{path}' is not an object")
+    env = image_config.get("Env") or []
+    if not (isinstance(env, list) and all(isinstance(item, str) for item in env)):
+        raise ValueError(f"the Env of its image config '{path}' is not a string list")
+    if not isinstance(image_config.get("WorkingDir") or "", str):
+        raise ValueError(f"the WorkingDir of its image config '{path}' is not a string")
     node_arch = get_platform_arch()
     os_name = config.get("os") or "linux"
     arch = config.get("architecture") or node_arch
@@ -1907,6 +1945,10 @@ def _save_archive_image(
     return manifest[0]["Config"], manifest[0]["Layers"]
 
 
+class _NoListedManifest(ValueError):
+    """An OCI layout's index.json lists none of the manifests it holds."""
+
+
 def _oci_blob_path(descriptor: dict) -> str:
     algorithm, _, encoded = descriptor["digest"].partition(":")
     return f"blobs/{algorithm}/{encoded}"
@@ -1934,8 +1976,8 @@ def _is_referrer(descriptor: dict) -> bool:
     platform = descriptor.get("platform") or {}
     return (
         annotations.get("vnd.docker.reference.type") == "attestation-manifest"
-        or "io.containerd.manifest.subject" in annotations
-        or "artifactType" in descriptor
+        or bool(annotations.get("io.containerd.manifest.subject"))
+        or bool(descriptor.get("artifactType"))
         or platform.get("os") == "unknown"
     )
 
@@ -2014,7 +2056,7 @@ def _oci_layout_image(
     ):
         return None
     if not any(os.path.normpath(_oci_blob_path(entry)) in members for entry in entries):
-        raise ValueError("it holds none of the manifests its index.json lists")
+        raise _NoListedManifest("it holds none of the manifests its index.json lists")
 
     try:
         images = list(
@@ -2050,6 +2092,23 @@ def _oci_layout_image(
         raise ValueError(f"malformed OCI image layout: {err!r}") from err
 
 
+# The magic number that starts a zstd stream.
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _describe_unreadable_tar(fileobj: BinaryIO, err: tarfile.ReadError) -> str:
+    """Why tarfile can't read ``fileobj``: ``err``, or that it's compressed
+    with zstd, which tarfile reads from Python 3.14 only."""
+    if "zst" not in tarfile.TarFile.OPEN_METH:
+        try:
+            fileobj.seek(0)
+            if fileobj.read(len(_ZSTD_MAGIC)) == _ZSTD_MAGIC:
+                return "it's compressed with zstd, which needs Python 3.14 or later"
+        except OSError:
+            pass
+    return str(err)
+
+
 def _image_archive_paths(
     tar: tarfile.TarFile, members: Dict[str, tarfile.TarInfo]
 ) -> Optional[Tuple[str, List[str]]]:
@@ -2058,10 +2117,16 @@ def _image_archive_paths(
 
     The OCI index is preferred to ``manifest.json``, which lists only one
     platform, but ``manifest.json`` is checked to hold one image too: Docker
-    leaves an image saved by ID unnamed in the index, or out of it.
+    leaves an image saved by ID unnamed in the index, or out of it, so an
+    index that lists none of the archive's manifests defers to it.
     """
     saved = _save_archive_image(tar, members)
-    return _oci_layout_image(tar, members) or saved
+    try:
+        return _oci_layout_image(tar, members) or saved
+    except _NoListedManifest:
+        if saved is None:
+            raise
+        return saved
 
 
 def _apply_image_archive(
@@ -2093,6 +2158,9 @@ def _apply_image_archive(
                     created=created,
                     modes=modes,
                 )
+            except tarfile.ReadError as err:
+                reason = _describe_unreadable_tar(layer, err)
+                raise ValueError(f"layer '{path}': {reason}") from err
             except Exception as err:
                 raise ValueError(f"layer '{path}': {err}") from err
     apply_dir_attrs(rootfs_dir, dir_attrs)
@@ -2112,48 +2180,35 @@ def _extract_local_image(
     For ``docker save`` and OCI image layout archives, apply the layers in
     order and write the image config to ``image_dir/.image_config.json``, as
     for a registry pull. Read the layers directly from the archive without
-    first extracting them to disk. A compressed image archive is first
-    decompressed into a temporary file in ``spool_dir``, since reading its
-    layers out of order would decompress it again from the start for each
-    one. Treat other tar archives as flat root filesystems and extract them
-    as a single layer.
+    first extracting them to disk. A compressed archive that may hold an
+    image is first decompressed into a temporary file in ``spool_dir``, since
+    reading its metadata and layers out of order would decompress it again
+    from the start each time. Treat other tar archives as flat root
+    filesystems and extract them as a single layer.
     """
-    with open(image, "rb") as f:
-        with tarfile.open(fileobj=f, mode="r:*") as tar:
+    with open(image, "rb") as f, contextlib.ExitStack() as stack:
+        try:
+            tar = stack.enter_context(tarfile.open(fileobj=f, mode="r:*"))
+        except tarfile.ReadError as err:
+            raise ValueError(_describe_unreadable_tar(f, err)) from err
+        members = _archive_members(tar)
+        source: BinaryIO = f
+        if members is not None and tar.fileobj is not f:
+            source = stack.enter_context(tempfile.TemporaryFile(dir=spool_dir))
+            tar.fileobj.seek(0)
+            shutil.copyfileobj(tar.fileobj, source)
+            source.seek(0)
+            tar = stack.enter_context(tarfile.open(fileobj=source, mode="r:"))
             members = _archive_members(tar)
-            paths = None if members is None else _image_archive_paths(tar, members)
-            if paths is not None:
-                if tar.fileobj is f:
-                    _apply_image_archive(
-                        tar,
-                        members,
-                        paths,
-                        rootfs_dir,
-                        image_dir,
-                        ownership,
-                        created,
-                        modes,
-                    )
-                    return
-                with tempfile.TemporaryFile(dir=spool_dir) as spool:
-                    tar.fileobj.seek(0)
-                    shutil.copyfileobj(tar.fileobj, spool)
-                    spool.seek(0)
-                    with tarfile.open(fileobj=spool, mode="r:") as spooled:
-                        _apply_image_archive(
-                            spooled,
-                            _archive_members(spooled),
-                            paths,
-                            rootfs_dir,
-                            image_dir,
-                            ownership,
-                            created,
-                            modes,
-                        )
-                return
-        f.seek(0)
+        paths = None if members is None else _image_archive_paths(tar, members)
+        if paths is not None:
+            _apply_image_archive(
+                tar, members, paths, rootfs_dir, image_dir, ownership, created, modes
+            )
+            return
+        source.seek(0)
         extract_tar_layer(
-            f, rootfs_dir, ownership=ownership, created=created, modes=modes
+            source, rootfs_dir, ownership=ownership, created=created, modes=modes
         )
 
 
@@ -2206,12 +2261,11 @@ def _extract_image_layers(
                 f"Failed to extract local image archive '{image}': {err}"
             ) from err
         return ownership
-    if (
-        image.endswith(".tar")
-        or image.startswith("/")
-        or image.startswith("./")
-        or image.startswith("../")
-    ):
+    if os.path.isdir(image):
+        raise SandboxCreationError(
+            f"Local image archive '{image}' is a directory, not a tar archive."
+        )
+    if is_local_archive(image):
         raise SandboxCreationError(f"Local image archive '{image}' not found.")
     try:
         registry, repo, reference = parse_image_ref(image)
