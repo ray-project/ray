@@ -100,7 +100,7 @@ Ray Data provides several shuffle backends. {ref}`Shuffle v2 <shuffle-v2>` is th
 
 #### Disk-based shuffle
 
-Shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default.
+Disk-based shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default.
 
 ```{image} images/disk_shuffle/ray-data-disk-shuffle.png
 :alt: Data flow of a disk-based shuffle. Fused map tasks on each worker node write one partition file per partition to local disk. A Flight server on each node serves those files, reducers fetch their partition from every node over Arrow Flight, and the driver only tracks partition locations.
@@ -118,7 +118,7 @@ A disk-based shuffle runs in three stages.
 Because a reducer fetches one file per node, the number of fetch locations and the amount of metadata the driver tracks grow with nodes times partitions, not map tasks times partitions. Ray Data writes the shuffle files under the node's temporary directory and deletes them when the shuffle completes.
 
 :::{warning}
-The object-store transport, selected with `DataContext.use_disk_based_hash_shuffle=False` or `RAY_DATA_ENABLE_DISK_SHUFFLE=0`, is deprecated and will be removed in Ray 2.64. On that path, `random_shuffle()` falls back to the deprecated {ref}`range-partitioning shuffle <range-partitioning-shuffle>` and `sort()` runs a separate sampling stage before its map tasks.
+The object-store transport, selected with `DataContext.use_disk_based_hash_shuffle=False` or `RAY_DATA_ENABLE_DISK_SHUFFLE=0`, is deprecated and will be removed in Ray 2.64.
 :::
 
 (sort-and-random-shuffle-on-disk)=
