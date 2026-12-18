@@ -374,6 +374,15 @@ class NormalTaskSubmitter {
   // should be retried or permanently failed.
   absl::flat_hash_set<TaskID> failed_tasks_pending_failure_cause_ ABSL_GUARDED_BY(mu_);
 
+  // The scheduling key of each task in a task_queue, for cancellation to find the task:
+  // the key computed from a task's spec changes when its dependencies are inlined.
+  absl::flat_hash_map<TaskID, SchedulingKey> queued_task_scheduling_keys_
+      ABSL_GUARDED_BY(mu_);
+
+  // Tasks whose worker replied successfully, while the reply is being handled: completed,
+  // retried or failed, outside the lock. A cancellation must not fail them meanwhile.
+  absl::flat_hash_set<TaskID> tasks_pending_completion_ ABSL_GUARDED_BY(mu_);
+
   // True if the last backlog report sent to the raylet was non-empty.
   // Used to ensure we send one final empty report to clear stale backlog.
   bool last_backlog_report_nonempty_ = false;
