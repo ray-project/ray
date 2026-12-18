@@ -880,28 +880,30 @@ TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
 
   // This node already holds the primary copy: nothing to do.
   local_object_manager_->primary_copies.insert(id);
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
+            PinResult::kPinned);
   EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
   EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
   local_object_manager_->primary_copies.erase(id);
 
   // The object is not in the store: nothing is pinned or reported.
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
             PinResult::kNotInStore);
   EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
   EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
 
   RAY_UNUSED(fake_store_client_->TryCreateImmediately(
       id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr), PinResult::kPinned);
+  const WorkerID producer = WorkerID::FromRandom();
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, producer),
+            PinResult::kPinned);
   EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{id});
   EXPECT_EQ(fake_object_directory_->primary_moved_objects, std::vector<ObjectID>{id});
-  // The consumer's pin doesn't record a producer.
-  EXPECT_TRUE(local_object_manager_->GetProducerWorkerId(id).IsNil());
+  EXPECT_EQ(local_object_manager_->GetProducerWorkerId(id), producer);
 
   // The object is pending deletion: the pin is refused.
   objects_pending_deletion_->emplace(id);
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(id, owner_addr, WorkerID::Nil()),
             PinResult::kNotPinnable);
   EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
   EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
@@ -912,7 +914,7 @@ TEST_F(NodeManagerTest, TestPinAndReportMovedObject) {
       orphan, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
   node_manager_->failed_workers_cache_.insert(
       WorkerID::FromBinary(owner_addr.worker_id()));
-  EXPECT_EQ(node_manager_->PinAndReportMovedObject(orphan, owner_addr),
+  EXPECT_EQ(node_manager_->PinAndReportMovedObject(orphan, owner_addr, WorkerID::Nil()),
             PinResult::kNotPinnable);
   EXPECT_EQ(local_object_manager_->pinned_objects.size(), 1u);
   EXPECT_EQ(fake_object_directory_->primary_moved_objects.size(), 1u);
@@ -958,9 +960,10 @@ class NodeManagerOnObjectFreedTest : public NodeManagerTest {
   }
 
   // An actor task on this node takes the object as an arg.
-  void Consume(bool is_move = true) {
+  void Consume(bool is_move = true, const rpc::Address &owner_address = {}) {
     rpc::ObjectReference ref;
     ref.set_object_id(object_id_.Binary());
+    *ref.mutable_owner_address() = owner_address;
     node_manager_->HandleMovedActorCallArgs(WorkerID::FromRandom(), {ref}, {is_move});
   }
 
@@ -1058,6 +1061,37 @@ TEST_F(NodeManagerOnObjectFreedTest, MoveBeforeThePinFiresFromTheCopyList) {
   Consume();
   EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
   DeleteRamCopy();
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  EXPECT_FALSE(FiredAtConsume());
+}
+
+TEST_F(NodeManagerOnObjectFreedTest, MoveBeforeThePinRecordsTheProducerOnTheConsumerPin) {
+  AddRamCopy(producer_id_);
+  rpc::Address owner_address;
+  owner_address.set_worker_id(WorkerID::FromRandom().Binary());
+  owner_address.set_node_id(NodeID::FromRandom().Binary());
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      object_id_,
+      owner_address,
+      1024,
+      nullptr,
+      1024,
+      nullptr,
+      plasma::flatbuf::ObjectSource::CreatedByWorker,
+      0));
+  Consume(/*is_move=*/true, owner_address);
+  EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
+  // The producer's own pin never arrives, for example because the producer died.
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{object_id_});
+  const WorkerID pinned_producer = local_object_manager_->GetProducerWorkerId(object_id_);
+  EXPECT_EQ(pinned_producer, producer_id_);
+  // Spilled, then freed.
+  AddDiskCopy();
+  DeleteRamCopy();
+  EXPECT_TRUE(FiredAtConsume());
+  // Deleting the disk copy passes the producer the pin recorded.
+  local_object_manager_->disk_copies.erase(object_id_);
+  node_manager_->HandleSpilledCopyDeleted(object_id_, pinned_producer);
   EXPECT_EQ(FreedObjects(), std::vector<ObjectID>{object_id_});
   EXPECT_FALSE(FiredAtConsume());
 }
