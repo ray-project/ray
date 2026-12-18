@@ -939,6 +939,9 @@ def get_cartpole_dataset_reader(batch_size: int = 1) -> "DatasetReader":
     dataset, _ = get_dataset_and_shards(
         AlgorithmConfig().offline_data(input_="dataset", input_config=input_config)
     )
+    # DatasetReader runs a `random_shuffle` each epoch. Materializing this small
+    # dataset once lets the shuffle plan one partition per block.
+    dataset = dataset.materialize()
     ioctx = IOContext(
         config=(
             AlgorithmConfig()
