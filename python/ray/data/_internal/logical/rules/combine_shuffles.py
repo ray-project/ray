@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalPlan,
@@ -79,12 +81,7 @@ class CombineShuffles(Rule):
                 strict=strict,
             )
         elif isinstance(input_op, Repartition) and isinstance(op, Aggregate):
-            return Aggregate(
-                key=op.key,
-                aggs=op.aggs,
-                input_dependencies=[input_op.input_dependencies[0]],
-                num_partitions=op.num_partitions,
-            )
+            return replace(op, input_dependencies=[input_op.input_dependencies[0]])
         elif isinstance(input_op, StreamingRepartition) and isinstance(op, Repartition):
             return Repartition(
                 num_outputs=op.num_outputs,
