@@ -1021,8 +1021,8 @@ message TaskResourceUsage {
   optional double avg_cpu_cores = 1;
   // Average number of CPU cores used in the busiest second.
   optional double peak_cpu_cores = 2;
-  // Memory of the worker process, excluding the object store and other shared memory, when
-  // the task started. Includes what earlier tasks left behind in a reused worker.
+  // Memory of the worker process, excluding the object store and other shared memory,
+  // when the task started. Includes what earlier tasks left behind in a reused worker.
   optional int64 start_memory_bytes = 3;
   // The highest value of the same memory while the task ran, sampled every 100 ms.
   optional int64 peak_memory_bytes = 4;
