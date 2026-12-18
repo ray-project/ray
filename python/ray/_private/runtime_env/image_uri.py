@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import shlex
+import shutil
 import tempfile
 from typing import List, Optional
 
@@ -10,8 +11,10 @@ from ray._private.authentication.authentication_token_setup import (
 )
 from ray._private.authentication.authentication_utils import is_token_auth_enabled
 from ray._private.runtime_env.context import (
+    WORKER_CONTAINER_SESSION_LABEL,
     RuntimeEnvContext,
     expand_run_option,
+    worker_container_name,
 )
 from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 
@@ -71,6 +74,68 @@ with open('/shared/worker_path.txt', 'w') as f:
         return worker_path
 
 
+# Seconds to wait before each removal attempt. The container can appear after
+# the raylet kills its podman client, because conmon outlives the client.
+_WORKER_CONTAINER_REMOVAL_DELAYS_S = (0, 1, 9, 50)
+
+
+async def _podman_rm(args: List[str], logger: logging.Logger) -> None:
+    cmd = ["podman", "rm", "-f", "-t", "0", *args]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        _, stderr = await process.communicate()
+    except OSError:
+        logger.exception("Failed to run %s", shlex.join(cmd))
+        return
+    if process.returncode != 0:
+        logger.warning(
+            "%s failed with exit code %d: %s",
+            shlex.join(cmd),
+            process.returncode,
+            stderr.decode(errors="replace").strip(),
+        )
+
+
+async def remove_worker_container(worker_id: str, logger: logging.Logger) -> None:
+    """Removes the container of a worker that missed its registration timeout.
+
+    Args:
+        worker_id: The worker's hex ID.
+        logger: Logger for removal failures.
+    """
+    for delay_s in _WORKER_CONTAINER_REMOVAL_DELAYS_S:
+        await asyncio.sleep(delay_s)
+        await _podman_rm([worker_container_name(worker_id)], logger)
+
+
+async def remove_worker_containers_from_earlier_sessions(
+    session_name: str, logger: logging.Logger
+) -> None:
+    """Removes worker containers of other Ray sessions from Podman's store.
+
+    Podman keeps one container store per Unix user, and rootful Podman uses
+    root's store, so this also removes the worker containers of another Ray
+    cluster on this host that uses the same store.
+
+    Args:
+        session_name: The current session's name; its containers are kept.
+        logger: Logger for removal failures.
+    """
+    if shutil.which("podman") is None:
+        return
+    await _podman_rm(
+        [
+            "--filter",
+            f"label={WORKER_CONTAINER_SESSION_LABEL}",
+            "--filter",
+            f"label!={WORKER_CONTAINER_SESSION_LABEL}={session_name}",
+        ],
+        logger,
+    )
+
+
 def _modify_context_impl(
     image_uri: str,
     worker_path: str,
@@ -126,6 +191,11 @@ def _modify_context_impl(
             ray_container_env["RAY_AUTH_TOKEN_PATH"] = token_path
 
     run_options = list(run_options or [])
+    if any(o == "--name" or o.startswith("--name=") for o in run_options):
+        raise ValueError(
+            "container.run_options can't contain --name. Ray names each worker "
+            "container so it can remove the container if the worker fails to start."
+        )
     # Expanded at exec time, but checked here so a malformed item fails
     # runtime_env setup instead of every worker start.
     for run_option in run_options:

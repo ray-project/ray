@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
@@ -8,11 +10,23 @@ from unittest import mock
 import pytest
 
 from ray._private.authentication_test_utils import reset_auth_token_state
+from ray._private.runtime_env import image_uri
 from ray._private.runtime_env.context import RuntimeEnvContext, expand_run_option
-from ray._private.runtime_env.image_uri import _modify_context_impl
+from ray._private.runtime_env.image_uri import (
+    _modify_context_impl,
+    remove_worker_container,
+    remove_worker_containers_from_earlier_sessions,
+)
 from ray.core.generated.common_pb2 import Language
 
 TOKEN = "secret-token-value"
+WORKER_ID = "ab" * 28
+SESSION_NAME = "session_2026-12-18_00-00-00_000000_1"
+WORKER_ARGS = [
+    "/host/default_worker.py",
+    f"--worker-id={WORKER_ID}",
+    f"--session-name={SESSION_NAME}",
+]
 
 
 @pytest.fixture
@@ -69,7 +83,7 @@ def _launch(
         "subprocess.Popen", shell_launch
     ):
         with pytest.raises(_Exec) as exec_call:
-            context.exec_worker(["/host/default_worker.py"], Language.PYTHON)
+            context.exec_worker(list(WORKER_ARGS), Language.PYTHON)
     return exec_call.value.args
 
 
@@ -322,12 +336,114 @@ def test_launch_runs_without_shell_and_keeps_job_env_in_container(auth_env):
     assert "--cap-drop SYS_ADMIN" in argv
     assert "--label=a b" in argv
     assert "$(id)" in argv
-    assert argv[-4:] == [
+    assert argv[-6:] == [
         "--entrypoint",
         "python",
         "fake-image",
         "/fake/default_worker.py",
+        *WORKER_ARGS[1:],
     ]
+
+
+def test_container_is_named_after_worker_and_labelled_with_session(auth_env):
+    argv, _ = _launch()
+
+    assert argv[argv.index("--name") + 1] == f"ray-worker-{WORKER_ID}"
+    assert (
+        argv[argv.index("--label") + 1]
+        == f"ray.worker_container_session={SESSION_NAME}"
+    )
+    assert "--rm" in argv
+
+
+@pytest.mark.parametrize(
+    "run_options", [["--name", "my-container"], ["--name=my-container"]]
+)
+def test_user_container_name_fails_setup(auth_env, run_options):
+    with pytest.raises(ValueError, match="can.t contain --name"):
+        _modify_context_impl(
+            "fake-image",
+            "/fake/default_worker.py",
+            run_options,
+            RuntimeEnvContext(),
+            logging.getLogger(__name__),
+            "/tmp/ray",
+        )
+
+
+@pytest.fixture
+def fake_podman(monkeypatch, tmp_path):
+    """Puts a `podman` on PATH that appends its arguments to the returned file."""
+    calls = tmp_path / "podman_calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman = bin_dir / "podman"
+    podman.write_text(
+        f'#!/bin/sh\necho "$@" >> {calls}\nexit "${{FAKE_PODMAN_EXIT:-0}}"\n'
+    )
+    podman.chmod(podman.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return calls
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
+def test_remove_worker_container_retries_by_name(fake_podman, monkeypatch):
+    waits = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(delay_s):
+        waits.append(delay_s)
+        await real_sleep(0)
+
+    monkeypatch.setattr(image_uri.asyncio, "sleep", record_sleep)
+
+    asyncio.run(remove_worker_container(WORKER_ID, logging.getLogger(__name__)))
+
+    # Attempts at 0 s, 1 s, 10 s and 60 s after the timeout.
+    assert waits == [0, 1, 9, 50]
+    assert (
+        fake_podman.read_text().splitlines()
+        == [f"rm -f -t 0 ray-worker-{WORKER_ID}"] * 4
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
+def test_remove_containers_from_earlier_sessions(fake_podman):
+    asyncio.run(
+        remove_worker_containers_from_earlier_sessions(
+            SESSION_NAME, logging.getLogger(__name__)
+        )
+    )
+
+    assert fake_podman.read_text().splitlines() == [
+        "rm -f -t 0 --filter label=ray.worker_container_session "
+        f"--filter label!=ray.worker_container_session={SESSION_NAME}"
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
+def test_failed_container_removal_is_logged(fake_podman, monkeypatch, caplog):
+    monkeypatch.setenv("FAKE_PODMAN_EXIT", "125")
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            remove_worker_containers_from_earlier_sessions(
+                SESSION_NAME, logging.getLogger(__name__)
+            )
+        )
+
+    assert "exit code 125" in caplog.text
+
+
+def test_no_removal_without_podman(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    # Must not raise: a node without Podman starts normally.
+    asyncio.run(
+        remove_worker_containers_from_earlier_sessions(
+            SESSION_NAME, logging.getLogger(__name__)
+        )
+    )
 
 
 if __name__ == "__main__":

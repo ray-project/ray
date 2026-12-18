@@ -149,6 +149,8 @@ static int GetReferenceCount(const std::string &serialized_runtime_env) {
 static bool hold_runtime_env_replies = false;
 static int num_held_runtime_env_requests = 0;
 
+static std::vector<WorkerID> removed_container_worker_ids;
+
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
   void GetOrCreateRuntimeEnv(const JobID &job_id,
@@ -180,6 +182,11 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
     runtime_env_reference[serialized_runtime_env] -= 1;
     RAY_CHECK(runtime_env_reference[serialized_runtime_env] >= 0);
     callback(true);
+  };
+
+  void RemoveWorkerContainer(const WorkerID &worker_id,
+                             const std::string &serialized_runtime_env) override {
+    removed_container_worker_ids.push_back(worker_id);
   };
 };
 
@@ -2417,6 +2424,31 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
   ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
   // The request should be erased.
   ASSERT_EQ(worker_pool_->NumPendingRegistrationRequests(), 0);
+  worker_pool_->ClearProcesses();
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer) {
+  removed_container_worker_ids.clear();
+  PopWorkerStatus status;
+  const LeaseSpecification container_lease_spec =
+      ExampleLeaseSpec(ActorID::Nil(),
+                       Language::PYTHON,
+                       JOB_ID,
+                       {},
+                       LeaseID::FromRandom(),
+                       ExampleRuntimeEnvInfoFromString(R"({"image_uri": "fake"})"));
+
+  ASSERT_EQ(worker_pool_->PopWorkerSync(container_lease_spec, false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  const WorkerID timed_out_worker_id =
+      worker_pool_->GetWorkerId(worker_pool_->LastStartedWorkerProcess()->GetId());
+  ASSERT_EQ(removed_container_worker_ids, std::vector<WorkerID>{timed_out_worker_id});
+
+  // A worker without a runtime env never runs in a container.
+  removed_container_worker_ids.clear();
+  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  ASSERT_TRUE(removed_container_worker_ids.empty());
   worker_pool_->ClearProcesses();
 }
 

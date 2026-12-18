@@ -14,6 +14,24 @@ from ray.util.annotations import DeveloperAPI
 
 logger = logging.getLogger(__name__)
 
+# Each container worker carries this label, set to its session name, so the
+# runtime env agent can remove containers that earlier sessions left behind.
+WORKER_CONTAINER_SESSION_LABEL = "ray.worker_container_session"
+
+
+def worker_container_name(worker_id: str) -> str:
+    """Returns the Podman container name of the worker with this hex ID."""
+    return f"ray-worker-{worker_id}"
+
+
+def _worker_arg(passthrough_args: List[str], flag: str) -> str:
+    prefix = f"{flag}="
+    for arg in passthrough_args:
+        if arg.startswith(prefix):
+            return arg[len(prefix) :]
+    raise ValueError(f"The worker command has no {flag} argument.")
+
+
 _RUN_OPTION_REFERENCE = re.compile(
     r"\$(?:(\$)|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|(\{))"
 )
@@ -170,6 +188,19 @@ class RuntimeEnvContext:
         container_env.update(self.container["env_vars"])
 
         cmd = list(self.container["command"])
+        # The runtime env agent removes the container by this name when its
+        # worker misses the registration timeout, because the raylet kills only
+        # the podman client and leaves the container running.
+        cmd.extend(
+            [
+                "--rm",
+                "--name",
+                worker_container_name(_worker_arg(passthrough_args, "--worker-id")),
+                "--label",
+                f"{WORKER_CONTAINER_SESSION_LABEL}="
+                f"{_worker_arg(passthrough_args, '--session-name')}",
+            ]
+        )
         for name, value in container_env.items():
             cmd.extend(["--env", name if value is None else f"{name}={value}"])
         # After the --env flags, so a user's `--env NAME=VALUE` wins, as podman

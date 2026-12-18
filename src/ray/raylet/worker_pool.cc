@@ -942,9 +942,17 @@ void WorkerPool::MonitorStartingWorkerProcess(const WorkerID &worker_id,
       if (it->second.proc->IsAlive()) {
         it->second.proc->Kill();
       }
+      const std::string &serialized_runtime_env =
+          it->second.runtime_env_info.serialized_runtime_env();
+      // A container worker's process is the podman client, so killing it leaves the
+      // container running.
+      if (!IsRuntimeEnvEmpty(serialized_runtime_env)) {
+        runtime_env_agent_client_->RemoveWorkerContainer(worker_id,
+                                                         serialized_runtime_env);
+      }
 
       process_failed_pending_registration_++;
-      DeleteRuntimeEnvIfPossible(it->second.runtime_env_info.serialized_runtime_env());
+      DeleteRuntimeEnvIfPossible(serialized_runtime_env);
       RemoveWorkerProcess(state, worker_id);
       if (IsIOWorkerType(worker_type)) {
         // Mark the I/O worker as failed.
