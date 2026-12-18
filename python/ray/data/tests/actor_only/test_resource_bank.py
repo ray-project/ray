@@ -1,3 +1,4 @@
+import dataclasses
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple, cast
@@ -241,6 +242,16 @@ def _assert_empty(usage: LiveObjStore) -> None:
     _assert_no_outputs(usage)
     assert usage.num_input_blocks == 0
     assert usage.num_input_bytes == 0
+
+
+def test_live_obj_store_clone_copies_every_field():
+    """``clone`` names each field; a field added later must be copied too."""
+    original = LiveObjStore(
+        **{f.name: i + 1 for i, f in enumerate(dataclasses.fields(LiveObjStore))}
+    )
+    copy = original.clone()
+    assert copy is not original
+    assert dataclasses.astuple(copy) == dataclasses.astuple(original)
 
 
 def test_fake_actor_op_satisfies_the_actor_pool_protocol():
