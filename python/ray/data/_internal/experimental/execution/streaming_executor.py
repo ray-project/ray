@@ -354,11 +354,6 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             while op.can_submit_task():
                 op.launch_task()
                 num_launched += 1
-            # Refresh between operators, not mid-launch: a refresh inside the
-            # loop shows the op with one task launched and the rest still
-            # queued. Launching means an operator is still running, so skip
-            # the completion check.
-            self._refresh_progress_manager(self._topology, force_at_completion=False)
             # Classic metric, kept for backwards compatibility: a ready bundle
             # no serving actor will take is this backend's submission
             # backpressure. While no actor is serving yet the op is starting
@@ -443,23 +438,14 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         super()._update_stats_metrics(state, force_update=force_update)
 
     @override
-    def _refresh_progress_manager(
-        self, topology: Topology, *, force_at_completion: bool = True
-    ) -> None:
+    def _refresh_progress_manager(self, topology: Topology) -> None:
         """Refresh the progress display and its resource line at most once
-        per ``PROGRESS_REFRESH_INTERVAL_S``.
-
-        Args:
-            topology: The operators to refresh.
-            force_at_completion: Also refresh, whatever the interval, once
-                every operator has completed, so the display ends on the final
-                counts. Checking that scans the operators, so a caller that
-                runs often and knows they are still running passes False.
-        """
+        per ``PROGRESS_REFRESH_INTERVAL_S``, and once more when every operator
+        has completed, so the display ends on the final counts."""
         now = time.perf_counter()
         if now - self._last_progress_refresh_timestamp < (
             self.PROGRESS_REFRESH_INTERVAL_S
-        ) and not (force_at_completion and all(op.has_completed() for op in topology)):
+        ) and not all(op.has_completed() for op in topology):
             return
         self._last_progress_refresh_timestamp = now
         self._report_current_usage()
