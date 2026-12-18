@@ -70,11 +70,26 @@ def test_null_rejection_depends_on_the_requested_columns():
 
 
 @pytest.mark.parametrize(
-    "predicate",
-    [col("r") > 0, col("r").is_not_null(), (col("r") > 0) & (col("l") > 0)],
+    "predicate,expected_rejection",
+    [
+        pytest.param(col("r") > 0, True, id="greater"),
+        pytest.param(col("r").is_not_null(), True, id="is_not_null"),
+        pytest.param((col("r") > 0) & (col("l") > 0), True, id="and"),
+        pytest.param(col("r") != 0, False, id="not_equal"),
+        pytest.param((col("r") > 0) == lit(False), False, id="compare_to_false"),
+        pytest.param((col("r") > 0).is_not_null(), False, id="comparison_not_null"),
+    ],
 )
-def test_proven_predicates_reject_null_rows_at_runtime(predicate):
+def test_null_rejection_across_backends(predicate, expected_rejection):
     block = pa.table(
         {"r": pa.array([None, None, None], type=pa.int64()), "l": [-1, 0, 1]}
     )
+    floats = block.to_pandas()
+    nullable = floats.astype({"r": "Float64"})
+
+    # Arrow and nullable pandas comparisons propagate null. With NumPy-backed
+    # floats, NaN > 0 is False, so comparing that result to False keeps the row.
     assert block.filter(eval_expr(predicate, block)).to_pylist() == []
+    assert nullable[eval_expr(predicate, nullable)].empty
+    assert floats[eval_expr(predicate, floats)].empty == expected_rejection
+    assert predicate._is_null_rejecting({"r"}) is expected_rejection
