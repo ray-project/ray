@@ -147,7 +147,7 @@ There are three knobs to configure this behavior:
 - `DataContext.adaptive_partial_aggregation_sample_rows`: how many rows each map task samples, 100,000 by default. A task with fewer input rows than that always aggregates.
 - `DataContext.adaptive_partial_aggregation_unique_ratio_threshold`: the ratio a task's estimate must exceed to skip partial aggregation, 0.8 by default.
 
-(shuffle-optimizer-rules)=
+(tuning-shuffle-v2)=
 
 #### Tune shuffle v2
 
