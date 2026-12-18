@@ -57,6 +57,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
 from ray.llm._internal.serve.core.ingress.middleware import (
     SetRequestIdMiddleware,
     add_exception_handling_middleware,
+    check_no_orchestrator_only_fields,
 )
 from ray.llm._internal.serve.core.ingress.utils import (
     NON_STREAMING_RESPONSE_TYPES,
@@ -376,6 +377,7 @@ class OpenAiIngress(DeploymentProtocol):
         None,
     ]:
         """Calls the model deployment and returns the stream."""
+        check_no_orchestrator_only_fields(body)
         model_id = await self._get_model_id(body.model)
         model_handle = self._get_configured_serve_handle(model_id)
 

@@ -1,12 +1,15 @@
 import uuid
 from asyncio import CancelledError
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
+from ray.llm._internal.serve.core.configs.openai_api_models import (
+    OpenAIHTTPException,
+)
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.utils.server_utils import (
     get_response_for_error,
@@ -164,6 +167,28 @@ class SetRequestIdMiddleware:
             request.state.request_id = request_id
 
         return await self.app(scope, receive, send)
+
+
+# Request fields that point the engine's KV or encoder cache connector at a
+# peer. The prefill/decode orchestrator sets them, so a client must not.
+#
+# Responses aren't filtered. vLLM's connectors return the node's transfer
+# address only for a request that set `do_remote_decode`, which a client can no
+# longer do. The exception is NIXL's opt-in `bidirectional_kv_xfer`, which
+# exists to return it.
+ORCHESTRATOR_ONLY_REQUEST_FIELDS = ("kv_transfer_params", "ec_transfer_params")
+
+
+def check_no_orchestrator_only_fields(body: Any) -> None:
+    """Raise a 400 if a client request sets an orchestrator-only field."""
+    for field in ORCHESTRATOR_ONLY_REQUEST_FIELDS:
+        if getattr(body, field, None) is not None:
+            raise OpenAIHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                message=f"`{field}` is set by the server and can't be passed in "
+                "a request.",
+                type="InvalidRequest",
+            )
 
 
 def get_user_id(request: Request) -> Optional[str]:

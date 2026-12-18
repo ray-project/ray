@@ -20,6 +20,9 @@ from ray.llm._internal.serve.core.ingress.ingress import (
     OpenAiIngress,
     make_fastapi_ingress,
 )
+from ray.llm._internal.serve.core.ingress.middleware import (
+    ORCHESTRATOR_ONLY_REQUEST_FIELDS,
+)
 from ray.llm._internal.serve.core.ingress.router import (
     LLMRouter,
     _parse_routing_payload,
@@ -490,6 +493,33 @@ class TestOpenAiIngress:
             role = response.choices[0].message.role
 
         assert text
+
+    @pytest.mark.parametrize("field", ORCHESTRATOR_ONLY_REQUEST_FIELDS)
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_orchestrator_only_fields_are_rejected(self, client, field, stream):
+        """A client can't steer the engine's KV connector through the ingress."""
+        extra_body = {field: {"do_remote_prefill": True, "remote_host": "10.0.0.1"}}
+
+        with pytest.raises(openai.BadRequestError, match=field):
+            client.chat.completions.create(
+                model="llm_model_id",
+                messages=[dict(role="user", content="Hello")],
+                stream=stream,
+                extra_body=extra_body,
+            )
+        with pytest.raises(openai.BadRequestError, match=field):
+            client.completions.create(
+                model="llm_model_id",
+                prompt="Hello",
+                stream=stream,
+                extra_body=extra_body,
+            )
+
+        # An explicit null is what the request models default to.
+        response = client.completions.create(
+            model="llm_model_id", prompt="Hello", max_tokens=1, extra_body={field: None}
+        )
+        assert response.choices
 
     @pytest.mark.asyncio
     async def test_check_health(self, llm_config: LLMConfig):

@@ -23,6 +23,9 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     CompletionResponse,
     ErrorResponse,
 )
+from ray.llm._internal.serve.core.ingress.middleware import (
+    check_no_orchestrator_only_fields,
+)
 from ray.llm._internal.serve.core.ingress.utils import (
     NON_STREAMING_RESPONSE_TYPES,
     _openai_json_wrapper,
@@ -498,12 +501,14 @@ class PDOrchestratorMixin:
 
         @app.post("/v1/chat/completions")
         async def _pd_chat(body: ChatCompletionRequest, request: Request):
+            check_no_orchestrator_only_fields(body)
             body = _sanitize_chat_completion_request(body)
             raw_info = RawRequestInfo.from_starlette_request(request)
             return await _pd_http_response(await self.chat(body, raw_info))
 
         @app.post("/v1/completions")
         async def _pd_completions(body: CompletionRequest, request: Request):
+            check_no_orchestrator_only_fields(body)
             raw_info = RawRequestInfo.from_starlette_request(request)
             return await _pd_http_response(await self.completions(body, raw_info))
 
