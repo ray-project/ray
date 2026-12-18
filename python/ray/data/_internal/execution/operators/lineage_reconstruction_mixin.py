@@ -337,6 +337,9 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             The bundle this replaced in the same slot, or ``None``. A re-run that
             re-produces a slot replaces the earlier copy, which no consumer reads.
         """
+        # Only the operator that produced a slot withholds it, so the release
+        # finds every input of a child in one place.
+        assert self.owns_data_task(slot.parent_lineage_task_id), (self.id, slot)
         held = self._reconstruction_outputs.setdefault(reconstruction_plan_id, {})
         displaced = held.get(slot)
         held[slot] = output
