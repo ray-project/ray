@@ -261,6 +261,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # holds, reachable without hashing an ``ActorHandle`` (done in Python,
         # and these lookups run several times per actor per step).
         self._running_state_by_id: Dict[ActorId, _ExperimentalActorState] = {}
+        # Running actors holding at least one escape-hatch grant, so giving
+        # every grant back visits only them rather than every actor.
+        self._grant_holder_ids: Set[ActorId] = set()
 
         # NOTE: Only contains ALIVE actors.
         self._node_to_actor_states: Dict[
@@ -1264,6 +1267,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         for grant in actor_state.grants:
             self._return_grant(actor_state.actor_location, grant)
         actor_state.grants = []
+        self._grant_holder_ids.discard(actor_state.actor_id)
         self._orphan_loans(actor_state)
 
         # Update total tasks in flight
@@ -1755,7 +1759,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Give back every grant the output-limit hatch made. Withheld-output
         grants stay: they are given back once their actor's withheld outputs
         are released (``release_output_headroom``)."""
-        for actor_id in list(self._id_to_actor):
+        for actor_id in list(self._grant_holder_ids):
             self.release_output_headroom(
                 actor_id, reason_filter=HeadroomReason.BACKPRESSURE_DEADLOCK
             )
@@ -1927,6 +1931,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         state.max_num_output_bytes += grant.num_bytes
         state.max_num_outputs += num_outputs
         state.grants.append(grant)
+        self._grant_holder_ids.add(state.actor_id)
         self._resync_actor(state)
         if self._metrics is not None:
             self._metrics.record_headroom_grant(
@@ -1957,9 +1962,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     ) -> None:
         """Give back ``actor_id``'s grants (only those for ``reason_filter``,
         if given): lower its caps, release the node reservation, and restore
-        each lender that is still alive."""
+        each lender that is still alive. Re-syncs the actor only if it gave a
+        grant back."""
         state = self._running_state_by_id.get(actor_id)
-        if state is None:
+        if state is None or not state.grants:
             return
         grants_to_keep = []
         for grant in state.grants:
@@ -1969,7 +1975,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             state.max_num_output_bytes -= grant.num_bytes
             state.max_num_outputs -= grant.num_outputs
             self._return_grant(state.actor_location, grant)
+        if len(grants_to_keep) == len(state.grants):
+            return
         state.grants = grants_to_keep
+        if not grants_to_keep:
+            self._grant_holder_ids.discard(actor_id)
         self._resync_actor(state)
 
     def actor_node(self, actor_id: ActorId) -> Optional[NodeIdStr]:
