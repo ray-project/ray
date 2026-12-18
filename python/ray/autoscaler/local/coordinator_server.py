@@ -8,17 +8,62 @@ import json
 import logging
 import socket
 import threading
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional, Tuple
 
 from ray._common.network_utils import build_address
+from ray._private.authentication.authentication_constants import (
+    AUTHORIZATION_HEADER_NAME,
+)
+from ray._private.authentication.authentication_token_setup import (
+    ensure_token_if_auth_enabled,
+)
+from ray._private.authentication.authentication_utils import (
+    is_token_auth_enabled,
+    validate_request_token,
+)
 from ray.autoscaler._private.local.node_provider import LocalNodeProvider
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
+# The calls CoordinatorSenderNodeProvider sends.
+_NODE_PROVIDER_METHODS = frozenset(
+    {
+        "non_terminated_nodes",
+        "is_running",
+        "is_terminated",
+        "node_tags",
+        "external_ip",
+        "internal_ip",
+        "create_node",
+        "set_node_tags",
+        "terminate_node",
+        "terminate_nodes",
+    }
+)
+
+
+def _parse_call(raw_data: str) -> Optional[Tuple[str, list]]:
+    try:
+        request = json.loads(raw_data)
+    except ValueError:
+        return None
+    if not isinstance(request, dict):
+        return None
+    method, args = request.get("type"), request.get("args")
+    if (
+        not isinstance(method, str)
+        or method not in _NODE_PROVIDER_METHODS
+        or not isinstance(args, list)
+    ):
+        return None
+    return method, args
+
 
 def runner_handler(node_provider):
+    lock = threading.Lock()
+
     class Handler(SimpleHTTPRequestHandler):
         """A custom handler for OnPremCoordinatorServer.
 
@@ -51,6 +96,14 @@ def runner_handler(node_provider):
 
         def do_GET(self):
             """Processes requests from remote CoordinatorSenderNodeProvider."""
+            if is_token_auth_enabled():
+                auth_header = self.headers.get(AUTHORIZATION_HEADER_NAME)
+                if not auth_header:
+                    self.send_error(401, "Missing authentication token")
+                    return
+                if not validate_request_token(auth_header):
+                    self.send_error(403, "Invalid authentication token")
+                    return
             if self.headers["content-length"]:
                 raw_data = (
                     self.rfile.read(int(self.headers["content-length"]))
@@ -58,8 +111,13 @@ def runner_handler(node_provider):
                 logger.info(
                     "OnPremCoordinatorServer received request: " + str(raw_data)
                 )
-                request = json.loads(raw_data)
-                response = getattr(node_provider, request["type"])(*request["args"])
+                call = _parse_call(raw_data)
+                if call is None:
+                    self.send_error(400, "Not a node provider call")
+                    return
+                method, args = call
+                with lock:
+                    response = getattr(node_provider, method)(*args)
                 logger.info(
                     "OnPremCoordinatorServer response content: " + str(raw_data)
                 )
@@ -81,6 +139,7 @@ class OnPremCoordinatorServer(threading.Thread):
     def __init__(self, list_of_node_ips, host, port):
         """Initialize HTTPServer and serve forever by invoking self.run()."""
 
+        ensure_token_if_auth_enabled(create_token_if_missing=False)
         logger.info(
             "Running on prem coordinator server on address " + build_address(host, port)
         )
@@ -89,7 +148,7 @@ class OnPremCoordinatorServer(threading.Thread):
         self._list_of_node_ips = list_of_node_ips
         address = (host, self._port)
         config = {"list_of_node_ips": list_of_node_ips}
-        self._server = HTTPServer(
+        self._server = ThreadingHTTPServer(
             address,
             runner_handler(LocalNodeProvider(config, cluster_name=None)),
         )

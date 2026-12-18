@@ -4,11 +4,22 @@ import random
 import socket
 import sys
 import unittest
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Optional
+from unittest import mock
 
 import pytest
+import requests
 
 from ray._common.network_utils import build_address
 from ray._common.utils import get_default_ray_temp_dir
+from ray._private.authentication.http_token_authentication import (
+    get_auth_headers_if_auth_enabled,
+)
+from ray._private.authentication_test_utils import (
+    reset_auth_token_state,
+    set_auth_mode,
+)
 from ray.autoscaler._private.local import config as local_config
 from ray.autoscaler._private.local.coordinator_node_provider import (
     CoordinatorSenderNodeProvider,
@@ -29,9 +40,17 @@ from ray.autoscaler.tags import (
     TAG_RAY_NODE_STATUS,
     TAG_RAY_USER_NODE_TYPE,
 )
+from ray.exceptions import AuthenticationError
+from ray.tests.conftest import hold_test_auth_mode
+
+COORDINATOR_STATE_PATH = "/tmp/coordinator.state"
 
 
 class OnPremCoordinatorServerTest(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _create_auth_token(self, create_auth_token):
+        pass
+
     def setUp(self):
         self.list_of_node_ips = ["0.0.0.0:1", "0.0.0.0:2"]
         self.host, self.port = socket.gethostbyname(socket.gethostname()), 1234
@@ -388,6 +407,101 @@ class OnPremCoordinatorServerTest(unittest.TestCase):
         assert node_provider_3.non_terminated_nodes(head_filter) == [
             self.list_of_node_ips[0]
         ]
+
+
+@contextmanager
+def _coordinator_server(list_of_node_ips: List[str]) -> Iterator[str]:
+    server = OnPremCoordinatorServer(
+        list_of_node_ips=list_of_node_ips, host="127.0.0.1", port=0
+    )
+    try:
+        yield build_address("127.0.0.1", server._server.server_address[1])
+    finally:
+        server.shutdown()
+        if os.path.exists(COORDINATOR_STATE_PATH):
+            os.remove(COORDINATOR_STATE_PATH)
+
+
+def _call(
+    address: str, body: bytes, headers: Optional[Dict[str, str]] = None
+) -> requests.Response:
+    if headers is None:
+        headers = get_auth_headers_if_auth_enabled({})
+    return requests.get(f"http://{address}", data=body, headers=headers, timeout=10)
+
+
+@pytest.mark.parametrize(
+    "enable_token_auth,headers,expected_status",
+    [
+        (True, {}, 401),
+        (True, {"Authorization": "Bearer wrong-token"}, 403),
+        (True, None, 200),
+        (False, {}, 200),
+    ],
+)
+def test_coordinator_server_requires_token_when_auth_enabled(
+    enable_token_auth: bool, headers: Optional[Dict[str, str]], expected_status: int
+) -> None:
+    with hold_test_auth_mode(enable_token_auth), _coordinator_server(
+        ["10.0.0.1"]
+    ) as address:
+        body = json.dumps({"type": "non_terminated_nodes", "args": [{}]}).encode()
+        assert _call(address, body, headers).status_code == expected_status
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        b'["non_terminated_nodes", [{}]]',
+        b'{"args": [{}]}',
+        b'{"type": ["non_terminated_nodes"], "args": [{}]}',
+        b'{"type": "non_terminated_nodes", "args": {}}',
+        b'{"type": "state", "args": []}',
+        b'{"type": "__init__", "args": [{"list_of_node_ips": ["10.0.0.9"]}, null]}',
+    ],
+)
+def test_coordinator_server_rejects_other_calls(create_auth_token, body: bytes) -> None:
+    with _coordinator_server(["10.0.0.1"]) as address:
+        assert _call(address, body).status_code == 400
+        node_tags = json.dumps({"type": "node_tags", "args": ["10.0.0.1"]}).encode()
+        response = _call(address, node_tags)
+        assert response.status_code == 200
+        assert response.json() == {}
+
+
+def test_coordinator_server_serves_while_a_connection_stalls(
+    create_auth_token,
+) -> None:
+    with _coordinator_server(["10.0.0.1"]) as address:
+        host, port = address.rsplit(":", 1)
+        with socket.create_connection((host, int(port))):
+            body = json.dumps({"type": "non_terminated_nodes", "args": [{}]}).encode()
+            assert _call(address, body).status_code == 200
+
+
+def test_coordinator_server_needs_a_token_in_token_mode(
+    cleanup_auth_token_env,
+) -> None:
+    set_auth_mode("token")
+    reset_auth_token_state()
+    with pytest.raises(AuthenticationError):
+        OnPremCoordinatorServer(list_of_node_ips=["10.0.0.1"], host="127.0.0.1", port=0)
+
+
+def test_coordinator_sender_raises_auth_error_on_rejected_token(
+    create_auth_token,
+) -> None:
+    with _coordinator_server(["10.0.0.1"]) as address, mock.patch(
+        "ray.autoscaler._private.local.coordinator_node_provider."
+        "get_auth_headers_if_auth_enabled",
+        return_value={"authorization": "Bearer wrong-token"},
+    ):
+        provider = CoordinatorSenderNodeProvider(
+            {"coordinator_address": address}, "cluster"
+        )
+        with pytest.raises(AuthenticationError, match="Authentication failed"):
+            provider.non_terminated_nodes({})
 
 
 if __name__ == "__main__":

@@ -2,10 +2,17 @@ import json
 import logging
 from http.client import RemoteDisconnected
 
+from ray._private.authentication.http_token_authentication import (
+    format_authentication_http_error,
+    get_auth_headers_if_auth_enabled,
+)
 from ray.autoscaler.node_provider import NodeProvider
 from ray.autoscaler.tags import TAG_RAY_CLUSTER_NAME
+from ray.exceptions import AuthenticationError
 
 logger = logging.getLogger(__name__)
+
+_REQUEST_TIMEOUT_S = 60
 
 
 class CoordinatorSenderNodeProvider(NodeProvider):
@@ -25,6 +32,7 @@ class CoordinatorSenderNodeProvider(NodeProvider):
     def _get_http_response(self, request):
         headers = {
             "Content-Type": "application/json",
+            **get_auth_headers_if_auth_enabled({}),
         }
         request_message = json.dumps(request).encode()
         http_coordinator_address = "http://" + self.coordinator_address
@@ -37,7 +45,7 @@ class CoordinatorSenderNodeProvider(NodeProvider):
                 http_coordinator_address,
                 data=request_message,
                 headers=headers,
-                timeout=None,
+                timeout=_REQUEST_TIMEOUT_S,
             )
         except (RemoteDisconnected, ConnectionError):
             logger.exception(
@@ -56,6 +64,10 @@ class CoordinatorSenderNodeProvider(NodeProvider):
             )
             raise
 
+        auth_error = format_authentication_http_error(r.status_code, r.reason)
+        if auth_error:
+            raise AuthenticationError(auth_error)
+        r.raise_for_status()
         response = r.json()
         return response
 
