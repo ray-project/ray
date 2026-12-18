@@ -1,15 +1,15 @@
 """Skipping Delta data files with the statistics in the transaction log.
 
-Each ``add`` action can carry the minimum and maximum of every column of its
-file (``min.<col>`` / ``max.<col>`` in ``DeltaTable.get_add_actions(flatten=
-True)``). A file whose range proves no row can satisfy the read's predicate is
-left out of the listing, before its footer is read.
+Each ``add`` action can carry its file's row count and, per column, the
+minimum, maximum and number of nulls (``num_records``, ``min.<col>``,
+``max.<col>`` and ``null_count.<col>`` in ``DeltaTable.get_add_actions(
+flatten=True)``). They become ``ColumnStatistics``, one unit per file, and a
+file in which ``count_matching_rows`` finds no matching row is left out of the
+listing, before its footer is read. The evaluator is shared with Parquet's row
+groups, so both skip on the same predicates.
 
 Skipping is conservative: a file is kept unless its statistics prove it holds
-no matching row. Every "don't know" -- a missing or null statistic, an
-expression this module doesn't understand, a comparison Arrow can't evaluate
--- keeps the file, because the reader applies the predicate to every row
-anyway. Keeping a file costs a read; dropping a matching one would lose rows.
+no matching row. A file without a row count is kept.
 
 Not every statistic is a true bound. Writers truncate long strings, which can
 leave ``max`` below the real maximum (a truncated ``min`` is still a lower
@@ -20,24 +20,25 @@ more than 15 digits is rounded, and one beyond the int64 range is clamped to
 it. Only the bounds that are exact for their type, or made so, are used.
 """
 
-import logging
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, List, Optional, Sequence
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ray.data.expressions import (
-    BinaryExpr,
-    ColumnExpr,
-    Expr,
-    LiteralExpr,
-    Operation,
+from ray.data._internal.datasource_v2.common.column_statistics import (
+    ColumnStatistics,
+    count_matching_rows,
 )
-
-logger = logging.getLogger(__name__)
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
+from ray.data.expressions import Expr
 
 MIN_STAT_PREFIX = "min."
 MAX_STAT_PREFIX = "max."
+NULL_COUNT_STAT_PREFIX = "null_count."
+# Each file's row count; ``delta_file_indexer`` reads the same column.
+NUM_RECORDS_STAT = "num_records"
 
 # The most decimal digits whose statistics survive ``deltalake``'s float64
 # round trip exactly.
@@ -46,15 +47,6 @@ _MAX_EXACT_DECIMAL_DIGITS = 15
 # One millisecond in each sub-second timestamp unit: the most a logged
 # timestamp bound can be off by.
 _ONE_MILLISECOND = {"ms": 1, "us": 1_000, "ns": 1_000_000}
-
-# ``lit <op> col`` asks the same question of a file as ``col <flipped> lit``.
-_FLIPPED_OPERATION = {
-    Operation.GT: Operation.LT,
-    Operation.GE: Operation.LE,
-    Operation.LT: Operation.GT,
-    Operation.LE: Operation.GE,
-    Operation.EQ: Operation.EQ,
-}
 
 # A keep-mask over the add actions; ``None`` keeps every file.
 Mask = Optional[pa.ChunkedArray]
@@ -72,111 +64,57 @@ def statistics_keep_mask(add_actions: pa.Table, predicate: Expr) -> Mask:
         A boolean mask, ``True`` for each file to keep, or ``None`` if the
         statistics rule out no file.
     """
-    if add_actions.num_rows == 0:
+    index = add_actions.schema.get_field_index(NUM_RECORDS_STAT)
+    if add_actions.num_rows == 0 or index < 0:
         return None
-    return _keep_mask(add_actions, predicate)
-
-
-def _keep_mask(add_actions: pa.Table, predicate: Expr) -> Mask:
-    if not isinstance(predicate, BinaryExpr):
-        # NOT, IS NULL, UDFs and the like: a range can't rule them out.
-        return None
-    if predicate.op == Operation.AND:
-        # Either side ruling a file out rules out the conjunction.
-        return _and(
-            _keep_mask(add_actions, predicate.left),
-            _keep_mask(add_actions, predicate.right),
+    num_records = add_actions.column(index).to_pylist()
+    counted = [i for i, rows in enumerate(num_records) if rows is not None]
+    columns = {}
+    for column in get_column_references(predicate):
+        statistics = _column_statistics(
+            add_actions=add_actions, column=column, files=counted
         )
-    if predicate.op == Operation.OR:
-        left = _keep_mask(add_actions, predicate.left)
-        right = _keep_mask(add_actions, predicate.right)
-        if left is None or right is None:
-            # A side that rules nothing out could match in any file.
-            return None
-        return pc.or_(left, right)
-    if predicate.op == Operation.IN:
-        return _in_keep_mask(add_actions, predicate)
-    return _comparison_keep_mask(add_actions, predicate)
-
-
-def _and(left: Mask, right: Mask) -> Mask:
-    if left is None:
-        return right
-    if right is None:
-        return left
-    return pc.and_(left, right)
-
-
-def _comparison_keep_mask(add_actions: pa.Table, predicate: BinaryExpr) -> Mask:
-    """Keep-mask of ``column <op> literal``."""
-    comparison = _as_column_comparison(predicate)
-    if comparison is None:
-        return None
-    op, column, value = comparison
-    minimum = _bound(add_actions, MIN_STAT_PREFIX, column)
-    maximum = _bound(add_actions, MAX_STAT_PREFIX, column)
-
-    if op == Operation.GT:
-        return _keep_where(pc.greater, maximum, value)
-    if op == Operation.GE:
-        return _keep_where(pc.greater_equal, maximum, value)
-    if op == Operation.LT:
-        return _keep_where(pc.less, minimum, value)
-    if op == Operation.LE:
-        return _keep_where(pc.less_equal, minimum, value)
-    if op == Operation.EQ:
-        return _value_in_range(minimum, maximum, value)
-    # NE: a range can't rule out a single value.
-    return None
-
-
-def _in_keep_mask(add_actions: pa.Table, predicate: BinaryExpr) -> Mask:
-    """Keep-mask of ``column IN (values)``: some value in the file's range."""
-    if not (
-        isinstance(predicate.left, ColumnExpr)
-        and isinstance(predicate.right, LiteralExpr)
-        and isinstance(predicate.right.value, (list, tuple))
-    ):
-        return None
-    values = predicate.right.value
-    if not values:
-        return None
-    column = predicate.left.name
-    minimum = _bound(add_actions, MIN_STAT_PREFIX, column)
-    maximum = _bound(add_actions, MAX_STAT_PREFIX, column)
-    keep: Mask = None
-    for value in values:
-        in_range = _value_in_range(minimum, maximum, value)
-        if in_range is None:
-            return None
-        keep = in_range if keep is None else pc.or_(keep, in_range)
-    return keep
-
-
-def _value_in_range(minimum: Mask, maximum: Mask, value: Any) -> Mask:
-    return _and(
-        _keep_where(pc.less_equal, minimum, value),
-        _keep_where(pc.greater_equal, maximum, value),
+        if statistics is not None:
+            columns[column] = statistics
+    counts = count_matching_rows(
+        predicate=predicate,
+        columns=columns,
+        num_rows=[num_records[i] for i in counted],
     )
+    keep = [True] * add_actions.num_rows
+    for i, count in zip(counted, counts):
+        keep[i] = count != 0
+    return None if all(keep) else pa.chunked_array([keep], pa.bool_())
 
 
-def _as_column_comparison(
-    predicate: BinaryExpr,
-) -> Optional[Tuple[Operation, str, Any]]:
-    """``predicate`` as ``(op, column, value)`` with the column on the left, or
-    ``None`` unless it compares a column with a non-null literal."""
-    left, right = predicate.left, predicate.right
-    op: Optional[Operation] = predicate.op
-    if isinstance(left, LiteralExpr) and isinstance(right, ColumnExpr):
-        left, right, op = right, left, _FLIPPED_OPERATION.get(predicate.op)
-    if (
-        op is None
-        or not isinstance(left, ColumnExpr)
-        or not isinstance(right, LiteralExpr)
-        or right.value is None
-    ):
+def _column_statistics(
+    add_actions: pa.Table, column: str, files: Sequence[int]
+) -> Optional[ColumnStatistics]:
+    """``column``'s statistics in ``files``, or ``None`` if the log has no
+    bounds for it."""
+    schema = add_actions.schema
+    bounds = [
+        schema.field(f"{prefix}{column}")
+        for prefix in (MIN_STAT_PREFIX, MAX_STAT_PREFIX)
+        if schema.get_field_index(f"{prefix}{column}") >= 0
+    ]
+    if not bounds:
         return None
-    return op, left.name, right.value
+
+    def in_files(values: Mask) -> List[Any]:
+        if values is None:
+            return [None] * len(files)
+        return values.take(files).to_pylist()
+
+    null_counts = schema.get_field_index(f"{NULL_COUNT_STAT_PREFIX}{column}")
+    return ColumnStatistics(
+        arrow_type=bounds[0].type,
+        lows=in_files(_bound(add_actions, MIN_STAT_PREFIX, column)),
+        highs=in_files(_bound(add_actions, MAX_STAT_PREFIX, column)),
+        null_counts=in_files(
+            add_actions.column(null_counts) if null_counts >= 0 else None
+        ),
+    )
 
 
 def _bound(add_actions: pa.Table, prefix: str, column: str) -> Mask:
@@ -232,18 +170,3 @@ def _widened_timestamps(values: pa.ChunkedArray, prefix: str) -> Mask:
     except pa.ArrowInvalid:
         # A bound within 1 ms of the end of the timestamp range.
         return None
-
-
-def _keep_where(compare: Callable[..., Any], bound: Mask, value: Any) -> Mask:
-    """Keep the files where ``compare(bound, value)`` holds or is unknown."""
-    if bound is None:
-        return None
-    try:
-        result = compare(bound, value)
-    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
-        # E.g. a literal of a type the statistic doesn't compare with.
-        logger.debug("Delta statistics can't evaluate %r: %s", value, e)
-        return None
-    # A null bound -- no statistic for this file, or an all-null column --
-    # rules nothing out.
-    return pc.fill_null(result, True)
