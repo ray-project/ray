@@ -191,6 +191,10 @@ class CheckpointManager(abc.ABC):
     checkpoint filter operator is not added to the plan.
     """
 
+    # Declared on the class so subclasses whose ``__init__`` doesn't call this
+    # one still have it.
+    _num_loaded_ids: Optional[int] = None
+
     def __init__(
         self,
         checkpoint_config: CheckpointConfig,
@@ -217,9 +221,13 @@ class CheckpointManager(abc.ABC):
             checkpoint_config.checkpoint_path
         )
         self._data_context = data_context
-        # IDs in the checkpoint ``load_checkpoint`` loaded, for usage stats.
-        # ``None`` until it loads one, and for managers that don't set it.
-        self._num_loaded_ids: Optional[int] = None
+
+    @property
+    def num_loaded_ids(self) -> Optional[int]:
+        """Number of IDs in the checkpoint the last ``load_checkpoint`` call
+        loaded, for usage stats. ``None`` before a load, and for managers that
+        don't record it."""
+        return self._num_loaded_ids
 
     def load_checkpoint(
         self,

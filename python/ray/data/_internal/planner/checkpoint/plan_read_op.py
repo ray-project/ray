@@ -78,10 +78,7 @@ def create_checkpoint_filter_op(
         return physical_input_op
     if checkpoint_callback is not None:
         checkpoint_callback.id_checkpoint_restored = True
-        # ``getattr``: a custom manager may not call ``CheckpointManager.__init__``.
-        checkpoint_callback.num_checkpointed_ids = getattr(
-            checkpoint_manager, "_num_loaded_ids", None
-        )
+        checkpoint_callback.num_checkpointed_ids = checkpoint_manager.num_loaded_ids
 
     map_transformer = _get_checkpoint_map_transformer(
         data_context, checkpointed_ids_ref
