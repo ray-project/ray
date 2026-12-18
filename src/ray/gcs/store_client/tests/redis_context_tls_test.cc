@@ -303,7 +303,7 @@ class RedisContextTlsTest : public ::testing::Test {
   Status Connect(const std::string &host, int port) {
     instrumented_io_context io_service{/*enable_lag_probe=*/false,
                                        /*running_on_single_thread=*/true};
-    Clock clock;
+    FakeClock clock;
     RedisContext context(io_service, clock);
     return context.Connect(host,
                            port,

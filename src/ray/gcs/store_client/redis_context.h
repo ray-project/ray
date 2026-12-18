@@ -441,18 +441,12 @@ class RedisContext {
                     int port,
                     std::function<void(StatusOr<std::string>)> done);
 
-  /// The name a server's certificate must be valid for: REDIS_SERVER_NAME if
-  /// set, otherwise `host`, or connect_host_ for an IP that a Sentinel or a
-  /// MOVED reply gave.
-  ///
-  /// \param host The host being connected to, before DNS resolution.
+  /// The name the server's certificate must be valid for when connecting to
+  /// `host`, as given before DNS resolution.
   std::string TlsServerName(const std::string &host) const;
 
-  /// Start TLS on `context`, checking the server's certificate against
-  /// TlsServerName(`host`).
-  ///
-  /// \param context A connected context with no TLS yet.
-  /// \param host The host being connected to, before DNS resolution.
+  /// Start TLS on a connected `context`, checking the server's certificate
+  /// against TlsServerName(host).
   Status InitiateTls(redisContext *context, const std::string &host);
 
   /// Run an arbitrary Redis command synchronously.
@@ -499,9 +493,9 @@ class RedisContext {
   /// across a failover.
   std::string origin_address_;
   int origin_port_ = 0;
-  /// The address the outermost Connect() call got, kept for TlsServerName().
-  /// Unlike origin_address_, set for every setup and kept across the
-  /// Disconnect() that Sentinel discovery does.
+  /// The address the outermost Connect() got, for TlsServerName(). Disconnect()
+  /// keeps it, since Sentinel and cluster discovery disconnect before
+  /// connecting to the node they found.
   std::string connect_host_;
   /// Whether the primary behind this context was discovered through Sentinel.
   bool via_sentinel_ = false;
