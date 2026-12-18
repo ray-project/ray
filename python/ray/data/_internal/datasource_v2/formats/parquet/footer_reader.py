@@ -1119,6 +1119,7 @@ class FooterReader:
         rg_ids = [i for i in rg_indices if i not in unsized_ids]
         rates = _SizedRates(self.sizing_config.scaled_size_factor)
         sizes: dict[int, tuple[int, int]] = {}
+        sizing: _FileSizing | None = None
         if rg_ids:
             # One Thrift walk per file over the footer bytes ``metadata`` already
             # holds, reading only the row groups sized -- no extra IO, though
@@ -1165,6 +1166,11 @@ class FooterReader:
                 if rg_idx in unsized_ids
                 else (sizes.get(rg_idx) or rates.sizes(row_group))
             )
+            uncompressed = (
+                None
+                if sizing is None or answered
+                else _row_group_uncompressed_size(row_group, sizing.leaf_indices)
+            )
             per_rg.append(
                 FileChunk(
                     unit_ids=(rg_idx,),
@@ -1177,6 +1183,7 @@ class FooterReader:
                         if answered
                         else None
                     ),
+                    uncompressed_size_bytes=uncompressed,
                 )
             )
         # Coalesce contiguous row groups into ~coalesce_bytes chunks (no-op when
