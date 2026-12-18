@@ -11,6 +11,7 @@ py_test_run_all_subdirectory(
     include = glob(["test_*.py"]),
     exclude = [
         "test_haproxy_binary.py",
+        "test_haproxy_runtime_dir.py",
         "test_round_robin_router.py",
     ],
     extra_srcs = [],
@@ -35,7 +36,10 @@ py_test_module_list(
 
 py_test_module_list(
     size = "small",
-    files = ["test_haproxy_binary.py"],
+    files = [
+        "test_haproxy_binary.py",
+        "test_haproxy_runtime_dir.py",
+    ],
     tags = [
         "no_windows",
         "team:serve",
