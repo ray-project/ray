@@ -56,7 +56,9 @@ To see what one task used, get its details from the state API or open its page i
 ray list tasks --filter "name=<task-name>" --detail
 ```
 
-The `resource_usage` field shows what that attempt used, including the bytes that it read from and wrote to disk. Reads that the operating system served from memory don't count as disk reads, and the field doesn't include network traffic.
+The `resource_usage` field shows what that attempt used, including the bytes that it read from and wrote to disk. Those come from Linux's accounting of block I/O, not from the disk itself: a write counts when the task changes a file's pages in memory, even if they reach the disk later or not at all. Reads that the operating system served from memory, files on `tmpfs`, and network traffic don't count.
+
+Each attempt of a task has its own entry. A link to a task in the dashboard includes its attempt, and a link without one shows the latest attempt that Ray kept.
 
 Unlike the metrics, the field also covers a canceled task and a last attempt that failed with an exception. It's empty for an attempt that Ray retried or killed. Ray keeps the details of a limited number of tasks, so use the metrics for jobs with many tasks.
 

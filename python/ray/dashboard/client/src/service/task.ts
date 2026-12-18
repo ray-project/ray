@@ -10,10 +10,17 @@ export const getTasks = (jobId: string | undefined) => {
   return get<StateApiResponse<Task>>(url);
 };
 
-export const getTask = (taskId: string) => {
-  const url = `api/v0/tasks?detail=1&limit=1&filter_keys=task_id&filter_predicates=%3D&filter_values=${encodeURIComponent(
+/**
+ * Gets one attempt of a task, or every attempt that Ray kept if attemptNumber is
+ * undefined.
+ */
+export const getTask = (taskId: string, attemptNumber?: number) => {
+  let url = `api/v0/tasks?detail=1&filter_keys=task_id&filter_predicates=%3D&filter_values=${encodeURIComponent(
     taskId,
   )}`;
+  if (attemptNumber !== undefined) {
+    url += `&limit=1&filter_keys=attempt_number&filter_predicates=%3D&filter_values=${attemptNumber}`;
+  }
   return get<StateApiResponse<Task>>(url);
 };
 

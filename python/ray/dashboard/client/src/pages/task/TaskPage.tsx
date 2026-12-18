@@ -1,13 +1,16 @@
 import { Box, Typography } from "@mui/material";
 import React from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import {
   CodeDialogButton,
   CodeDialogButtonWithPreview,
 } from "../../common/CodeDialogButton";
 import { CollapsibleSection } from "../../common/CollapsibleSection";
 import { DurationText } from "../../common/DurationText";
-import { formatDateFromTimeMs } from "../../common/formatUtils";
+import {
+  formatByteAmount,
+  formatDateFromTimeMs,
+} from "../../common/formatUtils";
 import { generateActorLink, generateNodeLink } from "../../common/links";
 import {
   MultiTabLogViewer,
@@ -22,13 +25,58 @@ import { Section } from "../../common/Section";
 import Loading from "../../components/Loading";
 import { MetadataSection } from "../../components/MetadataSection";
 import { StatusChip } from "../../components/StatusChip";
-import { Task } from "../../type/task";
+import { Task, TaskResourceUsage } from "../../type/task";
 import { MainNavPageInfo } from "../layout/mainNavContext";
 import { useStateApiTask } from "../state/hook/useStateApi";
 
+/**
+ * The attempt in the link, or undefined for the latest one.
+ */
+const parseAttemptNumber = (attempt: string | null) => {
+  const attemptNumber = Number(attempt);
+  return attempt !== null && Number.isInteger(attemptNumber)
+    ? attemptNumber
+    : undefined;
+};
+
+const formatBytes = (bytes: number) =>
+  formatByteAmount(bytes, bytes >= Math.pow(1024, 3) ? "gibibyte" : "mebibyte");
+
+const isNumber = (value?: number | null): value is number =>
+  typeof value === "number";
+
+/**
+ * Describes the fields that were measured. A field that's missing wasn't measured,
+ * while a zero was.
+ */
+const formatResourceUsage = (usage: TaskResourceUsage) => {
+  const parts: string[] = [];
+  if (isNumber(usage.avg_cpu_cores)) {
+    parts.push(`${usage.avg_cpu_cores.toFixed(2)} CPU cores on average`);
+  }
+  if (isNumber(usage.peak_cpu_cores)) {
+    parts.push(`${usage.peak_cpu_cores.toFixed(2)} in the busiest second`);
+  }
+  if (isNumber(usage.peak_memory_bytes)) {
+    parts.push(`${formatBytes(usage.peak_memory_bytes)} peak memory`);
+  }
+  if (isNumber(usage.start_memory_bytes)) {
+    parts.push(`${formatBytes(usage.start_memory_bytes)} at the start`);
+  }
+  if (isNumber(usage.disk_read_bytes)) {
+    parts.push(`${formatBytes(usage.disk_read_bytes)} read from disk`);
+  }
+  if (isNumber(usage.disk_write_bytes)) {
+    parts.push(`${formatBytes(usage.disk_write_bytes)} written to disk`);
+  }
+  return parts.join(", ");
+};
+
 export const TaskPage = () => {
   const { taskId } = useParams();
-  const { task, isLoading } = useStateApiTask(taskId);
+  const [searchParams] = useSearchParams();
+  const attemptNumber = parseAttemptNumber(searchParams.get("attempt"));
+  const { task, isLoading } = useStateApiTask(taskId, attemptNumber);
 
   return (
     <Box
@@ -53,19 +101,29 @@ export const TaskPage = () => {
               }
         }
       />
-      <TaskPageContents taskId={taskId} task={task} isLoading={isLoading} />
+      <TaskPageContents
+        taskId={taskId}
+        attemptNumber={attemptNumber}
+        task={task}
+        isLoading={isLoading}
+      />
     </Box>
   );
 };
 
 type TaskPageContentsProps = {
   taskId?: string;
+  /**
+   * The attempt in the link, or undefined for the latest one.
+   */
+  attemptNumber?: number;
   task?: Task;
   isLoading: boolean;
 };
 
 const TaskPageContents = ({
   taskId,
+  attemptNumber,
   task,
   isLoading,
 }: TaskPageContentsProps) => {
@@ -75,7 +133,11 @@ const TaskPageContents = ({
 
   if (!task) {
     return (
-      <Typography color="error">Task with ID "{taskId}" not found.</Typography>
+      <Typography color="error">
+        {attemptNumber === undefined
+          ? `Task with ID "${taskId}" not found.`
+          : `Attempt ${attemptNumber} of task with ID "${taskId}" not found.`}
+      </Typography>
     );
   }
 
@@ -115,6 +177,15 @@ const TaskPageContents = ({
             label: "Name",
             content: {
               value: name,
+            },
+          },
+          {
+            label: "Attempt",
+            content: {
+              value:
+                attemptNumber === undefined
+                  ? `${attempt_number} (latest available)`
+                  : `${attempt_number}`,
             },
           },
           {
@@ -207,9 +278,13 @@ const TaskPageContents = ({
                 {
                   label: "Resources used",
                   content: (
-                    <Box display="inline-block">
-                      <CodeDialogButtonWithPreview
+                    <Box display="inline-flex" alignItems="center" gap={1}>
+                      <Typography variant="body2">
+                        {formatResourceUsage(resource_usage)}
+                      </Typography>
+                      <CodeDialogButton
                         title="Resources used"
+                        buttonText="Exact values"
                         code={JSON.stringify(resource_usage, undefined, 2)}
                       />
                     </Box>
