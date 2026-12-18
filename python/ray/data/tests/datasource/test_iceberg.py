@@ -4455,6 +4455,78 @@ class TestIcebergDatasourceV2:
         (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
         assert carried.file.record_count == clean_count
 
+    @pytest.mark.parametrize(
+        "row_filter",
+        [
+            pyi_expr.NotEqualTo("col_c", 3),
+            pyi_expr.Not(pyi_expr.EqualTo("col_c", 3)),
+        ],
+        ids=["not_equal", "not_of_equal"],
+    )
+    def test_count_from_deletes_agrees_with_the_read_on_a_null_partition(
+        self, clean_table, tmp_path, row_filter
+    ):
+        """``count()`` doesn't count a null partition's file from its deletes under ``!=``.
+
+        Iceberg gives that file an ``AlwaysTrue`` residual, but ``ArrowScan``
+        drops its rows, since ``null != 3`` is null in PyArrow.
+        """
+        from pyiceberg.io.pyarrow import ArrowScan
+        from pyiceberg.manifest import DataFileContent
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
+        _, table = clean_table
+        _append_files(
+            table,
+            [
+                {"col_a": 1, "col_b": "a", "col_c": None},
+                {"col_a": 2, "col_b": "b", "col_c": None},
+            ],
+        )
+        (task,) = table.scan(row_filter=row_filter).plan_files()
+        delete_path = tmp_path / "null-partition-pos-deletes.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": pa.array([task.file.file_path], pa.string()),
+                    "pos": pa.array([0], pa.int64()),
+                }
+            ),
+            delete_path,
+        )
+        delete_file = DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{delete_path}",
+            file_format=FileFormat.PARQUET,
+            partition=task.file.partition,
+            record_count=1,
+            file_size_in_bytes=delete_path.stat().st_size,
+        )
+        dirty = FileScanTask(
+            task.file, delete_files={delete_file}, residual=task.residual
+        )
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=_get_empty_projection_schema(),
+            row_filter=row_filter,
+            drop_all_columns=True,
+        )
+
+        manifest = manifest_from_scan_tasks([dirty])
+        count = sum(block.num_rows for block in reader.read(manifest))
+        read = ArrowScan(table.metadata, table.io, table.schema(), row_filter)
+        assert count == read.to_table([dirty]).num_rows == 0
+
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
         "predicate",
