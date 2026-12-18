@@ -2192,6 +2192,11 @@ class Dataset:
 
         Returns:
             A new :class:`Dataset` containing only the rows that satisfy the predicate.
+
+        Note:
+            Expression filters treat columns declared by the input schema but
+            missing from an individual block as null. References to columns
+            absent from the input schema still raise an error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)
@@ -8096,6 +8101,8 @@ class Dataset:
         This can be used to read all blocks into memory. By default, Dataset
         doesn't read blocks from the datasource until the first transform.
 
+        An empty result retains its statically inferred schema when one is known.
+
         Note that this does not mutate the original Dataset. Only the blocks of the
         returned MaterializedDataset class are pinned in memory.
 
@@ -8144,7 +8151,17 @@ class Dataset:
             )
             for block_with_metadata in blocks_with_metadata
         ]
-        logical_plan = LogicalPlan(InputData(input_data=ref_bundles), self.context)
+        # A fully pruned scan can produce no blocks. Keep the proven logical
+        # schema instead of losing it when replacing the plan with InputData.
+        logical_plan = LogicalPlan(
+            InputData(
+                input_data=ref_bundles,
+                schema=copy._logical_plan.dag.infer_schema()
+                if not ref_bundles
+                else None,
+            ),
+            self.context,
+        )
         output = MaterializedDataset(
             logical_plan,
             copy.context,
