@@ -13,7 +13,6 @@ from typing import (
     Sequence,
     Set,
     Tuple,
-    Union,
 )
 
 import pyarrow as pa
@@ -50,6 +49,7 @@ from ray.data._internal.datasource_v2.common.synthesized_columns import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     _column_leaves,
+    _row_group_column_statistics,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _fragments_from_row_group_ids,
@@ -237,51 +237,6 @@ def _estimate_batch_size_from_chunk_stats(
     estimated_in_mem_row_size = size_bytes / num_rows
     # Never request more rows than the chunk actually contains.
     return min(math.ceil(target_block_size / estimated_in_mem_row_size), num_rows)
-
-
-# Physical types whose statistics pyarrow converts to exact values. INT96 and
-# byte arrays (decimals, strings, float16) are left out.
-_EXACT_STATISTICS_PHYSICAL_TYPES = frozenset(
-    {"BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE"}
-)
-
-
-# A statistics value of one of ``_EXACT_STATISTICS_PHYSICAL_TYPES``.
-_StatValue = Optional[Union[bool, int, float]]
-
-
-def _min_max_nulls_from_stats(
-    row_group: pq.RowGroupMetaData,
-    leaves: Dict[str, int],
-    raw: Dict[str, pa.DataType],
-) -> Optional[Dict[str, MinMaxNulls]]:
-    """The min, max and nulls of each column in ``leaves`` from the row group's
-    statistics.
-
-    Returns ``None`` if a column's statistics can't give them. Columns in
-    ``raw`` take the statistics' physical values.
-    """
-    result = {}
-    for column, leaf in leaves.items():
-        stats = row_group.column(leaf).statistics
-        if stats is None or not stats.has_null_count:
-            return None
-        if stats.has_min_max:
-            if column in raw:
-                lo, hi = stats.min_raw, stats.max_raw
-            else:
-                lo, hi = stats.min, stats.max
-            if isinstance(lo, float):
-                if math.isnan(lo) or math.isnan(hi):
-                    return None
-                # Writers store a zero min as -0.0 whichever zero the rows hold.
-                lo += 0.0
-        elif stats.null_count == row_group.num_rows:
-            lo = hi = None
-        else:
-            return None
-        result[column] = MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
-    return result
 
 
 def _fully_matched_row_groups(manifest: FileManifest) -> Dict[str, Set[int]]:
@@ -667,76 +622,66 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             fragment of the row groups left to read. Either is ``None`` when it
             would be empty.
         """
-        parquet_schema = fragment.metadata.schema
-        leaves = _column_leaves(
-            columns=[parquet_schema.column(i) for i in range(len(parquet_schema))],
-            names=self._min_max_columns,
-        )
-        file_schema = fragment.physical_schema
-        leaf_by_column = {}
-        # Python's date and datetime stop at year 9999, and pyarrow converts
-        # TIME(NANOS) statistics to microseconds, so date and time statistics
-        # are read as the integers the file stores.
-        raw_types = {}
-        for column in self._min_max_columns:
-            found = leaves.get(column, [])
-            if len(found) != 1 or file_schema.get_field_index(column) == -1:
-                return None, fragment
-            leaf = parquet_schema.column(found[0])
-            # A struct field of this name, or a list, isn't a plain column.
-            if (
-                leaf.path != column
-                or leaf.max_repetition_level > 0
-                or leaf.physical_type not in _EXACT_STATISTICS_PHYSICAL_TYPES
-            ):
-                return None, fragment
-            leaf_by_column[column] = found[0]
-            if pa.types.is_temporal(file_schema.field(column).type):
-                raw_types[column] = (
-                    pa.int32() if leaf.physical_type == "INT32" else pa.int64()
-                )
-
         answerable = (
             None
             if self._min_max_row_groups is None
             else self._min_max_row_groups.get(fragment.path, set())
         )
-        values: Dict[str, List[_StatValue]] = {column: [] for column in leaf_by_column}
-        to_read = []
-        for row_group in fragment.row_groups:
-            if row_group.metadata.num_rows == 0:
-                continue
-            if answerable is not None and row_group.id not in answerable:
-                to_read.append(row_group.id)
-                continue
-            column_stats = _min_max_nulls_from_stats(
-                row_group=row_group.metadata, leaves=leaf_by_column, raw=raw_types
-            )
-            if column_stats is None:
-                to_read.append(row_group.id)
-                continue
-            for column, stats in column_stats.items():
-                values[column].extend(stats.stand_in_values())
+        row_groups = [rg for rg in fragment.row_groups if rg.metadata.num_rows > 0]
+        ids = [rg.id for rg in row_groups if answerable is None or rg.id in answerable]
+        file_schema = fragment.physical_schema
+        statistics = _row_group_column_statistics(
+            metadata=fragment.metadata,
+            physical_schema=file_schema,
+            names=self._min_max_columns,
+            row_group_ids=ids,
+        )
+        # Writers may truncate string and binary statistics, so only fixed-width
+        # columns are answered.
+        if len(statistics) < len(self._min_max_columns) or not all(
+            pa.types.is_primitive(file_schema.field(column).type)
+            for column in statistics
+        ):
+            return None, fragment
+        values: Dict[str, List[Any]] = {column: [] for column in self._min_max_columns}
+        answered = set()
+        for position, rg_id in enumerate(ids):
+            num_rows = fragment.metadata.row_group(rg_id).num_rows
+            rows = {}
+            for column, stats in statistics.items():
+                lo, hi = stats.lows[position], stats.highs[position]
+                nulls = stats.null_counts[position]
+                # Only an all-null row group lacks bounds; a NaN bound bounds
+                # nothing.
+                no_bounds = lo is None and nulls is not None and nulls < num_rows
+                if nulls is None or no_bounds or lo != lo or hi != hi:
+                    break
+                if isinstance(lo, float):
+                    # Writers store a zero min as -0.0 whichever zero the rows hold.
+                    lo += 0.0
+                rows[column] = MinMaxNulls(min=lo, max=hi, has_nulls=nulls > 0)
+            else:
+                answered.add(rg_id)
+                for column, stats in rows.items():
+                    values[column].extend(stats.stand_in_values())
 
-        answered = None
-        if values[self._min_max_columns[0]]:
+        answered_table = None
+        if answered:
             # Use the fields the read would give, as the scan does, so the
             # blocks keep `not null` and field metadata.
             target_schema = self._file_dataset_schema or file_schema
-            answered = pa.Table.from_arrays(
+            answered_table = pa.Table.from_arrays(
                 [
-                    pa.array(
-                        column_values,
-                        type=raw_types.get(column, file_schema.field(column).type),
+                    pa.array(column_values, type=file_schema.field(column).type).cast(
+                        target_schema.field(column).type
                     )
-                    .cast(file_schema.field(column).type)
-                    .cast(target_schema.field(column).type)
                     for column, column_values in values.items()
                 ],
                 schema=pa.schema([target_schema.field(column) for column in values]),
             )
+        to_read = [rg.id for rg in row_groups if rg.id not in answered]
         remaining = fragment.subset(row_group_ids=to_read) if to_read else None
-        return answered, remaining
+        return answered_table, remaining
 
     def _iter_physical_fragment_tables(
         self,
