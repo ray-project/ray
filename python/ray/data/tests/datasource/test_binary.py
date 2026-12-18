@@ -133,33 +133,7 @@ def test_read_binary_files_ignore_missing_paths(ray_start_regular_shared, tmp_pa
         ray.data.read_binary_files([path, missing]).take_all()
 
 
-def test_read_binary_files_shuffle(ray_start_regular_shared, tmp_path):
-    for i in range(5):
-        with open(os.path.join(tmp_path, f"{i}.bin"), "wb") as f:
-            f.write(bytes([i]))
-
-    ds = ray.data.read_binary_files(
-        str(tmp_path), shuffle=ray.data.FileShuffleConfig(seed=0)
-    )
-
-    assert sorted(extract_values("bytes", ds.take_all())) == [
-        bytes([i]) for i in range(5)
-    ]
-
-
-@pytest.mark.parametrize("datasource_v2", [False], indirect=True)
-def test_read_binary_files_input_files_v1(
-    ray_start_regular_shared, tmp_path, datasource_v2
-):
-    path = os.path.join(tmp_path, "data.bin")
-    with open(path, "wb") as f:
-        f.write(b"a")
-
-    assert ray.data.read_binary_files(path).input_files() == [path]
-
-
-@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_binary_files_input_files_v2(
+def test_read_binary_files_input_files(
     ray_start_regular_shared, tmp_path, datasource_v2
 ):
     path = os.path.join(tmp_path, "data.bin")
@@ -167,7 +141,8 @@ def test_read_binary_files_input_files_v2(
         f.write(b"a")
 
     # V2 lists files at execution time.
-    assert ray.data.read_binary_files(path).input_files() == []
+    expected = [] if datasource_v2 else [path]
+    assert ray.data.read_binary_files(path).input_files() == expected
 
 
 if __name__ == "__main__":

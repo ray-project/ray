@@ -29,16 +29,20 @@ class BinaryReader(FileStreamReader, FixedRowsPerFileMetadata):
     """Reads the files a manifest assigns to one task, one row per file.
 
     The ``bytes`` column is ``binary``. A file over 2 GiB doesn't fit a
-    ``binary`` cell, so its row is ``large_binary``, as in V1.
+    ``binary`` cell, so its row is ``large_binary``, as in V1. A read that
+    doesn't select ``bytes`` opens no file.
     """
 
     @override
-    def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
-        if not self._wants(BYTES_COLUMN_NAME):
-            # ``bytes`` is projected away: keep the row, skip decoding it.
-            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(1)})
+    def _read_file(self, path: str) -> Iterator[pa.Table]:
+        if self._wants(BYTES_COLUMN_NAME):
+            yield from super()._read_file(path)
             return
-        # Arrow wraps the buffer as the column's data, without copying it.
+        row = pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(1)})
+        yield self._finish(row, path, 0)
+
+    @override
+    def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
         data = stream.read_buffer()
         size = data.size
         if size > INT32_MAX:

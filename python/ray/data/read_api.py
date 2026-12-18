@@ -4442,8 +4442,8 @@ def read_binary_files(
         DataSourceV2 limitation, use the V1 reader by setting
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray. This shared setting also affects ``read_parquet()`` and
-        ``read_text()``.
+        Ray. The setting is shared by every reader that has moved to
+        DataSourceV2.
 
     Examples:
         Read a file in remote storage.
