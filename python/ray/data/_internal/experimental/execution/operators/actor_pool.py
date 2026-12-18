@@ -231,6 +231,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # places an actor enters or leaves the histogram, so the
         # ``num_*_actors()`` views cannot drift from ``_running_actors``.
         self._status_counts: Counter[ActorStatus] = Counter()
+        # The same histogram per node, updated in the same places, so
+        # ``running_actor_status_counts_by_node`` doesn't walk every actor.
+        # A status leaves its node's counter at zero, and a node leaves the
+        # map once it has no running actors.
+        self._status_counts_by_node: Dict[NodeIdStr, Counter[ActorStatus]] = {}
         self._total_num_tasks_in_flight: int = 0
         # Running actors (any status) whose output budget is used up. Kept in
         # step with each actor's heap entry (``_sync_actor_to_heaps``), so
@@ -305,6 +310,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._advance_slot_clock()
         self._status_counts[state.status] -= 1
         self._status_counts[status] += 1
+        self._count_status_on_node(state.actor_location, state.status, -1)
+        self._count_status_on_node(state.actor_location, status, 1)
         state.status = status
         self._update_busy_slots(state)
         return True
@@ -1028,6 +1035,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         assert state.status is ActorStatus.IDLE and state.num_tasks_in_flight == 0
         self._advance_slot_clock()
         self._status_counts[state.status] += 1
+        self._count_status_on_node(state.actor_location, state.status, 1)
         # Mirror the new actor into the logical-id and node indexes. These
         # two maps are the source of truth for "which actors / nodes does
         # the pool currently keep alive" -- maintained explicitly here
@@ -1280,8 +1288,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # had tasks in flight (e.g. forced shutdown).
         if actor_state.num_tasks_in_flight > 0:
             self._mark_node_actor_inactive(actor_state)
-        # Leave the status histogram.
+        # Leave the status histograms.
         self._status_counts[actor_state.status] -= 1
+        self._count_status_on_node(actor_state.actor_location, actor_state.status, -1)
 
         # Retire the draining state machine, if any.
         if actor_state.status is ActorStatus.DRAINING:
@@ -1617,12 +1626,25 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self,
     ) -> Dict[NodeIdStr, "Counter[ActorStatus]"]:
         """Per-node counts of running actors by status (pendings excluded --
-        see ``pending_ids_by_target_node``)."""
-        counts: DefaultDict[NodeIdStr, Counter[ActorStatus]] = defaultdict(Counter)
-        for node_id, states in self._node_to_actor_states.items():
-            for state in states.values():
-                counts[node_id][state.status] += 1
-        return dict(counts)
+        see ``pending_ids_by_target_node``). A copy the caller may change;
+        costs one entry per node, not per actor."""
+        return {
+            node_id: Counter(counts)
+            for node_id, counts in self._status_counts_by_node.items()
+        }
+
+    def _count_status_on_node(
+        self, node_id: NodeIdStr, status: ActorStatus, delta: int
+    ) -> None:
+        """Add ``delta`` actors in ``status`` to ``node_id``'s histogram,
+        dropping a status, then the node, once it reaches zero."""
+        counts = self._status_counts_by_node.setdefault(node_id, Counter())
+        counts[status] += delta
+        assert counts[status] >= 0, f"{status} count on {node_id} went negative"
+        if counts[status] == 0:
+            del counts[status]
+            if not counts:
+                del self._status_counts_by_node[node_id]
 
     def draining_usage_by_node(self) -> Dict[NodeIdStr, ExecutionResources]:
         """Resources draining actors still hold, per node: the part of

@@ -800,12 +800,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Breakdown of actor counts per node, pendings included (at their
         target node). Part of the ResourceBank's ``ActorPoolOperator``
         protocol."""
-        counts = {
-            node_id: Counter(status_counts)
-            for node_id, status_counts in (
-                self.actor_pool.running_actor_status_counts_by_node().items()
-            )
-        }
+        # Already a copy, so the pendings can be added to it.
+        counts = self.actor_pool.running_actor_status_counts_by_node()
         for (
             node_id,
             pending_ids,

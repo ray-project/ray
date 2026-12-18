@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
@@ -608,6 +609,29 @@ class TestExperimentalActorPool(unittest.TestCase):
             backpressured["value"] = True
             pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_status_counts_by_node_follow_registration_status_and_release(self):
+        """The per-node status histogram is kept as actors join, change status
+        and leave, and a node drops out with its last actor."""
+        pool = self._create_pool(max_tasks_in_flight=2, max_size=3)
+        self._add_ready_actor(pool, "node1")
+        busy = self._add_ready_actor(pool, "node1")
+        self._add_ready_actor(pool, "node2")
+        pool.on_task_submitted(busy, _make_bundle(100))
+        assert pool.running_actor_status_counts_by_node() == {
+            "node1": Counter({ActorStatus.IDLE: 1, ActorStatus.ACTIVE: 1}),
+            "node2": Counter({ActorStatus.IDLE: 1}),
+        }
+
+        # Draining node2's idle actor, then tearing it down, removes node2.
+        pool.scale(ScaleDownRequest.on_nodes(("node2",), force=True, reason="test"))
+        assert pool.running_actor_status_counts_by_node()["node2"] == Counter(
+            {ActorStatus.DRAINING: 1}
+        )
+        pool.refresh_actor_state()
+        assert pool.running_actor_status_counts_by_node() == {
+            "node1": Counter({ActorStatus.IDLE: 1, ActorStatus.ACTIVE: 1}),
+        }
 
     def test_output_backpressured_counts_follow_status_and_tasks(self):
         """The serving count covers IDLE / ACTIVE actors; the active count
