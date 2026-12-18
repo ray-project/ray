@@ -3,6 +3,8 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
+import torch
+from torch.profiler import ProfilerActivity, profile
 
 import ray
 import ray.rllib.algorithms.ppo as ppo
@@ -12,6 +14,7 @@ from ray.rllib.algorithms.ppo.ppo import (
 )
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.rl_module import DEFAULT_MODULE_ID
+from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.examples.envs.classes.multi_agent import MultiAgentCartPole
 from ray.rllib.policy.sample_batch import MultiAgentBatch
 from ray.rllib.utils.metrics import (
@@ -41,6 +44,48 @@ FAKE_BATCH = {
     Columns.ACTION_LOGP: np.array([-0.5, -0.1, -0.2], dtype=np.float32),
     Columns.EPS_ID: np.array([0, 0, 0]),
 }
+
+
+def _masked_loss_batch(padding_target=None):
+    """A torch batch of FAKE_BATCH's three timesteps, optionally padded.
+
+    With `padding_target`, the batch gets one more timestep, masked out by
+    `Columns.LOSS_MASK`, whose advantage and value target are `padding_target`.
+    """
+    n = 3
+    batch = {
+        Columns.OBS: torch.from_numpy(FAKE_BATCH[Columns.OBS]),
+        Columns.ACTIONS: torch.from_numpy(FAKE_BATCH[Columns.ACTIONS]),
+        Columns.ACTION_DIST_INPUTS: torch.from_numpy(
+            FAKE_BATCH[Columns.ACTION_DIST_INPUTS]
+        ),
+        Columns.ACTION_LOGP: torch.from_numpy(FAKE_BATCH[Columns.ACTION_LOGP]),
+        Postprocessing.ADVANTAGES: torch.tensor([1.0, -0.5, 0.25]),
+        Postprocessing.VALUE_TARGETS: torch.tensor([0.9, 0.1, 0.6]),
+    }
+    if padding_target is None:
+        return batch
+    padding = {
+        Columns.OBS: torch.zeros(1, 4),
+        Columns.ACTIONS: torch.zeros(1, dtype=batch[Columns.ACTIONS].dtype),
+        Columns.ACTION_DIST_INPUTS: torch.zeros(1, 2),
+        Columns.ACTION_LOGP: torch.zeros(1),
+        Postprocessing.ADVANTAGES: torch.tensor([padding_target]),
+        Postprocessing.VALUE_TARGETS: torch.tensor([padding_target]),
+    }
+    batch = {k: torch.cat([v, padding[k]]) for k, v in batch.items()}
+    batch[Columns.LOSS_MASK] = torch.arange(n + 1) < n
+    return batch
+
+
+def _ppo_loss(learner, batch):
+    module = learner.module[DEFAULT_MODULE_ID]
+    return learner.compute_loss_for_module(
+        module_id=DEFAULT_MODULE_ID,
+        config=learner.config.get_config_for_module(DEFAULT_MODULE_ID),
+        batch=batch,
+        fwd_out=module.forward_train(batch),
+    )
 
 
 class TestPPO(unittest.TestCase):
@@ -97,6 +142,44 @@ class TestPPO(unittest.TestCase):
         learner.update(batch=MultiAgentBatch(policy_batches={}, env_steps=0))
 
         check(before, learner.curr_kl_coeffs_per_module[DEFAULT_MODULE_ID].item())
+
+    def test_masked_loss_matches_the_unpadded_loss(self):
+        """A masked-out timestep leaves the loss and its gradients unchanged."""
+        learner = ppo.PPOConfig().build_learner(env=self.ENV)
+        params = list(learner.module[DEFAULT_MODULE_ID].parameters())
+
+        results = []
+        for padding_target in (None, 1000.0):
+            loss = _ppo_loss(learner, _masked_loss_batch(padding_target))
+            grads = torch.autograd.grad(loss, params, allow_unused=True)
+            results.append((loss.detach(), grads))
+
+        (loss, grads), (masked_loss, masked_grads) = results
+        torch.testing.assert_close(masked_loss, loss)
+        for grad, masked_grad in zip(grads, masked_grads):
+            if grad is None:
+                self.assertIsNone(masked_grad)
+            else:
+                torch.testing.assert_close(masked_grad, grad)
+
+        # A non-finite masked-out value must not reach the loss either. (Its
+        # gradient is `nan` with or without the mask: the masked-out entry's
+        # upstream gradient is 0, times a `nan` local derivative.)
+        for padding_target in (float("nan"), float("inf")):
+            with torch.no_grad():
+                masked_loss = _ppo_loss(learner, _masked_loss_batch(padding_target))
+            torch.testing.assert_close(masked_loss, loss)
+
+    def test_masked_loss_does_not_index_with_the_mask(self):
+        """Boolean indexing runs `aten::nonzero`, a device-to-host sync on CUDA."""
+        learner = ppo.PPOConfig().build_learner(env=self.ENV)
+        batch = _masked_loss_batch(padding_target=0.0)
+
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            _ppo_loss(learner, batch).backward()
+
+        ops = {event.key for event in prof.key_averages()}
+        self.assertNotIn("aten::nonzero", ops)
 
     def test_kl_coeff_changes(self):
         # Simple environment with 4 independent cartpole entities
