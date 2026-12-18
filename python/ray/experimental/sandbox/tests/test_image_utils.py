@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import zlib
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -326,23 +327,23 @@ def test_extract_tar_layer_whiteouts(tmp_path):
     assert (dest / "app" / "file4.txt").read_bytes() == b"file4 content"
 
 
-def _dir(name, mode=0o755):
+def _dir(name: str, mode: int = 0o755) -> dict:
     return {"name": name, "typ": tarfile.DIRTYPE, "mode": mode}
 
 
-def _file(name, data=b"new", owner=0):
+def _file(name: str, data: bytes = b"new", owner: int = 0) -> dict:
     return {"name": name, "data": data, "uid": owner, "gid": owner}
 
 
-def _link(name, target):
+def _link(name: str, target: str) -> dict:
     return {"name": name, "typ": tarfile.SYMTYPE, "linkname": target}
 
 
-def _whiteout(name):
+def _whiteout(name: str) -> dict:
     return {"name": name}
 
 
-def _tar_layer(entries):
+def _tar_layer(entries: list[dict]) -> bytes:
     """A layer tarball of ``entries``, in order, as ``_add_member`` arguments."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -351,7 +352,24 @@ def _tar_layer(entries):
     return buf.getvalue()
 
 
-def _describe(root, path):
+def _lower_tree(tmp_path: Path, entries: list[dict], **records: dict) -> Path:
+    """A tree a lower layer of ``entries`` was extracted onto, recording into
+    ``records`` (``ownership``, ``modes``)."""
+    dest = tmp_path / "rootfs"
+    dest.mkdir()
+    extract_tar_layer(_tar_layer(entries), str(dest), **records)
+    return dest
+
+
+def _upper_layer_over_app() -> bytes:
+    """A gzipped layer that adds app/new.txt and whites out app/old.txt."""
+    return _gz_layer(("app/new.txt", os.urandom(1 << 20)), ("app/.wh.old.txt", b""))
+
+
+_APP_TREE = [_dir("app"), _file("app/old.txt")]
+
+
+def _describe(root: Path, path: str) -> str:
     full = os.path.join(root, path)
     if os.path.islink(full):
         return "->" + os.readlink(full)
@@ -373,6 +391,13 @@ _CACHE = [
 _LINK = [_dir("bar"), _file("bar/a", b"a"), _link("foo", "bar")]
 _CHAIN = [_dir("bar"), _file("bar/a", b"a"), _link("baz", "bar"), _link("foo", "baz")]
 _FRESH = [_dir("cache"), _file("cache/fresh.txt", b"fresh", owner=7)]
+# An absolute symlink whose target exists in the tree but not on the host.
+_ABSOLUTE_LINK = [
+    _dir("app"),
+    _dir("app/wo-target"),
+    _file("app/wo-target/t.txt", b"t"),
+    _link("app/sym", "/app/wo-target"),
+]
 
 # {case: (lower layer, upper entries, upper whiteouts, expected tree, expected
 # owners or None)}. Each expectation applies the upper layer's whiteouts to the
@@ -439,11 +464,87 @@ _WHITEOUT_CASES = {
         {"foo": "dir[]", "bar": "dir['a']", "baz": "->bar"},
         None,
     ),
+    # A whiteout under a symlink the layer removes or replaces names a path
+    # under the layer's own entry, not one under the symlink's target.
     "whiteouts-of-a-symlink-and-through-it": (
         _LINK,
         [],
         [_whiteout(".wh.foo"), _whiteout("foo/.wh.a")],
-        {"foo": "missing", "bar": "dir[]"},
+        {"foo": "missing", "bar": "dir['a']"},
+        None,
+    ),
+    # As overlayfs, Docker and build_layers write a directory replacing a
+    # symlink: opaque, with no whiteout of the symlink.
+    "absolute-symlink-replaced-by-an-opaque-directory": (
+        _ABSOLUTE_LINK,
+        [_dir("app/sym"), _file("app/sym/new.txt", b"n")],
+        [_whiteout("app/sym/.wh..wh..opq")],
+        {"app/sym": "dir['new.txt']", "app/wo-target": "dir['t.txt']"},
+        None,
+    ),
+    "absolute-symlink-replaced-by-a-directory-with-a-whiteout": (
+        _ABSOLUTE_LINK,
+        [_dir("app/sym"), _file("app/sym/new.txt", b"n")],
+        [_whiteout("app/sym/.wh.t.txt")],
+        {"app/sym": "dir['new.txt']", "app/wo-target": "dir['t.txt']"},
+        None,
+    ),
+    # An opaque directory hides everything below it, the lower layer's
+    # symlink at its path too, wherever that leads.
+    "relative-symlink-replaced-by-an-opaque-directory": (
+        _LINK,
+        [_dir("foo"), _file("foo/x", b"x")],
+        [_whiteout("foo/.wh..wh..opq")],
+        {"foo": "dir['x']", "bar": "dir['a']"},
+        None,
+    ),
+    # Under a whited out or opaque ancestor, a whiteout names the layer's own
+    # entries, not what a lower symlink there led to.
+    "whiteout-under-an-opaque-ancestor-and-a-lower-symlink": (
+        [
+            _dir("etc"),
+            _file("etc/passwd", b"root"),
+            _dir("x"),
+            _dir("x/a"),
+            _link("x/a/c", "/etc"),
+        ],
+        [_dir("x"), _dir("x/a"), _dir("x/a/c")],
+        [_whiteout("x/.wh..wh..opq"), _whiteout("x/a/c/.wh.passwd")],
+        {"etc": "dir['passwd']", "x/a/c": "dir[]"},
+        None,
+    ),
+    "whiteout-under-a-whited-out-ancestor-and-a-lower-symlink": (
+        [
+            _dir("etc"),
+            _file("etc/passwd", b"root"),
+            _dir("x"),
+            _dir("x/a"),
+            _link("x/a/c", "/etc"),
+        ],
+        [_dir("x/a"), _dir("x/a/c")],
+        [_whiteout("x/.wh.a"), _whiteout("x/a/c/.wh.passwd")],
+        {"etc": "dir['passwd']", "x/a/c": "dir[]"},
+        None,
+    ),
+    "symlink-whited-out-and-replaced-by-an-opaque-directory": (
+        _LINK,
+        [_dir("foo"), _file("foo/x", b"x")],
+        [_whiteout(".wh.foo"), _whiteout("foo/.wh..wh..opq")],
+        {"foo": "dir['x']", "bar": "dir['a']"},
+        None,
+    ),
+    # A directory entry over a symlink to a directory keeps the symlink, so
+    # the layer's whiteouts under it apply through it.
+    "whiteout-through-a-kept-usrmerge-symlink": (
+        [
+            _dir("usr"),
+            _dir("usr/bin"),
+            _file("usr/bin/old", b"old"),
+            _link("bin", "usr/bin"),
+        ],
+        [_dir("bin"), _file("bin/new", b"new")],
+        [_whiteout("bin/.wh.old")],
+        {"bin": "->usr/bin", "usr/bin": "dir['new']"},
         None,
     ),
     "whiteouts-of-a-directory-and-below-it": (
@@ -479,7 +580,7 @@ _WHITEOUT_CASES = {
 }
 
 
-def _orders(entries, whiteouts):
+def _orders(entries: list[dict], whiteouts: list[dict]) -> dict[str, list[dict]]:
     """The distinct archive orders a case runs in, by name."""
     candidates = {
         "whiteouts-first": whiteouts + entries,
@@ -508,10 +609,8 @@ def test_whiteouts_apply_to_lower_layers_in_any_order(tmp_path, case, order):
     """A layer's whiteouts hide only what lower layers left, as if applied
     before its other entries, and none affects another's target."""
     lower, entries, whiteouts, tree, owners = _WHITEOUT_CASES[case]
-    dest = tmp_path / "rootfs"
-    dest.mkdir()
     ownership = {}
-    extract_tar_layer(_tar_layer(lower), str(dest), ownership=ownership)
+    dest = _lower_tree(tmp_path, lower, ownership=ownership)
 
     upper = _tar_layer(_orders(entries, whiteouts)[order])
     extract_tar_layer(upper, str(dest), ownership=ownership)
@@ -525,11 +624,7 @@ def test_whiteouts_apply_to_lower_layers_in_any_order(tmp_path, case, order):
 def test_whiteout_hides_a_lower_directorys_mode(tmp_path, whiteout_first):
     """A whiteout hides a lower directory's metadata too, when the layer
     writes into a directory of that name without shipping it."""
-    dest = tmp_path / "rootfs"
-    dest.mkdir()
-    extract_tar_layer(
-        _tar_layer([_dir("cache", 0o700), _file("cache/old.txt")]), str(dest)
-    )
+    dest = _lower_tree(tmp_path, [_dir("cache", 0o700), _file("cache/old.txt")])
 
     entries = [_file("cache/fresh.txt"), _whiteout(".wh.cache")]
     if whiteout_first:
@@ -572,12 +667,10 @@ def test_whiteout_removal_is_best_effort(tmp_path, monkeypatch, whiteout, failin
     """A whiteout whose directory can't be listed, or whose target can't be
     removed, leaves the lower layer's entries in place, with their recorded
     owners and modes, instead of failing the layer."""
-    dest = tmp_path / "rootfs"
-    dest.mkdir()
     ownership, modes = {}, {}
-    extract_tar_layer(
-        _tar_layer([_dir("spool"), _file("spool/old", b"old", owner=5)]),
-        str(dest),
+    dest = _lower_tree(
+        tmp_path,
+        [_dir("spool"), _file("spool/old", b"old", owner=5)],
         ownership=ownership,
         modes=modes,
     )
@@ -2408,12 +2501,12 @@ class _CountingReader(io.BytesIO):
 
     bytes_read = 0
 
-    def read(self, size=-1):
+    def read(self, size: int = -1) -> bytes:
         data = super().read(size)
         self.bytes_read += len(data)
         return data
 
-    def readinto(self, buffer):
+    def readinto(self, buffer) -> int:
         count = super().readinto(buffer)
         self.bytes_read += count
         return count
@@ -2431,6 +2524,153 @@ def test_extract_tar_layer_reads_a_layer_once(tmp_path):
     assert reader.bytes_read <= len(blob)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+@pytest.mark.parametrize("whiteout", [".wh.secret", "secret/.wh.key"])
+def test_whiteout_keeps_the_records_of_what_it_cannot_reach(tmp_path, whiteout):
+    """A file under a directory its owner can't search survives a whiteout,
+    and keeps its recorded owner and mode."""
+    ownership, modes = {}, {}
+    dest = _lower_tree(
+        tmp_path,
+        [_dir("secret", 0o600), _file("secret/key", b"k", owner=5)],
+        ownership=ownership,
+        modes=modes,
+    )
+    try:
+        extract_tar_layer(
+            _tar_layer([_whiteout(whiteout)]),
+            str(dest),
+            ownership=ownership,
+            modes=modes,
+        )
+        assert ownership == {"secret/key": (5, 5)}
+        assert "secret/key" in modes
+    finally:
+        (dest / "secret").chmod(0o755)
+    assert os.listdir(dest / "secret") == ["key"]
+
+
+def test_extract_tar_layer_without_whiteouts_leaves_records_alone(
+    tmp_path, monkeypatch
+):
+    """A layer over others with no whiteouts doesn't scan what's recorded."""
+    dest = _lower_tree(tmp_path, [_file("old.txt")])
+    monkeypatch.setattr(
+        image_utils, "_forget_removed", MagicMock(side_effect=AssertionError)
+    )
+
+    extract_tar_layer(_tar_layer([_file("new.txt")]), str(dest), ownership={})
+    assert sorted(os.listdir(dest)) == ["new.txt", "old.txt"]
+
+
+@pytest.mark.parametrize("compression", ["gz", "bz2", "xz"])
+def test_extract_tar_layer_spools_a_layer_that_starts_past_its_file(
+    tmp_path, compression
+):
+    """A compressed layer read from partway into a file, whose first header
+    is longer than a read buffer, is spooled from its own start."""
+    dest = _lower_tree(tmp_path, [_file("old.txt")])
+    buf = io.BytesIO()
+    with tarfile.open(
+        fileobj=buf, mode=f"w:{compression}", format=tarfile.PAX_FORMAT
+    ) as tar:
+        info = tarfile.TarInfo("new.txt")
+        info.size = 3
+        info.pax_headers = {"comment": "c" * (16 << 10)}
+        tar.addfile(info, io.BytesIO(b"new"))
+    prefix = b"not this layer" * 100
+    layer = io.BytesIO(prefix + buf.getvalue())
+    layer.seek(len(prefix))
+
+    extract_tar_layer(layer, str(dest), spool_dir=str(tmp_path))
+    assert (dest / "new.txt").read_bytes() == b"new"
+
+
+def test_extract_tar_layer_reads_a_layer_twice_when_the_spool_fills_the_disk(
+    tmp_path, monkeypatch
+):
+    """A spool the disk runs out of room for, between free-space checks, is
+    dropped, and the layer is read twice instead of failing the pull."""
+
+    class _FullDisk(io.BytesIO):
+        def write(self, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    dest = _lower_tree(tmp_path, _APP_TREE)
+    blob = _upper_layer_over_app()
+    monkeypatch.setattr(
+        image_utils.tempfile, "TemporaryFile", lambda **kwargs: _FullDisk()
+    )
+
+    reader = _CountingReader(blob)
+    extract_tar_layer(reader, str(dest), spool_dir=str(tmp_path))
+    assert os.listdir(dest / "app") == ["new.txt"]
+    assert reader.bytes_read > 1.5 * len(blob)
+
+
+def test_extract_tar_layer_reads_a_layer_twice_when_its_spool_is_cut_short(
+    tmp_path, monkeypatch
+):
+    """A spool the disk takes only part of the last chunk of, a short write
+    rather than an error, isn't read as the whole layer."""
+
+    class _ShortWrites(io.BytesIO):
+        def write(self, data: bytes) -> int:
+            return super().write(bytes(data[: len(data) // 2]))
+
+    dest = _lower_tree(tmp_path, _APP_TREE)
+    blob = _upper_layer_over_app()
+    monkeypatch.setattr(
+        image_utils.tempfile, "TemporaryFile", lambda **kwargs: _ShortWrites()
+    )
+
+    extract_tar_layer(blob, str(dest), spool_dir=str(tmp_path))
+    assert os.listdir(dest / "app") == ["new.txt"]
+    assert (dest / "app" / "new.txt").stat().st_size == 1 << 20
+
+
+def test_extract_tar_layer_skips_a_spool_with_no_room_for_the_layer(
+    tmp_path, monkeypatch
+):
+    """With less room than the compressed layer itself, nothing is spooled."""
+    dest = _lower_tree(tmp_path, _APP_TREE)
+    blob = _upper_layer_over_app()
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "0")
+    monkeypatch.setattr(image_utils, "_free_bytes", lambda path: len(blob))
+    monkeypatch.setattr(
+        image_utils.tempfile, "TemporaryFile", MagicMock(side_effect=AssertionError)
+    )
+
+    extract_tar_layer(blob, str(dest), spool_dir=str(tmp_path))
+    assert os.listdir(dest / "app") == ["new.txt"]
+
+
+def test_base_layer_skips_a_malformed_whiteout(tmp_path):
+    """A whiteout onto an empty tree hides nothing, so a malformed one is
+    skipped there rather than failing the layer."""
+    dest = tmp_path / "rootfs"
+    dest.mkdir()
+    extract_tar_layer(_tar_layer([_file("app.txt"), _whiteout(".wh..")]), str(dest))
+    assert os.listdir(dest) == ["app.txt"]
+
+
+@pytest.mark.parametrize("room", [0, 1 << 10], ids=["none", "less-than-the-layer"])
+def test_extract_tar_layer_spools_only_above_the_free_space_floor(
+    tmp_path, monkeypatch, room
+):
+    """A spool that would take the image cache's filesystem below its
+    free-space floor is dropped, and the layer is read twice instead."""
+    dest = _lower_tree(tmp_path, _APP_TREE)
+    blob = _upper_layer_over_app()
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "0")
+    monkeypatch.setattr(image_utils, "_free_bytes", lambda path: room)
+
+    reader = _CountingReader(blob)
+    extract_tar_layer(reader, str(dest), spool_dir=str(tmp_path))
+    assert os.listdir(dest / "app") == ["new.txt"]
+    assert reader.bytes_read > 1.5 * len(blob)
+
+
 @pytest.mark.parametrize("cut", [0.5, -1], ids=["half", "last-byte"])
 @pytest.mark.parametrize("compression", ["gz", "bz2", "xz"])
 def test_extract_tar_layer_fails_on_a_truncated_compressed_layer(
@@ -2445,9 +2685,7 @@ def test_extract_tar_layer_fails_on_a_truncated_compressed_layer(
     layer = buf.getvalue()
     layer = layer[: int(len(layer) * cut)] if cut > 0 else layer[:cut]
 
-    dest = tmp_path / "rootfs"
-    dest.mkdir()
-    extract_tar_layer(_tar_layer([_file("lower.txt")]), str(dest))
+    dest = _lower_tree(tmp_path, [_file("lower.txt")])
     with pytest.raises((EOFError, tarfile.ReadError)):
         extract_tar_layer(layer, str(dest), spool_dir=str(tmp_path))
     assert os.listdir(dest) == ["lower.txt"]
@@ -2468,7 +2706,7 @@ def test_extract_tar_layer_reads_each_compression_once(
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode=f"w:{compression}") as tar:
         for entry in [
-            _file("app/new.txt", os.urandom(1 << 16)),
+            _file("app/new.txt", os.urandom(1 << 20)),
             _whiteout("app/.wh.old.txt"),
         ]:
             _add_member(tar, **entry)
@@ -2485,7 +2723,7 @@ def test_extract_tar_layer_reads_each_compression_once(
     extract_tar_layer(reader, str(dest), spool_dir=str(spool_dir))
 
     assert os.listdir(dest / "app") == ["new.txt"]
-    # Detecting the compression rereads the stream's first block at most.
+    # Detecting the compression rereads at most one buffer of the stream.
     assert reader.bytes_read < 2 * len(buf.getvalue())
     assert spools == [str(spool_dir)]
 
@@ -2493,9 +2731,7 @@ def test_extract_tar_layer_reads_each_compression_once(
 def test_extract_tar_layer_reads_an_uncompressed_layer_as_a_tar(tmp_path):
     """An uncompressed layer whose first entry's name starts like a
     compressed stream (bzip2's ``BZh``) is read as a tar."""
-    dest = tmp_path / "rootfs"
-    dest.mkdir()
-    extract_tar_layer(_tar_layer([_file("old.txt")]), str(dest))
+    dest = _lower_tree(tmp_path, [_file("old.txt")])
 
     upper = _tar_layer([_file("BZh91AY.txt", b"bz"), _whiteout(".wh.old.txt")])
     extract_tar_layer(upper, str(dest), spool_dir=str(tmp_path))

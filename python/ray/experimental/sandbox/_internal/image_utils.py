@@ -2,6 +2,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fcntl
+import gzip
 import hashlib
 import io
 import json
@@ -556,6 +557,17 @@ def _is_whiteout(name: str, basename: str) -> bool:
     return True
 
 
+def _reopen_compressed(stream: BinaryIO, fileobj: BinaryIO) -> BinaryIO:
+    """A new reader, of ``stream``'s kind, of the compressed ``fileobj``.
+
+    Rewinding ``stream`` instead would seek ``fileobj`` to its byte 0, not
+    to where the layer starts, once tarfile has read past its first buffer.
+    """
+    if isinstance(stream, gzip.GzipFile):
+        return gzip.GzipFile(fileobj=fileobj, mode="rb")
+    return type(stream)(fileobj)
+
+
 @contextlib.contextmanager
 def _rereadable_layer(
     fileobj: BinaryIO, spool_dir: Optional[str]
@@ -565,28 +577,73 @@ def _rereadable_layer(
     A compressed layer is decompressed once into an anonymous file in
     ``spool_dir``, so the second read doesn't decompress it again. The copy
     reads to the end of the compressed stream, so a layer cut short fails
-    here, before any of it is applied. tarfile detects the compression, after
-    checking for an uncompressed tar header. An uncompressed layer, or any
-    layer without ``spool_dir``, is read in place.
+    here, before any of it is applied. Without room for the spool (see
+    ``_spool_layer``), the layer is read in place twice, as is an
+    uncompressed layer or any layer without ``spool_dir``. tarfile detects
+    the compression, after checking for an uncompressed tar header.
     """
     start = fileobj.tell()
-    spool = None
     with tarfile.open(fileobj=fileobj, mode="r:*") as tar:
-        if spool_dir is not None and tar.fileobj is not fileobj:
-            spool = tempfile.TemporaryFile(dir=spool_dir)
-            try:
-                tar.fileobj.seek(0)
-                shutil.copyfileobj(tar.fileobj, spool, 1 << 20)
-            except BaseException:
-                spool.close()
-                raise
+        stream = tar.fileobj if tar.fileobj is not fileobj else None
+    fileobj.seek(start)
+    if spool_dir is None or stream is None:
+        yield fileobj
+        return
+    spool = _spool_layer(stream, fileobj, spool_dir)
+    fileobj.seek(start)
     if spool is None:
-        fileobj.seek(start)
         yield fileobj
         return
     with spool:
         spool.seek(0)
         yield spool
+
+
+def _spool_layer(
+    stream: BinaryIO, fileobj: BinaryIO, spool_dir: str
+) -> Optional[BinaryIO]:
+    """The layer in ``fileobj``, compressed as ``stream`` is, decompressed
+    into an anonymous file in ``spool_dir``, if its filesystem has room for
+    the layer twice over, spooled and then extracted, above the image
+    cache's free-space floor.
+
+    Args:
+        stream: The decompressing reader tarfile opened the layer with.
+        fileobj: The compressed layer, at its start.
+        spool_dir: The directory for the anonymous file.
+
+    Returns:
+        The file, or None if there wasn't room for the whole layer.
+    """
+    free = _free_bytes(spool_dir)
+    room = None if free is None else (free - image_cache_min_free_bytes(spool_dir)) // 2
+    if room is not None:
+        start = fileobj.tell()
+        compressed_size = fileobj.seek(0, os.SEEK_END) - start
+        fileobj.seek(start)
+        if compressed_size > room:
+            return None
+    spool = tempfile.TemporaryFile(dir=spool_dir)
+    whole = False
+    try:
+        with _reopen_compressed(stream, fileobj) as decompressed:
+            while True:
+                chunk = decompressed.read(1 << 20)
+                if not chunk:
+                    spool.flush()
+                    whole = True
+                    return spool
+                if room is not None and spool.tell() + len(chunk) > room:
+                    return None
+                if spool.write(chunk) != len(chunk):
+                    return None
+    except OSError as err:
+        if err.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        return None
+    finally:
+        if not whole:
+            spool.close()
 
 
 def _remove_entry(path: str) -> None:
@@ -614,7 +671,13 @@ def _forget_removed(
         ancestor = rel
         while ancestor not in ("", "."):
             if ancestor in removed:
-                return not os.path.lexists(os.path.join(dest_dir, rel))
+                try:
+                    os.lstat(os.path.join(dest_dir, rel))
+                except (FileNotFoundError, NotADirectoryError):
+                    return True
+                except OSError:
+                    return False
+                return False
             ancestor = os.path.dirname(ancestor)
         return False
 
@@ -642,8 +705,16 @@ def _apply_whiteouts(
     Each whiteout's parent is resolved, and each opaque directory listed,
     before anything is removed, so no whiteout changes what another one
     hides. The target itself isn't dereferenced: a whiteout of a symlink
-    removes the symlink. Removal is best-effort: a directory that can't be
-    listed is skipped, and what can't be removed stays recorded.
+    removes the symlink. A whiteout under a path the layer whites out, makes
+    opaque, or puts its own entry at in place of a lower layer's symlink
+    hides nothing: it names the layer's own entries, not what a symlink
+    there led to. A directory the layer ships and makes opaque, as overlayfs
+    writes one that replaces a symlink, replaces a lower layer's symlink at
+    its path. Other directory entries over a symlink to a directory keep the
+    symlink, as ``_apply_entries`` does (UsrMerge's ``bin -> usr/bin``), so
+    whiteouts under them, or an opaque marker without its directory, apply
+    through it. Removal is best-effort: a directory that can't be listed is
+    skipped, and what can't be removed stays recorded.
 
     Args:
         tar: The layer, opened for reading.
@@ -657,21 +728,91 @@ def _apply_whiteouts(
     Raises:
         ValueError: A whiteout names no entry of its directory.
     """
-    removals: List[Tuple[str, str]] = []
-    opaque: List[Tuple[str, str]] = []
+    # {path: whether it's a directory} of the layer's other entries.
+    entries: Dict[str, bool] = {}
+    whiteouts: List[Tuple[str, str]] = []
     for member in tar:
         name = member.name.lstrip("/")
         if ".." in name.split("/"):
             continue
-        dirname, basename = os.path.split(os.path.normpath(name))
-        if not _is_whiteout(member.name, basename):
+        path = os.path.normpath(name)
+        dirname, basename = os.path.split(path)
+        if _is_whiteout(member.name, basename):
+            whiteouts.append((dirname, basename))
+        else:
+            entries[path] = member.isdir()
+    if not whiteouts:
+        return
+    hidden = {
+        os.path.join(dirname, basename[len(".wh.") :])
+        for dirname, basename in whiteouts
+        if basename != ".wh..wh..opq"
+    }
+    opaque = {dirname for dirname, basename in whiteouts if basename == ".wh..wh..opq"}
+
+    def lower_link(path: str) -> Optional[Tuple[str, str]]:
+        """(path, canonical path) of a lower layer's symlink at the layer's
+        ``path``, or None."""
+        parent, base = os.path.split(path)
+        try:
+            parent_dir, parent_rel = _resolve_in_root(dest_dir, parent)
+        except OSError:
+            return None
+        link = os.path.join(parent_dir, base)
+        if not os.path.islink(link):
+            return None
+        return link, os.path.normpath(os.path.join(parent_rel, base))
+
+    replaced: Dict[str, bool] = {}
+
+    def replaces_a_link(path: str) -> bool:
+        """Whether the layer's entry at ``path`` takes the place of a lower
+        layer's symlink there, as _apply_entries has it."""
+        if path not in replaced:
+            link = lower_link(path) if path in entries else None
+            replaced[path] = link is not None and (
+                path in opaque or not (entries.get(path) and os.path.isdir(link[0]))
+            )
+        return replaced[path]
+
+    def hidden_below(path: str) -> bool:
+        """Whether what the lower layers had at ``path`` is gone once the
+        layer applies, so whiteouts under it name the layer's own entries."""
+        parts = path.split("/") if path else []
+        for i in range(len(parts)):
+            ancestor = "/".join(parts[:i])
+            if (
+                ancestor in hidden
+                or ancestor in opaque
+                or (ancestor and replaces_a_link(ancestor))
+            ):
+                return True
+        return bool(path) and (path in hidden or replaces_a_link(path))
+
+    removals: List[Tuple[str, str]] = []
+    opaque_dirs: List[Tuple[str, str]] = []
+    for path in opaque:
+        parent = os.path.dirname(path)
+        if (
+            path
+            and path not in hidden
+            and parent not in opaque
+            and not hidden_below(parent)
+            and replaces_a_link(path)
+        ):
+            link = lower_link(path)
+            if link is not None:
+                removals.append(link)
+    for dirname, basename in whiteouts:
+        is_opaque = basename == ".wh..wh..opq"
+        if hidden_below(dirname) or (not is_opaque and dirname in opaque):
             continue
         try:
             parent_dir, parent_rel = _resolve_in_root(dest_dir, dirname)
         except OSError:
             continue
-        if basename == ".wh..wh..opq":
-            opaque.append((parent_dir, parent_rel))
+        if is_opaque:
+            opaque_dirs.append((parent_dir, parent_rel))
         else:
             target = basename[len(".wh.") :]
             removals.append(
@@ -680,7 +821,7 @@ def _apply_whiteouts(
                     os.path.normpath(os.path.join(parent_rel, target)),
                 )
             )
-    for parent_dir, parent_rel in opaque:
+    for parent_dir, parent_rel in opaque_dirs:
         try:
             items = os.listdir(parent_dir)
         except OSError:
@@ -692,6 +833,8 @@ def _apply_whiteouts(
             )
             for item in items
         )
+    if not removals:
+        return
 
     for path, _ in removals:
         if os.path.lexists(path):
@@ -824,7 +967,7 @@ def _apply_entries(
         # component is never dereferenced: a symlink there is replaced or
         # kept as such, not written through.
         dirname, basename = os.path.split(os.path.normpath(name))
-        if _is_whiteout(member.name, basename):
+        if basename.startswith(".wh."):
             continue
         try:
             parent_dir, parent_rel = _resolve_in_root(dest_dir, dirname)
