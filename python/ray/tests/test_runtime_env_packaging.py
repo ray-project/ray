@@ -51,6 +51,7 @@ from ray._private.runtime_env.packaging import (
     upload_package_to_gcs,
 )
 from ray._private.runtime_env.protocol import ProtocolsProvider
+from ray._private.runtime_env.py_modules import upload_py_modules_if_needed
 from ray._private.runtime_env.working_dir import upload_working_dir_if_needed
 from ray.experimental.internal_kv import (
     _initialize_internal_kv,
@@ -1174,8 +1175,25 @@ class TestRemoteURIIntegrity:
         value = [uri] if field == "py_modules" else uri
         runtime_env = RuntimeEnv(**{field: value})
         assert RuntimeEnv.deserialize(runtime_env.serialize())[field] == value
-        with pytest.raises(ValueError, match="not a valid URI"):
-            RuntimeEnv(**{field: [uri[:-1]] if field == "py_modules" else uri[:-1]})
+
+    @pytest.mark.parametrize(
+        "field,upload",
+        [
+            ("working_dir", upload_working_dir_if_needed),
+            ("py_modules", upload_py_modules_if_needed),
+        ],
+    )
+    def test_invalid_digest_on_submission(self, field, upload):
+        from ray.runtime_env import RuntimeEnv
+
+        uri = "https://example.com/archive.zip?signature=secret#sha256=abc"
+        env = {field: [uri] if field == "py_modules" else uri}
+        with pytest.raises(ValueError, match="SHA-256") as exc:
+            RuntimeEnv(**env)
+        assert "secret" not in str(exc.value)
+        with pytest.raises(ValueError, match="SHA-256") as exc:
+            upload(env, include_gitignore=False)
+        assert "secret" not in str(exc.value)
 
     def test_http_compressed_archive(self, tmp_path):
         import gzip

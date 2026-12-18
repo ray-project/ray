@@ -69,6 +69,10 @@ def _is_path(path_or_uri: str) -> bool:
         raise TypeError(f"Unsupported path type: {type(parsed_path).__name__}")
 
 
+class InvalidURIHashError(ValueError):
+    """The URI has a malformed or unsupported SHA-256 fragment."""
+
+
 def split_uri_sha256(pkg_uri: str) -> Tuple[str, Optional[str]]:
     """Separate an optional SHA-256 pin from a remote archive URI.
 
@@ -84,7 +88,7 @@ def split_uri_sha256(pkg_uri: str) -> Tuple[str, Optional[str]]:
         the URI doesn't include a SHA-256 fragment.
 
     Raises:
-        ValueError: If the digest is malformed or the package doesn't support
+        InvalidURIHashError: If the digest is malformed or the package doesn't support
             SHA-256 fragments.
     """
     uri = urlparse(pkg_uri)
@@ -93,11 +97,15 @@ def split_uri_sha256(pkg_uri: str) -> Tuple[str, Optional[str]]:
 
     expected = uri.fragment[len("sha256=") :]
     if re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
-        raise ValueError("URI SHA-256 must contain exactly 64 hexadecimal characters")
+        raise InvalidURIHashError(
+            "URI SHA-256 must contain exactly 64 hexadecimal characters"
+        )
     if uri.scheme not in _REMOTE_PROTOCOLS:
-        raise ValueError("URI SHA-256 is only supported for remote archive packages")
+        raise InvalidURIHashError(
+            "URI SHA-256 is only supported for remote archive packages"
+        )
     if uri.path.endswith(WHEEL_EXTENSION):
-        raise ValueError("URI SHA-256 is not supported for wheel packages")
+        raise InvalidURIHashError("URI SHA-256 is not supported for wheel packages")
 
     # Preserve signed query parameters and URL escaping byte for byte.
     return pkg_uri.split("#", 1)[0], expected.lower()
