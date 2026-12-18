@@ -681,6 +681,38 @@ def test_wanted_change_steps_an_active_op_from_its_window(
     assert (decision.rule, _delta(decision)) == expected
 
 
+@pytest.mark.parametrize(
+    "in_flight, expected",
+    [
+        # 4 full actors (2 tasks each): the backlog fills 4, grown by the 0.5
+        # step to 6, so the whole step of 2 fits.
+        pytest.param(8, (OpRule.UPSCALE_BOTTLENECK, 2), id="full-pool-steps-up"),
+        # 4 tasks fill 2 actors; grown by the step, 3, already below 4.
+        pytest.param(4, (OpRule.NONE, 0), id="idle-pool-does-not-step-up"),
+    ],
+)
+def test_wanted_change_caps_a_step_at_the_backlog(in_flight, expected):
+    """A step upscale grows an op only as far as its backlog (every actor
+    full) grown by the step."""
+    upstream, op = _op("upstream"), _op("op")
+    op.input_dependencies = [upstream]
+    op.metrics = SimpleNamespace(average_num_inputs_per_task=None)
+    op.actor_pool.num_tasks_in_flight = lambda: in_flight
+    op.actor_pool.max_tasks_in_flight_per_actor = lambda: 2
+    policy, _ = _policy([op])
+    ctx = _ctx(
+        [op],
+        bottleneck_snapshot=_bottleneck_snapshot(
+            {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+        ),
+    )
+    ctx.topology = cast(
+        Any, {op: SimpleNamespace(total_enqueued_input_blocks=lambda: 0)}
+    )
+    decision = policy.wanted_change(op=op, ctx=ctx)
+    assert (decision.rule, _delta(decision)) == expected
+
+
 def test_wanted_change_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
     busy, named = _op("busy"), _op("named")
     policy, _ = _policy([busy, named])

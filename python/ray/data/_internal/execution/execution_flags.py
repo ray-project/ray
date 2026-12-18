@@ -119,11 +119,6 @@ SIZER_CADENCE_S: float = env_float("RAY_DATA_SIZER_CADENCE_S", 2.0)
 # operators; the rest is headroom for the sizing policy to upscale into.
 SIZER_RESERVATION_RATIO: float = env_float("RAY_DATA_SIZER_RESERVATION_RATIO", 0.8)
 
-# Backlog-target utilization divisor: once every upstream op has completed,
-# an op upscales to at most its remaining backlog's actor count divided by
-# this. Matches the standard actor autoscaler's default upscaling threshold.
-SIZER_UTIL_THRESHOLD: float = env_float("RAY_DATA_SIZER_UTIL_THRESHOLD", 1.75)
-
 # Step sizes after warmup. An op's first upscale multiplies its size by
 # 1 + SIZER_UPSCALE_STEP and its first downscale by 1 - SIZER_DOWNSCALE_STEP.
 # Each op then adapts its own steps: a step in the same direction as the last

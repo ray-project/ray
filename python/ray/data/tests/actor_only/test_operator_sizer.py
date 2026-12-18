@@ -726,13 +726,25 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
     assert _tick(sizer)[write].delta >= 1
 
 
-def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
+@pytest.mark.parametrize(
+    "queued, payout",
+    [
+        # 20 blocks fill 10 actors (2 tasks each); grown by the 0.5 step that
+        # is 15, more than the share, so the whole share pays out.
+        pytest.param(20, 5, id="backlog-takes-the-whole-share"),
+        # 2 blocks fill 1 actor; grown by the step, 2. The rest of the hold
+        # goes back to the free map instead of starting idle actors.
+        pytest.param(2, 2, id="small-first-input-takes-what-it-can-use"),
+    ],
+)
+def test_op_awaiting_first_input_has_its_share_held_until_it_arrives(queued, payout):
     # An op held at zero actors until its first input arrives must still find
     # room when it does. Without a hold, upstream ops can take every node's space
     # first and the op (e.g. a Write sink) can then never grow past its first
     # actor. Its warmup share stays out of the tick's free capacity, with
     # memory held as well as CPU, so every phase sizes and places around it;
-    # once its input arrives it grows straight to that share.
+    # once its input arrives it grows into that share, as far as its backlog
+    # can use.
     read = _FakeOp(
         "read", _FakePool(min_size=1, max_size=10, cpu=1, memory=1, running=1)
     )
@@ -746,7 +758,7 @@ def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
         reserved_by_node={"node0": ExecutionResources(cpu=16, memory=20)},
         labels_by_node={"node0": {}},
     )
-    sizer, _ = _bootstrapped(read, write, view=view)
+    sizer, topo = _bootstrapped(read, write, view=view)
     # Write's share: (16 - 2 floors) x 0.8 / 2 = 5.6 -> 5; memory allows 8.
     target = 5
 
@@ -759,13 +771,12 @@ def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
     # becomes active and grows into the room held for it, in one step.
     read.metrics.num_task_outputs_generated = 1
     write.pending_first_input = False
+    topo[write]._enqueued = queued
     request = _tick(sizer)
     assert (request[write].delta, request[write].reason) == (
-        target,
+        payout,
         "room held until its first input",
     )
-    write._pool.pending = target
-    assert write not in _tick(sizer)
 
 
 def _memory_bound_gpu_pipeline():
@@ -858,7 +869,7 @@ def test_ops_awaiting_first_input_each_reserve_their_share():
     ops, view = _memory_bound_gpu_pipeline()
     for name in ("resize", "features", "write"):
         ops[name].pending_first_input = True
-    sizer, _ = _bootstrapped(*ops.values(), view=view)
+    sizer, topo = _bootstrapped(*ops.values(), view=view)
 
     _snapshot_of(sizer)
     held = sizer.statuses.ops_in(kind=OpStatusKind.HELD)
@@ -866,9 +877,11 @@ def test_ops_awaiting_first_input_each_reserve_their_share():
     assert _held(sizer, ops["features"]).reserved == 5
     resize_reserved = _held(sizer, ops["resize"]).reserved
 
-    # resize's first input arrives, so read has produced output.
+    # resize's first input arrives, so read has produced output; its backlog
+    # can use more than its share.
     ops["read"].metrics.num_task_outputs_generated = 1
     ops["resize"].pending_first_input = False
+    topo[ops["resize"]]._enqueued = 100
     request = _tick(sizer)
     # resize becomes active and upscales into the room held for it (it
     # already has 1 actor); the others stay held.
@@ -1411,16 +1424,18 @@ def test_warmup_equal_share_targets():
     result = _tick(sizer)
     # min_reserved_cpu = 3 (a, b, write at min 1 x 1 cpu); 3 autoscaled cpu
     # ops. ceiling = (100 - 3) * 0.8 / 3 = 25.87 -> target 25 -> delta 24.
-    for key in ("a", "b", "write"):
-        assert result[ops[key]].delta == 24, key
+    # Only the source grows to it: b and write have no backlog yet, so the
+    # backlog keeps them at min size until their input arrives.
+    assert result[ops["a"]].delta == 24
+    for key in ("b", "write"):
+        assert ops[key] not in result, key
     # Fixed GPU pool at size: no resize request.
     assert ops["infer"] not in result
 
 
-def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
-    """No more input can arrive: ceil(40 / 1.75) = 23 actors cover the
-    backlog, so the op grows by 3, not to its full share of
-    (100 - 1) x 0.8 = 79."""
+def test_warmup_upscale_is_capped_at_the_backlog():
+    """32 queued tasks fill 16 actors (2 tasks each); grown by the 0.5 step,
+    24. So the op grows by 4, not to its full share of (100 - 1) x 0.8 = 79."""
     upstream = _FakeOp(
         "ListFiles",
         _FakePool(min_size=1, max_size=200, cpu=1, running=1),
@@ -1433,44 +1448,43 @@ def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
         _FakePool(min_size=1, max_size=500, cpu=1, running=20),
         inputs=(upstream,),
     )
-    sizer, _ = _bootstrapped(upstream, op, enqueued=40, cpu=100.0, gpu=0.0)
+    sizer, _ = _bootstrapped(upstream, op, enqueued=32, cpu=100.0, gpu=0.0)
 
-    assert _tick(sizer)[op].delta == 3
+    assert _tick(sizer)[op].delta == 4
 
 
 @pytest.mark.parametrize(
-    "upstream_completed,max_size,expected",
+    "in_flight, enqueued, upscale_step, max_size, expected",
     [
-        pytest.param(False, 500, 500, id="more-input-can-come"),
-        # ceil(40 / 1.75) actors cover the backlog.
-        pytest.param(True, 500, 23, id="backlog-bounds-it"),
-        pytest.param(True, 10, 10, id="pool-max-is-lower"),
+        # 20 full actors (2 tasks each), nothing queued: the backlog fills 20,
+        # and the cap is the whole 0.5 step, 30.
+        pytest.param(40, 0, 0.5, 500, 30, id="full-pool-takes-its-step"),
+        pytest.param(40, 0, 1.0, 500, 40, id="full-pool-takes-a-doubled-step"),
+        # 4 tasks over 20 actors fill 2: the cap is 3, below the pool.
+        pytest.param(4, 0, 0.5, 500, 3, id="idle-pool-stops-growing"),
+        # 40 queued tasks fill 20 actors: the cap is 30.
+        pytest.param(0, 40, 0.5, 500, 30, id="queued-input-counts"),
+        pytest.param(0, 40, 0.5, 10, 10, id="pool-max-is-lower"),
     ],
 )
-def test_upscale_ceiling_is_the_lower_of_pool_max_and_remaining_work(
-    upstream_completed, max_size, expected
+def test_upscale_ceiling_is_the_backlog_grown_by_the_step(
+    in_flight, enqueued, upscale_step, max_size, expected
 ):
-    """One ceiling bounds every upscale, bottleneck or per-op."""
-    upstream = _FakeOp(
-        "ListFiles",
-        _FakePool(min_size=1, max_size=200, cpu=1, running=1),
-        completed=upstream_completed,
-        execution_finished=upstream_completed,
-    )
+    """One ceiling bounds every upscale: the actors that hold the op's
+    backlog with every actor full, grown by its upscale step, and at most
+    the pool's max size."""
+    upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
     op = _FakeOp(
         "Map",
-        _FakePool(min_size=1, max_size=max_size, cpu=1, running=20),
+        _FakePool(
+            min_size=1, max_size=max_size, cpu=1, running=20, in_flight=in_flight
+        ),
         inputs=(upstream,),
     )
-    topo = _topology(upstream, op, enqueued=40)
-    assert upscale_ceiling(op=op, op_state=topo[op]) == expected
-
-
-def test_upscale_ceiling_without_op_state_is_the_pool_max():
-    upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
-    upstream.completed = True
-    op = _FakeOp("Map", _FakePool(min_size=1, max_size=500, cpu=1), inputs=(upstream,))
-    assert upscale_ceiling(op=op, op_state=None) == 500
+    topo = _topology(upstream, op, enqueued=enqueued)
+    assert (
+        upscale_ceiling(op=op, op_state=topo[op], upscale_step=upscale_step) == expected
+    )
 
 
 def test_warmup_share_survives_float_division():
@@ -1777,13 +1791,13 @@ def test_source_op_not_released_at_startup():
 
 
 def test_backlog_actor_target_formula():
-    # ceil((in_flight + ceil(enqueued/avg)) / (max_concurrency * 1.75)).
+    # ceil((in_flight + ceil(enqueued/avg)) / max_tasks_in_flight_per_actor).
     op = _FakeOp(
         "A", _FakePool(min_size=1, max_size=500, cpu=1, running=10, in_flight=20)
     )
     op._fake_metrics.average_num_inputs_per_task = 2
-    topo = _topology(op, enqueued=40)  # 20 tasks; total 40
-    assert backlog_actor_target(op=op, op_state=topo[op]) == 23
+    topo = _topology(op, enqueued=40)  # 20 tasks; total 40, 2 per actor
+    assert backlog_actor_target(op=op, op_state=topo[op]) == 20
 
 
 def test_label_aware_caps_constrained_op_to_its_eligible_nodes():

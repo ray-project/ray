@@ -1,12 +1,19 @@
-"""How far an op may upscale: its pool's max size, or the actors its
-remaining work can use once every upstream op has completed."""
+"""How far an op may upscale: its pool's max size, or what its backlog can
+use.
+
+An op's backlog is its queued plus in-flight tasks. ``backlog_actor_target``
+counts the actors that hold all of it with every actor full (at its max tasks
+in flight). The op may upscale to that many actors grown by its upscale step
+(``upscale_ceiling``), in every phase and whether or not more input can come. A
+pool whose every actor is full may take its whole step; a pool with room left
+in its actors may take less, and stops growing once it could hold its backlog
+even with a step's headroom.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional
-
-from ray.data._internal.execution.execution_flags import SIZER_UTIL_THRESHOLD
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.streaming_executor_state import OpState
@@ -16,48 +23,41 @@ if TYPE_CHECKING:
 
 
 def upscale_ceiling(
-    *, op: "ExperimentalActorPoolMapOperator", op_state: Optional["OpState"]
+    *,
+    op: "ExperimentalActorPoolMapOperator",
+    op_state: "OpState",
+    upscale_step: float,
 ) -> int:
-    """Most actors ``op`` may upscale to: its pool's bounded max size, or
-    fewer once every upstream op has completed and its remaining work needs
-    fewer. Every upscale stays within it. Without an ``op_state`` only the
-    pool bounds it."""
-    ceiling = op.actor_pool.bounded_max_size()
-    remaining = (
-        None if op_state is None else remaining_work_cap(op=op, op_state=op_state)
-    )
-    return ceiling if remaining is None else min(ceiling, remaining)
+    """Most actors ``op`` may upscale to: the actors its backlog fills
+    (``backlog_actor_target``) grown by ``upscale_step``, at least its min
+    size and at most its pool's bounded max size. Every upscale stays within
+    it.
 
-
-def remaining_work_cap(
-    *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
-) -> Optional[int]:
-    """Most actors ``op`` can still use, or None while more input can come.
-
-    Once every upstream op has completed, the op's backlog (queued plus
-    in-flight inputs) is all the work it has left.
+    ``upscale_step`` is the fraction the op's next upscale step grows it by.
+    A pool of N actors, each at its max tasks in flight, has a backlog of N
+    actors, so its ceiling is its whole step, ``(1 + upscale_step) x N``. A
+    pool with room left in its actors has a smaller backlog and a smaller
+    ceiling.
     """
-    upstream = op.input_dependencies
-    if not upstream or not all(dep.has_completed() for dep in upstream):
-        return None
-    return max(op.actor_pool.min_size(), backlog_actor_target(op=op, op_state=op_state))
+    pool = op.actor_pool
+    target = backlog_actor_target(op=op, op_state=op_state)
+    backlog = max(pool.min_size(), math.ceil(target * (1.0 + upscale_step)))
+    return min(pool.bounded_max_size(), backlog)
 
 
 def backlog_actor_target(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
 ) -> int:
-    """Actors needed to work through what this op currently has.
+    """Actors that hold this op's backlog with every actor full.
 
     Counts in-flight tasks as well as the queue: a well-sized steady-state
     pool has a shallow queue but deep in-flight work, and demand that
-    collapsed the moment the queue drained would sawtooth. Divided by what
-    one actor can run concurrently at the target utilization.
+    collapsed the moment the queue drained would sawtooth. Divided by the
+    tasks one actor holds when full, its max tasks in flight.
     """
     pool = op.actor_pool
     avg = op.metrics.average_num_inputs_per_task or 1
     enqueued = op_state.total_enqueued_input_blocks()
     expected = math.ceil(enqueued / avg)
     total_tasks = pool.num_tasks_in_flight() + expected
-    return math.ceil(
-        total_tasks / (pool.max_actor_concurrency() * SIZER_UTIL_THRESHOLD)
-    )
+    return math.ceil(total_tasks / pool.max_tasks_in_flight_per_actor())
