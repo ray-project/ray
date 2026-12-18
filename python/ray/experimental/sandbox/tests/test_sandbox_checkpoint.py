@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import time
 
 import pytest
@@ -370,6 +371,49 @@ def test_restore_refuses_another_build_or_node(
     monkeypatch.setattr(backend_module, "get_current_node_id", lambda: "node-B")
     with pytest.raises(SandboxError, match="Checkpoints are node-local"):
         runtime.restore(path, timeout_seconds=120)
+
+
+@pytest.mark.parametrize("storage", ["same filesystem", "another filesystem"])
+def test_remote_checkpoint_restores_on_another_node(
+    checkpoint_backend, tmp_path, monkeypatch, storage
+):
+    """A checkpoint taken with remote=True restores on another node than the
+    one that took it, with its process memory and files. A VM's goes on
+    another filesystem than its bundle's, as network storage would be,
+    through a copy next to its bundle."""
+    root = str(tmp_path)
+    if storage == "another filesystem":
+        if (
+            not os.path.isdir("/dev/shm")
+            or os.stat("/dev/shm").st_dev == os.stat(root).st_dev
+        ):
+            pytest.skip("needs /dev/shm on another filesystem than the tests'")
+        root = tempfile.mkdtemp(dir="/dev/shm")
+    try:
+        runtime = SandboxRuntime(backend=checkpoint_backend)
+        sid = _create(runtime, checkpoint_backend)
+        runtime.write_file(sid, "/tmp/data.txt", "kept")
+        runtime.exec(sid, _COUNTER)
+        time.sleep(1)
+        before = _count(runtime, sid)
+        path = runtime.checkpoint(
+            sid,
+            checkpoint_path=os.path.join(root, "ckpt"),
+            leave_running=False,
+            remote=True,
+        )
+        assert path.remote and _manifest(path)["remote"] is True
+        backend_module = sys.modules[type(runtime.backend).restore_sandbox.__module__]
+        monkeypatch.setattr(backend_module, "get_current_node_id", lambda: "node-B")
+        restored = runtime.restore(path, timeout_seconds=120)
+        try:
+            assert runtime.read_file(restored, "/tmp/data.txt") == b"kept"
+            assert _count(runtime, restored) >= before
+        finally:
+            runtime.delete(restored)
+    finally:
+        if root != str(tmp_path):
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

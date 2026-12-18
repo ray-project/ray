@@ -157,6 +157,39 @@ class CheckpointPath(str):
         )
 
 
+def check_remote_checkpoint_path(
+    checkpoint_path: Optional[str], remote: bool, default_dir: str
+) -> None:
+    """Refuse a remote checkpoint's path that another node wouldn't find.
+
+    Args:
+        checkpoint_path: The path the caller asked for, or None for the
+            backend's default.
+        remote: Whether the checkpoint is to restore on any node.
+        default_dir: The backend's default, node-local, checkpoint directory.
+
+    Raises:
+        SandboxError: If ``remote`` and the path is the default or relative.
+    """
+    if not remote:
+        return
+    if not checkpoint_path:
+        # The default location is node-local, so a restore scheduled on
+        # another node wouldn't find it.
+        raise SandboxError(
+            "remote=True needs a checkpoint_path on storage that every node "
+            f"mounts at the same path; the default location '{default_dir}' is "
+            "node-local."
+        )
+    if not os.path.isabs(checkpoint_path):
+        # A relative or blank path resolves against this worker's cwd,
+        # which another node doesn't share.
+        raise SandboxError(
+            "remote=True needs an absolute checkpoint_path on storage that "
+            f"every node mounts at the same path, got {checkpoint_path!r}."
+        )
+
+
 def create_manifest(
     sandbox_id: str,
     config: SandboxConfig,

@@ -1502,6 +1502,283 @@ def test_a_failed_tar_or_snapshot_makes_no_checkpoint(tmp_path, monkeypatch, fai
     assert not gone
 
 
+def _install(root, kernel=b"kernel"):
+    """A fake node install: its hypervisor, kernel, guest image and initrd,
+    and virtiofsd."""
+    root.mkdir()
+    paths = {}
+    for name, data in (
+        ("vmm", b"vmm"),
+        ("kernel", kernel),
+        ("image", b"image"),
+        ("initrd", b"initrd"),
+        ("virtiofsd", b"virtiofsd"),
+    ):
+        (root / name).write_bytes(data)
+        paths[name] = str(root / name)
+    return VmAssets(
+        paths["vmm"],
+        paths["kernel"],
+        image=paths["image"],
+        initrd=paths["initrd"],
+        virtiofsd=paths["virtiofsd"],
+    )
+
+
+def test_content_fingerprint_follows_content_not_place(tmp_path):
+    """Two installs with the same files fingerprint alike wherever they are
+    and whenever they were written; a changed file doesn't. A VM boots from
+    its guest image when there is one, so the initrd counts only without."""
+    from ray.experimental.sandbox.backend.vm import portability
+
+    cache = str(tmp_path / "cache")
+    first = _install(tmp_path / "a")
+    time.sleep(0.01)
+    digests = portability.content_fingerprint(first, cache)
+    assert set(digests) == {"vmm", "kernel", "image", "virtiofsd"}
+    assert digests == portability.content_fingerprint(_install(tmp_path / "b"), cache)
+    other = portability.content_fingerprint(
+        _install(tmp_path / "c", kernel=b"other kernel"), cache
+    )
+    assert other["kernel"] != digests["kernel"]
+    no_image = VmAssets(
+        first.vmm, first.kernel, initrd=first.initrd, virtiofsd=first.virtiofsd
+    )
+    assert "initrd" in portability.content_fingerprint(no_image, cache)
+
+
+def test_content_fingerprint_hashes_a_file_once_until_it_changes(tmp_path, monkeypatch):
+    """The node caches each file's digest, so later processes don't hash its
+    install again, until a file's size or modification time changes."""
+    from ray.experimental.sandbox.backend.vm import portability
+
+    hashed = []
+    sha256 = portability._sha256
+    monkeypatch.setattr(
+        portability, "_sha256", lambda path: (hashed.append(path), sha256(path))[1]
+    )
+    cache = str(tmp_path / "cache")
+    assets = _install(tmp_path / "install")
+    first = portability.content_fingerprint(assets, cache)
+    assert len(hashed) == 4
+    assert portability.content_fingerprint(assets, cache) == first
+    assert len(hashed) == 4
+    pathlib.Path(assets.kernel).write_bytes(b"a newer kernel")
+    assert portability.content_fingerprint(assets, cache)["kernel"] != first["kernel"]
+    assert hashed[4:] == [os.path.realpath(assets.kernel)]
+    # A rewrite drops the files that are gone.
+    old = _install(tmp_path / "old")
+    portability.content_fingerprint(old, cache)
+    shutil.rmtree(tmp_path / "old")
+    pathlib.Path(assets.kernel).write_bytes(b"the newest kernel")
+    portability.content_fingerprint(assets, cache)
+    with open(os.path.join(cache, portability.DIGEST_CACHE)) as f:
+        assert not [key for key in json.load(f) if "/old/" in key]
+
+
+def test_cpu_incompatibility_compares_instruction_set_extensions():
+    """A host lacking an instruction set extension the checkpoint's host had
+    can't run its guest, nor can another vendor's CPU. The kernel's own
+    flags and its mitigations' vary with the host's kernel, and don't count."""
+    from ray.experimental.sandbox.backend.vm.portability import cpu_incompatibility
+
+    saved = {
+        "vendor": "GenuineIntel",
+        "model": "x",
+        "flags": ["fpu", "sse4_2", "avx2", "pti", "md_clear"],
+    }
+    assert cpu_incompatibility(saved, saved) is None
+    assert (
+        cpu_incompatibility(saved, {**saved, "flags": ["fpu", "sse4_2", "avx2"]})
+        is None
+    )
+    assert "avx2" in cpu_incompatibility(saved, {**saved, "flags": ["fpu", "sse4_2"]})
+    assert "vendor" in cpu_incompatibility(saved, {**saved, "vendor": "AuthenticAMD"})
+
+
+def test_copy_sparse_keeps_content_and_holes(tmp_path):
+    from ray.experimental.sandbox.backend.vm.portability import copy_sparse
+
+    source = tmp_path / "memory"
+    with open(source, "wb") as f:
+        f.seek(8 << 20)
+        f.write(b"x" * 4096)
+        f.seek(32 << 20)
+        f.write(b"y")
+    target = tmp_path / "copy"
+    copy_sparse(str(source), str(target))
+    assert target.read_bytes() == source.read_bytes()
+    if os.stat(source).st_blocks * 512 < 1 << 20:
+        # The filesystem keeps holes; so does the copy.
+        assert os.stat(target).st_blocks * 512 < 1 << 20
+
+
+def test_a_remote_checkpoint_records_what_another_node_checks(tmp_path, monkeypatch):
+    """A checkpoint that any node may restore needs a path every node finds,
+    as on gVisor, and records the node's assets by content and its CPU. A
+    node-local one records neither."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, _FakeAPI())
+    monkeypatch.setattr(
+        vmb, "content_fingerprint", lambda assets, cache: {"kernel": "sha256:k"}
+    )
+    monkeypatch.setattr(vmb, "host_cpu", lambda: {"vendor": "V", "flags": ["fpu"]})
+    for path, match in ((None, "default location"), ("ckpt", "absolute")):
+        with pytest.raises(SandboxError, match=match):
+            backend.checkpoint_sandbox(sid, checkpoint_path=path, remote=True)
+
+    path = str(tmp_path / "remote")
+    result = backend.checkpoint_sandbox(sid, checkpoint_path=path, remote=True)
+    assert result["remote"] and result["checkpoint_path"].remote
+    with open(os.path.join(path, "manifest.json")) as f:
+        manifest = json.load(f)
+    assert manifest["remote"] is True
+    assert manifest["vm"]["asset_digests"] == {"kernel": "sha256:k"}
+    assert manifest["vm"]["host"]["vendor"] == "V"
+
+    path = str(tmp_path / "local")
+    assert not backend.checkpoint_sandbox(sid, checkpoint_path=path)["remote"]
+    with open(os.path.join(path, "manifest.json")) as f:
+        manifest = json.load(f)
+    assert manifest["remote"] is False
+    assert "asset_digests" not in manifest["vm"] and "host" not in manifest["vm"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_checkpoint_on_another_filesystem_is_written_next_to_the_bundle(
+    tmp_path, monkeypatch, fails
+):
+    """On another filesystem than the bundle's, such as network storage, the
+    VM's snapshot is written next to the bundle while it's paused, then
+    copied: the checkpoint is the same, and nothing is left behind, whether
+    the copy works or not."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    api = _FakeAPI()
+    backend, sid, _ = _checkpointable(tmp_path, monkeypatch, api)
+    monkeypatch.setattr(vmb, "_needs_local_staging", lambda *args: True)
+    written = []
+    snapshot = api.snapshot
+    api.snapshot = lambda directory, timeout=30.0: (
+        written.append(directory),
+        snapshot(directory, timeout),
+    )
+    if fails:
+
+        def disk_full(*args):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(vmb, "_copy_checkpoint", disk_full)
+    bundle = tmp_path / "bundle"
+    path = tmp_path / "ckpt"
+    if fails:
+        with pytest.raises(SandboxError, match="No space left"):
+            backend.checkpoint_sandbox(sid, checkpoint_path=str(path))
+        assert not path.exists()
+    else:
+        backend.checkpoint_sandbox(sid, checkpoint_path=str(path))
+        assert sorted(os.listdir(path / "state")) == [
+            "config.json",
+            "memory-ranges",
+            "state.json",
+        ]
+        assert sorted(os.listdir(path / "fs")) == ["files", "upper.tar"]
+    assert written and written[0].startswith(str(bundle) + os.sep)
+    assert not [name for name in os.listdir(bundle) if name.startswith("checkpoint-")]
+
+
+_CPU = {"vendor": "GenuineIntel", "model": "x", "flags": ["fpu", "avx2"]}
+
+
+def _vm_checkpoint(tmp_path, remote=False, **vm):
+    """A checkpoint's manifest and state directory, taken on node-A."""
+    from ray.experimental.sandbox.backend.checkpoint_utils import create_manifest
+
+    path = tmp_path / "ckpt"
+    (path / "state").mkdir(parents=True)
+    manifest = create_manifest(
+        sandbox_id="ray-sandbox-0000000000ab",
+        config=SandboxConfig(image="busybox:latest", backend="cloud-hypervisor"),
+        cwd="/",
+        leave_running=True,
+        remote=remote,
+        node_id="node-A",
+    )
+    manifest["vm"] = {"memory_file": "memory-ranges", "assets": {"here": 1}, **vm}
+    (path / "manifest.json").write_text(json.dumps(manifest))
+    return str(path)
+
+
+def _restoring_on_node_b(monkeypatch, cpu=_CPU, local_assets=None):
+    """A backend on node-B whose restores stop short of booting a VM."""
+    from ray.experimental.sandbox.backend.vm import backend as vmb
+
+    backend = CloudHypervisorSandboxBackend(image_manager=_RecordingImageManager())
+    monkeypatch.setattr(vmb, "get_current_node_id", lambda: "node-B")
+    monkeypatch.setattr(backend, "_check_host_requirements", lambda config: None)
+    monkeypatch.setattr(
+        backend.vmm, "fingerprint", lambda assets: local_assets or {"here": 1}
+    )
+    monkeypatch.setattr(
+        vmb, "content_fingerprint", lambda assets, cache: {"kernel": "sha256:k"}
+    )
+    monkeypatch.setattr(vmb, "host_cpu", lambda: cpu)
+    monkeypatch.setattr(backend, "_provision", lambda *a, **k: "ray-sandbox-restored")
+    monkeypatch.setattr(backend, "_check_dns_reachable", lambda *a: None)
+    return backend
+
+
+def test_a_remote_checkpoint_restores_on_another_node(tmp_path, monkeypatch):
+    path = _vm_checkpoint(
+        tmp_path, remote=True, asset_digests={"kernel": "sha256:k"}, host=_CPU
+    )
+    backend = _restoring_on_node_b(monkeypatch)
+    assert backend.restore_sandbox(path) == "ray-sandbox-restored"
+
+
+@pytest.mark.parametrize("case", ["assets", "cpu", "node-local", "node-local override"])
+def test_a_checkpoint_that_cant_restore_on_another_node_is_refused(
+    tmp_path, monkeypatch, case
+):
+    """Another node restores a remote checkpoint only with the same assets,
+    by content, and a CPU with the instruction set extensions it was taken
+    on. A node-local checkpoint restores only on its node, even if the
+    restore asks for remote=True, since it can't be checked anywhere else."""
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    remote = case in ("assets", "cpu")
+    path = _vm_checkpoint(
+        tmp_path,
+        remote=remote,
+        **(
+            {
+                "asset_digests": {
+                    "kernel": "sha256:other" if case == "assets" else "sha256:k"
+                },
+                "host": _CPU,
+            }
+            if remote
+            else {}
+        ),
+    )
+    backend = _restoring_on_node_b(
+        monkeypatch,
+        cpu={**_CPU, "flags": ["fpu"]} if case == "cpu" else _CPU,
+        local_assets={"elsewhere": 1} if case == "node-local override" else None,
+    )
+    match = {
+        "assets": "content differs",
+        "cpu": "lacks avx2",
+        "node-local": "Checkpoints are node-local",
+        "node-local override": "only if it was taken with remote=True",
+    }[case]
+    with pytest.raises(SandboxError, match=match):
+        backend.restore_sandbox(path, remote=True if "override" in case else None)
+
+
 def test_checkpoint_timeout_waits_for_the_save_to_finish(tmp_path, monkeypatch):
     """A snapshot call that times out leaves the save going: it gets as long
     again, and a save done by then makes the checkpoint, as on gVisor."""

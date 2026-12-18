@@ -51,6 +51,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     StagedCheckpoint,
     build_restored_config,
+    check_remote_checkpoint_path,
     copy_fs_tree,
     create_manifest,
     get_current_node_id,
@@ -1213,21 +1214,9 @@ class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 f"{', '.join(repr(c) for c in _CHECKPOINT_COMPRESSIONS)}."
             )
 
-        if remote and not checkpoint_path:
-            # The default location is node-local, so a restore scheduled on
-            # another node wouldn't find it.
-            raise SandboxError(
-                "remote=True needs a checkpoint_path on storage that every node "
-                "mounts at the same path; the default location "
-                f"'{os.path.join(_RAY_SANDBOX_DIR, 'checkpoints')}' is node-local."
-            )
-        if remote and not os.path.isabs(checkpoint_path):
-            # A relative or blank path resolves against this worker's cwd,
-            # which another node doesn't share.
-            raise SandboxError(
-                "remote=True needs an absolute checkpoint_path on storage that "
-                f"every node mounts at the same path, got {checkpoint_path!r}."
-            )
+        check_remote_checkpoint_path(
+            checkpoint_path, remote, os.path.join(_RAY_SANDBOX_DIR, "checkpoints")
+        )
         if not checkpoint_path:
             chk_uuid = uuid.uuid4().hex[:8]
             checkpoint_path = os.path.join(

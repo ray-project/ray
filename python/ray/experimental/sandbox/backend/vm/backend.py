@@ -106,6 +106,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     StagedCheckpoint,
     build_restored_config,
+    check_remote_checkpoint_path,
     create_manifest,
     get_current_node_id,
     load_checkpoint_manifest,
@@ -142,6 +143,12 @@ from ray.experimental.sandbox.backend.vm.assets import (
 )
 from ray.experimental.sandbox.backend.vm.kata_agent import (
     KataAgentClient,
+)
+from ray.experimental.sandbox.backend.vm.portability import (
+    content_fingerprint,
+    copy_sparse,
+    cpu_incompatibility,
+    host_cpu,
 )
 from ray.experimental.sandbox.backend.vm.rootfs import (
     RootfsLayout,
@@ -288,13 +295,6 @@ _OOM_MARKERS = ("Out of memory", "panic_on_oom")
 _CHECKPOINT_UPPER = "upper.tar"
 _CHECKPOINT_FILES = "files"
 _SERIAL_TAIL_BYTES = 64 * 1024
-# Why remote=True is refused: what a VM's checkpoint depends on, its assets'
-# content and the host's CPU, isn't recorded in a form another node can check.
-_REMOTE_UNSUPPORTED = (
-    "backend={backend!r} doesn't support remote checkpoints yet: a VM's "
-    "checkpoint restores only on the node that took it. Checkpoint and restore "
-    "with remote=False."
-)
 # How much of a VM's serial console the bundle keeps (see _SerialLog).
 _SERIAL_LOG_MAX_BYTES = 4 << 20
 
@@ -1844,8 +1844,11 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             timeout_seconds: How long writing the snapshot may take. A
                 save still going after as long again is left in place, and
                 the sandbox stops once it ends, as a gVisor sandbox does.
-            remote: Must be False: a checkpoint of a VM restores only on
-                the node that took it, for now.
+            remote: Whether every node mounts ``checkpoint_path`` at the same
+                path, so that any of them can restore the checkpoint. It then
+                records this node's assets by their content and its CPU,
+                which a restore on another node checks (see
+                ``backend.vm.portability``).
             **kwargs: Other options the runtime passes, which this backend
                 ignores.
 
@@ -1859,13 +1862,14 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 f"backend={self.name!r} can't write a checkpoint with "
                 "O_DIRECT; checkpoint with direct=False."
             )
-        if remote:
-            raise SandboxError(_REMOTE_UNSUPPORTED.format(backend=self.name))
         if compression not in self.vmm.compressions:
             raise ValueError(
                 f"Unsupported checkpoint compression {compression!r}; use one of "
                 f"{', '.join(repr(c) for c in self.vmm.compressions)}."
             )
+        check_remote_checkpoint_path(
+            checkpoint_path, remote, os.path.join(_RAY_SANDBOX_DIR, "checkpoints")
+        )
         if not checkpoint_path:
             checkpoint_path = os.path.join(
                 _RAY_SANDBOX_DIR,
@@ -1885,6 +1889,17 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         # Before the pause: on Linux before 5.16, a VM paused for a checkpoint
         # can't resume, so a refusal after it would stop the sandbox.
         stage.check_target()
+        # What another node checks before it restores the checkpoint, also
+        # before the pause: the first hash of a node's assets takes a moment.
+        portable = (
+            {
+                "asset_digests": content_fingerprint(meta["assets"], _VM_DIR),
+                "host": host_cpu(),
+            }
+            if remote
+            else {}
+        )
+        local_staging = _needs_local_staging(checkpoint_path, meta["root_dir"])
         # The freeze guard too, until the VM runs again: a command's kill that
         # froze the container waits to thaw it until then, rather than timing
         # out on a paused VM's agent, or reaching a replaced one's.
@@ -1906,35 +1921,63 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             resumed = False
             try:
                 with stage:
-                    rootfs: RootfsLayout = meta["rootfs"]
-                    # The upper layer is tarred while the hypervisor writes the
-                    # snapshot, as both only read what the paused VM left. A
-                    # failed snapshot still waits for the tar, which writes in
-                    # the stage, before the stage is removed or the VM runs.
-                    with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=1, thread_name_prefix="vm-checkpoint-upper"
-                    ) as pool:
-                        upper = pool.submit(_export_checkpoint_upper, rootfs, stage)
-                        self._snapshot_vm(
-                            sandbox_id, meta["root_dir"], api, stage, timeout_seconds
+                    # On another filesystem, such as network storage, the
+                    # checkpoint is written next to the bundle while the VM is
+                    # paused, and copied into the stage once it runs again.
+                    state_dir, fs_dir, local_dir = stage.state_dir, stage.fs_dir, None
+                    if local_staging:
+                        local_dir = os.path.join(
+                            meta["root_dir"], f"checkpoint-{uuid.uuid4().hex[:8]}"
                         )
-                        upper.result()
-                    shutil.copytree(
-                        rootfs.files_dir,
-                        os.path.join(stage.fs_dir, _CHECKPOINT_FILES),
-                    )
-                    # Everything the saved VM depends on is saved, so it runs
-                    # on while the checkpoint is finished. A kernel that
-                    # can't resume it restores it once the checkpoint is
-                    # done (_resume_after_checkpoint).
-                    if leave_running:
-                        resumed = _resumed(api)
-                    memory_file = self.vmm.finish_snapshot(stage.state_dir, compression)
+                        state_dir = os.path.join(local_dir, "state")
+                        fs_dir = os.path.join(local_dir, "fs")
+                        os.makedirs(state_dir, mode=0o700)
+                        os.makedirs(fs_dir, mode=0o700)
+                    try:
+                        rootfs: RootfsLayout = meta["rootfs"]
+                        # The upper layer is tarred while the hypervisor writes
+                        # the snapshot, as both only read what the paused VM
+                        # left. A failed snapshot still waits for the tar,
+                        # which writes in the stage, before the stage is
+                        # removed or the VM runs.
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=1, thread_name_prefix="vm-checkpoint-upper"
+                        ) as pool:
+                            upper = pool.submit(
+                                _export_checkpoint_upper, rootfs, fs_dir
+                            )
+                            self._snapshot_vm(
+                                sandbox_id,
+                                meta["root_dir"],
+                                api,
+                                stage,
+                                timeout_seconds,
+                                state_dir,
+                            )
+                            upper.result()
+                        shutil.copytree(
+                            rootfs.files_dir, os.path.join(fs_dir, _CHECKPOINT_FILES)
+                        )
+                        # Everything the saved VM depends on is saved, so it
+                        # runs on while the checkpoint is finished. A kernel
+                        # that can't resume it restores it once the checkpoint
+                        # is done (_resume_after_checkpoint).
+                        if leave_running:
+                            resumed = _resumed(api)
+                        memory_file = self.vmm.finish_snapshot(state_dir, compression)
+                        if local_dir is not None:
+                            _copy_checkpoint(local_dir, stage)
+                    finally:
+                        # A save still going keeps writing there, and the
+                        # bundle's removal takes it.
+                        if local_dir is not None and not stage.keep_staging:
+                            shutil.rmtree(local_dir, ignore_errors=True)
                     manifest = create_manifest(
                         sandbox_id=sandbox_id,
                         config=config,
                         cwd=meta["cwd"],
                         leave_running=leave_running,
+                        remote=remote,
                         node_id=node_id,
                         compression=compression,
                         # set_egress_allowlist may have changed it since.
@@ -1949,6 +1992,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                         # Its container was frozen.
                         "frozen": frozen,
                         "assets": self.vmm.fingerprint(meta["assets"]),
+                        **portable,
                     }
                     stage.write_manifest(manifest)
                     # Every file in it is the worker's own.
@@ -1985,6 +2029,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             "checkpoint_path": CheckpointPath(
                 checkpoint_path,
                 node_id=node_id,
+                remote=remote,
                 cpu=config.cpu,
                 memory=config.memory,
             ),
@@ -1992,6 +2037,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             "duration_seconds": duration,
             "leave_running": leave_running,
             "image": config.image,
+            "remote": remote,
             "node_id": node_id,
         }
 
@@ -2002,8 +2048,9 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         api: VmmControl,
         stage: StagedCheckpoint,
         timeout_seconds: float,
+        state_dir: Optional[str] = None,
     ) -> None:
-        """Write a paused VM's snapshot into ``stage``.
+        """Write a paused VM's snapshot into ``stage``, or ``state_dir``.
 
         A timeout ends only the request: the hypervisor goes on writing, and
         ``wait_idle`` returns once the save ends. So, as the gVisor backend
@@ -2020,6 +2067,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             api: Its VM's control channel.
             stage: The checkpoint being staged.
             timeout_seconds: How long the snapshot call may take.
+            state_dir: Where to write the snapshot, if not in ``stage``.
 
         Raises:
             SandboxTimeoutError: If the save is still going.
@@ -2028,7 +2076,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         paths = VmPaths(root_dir)
         written = self.vmm.snapshots_written(paths)
         try:
-            api.snapshot(stage.state_dir, timeout=timeout_seconds)
+            api.snapshot(state_dir or stage.state_dir, timeout=timeout_seconds)
             return
         except TimeoutError:
             pass
@@ -2063,7 +2111,8 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         raise SandboxTimeoutError(
             f"Checkpoint of sandbox '{sandbox_id}' didn't finish within "
             f"{2 * timeout_seconds:g} seconds. A save in progress can't be "
-            f"cancelled: it goes on writing to '{stage.staging_path}', which is "
+            f"cancelled: it goes on writing to "
+            f"'{os.path.dirname(state_dir or stage.state_dir)}', which is "
             "left in place, and stops the sandbox when it's done. Retry with a "
             "larger timeout_seconds."
         )
@@ -2249,16 +2298,17 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 mapped from the checkpoint.
             direct: Unsupported, as for a checkpoint.
             timeout_seconds: How long the restore may take.
-            remote: Must not be True: a checkpoint of a VM restores only on
-                the node that took it, for now.
+            remote: Whether the checkpoint may restore on another node than
+                the one that took it; the manifest's ``remote`` if None. A
+                checkpoint taken with ``remote=True`` then needs this node's
+                assets to have the same content, and its CPU the instruction
+                set extensions the checkpoint's host had.
             **kwargs: Other ``SandboxConfig`` overrides.
 
         Returns:
             The restored sandbox's ID.
         """
         pop_removed_readonly(kwargs)
-        if remote:
-            raise SandboxError(_REMOTE_UNSUPPORTED.format(backend=self.name))
         checkpoint_path = os.path.abspath(checkpoint_path)
         if not os.path.exists(checkpoint_path):
             raise SandboxError(f"Checkpoint path does not exist: '{checkpoint_path}'")
@@ -2285,8 +2335,14 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             )
         checkpoint_node_id = manifest.get("node_id")
         current_node_id = get_current_node_id()
+        # As GVisorSandboxBackend.restore_sandbox() reads it: a manifest
+        # written before "remote" existed is node-local.
+        is_remote = (
+            remote if remote is not None else bool(manifest.get("remote", False))
+        )
         if (
-            checkpoint_node_id
+            not is_remote
+            and checkpoint_node_id
             and current_node_id
             and checkpoint_node_id != current_node_id
         ):
@@ -2294,7 +2350,8 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
                 f"Checkpoint at '{checkpoint_path}' was taken on node "
                 f"'{checkpoint_node_id}', but restore is running on node "
                 f"'{current_node_id}'. Checkpoints are node-local: restore on the "
-                "node that took it (sandbox.restore() schedules there)."
+                "node that took it (sandbox.restore() schedules there), or "
+                "checkpoint with remote=True on storage every node mounts."
             )
         if direct:
             raise SandboxError(
@@ -2311,12 +2368,7 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
             )
         checkpoint = _RestoreFrom(checkpoint_path, manifest)
         assets = self._check_host_requirements(config)
-        if checkpoint.vm.get("assets") != self.vmm.fingerprint(assets):
-            raise SandboxError(
-                f"Checkpoint at '{checkpoint_path}' was taken with another "
-                f"{self.vmm.name}, guest kernel or guest image than this node "
-                "has now, and its saved state depends on them."
-            )
+        self._check_portable(checkpoint, assets, checkpoint_node_id != current_node_id)
         sandbox_id = self._provision(
             config,
             assets,
@@ -2325,6 +2377,60 @@ class VmSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
         )
         self._check_dns_reachable(config, sandbox_id)
         return sandbox_id
+
+    def _check_portable(
+        self, checkpoint: _RestoreFrom, assets: VmAssets, other_node: bool
+    ) -> None:
+        """Refuse to restore ``checkpoint`` on this node if what its saved VM
+        depends on differs here: the hypervisor, guest kernel, guest image
+        and virtiofsd, and for one taken on another node, the CPU.
+
+        A checkpoint taken with ``remote=True`` records the assets by their
+        content and its host's CPU (see ``backend.vm.portability``); a
+        node-local one, by path, size and modification time, which only its
+        own node matches.
+
+        Args:
+            checkpoint: The checkpoint.
+            assets: This node's assets.
+            other_node: Whether another node took the checkpoint.
+
+        Raises:
+            SandboxError: If the checkpoint can't restore here.
+        """
+        path = checkpoint.path
+        digests = checkpoint.vm.get("asset_digests")
+        if digests is not None:
+            if digests != content_fingerprint(assets, _VM_DIR):
+                raise SandboxError(
+                    f"Checkpoint at '{path}' was taken with a {self.vmm.name}, "
+                    "guest kernel, guest image or virtiofsd whose content "
+                    "differs from this node's, and its saved state depends on "
+                    "them. Install the same Kata Containers release on every "
+                    "node that restores it."
+                )
+        elif checkpoint.vm.get("assets") != self.vmm.fingerprint(assets):
+            raise SandboxError(
+                f"Checkpoint at '{path}' was taken with another "
+                f"{self.vmm.name}, guest kernel or guest image than this node "
+                "has now, and its saved state depends on them."
+                + (
+                    " A checkpoint restores on another node only if it was "
+                    "taken with remote=True."
+                    if other_node
+                    else ""
+                )
+            )
+        saved_host = checkpoint.vm.get("host")
+        if saved_host and other_node:
+            reason = cpu_incompatibility(saved_host, host_cpu())
+            if reason is not None:
+                raise SandboxError(
+                    f"Checkpoint at '{path}' can't restore on this node: "
+                    f"{reason}, and the saved guest may use what its CPU "
+                    f"had ({saved_host.get('model') or 'unknown model'}). "
+                    "Restore it on nodes with the same CPU model."
+                )
 
     def _restore_new_vm(self, checkpoint: _RestoreFrom, new: _NewSandbox) -> None:
         """Restore a restored sandbox's VM from ``checkpoint``, in its new
@@ -2476,11 +2582,36 @@ def _vm_failure(root_dir: str, what: str) -> str:
     return f"{what}. VM log:\n{logs}" if logs else what
 
 
-def _export_checkpoint_upper(rootfs: RootfsLayout, stage: StagedCheckpoint) -> None:
-    """Tar a paused sandbox's upper layer into its checkpoint's stage, with
-    no timeout, as a gVisor checkpoint copies its bundle's filesystems."""
-    with open(os.path.join(stage.fs_dir, _CHECKPOINT_UPPER), "wb") as out:
+def _export_checkpoint_upper(rootfs: RootfsLayout, fs_dir: str) -> None:
+    """Tar a paused sandbox's upper layer into its checkpoint's ``fs_dir``,
+    with no timeout, as a gVisor checkpoint copies its bundle's filesystems."""
+    with open(os.path.join(fs_dir, _CHECKPOINT_UPPER), "wb") as out:
         rootfs.export_upper(out, None, sparse=True)
+
+
+def _needs_local_staging(checkpoint_path: str, root_dir: str) -> bool:
+    """Whether a checkpoint goes on another filesystem than the sandbox's
+    bundle, such as network storage, and is better written next to the
+    bundle while the VM is paused, then copied."""
+    parent = os.path.dirname(checkpoint_path)
+    while not os.path.exists(parent) and os.path.dirname(parent) != parent:
+        parent = os.path.dirname(parent)
+    try:
+        return os.stat(parent).st_dev != os.stat(root_dir).st_dev
+    except OSError:
+        return False
+
+
+def _copy_checkpoint(local_dir: str, stage: StagedCheckpoint) -> None:
+    """Copy a checkpoint written next to the bundle into its stage, keeping
+    the memory file's holes where the stage's filesystem can."""
+    for part, target in (("state", stage.state_dir), ("fs", stage.fs_dir)):
+        for entry in os.scandir(os.path.join(local_dir, part)):
+            destination = os.path.join(target, entry.name)
+            if entry.is_dir(follow_symlinks=False):
+                shutil.copytree(entry.path, destination, symlinks=True)
+            else:
+                copy_sparse(entry.path, destination)
 
 
 def _remove_bundle(root_dir: str) -> bool:

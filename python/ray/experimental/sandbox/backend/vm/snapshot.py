@@ -41,8 +41,10 @@ def asset_fingerprint(assets: VmAssets) -> Dict[str, Any]:
     """Identify the node's Cloud Hypervisor, guest kernel, guest image and
     virtiofsd, whose state of the share the snapshot holds too.
 
-    A checkpoint is node-local, so a file's size and modification time tell
-    whether the node's install changed since it was taken.
+    A node-local checkpoint restores only on its node, so a file's size and
+    modification time tell whether the node's install changed since it was
+    taken. A remote one, which other nodes restore, identifies the files by
+    their content instead (``portability.content_fingerprint``).
 
     Args:
         assets: The node's assets.
