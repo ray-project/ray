@@ -4,6 +4,7 @@ import gzip
 import io
 import json
 import logging
+from contextlib import nullcontext
 
 import pandas as pd
 import pyarrow as pa
@@ -11,6 +12,7 @@ import pyarrow.compute as pc
 import pyarrow.json as pajson
 import pytest
 from fsspec.implementations.local import LocalFileSystem
+from fsspec.implementations.memory import MemoryFileSystem
 from pyarrow.fs import FSSpecHandler, PyFileSystem
 
 from ray.data._internal.datasource.json_datasource import iter_json_lines_frames
@@ -44,7 +46,7 @@ def _write_jsonl(path, rows) -> str:
     return str(path)
 
 
-def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None) -> list:
+def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None, limit=None) -> list:
     """List, plan and read ``paths`` in-process, as one read task."""
     sample = FileManifest.construct_manifest(
         paths=paths,
@@ -62,12 +64,18 @@ def _read_blocks(datasource: JsonDatasourceV2, paths, columns=None) -> list:
     scanner = datasource.create_scanner(schema=schema)
     if columns is not None:
         scanner = scanner.prune_columns(columns)
+    if limit is not None:
+        scanner = scanner.push_limit(limit)
     return list(scanner.create_reader().read(manifest))
 
 
-def _read_all(datasource: JsonDatasourceV2, paths, columns=None) -> pa.Table:
-    blocks = _read_blocks(datasource, paths, columns)
-    if blocks and isinstance(blocks[0], pd.DataFrame):
+def _read_all(
+    datasource: JsonDatasourceV2, paths, columns=None, limit=None
+) -> pa.Table:
+    blocks = _read_blocks(datasource, paths, columns, limit=limit)
+    if not blocks:
+        return pa.table({})
+    if isinstance(blocks[0], pd.DataFrame):
         return pa.Table.from_pandas(pd.concat(blocks, ignore_index=True))
     return pa.concat_tables(blocks, promote_options="permissive")
 
@@ -350,11 +358,40 @@ def test_opens_a_streamed_file_with_the_streaming_read_buffer_size(
     assert set(buffer_sizes) == {DataContext.get_current().streaming_read_buffer_size}
 
 
-def test_lines_true_reports_the_file_of_a_bad_line(tmp_path):
-    path = tmp_path / "a.jsonl"
-    path.write_text('{"a": 1}\n{"a":\n')
-    with pytest.raises(ValueError, match=f"line-delimited JSON from file: {path}"):
-        _read_all(JsonDatasourceV2([str(path)], lines=True), [str(path)])
+@pytest.mark.parametrize(
+    "limit,num_rows,expectation",
+    [
+        pytest.param(
+            None,
+            1,
+            pytest.raises(
+                ValueError, match=r"line-delimited JSON from file: /a\.jsonl"
+            ),
+            id="malformed-without-limit",
+        ),
+        pytest.param(0, 0, nullcontext(), id="zero"),
+        pytest.param(-1, 0, nullcontext(), id="negative"),
+        pytest.param(1, 1, nullcontext(), id="one-frame"),
+        pytest.param(2, 2, nullcontext(), id="two-frames"),
+    ],
+)
+def test_lines_true_respects_limit_and_reports_bad_lines(
+    restore_data_context, limit, num_rows, expectation
+):
+    restore_data_context.target_max_block_size = 1
+    path = "/a.jsonl"
+    filesystem = MemoryFileSystem()
+    expected = [{"id": i} for i in range(num_rows)]
+    data = pd.DataFrame(expected).to_json(orient="records", lines=True).encode()
+    data += b'{"id":\n'
+    filesystem.pipe_file(path, data)
+
+    try:
+        datasource = JsonDatasourceV2([path], lines=True, filesystem=filesystem)
+        with expectation:
+            assert _read_all(datasource, [path], limit=limit).to_pylist() == expected
+    finally:
+        filesystem.rm(path)
 
 
 @pytest.mark.parametrize(
