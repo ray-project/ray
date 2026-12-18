@@ -2,6 +2,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fcntl
+import gzip
 import hashlib
 import io
 import json
@@ -22,7 +23,19 @@ import urllib.request
 import uuid
 from collections import deque
 from functools import lru_cache
-from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    BinaryIO,
+    Deque,
+    Dict,
+    Generator,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from ray.experimental.sandbox._internal import docker_config, layer_cache
 from ray.experimental.sandbox.exceptions import SandboxCreationError
@@ -520,6 +533,322 @@ def _drop_created(created: Optional[Set[str]], rel: str, keep_self: bool) -> Non
         created.discard(rel)
 
 
+_INVALID_WHITEOUTS = frozenset({".wh.", ".wh..", ".wh..."})
+
+
+def _is_whiteout(name: str, basename: str) -> bool:
+    """Whether a layer member is a whiteout.
+
+    Args:
+        name: The member's name in the layer.
+        basename: Its last path component.
+
+    Returns:
+        True for a whiteout, opaque or not.
+
+    Raises:
+        ValueError: The whiteout names no entry of its directory: the empty
+            name, ``.`` or ``..``.
+    """
+    if not basename.startswith(".wh."):
+        return False
+    if basename in _INVALID_WHITEOUTS:
+        raise ValueError(f"invalid whiteout '{name}'")
+    return True
+
+
+def _reopen_compressed(stream: BinaryIO, fileobj: BinaryIO) -> BinaryIO:
+    """A new reader, of ``stream``'s kind, of the compressed ``fileobj``.
+
+    Rewinding ``stream`` instead would seek ``fileobj`` to its byte 0, not
+    to where the layer starts, once tarfile has read past its first buffer.
+    """
+    if isinstance(stream, gzip.GzipFile):
+        return gzip.GzipFile(fileobj=fileobj, mode="rb")
+    return type(stream)(fileobj)
+
+
+@contextlib.contextmanager
+def _rereadable_layer(
+    fileobj: BinaryIO, spool_dir: Optional[str]
+) -> Generator[BinaryIO, None, None]:
+    """``fileobj``, a layer tarball, as a file to open with tarfile twice.
+
+    A compressed layer is decompressed once into an anonymous file in
+    ``spool_dir``, so the second read doesn't decompress it again. The copy
+    reads to the end of the compressed stream, so a layer cut short fails
+    here, before any of it is applied. Without room for the spool (see
+    ``_spool_layer``), the layer is read in place twice, as is an
+    uncompressed layer or any layer without ``spool_dir``. tarfile detects
+    the compression, after checking for an uncompressed tar header.
+    """
+    start = fileobj.tell()
+    with tarfile.open(fileobj=fileobj, mode="r:*") as tar:
+        stream = tar.fileobj if tar.fileobj is not fileobj else None
+    fileobj.seek(start)
+    if spool_dir is None or stream is None:
+        yield fileobj
+        return
+    spool = _spool_layer(stream, fileobj, spool_dir)
+    fileobj.seek(start)
+    if spool is None:
+        yield fileobj
+        return
+    with spool:
+        spool.seek(0)
+        yield spool
+
+
+def _spool_layer(
+    stream: BinaryIO, fileobj: BinaryIO, spool_dir: str
+) -> Optional[BinaryIO]:
+    """The layer in ``fileobj``, compressed as ``stream`` is, decompressed
+    into an anonymous file in ``spool_dir``, if its filesystem has room for
+    the layer twice over, spooled and then extracted, above the image
+    cache's free-space floor.
+
+    Args:
+        stream: The decompressing reader tarfile opened the layer with.
+        fileobj: The compressed layer, at its start.
+        spool_dir: The directory for the anonymous file.
+
+    Returns:
+        The file, or None if there wasn't room for the whole layer.
+    """
+    free = _free_bytes(spool_dir)
+    room = None if free is None else (free - image_cache_min_free_bytes(spool_dir)) // 2
+    if room is not None:
+        start = fileobj.tell()
+        compressed_size = fileobj.seek(0, os.SEEK_END) - start
+        fileobj.seek(start)
+        if compressed_size > room:
+            return None
+    spool = tempfile.TemporaryFile(dir=spool_dir)
+    whole = False
+    try:
+        with _reopen_compressed(stream, fileobj) as decompressed:
+            while True:
+                chunk = decompressed.read(1 << 20)
+                if not chunk:
+                    spool.flush()
+                    whole = True
+                    return spool
+                if room is not None and spool.tell() + len(chunk) > room:
+                    return None
+                if spool.write(chunk) != len(chunk):
+                    return None
+    except OSError as err:
+        if err.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        return None
+    finally:
+        if not whole:
+            spool.close()
+
+
+def _remove_entry(path: str) -> None:
+    """Remove ``path`` and all under it, best-effort, not through a symlink."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    elif os.path.lexists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _forget_removed(
+    dest_dir: str,
+    removed: Set[str],
+    records: List[Optional[Dict[str, Any]]],
+    created: Optional[Set[str]],
+    mtimes: Dict[str, int],
+) -> None:
+    """Forget what was recorded for the ``removed`` canonical paths and
+    everything under them, for the paths a best-effort removal removed."""
+
+    def gone(rel: str) -> bool:
+        ancestor = rel
+        while ancestor not in ("", "."):
+            if ancestor in removed:
+                try:
+                    os.lstat(os.path.join(dest_dir, rel))
+                except (FileNotFoundError, NotADirectoryError):
+                    return True
+                except OSError:
+                    return False
+                return False
+            ancestor = os.path.dirname(ancestor)
+        return False
+
+    for record in records:
+        if record:
+            for key in [k for k in record if gone(k)]:
+                del record[key]
+    if created:
+        created.difference_update([k for k in created if gone(k)])
+    for key in [k for k in mtimes if gone(os.path.relpath(k, dest_dir))]:
+        del mtimes[key]
+
+
+def _apply_whiteouts(
+    tar: tarfile.TarFile,
+    dest_dir: str,
+    ownership: Optional[Dict[str, Tuple[int, int]]],
+    dir_attrs: Dict[str, Tuple[int, int]],
+    created: Optional[Set[str]],
+    modes: Optional[Dict[str, int]],
+    mtimes: Dict[str, int],
+) -> None:
+    """Apply a layer's whiteouts to the tree its lower layers left.
+
+    Each whiteout's parent is resolved, and each opaque directory listed,
+    before anything is removed, so no whiteout changes what another one
+    hides. The target itself isn't dereferenced: a whiteout of a symlink
+    removes the symlink. A whiteout under a path the layer whites out, makes
+    opaque, or puts its own entry at in place of a lower layer's symlink
+    hides nothing: it names the layer's own entries, not what a symlink
+    there led to. A directory the layer ships and makes opaque, as overlayfs
+    writes one that replaces a symlink, replaces a lower layer's symlink at
+    its path. Other directory entries over a symlink to a directory keep the
+    symlink, as ``_apply_entries`` does (UsrMerge's ``bin -> usr/bin``), so
+    whiteouts under them, or an opaque marker without its directory, apply
+    through it. Removal is best-effort: a directory that can't be listed is
+    skipped, and what can't be removed stays recorded.
+
+    Args:
+        tar: The layer, opened for reading.
+        dest_dir: The tree the lower layers left.
+        ownership: Recorded owners, or None (see ``extract_tar_layer``).
+        dir_attrs: Recorded directory attributes.
+        created: Recorded created directories, or None.
+        modes: Recorded modes, or None.
+        mtimes: Directory mtimes to restore once the layer is applied.
+
+    Raises:
+        ValueError: A whiteout names no entry of its directory.
+    """
+    # {path: whether it's a directory} of the layer's other entries.
+    entries: Dict[str, bool] = {}
+    whiteouts: List[Tuple[str, str]] = []
+    for member in tar:
+        name = member.name.lstrip("/")
+        if ".." in name.split("/"):
+            continue
+        path = os.path.normpath(name)
+        dirname, basename = os.path.split(path)
+        if _is_whiteout(member.name, basename):
+            whiteouts.append((dirname, basename))
+        else:
+            entries[path] = member.isdir()
+    if not whiteouts:
+        return
+    hidden = {
+        os.path.join(dirname, basename[len(".wh.") :])
+        for dirname, basename in whiteouts
+        if basename != ".wh..wh..opq"
+    }
+    opaque = {dirname for dirname, basename in whiteouts if basename == ".wh..wh..opq"}
+
+    def lower_link(path: str) -> Optional[Tuple[str, str]]:
+        """(path, canonical path) of a lower layer's symlink at the layer's
+        ``path``, or None."""
+        parent, base = os.path.split(path)
+        try:
+            parent_dir, parent_rel = _resolve_in_root(dest_dir, parent)
+        except OSError:
+            return None
+        link = os.path.join(parent_dir, base)
+        if not os.path.islink(link):
+            return None
+        return link, os.path.normpath(os.path.join(parent_rel, base))
+
+    replaced: Dict[str, bool] = {}
+
+    def replaces_a_link(path: str) -> bool:
+        """Whether the layer's entry at ``path`` takes the place of a lower
+        layer's symlink there, as _apply_entries has it."""
+        if path not in replaced:
+            link = lower_link(path) if path in entries else None
+            replaced[path] = link is not None and (
+                path in opaque or not (entries.get(path) and os.path.isdir(link[0]))
+            )
+        return replaced[path]
+
+    def hidden_below(path: str) -> bool:
+        """Whether what the lower layers had at ``path`` is gone once the
+        layer applies, so whiteouts under it name the layer's own entries."""
+        parts = path.split("/") if path else []
+        for i in range(len(parts)):
+            ancestor = "/".join(parts[:i])
+            if (
+                ancestor in hidden
+                or ancestor in opaque
+                or (ancestor and replaces_a_link(ancestor))
+            ):
+                return True
+        return bool(path) and (path in hidden or replaces_a_link(path))
+
+    removals: List[Tuple[str, str]] = []
+    opaque_dirs: List[Tuple[str, str]] = []
+    for path in opaque:
+        parent = os.path.dirname(path)
+        if (
+            path
+            and path not in hidden
+            and parent not in opaque
+            and not hidden_below(parent)
+            and replaces_a_link(path)
+        ):
+            link = lower_link(path)
+            if link is not None:
+                removals.append(link)
+    for dirname, basename in whiteouts:
+        is_opaque = basename == ".wh..wh..opq"
+        if hidden_below(dirname) or (not is_opaque and dirname in opaque):
+            continue
+        try:
+            parent_dir, parent_rel = _resolve_in_root(dest_dir, dirname)
+        except OSError:
+            continue
+        if is_opaque:
+            opaque_dirs.append((parent_dir, parent_rel))
+        else:
+            target = basename[len(".wh.") :]
+            removals.append(
+                (
+                    os.path.join(parent_dir, target),
+                    os.path.normpath(os.path.join(parent_rel, target)),
+                )
+            )
+    for parent_dir, parent_rel in opaque_dirs:
+        try:
+            items = os.listdir(parent_dir)
+        except OSError:
+            continue
+        removals.extend(
+            (
+                os.path.join(parent_dir, item),
+                os.path.normpath(os.path.join(parent_rel, item)),
+            )
+            for item in items
+        )
+    if not removals:
+        return
+
+    for path, _ in removals:
+        if os.path.lexists(path):
+            _snapshot_mtime(mtimes, os.path.dirname(path))
+            _remove_entry(path)
+    _forget_removed(
+        dest_dir,
+        {rel for _, rel in removals},
+        [ownership, modes, dir_attrs],
+        created,
+        mtimes,
+    )
+
+
 def extract_tar_layer(
     tar_input: Union[bytes, io.IOBase, BinaryIO],
     dest_dir: str,
@@ -527,6 +856,7 @@ def extract_tar_layer(
     dir_attrs: Optional[Dict[str, Tuple[int, int]]] = None,
     created: Optional[Set[str]] = None,
     modes: Optional[Dict[str, int]] = None,
+    spool_dir: Optional[str] = None,
 ) -> None:
     """Extract a tar archive layer onto dest_dir with OCI whiteout handling.
 
@@ -560,6 +890,14 @@ def extract_tar_layer(
     file always stays readable by its owner, whatever its archived mode
     (``0000`` for ``/etc/shadow``, ``4111`` for ``sudo``) or the worker's
     umask, so the build can read it.
+
+    As the OCI image layer spec has it, the layer's whiteouts hide only what
+    the lower layers left, and apply before its other entries, whatever
+    their order in the archive (see ``_apply_whiteouts``). Over lower layers
+    the layer is read twice to do so; a compressed one is decompressed once
+    into an anonymous file in ``spool_dir``, or twice without it. Onto an
+    empty ``dest_dir``, a base layer or a flat archive, nothing lies below,
+    so the layer is read once and its whiteouts are skipped.
     """
     if isinstance(tar_input, bytes):
         tar_fileobj = io.BytesIO(tar_input)
@@ -572,218 +910,203 @@ def extract_tar_layer(
     # The mtime of every existing directory this layer changes, from before
     # the change: adding or removing an entry sets a directory's mtime to now.
     parent_mtimes: Dict[str, int] = {}
+    try:
+        with os.scandir(dest_dir) as entries:
+            over_lower_layers = next(entries, None) is not None
+    except OSError:
+        over_lower_layers = True
     # Iterating reads the layer once; getmembers() first would decompress it
     # twice, since extractfile() then rewinds a compressed stream. Not stream
     # mode (r|*): it doesn't check where a gzip stream ends, so a layer cut
     # short on a member boundary would extract without an error.
-    with tarfile.open(fileobj=tar_fileobj, mode="r:*") as tar:
-        for member in tar:
-            name = member.name.lstrip("/")
-
-            # Prevent path traversal
-            if ".." in name.split("/"):
-                continue
-
-            # The parent is resolved inside dest_dir, so every operation below
-            # stays in the tree and ``rel`` is the canonical path. The last
-            # component is never dereferenced: a symlink there is replaced or
-            # kept as such, not written through.
-            dirname, basename = os.path.split(os.path.normpath(name))
-            try:
-                parent_dir, parent_rel = _resolve_in_root(dest_dir, dirname)
-            except OSError:
-                continue
-            target_path = os.path.join(parent_dir, basename)
-            rel = os.path.normpath(os.path.join(parent_rel, basename))
-            if os.path.isdir(parent_dir):
-                _snapshot_mtime(parent_mtimes, parent_dir)
-
-            # Handle OCI opaque whiteout (.wh..wh..opq)
-            if basename == ".wh..wh..opq":
-                if ownership is not None:
-                    _drop_ownership_children(ownership, parent_rel)
-                if modes is not None:
-                    _drop_ownership_children(modes, parent_rel)
-                opaque_attrs = dir_attrs.get(parent_rel)
-                _drop_ownership_children(dir_attrs, parent_rel)
-                if opaque_attrs is not None:
-                    dir_attrs[parent_rel] = opaque_attrs
-                _drop_created(created, parent_rel, keep_self=True)
-                _drop_mtimes(parent_mtimes, parent_dir, keep_self=True)
-                if os.path.isdir(parent_dir):
-                    for item in os.listdir(parent_dir):
-                        item_path = os.path.join(parent_dir, item)
-                        if os.path.isdir(item_path) and not os.path.islink(item_path):
-                            shutil.rmtree(item_path, ignore_errors=True)
-                        else:
-                            try:
-                                os.remove(item_path)
-                            except OSError:
-                                pass
-                continue
-
-            # Handle OCI deletion whiteout (.wh.<filename>)
-            if basename.startswith(".wh."):
-                del_name = basename[4:]
-                if not del_name:
-                    continue
-                del_path = os.path.join(parent_dir, del_name)
-                del_rel = os.path.normpath(os.path.join(parent_rel, del_name))
-                if ownership is not None:
-                    _drop_ownership_subtree(ownership, del_rel)
-                if modes is not None:
-                    _drop_ownership_subtree(modes, del_rel)
-                _drop_ownership_subtree(dir_attrs, del_rel)
-                _drop_created(created, del_rel, keep_self=False)
-                _drop_mtimes(parent_mtimes, del_path, keep_self=False)
-                if os.path.isdir(del_path) and not os.path.islink(del_path):
-                    shutil.rmtree(del_path, ignore_errors=True)
-                elif os.path.exists(del_path) or os.path.islink(del_path):
-                    try:
-                        os.remove(del_path)
-                    except OSError:
-                        pass
-                continue
-
-            # Remove conflicting existing file/dir if member type differs
-            if os.path.exists(target_path) or os.path.islink(target_path):
-                if not (os.path.isdir(target_path) and member.isdir()):
-                    _drop_ownership_subtree(dir_attrs, rel)
-                    if modes is not None:
-                        _drop_ownership_subtree(modes, rel)
-                    try:
-                        if os.path.isdir(target_path) and not os.path.islink(
-                            target_path
-                        ):
-                            shutil.rmtree(target_path, ignore_errors=True)
-                        else:
-                            os.remove(target_path)
-                    except OSError:
-                        pass
-                    _drop_created(created, rel, keep_self=False)
-                    _drop_mtimes(parent_mtimes, target_path, keep_self=False)
-                else:
-                    # If target_path is a directory or a symlink to an existing directory
-                    # inside dest_dir, preserve it (e.g. UsrMerge /bin -> usr/bin).
-                    pass
-
-            # Use safe extraction
-            member.name = name
-            if member.isreg():
-                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
-                # The conflict pass above removed any symlink at target_path;
-                # O_NOFOLLOW turns a leftover one into an error, not a write
-                # through it.
-                fd = os.open(
-                    target_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-                    0o666,
+    if over_lower_layers:
+        with _rereadable_layer(tar_fileobj, spool_dir) as layer:
+            start = layer.tell()
+            with tarfile.open(fileobj=layer, mode="r:*") as tar:
+                _apply_whiteouts(
+                    tar, dest_dir, ownership, dir_attrs, created, modes, parent_mtimes
                 )
-                with open(fd, "wb") as f_out:
-                    f_in = tar.extractfile(member)
-                    if f_in:
-                        shutil.copyfileobj(f_in, f_out)
-                # Always set: the open mode is masked by the worker's umask.
-                # The owner keeps read access so the image build can read
-                # the file; the image gets the archived mode (see modes).
-                os.chmod(target_path, stat.S_IMODE(member.mode) | stat.S_IRUSR)
-                # Preserve the archived mtime: tools inside the sandbox rely
-                # on it (apt revalidates its package lists with
-                # If-Modified-Since from the file mtime, and a reset-to-now
-                # mtime makes mirrors answer 304 for stale baked lists).
-                # Best-effort, like the directory pass below.
-                try:
-                    os.utime(target_path, (member.mtime, member.mtime))
-                except OSError:
-                    pass
-            elif member.isdir():
-                _makedirs_recorded(dest_dir, target_path, created, parent_mtimes)
-                # Deferred to apply_dir_attrs: tar lists a directory before
-                # its contents, so a restrictive archived mode (0500) applied
-                # here would break extracting the children. Preserved
-                # symlinks (UsrMerge) are skipped: chmod/utime follow them.
-                if not os.path.islink(target_path):
-                    dir_attrs[rel] = (member.mode, member.mtime)
-            elif member.issym():
-                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
-                try:
-                    os.symlink(member.linkname, target_path)
-                    try:
-                        os.utime(
-                            target_path,
-                            (member.mtime, member.mtime),
-                            follow_symlinks=False,
-                        )
-                    except OSError:
-                        pass
-                except OSError:
-                    pass
-            elif member.islnk():
-                link_rel = None
-                _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
-                link_name = member.linkname.lstrip("/")
-                if ".." not in link_name.split("/"):
-                    link_dir, link_base = os.path.split(os.path.normpath(link_name))
-                    try:
-                        link_parent, link_parent_rel = _resolve_in_root(
-                            dest_dir, link_dir
-                        )
-                        link_rel = os.path.normpath(
-                            os.path.join(link_parent_rel, link_base)
-                        )
-                        # A hardlink names another member; if that is a
-                        # symlink, link the symlink itself, not what it
-                        # points at on the host.
-                        os.link(
-                            os.path.join(link_parent, link_base),
-                            target_path,
-                            follow_symlinks=False,
-                        )
-                    except OSError:
-                        pass
-
-            # Hardlinks are recorded under their own name too: the re-pack
-            # looks owners and modes up by path, and whichever name of the
-            # inode it emits first (sorted order, not archive order) decides
-            # what mkfs.erofs stores. A hardlink shares its target's inode,
-            # so it takes the target's recorded owner and mode, not the ones
-            # in its own header (often 0: tar writers need not fill them).
-            if member.islnk():
-                for attrs in (ownership, modes):
-                    if attrs is None or rel == ".":
-                        continue
-                    if link_rel is not None and link_rel in attrs:
-                        attrs[rel] = attrs[link_rel]
-                    else:
-                        attrs.pop(rel, None)
-            else:
-                if ownership is not None and rel != ".":
-                    if member.uid or member.gid:
-                        ownership[rel] = (member.uid, member.gid)
-                    else:
-                        # A later layer re-shipping the path as root wins.
-                        ownership.pop(rel, None)
-                # A directory entry over a preserved symlink (UsrMerge's
-                # bin -> usr/bin) leaves the symlink's mode alone, as it
-                # does its dir_attrs.
-                if (
-                    modes is not None
-                    and rel != "."
-                    and (
-                        member.isreg()
-                        or (member.isdir() and not os.path.islink(target_path))
-                    )
-                ):
-                    modes[rel] = stat.S_IMODE(member.mode)
-            # The layer ships this path: it keeps the archived mtime.
-            if created is not None:
-                created.discard(rel)
+            layer.seek(start)
+            with tarfile.open(fileobj=layer, mode="r:*") as tar:
+                _apply_entries(
+                    tar, dest_dir, ownership, dir_attrs, created, modes, parent_mtimes
+                )
+    else:
+        with tarfile.open(fileobj=tar_fileobj, mode="r:*") as tar:
+            _apply_entries(
+                tar, dest_dir, ownership, dir_attrs, created, modes, parent_mtimes
+            )
 
     # Before apply_dir_attrs (now or after the last layer), so the times that
     # directory entries set win.
     _restore_mtimes(parent_mtimes)
     if apply_now:
         apply_dir_attrs(dest_dir, dir_attrs)
+
+
+def _apply_entries(
+    tar: tarfile.TarFile,
+    dest_dir: str,
+    ownership: Optional[Dict[str, Tuple[int, int]]],
+    dir_attrs: Dict[str, Tuple[int, int]],
+    created: Optional[Set[str]],
+    modes: Optional[Dict[str, int]],
+    parent_mtimes: Dict[str, int],
+) -> None:
+    """Extract a layer's entries other than its whiteouts onto ``dest_dir``
+    (see ``extract_tar_layer``)."""
+    for member in tar:
+        name = member.name.lstrip("/")
+
+        # Prevent path traversal
+        if ".." in name.split("/"):
+            continue
+
+        # The parent is resolved inside dest_dir, so every operation below
+        # stays in the tree and ``rel`` is the canonical path. The last
+        # component is never dereferenced: a symlink there is replaced or
+        # kept as such, not written through.
+        dirname, basename = os.path.split(os.path.normpath(name))
+        if basename.startswith(".wh."):
+            continue
+        try:
+            parent_dir, parent_rel = _resolve_in_root(dest_dir, dirname)
+        except OSError:
+            continue
+        target_path = os.path.join(parent_dir, basename)
+        rel = os.path.normpath(os.path.join(parent_rel, basename))
+        if os.path.isdir(parent_dir):
+            _snapshot_mtime(parent_mtimes, parent_dir)
+
+        # Remove conflicting existing file/dir if member type differs
+        if os.path.exists(target_path) or os.path.islink(target_path):
+            if not (os.path.isdir(target_path) and member.isdir()):
+                _drop_ownership_subtree(dir_attrs, rel)
+                if modes is not None:
+                    _drop_ownership_subtree(modes, rel)
+                try:
+                    if os.path.isdir(target_path) and not os.path.islink(target_path):
+                        shutil.rmtree(target_path, ignore_errors=True)
+                    else:
+                        os.remove(target_path)
+                except OSError:
+                    pass
+                _drop_created(created, rel, keep_self=False)
+                _drop_mtimes(parent_mtimes, target_path, keep_self=False)
+            else:
+                # If target_path is a directory or a symlink to an existing directory
+                # inside dest_dir, preserve it (e.g. UsrMerge /bin -> usr/bin).
+                pass
+
+        # Use safe extraction
+        member.name = name
+        if member.isreg():
+            _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
+            # The conflict pass above removed any symlink at target_path;
+            # O_NOFOLLOW turns a leftover one into an error, not a write
+            # through it.
+            fd = os.open(
+                target_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                0o666,
+            )
+            with open(fd, "wb") as f_out:
+                f_in = tar.extractfile(member)
+                if f_in:
+                    shutil.copyfileobj(f_in, f_out)
+            # Always set: the open mode is masked by the worker's umask.
+            # The owner keeps read access so the image build can read
+            # the file; the image gets the archived mode (see modes).
+            os.chmod(target_path, stat.S_IMODE(member.mode) | stat.S_IRUSR)
+            # Preserve the archived mtime: tools inside the sandbox rely
+            # on it (apt revalidates its package lists with
+            # If-Modified-Since from the file mtime, and a reset-to-now
+            # mtime makes mirrors answer 304 for stale baked lists).
+            # Best-effort, like the directory pass below.
+            try:
+                os.utime(target_path, (member.mtime, member.mtime))
+            except OSError:
+                pass
+        elif member.isdir():
+            _makedirs_recorded(dest_dir, target_path, created, parent_mtimes)
+            # Deferred to apply_dir_attrs: tar lists a directory before
+            # its contents, so a restrictive archived mode (0500) applied
+            # here would break extracting the children. Preserved
+            # symlinks (UsrMerge) are skipped: chmod/utime follow them.
+            if not os.path.islink(target_path):
+                dir_attrs[rel] = (member.mode, member.mtime)
+        elif member.issym():
+            _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
+            try:
+                os.symlink(member.linkname, target_path)
+                try:
+                    os.utime(
+                        target_path,
+                        (member.mtime, member.mtime),
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        elif member.islnk():
+            link_rel = None
+            _makedirs_recorded(dest_dir, parent_dir, created, parent_mtimes)
+            link_name = member.linkname.lstrip("/")
+            if ".." not in link_name.split("/"):
+                link_dir, link_base = os.path.split(os.path.normpath(link_name))
+                try:
+                    link_parent, link_parent_rel = _resolve_in_root(dest_dir, link_dir)
+                    link_rel = os.path.normpath(
+                        os.path.join(link_parent_rel, link_base)
+                    )
+                    # A hardlink names another member; if that is a
+                    # symlink, link the symlink itself, not what it
+                    # points at on the host.
+                    os.link(
+                        os.path.join(link_parent, link_base),
+                        target_path,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    pass
+
+        # Hardlinks are recorded under their own name too: the re-pack
+        # looks owners and modes up by path, and whichever name of the
+        # inode it emits first (sorted order, not archive order) decides
+        # what mkfs.erofs stores. A hardlink shares its target's inode,
+        # so it takes the target's recorded owner and mode, not the ones
+        # in its own header (often 0: tar writers need not fill them).
+        if member.islnk():
+            for attrs in (ownership, modes):
+                if attrs is None or rel == ".":
+                    continue
+                if link_rel is not None and link_rel in attrs:
+                    attrs[rel] = attrs[link_rel]
+                else:
+                    attrs.pop(rel, None)
+        else:
+            if ownership is not None and rel != ".":
+                if member.uid or member.gid:
+                    ownership[rel] = (member.uid, member.gid)
+                else:
+                    # A later layer re-shipping the path as root wins.
+                    ownership.pop(rel, None)
+            # A directory entry over a preserved symlink (UsrMerge's
+            # bin -> usr/bin) leaves the symlink's mode alone, as it
+            # does its dir_attrs.
+            if (
+                modes is not None
+                and rel != "."
+                and (
+                    member.isreg()
+                    or (member.isdir() and not os.path.islink(target_path))
+                )
+            ):
+                modes[rel] = stat.S_IMODE(member.mode)
+        # The layer ships this path: it keeps the archived mtime.
+        if created is not None:
+            created.discard(rel)
 
 
 def apply_dir_attrs(dest_dir: str, dir_attrs: Dict[str, Tuple[int, int]]) -> None:
@@ -1769,7 +2092,8 @@ def _extract_image_layers(
         rootfs_dir: Empty directory that receives the flattened tree.
         image_dir: Directory that receives the image config.
         timeout_seconds: Network request timeout.
-        blob_dir: Image cache directory, whose layer cache keeps the blobs.
+        blob_dir: Image cache directory, whose layer cache keeps the blobs,
+            and where a compressed layer is spooled.
         created: Receives the canonical paths of the parent directories the
             layers imply but don't ship (see ``extract_tar_layer``).
         modes: Receives the archived permission bits of the files and
@@ -1894,6 +2218,7 @@ def _extract_image_layers(
                         dir_attrs=dir_attrs,
                         created=created,
                         modes=modes,
+                        spool_dir=blob_dir,
                     )
             apply_dir_attrs(rootfs_dir, dir_attrs)
 
