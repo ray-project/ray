@@ -71,13 +71,17 @@ def test_wildcard_allows_every_origin():
     assert not _is_cross_origin({"sec-fetch-site": "cross-site"}, ["*"])
 
 
-def test_allowed_origins_include_explicit_engine_origins(monkeypatch):
+@pytest.mark.parametrize(
+    "engine_origins",
+    [" https://b.example.com/ ", [" https://b.example.com/ ", ALLOWED_ORIGIN, " "]],
+)
+def test_allowed_origins_include_explicit_engine_origins(monkeypatch, engine_origins):
     monkeypatch.setattr(middleware_module, "CORS_ALLOWED_ORIGINS", [ALLOWED_ORIGIN])
     configs = [
         LLMConfig(model_loading_config=ModelLoadingConfig(model_id="a")),
         LLMConfig(
             model_loading_config=ModelLoadingConfig(model_id="b"),
-            engine_kwargs={"allowed_origins": ["https://b.example.com"]},
+            engine_kwargs={"allowed_origins": engine_origins},
         ),
     ]
 

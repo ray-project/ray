@@ -186,7 +186,9 @@ def get_allowed_origins(llm_configs: Iterable[Any] = ()) -> List[str]:
         engine_origins = llm_config.engine_kwargs.get("allowed_origins") or []
         if isinstance(engine_origins, str):
             engine_origins = [engine_origins]
-        origins.update(engine_origins)
+        origins.update(
+            origin.strip().rstrip("/") for origin in engine_origins if origin.strip()
+        )
     return sorted(origins)
 
 
