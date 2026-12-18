@@ -51,6 +51,8 @@ class LocalObjectManagerInterface {
 
   virtual void FlushFreeObjects() = 0;
 
+  /// Returns true if the object is queued for deletion, or if it was freed
+  /// while spilling and has not been cleaned up yet.
   virtual bool ObjectPendingDeletion(const ObjectID &) = 0;
 
   /**

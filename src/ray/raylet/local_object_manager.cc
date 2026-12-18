@@ -158,7 +158,14 @@ void LocalObjectManager::FlushFreeObjects() {
 }
 
 bool LocalObjectManager::ObjectPendingDeletion(const ObjectID &object_id) {
-  return objects_pending_deletion_.find(object_id) != objects_pending_deletion_.end();
+  if (objects_pending_deletion_.find(object_id) != objects_pending_deletion_.end()) {
+    return true;
+  }
+  // A freed object that is still spilling (or waiting for its spilled copy to be
+  // deleted) stays in local_objects_ with is_freed_ set after the free batch is
+  // flushed. It must not be pinned again: the entry is still on its way out.
+  auto it = local_objects_.find(object_id);
+  return it != local_objects_.end() && it->second.is_freed_;
 }
 
 bool LocalObjectManager::HoldsPrimaryCopy(const ObjectID &object_id) const {
