@@ -226,9 +226,11 @@ def resolve_block_refs(
     while True:
         production_wait_start = time.perf_counter() if stats else 0.0
         try:
-            item = next(block_ref_iter)
-            entry = item if isinstance(item, BlockEntry) else None
-            block_ref = entry.ref if entry is not None else item
+            block_ref = next(block_ref_iter)
+            expected_rows = None
+            if isinstance(block_ref, BlockEntry):
+                expected_rows = block_ref.metadata.num_rows
+                block_ref = block_ref.ref
         except StopIteration:
             break
         production_wait_span = (
@@ -246,8 +248,8 @@ def resolve_block_refs(
         # TODO(amogkam): batch multiple references in one ray.get() call.
         with _maybe_time(stats.iter_get_s if stats else None) as data_transfer_span:
             block = ray.get(block_ref)
-        if entry is not None:
-            _validate_block_row_count(block, entry.metadata.num_rows, "Iterator block")
+        if expected_rows is not None:
+            _validate_block_row_count(block, expected_rows, "Iterator block")
 
         if stats:
             assert production_wait_span is not None
