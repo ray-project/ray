@@ -1,12 +1,13 @@
 import uuid
 from asyncio import CancelledError
-from typing import Optional
+from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
+from ray.llm._internal.serve.constants import CORS_ALLOWED_ORIGINS
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.utils.server_utils import (
     get_response_for_error,
@@ -162,6 +163,101 @@ class SetRequestIdMiddleware:
             scope["headers"] = headers
             request = Request(scope)
             request.state.request_id = request_id
+
+        return await self.app(scope, receive, send)
+
+
+CROSS_ORIGIN_ERROR_MESSAGE = (
+    "Cross-origin browser requests are not allowed. Add the page's origin to "
+    "RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS to allow them."
+)
+CROSS_ORIGIN_ERROR_TYPE = "PermissionDeniedError"
+
+
+def get_allowed_origins(llm_configs: Iterable[Any] = ()) -> List[str]:
+    """Origins trusted to call the app from a browser.
+
+    These are RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS plus any ``allowed_origins``
+    that the given configs set in ``engine_kwargs``. The engine's own default
+    of every origin doesn't count because the user didn't choose it.
+    """
+    origins = set(CORS_ALLOWED_ORIGINS)
+    for llm_config in llm_configs:
+        engine_origins = llm_config.engine_kwargs.get("allowed_origins") or []
+        if isinstance(engine_origins, str):
+            engine_origins = [engine_origins]
+        origins.update(engine_origins)
+    return sorted(origins)
+
+
+def get_cors_options(allowed_origins: Collection[str]) -> Dict[str, Any]:
+    return {
+        "allow_origins": list(allowed_origins),
+        # Browsers refuse credentials for a wildcard, and Starlette would
+        # work around that by echoing every origin back.
+        "allow_credentials": "*" not in allowed_origins,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+
+
+def is_cross_origin_request(
+    raw_headers: Iterable[Tuple[bytes, bytes]],
+    allowed_origins: Collection[bytes],
+    host_header: bytes = b"host",
+) -> bool:
+    """Whether a browser sent this request from a page of an untrusted origin.
+
+    Browsers set ``Sec-Fetch-Site`` and ``Origin`` themselves and pages can't
+    override them. Other clients send neither, so they always pass.
+    """
+    origin = fetch_site = host = None
+    for name, value in raw_headers:
+        if name == b"origin":
+            origin = value
+        elif name == b"sec-fetch-site":
+            fetch_site = value
+        elif name == host_header:
+            host = value
+    if origin is None and fetch_site is None:
+        return False
+    if b"*" in allowed_origins or origin in allowed_origins:
+        return False
+    if fetch_site is not None:
+        return fetch_site not in (b"same-origin", b"none")
+    # Browsers that predate Sec-Fetch-Site. The scheme can't be matched
+    # exactly because a proxy may terminate TLS in front of the app.
+    scheme, _, origin_host = origin.partition(b"://")
+    return scheme not in (b"http", b"https") or origin_host != host
+
+
+class CrossOriginGuardMiddleware:
+    """Rejects browser requests from origins that aren't explicitly allowed.
+
+    Without this, any page a user opens can call a deployment that only the
+    user's machine or network can reach.
+    """
+
+    def __init__(self, app, allowed_origins: Collection[str] = ()):
+        self.app = app
+        self.allowed_origins = frozenset(o.encode() for o in allowed_origins)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and is_cross_origin_request(
+            scope["headers"], self.allowed_origins
+        ):
+            response = JSONResponse(
+                {
+                    "error": {
+                        "message": CROSS_ORIGIN_ERROR_MESSAGE,
+                        "type": CROSS_ORIGIN_ERROR_TYPE,
+                        "param": None,
+                        "code": status.HTTP_403_FORBIDDEN,
+                    }
+                },
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+            return await response(scope, receive, send)
 
         return await self.app(scope, receive, send)
 
