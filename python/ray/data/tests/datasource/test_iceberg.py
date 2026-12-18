@@ -14,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given, settings, strategies as st
 from pyiceberg import (
     catalog as pyi_catalog,
     expressions as pyi_expr,
@@ -157,7 +158,7 @@ def both_iceberg_readers(request, restore_data_context):
     must hold for each, which is the parity bar.
     """
     reader_v2, one_file_per_call = request.param
-    restore_data_context._use_iceberg_datasource_v2 = reader_v2
+    restore_data_context.use_datasource_v2 = reader_v2
     restore_data_context.iceberg_config.read_file_tasks_sequentially = one_file_per_call
     return reader_v2
 
@@ -509,9 +510,13 @@ def test_default_size_estimate_uses_full_parquet_file_size():
     )
 
 
-def test_projection_pushdown_updates_planner_size_estimate(monkeypatch):
+def test_projection_pushdown_updates_planner_size_estimate(
+    monkeypatch, restore_data_context
+):
+    """The legacy reader's size estimate follows the projected columns."""
     from ray._private import auto_init_hook
 
+    restore_data_context.use_datasource_v2 = False
     monkeypatch.setattr(auto_init_hook, "enable_auto_connect", False)
     monkeypatch.setattr(ray.util, "get_current_placement_group", lambda: None)
     projected_ds = read_iceberg(
@@ -3469,6 +3474,26 @@ def _walk(op):
         yield from _walk(child)
 
 
+@pytest.fixture(scope="module")
+def min_max_catalog(tmp_path_factory):
+    """An empty SQL catalog; each example of a property makes its own table."""
+    warehouse = tmp_path_factory.mktemp("min_max")
+    catalog = SqlCatalog(
+        "min_max",
+        uri=f"sqlite:///{warehouse}/catalog.db",
+        warehouse=f"file://{warehouse}",
+    )
+    catalog.create_namespace("ns")
+    yield catalog
+
+
+def _nullable_floats(width: int) -> st.SearchStrategy:
+    """Floats of ``width`` bits, often an edge (+-inf, +-0.0, +-largest), or None."""
+    largest = float(np.finfo(np.float32 if width == 32 else np.float64).max)
+    edges = [math.inf, -math.inf, 0.0, -0.0, largest, -largest]
+    return st.none() | st.sampled_from(edges) | st.floats(width=width)
+
+
 class TestIcebergDatasourceV2:
     """Tests for the V2-only machinery, which has no V1 counterpart.
 
@@ -3759,7 +3784,7 @@ class TestIcebergDatasourceV2:
         The fake server sends no residual, which PyIceberg reads as
         ``AlwaysTrue``.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         path = fake_rest_catalog.planned_path.removeprefix("file://")
         values = sorted(
             pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
@@ -3932,7 +3957,7 @@ class TestIcebergDatasourceV2:
 
         V1 reports this order in the schema but returns rows in table order.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -3957,7 +3982,7 @@ class TestIcebergDatasourceV2:
         """
         from ray.data._internal.datasource_v2.common import listing_utils
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def explode(*args, **kwargs):
             raise AssertionError("plan time sampled a file")
@@ -4009,7 +4034,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 3, "col_c": 2}])
         for task in table.scan().plan_files():
             os.remove(task.file.file_path.removeprefix("file://"))
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4039,7 +4064,7 @@ class TestIcebergDatasourceV2:
             scan_tasks_from_manifest,
         )
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4064,7 +4089,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_under_a_limit(self, restore_data_context):
         """A limit caps the rows taken from ``record_count`` too."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4097,7 +4122,7 @@ class TestIcebergDatasourceV2:
                 {"col_a": 3, "col_b": "c", "col_c": 4},
             ],
         )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read():
             return read_iceberg(
@@ -4128,7 +4153,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
         _append_files(table, [{"col_a": 5, "col_c": 2}, {"col_a": 6, "col_c": 2}])
         _append_files(table, [{"col_a": None, "col_c": 3}, {"col_a": 7, "col_c": 3}])
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = col("col_a") >= 2
 
         matched_partitions = []
@@ -4245,7 +4270,7 @@ class TestIcebergDatasourceV2:
                     {"col_a": value + 1, "col_c": value},
                 ],
             )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         listed = [
             task
@@ -4309,7 +4334,7 @@ class TestIcebergDatasourceV2:
         with table.transaction() as tx:
             with tx.update_snapshot().fast_append() as append:
                 append.append_data_file(data_file)
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(row_filter):
             return read_iceberg(
@@ -4421,7 +4446,7 @@ class TestIcebergDatasourceV2:
         statistics and PyIceberg's one-value ``NotIn`` would each drop it.
         """
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         restore_data_context.iceberg_config.read_file_tasks_sequentially = (
             one_file_per_call
         )
@@ -4465,7 +4490,7 @@ class TestIcebergDatasourceV2:
         or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
         ).filter(expr=predicate)
@@ -4480,7 +4505,7 @@ class TestIcebergDatasourceV2:
     ):
         """A column read only for the after-read filter isn't returned."""
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = ~(col("f") < 1.0)
         ds = (
             read_iceberg(
@@ -4499,7 +4524,7 @@ class TestIcebergDatasourceV2:
     ):
         """The limit counts rows after the after-read filter, not before."""
         identifier, _ = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = (
             read_iceberg(
                 table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
@@ -4514,7 +4539,7 @@ class TestIcebergDatasourceV2:
 
     def test_filter_that_does_not_bind_stays_above_the_read(self, restore_data_context):
         """``col_a >= 1.5`` on an ``int`` column fails Iceberg's bind, so Ray keeps it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = (col("col_c") >= 3) & (col("col_a") >= 1.5)
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4533,7 +4558,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
         """``count()`` reads the snapshot's ``total-records`` and runs no task."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         table = self._load_table()
         expected = len(table.scan().to_arrow())
         assert table.current_snapshot().summary[TOTAL_RECORDS] == str(expected)
@@ -4558,7 +4583,7 @@ class TestIcebergDatasourceV2:
         self, restore_data_context, make_dataset
     ):
         """The summary counts the whole snapshot, so a filter declines it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(**kwargs):
             return read_iceberg(
@@ -4581,7 +4606,7 @@ class TestIcebergDatasourceV2:
         """A scanner holding a limit doesn't report the snapshot's count."""
         from ray.data._internal.logical.operators.read_operator import ReadFiles
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4647,6 +4672,260 @@ class TestIcebergDatasourceV2:
         )
         assert datasource.snapshot_id is None
         assert datasource._snapshot_row_count() == 0
+
+    @staticmethod
+    def _min_max_columns(ds) -> Tuple[str, ...]:
+        from ray.data._internal.logical.operators.read_operator import ReadFiles
+
+        plan = LogicalOptimizer().optimize(ds._logical_plan)
+        (read_files,) = [op for op in _walk(plan.dag) if isinstance(op, ReadFiles)]
+        return read_files.scanner.min_max_columns
+
+    def test_min_max_answered_from_bounds(self, tmp_path, restore_data_context):
+        """A global ``min()``/``max()`` opens no file whose bounds give it."""
+        import datetime
+
+        from ray.data.aggregate import Max, Min
+
+        catalog_kwargs = {
+            "name": "bounds",
+            "type": "sql",
+            "uri": f"sqlite:///{tmp_path}/catalog.db",
+            "warehouse": f"file://{tmp_path}",
+        }
+        catalog = pyi_catalog.load_catalog(**catalog_kwargs)
+        catalog.create_namespace("db")
+        data = pa.table(
+            {
+                "i": pa.array([3, None, -1], pa.int64()),
+                "b": [True, None, False],
+                "d": [datetime.date(2024, 1, 3), None, datetime.date(2024, 1, 1)],
+                "ts": pa.array([5, None, 1], pa.timestamp("us")),
+                # All null, so it has no bounds; its null count answers it.
+                "n": pa.array([None, None, None], pa.int32()),
+                # PyIceberg writes no NaN counts, so this column is read.
+                "f": [0.5, None, 2.0],
+            }
+        )
+        table = catalog.create_table("db.t", schema=data.schema)
+        table.append(data)
+        table.append(data.slice(2))
+        restore_data_context.use_datasource_v2 = True
+        ds = read_iceberg(table_identifier="db.t", catalog_kwargs=catalog_kwargs)
+        bounded = ["i", "b", "d", "ts", "n"]
+        aggs = [
+            agg
+            for name in bounded
+            for agg in (
+                Min(name),
+                Max(name),
+                Min(name, ignore_nulls=False, alias_name=f"min_{name}_with_nulls"),
+            )
+        ]
+        expected = ds.materialize().aggregate(*aggs)
+        assert self._min_max_columns(ds.groupby(None).aggregate(*aggs)) == tuple(
+            bounded
+        )
+
+        # Break every data file's pages but keep its footer.
+        for task in table.scan().plan_files():
+            path = task.file.file_path[len("file://") :]
+            metadata = pq.read_metadata(path)
+            with open(path, "rb") as f:
+                raw = bytearray(f.read())
+            for row_group in range(metadata.num_row_groups):
+                for column in range(metadata.num_columns):
+                    chunk = metadata.row_group(row_group).column(column)
+                    for offset in (
+                        chunk.dictionary_page_offset,
+                        chunk.data_page_offset,
+                    ):
+                        if offset:
+                            raw[offset : offset + 8] = b"\xff" * 8
+            with open(path, "wb") as f:
+                f.write(raw)
+
+        with pytest.raises(Exception):
+            ds.sum("i")
+        with pytest.raises(Exception):
+            ds.max("f")
+        assert ds.aggregate(*aggs) == expected
+
+    @staticmethod
+    def _position_delete_file(path, rows) -> DataFile:
+        """Write ``(data file path, position)`` rows as a position delete file."""
+        from pyiceberg.manifest import DataFileContent
+
+        rows = sorted(rows)
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": pa.array([row[0] for row in rows], pa.string()),
+                    "pos": pa.array([row[1] for row in rows], pa.int64()),
+                }
+            ),
+            path,
+        )
+        return DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{path}",
+            file_format=FileFormat.PARQUET,
+            record_count=len(rows),
+            file_size_in_bytes=path.stat().st_size,
+        )
+
+    @pytest.mark.parametrize(
+        "drop_rows",
+        [lambda ds: ds.limit(2), lambda ds: ds.filter(expr=col("col_a") > 1)],
+    )
+    def test_min_max_not_answered_from_bounds_when_rows_are_dropped(
+        self, restore_data_context, drop_rows
+    ):
+        from ray.data.aggregate import Max
+
+        restore_data_context.use_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        assert self._min_max_columns(ds.groupby(None).aggregate(Max("col_a"))) == (
+            "col_a",
+        )
+        dropped = drop_rows(ds).groupby(None).aggregate(Max("col_a"))
+        assert self._min_max_columns(dropped) == ()
+
+    @settings(deadline=None, derandomize=True, max_examples=50)
+    @given(
+        files=st.lists(
+            st.tuples(
+                st.lists(
+                    st.tuples(
+                        st.none() | st.integers(-(2**63), 2**63 - 1),
+                        _nullable_floats(width=64),
+                        _nullable_floats(width=32),
+                    ),
+                    min_size=1,
+                    max_size=8,
+                ),
+                st.none() | st.sets(st.integers(0, 7)),
+            ),
+            min_size=1,
+            max_size=3,
+        ),
+        nan_counts_recorded=st.booleans(),
+    )
+    def test_min_max_from_bounds_match_the_rows(
+        self, min_max_catalog, files, nan_counts_recorded
+    ):
+        """Stand-in rows give each column the min, max, nulls and NaNs of the
+        rows no delete file names, and only files that need it are opened.
+
+        Each file is ``(rows, deleted positions)``, ``None`` for no delete file.
+        PyIceberg records no NaN counts; ``nan_counts_recorded`` adds them, as
+        Spark does, so float columns are answered from bounds too.
+        """
+        import tempfile
+        import uuid
+        from pathlib import Path
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        def is_nan(value) -> bool:
+            return isinstance(value, float) and math.isnan(value)
+
+        def exact_float_bounds(values, width) -> bool:
+            """No NaN for the bounds to leave out, and not only +inf or only
+            -inf, which Arrow writes as the largest finite float."""
+            present = [v for v in values if v is not None]
+            if not present:
+                return True
+            if not nan_counts_recorded or any(map(is_nan, present)):
+                return False
+            largest = float(np.finfo(width).max)
+            return min(present) < largest and max(present) > -largest
+
+        schema = pa.schema(
+            [("i", pa.int64()), ("d", pa.float64()), ("f", pa.float32())]
+        )
+        floats = {"d": np.float64, "f": np.float32}
+        table = min_max_catalog.create_table(f"ns.t{uuid.uuid4().hex}", schema=schema)
+        tasks, live, expected_rows = [], [], 0
+        with tempfile.TemporaryDirectory() as directory:
+            for n, (rows, deleted) in enumerate(files):
+                columns = {name: [r[k] for r in rows] for k, name in enumerate("idf")}
+                listed = {task.file.file_path for task in tasks}
+                table.append(pa.table(columns, schema=schema))
+                (task,) = [
+                    t
+                    for t in table.scan().plan_files()
+                    if t.file.file_path not in listed
+                ]
+                file = task.file
+                data_file = DataFile.from_args(
+                    content=file.content,
+                    file_path=file.file_path,
+                    file_format=file.file_format,
+                    partition=file.partition,
+                    record_count=file.record_count,
+                    file_size_in_bytes=file.file_size_in_bytes,
+                    null_value_counts=file.null_value_counts,
+                    nan_value_counts={
+                        table.schema()
+                        .find_field(name)
+                        .field_id: sum(map(is_nan, columns[name]))
+                        for name in floats
+                        if nan_counts_recorded
+                    },
+                    lower_bounds=file.lower_bounds,
+                    upper_bounds=file.upper_bounds,
+                )
+                data_file.spec_id = file.spec_id
+                delete_files = set()
+                if deleted is not None:
+                    delete_files.add(
+                        self._position_delete_file(
+                            path=Path(directory) / f"{n}.parquet",
+                            rows=[(file.file_path, p) for p in deleted],
+                        )
+                    )
+                tasks.append(FileScanTask(data_file, delete_files=delete_files))
+                kept = [r for p, r in enumerate(rows) if p not in (deleted or ())]
+                live += kept
+                answered = deleted is None and all(
+                    exact_float_bounds(columns[name], width)
+                    for name, width in floats.items()
+                )
+                expected_rows += 3 if answered else len(kept)
+
+            reader = IcebergFileReader(
+                table_metadata=table.metadata,
+                io=table.io,
+                projected_schema=table.schema(),
+                row_filter=pyi_expr.AlwaysTrue(),
+                min_max_from_bounds=True,
+            )
+            read = {name: [] for name in schema.names}
+            for block in reader.read(manifest_from_scan_tasks(tasks)):
+                for name, values in read.items():
+                    values += block[name].to_pylist()
+
+        def summary(values):
+            present = [v for v in values if v is not None and not is_nan(v)]
+            return (
+                min(present, default=None),
+                max(present, default=None),
+                None in values,
+                any(map(is_nan, values)),
+            )
+
+        for column, name in enumerate(read):
+            assert summary(read[name]) == summary([r[column] for r in live])
+        assert len(read["i"]) == expected_rows
 
 
 if __name__ == "__main__":

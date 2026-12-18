@@ -465,7 +465,7 @@ DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER = 2
 DEFAULT_S3_TRY_CREATE_DIR = False
 
 DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
-    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
+    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", 300
 )
 
 
@@ -837,8 +837,9 @@ class DataContext:
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
-            ``ray.data.read_text()``, ``ray.data.read_json()`` and
-            ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
+            ``ray.data.read_text()``, ``ray.data.read_json()``,
+            ``ray.data.read_webdataset()``, ``ray.data.read_delta()`` and
+            ``ray.data.read_iceberg()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
         small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
@@ -997,12 +998,11 @@ class DataContext:
             execution starts.
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
-        wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds. When unset
-            (<= 0) and the actor-only backend is enabled, the wait budget is
-            derived from the number of actors being waited on (see
-            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
-            operator) and the wait also aborts early when actor startup stalls.
+        wait_for_min_actors_s: How long to wait for an actor pool's minimum
+            actors to start before raising a timeout, in seconds. Default is
+            300. Set to 0 or less to never time out. Under the actor-only
+            backend, the wait starts when the operator gets its first input,
+            and a warning is logged every minute while it lasts.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently
@@ -1327,12 +1327,6 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
-    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
-    # reader lands. Deleted when V2 becomes the default for Delta.
-    _use_delta_datasource_v2: bool = False
-    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
-    # Iceberg DSv2 [15/15], which makes V2 the default.
-    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(

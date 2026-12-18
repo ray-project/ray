@@ -281,7 +281,7 @@ def get_compute(compute_spec: Union[str, ComputeStrategy]) -> ComputeStrategy:
 @DeveloperAPI
 def maybe_promote_compute_strategy(
     compute_strategy: ComputeStrategy,
-    data_context: Optional["DataContext"] = None,
+    data_context: "DataContext",
 ) -> ComputeStrategy:
     """Promote a ``TaskPoolStrategy`` to an ``ActorPoolStrategy`` for the
     actor-only backend.

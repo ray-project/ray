@@ -68,7 +68,20 @@ class TestWandaImageName:
                 f"ray-llm-extra-py3.12-{DEFAULT_TEST_CUDA_PLATFORM}",
             ),
             # TPU images
-            (RayType.RAY, "3.10", "tpu", DEFAULT_ARCHITECTURE, "ray-py3.10-tpu"),
+            (
+                RayType.RAY,
+                "3.12",
+                "tpu-jax",
+                DEFAULT_ARCHITECTURE,
+                "ray-py3.12-tpu-jax",
+            ),
+            (
+                RayType.RAY,
+                "3.12",
+                "tpu-torch",
+                DEFAULT_ARCHITECTURE,
+                "ray-py3.12-tpu-torch",
+            ),
             # ray-ml types
             (RayType.RAY_ML, "3.10", "cpu", DEFAULT_ARCHITECTURE, "ray-ml-py3.10-cpu"),
             (
@@ -136,7 +149,8 @@ class TestValidateValid:
         RayImage("ray", "3.11", "cpu").validate()
 
     def test_ray_tpu(self):
-        RayImage("ray", "3.11", "tpu").validate()
+        RayImage("ray", "3.11", "tpu-jax").validate()
+        RayImage("ray", "3.12", "tpu-torch").validate()
 
     def test_ray_cuda(self):
         RayImage("ray", "3.13", "cu12.8.1-cudnn").validate()
