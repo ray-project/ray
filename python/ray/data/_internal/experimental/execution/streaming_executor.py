@@ -354,11 +354,11 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             while op.can_submit_task():
                 op.launch_task()
                 num_launched += 1
-                # Launching means an operator is still running, so skip the
-                # completion check: this runs on every launch.
-                self._refresh_progress_manager(
-                    self._topology, force_at_completion=False
-                )
+            # Refresh between operators, not mid-launch: a refresh inside the
+            # loop shows the op with one task launched and the rest still
+            # queued. Launching means an operator is still running, so skip
+            # the completion check.
+            self._refresh_progress_manager(self._topology, force_at_completion=False)
             # Classic metric, kept for backwards compatibility: a ready bundle
             # no serving actor will take is this backend's submission
             # backpressure. While no actor is serving yet the op is starting
