@@ -16,10 +16,10 @@ from ray.serve._private.utils import (
     Semaphore,
     calculate_remaining_timeout,
     extract_self_if_method_call,
-    get_active_placement_group_ids,
     get_all_live_placement_group_names,
     get_current_actor_id,
     get_head_node_id,
+    get_serve_actor_placement_groups,
     is_running_in_asyncio_loop,
     merge_dict,
     msgpack_deserialize,
@@ -492,16 +492,8 @@ def test_get_all_live_placement_group_names(ray_instance):
     wait_for_condition(check_live_placement_group_names, timeout=10)
 
 
-def test_get_active_placement_group_ids(ray_instance):
-    """Test that get_active_placement_group_ids returns PG IDs for alive actors only.
-
-    Cases covered:
-    - A PG with a live Serve actor scheduled on it (should be returned).
-    - A PG with no actors (should NOT be returned).
-    - An actor without a PG (should NOT cause its absence to break anything).
-    - A PG whose actor has been killed (should NOT be returned).
-    - A PG with a live non-Serve actor (should NOT be returned).
-    """
+def test_get_serve_actor_placement_groups(ray_instance):
+    """Find occupied PGs and named occupants among alive Serve actors."""
 
     # PG with a live actor scheduled on it
     pg_with_actor = ray.util.placement_group([{"CPU": 0.1}], name="pg_with_actor")
@@ -513,23 +505,34 @@ def test_get_active_placement_group_ids(ray_instance):
             return True
 
     actor_on_pg = DummyActor.options(
+        name="named_on_pg",
         namespace=SERVE_NAMESPACE,
         placement_group=pg_with_actor,
     ).remote()
     ray.get(actor_on_pg.ready.remote())
+
+    pg_unnamed = ray.util.placement_group([{"CPU": 0.1}], name="pg_unnamed")
+    assert pg_unnamed.wait()
+    unnamed_actor = DummyActor.options(
+        namespace=SERVE_NAMESPACE, placement_group=pg_unnamed
+    ).remote()
+    ray.get(unnamed_actor.ready.remote())
 
     # PG with no actors scheduled on it
     pg_no_actor = ray.util.placement_group([{"CPU": 0.1}], name="pg_no_actor")
     assert pg_no_actor.wait()
 
     # Actor without any PG
-    actor_no_pg = DummyActor.options(namespace=SERVE_NAMESPACE).remote()
+    actor_no_pg = DummyActor.options(
+        name="named_no_pg", namespace=SERVE_NAMESPACE
+    ).remote()
     ray.get(actor_no_pg.ready.remote())
 
     # PG whose actor will be killed
     pg_killed = ray.util.placement_group([{"CPU": 0.1}], name="pg_killed")
     assert pg_killed.wait()
     actor_killed = DummyActor.options(
+        name="named_killed",
         namespace=SERVE_NAMESPACE,
         placement_group=pg_killed,
     ).remote()
@@ -540,6 +543,7 @@ def test_get_active_placement_group_ids(ray_instance):
     pg_non_serve = ray.util.placement_group([{"CPU": 0.1}], name="pg_non_serve")
     assert pg_non_serve.wait()
     actor_non_serve = DummyActor.options(
+        name="named_non_serve",
         namespace="non_serve",
         placement_group=pg_non_serve,
     ).remote()
@@ -552,15 +556,17 @@ def test_get_active_placement_group_ids(ray_instance):
 
     # Use wait_for_condition to allow GCS state to propagate after ray.kill().
     # ray.kill() is async — the actor's ALIVE -> DEAD transition in GCS may lag.
-    def check_active_placement_group_ids():
-        active_ids = get_active_placement_group_ids()
+    def check_actor_placement_groups():
+        active_ids, pg_ids_by_actor_name = get_serve_actor_placement_groups()
         assert pg_with_actor_id in active_ids
+        assert pg_unnamed.id.hex() in active_ids
         assert pg_no_actor_id not in active_ids
         assert pg_killed_id not in active_ids
         assert pg_non_serve_id not in active_ids
+        assert pg_ids_by_actor_name == {"named_on_pg": pg_with_actor_id}
         return True
 
-    wait_for_condition(check_active_placement_group_ids, timeout=10)
+    wait_for_condition(check_actor_placement_groups, timeout=10)
 
 
 def test_is_running_in_asyncio_loop_false():

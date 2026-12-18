@@ -15,15 +15,24 @@ Test design principles:
 
 import time
 from typing import Any, Dict, List
+from unittest.mock import MagicMock
 
 import pytest
 
-from ray.autoscaler.v2.instance_manager.config import InstanceReconcileConfig, Provider
+from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
+    KubeRayProvider,
+)
+from ray.autoscaler.v2.instance_manager.config import (
+    InstanceReconcileConfig,
+    NodeTypeConfig,
+    Provider,
+)
 from ray.autoscaler.v2.instance_manager.instance_manager import InstanceManager
 from ray.autoscaler.v2.instance_manager.instance_storage import InstanceStorage
 from ray.autoscaler.v2.instance_manager.node_provider import (
     CloudInstance,
     ICloudInstanceProvider,
+    ReconcileStepContext,
 )
 from ray.autoscaler.v2.instance_manager.reconciler import Reconciler
 from ray.autoscaler.v2.instance_manager.storage import InMemoryStorage
@@ -41,6 +50,8 @@ from ray.core.generated.autoscaler_pb2 import (
     ClusterResourceState,
     NodeState,
     NodeStatus,
+    ResourceRequest,
+    ResourceRequestByCount,
 )
 from ray.core.generated.instance_manager_pb2 import Instance, NodeKind
 
@@ -541,6 +552,159 @@ class TestAllocationTimeoutRecovery:
                     f"Instance {instance.instance_id} entered REQUESTED->QUEUED->REQUESTED loop. "
                     f"Status sequence: {[Instance.InstanceStatus.Name(s) for s in status_sequence]}"
                 )
+
+
+@pytest.mark.parametrize("timeout_requests", [False, True])
+@pytest.mark.parametrize("late_count", [0, 1, 2])
+def test_late_allocations_preserve_initializing_pod(
+    monkeypatch, timeout_requests, late_count
+):
+    """Late pods consume retry reservations without max-worker pod deletion."""
+    now = 1_000 * s_to_ns
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    node_type = "default-worker-group"
+    client = MockK8sClient(
+        max_replicas=5,
+        initial_replicas=2,
+        worker_pod_names=["worker-001", "worker-003"],
+    )
+    provider = KubeRayProvider(
+        "test-ray-cluster", {"namespace": "default"}, MagicMock(), client
+    )
+    cloud = provider.get_non_terminated()
+    # Establish the earlier launches through the real provider so its in-flight
+    # capacity accounting and request-id deduplication have realistic state.
+    with provider.reconcile_step(
+        ReconcileStepContext(known_cloud_instance_ids=set(cloud))
+    ):
+        provider.launch({node_type: 2}, "earlier")
+        provider.launch({node_type: 1}, "newer")
+    assert not provider.poll_errors()
+    assert client.replicas == 5
+    client.patch_history.clear()
+    subscriber = EventCapturingSubscriber(provider)
+    storage = InstanceStorage("late-allocation", InMemoryStorage())
+    manager = InstanceManager(storage, [subscriber])
+    requested_at = now - (120 if timeout_requests else 10) * s_to_ns
+    instances = [
+        create_instance(
+            "head",
+            Instance.RAY_RUNNING,
+            instance_type="head",
+            cloud_instance_id="head-001",
+            ray_node_id=b"head".hex(),
+            node_kind=NodeKind.HEAD,
+        ),
+        create_instance(
+            "running",
+            Instance.RAY_RUNNING,
+            instance_type=node_type,
+            cloud_instance_id="worker-001",
+            ray_node_id=b"worker".hex(),
+        ),
+        create_instance(
+            "initializing",
+            Instance.ALLOCATED,
+            instance_type=node_type,
+            cloud_instance_id="worker-003",
+        ),
+        *[
+            create_instance(
+                f"earlier-{i}",
+                Instance.REQUESTED,
+                instance_type=node_type,
+                launch_request_id="earlier",
+                status_times=[(Instance.REQUESTED, requested_at)],
+            )
+            for i in range(2)
+        ],
+        create_instance(
+            "newer",
+            Instance.REQUESTED,
+            instance_type=node_type,
+            launch_request_id="newer",
+        ),
+    ]
+    TestAllocationTimeoutRecovery._add_instances(storage, instances)
+    state = ClusterResourceState(
+        node_states=[
+            NodeState(
+                node_id=b"head",
+                instance_id="head-001",
+                status=NodeStatus.RUNNING,
+                ray_node_type_name="head",
+                total_resources={"CPU": 0},
+            ),
+            NodeState(
+                node_id=b"worker",
+                instance_id="worker-001",
+                status=NodeStatus.RUNNING,
+                ray_node_type_name=node_type,
+                total_resources={"CPU": 1},
+                available_resources={"CPU": 0},
+            ),
+        ],
+        pending_resource_requests=[
+            ResourceRequestByCount(
+                request=ResourceRequest(resources_bundle={"CPU": 1}), count=4
+            )
+        ],
+    )
+    config = MockAutoscalingConfig(
+        {
+            "node_type_configs": {
+                "head": NodeTypeConfig("head", 0, 1, resources={"CPU": 0}),
+                node_type: NodeTypeConfig(node_type, 0, 5, resources={"CPU": 1}),
+            },
+            "max_num_worker_nodes": 5,
+            "max_concurrent_launches": 1,
+            "upscaling_speed": 1,
+            "disable_launch_config_check": True,
+            "pending_idle_timeout_s": None,
+            "instance_reconcile_config": InstanceReconcileConfig(
+                request_status_timeout_s=60
+            ),
+        }
+    )
+    scheduler = ResourceDemandScheduler()
+    monitor = CloudResourceMonitor()
+
+    def tick():
+        cloud = provider.get_non_terminated()
+        cloud["head-001"] = CloudInstance("head-001", "head", NodeKind.HEAD, True)
+        Reconciler.reconcile(
+            instance_manager=manager,
+            scheduler=scheduler,
+            cloud_provider=provider,
+            cloud_resource_monitor=monitor,
+            ray_cluster_resource_state=state,
+            non_terminated_cloud_instances=cloud,
+            autoscaling_config=config,
+            cloud_provider_errors=provider.poll_errors(),
+        )
+
+    tick()
+    rows, _ = storage.get_instances()
+    assert rows["earlier-0"].status == (
+        Instance.QUEUED if timeout_requests else Instance.REQUESTED
+    )
+    client.worker_pod_names.extend(f"late-{i}" for i in range(late_count))
+    subscriber.clear()
+    for _ in range(3):
+        tick()
+    rows, _ = storage.get_instances()
+    assert set(rows) == {instance.instance_id for instance in instances}
+    assert rows["initializing"].status == Instance.ALLOCATED
+    assert rows["newer"].status == Instance.REQUESTED
+    assert (
+        sum(rows[f"earlier-{i}"].status == Instance.ALLOCATED for i in range(2))
+        == late_count
+    )
+    assert not client.workers_to_delete
+    assert not client.patch_history
+    assert all(
+        event.new_instance_status != Instance.REQUESTED for event in subscriber.events
+    )
 
 
 if __name__ == "__main__":

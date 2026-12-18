@@ -187,6 +187,8 @@ class WebDatasetReader(Reader[FileManifest]):
             compression = infer_compression(path)
         if compression == "snappy":
             return pa.BufferReader(read_snappy_buffer(path, self._filesystem))
+        # pyarrow's own detection is case-sensitive and doesn't know ".br".
+        open_args["compression"] = compression
         return self._filesystem.open_input_stream(path, **open_args)
 
     def _finalize(

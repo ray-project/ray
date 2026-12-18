@@ -24,13 +24,21 @@ import pyarrow.compute as pc
 
 from ray.data._internal.arrow_aggregation import (
     ArrowAggSpec,
+    _count_values_by_group,
+    absmax_input_type,
+    absmax_spec,
     count_spec,
     distinct_spec,
     is_boolean_arrow_type,
+    list_spec,
     mean_spec,
     minmax_spec,
     missing_pct_spec,
+    quantile_spec,
+    std_spec,
     sum_spec,
+    topk_unique_spec,
+    value_counter_spec,
     zero_pct_spec,
 )
 from ray.data._internal.util import is_null
@@ -368,6 +376,36 @@ class AggregateFnV2(AggregateFn, abc.ABC, Generic[AccumulatorType, AggOutputType
         """
         return accumulator
 
+    def raw_to_partial(
+        self, block: Block
+    ) -> Optional[Union[List[AccumulatorType], "pa.Array", "pa.ChunkedArray"]]:
+        """Optional: turns every row of ``block`` into its own accumulator.
+
+        With ``SHUFFLE_V2``, a map task normally runs ``aggregate_block`` on
+        each group before shuffling. When the group keys are nearly unique,
+        that pass shrinks nothing, so the map task can skip it and ship the
+        rows as they are. The reducer then calls this method to turn those
+        rows into accumulators and merges them with ``combine``. Implementing
+        it lets aggregations skip that pass; see
+        ``DataContext.partial_aggregation_mode``.
+
+        Args:
+            block: Raw rows: the group key columns and the column this
+                aggregation reads (every column if ``on`` is ``None``).
+
+        Returns:
+            One accumulator per row, in row order: the value ``aggregate_block``
+            would return for a block holding only that row (``None`` for a row
+            that contributes nothing, e.g. a null when nulls are ignored). A
+            list, or an Arrow array for speed. ``None`` (the default) means the
+            aggregation doesn't support it, so map tasks always run
+            ``aggregate_block``.
+        """
+        return None
+
+    def _supports_raw_to_partial(self) -> bool:
+        return type(self).raw_to_partial is not AggregateFnV2.raw_to_partial
+
     def _validate(self, schema: Optional[Union[type, "pa.Schema"]]) -> None:
         if self._target_col_name:
             from ray.data._internal.planner.exchange.sort_task_spec import SortKey
@@ -592,6 +630,9 @@ class AsList(VectorizedAggregateFnV2[List, List]):
 
     def _combine_column(self, accumulator_col: BlockColumn) -> AggType:
         return BlockColumnAccessor.for_column(accumulator_col).flatten()
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        return list_spec(self._ignore_nulls)
 
 
 @PublicAPI
@@ -939,12 +980,13 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
         if count == 0 or count is None:
             # Empty or all null.
             return None
-        sum_ = block_acc.sum(self._target_col_name, self._ignore_nulls)
-        if is_null(sum_):
-            # If sum is null (e.g., ignore_nulls=False and a null was encountered),
+        # Take the mean from the block rather than `sum / count`: an integer
+        # sum can overflow and wrap around.
+        mean = block_acc.mean(self._target_col_name, self._ignore_nulls)
+        if is_null(mean):
+            # If mean is null (e.g., ignore_nulls=False and a null was encountered),
             # return as is to prevent type conversions.
-            return sum_
-        mean = sum_ / count
+            return mean
         M2 = block_acc.sum_of_squared_diffs_from_mean(
             self._target_col_name, self._ignore_nulls, mean
         )
@@ -983,6 +1025,11 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
 
     def output_field(self, input_schema: "pa.Schema") -> Optional["pa.Field"]:
         return pa.field(self.name, pa.float64(), nullable=True)
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        if not isinstance(self._target_col_name, str):
+            return None
+        return std_spec(self._ddof)
 
 
 @PublicAPI
@@ -1058,13 +1105,16 @@ class AbsMax(
             self.name,
             input_schema,
             self._target_col_name,
-            lambda a: pc.max(pc.abs(a)),
+            lambda a: pc.max(pc.abs(pc.cast(a, absmax_input_type(a.type)))),
         )
 
     def _combine_column(self, accumulator_col: BlockColumn) -> AggType:
         return BlockColumnAccessor.for_column(accumulator_col).max(
             ignore_nulls=self._ignore_nulls
         )
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        return absmax_spec()
 
 
 @PublicAPI
@@ -1160,6 +1210,11 @@ class Quantile(VectorizedAggregateFnV2[List[Any], List[Any]]):
     def _combine_column(self, accumulator_col: BlockColumn) -> AggType:
         # Combine all the lists in a column into a single value (ie flatten it)
         return BlockColumnAccessor.for_column(accumulator_col).flatten()
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        if not isinstance(self._target_col_name, str):
+            return None
+        return quantile_spec(self._q, self._ignore_nulls)
 
 
 def _to_hashable(value: Any) -> Any:
@@ -1446,7 +1501,7 @@ class CountDistinct(Unique):
 
 
 @PublicAPI
-class ValueCounter(AggregateFnV2):
+class ValueCounter(VectorizedAggregateFnV2[Dict[str, List], Dict[str, List]]):
     """Counts the number of times each value appears in a column.
 
     This aggregation computes value counts for a specified column, similar to pandas'
@@ -1497,6 +1552,57 @@ class ValueCounter(AggregateFnV2):
         col_accessor = BlockColumnAccessor.for_column(block[self._target_col_name])
         return col_accessor.value_counts()
 
+    def _combine_column(
+        self, accumulator_col: BlockColumn
+    ) -> Optional[Dict[str, List]]:
+        if len(accumulator_col) == 0:
+            return None
+
+        if isinstance(accumulator_col, (pa.Array, pa.ChunkedArray)):
+            if accumulator_col.null_count == len(accumulator_col):
+                return None
+            try:
+                values = pc.list_flatten(pc.struct_field(accumulator_col, ["values"]))
+                counts = pc.list_flatten(pc.struct_field(accumulator_col, ["counts"]))
+                merged_values, merged_counts = _count_values_by_group(
+                    values,
+                    np.zeros(len(values), dtype=np.int64),
+                    1,
+                    weights=counts,
+                )
+                return {
+                    "values": merged_values.values.to_pylist(),
+                    "counts": merged_counts.values.to_pylist(),
+                }
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                pass
+
+        values: List[Any] = []
+        counts: List[int] = []
+        value_to_index: Dict[Any, int] = {}
+        has_non_null = False
+
+        for accumulator in BlockColumnAccessor.for_column(accumulator_col).to_pylist():
+            if accumulator is None:
+                continue
+            has_non_null = True
+            for v_new, c_new in zip(accumulator["values"], accumulator["counts"]):
+                v_norm = _to_hashable(v_new)
+                if isinstance(v_norm, float) and np.isnan(v_norm):
+                    v_norm = np.nan
+                idx = value_to_index.get(v_norm)
+                if idx is not None:
+                    counts[idx] += c_new
+                else:
+                    value_to_index[v_norm] = len(values)
+                    values.append(v_norm)
+                    counts.append(c_new)
+
+        if not has_non_null:
+            return None
+
+        return {"values": values, "counts": counts}
+
     def combine(
         self,
         current_accumulator: Dict[str, List],
@@ -1531,6 +1637,9 @@ class ValueCounter(AggregateFnV2):
                 counts.append(c_new)
 
         return current_accumulator
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        return value_counter_spec()
 
 
 def _null_safe_zero_factory(zero_factory, ignore_nulls: bool):
@@ -2176,11 +2285,10 @@ class TopKUnique(VectorizedAggregateFnV2[Dict[str, List], List[Any]]):
 
         values: List[Any] = []
         counts: List[int] = []
-        # Null accounting differs by block type: a pandas column drops nulls
-        # from `value_counts` entirely, while an Arrow column reports them as
-        # entries (None for nulls, NaN as a float value). Strip null-ish
-        # entries here and re-add one canonical `None` entry below, so both
-        # block types produce the same accumulator.
+        # Both block types now report nulls from `value_counts` as a single
+        # canonical `None` entry. Strip null-ish entries here and re-add one
+        # `None` entry below, so the accumulator does not depend on block type
+        # and honours `ignore_nulls`.
         null_count_from_entries = 0
         for value, count in zip(value_counts["values"], value_counts["counts"]):
             if is_null(value):
@@ -2294,6 +2402,11 @@ class TopKUnique(VectorizedAggregateFnV2[Dict[str, List], List[Any]]):
     @staticmethod
     def _zero_accumulator() -> Dict[str, List]:
         return {"values": [], "counts": []}
+
+    def _arrow_agg_spec(self) -> Optional[ArrowAggSpec]:
+        if self._encode_lists:
+            return None
+        return topk_unique_spec(self._k, self._ignore_nulls)
 
     @staticmethod
     def _normalize_value(value: Any) -> Any:
