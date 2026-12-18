@@ -451,8 +451,10 @@ def test_step_sizes_settle_when_an_op_keeps_turning_around():
 @pytest.mark.parametrize(
     "after, next_delta",
     [
-        # Cut from +5 to +1: the step asked for (0.5) still doubles, to x2.
-        pytest.param(11, 10, id="one-landed"),
+        # All +5 landed: the step doubles, to x2.
+        pytest.param(15, 10, id="all-landed"),
+        # Cut from +5 to +1: the next upscale keeps the 0.5 step it asked for.
+        pytest.param(11, 5, id="one-landed"),
         # Nothing landed: the next try uses the same step.
         pytest.param(10, 5, id="nothing-landed"),
     ],
@@ -860,10 +862,10 @@ def test_decide_adapts_the_step_only_for_a_resize_it_made():
     # The step adapts once the actors land, not at the decision.
     assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
-    # 3 of the 5 actors started: the 0.5 step asked for doubles, to x2.
+    # 3 of the 5 actors started: the cut upscale keeps its 0.5 step.
     op.actor_pool.current = 13
     policy.record_landed_upscales(landed=statuses.on_tick(now=1.0))
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 10
+    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
 
 def test_decide_records_a_downscale_at_the_decision():
