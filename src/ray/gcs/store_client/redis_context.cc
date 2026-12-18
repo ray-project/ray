@@ -705,7 +705,9 @@ Status RedisContext::InitiateTls(redisContext *context, const std::string &host)
     name_set = SSL_set_tlsext_host_name(ssl.get(), name.c_str()) &&
                (!check_name || SSL_set1_host(ssl.get(), name.c_str()));
   } else if (check_name) {
-    name_set = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), name.c_str());
+    // A certificate's IP SAN has no IPv6 zone ID.
+    const std::string ip = name.substr(0, name.find('%'));
+    name_set = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), ip.c_str());
   }
   if (!name_set) {
     return Status::RedisError(absl::StrCat("Invalid Redis TLS server name: ", name));
