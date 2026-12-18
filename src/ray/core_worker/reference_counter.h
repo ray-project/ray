@@ -108,7 +108,8 @@ class ReferenceCounter : public ReferenceCounterInterface,
       bool add_local_ref,
       const std::optional<NodeID> &pinned_at_node_id = std::optional<NodeID>(),
       const std::optional<std::string> &tensor_transport = std::nullopt,
-      MoveState move_state = MoveState::NOT_MOVABLE) override ABSL_LOCKS_EXCLUDED(mutex_);
+      MoveState move_state = MoveState::NOT_MOVABLE,
+      bool yields_consume_once = false) override ABSL_LOCKS_EXCLUDED(mutex_);
 
   void AddDynamicReturn(const ObjectID &object_id, const ObjectID &generator_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
@@ -200,6 +201,14 @@ class ReferenceCounter : public ReferenceCounterInterface,
                                   const NodeID &node_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  std::optional<NodeID> UpdateObjectPrimaryMoved(const ObjectID &object_id,
+                                                 const NodeID &node_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  bool MarkExtraCopyOfMovedObject(const ObjectID &object_id,
+                                  const NodeID &node_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
   bool IsPlasmaObjectPinnedOrSpilled(const ObjectID &object_id,
                                      bool *owned_by_us,
                                      NodeID *pinned_at,
@@ -230,6 +239,9 @@ class ReferenceCounter : public ReferenceCounterInterface,
   std::optional<absl::flat_hash_set<NodeID>> GetObjectLocations(
       const ObjectID &object_id) override ABSL_LOCKS_EXCLUDED(mutex_);
 
+  std::optional<absl::flat_hash_set<NodeID>> GetObjectLocationsForRecovery(
+      const ObjectID &object_id) override ABSL_LOCKS_EXCLUDED(mutex_);
+
   void PublishObjectLocationSnapshot(const ObjectID &object_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
@@ -239,7 +251,8 @@ class ReferenceCounter : public ReferenceCounterInterface,
 
   bool HandleObjectSpilled(const ObjectID &object_id,
                            const std::string &spilled_url,
-                           const NodeID &spilled_node_id) override;
+                           const NodeID &spilled_node_id,
+                           const NodeID &reporter_node_id) override;
 
   std::optional<LocalityData> GetLocalityData(const ObjectID &object_id) const override;
 
@@ -452,6 +465,13 @@ class ReferenceCounter : public ReferenceCounterInterface,
     /// If this object is owned by us and stored in plasma, this contains all
     /// object locations.
     absl::flat_hash_set<NodeID> locations;
+    /// Nodes whose copy is being freed because the object's primary moved away
+    /// from them. Recovery must not pin these copies: the free can land right
+    /// after the pin and delete the copy that is then recorded as the primary.
+    /// A node leaves the set when it reports the copy removed, becomes the
+    /// primary again, or dies, and the set is cleared when the object goes out of
+    /// scope.
+    absl::flat_hash_set<NodeID> locations_being_freed;
     /// Set once a raylet subscribes to this object's locations. This acts like a
     /// prefilter. Inline objects would never have a subscription, so those objects
     /// that never had one could skip all subscriber related operations and
@@ -482,6 +502,11 @@ class ReferenceCounter : public ReferenceCounterInterface,
 
     /// Only set on owned objects; borrowers always see NOT_MOVABLE.
     MoveState move_state_ = MoveState::NOT_MOVABLE;
+
+    /// Only set on the generator object of a streaming generator task submitted with
+    /// `consume_once=True`. The objects the generator yields are created MOVABLE, while
+    /// the generator object itself stays NOT_MOVABLE.
+    bool yields_consume_once_ = false;
 
     /// The number of tasks that depend on this object that may be retried in
     /// the future (pending execution or finished but retryable). If the object
@@ -549,7 +574,9 @@ class ReferenceCounter : public ReferenceCounterInterface,
                               bool add_local_ref,
                               const std::optional<NodeID> &pinned_at_node_id,
                               const std::optional<std::string> &tensor_transport,
-                              MoveState move_state) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+                              MoveState move_state,
+                              bool yields_consume_once = false)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   void SetNestedRefInUseRecursive(ReferenceTable::iterator inner_ref_it)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);

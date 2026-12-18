@@ -603,6 +603,7 @@ class TestCheckpointRestore(unittest.TestCase):
             sandbox_id="id-123",
             checkpoint_path="/custom",
             leave_running=True,
+            remote=False,
             timeout_seconds=30.0,
         )
 
@@ -1188,32 +1189,31 @@ class TestCheckpointRestore(unittest.TestCase):
                 cpu=None,
                 memory=None,
                 ttl_seconds=None,
+                remote=None,
                 timeout_seconds=30.0,
             )
 
-    def test_checkpoint_returns_a_node_pinned_handle(self):
+    def test_checkpoint_remote_flag(self):
         sandbox_id, _ = self._create_mock_sandbox(rootless=False)
-        ckpt_dir = os.path.join(self.temp_dir, "handle_ckpt")
+        ckpt_dir = os.path.join(self.temp_dir, "remote_ckpt")
         stack, _, _ = self._fake_runsc()
-        with (
-            stack,
-            patch(
-                "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
-                return_value="node_A",
-            ),
-        ):
+        with stack:
             res = self.backend.checkpoint_sandbox(
-                sandbox_id, checkpoint_path=ckpt_dir, leave_running=True
+                sandbox_id,
+                checkpoint_path=ckpt_dir,
+                leave_running=True,
+                remote=True,
             )
-        assert isinstance(res["checkpoint_path"], sandbox_api.CheckpointPath)
-        assert res["checkpoint_path"].node_id == "node_A"
-        assert res["node_id"] == "node_A"
-        with open(os.path.join(ckpt_dir, "manifest.json")) as f:
-            manifest = json.load(f)
-        assert manifest["node_id"] == "node_A"
-        assert "remote" not in manifest
+            assert res["remote"] is True
+            assert isinstance(res["checkpoint_path"], sandbox_api.CheckpointPath)
+            assert res["checkpoint_path"].remote is True
 
-    def test_restore_on_another_node_is_rejected(self):
+            with open(os.path.join(ckpt_dir, "manifest.json")) as f:
+                manifest = json.load(f)
+            assert manifest["remote"] is True
+            assert "node_id" in manifest
+
+    def test_restore_remote_flag_allows_cross_node(self):
         ckpt_dir = os.path.join(self.temp_dir, "cross_node_ckpt")
         state_dir = os.path.join(ckpt_dir, "state")
         os.makedirs(state_dir, exist_ok=True)
@@ -1221,6 +1221,7 @@ class TestCheckpointRestore(unittest.TestCase):
             "version": "1.0",
             "image": "busybox:latest",
             "node_id": "node_A",
+            "remote": False,
             "config": {
                 "image": "busybox:latest",
                 "rootless": False,
@@ -1229,23 +1230,36 @@ class TestCheckpointRestore(unittest.TestCase):
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f)
 
-        stack, _, mock_popen = self._fake_runsc()
-        with (
-            stack,
-            patch(
-                "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
-                return_value="node_B",
-            ),
+        # Node mismatch with remote=False should raise SandboxError
+        with patch(
+            "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
+            return_value="node_B",
         ):
-            with pytest.raises(SandboxError, match="Checkpoints are node-local"):
+            with pytest.raises(
+                SandboxError, match="node-local checkpoint on node 'node_A'"
+            ):
                 self.backend.restore_sandbox(ckpt_dir)
-        assert not mock_popen.called
 
-    def test_top_level_restore_pins_to_the_checkpoint_node(self):
+            # Node mismatch with remote=True should be allowed
+            stack, _, mock_popen = self._fake_runsc()
+            with stack:
+                restored_id = self.backend.restore_sandbox(ckpt_dir, remote=True)
+            assert restored_id.startswith("ray-sandbox-")
+            assert mock_popen.call_count == 1
+
+    def test_top_level_restore_scheduling_strategy_local_vs_remote(self):
         valid_node_id = "a" * 56
-        ckpt = sandbox_api.CheckpointPath(
+        ckpt_local = sandbox_api.CheckpointPath(
             os.path.join(self.temp_dir, "ckpt_local"),
             node_id=valid_node_id,
+            remote=False,
+            cpu=2.0,
+            memory="1Gi",
+        )
+        ckpt_remote = sandbox_api.CheckpointPath(
+            os.path.join(self.temp_dir, "ckpt_remote"),
+            node_id=valid_node_id,
+            remote=True,
             cpu=2.0,
             memory="1Gi",
         )
@@ -1254,15 +1268,20 @@ class TestCheckpointRestore(unittest.TestCase):
             mock_remote = MagicMock()
             mock_options.return_value = mock_remote
 
-            sandbox_api.restore(ckpt)
+            # Restoring node-local CheckpointPath should attach NodeAffinitySchedulingStrategy
+            sandbox_api.restore(ckpt_local)
             call_kwargs = mock_options.call_args[1]
+            assert "scheduling_strategy" in call_kwargs
             strategy = call_kwargs["scheduling_strategy"]
             assert isinstance(strategy, NodeAffinitySchedulingStrategy)
             assert strategy.node_id == valid_node_id
             assert strategy.soft is False
-            # The checkpointed resources are reserved for the restored actor.
-            assert call_kwargs["num_cpus"] == 2.0
-            assert call_kwargs["memory"] == 1024**3
+
+            # Restoring remote CheckpointPath should NOT set scheduling_strategy
+            mock_options.reset_mock()
+            sandbox_api.restore(ckpt_remote)
+            call_kwargs = mock_options.call_args[1]
+            assert "scheduling_strategy" not in call_kwargs
 
     def test_sandbox_actor_forwards_config_on_restore(self):
         with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
@@ -1293,6 +1312,7 @@ class TestCheckpointRestore(unittest.TestCase):
                 cpu=None,
                 memory=None,
                 ttl_seconds=None,
+                remote=None,
                 timeout_seconds=30.0,
                 env={"MY_VAR": "VAL"},
                 workdir="/custom/workdir",
@@ -1514,6 +1534,212 @@ class TestCheckpointRestore(unittest.TestCase):
             with pytest.raises(SandboxCreationError, match="differs from the one"):
                 self.backend.restore_sandbox(ckpt_dir)
             assert mock_popen.call_count == 1
+
+    def test_top_level_remote_restore_of_an_unreadable_path_needs_resources(self):
+        # A plain path this process can't read: neither the manifest's nor a
+        # CheckpointPath's resources are available.
+        unreadable = os.path.join(self.temp_dir, "elsewhere", "ckpt")
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            with pytest.raises(SandboxError, match="cpu and memory explicitly"):
+                sandbox_api.restore(unreadable, remote=True)
+            assert not mock_options.called
+
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(unreadable, remote=True, cpu=2.0, memory="1Gi")
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["num_cpus"] == 2.0
+            assert call_kwargs["memory"] == 1024**3
+            assert "scheduling_strategy" not in call_kwargs
+
+    def test_remote_checkpoint_needs_an_explicit_path(self):
+        sandbox_id, _ = self._create_mock_sandbox(rootless=False)
+        stack, mock_run, _ = self._fake_runsc()
+        with stack:
+            # The default location is node-local: another node couldn't
+            # restore from it.
+            with pytest.raises(
+                SandboxError, match="remote=True needs a checkpoint_path"
+            ):
+                self.backend.checkpoint_sandbox(sandbox_id, remote=True)
+            # A blank or relative path resolves against this worker's cwd.
+            for path in ("   ", "rel_remote_ckpt"):
+                with pytest.raises(SandboxError, match="absolute checkpoint_path"):
+                    self.backend.checkpoint_sandbox(
+                        sandbox_id, checkpoint_path=path, remote=True
+                    )
+        assert not self._runsc_calls(mock_run, "checkpoint")
+
+    def test_remote_comes_after_timeout_seconds(self):
+        # A positional (path, leave_running, timeout_seconds) call must not
+        # bind the timeout to remote.
+        import inspect
+
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        for fn in (
+            actor_class.checkpoint,
+            SandboxRuntime.checkpoint,
+            SandboxRuntime.restore,
+            GVisorSandboxBackend.checkpoint_sandbox,
+            GVisorSandboxBackend.restore_sandbox,
+        ):
+            names = list(inspect.signature(fn).parameters)
+            assert names.index("timeout_seconds") < names.index("remote"), fn
+
+    def test_top_level_restore_prefers_a_readable_manifest(self):
+        # A CheckpointPath from node A, whose path a later checkpoint on node
+        # B replaced: the manifest on disk wins.
+        ckpt_dir = os.path.join(self.temp_dir, "replaced_slot")
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(
+                {
+                    "node_id": "b" * 56,
+                    "remote": False,
+                    "config": {"image": "busybox:latest", "cpu": 2.0, "memory": "2Gi"},
+                },
+                f,
+            )
+        stale = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="a" * 56, remote=True, cpu=1.0, memory="1Gi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(stale)
+        call_kwargs = mock_options.call_args[1]
+        assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+        assert call_kwargs["num_cpus"] == 2.0
+        assert call_kwargs["memory"] == 2 * 1024**3
+
+    def _write_manifest(self, name, manifest):
+        ckpt_dir = os.path.join(self.temp_dir, name)
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        return ckpt_dir
+
+    def test_top_level_restore_ignores_this_nodes_unrelated_local_checkpoint(self):
+        # Nodes A and B each keep a node-local checkpoint at the same path.
+        # Restoring B's from a task on A must not read A's manifest.
+        ckpt_dir = self._write_manifest(
+            "local_collision_slot",
+            {
+                "node_id": "a" * 56,
+                "remote": False,
+                "config": {"image": "alpine:3.20", "cpu": 0.5, "memory": "256Mi"},
+            },
+        )
+        cp_b = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="b" * 56, remote=False, cpu=1.5, memory="512Mi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="a" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+            assert call_kwargs["num_cpus"] == 1.5
+            assert call_kwargs["memory"] == 512 * 1024**2
+
+            # From a third node, the manifest can only be on shared storage,
+            # where a later checkpoint replaced the one cp_b names.
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="c" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "a" * 56
+            assert call_kwargs["num_cpus"] == 0.5
+
+    def test_top_level_restore_reads_a_manifest_without_remote_as_node_local(self):
+        # A manifest from before "remote" existed replaced a remote slot, as
+        # GVisorSandboxBackend.restore_sandbox() reads it.
+        ckpt_dir = self._write_manifest(
+            "pre_remote_slot",
+            {"node_id": "b" * 56, "config": {"cpu": 1.0, "memory": "1Gi"}},
+        )
+        stale = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="a" * 56, remote=True, cpu=1.0, memory="1Gi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(stale)
+        call_kwargs = mock_options.call_args[1]
+        assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+
+    def test_top_level_restore_falls_back_when_the_manifest_is_unreadable(self):
+        # On shared storage, the manifest may belong to another user (0600).
+        handle = sandbox_api.CheckpointPath(
+            os.path.join(self.temp_dir, "foreign_ckpt"),
+            node_id="a" * 56,
+            remote=True,
+            cpu=3.0,
+            memory="1Gi",
+        )
+        with (
+            patch.object(sandbox_api.Sandbox, "options") as mock_options,
+            patch.object(
+                sandbox_api,
+                "load_checkpoint_manifest",
+                side_effect=PermissionError("Permission denied"),
+            ),
+        ):
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(handle)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["num_cpus"] == 3.0
+            assert "scheduling_strategy" not in call_kwargs
+            # The handle's remote=True only decides scheduling here: the
+            # worker reads the manifest, which a later node-local checkpoint
+            # at the same path may have changed.
+            remote_kwargs = mock_options.return_value.remote.call_args.kwargs
+            assert remote_kwargs["remote"] is None
+
+            # A plain path gets an error that says what to pass instead.
+            with pytest.raises(SandboxError, match="pass the CheckpointPath"):
+                sandbox_api.restore(str(handle))
+
+    def test_sandbox_actor_forwards_image_and_disk_on_restore(self):
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
+            mock_rt = mock_rt_cls.return_value
+            mock_rt.restore.return_value = "sb-restored-id"
+            actor_class(restore_from="/test/ckpt", image="other:tag", disk=0)
+            restore_kwargs = mock_rt.restore.call_args.kwargs
+            # Passed on, so that restore rejects them instead of ignoring them.
+            assert restore_kwargs["image"] == "other:tag"
+            assert restore_kwargs["disk"] == 0
+
+            mock_rt.restore.reset_mock()
+            actor_class(restore_from="/test/ckpt")
+            restore_kwargs = mock_rt.restore.call_args.kwargs
+            assert "image" not in restore_kwargs
+            assert "disk" not in restore_kwargs
+            assert "rootless" not in restore_kwargs
+
+    def test_sandbox_actor_forwards_rootless_on_restore(self):
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        with (
+            patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls,
+            patch("ray.get_gpu_ids", return_value=[]),
+        ):
+            mock_rt = mock_rt_cls.return_value
+            mock_rt.restore.return_value = "sb-restored-id"
+            # Passed on, so that restore rejects it instead of ignoring it.
+            actor_class(restore_from="/test/ckpt", rootless=True)
+            assert mock_rt.restore.call_args.kwargs["rootless"] is True
+
+            # Create still defaults to rootless.
+            mock_rt.create.return_value = "sb-created-id"
+            actor_class(image="busybox:latest")
+            assert mock_rt.create.call_args.kwargs["rootless"] is True
 
 
 if __name__ == "__main__":

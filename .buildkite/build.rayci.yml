@@ -11,13 +11,11 @@ steps:
       - ./ci/build/copy_build_artifacts.sh wheel
     array:
       python:
-        # py3.10 wheels still go to S3 for downstream image builds (the Anyscale
-        # runtime images install them). They are no longer released to PyPI.
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     depends_on:
       - ray-wheel-build($)
       - forge
@@ -30,6 +28,7 @@ steps:
   - name: ray-cpp-core-build
     label: "wanda: cpp core (x86_64)"
     wanda: ci/docker/ray-cpp-core.wanda.yaml
+    # TODO: drop after the move to manylinux_2_28 (see _forge.rayci.yml).
     depends_on: bazel-glibc217-x86_64
     env_file: rayci.env
     env:
@@ -44,7 +43,7 @@ steps:
     wanda: ci/docker/ray-cpp-wheel.wanda.yaml
     env_file: rayci.env
     env:
-      PYTHON_VERSION: "3.10"  # Used for upstream images; wheel is Python-agnostic
+      PYTHON_VERSION: "3.11"  # Used for upstream images; wheel is Python-agnostic
       ARCH_SUFFIX: ""
       HOSTTYPE: "x86_64"
     tags:
@@ -52,7 +51,7 @@ steps:
       - linux_wheels
       - oss
     depends_on:
-      - ray-core-build(python=3.10)
+      - ray-core-build(python=3.11)
       - ray-cpp-core-build
       - ray-java-build
       - ray-dashboard-build
@@ -93,11 +92,11 @@ steps:
     wanda: ci/docker/ray-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -111,18 +110,21 @@ steps:
       - raycpubase($)
 
   - name: ray-image-tpu-build
-    label: "wanda: ray py{{array.python}} tpu (x86_64)"
+    label: "wanda: ray py{{array.python}} {{array.tpu}} (x86_64)"
     wanda: ci/docker/ray-image-tpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
+      TPU_PLATFORM: "{{array.tpu}}"
       ARCH_SUFFIX: ""
     tags:
       - python_dependencies
@@ -132,7 +134,8 @@ steps:
       - ray-wheel-build($)
       - raytpubase($)
 
-  - label: ":tapioca: smoke test: ray tpu image"
+  - label: ":tapioca: smoke test: ray-py{{array.python}}-{{array.tpu}}"
+    key: ray_tpu_image_smoke_test
     instance_type: small
     tags:
       - python_dependencies
@@ -140,11 +143,137 @@ steps:
       - oss
     commands:
       - aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin 029272617770.dkr.ecr.us-west-2.amazonaws.com
-      - docker run --rm
-        "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py3.10-tpu
-        /bin/bash -c "python -c \"import ray; print('ray', ray.__version__); import jax; print('jax', jax.__version__)\""
+      - |
+        docker run --rm -i "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py{{array.python}}-{{array.tpu}} /bin/bash -euo pipefail <<'SMOKE_EOF'
+        if pip show cupy-cuda12x fastrlock cuda-pathfinder >/dev/null 2>&1; then
+          echo "Unexpected CUDA packages installed" >&2
+          exit 1
+        fi
+        pip check
+        # Keep requirements_compiled.txt aligned with the lock's index
+        # directives and free of a ray pin (matching CPU/CUDA images).
+        test -r /home/ray/python_depset.lock
+        test -r /home/ray/requirements_compiled.txt
+        test -s /home/ray/requirements_compiled.txt
+        diff -u \
+          <(awk '/^--(extra-index-url|find-links) /' /home/ray/python_depset.lock) \
+          <(awk '/^--(extra-index-url|find-links) /' /home/ray/requirements_compiled.txt)
+        if grep -qi '^ray==' /home/ray/requirements_compiled.txt; then
+          echo "Unexpected ray pin in /home/ray/requirements_compiled.txt" >&2
+          exit 1
+        fi
+        # The Ray wheel is installed with --no-deps and pip check skips extras, so
+        # check that the image satisfies every non-CUDA ray[all] extra.
+        python - <<'PYEOF'
+        import importlib.metadata as md
+        from packaging.requirements import Requirement
+
+        # cgraph and adag need cupy-cuda12x, all and all-cpp include them, and
+        # ray[all] leaves out cpp and llm.
+        skipped = {"all", "all-cpp", "cpp", "llm", "cgraph", "adag"}
+        unmet = set()
+
+
+        def check(dist, extra):
+            for req in map(Requirement, md.requires(dist) or []):
+                if req.marker and not req.marker.evaluate({"extra": extra}):
+                    continue
+                try:
+                    installed = md.version(req.name)
+                except md.PackageNotFoundError:
+                    unmet.add(f"{dist}[{extra}] requires {req}: not installed")
+                    continue
+                # Match pip check: accept installed pre-releases even on packaging < 26.
+                if not req.specifier.contains(installed, prereleases=True):
+                    unmet.add(f"{dist}[{extra}] requires {req}: found {installed}")
+                # For example uvicorn[standard], whose extra pulls in uvloop.
+                for sub_extra in req.extras:
+                    check(req.name, sub_extra)
+
+
+        extras = sorted(set(md.metadata("ray").get_all("Provides-Extra")) - skipped)
+        for extra in extras:
+            check("ray", extra)
+        assert not unmet, "\n".join(sorted(unmet))
+        print("ray extras satisfied:", ",".join(extras))
+        PYEOF
+        case "{{array.tpu}}" in
+          tpu-jax)
+            if pip show torch torchvision torch-tpu >/dev/null 2>&1; then
+              echo "Unexpected PyTorch/TorchTPU packages installed in tpu-jax image" >&2
+              exit 1
+            fi
+            python - <<'PYEOF'
+        import importlib.metadata as md
+        import flax, jax, libtpu, optax, orbax.checkpoint, ray, tpu_info
+        from packaging.requirements import Requirement
+
+        reqs = [
+            r
+            for s in (md.requires("jax") or [])
+            for r in [Requirement(s)]
+            if r.marker and r.marker.evaluate({"extra": "tpu"})
+        ]
+        assert reqs, "jax[tpu] extra metadata missing"
+        bad = [
+            f"{r} (installed {md.version(r.name)})"
+            for r in reqs
+            if not r.specifier.contains(md.version(r.name), prereleases=True)
+        ]
+        assert not bad, f"jax[tpu] extra mismatch: {bad}"
+        print(
+            "ray",
+            ray.__version__,
+            "jax",
+            jax.__version__,
+            "libtpu",
+            md.version("libtpu"),
+            "tpu-info",
+            md.version("tpu-info"),
+        )
+        PYEOF
+            ;;
+          tpu-torch)
+            test -e /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
+            if pip show jax jaxlib flax optax orbax-checkpoint >/dev/null 2>&1; then
+              echo "Unexpected JAX packages installed in tpu-torch image" >&2
+              exit 1
+            fi
+            LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 python -W "error::UserWarning:torch_tpu" - <<'PYEOF'
+        import importlib.metadata as md
+        import libtpu, ray, torch, torch_tpu, torchvision, tpu_info
+
+        print(
+            "ray",
+            ray.__version__,
+            "torch",
+            torch.__version__,
+            "torch-tpu",
+            md.version("torch-tpu"),
+            "libtpu",
+            md.version("libtpu"),
+            "tpu-info",
+            md.version("tpu-info"),
+        )
+        PYEOF
+            ;;
+          *)
+            echo "Unexpected TPU platform: {{array.tpu}}" >&2
+            exit 1
+            ;;
+        esac
+        SMOKE_EOF
+    array:
+      python:
+        - "3.11"
+        - "3.12"
+        - "3.13"
+        - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     depends_on:
-      - ray-image-tpu-build(python=3.10)
+      - ray-image-tpu-build($)
       - forge
 
   - name: ray-image-cuda-build
@@ -152,7 +281,6 @@ steps:
     wanda: ci/docker/ray-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -189,7 +317,6 @@ steps:
       - bazel run //ci/ray_ci/automation:push_ray_image --
         --python-version {{array.python}}
         --platform cpu
-        --platform tpu
         --platform cu11.8.0-cudnn8
         --platform cu12.1.1-cudnn8
         --platform cu12.3.2-cudnn9
@@ -210,8 +337,56 @@ steps:
         - "3.14"
     depends_on:
       - ray-image-cpu-build($)
-      - ray-image-tpu-build($)
       - ray-image-cuda-build($)
+    tags:
+      - python_dependencies
+      - docker
+      - oss
+      - skip-on-premerge
+
+  # Python 3.15 only has cpu images for now: no CUDA until cupy ships cp315
+  # wheels, and no TPU yet.
+  - label: ":crane: publish: ray py{{array.python}} (x86_64)"
+    key: ray_images_py315_push
+    instance_type: small
+    commands:
+      - bazel run //.buildkite:copy_files -- --destination docker_login
+      - bazel run //ci/ray_ci/automation:push_ray_image --
+        --python-version {{array.python}}
+        --platform cpu
+        --image-type ray
+        --architecture x86_64
+    array:
+      python:
+        - "3.15"
+    depends_on:
+      - ray-image-cpu-build($)
+    tags:
+      - python_dependencies
+      - docker
+      - oss
+      - skip-on-premerge
+
+  - label: ":crane: publish: ray py{{array.python}} tpu (x86_64)"
+    key: ray_tpu_images_push
+    instance_type: small
+    commands:
+      - bazel run //.buildkite:copy_files -- --destination docker_login
+      - bazel run //ci/ray_ci/automation:push_ray_image --
+        --python-version {{array.python}}
+        --platform tpu-jax
+        --platform tpu-torch
+        --image-type ray
+        --architecture x86_64
+    array:
+      python:
+        - "3.11"
+        - "3.12"
+        - "3.13"
+        - "3.14"
+    depends_on:
+      - ray-image-tpu-build($)
+      - ray_tpu_image_smoke_test($)
     tags:
       - python_dependencies
       - docker
@@ -223,7 +398,6 @@ steps:
     wanda: ci/docker/ray-extra-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -245,7 +419,6 @@ steps:
     wanda: ci/docker/ray-extra-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"

@@ -73,6 +73,9 @@ def worker_stats_from_exec_stats(
 class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
     """Map phase of a shuffle: partition inputs and group shards by partition.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``plan_disk_hash_shuffle_map`` is the disk-based replacement.
+
     Each map task splits its input into num_partitions shards.  Shards land in a
     per-partition staging queue as tasks finish.  Once upstream is done and no
     map tasks remain, each staging queue is drained and merged into a single
@@ -86,8 +89,9 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
         block_transformer: Optional transform applied to each non-empty input
             block before partitioning (e.g. map-side partial aggregation).
             May change the block schema.
-        map_runtime_env: Optional runtime_env for map tasks; useful to
-            isolate map workers from other ops.
+        combine_input_blocks: Whether a map task partitions its input blocks
+            as one table instead of one by one. Needed when ``partition_fn``
+            orders the rows of each shard, as the range sort does.
         map_cpus: CPU request per map task.
         peak_memory_multiplier: Multiplier applied to a task's input bytes to
             derive its memory request.
@@ -104,7 +108,7 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
         num_partitions: int,
         partition_fn: PartitionFn,
         block_transformer: Optional[BlockTransformer] = None,
-        map_runtime_env: Optional[Dict[str, Any]] = None,
+        combine_input_blocks: bool = False,
         map_cpus: float = _DEFAULT_SHUFFLE_MAP_TASK_NUM_CPUS,
         peak_memory_multiplier: float = SHUFFLE_PEAK_MEMORY_MULTIPLIER,
         name: str = "ShuffleMap",
@@ -118,10 +122,10 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
         self._num_partitions: int = num_partitions
         self._partition_fn: PartitionFn = partition_fn
         self._block_transformer: Optional[BlockTransformer] = block_transformer
+        self._combine_input_blocks: bool = combine_input_blocks
 
         # -- Map task config -------------------------------------------------
         self._shuffle_map_task_num_cpus: float = map_cpus
-        self._map_runtime_env: Optional[Dict[str, Any]] = map_runtime_env
         self._peak_memory_multiplier: float = peak_memory_multiplier
 
         # -- Pre-map merge ---------------------------------------------------
@@ -240,9 +244,6 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
             ray_options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
                 target_node_id, soft=True
             )
-        if self._map_runtime_env is not None:
-            ray_options["runtime_env"] = self._map_runtime_env
-
         ray_options = merge_label_selector(
             ray_options, self.data_context.execution_options.label_selector
         )
@@ -253,6 +254,7 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
             num_partitions=self._num_partitions,
             compression=self.data_context.shuffle_compression,
             block_transformer=self._block_transformer,
+            combine_input_blocks=self._combine_input_blocks,
         )
         metadata_ref = map_refs[0]
         partition_refs = list(map_refs[1:])
