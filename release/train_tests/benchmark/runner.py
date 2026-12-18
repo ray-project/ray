@@ -16,6 +16,10 @@ from benchmark_factory import BenchmarkFactory
 
 logger = ContextLoggerAdapter(logging.getLogger(__name__))
 
+# Checkpoint file that holds the train data iterator state, for mid-epoch
+# resumption.
+DATA_STATE_FILE = "data_state.json"
+
 
 class TrainLoopRunner:
     """Generic runner that sets up the training loop scaffolding.
@@ -36,6 +40,12 @@ class TrainLoopRunner:
 
         # Performance metrics
         self._metrics = collections.defaultdict(lambda: Timer())
+
+        # Rows and label sum this worker received per epoch, for
+        # `verify_training_rows`. Summed across workers at the end of the run.
+        self._received_rows_per_epoch = collections.defaultdict(int)
+        self._received_label_sum_per_epoch = collections.defaultdict(int)
+        self._received_totals: Optional[torch.Tensor] = None
 
         checkpoint = ray.train.get_checkpoint()
         if checkpoint:
@@ -141,9 +151,12 @@ class TrainLoopRunner:
         train_dataloader = self.factory.get_train_dataloader()
         train_dataloader = self._wrap_dataloader(train_dataloader, train=True)
 
-        # Skip through batches if we restored to a middle of the epoch.
-        # TODO: Compare this baseline to the data checkpointing approach once we have it.
-        if self._num_batches_to_skip:
+        # Skip through batches if we restored to a middle of the epoch. With
+        # mid-epoch resumption, Ray Data skips the yielded rows instead.
+        if (
+            self._num_batches_to_skip
+            and not self.factory.dataloader_factory.supports_mid_epoch_resume()
+        ):
             if ray.train.get_context().get_world_rank() == 0:
                 logger.info(f"Skipping {self._num_batches_to_skip} batches...")
 
@@ -158,6 +171,14 @@ class TrainLoopRunner:
                     next(train_dataloader)
 
         for batch in train_dataloader:
+            if self.benchmark_config.verify_training_rows:
+                _, labels = batch
+                self._received_rows_per_epoch[self._train_epoch_idx] += len(labels)
+                # Stays a device tensor, so counting doesn't sync every step.
+                self._received_label_sum_per_epoch[self._train_epoch_idx] += labels.sum(
+                    dtype=torch.int64
+                )
+
             with self._metrics["train/step"].timer():
                 if not self.benchmark_config.skip_train_step:
                     self._train_step(batch)
@@ -271,6 +292,14 @@ class TrainLoopRunner:
             "global_rows_processed_this_epoch"
         ]
 
+        data_state_path = os.path.join(local_dir, DATA_STATE_FILE)
+        if (
+            self.factory.dataloader_factory.supports_mid_epoch_resume()
+            and os.path.exists(data_state_path)
+        ):
+            with open(data_state_path, "r") as f:
+                self.factory.dataloader_factory.set_train_data_state(json.load(f))
+
         with open(os.path.join(local_dir, "metrics.json"), "r") as f:
             metrics_json = json.load(f)
 
@@ -292,7 +321,14 @@ class TrainLoopRunner:
 
         self._save_training_state(local_dir)
 
+        # Every rank saves its part of the data iterator state.
+        data_state = self.factory.dataloader_factory.get_train_data_state()
+
         if ray.train.get_context().get_world_rank() == 0:
+            if data_state is not None:
+                with open(os.path.join(local_dir, DATA_STATE_FILE), "w") as f:
+                    json.dump(data_state, f)
+
             run_state = {
                 "epoch": self._train_epoch_idx,
                 "batch_idx": self._train_batch_idx,
@@ -334,7 +370,26 @@ class TrainLoopRunner:
             if ray.train.get_context().get_world_rank() == 0:
                 logger.info(pprint.pformat(self.get_metrics(), indent=2))
 
+        if self.benchmark_config.verify_training_rows:
+            self._sum_received_across_workers()
+
         self._cleanup()
+
+    def _sum_received_across_workers(self):
+        num_epochs = self.benchmark_config.num_epochs
+        totals = torch.tensor(
+            [
+                [
+                    self._received_rows_per_epoch[epoch],
+                    int(self._received_label_sum_per_epoch[epoch]),
+                ]
+                for epoch in range(num_epochs)
+            ],
+            dtype=torch.int64,
+            device=ray.train.torch.get_device(),
+        )
+        torch.distributed.all_reduce(totals)
+        self._received_totals = totals.cpu()
 
     def get_metrics(self, dataset_creation_time: float = 0.0) -> Dict[str, float]:
         # TODO: These metrics should be aggregated across training workers.
@@ -388,6 +443,11 @@ class TrainLoopRunner:
         )
         if restoration_time > 0:
             metrics["checkpoint/restoration_time"] = restoration_time
+
+        if self._received_totals is not None:
+            for epoch, (rows, label_sum) in enumerate(self._received_totals.tolist()):
+                metrics[f"verify/epoch_{epoch}/received_rows"] = rows
+                metrics[f"verify/epoch_{epoch}/received_label_sum"] = label_sum
 
         # Dataloader metrics (ex: Ray Data stats)
         metrics.update(self.factory.get_dataloader_metrics())

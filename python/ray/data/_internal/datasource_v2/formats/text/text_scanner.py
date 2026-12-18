@@ -1,7 +1,7 @@
 """The text ``Scanner``: the read's options plus the optimizer's pushdowns."""
 
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Tuple
 
 import pyarrow as pa
 from pyarrow.fs import FileSystem
@@ -38,6 +38,7 @@ class TextScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdown):
     drop_empty_lines: bool = True
     filesystem: Optional[FileSystem] = None
     synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
+    open_stream_args: Dict[str, Any] = field(default_factory=dict)
 
     @override
     def _create_partition_pruner(self) -> Optional[FilePruner]:
@@ -76,4 +77,5 @@ class TextScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdown):
             partition_predicate=self.partition_predicate,
             synthesized_columns=self.synthesized_columns,
             schema=self.schema,
+            open_stream_args=self.open_stream_args,
         )
