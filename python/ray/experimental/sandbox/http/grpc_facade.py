@@ -95,6 +95,11 @@ _WAIT_MAX_SECONDS = 55.0
 # actor that is not answering before reporting "still running".
 _POLL_GRACE_SECONDS = 0.5
 _SCHEDULING_GRACE_SECONDS = 10.0
+# How long SandboxGetTaskId holds a call for a sandbox that is still booting,
+# and how much longer it waits for a host that has not answered, such as one
+# that is still being scheduled. A caller with a deadline gets less of both.
+_TASK_ID_HOLD_SECONDS = 5.0
+_TASK_ID_GRACE_SECONDS = 5.0
 _PULL_TIMEOUT_SECONDS = 1800.0
 _START_TIMEOUT_SECONDS = 120.0
 _READ_BOUND_SECONDS = 600.0
@@ -411,6 +416,11 @@ def _job_stream(info: Dict[str, Any], want_stdout: bool) -> bytes:
         return b""
     if info.get("failure_code") == "file_not_found":
         return _fs_error("NotFound", "path does not exist")
+    if info.get("failure_code") == "too_large":
+        # The kind the client SDK raises its file-too-large error for.
+        return _fs_error(
+            "FileTooLarge", info.get("error") or "file exceeds the size limit"
+        )
     return _fs_error("Other", info.get("error") or "file operation failed")
 
 
@@ -687,6 +697,7 @@ class _ControlServicer(ModalClientServicer):
         host_settings: HostSettings = {
             "max_output_bytes": settings.max_output_bytes,
             "max_exec_history": settings.max_exec_history,
+            "max_exec_history_bytes": settings.max_exec_history_bytes,
             "max_file_bytes": settings.max_file_bytes,
         }
         handle = await asyncio.to_thread(
@@ -711,9 +722,24 @@ class _ControlServicer(ModalClientServicer):
     @_rpc
     async def SandboxGetTaskId(self, request: Any, grpc_context: Any) -> Any:
         handle = await self._state.require_handle(request.sandbox_id)
+        hold, grace = _TASK_ID_HOLD_SECONDS, _TASK_ID_GRACE_SECONDS
+        # Ray Serve's context does not report the caller's deadline.
+        time_remaining = getattr(grpc_context, "time_remaining", None)
+        remaining = time_remaining() if time_remaining is not None else None
+        if remaining is not None:
+            # Answer a caller before its deadline, with the empty task id it
+            # polls on rather than DEADLINE_EXCEEDED: the hold and the wait
+            # for the host get a third of its time each.
+            hold = min(hold, remaining / 3)
+            grace = min(grace, remaining / 3)
         try:
+            # The SDK sleeps half a second after every empty answer, so hold
+            # the call until the sandbox runs or fails rather than answer on
+            # each step of its boot.
             info = await _bounded(
-                handle.describe.remote(wait_seconds=1.0), extra_wait=1.0
+                handle.describe.remote(wait_seconds=hold, until_booted=True),
+                extra_wait=hold,
+                grace=grace,
             )
         except _RpcError as exc:
             if exc.code != StatusCode.UNAVAILABLE:

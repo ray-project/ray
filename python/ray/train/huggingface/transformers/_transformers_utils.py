@@ -20,9 +20,11 @@ try:
     import transformers.trainer
     from transformers import Trainer
     from transformers.trainer_callback import TrainerCallback
+    from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 except ImportError as e:
     TRANSFORMERS_IMPORT_ERROR = e
     TrainerCallback = object
+    PREFIX_CHECKPOINT_DIR = "checkpoint"
 
 if TYPE_CHECKING:
     from transformers import TrainerControl, TrainerState, TrainingArguments
@@ -94,11 +96,15 @@ class RayTrainReportCallback(TrainerCallback):
             for log in state.log_history:
                 metrics.update(log)
 
-            # Copy ckpt files and construct a Ray Train Checkpoint
-            source_ckpt_path = transformers.trainer.get_last_checkpoint(args.output_dir)
-            if source_ckpt_path is not None:
+            # Copy ckpt files for the current step and construct a Ray Train Checkpoint.
+            checkpoint_dir = (
+                Path(args.output_dir) / f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
+                if args.output_dir is not None
+                else None
+            )
+            if checkpoint_dir is not None and checkpoint_dir.is_dir():
                 target_ckpt_path = Path(tmpdir, self.CHECKPOINT_NAME).as_posix()
-                shutil.copytree(source_ckpt_path, target_ckpt_path)
+                shutil.copytree(checkpoint_dir, target_ckpt_path)
                 checkpoint = Checkpoint.from_directory(tmpdir)
             else:
                 checkpoint = None
