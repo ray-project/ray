@@ -1,3 +1,4 @@
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -16,6 +17,8 @@ def accepts_nulls(value):
         pytest.param(col("r") > 0, True, id="greater"),
         pytest.param(0 < col("r"), True, id="flipped"),
         pytest.param(col("r") == 0, True, id="equal"),
+        pytest.param(col("r") == lit(None), True, id="null_column_vs_none"),
+        pytest.param(lit(None) == lit(None), False, id="none_vs_none"),
         pytest.param(col("r") <= 0, True, id="less_equal"),
         pytest.param(col("r") >= col("l"), True, id="cross_side"),
         pytest.param(col("r").is_not_null(), True, id="is_not_null"),
@@ -67,6 +70,44 @@ def test_null_rejection_depends_on_the_requested_columns():
     assert not predicate._is_null_rejecting({"r"})
     assert predicate._is_null_rejecting({"r", "l"})
     assert not predicate._is_null_rejecting(set())
+
+
+def test_none_literal_equality_can_keep_null_rows_in_pandas():
+    block = pd.DataFrame({"r": [None, None]}, dtype="float64")
+    predicate = (lit(None) == lit(None)) | (col("r") > 0)
+
+    assert block[eval_expr(predicate, block)].equals(block)
+    assert not predicate._is_null_rejecting({"r"})
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(col("flag") & (col("l") > 0), id="null_and_unknown"),
+        pytest.param(col("flag") & col("other"), id="both_null_and"),
+        pytest.param(col("flag") | col("other"), id="both_null_or"),
+        pytest.param(col("label") == "yes", id="string_equality"),
+    ],
+)
+def test_null_boolean_and_string_columns(predicate):
+    block = pa.table(
+        {
+            "flag": pa.nulls(2, type=pa.bool_()),
+            "other": pa.nulls(2, type=pa.bool_()),
+            "label": pa.nulls(2, type=pa.string()),
+            "l": [-1, 1],
+        }
+    )
+    # Keep Python None values in object columns even when pandas infers strings.
+    objects = pd.DataFrame(block.to_pydict(), dtype=object)
+    nullable = objects.astype(
+        {"flag": "boolean", "other": "boolean", "label": "string"}
+    )
+
+    assert predicate._is_null_rejecting({"flag", "other", "label"})
+    assert block.filter(eval_expr(predicate, block)).to_pylist() == []
+    assert objects[eval_expr(predicate, objects)].empty
+    assert nullable[eval_expr(predicate, nullable)].empty
 
 
 @pytest.mark.parametrize(
