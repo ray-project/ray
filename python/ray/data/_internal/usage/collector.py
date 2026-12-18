@@ -199,7 +199,7 @@ _EXECUTION_SETTINGS: Dict[str, Callable[["StreamingExecutor"], Any]] = {
         executor.ray_data_reconstruction_enabled
     ),
     "checkpoint_enabled": lambda executor: executor.checkpoint_config is not None,
-    "checkpoint_backend": lambda executor: (
+    "checkpoint_storage_backend": lambda executor: (
         config.backend.value if (config := executor.checkpoint_config) else None
     ),
     "checkpoint_write_num_threads": _checkpoint_write_num_threads,

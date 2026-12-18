@@ -283,7 +283,7 @@ def test_checkpoint_settings_recorded(
 
     (context,) = _recorded_contexts(mock_record)
     assert context["checkpoint_enabled"] is True
-    assert context["checkpoint_backend"] == "FILE_STORAGE"
+    assert context["checkpoint_storage_backend"] == "FILE_STORAGE"
     assert context["checkpoint_write_num_threads"] == 3
 
 
@@ -309,7 +309,7 @@ def test_checkpoint_settings_off_without_checkpointed_write(
 
     context = _recorded_contexts(mock_record)[-1]
     assert context["checkpoint_enabled"] is False
-    assert context["checkpoint_backend"] is None
+    assert context["checkpoint_storage_backend"] is None
     assert context["checkpoint_write_num_threads"] is None
 
 
