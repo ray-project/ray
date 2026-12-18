@@ -689,7 +689,11 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         pass
 
     @override
-    def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
+    def _enqueue_reconstruction_output(
+        self, bundle: RefBundle, task_index: Optional[int]
+    ):
+        # only the actor only backend supports retrying tasks (in which case the task_index can be None), task_index can not be None for other backends.
+        assert task_index is not None, bundle
         self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
 

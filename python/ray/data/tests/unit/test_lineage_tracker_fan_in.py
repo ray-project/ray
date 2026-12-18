@@ -1115,5 +1115,138 @@ def test_re_execution_without_queued_input_for_a_finished_plan_raises():
         tracker.register_task_submission("split", _SEED_OUTPUT, plan)
 
 
+# ---------------------------------------------------------------------------
+# A failed child that reuses its surviving inputs re-runs only the lost ones
+# ---------------------------------------------------------------------------
+
+_REUSE_SEEDS = ["seed_0", "seed_1", "seed_2"]
+_REUSE_CHILD = "reusing_child"
+
+
+def _fan_in_three_seeds(
+    tracker: LineageTracker, outputs_per_seed: int = 1
+) -> List[ParentBlockOutput]:
+    """Run every seed, then submit the child on all of their outputs."""
+    deps = []
+    for seed in _REUSE_SEEDS:
+        tracker.register_task_submission(seed, [], None)
+        for index in range(outputs_per_seed):
+            tracker.register_block_queued(seed, index)
+            deps.append(ParentBlockOutput(seed, index))
+        tracker.register_task_complete(seed, num_outputs=outputs_per_seed)
+    tracker.register_task_submission(_REUSE_CHILD, deps, None)
+    return deps
+
+
+def _release_child(
+    tracker: LineageTracker, deps: List[ParentBlockOutput], plan: str
+) -> None:
+    """Queue the child's whole input under ``plan`` and submit its re-run, as
+    the producer operator does once every input is withheld."""
+    for dep in deps:
+        tracker.register_block_queued(
+            dep.parent_lineage_task_id, dep.output_index, plan
+        )
+    tracker.register_task_submission(_REUSE_CHILD, deps, plan)
+
+
+@pytest.mark.parametrize(
+    "outputs_per_seed, reused_indices, expected_seeds",
+    [
+        pytest.param(1, {0, 2}, [_REUSE_SEEDS[1]], id="some_reused"),
+        pytest.param(1, {0, 1, 2}, [], id="all_reused"),
+        pytest.param(1, set(), _REUSE_SEEDS, id="none_reused"),
+        # A parent is traced if any of its outputs to the task is lost.
+        pytest.param(
+            2, {0, 2, 3, 4, 5}, [_REUSE_SEEDS[0]], id="one_of_two_outputs_lost"
+        ),
+    ],
+)
+def test_parents_of_reused_inputs_are_not_traced(
+    outputs_per_seed, reused_indices, expected_seeds
+):
+    """Only the parents of inputs the failed child doesn't reuse re-run. The
+    plan still owes the child every input, reused ones included, so whichever
+    input completes the set releases them all through the same queued
+    registration, and the plan then owes nothing more."""
+    tracker = LineageTracker()
+    deps = _fan_in_three_seeds(tracker, outputs_per_seed)
+
+    seeds, plan = tracker.register_task_failed(
+        _REUSE_CHILD,
+        reused_inputs={deps[index] for index in reused_indices},
+    )
+
+    assert seeds == expected_seeds
+    for seed in _REUSE_SEEDS:
+        assert tracker.get_pending_children(seed, plan) == {_REUSE_CHILD: deps}
+    _release_child(tracker, deps, plan)
+    for seed in _REUSE_SEEDS:
+        assert tracker.get_pending_children(seed, plan) == {}
+
+
+def test_reused_input_must_be_an_input_of_the_task():
+    tracker = LineageTracker()
+    _fan_in_three_seeds(tracker)
+
+    with pytest.raises(ValueError, match="does not consume the reused inputs"):
+        tracker.register_task_failed(
+            _REUSE_CHILD, reused_inputs={ParentBlockOutput("other", 0)}
+        )
+
+
+def test_retrace_through_a_child_waiting_on_reused_inputs_stops_there():
+    """The child reuses input 0 and waits for the rebuilt inputs. Another
+    failure in the same plan traces through the child, here its own child that
+    read an output it yielded before failing. The retrace stops at the child,
+    so neither the reused input's seed nor the seeds already re-running for the
+    child re-run again."""
+    tracker = LineageTracker()
+    deps = _fan_in_three_seeds(tracker)
+    tracker.register_block_output(_REUSE_CHILD, "child/0", 0)
+    tracker.register_block_queued(_REUSE_CHILD, 0)
+    tracker.register_task_submission(
+        "leaf", tracker.resolve_dependencies(["child/0"]), None
+    )
+
+    seeds, plan = tracker.register_task_failed(_REUSE_CHILD, reused_inputs={deps[0]})
+    assert seeds == _REUSE_SEEDS[1:]
+
+    assert tracker.register_task_failed("leaf", plan) == ([], plan)
+
+
+def test_reuse_is_allowed_only_for_a_task_re_run_for_one_plan():
+    """Reusing inputs plans a task's retry for one plan. It is not allowed
+    when another plan needs the task, which would then run twice, nor when
+    the plan already owes the task its inputs (a later failure traced through
+    the task while it ran), which supply them all."""
+    tracker = LineageTracker()
+    deps = _fan_in_three_seeds(tracker)
+    assert tracker.input_slots_if_reuse_allowed(_REUSE_CHILD) == deps
+    tracker.register_block_output(_REUSE_CHILD, "child/0", 0)
+    tracker.register_block_queued(_REUSE_CHILD, 0)
+    tracker.register_task_complete(_REUSE_CHILD, num_outputs=1)
+    tracker.register_task_submission(
+        "leaf", tracker.resolve_dependencies(["child/0"]), None
+    )
+
+    # The leaf's plan re-runs every seed. A seed failing in its re-run for
+    # that plan may reuse inputs; failing on its own, it needs a second plan.
+    _, plan = tracker.register_task_failed("leaf")
+    assert tracker.input_slots_if_reuse_allowed(_REUSE_SEEDS[0], plan) == []
+    assert tracker.input_slots_if_reuse_allowed(_REUSE_SEEDS[0]) is None
+
+    # The child re-runs for the plan, and the leaf's retry reads its output.
+    # The leaf fails again, so the plan owes the running child its inputs
+    # again when the child fails too.
+    _release_child(tracker, deps, plan)
+    tracker.register_block_queued(_REUSE_CHILD, 0, plan)
+    tracker.register_task_submission("leaf", [ParentBlockOutput(_REUSE_CHILD, 0)], plan)
+    tracker.register_task_failed("leaf", plan)
+    assert tracker.input_slots_if_reuse_allowed(_REUSE_CHILD, plan) is None
+    with pytest.raises(ValueError, match="may not reuse inputs"):
+        tracker.register_task_failed(_REUSE_CHILD, plan, reused_inputs={deps[0]})
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

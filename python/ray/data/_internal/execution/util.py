@@ -17,6 +17,8 @@ from typing import (
 import ray
 from ray.data.block import Block, BlockAccessor, CallableClass
 from ray.data.context import DataContext
+from ray.exceptions import ObjectLostError, RayActorError, RayTaskError
+from ray.experimental.locations import get_local_object_locations
 
 if TYPE_CHECKING:
     from ray._raylet import StreamingGeneratorStats
@@ -174,3 +176,55 @@ def make_callable_class_single_threaded(callable_cls: CallableClass) -> Callable
             return iterate()
 
     return _SingleThreadedWrapper
+
+
+def alive_input_indices(task_input: "RefBundle", error: Exception) -> List[int]:
+    """Indices of the input blocks of a task that failed with ``error`` that
+    are still alive. Empty unless the error says which inputs are bad: the
+    task's own actor died (none), or an input was lost (that one).
+
+    A location lookup is a snapshot: a block can still be lost after it.
+
+    Args:
+        task_input: The failed task's input.
+        error: The task's error: an ``ObjectLostError`` or ``RayActorError``,
+            as lineage reconstruction gets them.
+
+    Returns:
+        The indices into ``task_input.blocks``, in order.
+    """
+    # Reading an input that holds a producer's death raises the error wrapped
+    # in ``RayTaskError``, which doesn't say which input it was. Only the
+    # task's own actor's death is raised bare.
+    own_actor_died = isinstance(error, RayActorError) and not isinstance(
+        error, RayTaskError
+    )
+    lost = next(
+        (
+            candidate
+            for candidate in (error, getattr(error, "cause", None))
+            if isinstance(candidate, ObjectLostError)
+        ),
+        None,
+    )
+    if not own_actor_died and lost is None:
+        return []
+    lost_object_id = lost.object_ref_hex if lost is not None else None
+    # A block is alive only if its primary copy is: once that is gone the
+    # owner marks the object failed, even if a secondary copy survives. The
+    # driver owns every block, so the lookup is local.
+    # ``Any``: block refs are typed ``ray.types.ObjectRef``, which the lookup
+    # doesn't accept and which declares no ``hex``.
+    refs: List[Any] = [entry.ref for entry in task_input.blocks]
+    locations: Dict[Any, Dict[str, Any]] = get_local_object_locations(refs)
+    alive = [
+        index
+        for index, (entry, ref) in enumerate(zip(task_input.blocks, refs))
+        if (node_ids := (locations.get(ref) or {}).get("node_ids") or [])
+        and (entry.metadata.node_id is None or entry.metadata.node_id in node_ids)
+        and ref.hex() != lost_object_id
+    ]
+    if not own_actor_died and len(alive) == len(refs):
+        # The lookup doesn't show which input is lost.
+        return []
+    return alive

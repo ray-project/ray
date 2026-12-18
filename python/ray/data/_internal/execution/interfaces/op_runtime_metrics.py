@@ -1062,6 +1062,12 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
             input_node_ids=input_node_ids,
         )
 
+    def running_task_inputs(self, task_index: int) -> Optional[RefBundle]:
+        """The input of running task ``task_index``, or None if it isn't
+        running."""
+        task_info = self._running_tasks.get(task_index)
+        return task_info.inputs if task_info is not None else None
+
     def on_task_output_generated(self, task_index: int, output: RefBundle):
         """Callback when a new task generates an output."""
         num_outputs = len(output)
