@@ -94,10 +94,13 @@ class HTTPConnection:
         self._validate_http_url(url)
         client = await self.get_async_client()
         extra_headers = extra_headers or {}
+        # aiohttp takes a ClientTimeout, not a bare number of seconds.
+        from aiohttp import ClientTimeout
+
         return client.get(
             url,
             headers=self._headers(**extra_headers),
-            timeout=timeout,
+            timeout=ClientTimeout(total=timeout) if timeout is not None else None,
         )
 
     def get_bytes(self, url: str, *, timeout: Optional[float] = None) -> bytes:

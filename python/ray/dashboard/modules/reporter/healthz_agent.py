@@ -7,11 +7,15 @@ import ray.dashboard.optional_utils as optional_utils
 import ray.dashboard.utils as dashboard_utils
 import ray.exceptions
 from ray._raylet import NodeID
-from ray.dashboard.modules.reporter.utils import HealthChecker
+from ray.dashboard.modules.reporter.utils import HealthChecker, parse_require_leader
 
 routes = optional_utils.DashboardAgentRouteTable
 
 logger = logging.getLogger(__name__)
+
+
+class _GcsNotLeaderError(Exception):
+    """The local GCS is alive but is a passive standby."""
 
 
 class HealthzAgent(dashboard_utils.DashboardAgentModule):
@@ -64,10 +68,14 @@ class HealthzAgent(dashboard_utils.DashboardAgentModule):
                 raise Exception(f"Health check failed due to: {e}")
         return "success"
 
-    async def local_gcs_health(self) -> str:
+    async def local_gcs_health(self, require_leader: bool = False) -> str:
         # If GCS is not local, don't check its health.
         if not self._dashboard_agent.is_head:
             return "success (no local gcs)"
+        if require_leader:
+            if not await self._health_checker.check_gcs_leadership():
+                raise _GcsNotLeaderError("GCS is not the leader.")
+            return "success"
         gcs_alive = await self._health_checker.check_gcs_liveness()
         if not gcs_alive:
             raise Exception("GCS health check failed.")
@@ -75,9 +83,21 @@ class HealthzAgent(dashboard_utils.DashboardAgentModule):
 
     @routes.get("/api/healthz")
     async def unified_health(self, req: Request) -> Response:
+        """Check the health of the local raylet and, on a head node, the GCS.
+
+        By default this is a liveness check. With `?require_leader=true` it is
+        a readiness check: on a head node it also fails while the local GCS is
+        a passive standby, which keeps a passive head out of the head service's
+        endpoints. The parameter has no effect on a worker node.
+        """
+        try:
+            require_leader = parse_require_leader(req.query)
+        except ValueError as e:
+            return Response(status=400, text=str(e), content_type="application/text")
+
         [raylet_check, gcs_check] = await asyncio.gather(
             self.raylet_health(),
-            self.local_gcs_health(),
+            self.local_gcs_health(require_leader=require_leader),
             return_exceptions=True,
         )
         checks = {"raylet": raylet_check, "gcs": gcs_check}
@@ -87,7 +107,12 @@ class HealthzAgent(dashboard_utils.DashboardAgentModule):
         for name, result in checks.items():
             if isinstance(result, Exception):
                 status = 503
-                logger.warning(f"health check {name} failed: {result}")
+                if isinstance(result, _GcsNotLeaderError):
+                    # Expected on every readiness probe of a passive head, so
+                    # it is not worth a warning.
+                    logger.debug(f"health check {name} failed: {result}")
+                else:
+                    logger.warning(f"health check {name} failed: {result}")
 
         return Response(
             status=status,
