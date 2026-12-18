@@ -823,9 +823,7 @@ class _ActorMethodMetadata:
         self._tensor_transport = tensor_transport
 
     def bind(self, actor_handle: "ActorHandle") -> "ActorMethod":
-        """
-        Produce a bound ActorMethod that holds a strong reference to actor_handle.
-        """
+        """Produce a bound ActorMethod that holds a strong reference to actor_handle."""
         return ActorMethod(
             actor_handle,
             self._method_name,
@@ -921,6 +919,10 @@ class ActorMethod:
         self._tensor_transport = tensor_transport
 
     def __call__(self, *args, **kwargs):
+        """Raise a TypeError, because actor methods can't be called directly.
+
+        Call ``.remote()`` on the method instead.
+        """
         raise TypeError(
             "Actor methods cannot be called directly. Instead "
             f"of running 'object.{self._method_name}()', try "
@@ -929,8 +931,7 @@ class ActorMethod:
 
     @DeveloperAPI
     def bind(self, *args, **kwargs):
-        """
-        Bind arguments to the actor method for Ray DAG building.
+        """Bind arguments to the actor method for Ray DAG building.
 
         This method generates and returns an intermediate representation (IR)
         node that indicates the actor method will be called with the given
@@ -942,6 +943,7 @@ class ActorMethod:
         return self._bind(args, kwargs)
 
     def remote(self, *args, **kwargs):
+        """Call this actor method remotely with the given arguments."""
         return self._remote(args, kwargs)
 
     def options(self, **options: Any):
@@ -1090,6 +1092,7 @@ class ActorMethod:
         enable_task_events=None,
         tensor_transport: Optional[str] = None,
         _labels: Optional[Dict[str, str]] = None,
+        _consume_once: bool = False,
     ):
         if num_returns is None:
             num_returns = self._num_returns
@@ -1114,6 +1117,23 @@ class ActorMethod:
         )
         if tensor_transport is None:
             tensor_transport = self._tensor_transport
+
+        # `_consume_once` is a private, experimental option right now.
+        # It is not part of the public API and may change or be removed.
+        if not isinstance(_consume_once, bool):
+            raise TypeError(
+                f"_consume_once must be a bool, got {type(_consume_once).__name__}."
+            )
+        if _consume_once:
+            if num_returns == "dynamic":
+                raise ValueError(
+                    "_consume_once=True is not supported with num_returns='dynamic'."
+                )
+            if tensor_transport is not None:
+                raise ValueError(
+                    "_consume_once=True is not supported together with "
+                    "tensor_transport."
+                )
 
         if tensor_transport is not None:
             if num_returns != 1:
@@ -1169,6 +1189,7 @@ class ActorMethod:
                 enable_task_events=enable_task_events,
                 tensor_transport=tensor_transport,
                 labels=_labels,
+                consume_once=_consume_once,
             )
 
         # Apply the decorator if there is one.
@@ -1237,6 +1258,47 @@ class _ActorMethodOptionsWrapper:
         return self._actor_method._bind(args=args, kwargs=kwargs, **self._options)
 
 
+# Called by Ray with the ID of an object the actor created when that object is freed.
+# These objects are the actor's task returns, its `ray.put`s, and the large arguments
+# (over 100 KiB) it passes by value to tasks, since Ray puts such an argument into the
+# object store for the actor.
+# `__on_object_freed__` is a private, experimental hook right now. It is not part of
+# the public API.
+_ON_OBJECT_FREED_HOOK = "__on_object_freed__"
+
+
+def _validate_on_object_freed_hook(modified_class: type) -> None:
+    """Check that the actor class's `__on_object_freed__` hook, if defined, is a
+    method Ray can call with one argument, the freed object's ID as a hex string."""
+    if not hasattr(modified_class, _ON_OBJECT_FREED_HOOK):
+        return
+    hook = getattr(modified_class, _ON_OBJECT_FREED_HOOK)
+    if not is_function_or_method(hook):
+        raise TypeError(
+            f"{_ON_OBJECT_FREED_HOOK} on actor class {modified_class.__name__} must "
+            f"be a method, got {type(hook).__name__}."
+        )
+    unwrapped = inspect.unwrap(hook)
+    if inspect.isgeneratorfunction(unwrapped) or inspect.isasyncgenfunction(unwrapped):
+        raise TypeError(
+            f"{_ON_OBJECT_FREED_HOOK} on actor class {modified_class.__name__} can't "
+            "be a generator."
+        )
+    # An instance method also takes `self`; class and static methods don't.
+    is_bound = is_class_method(hook) or is_static_method(
+        modified_class, _ON_OBJECT_FREED_HOOK
+    )
+    hook_signature = inspect.signature(hook)
+    try:
+        hook_signature.bind(*(("",) if is_bound else (None, "")))
+    except TypeError:
+        raise TypeError(
+            f"{_ON_OBJECT_FREED_HOOK} on actor class {modified_class.__name__} must "
+            "be callable with one argument, the freed object's ID as a hex string, got "
+            f"{_ON_OBJECT_FREED_HOOK}{hook_signature}."
+        ) from None
+
+
 class _ActorClassMethodMetadata(object):
     """Metadata for all methods in an actor class. This data can be cached.
 
@@ -1280,6 +1342,9 @@ class _ActorClassMethodMetadata(object):
         cached_meta = cls._cache.get(actor_creation_function_descriptor)
         if cached_meta is not None:
             return cached_meta
+
+        if modified_class is not None:
+            _validate_on_object_freed_hook(modified_class)
 
         # Create an instance without __init__ called.
         self = cls.__new__(cls)
@@ -1507,6 +1572,8 @@ class _ActorClassMetadata:
 
 @PublicAPI
 class ActorClassInheritanceException(TypeError):
+    """Raised when a class tries to inherit from an actor class."""
+
     pass
 
 
@@ -1863,8 +1930,7 @@ class ActorClass(Generic[T]):
 
             @DeveloperAPI
             def bind(self, *args, **kwargs):
-                """
-                For Ray DAG building that creates static graph from decorated
+                """For Ray DAG building that creates static graph from decorated
                 class or functions.
                 """
                 from ray.dag.class_node import ClassNode
@@ -2259,8 +2325,7 @@ class ActorClass(Generic[T]):
 
     @DeveloperAPI
     def bind(self, *args, **kwargs):
-        """
-        For Ray DAG building that creates static graph from decorated
+        """For Ray DAG building that creates static graph from decorated
         class or functions.
         """
         from ray.dag.class_node import ClassNode
@@ -2439,6 +2504,8 @@ class ActorHandle(Generic[T]):
         # Instead, we will lazily bind this ActorHandle to the _ActorMethodMetadata when a method is invoked.
         self._method_shells = {}
         for method_name, method_signature in self._ray_method_signatures.items():
+            if method_name == _ON_OBJECT_FREED_HOOK:
+                continue
             self._method_shells[method_name] = _ActorMethodMetadata(
                 method_name=method_name,
                 num_returns=self._ray_method_num_returns.get(method_name, None),
@@ -2498,6 +2565,7 @@ class ActorHandle(Generic[T]):
         enable_task_events: Optional[bool] = None,
         tensor_transport: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
+        consume_once: bool = False,
     ):
         """Method execution stub for an actor handle.
 
@@ -2524,6 +2592,16 @@ class ActorHandle(Generic[T]):
                 the actor should be reported.
             tensor_transport: The tensor transport protocol to use for the actor method.
             labels: Optional key-value labels to attach to this actor method task.
+            consume_once: Private, experimental and not part of the public API. If
+                True, each return value can be passed as an argument to exactly one
+                actor method call and can't be borrowed (for example, nested inside
+                another object or returned from a task). If the consuming actor runs
+                on another node, the value is moved there: once the consumer's node
+                has its copy, the copy in the object store on the producing actor's
+                node is freed. If the consumer runs on the same node, it uses that
+                copy, and nothing is copied. A value small enough to be inlined into
+                the consuming task is copied, and moving it is a no-op. For a
+                streaming generator method, this applies to each yielded object.
 
         Returns:
             object_refs: A list of object refs returned by the remote actor
@@ -2533,6 +2611,8 @@ class ActorHandle(Generic[T]):
 
         args = args or []
         kwargs = kwargs or {}
+        if consume_once and self._ray_is_cross_language:
+            raise ValueError("_consume_once=True is only supported for Python actors.")
         if self._ray_is_cross_language:
             list_args = cross_language._format_args(worker, args, kwargs)
             function_descriptor = cross_language._get_function_descriptor_for_actor_method(  # noqa: E501
@@ -2592,6 +2672,7 @@ class ActorHandle(Generic[T]):
             enable_task_events,
             tensor_transport,
             labels,
+            consume_once=consume_once,
         )
 
         if num_returns == STREAMING_GENERATOR_RETURN:
@@ -2635,6 +2716,12 @@ class ActorHandle(Generic[T]):
         # If this name matches a remote method, bind and return it.
         if item in self._method_shells:
             return self._method_shells[item].bind(self)
+
+        if item == _ON_OBJECT_FREED_HOOK:
+            raise AttributeError(
+                f"{_ON_OBJECT_FREED_HOOK} is called by Ray when an object the actor "
+                "created is freed, and can't be called through an actor handle."
+            )
 
         if not self._ray_is_cross_language:
             raise AttributeError(

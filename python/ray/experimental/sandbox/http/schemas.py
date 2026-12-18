@@ -10,7 +10,13 @@ import os
 from datetime import datetime
 from typing import Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 # Re-exported so the wire contract documents its default in one place; the
 # canonical definition (and rationale) lives in the core sandbox config.
@@ -31,6 +37,9 @@ ExecStatusName = Literal["running", "completed", "timeout", "error"]
 
 _MAX_LABELS = 16
 _MAX_LABEL_LENGTH = 256
+
+# Reads a value the way a ``bool`` field does.
+_BOOL_ADAPTER = TypeAdapter(bool)
 
 
 @PublicAPI(stability="alpha")
@@ -55,8 +64,8 @@ class ResourceSpec(BaseModel):
         default=None,
         gt=0,
         description=(
-            "Size cap of the sandbox's writable rootfs, in MiB. Writes past it "
-            "fail with ENOSPC. Requires readonly=false or a workdir."
+            "Size cap of the sandbox's root filesystem overlay, in MiB. "
+            "Writes past it fail with ENOSPC."
         ),
     )
     custom: Optional[Dict[str, float]] = Field(
@@ -83,8 +92,9 @@ class CreateSandboxRequest(BaseModel):
     workdir: Optional[str] = Field(
         default=None,
         description=(
-            "Sandbox-level working directory; also the default cwd for execs. "
-            "None uses the image's own WORKDIR, like Docker."
+            "Sandbox-level working directory, as an absolute path; also the "
+            "default cwd for execs. None uses the image's own WORKDIR, like "
+            "Docker."
         ),
     )
     ttl_seconds: Optional[int] = Field(
@@ -146,7 +156,6 @@ class CreateSandboxRequest(BaseModel):
             "otherwise gets 403."
         ),
     )
-    readonly: bool = True
     resources: Optional[ResourceSpec] = None
     labels: Dict[str, str] = Field(default_factory=dict)
     capabilities: Optional[List[str]] = Field(
@@ -170,6 +179,36 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_readonly(cls, data):
+        # Earlier versions had a ``readonly`` field, which defaulted to true.
+        # readonly=false asked for what every sandbox has now, and is ignored
+        # like any other unknown field. readonly=true asked for a restriction
+        # that no longer exists; ignoring it would hand the client a sandbox
+        # that can write where it was told not to. The value is read the way
+        # the field read it, so "false" and 0 still mean false.
+        if isinstance(data, dict) and data.get("readonly") is not None:
+            readonly = _BOOL_ADAPTER.validate_python(data["readonly"])
+        else:
+            readonly = False
+        if readonly:
+            raise ValueError(
+                "readonly=true is no longer supported: every sandbox has a "
+                "writable root filesystem, private to it and discarded with "
+                "it. Remove the readonly field."
+            )
+        return data
+
+    @field_validator("workdir")
+    @classmethod
+    def _validate_workdir(cls, workdir: Optional[str]) -> Optional[str]:
+        # runsc only rejects a relative path at container start, long after
+        # this request was answered with 202.
+        if workdir and not workdir.startswith("/"):
+            raise ValueError("workdir must be an absolute path")
+        return workdir
+
     @field_validator("network")
     @classmethod
     def _validate_network(cls, network: str) -> str:
@@ -178,21 +217,6 @@ class CreateSandboxRequest(BaseModel):
         if network not in VALID_NETWORK_MODES:
             raise ValueError(f"network must be one of {VALID_NETWORK_MODES}")
         return network
-
-    @model_validator(mode="after")
-    def _validate_disk_limit(self) -> "CreateSandboxRequest":
-        # The same rule as SandboxConfig's, answered with a 422 up front.
-        if (
-            self.resources
-            and self.resources.disk_limit_mb
-            and self.readonly
-            and not self.workdir
-        ):
-            raise ValueError(
-                "resources.disk_limit_mb caps the writable rootfs; it requires "
-                "readonly=false or a workdir"
-            )
-        return self
 
     @model_validator(mode="after")
     def _validate_cidr_allowlist(self) -> "CreateSandboxRequest":
@@ -358,12 +382,18 @@ class SandboxAPISettings(BaseModel):
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
         gt=0,
-        description="Per-stream cap on retained exec stdout/stderr.",
+        description=(
+            "Per-stream cap on retained exec stdout/stderr. The sandbox's "
+            "host reads the rest and drops it rather than buffering it."
+        ),
     )
     max_file_bytes: int = Field(
         default=256 * 1024 * 1024,
         gt=0,
-        description="Cap on file upload body size (HTTP 413 above it).",
+        description=(
+            "Cap on the size of a file written or read through the API "
+            "(HTTP 413 above it). A read stops once the file passes it."
+        ),
     )
     max_ttl_seconds: int = Field(default=7 * 24 * 3600, gt=0)
     max_exec_timeout_seconds: float = Field(default=6 * 3600.0, gt=0)
@@ -371,6 +401,18 @@ class SandboxAPISettings(BaseModel):
         default=256,
         gt=0,
         description="Completed exec records retained per sandbox.",
+    )
+    max_exec_history_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Total bytes of completed exec results, their output or a file "
+            "read's content, retained per sandbox. Above it the oldest results "
+            "are dropped, but never the one that just finished. A full result "
+            "is the larger of max_file_bytes and twice max_output_bytes; the "
+            "default holds four (1 GiB with the default caps), and a value "
+            "you set must hold one."
+        ),
     )
     scheduling_grace_seconds: float = Field(
         default=60.0,
@@ -403,6 +445,23 @@ class SandboxAPISettings(BaseModel):
                 f"a subset of {VALID_NETWORK_MODES}"
             )
         return modes
+
+    @model_validator(mode="after")
+    def _resolve_exec_history_bytes(self) -> "SandboxAPISettings":
+        largest = max(self.max_file_bytes, 2 * self.max_output_bytes)
+        if self.max_exec_history_bytes is None:
+            # Derived from the caps, so raising one keeps room for four
+            # full-size results.
+            self.max_exec_history_bytes = 4 * largest
+        elif self.max_exec_history_bytes < largest:
+            # A smaller budget would drop a full-size result as soon as any
+            # other result finished, possibly before its client read it.
+            raise ValueError(
+                f"max_exec_history_bytes ({self.max_exec_history_bytes}) must "
+                f"hold one full result, {largest} bytes: the larger of "
+                "max_file_bytes and twice max_output_bytes"
+            )
+        return self
 
 
 def _require_token_env(settings: SandboxAPISettings) -> None:

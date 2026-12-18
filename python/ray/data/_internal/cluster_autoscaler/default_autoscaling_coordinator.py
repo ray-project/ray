@@ -1,10 +1,11 @@
 import copy
+import dataclasses
 import functools
 import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, FrozenSet, List, Optional, Set
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set
 
 import ray
 import ray.exceptions
@@ -16,27 +17,93 @@ from .base_autoscaling_coordinator import (
     NodeResources,
     RequesterId,
     ReservedResources,
+    ReservedResourcesBreakdown,
     ResourceDict,
     ResourceRequestPriority,
     ResourceRequestStrategy,
     ResourceType,
 )
+from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray._common.utils import env_bool
-from ray.data._internal.execution.interfaces.common import NodeIdStr
+from ray.data._internal.execution.interfaces.common import (
+    NodeIdStr,
+    PlacementGroupIdStr,
+)
 from ray.data._internal.execution.util import memory_string
-from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 logger = logging.getLogger(__name__)
 
-HEAD_NODE_RESOURCE_LABEL = "node:__internal_head__"
 _RESOURCE_LOG_KEYS = ("CPU", "GPU", "memory", "object_store_memory")
 _RESOURCE_LOG_MEMORY_KEYS = {"memory", "object_store_memory"}
+
+
 # Label key the cluster autoscaler uses to bucket nodes by subcluster.
 # Hardcoded so all components agree without per-Dataset configuration.
 SUBCLUSTER_LABEL_KEY: LabelKey = "ray-subcluster"
 # Sentinel for "no subcluster" — used as both a node-label fallback and
 # the bucket key for unlabeled nodes in ``_cluster_node_resources``.
 DEFAULT_SUBCLUSTER: Optional[LabelValue] = None
+
+
+def cluster_node_resources_by_subcluster(
+    get_cluster_nodes: Callable[[], List[Dict]] = ray.nodes,
+) -> Dict[Optional[LabelValue], NodeResources]:
+    """Return the cluster's worker nodes, bucketed by their subcluster label.
+
+    Shared by the coordinator (which reserves against these nodes) and by the
+    cluster autoscaler (which measures each shape against the worker groups that
+    can host it), so both agree on which nodes count:
+
+    * Dead nodes are excluded.
+    * A head node without CPUs and GPUs is excluded, since its object store is not
+      usable.
+    * Nodes are sorted scarcest resource first, mirroring Ray Core's bundle
+      ordering, with the node id breaking ties so the order is stable across ticks.
+
+    Args:
+        get_cluster_nodes: Source of the node list, exposed as a seam for testing.
+
+    Returns:
+        Node resources keyed by subcluster, then by node id.
+    """
+
+    def _is_node_eligible(node):
+        # Exclude dead nodes.
+        if not node["Alive"]:
+            return False
+        resources = node["Resources"]
+        # Exclude the head node if it doesn't have CPUs and GPUs,
+        # because the object store is not usable.
+        if HEAD_NODE_RESOURCE_NAME in resources and (
+            resources.get("CPU", 0) == 0 and resources.get("GPU", 0) == 0
+        ):
+            return False
+        return True
+
+    nodes = list(filter(_is_node_eligible, get_cluster_nodes()))
+
+    def _sort_key(node):
+        # Mirrors Ray Core's bundle ordering in scarcest resource first, most of it first.
+        # Core also ranks custom resources (between GPU and object store
+        # memory); we skip them, since it's opaque to us. NodeID breaks ties so
+        # the order is stable across ticks.
+        resources = node.get("Resources", {})
+        return (
+            -resources.get("GPU", 0),
+            -resources.get("object_store_memory", 0),
+            -resources.get("memory", 0),
+            -resources.get("CPU", 0),
+            node.get("NodeID", ""),
+        )
+
+    cluster_node_resources: Dict[Optional[LabelValue], NodeResources] = {}
+    for node in sorted(nodes, key=_sort_key):
+        # Safeguard against case where the value of Labels is None.
+        labels = node.get("Labels") or {}
+        subcluster = labels.get(SUBCLUSTER_LABEL_KEY, DEFAULT_SUBCLUSTER)
+        per_node_resource = cluster_node_resources.setdefault(subcluster, {})
+        per_node_resource[node.get("NodeID", "")] = node["Resources"]
+    return cluster_node_resources
 
 
 RAY_DATA_AUTOSCALING_COORDINATOR_LOG_TRACEBACK = env_bool(
@@ -169,6 +236,7 @@ class OngoingRequest:
     # were placed. Callers rely on that order to work out which node holds
     # which bundle (e.g. Ray Train subtracts its trainer bundle, always
     # submitted first, from the first node it fits on), so don't reorder it.
+    # Excludes ``placement_group_reserved_resources``.
     reserved_resources: ReservedResources
     # Per-bundle label selectors, parallel to ``requested_resources``.
     # Empty dicts mean no label constraint on that bundle. Required to have
@@ -187,6 +255,11 @@ class OngoingRequest:
     # on 1st label key and so forth. I don't think this is an issue because train has uniform
     # resource request, and data doesn't use label selectors.
     strategy: ResourceRequestStrategy
+    # Bundles of the requester's registered placement groups, keyed by the
+    # node Ray placed them on.
+    placement_group_reserved_resources: ReservedResources = dataclasses.field(
+        default_factory=dict
+    )
 
     def requested_resources_sum(self) -> ResourceDict:
         bundle_sum: ResourceDict = {}
@@ -225,9 +298,13 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         # Label selector keyed by ``SUBCLUSTER_LABEL_KEY`` pinning this
         # requester to a single subcluster.
         self._subcluster_selector = subcluster_selector
-        self._cached_reserved_resources: ReservedResources = {}
+        self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         # In-flight get_reserved_resources ref, or None if no request is pending.
         self._pending_reserved_resources: Optional[ray.ObjectRef] = None
+        # Whether the in-flight ref is a recompute
+        # (``get_reserved_resources(recompute=True)``). Results carry it as
+        # ``recompute_inflight``, which callers can use to hold off placing actors.
+        self._recompute_inflight = False
         if autoscaling_coordinator_actor is not None:
             # Bypass the cached_property by injecting the actor directly.
             # Used in tests to avoid the shared named actor.
@@ -270,10 +347,25 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         rather than stale data from a prior pipeline run.
         """
         self._pending_reserved_resources = None
-        self._cached_reserved_resources = {}
+        self._recompute_inflight = False
+        self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         self._autoscaling_coordinator.cancel_request.remote(self._requester_id)
 
-    def get_reserved_resources(self) -> ReservedResources:
+    def set_placement_groups(
+        self, placement_group_ids: Iterable[PlacementGroupIdStr]
+    ) -> None:
+        """Fire-and-forget: register placement groups on the coordinator actor.
+
+        Actor-side errors are not surfaced to the caller.
+        """
+        self._autoscaling_coordinator.set_placement_groups.remote(
+            requester_id=self._requester_id,
+            placement_group_ids=frozenset(placement_group_ids),
+        )
+
+    def get_reserved_resources(
+        self, recompute: bool = False
+    ) -> ReservedResourcesBreakdown:
         """Return reserved resources without blocking.
 
         Submits an async RPC and immediately returns the last cached result.
@@ -283,33 +375,63 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         reflects state after all previously submitted ``request_resources`` calls
         to the same actor.
 
-        On actor errors, returns the cached value and logs a warning; never raises.
+        At most one call is in flight. A recompute takes the place of the
+        regular poll: one in flight is replaced, so its answer, computed before
+        the recompute, can't overwrite the recomputed one; and none is sent
+        until the recompute arrives. On actor errors, both fall back to the
+        cached value and log a warning; never raises. A failed recompute is no
+        longer pending, so callers stop waiting for it; the next regular poll
+        or recompute replaces the cache.
+
+        Args:
+            recompute: Also ask the coordinator actor to recompute this
+                requester's allocation against current cluster state, unless a
+                recompute is already in flight. Doesn't wait for it.
+
+        Returns:
+            The cached allocation, split into ordinary and placement-group
+            resources. ``recompute_inflight`` is true while a recompute is in
+            flight.
         """
         ref = self._pending_reserved_resources
         if ref is not None:
             ready, _ = ray.wait([ref], timeout=0)
             if ready:
                 self._pending_reserved_resources = None
+                # Clear the flag with the ref, so a collected recompute never
+                # reads as still pending, even when it failed.
+                kind = "recomputed" if self._recompute_inflight else "reserved"
+                self._recompute_inflight = False
                 try:
                     self._cached_reserved_resources = ray.get(ref, timeout=0)
                 except ray.exceptions.RayError:
                     logger.warning(
-                        f"Failed to get reserved resources for {self._requester_id};"
+                        f"Failed to get {kind} resources for {self._requester_id};"
                         " falling back to the cached value."
                         " If this persists, file a GitHub issue.",
                         exc_info=RAY_DATA_AUTOSCALING_COORDINATOR_LOG_TRACEBACK,
                     )
 
-        # Submit a new request if none is currently in-flight
-        # (first call, or the previous request completed or errored).
-        if self._pending_reserved_resources is None:
+        if recompute and not self._recompute_inflight:
+            # Replaces a regular poll in flight
+            self._pending_reserved_resources = (
+                self._autoscaling_coordinator.get_reserved_resources.remote(
+                    self._requester_id, recompute=True
+                )
+            )
+            self._recompute_inflight = True
+        elif self._pending_reserved_resources is None:
+            # Submit a new request if none is currently in-flight
+            # (first call, or the previous request completed or errored).
             self._pending_reserved_resources = (
                 self._autoscaling_coordinator.get_reserved_resources.remote(
                     self._requester_id
                 )
             )
 
-        return self._cached_reserved_resources
+        return self._cached_reserved_resources._replace(
+            recompute_inflight=self._recompute_inflight
+        )
 
 
 def _default_send_resources_request(
@@ -322,12 +444,27 @@ def _default_send_resources_request(
     )
 
 
+def _default_get_placement_group_table(
+    placement_group_id: PlacementGroupIdStr,
+) -> Dict:
+    """Default ``get_placement_group_table`` implementation for the actor."""
+    from ray._common.utils import hex_to_binary
+    from ray._raylet import PlacementGroupID
+    from ray.util.placement_group import PlacementGroup, placement_group_table
+
+    return placement_group_table(
+        PlacementGroup(PlacementGroupID(hex_to_binary(placement_group_id)))
+    )
+
+
 class _AutoscalingCoordinatorActor:
     """An actor to coordinate autoscaling resource requests from different components.
 
     This actor is responsible for:
     * Merging received requests and dispatching them to Ray Autoscaler.
     * Reserving cluster resources to the requesters.
+    * Reserving placement-group bundles on the nodes Ray Core placed them on, so it
+      doesn't give that capacity to another requester.
     """
 
     TICK_INTERVAL_S = 20
@@ -339,14 +476,24 @@ class _AutoscalingCoordinatorActor:
             [List[ResourceDict], Optional[List[LabelSelector]]], None
         ] = _default_send_resources_request,
         get_cluster_nodes: Callable[[], List[Dict]] = ray.nodes,
+        get_placement_group_table: Callable[
+            [PlacementGroupIdStr], Dict
+        ] = _default_get_placement_group_table,
     ):
         self._get_current_time = get_current_time
         self._send_resources_request = send_resources_request
         self._get_cluster_nodes = get_cluster_nodes
+        self._get_placement_group_table = get_placement_group_table
 
         self._ongoing_reqs: Dict[RequesterId, OngoingRequest] = {}
         # Map from requester id to its subcluster selector.
         self._subcluster_selectors: Dict[RequesterId, Optional[LabelSelector]] = {}
+        # Placement groups each requester registered. Kept apart from
+        # ``_ongoing_reqs`` because a group holds its resources until it is
+        # removed, whether or not the request is still renewed.
+        self._placement_group_ids: Dict[
+            RequesterId, FrozenSet[PlacementGroupIdStr]
+        ] = {}
         # Node resources bucketed by their ``SUBCLUSTER_LABEL_KEY`` value.
         # Nodes without the key fall under ``DEFAULT_SUBCLUSTER``.
         self._cluster_node_resources: Dict[Optional[LabelValue], NodeResources] = {}
@@ -399,6 +546,44 @@ class _AutoscalingCoordinatorActor:
         subcluster_selector: Optional[LabelSelector] = None,
         strategy: ResourceRequestStrategy = ResourceRequestStrategy.PACK,
     ) -> None:
+        """See ``AutoscalingCoordinator.request_resources``.
+
+        Args:
+            requester_id: The requester making the request. A new request with
+                the same ID replaces the previous one.
+            resources: The full set of bundles the requester needs, not an
+                increment. The placement group bundles set via
+                ``set_placement_groups`` must be last. The coordinator
+                doesn't know which bundles a group holds: it adds up the
+                resources of the requester's created groups, then walks this
+                list from the end and counts each bundle that still fits as
+                held by a group, stopping at the first one that doesn't. The
+                bundles before that point are packed; the groups are reserved
+                where Ray placed them.
+            expire_after_s: Seconds until the request expires. Each call sets
+                the expiry to now plus this value, so the requester must renew
+                the request before then. An expired request is purged: it is no
+                longer sent to the autoscaler, and its reserved resources go to
+                other requesters. Bundles of registered placement groups stay
+                reserved until the groups are removed.
+            request_remaining: Resource types for which the requester also gets
+                a share of each node's capacity left after all bundles are
+                reserved. Requesters asking for the same type split it equally.
+                ``None`` or an empty list means no leftovers.
+            priority: Higher-priority requests are reserved first; among equal
+                priorities, the earlier first request goes first. A bundle that
+                no longer fits is skipped. Leftovers from ``request_remaining``
+                are split equally, regardless of priority.
+            label_selectors: Optional per-bundle label selectors, one per entry
+                in ``resources``. Sent to the autoscaler as
+                ``bundle_label_selectors``.
+            subcluster_selector: Limits the requester to the nodes of one
+                subcluster, for both its bundles and its leftover share.
+            strategy: How to spread the requester's bundles over nodes when
+                reserving, like a placement group strategy. PACK uses as few
+                nodes as possible; STRICT_PACK reserves all bundles on one node
+                or none. Cannot be changed on an ongoing request.
+        """
         share_leftover_resource_types = frozenset(request_remaining or ())
         logger.debug(
             "Received request from %s: %s "
@@ -497,12 +682,115 @@ class _AutoscalingCoordinatorActor:
     ):
         logger.debug("Canceling request for %s.", requester_id)
         with self._lock:
-            if requester_id not in self._ongoing_reqs:
+            had_groups = self._placement_group_ids.pop(requester_id, None) is not None
+            had_request = self._ongoing_reqs.pop(requester_id, None) is not None
+            if not (had_groups or had_request):
                 return
-            del self._ongoing_reqs[requester_id]
             self._subcluster_selectors.pop(requester_id, None)
-            self._merge_and_send_requests()
+            if had_request:
+                self._merge_and_send_requests()
+            # A group outlives an expired request, so freeing it alone still
+            # changes everyone else's capacity.
             self._refresh_resource_reservations()
+
+    def set_placement_groups(
+        self,
+        requester_id: RequesterId,
+        placement_group_ids: Iterable[PlacementGroupIdStr],
+    ) -> None:
+        """Set the requester's placement groups, replacing those set before.
+
+        The coordinator reserves the requester's bundles where these groups put
+        them. Its reservations are bookkeeping: it splits capacity among
+        requesters, but Ray Core places the placement group. Until the group is
+        set, the coordinator assumes where the bundles go, and that assumption
+        can differ from where Ray puts them. Setting the group makes the
+        coordinator read the group's actual nodes and take those bundles out of
+        capacity before it reserves for anyone else. Thus, it is the
+        responsibility of Ray Train and Ray Data to call this API for any
+        placement groups they own.
+
+        Example, with 2 nodes of 8 CPUs, and Train and Data as requesters:
+
+        1. Train requests [{"CPU": 4}, {"CPU": 4}] with PACK. The coordinator
+           packs the bundles and reserves {"node1": {"CPU": 8}} for Train.
+        2. Train creates a PACK placement group of those bundles through Ray
+           Core, and Ray places it on node2.
+        3. Train sets the group with this method. The coordinator reads
+           the group's nodes and moves Train's reservation to
+           {"node2": {"CPU": 8}}, in the ``placement_group`` part of
+           ``get_reserved_resources``.
+        4. Data requests the leftover CPUs. The coordinator reserves
+           {"node1": {"CPU": 8}} for Data, the node the placement group left
+           free.
+
+        An empty set clears the requester's groups. Adds nothing to the
+        request: the groups' bundles must already be among the trailing bundles
+        of ``request_resources``, and those they cover are reserved where Ray
+        placed them instead of packed.
+
+        A group stays out of everyone else's capacity while Ray holds it, even
+        if the request expires. Each refresh reads the group's state from the
+        placement group table and forgets the group once Ray removes it, which
+        includes Ray's cleanup of a non-detached group after its creator
+        dies.
+        """
+        placement_group_ids = frozenset(placement_group_ids)
+        with self._lock:
+            if self._placement_group_ids.get(requester_id, frozenset()) == (
+                placement_group_ids
+            ):
+                return
+            if placement_group_ids:
+                self._placement_group_ids[requester_id] = placement_group_ids
+            else:
+                del self._placement_group_ids[requester_id]
+            self._refresh_resource_reservations()
+
+    def _placement_group_reservations(
+        self, requester_id: RequesterId
+    ) -> Optional[ReservedResources]:
+        """Per-node bundles of the requester's created placement groups, merged.
+
+        Forgets each group once it is removed.
+
+        Args:
+            requester_id: The requester whose registered placement groups to read.
+
+        Returns:
+            The groups' bundles keyed by the node Ray placed them on. ``None``
+            if none of the groups is created.
+        """
+        removed: Set[PlacementGroupIdStr] = set()
+        reservations: ReservedResources = {}
+        for placement_group_id in sorted(
+            self._placement_group_ids.get(requester_id, frozenset())
+        ):
+            try:
+                table = self._get_placement_group_table(placement_group_id)
+            except Exception:
+                logger.warning(
+                    "Failed to read placement group %s; packing its bundles instead.",
+                    placement_group_id,
+                    exc_info=RAY_DATA_AUTOSCALING_COORDINATOR_LOG_TRACEBACK,
+                )
+                continue
+            if table.get("state") == "REMOVED":
+                removed.add(placement_group_id)
+                continue
+            if table.get("state") != "CREATED":
+                continue
+            for bundle_index, bundle in table["bundles"].items():
+                node_id = table["bundles_to_node_id"].get(bundle_index)
+                if node_id:
+                    _add_bundle_in_place(reservations.setdefault(node_id, {}), bundle)
+        if removed:
+            remaining = self._placement_group_ids[requester_id] - removed
+            if remaining:
+                self._placement_group_ids[requester_id] = remaining
+            else:
+                del self._placement_group_ids[requester_id]
+        return reservations or None
 
     def _purge_expired_requests(self):
         now = self._get_current_time()
@@ -557,8 +845,17 @@ class _AutoscalingCoordinatorActor:
 
     def get_reserved_resources(
         self, requester_id: RequesterId, recompute: bool = False
-    ) -> ReservedResources:
-        """Get the reserved resources for the requester.
+    ) -> ReservedResourcesBreakdown:
+        """Everything assigned to the requester on each node, split by source.
+
+        ``non_placement_group`` is its requested bundles the coordinator put on
+        each node plus its share of what is left there (``request_remaining``).
+        ``placement_group`` is the bundles of its registered placement groups
+        that Ray placed on each node.
+
+        Example: a request for 3 x {CPU: 1}, whose placement group holds two
+        of them on n2, returns ({"n1": {"CPU": 1}}, {"n2": {"CPU": 2}}) when
+        the third bundle fits on n1.
 
         Args:
             requester_id: The requester to answer for.
@@ -568,58 +865,26 @@ class _AutoscalingCoordinatorActor:
                 full tick, so leave it off for polling callers.
 
         Returns:
-            The resources reserved to ``requester_id``, keyed by node id. Empty
-            if the requester has no ongoing request.
+            The resources reserved to ``requester_id``, keyed by node id. Both
+            parts are empty if the requester has no ongoing request.
         """
         with self._lock:
             if recompute:
                 # `self._lock` is reentrant, so ticking from in here is safe.
                 self._tick()
             if requester_id not in self._ongoing_reqs:
-                return {}
-            return self._ongoing_reqs[requester_id].reserved_resources
+                return ReservedResourcesBreakdown({}, {})
+            ongoing_req = self._ongoing_reqs[requester_id]
+            return ReservedResourcesBreakdown(
+                non_placement_group=ongoing_req.reserved_resources,
+                placement_group=ongoing_req.placement_group_reserved_resources,
+            )
 
     def _update_cluster_node_resources(self) -> bool:
         """Update cluster resources bucketed by subcluster. Return True if changed."""
-
-        def _is_node_eligible(node):
-            # Exclude dead nodes.
-            if not node["Alive"]:
-                return False
-            resources = node["Resources"]
-            # Exclude the head node if it doesn't have CPUs and GPUs,
-            # because the object store is not usable.
-            if HEAD_NODE_RESOURCE_LABEL in resources and (
-                resources.get("CPU", 0) == 0 and resources.get("GPU", 0) == 0
-            ):
-                return False
-            return True
-
-        nodes = list(filter(_is_node_eligible, self._get_cluster_nodes()))
-
-        def _sort_key(node):
-            # Mirrors Ray Core's bundle ordering in scarcest resource first, most of it first.
-            # Core also ranks custom resources (between GPU and object store
-            # memory); we skip them, since it's opaque to us. NodeID breaks ties so
-            # the order is stable across ticks.
-            resources = node.get("Resources", {})
-            return (
-                -resources.get("GPU", 0),
-                -resources.get("object_store_memory", 0),
-                -resources.get("memory", 0),
-                -resources.get("CPU", 0),
-                node.get("NodeID", ""),
-            )
-
-        nodes = sorted(nodes, key=_sort_key)
-        cluster_node_resources: Dict[Optional[LabelValue], NodeResources] = {}
-        for node in nodes:
-            # Safeguard against case where the value of Labels is None.
-            labels = node.get("Labels") or {}
-            subcluster = labels.get(SUBCLUSTER_LABEL_KEY, DEFAULT_SUBCLUSTER)
-            node_id = node.get("NodeID", "")
-            per_node_resource = cluster_node_resources.setdefault(subcluster, {})
-            per_node_resource[node_id] = node["Resources"]
+        cluster_node_resources = cluster_node_resources_by_subcluster(
+            self._get_cluster_nodes
+        )
         if cluster_node_resources == self._cluster_node_resources:
             return False
         logger.debug("Cluster resources updated: %s.", cluster_node_resources)
@@ -645,13 +910,46 @@ class _AutoscalingCoordinatorActor:
             selector = self._subcluster_selectors.get(requester_id)
             return (selector or {}).get(SUBCLUSTER_LABEL_KEY, DEFAULT_SUBCLUSTER)
 
+        # Ray already holds the bundles of created placement groups on known
+        # nodes, so take them out of capacity before packing anyone. This
+        # includes groups whose request has expired: they still hold them.
+        pg_reservations = {
+            requester_id: pg_reservation
+            for requester_id in list(self._placement_group_ids)
+            if (pg_reservation := self._placement_group_reservations(requester_id))
+        }
+        for reservations in pg_reservations.values():
+            for node_id, bundle in reservations.items():
+                for node_resources in cluster_node_resources.values():
+                    if node_id in node_resources:
+                        _subtract_bundle_in_place(node_resources[node_id], bundle)
+
         # TODO(hchen): Optimize the following triple loop.
         for requester_id, ongoing_req in live_items:
             ongoing_req.reserved_resources = {}
+            ongoing_req.placement_group_reserved_resources = {}
             subcluster = _subcluster_of(requester_id)
             node_resources = cluster_node_resources.get(subcluster, {})
+            request_to_pack = ongoing_req
+            pg_reservation = pg_reservations.get(requester_id)
+            if pg_reservation is not None:
+                # Pack only the leading bundles the group doesn't hold (e.g. a
+                # trainer bundle), so they stay first in the reservation.
+                num_unplaced = len(ongoing_req.requested_resources) - (
+                    _num_bundles_covered(
+                        requested_resources=ongoing_req.requested_resources,
+                        placement_group_reservation=pg_reservation,
+                    )
+                )
+                request_to_pack = dataclasses.replace(
+                    ongoing_req,
+                    requested_resources=ongoing_req.requested_resources[:num_unplaced],
+                    requested_label_selectors=ongoing_req.requested_label_selectors[
+                        :num_unplaced
+                    ],
+                )
             reservations = _compute_reservations(
-                ongoing_request=ongoing_req,
+                ongoing_request=request_to_pack,
                 node_resources=node_resources,
             )
             for node_id, bundle in reservations.items():
@@ -660,6 +958,8 @@ class _AutoscalingCoordinatorActor:
                     ongoing_req.reserved_resources.setdefault(node_id, {}),
                     bundle,
                 )
+            if pg_reservation is not None:
+                ongoing_req.placement_group_reserved_resources = pg_reservation
 
         # Reserve remaining resources. For each resource type, concurrent
         # requesters in the same subcluster that asked for that type, split
@@ -703,9 +1003,13 @@ class _AutoscalingCoordinatorActor:
                 reserved_resources_log_str = _format_node_resources_for_log(
                     ongoing_req.reserved_resources
                 )
+                pg_reserved_resources_log_str = _format_node_resources_for_log(
+                    ongoing_req.placement_group_reserved_resources
+                )
                 msg += (
                     f"Requester {requester_id}: wants {requested_resources_log_str}, "
-                    f"has {reserved_resources_log_str}\n"
+                    f"has {reserved_resources_log_str} "
+                    f"plus placement groups {pg_reserved_resources_log_str}\n"
                 )
             logger.debug(msg)
 
@@ -781,6 +1085,28 @@ def _compute_reservations(
     return reservations
 
 
+def _num_bundles_covered(
+    requested_resources: List[ResourceDict],
+    placement_group_reservation: ReservedResources,
+) -> int:
+    """How many trailing requested bundles a placement group's resources cover.
+
+    Compares resources, not bundle counts, so a group of 2 x {CPU: 8} covers
+    a request of 16 x {CPU: 1}. Trailing, because requesters put the bundles
+    they place themselves (e.g. Train's workers) after the rest.
+    """
+    pool: ResourceDict = {}
+    for bundle in placement_group_reservation.values():
+        _add_bundle_in_place(pool, bundle)
+    num_covered = 0
+    for bundle in reversed(requested_resources):
+        if not _bundle_can_fit_on_node(bundle=bundle, node=pool):
+            break
+        _subtract_bundle_in_place(pool, bundle)
+        num_covered += 1
+    return num_covered
+
+
 def _bundle_can_fit_on_node(bundle: ResourceDict, node: ResourceDict) -> bool:
     return not any(node.get(key, 0) < bundle[key] for key in bundle)
 
@@ -799,25 +1125,33 @@ def _add_bundle_in_place(target: ResourceDict, bundle: ResourceDict) -> None:
             target[key] = target.get(key, 0) + amount
 
 
+@functools.cache
+def _get_autoscaling_coordinator_actor_class():
+    # Run on the head node, which lives as long as the cluster. Every requester on
+    # the cluster shares this detached actor. Cached because each `ray.remote(...)`
+    # call on a class adds an entry to Ray's actor method metadata cache. Built on
+    # first use rather than at import: validating the fractional resource needs
+    # `ray._raylet`, which the docs build mocks, so an import-time `ray.remote`
+    # breaks importing `ray.data` (and `ray.train`) there.
+    return ray.remote(
+        num_cpus=0,
+        resources={HEAD_NODE_RESOURCE_NAME: 0.001},
+        max_restarts=-1,
+        max_task_retries=-1,
+    )(_AutoscalingCoordinatorActor)
+
+
 _get_or_create_lock = threading.Lock()
 
 
 def get_or_create_autoscaling_coordinator():
-    """Get or create the AutoscalingCoordinator actor."""
-    # Create the actor on the local node,
-    # to reduce network overhead.
-    scheduling_strategy = NodeAffinitySchedulingStrategy(
-        ray.get_runtime_context().get_node_id(),
-        soft=False,
-    )
-    actor_cls = ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)(
-        _AutoscalingCoordinatorActor
-    ).options(
+    """Get or create the AutoscalingCoordinator detached actor on the head node."""
+    actor_cls = _get_autoscaling_coordinator_actor_class().options(
         name="AutoscalingCoordinator",
         namespace="AutoscalingCoordinator",
         get_if_exists=True,
         lifetime="detached",
-        scheduling_strategy=scheduling_strategy,
+        scheduling_strategy="DEFAULT",
     )
     # NOTE: Need the following lock, because Ray Core doesn't allow creating the same
     # actor from multiple threads simultaneously.

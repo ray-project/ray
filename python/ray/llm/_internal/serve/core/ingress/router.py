@@ -1,9 +1,9 @@
 import asyncio
-import json
 import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import msgspec
 from fastapi import FastAPI, HTTPException, Request
 
 from ray import serve
@@ -11,8 +11,15 @@ from ray.llm._internal.common.utils.lora_utils import get_base_model_id
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TOKEN_KEY_HEADER,
-    KV_TOKEN_METADATA_KEY,
     REQUEST_TOKEN_IDS_KWARG,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
+    get_token_endpoint,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
+    TokenizationBypassOutcome,
+    init_tokenization_bypass_counter,
+    record_tokenization_bypass,
 )
 from ray.serve._private.constants import (
     RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
@@ -45,7 +52,7 @@ def _parse_request_body(body: bytes) -> Optional[Dict[str, Any]]:
     if not body:
         return None
     try:
-        data = json.loads(body)
+        data = msgspec.json.decode(body)
     except (ValueError, TypeError):
         return None
     return data if isinstance(data, dict) else None
@@ -146,24 +153,14 @@ class LLMRouter:
         self._base_model_id = base_model_id
         self._tokenizer = None
         self._token_sender = None
-        # Holds the KVTokenTracker (KV-aware deployments only) so the
-        # engine-facing on_lifecycle_events method can book load into it.
+        # The KVTokenTracker (KV-aware deployments only).
         self._kv_token_tracker = None
         # A non-None llm_config signals pre-routing tokenization, which the
         # builder binds only for a KV-aware request router.
         if llm_config is not None:
             # Build the tracker before _handle._init() below, which initializes
-            # the KVAwareRouter that looks it up. server.deployment_id is the
-            # tracked LLMServer deployment.
-            from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (  # noqa: E501
-                build_kv_token_tracker,
-                get_llm_router_handle,
-            )
-
-            self._kv_token_tracker = build_kv_token_tracker(
-                llm_config, server.deployment_id
-            )
-            self._kv_token_tracker.start_reservation_broadcast(get_llm_router_handle())
+            # the KVAwareRouter that looks it up.
+            self._start_kv_token_tracking(llm_config, server)
             # Lazy import: this module pulls in vLLM's renderer;
             # keep it off the non-KV ingress import path.
             from ray.llm._internal.serve.routing_policies.kv_aware.vllm.tokenizer import (  # noqa: E501
@@ -171,14 +168,31 @@ class LLMRouter:
             )
 
             self._tokenizer = await asyncio.to_thread(Tokenizer, llm_config)
-            # Lazy import: pyzmq is not a Ray runtime dependency, so keep it off
-            # the non-KV ingress import path.
-            from ray.llm._internal.serve.routing_policies.kv_aware import (
-                token_channel,
-            )
-
-            self._token_sender = token_channel.TokenSender()
         self._handle._init()
+
+    def _start_kv_token_tracking(
+        self, llm_config: "LLMConfig", server: DeploymentHandle
+    ) -> None:
+        """Build the KV token tracker and subscribe the token sender to it.
+
+        Must stay synchronous and run before ``__init__``'s first ``await``, so
+        no replica update arrives before the subscription.
+        """
+        # server.deployment_id is the tracked LLMServer deployment.
+        from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (  # noqa: E501
+            build_kv_token_tracker,
+        )
+
+        self._kv_token_tracker = build_kv_token_tracker(
+            llm_config, server.deployment_id
+        )
+        # Lazy import: pyzmq is not a Ray runtime dependency, so keep it off
+        # the non-KV ingress import path.
+        from ray.llm._internal.serve.routing_policies.kv_aware import token_channel
+
+        self._token_sender = token_channel.TokenSender()
+        self._kv_token_tracker.subscribe_token_endpoints(self._token_sender.connect)
+        init_tokenization_bypass_counter()
 
     @router_app.post("/internal/route")
     async def route(self, request: Request):
@@ -254,6 +268,8 @@ class LLMRouter:
             )
             if token_key:
                 request_headers[KV_TOKEN_KEY_HEADER] = token_key
+            else:
+                record_tokenization_bypass(TokenizationBypassOutcome.SEND_FAILED)
         if request_headers:
             response[
                 RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD
@@ -285,24 +301,20 @@ class LLMRouter:
     async def health(self):
         return {"status": "ok"}
 
-    def __del__(self) -> None:
-        """Close the token channel ZMQ sockets upon cleanup."""
+    async def __del__(self) -> None:
+        """Close the token channel and selection service sockets upon cleanup."""
         token_sender = getattr(self, "_token_sender", None)
         if token_sender is not None:
             token_sender.close()
+        tracker = getattr(self, "_kv_token_tracker", None)
+        if tracker is not None:
+            await tracker.shutdown()
 
-    async def on_lifecycle_events(self, batch):
-        """Engine-facing intake for request lifecycle events.
-
-        Engine replicas broadcast each batch to every LLMRouter replica to
-        book request load; this applies it to the KVTokenTracker on this
-        ingress replica's event loop.
-        """
-        return await self._kv_token_tracker.on_lifecycle_events(batch)
-
-    async def on_reservations_created(self, batch):
-        """Ingress-facing intake for already-selected reservation bookings."""
-        return await self._kv_token_tracker.on_reservations_created(batch)
+    async def record_routing_stats(self) -> Dict[str, Any]:
+        """Advertise this router's replica mesh endpoint to its peers."""
+        if self._kv_token_tracker is None:
+            return {}
+        return self._kv_token_tracker.replica_sync_routing_stats()
 
     def _push_prompt_tokens(
         self,
@@ -380,15 +392,9 @@ class LLMRouter:
                     f"replica {selection.replica_id} has no backend HTTP endpoint"
                 )
             host, port = endpoint
-            prompt_token_metadata = replica.routing_stats.get(KV_TOKEN_METADATA_KEY)
-            prompt_token_endpoint = (
-                prompt_token_metadata.get("endpoint")
-                if isinstance(prompt_token_metadata, dict)
-                else None
-            )
             return (
                 host,
                 port,
                 replica.replica_id.to_full_id_str(),
-                prompt_token_endpoint,
+                get_token_endpoint(replica.routing_stats),
             )

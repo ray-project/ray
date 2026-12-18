@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from os import urandom
 from typing import Callable, Iterator
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ from ray.data._internal.block_batching.interfaces import (
     ResolvedBlock,
 )
 from ray.data._internal.block_batching.util import (
+    WaitBlockPrefetcher,
     _calculate_ref_hits,
     blocks_to_batches,
     collate,
@@ -28,6 +30,7 @@ from ray.data._internal.block_batching.util import (
     iter_threaded,
     resolve_block_refs,
 )
+from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.stats import DatasetStats
 from ray.data._internal.util import make_async_gen
 
@@ -117,6 +120,18 @@ def test_blocks_to_batches(block_size, drop_last):
     assert [batch.metadata.batch_idx for batch in batch_iter] == list(
         range(len(batch_iter))
     )
+
+
+def test_blocks_to_batches_propagates_build_error(monkeypatch):
+    source = pa.table({"value": pa.chunked_array([[0, 1], [2, 3]])})
+    error = pa.ArrowMemoryError("batch allocation failed")
+    build = Mock(side_effect=error)
+    monkeypatch.setattr(DelegatingBlockBuilder, "build", build)
+    batches = blocks_to_batches(iter([ResolvedBlock(block=source)]), batch_size=3)
+    with pytest.raises(pa.ArrowMemoryError, match="batch allocation failed") as exc:
+        next(batches)
+    assert exc.value is error
+    build.assert_called_once()
 
 
 @pytest.mark.parametrize("batch_format", ["pandas", "numpy", "pyarrow"])
@@ -482,6 +497,28 @@ def test_calculate_ref_hits(ray_start_regular_shared):
         ctx.enable_get_object_locations_for_metrics = (
             prev_enable_get_object_locations_for_metrics
         )
+
+
+def test_wait_block_prefetcher_releases_blocks_while_idle(ray_start_regular_shared):
+    """Once a prefetch request is served, the parked prefetcher thread must not
+    keep the blocks alive. A thread that holds them can pin them in the object
+    store, and in their spill files, indefinitely."""
+    prefetcher = WaitBlockPrefetcher()
+    try:
+        block_ref = ray.put(np.zeros(1024, dtype=np.uint8))
+        # ``get_all_reference_counts`` is keyed by the hex object ID as bytes.
+        block_id = block_ref.hex().encode()
+        prefetcher.prefetch_blocks([block_ref])
+        del block_ref
+
+        core_worker = ray._private.worker.global_worker.core_worker
+        deadline = time.monotonic() + 5
+        while block_id in core_worker.get_all_reference_counts():
+            if time.monotonic() > deadline:
+                pytest.fail("The idle prefetcher thread still references the block.")
+            time.sleep(0.05)
+    finally:
+        prefetcher.stop()
 
 
 def _identity(it: Iterator[int]) -> Iterator[int]:
