@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,6 +84,8 @@ class GcsActorSchedulerMockTest : public ::testing::Test {
         io_context,
         *actor_table,
         *gcs_node_manager,
+        /*get_committed_bundle_node=*/
+        [](const BundleID &bundle_id) { return std::optional<NodeID>(); },
         [this](auto a, auto b, auto c) { schedule_failure_handler(a); },
         [this](auto a, const rpc::PushTaskReply) { schedule_success_handler(a); },
         *client_pool,
