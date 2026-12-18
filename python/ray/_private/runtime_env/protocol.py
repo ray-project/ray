@@ -1,7 +1,6 @@
 import hashlib
 import os
 import shutil
-from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -250,7 +249,7 @@ class ProtocolsProvider:
         return open_file, None
 
     @classmethod
-    def download_remote_uri(cls, protocol: str, source_uri: str, dest_file: str):
+    def download_remote_uri(cls, protocol: str, source_uri: str, dest_file: str) -> None:
         """Download file from remote URI to destination file.
 
         Args:
@@ -295,37 +294,34 @@ class ProtocolsProvider:
                     + cls._MISSING_DEPENDENCIES_WARNING
                 )
 
-        with ExitStack() as stack:
-            download_file = dest_file
-            open_kwargs = {}
-            if expected_sha256 is not None:
-                staging = stack.enter_context(
-                    TemporaryDirectory(dir=os.path.dirname(dest_file))
-                )
-                download_file = os.path.join(staging, "archive")
-                if protocol not in ("file", "abfss"):
-                    # Hash the stored archive, not smart_open's decompressed stream.
-                    open_kwargs["compression"] = "disable"
+        if expected_sha256 is None:
+            with open_file(source_uri, "rb", transport_params=tp) as fin:
+                with open(dest_file, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            return
 
+        open_kwargs = {}
+        if protocol not in ("file", "abfss"):
+            # Hash the stored archive, not smart_open's decompressed stream.
+            open_kwargs["compression"] = "disable"
+
+        with TemporaryDirectory(dir=os.path.dirname(dest_file)) as staging:
+            download_file = os.path.join(staging, "archive")
+            digest = hashlib.sha256()
             with open_file(
                 source_uri, "rb", transport_params=tp, **open_kwargs
             ) as fin, open(download_file, "wb") as fout:
-                if expected_sha256 is None:
-                    shutil.copyfileobj(fin, fout)
-                else:
-                    digest = hashlib.sha256()
-                    while chunk := fin.read(1024 * 1024):
-                        digest.update(chunk)
-                        fout.write(chunk)
+                while chunk := fin.read(1024 * 1024):
+                    digest.update(chunk)
+                    fout.write(chunk)
 
-            if expected_sha256 is not None:
-                actual_sha256 = digest.hexdigest()
-                if actual_sha256 != expected_sha256:
-                    raise ValueError(
-                        "Runtime environment archive SHA-256 mismatch: "
-                        + f"expected {expected_sha256}, got {actual_sha256}"
-                    )
-                os.replace(download_file, dest_file)
+            actual_sha256 = digest.hexdigest()
+            if actual_sha256 != expected_sha256:
+                raise ValueError(
+                    "Runtime environment archive SHA-256 mismatch: "
+                    + f"expected {expected_sha256}, got {actual_sha256}"
+                )
+            os.replace(download_file, dest_file)
 
 
 def _download_remote_uri(self, source_uri, dest_file):

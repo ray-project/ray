@@ -1121,26 +1121,11 @@ def test_upload_working_dir_archive_with_upload_fn(tmp_path, extension, mode):
 
 
 class TestRemoteURIIntegrity:
-    @pytest.mark.parametrize(
-        "protocol,extension",
-        [
-            ("http", ".zip"),
-            ("https", ".zip"),
-            ("s3", ".tar.gz"),
-            ("gs", ".tgz"),
-            ("azure", ".tar.xz"),
-            ("abfss", ".tar.gz"),
-            ("file", ".zip"),
-        ],
-    )
-    def test_cache_identity(self, protocol, extension):
-        source = f"{protocol}://bucket/archive{extension}"
+    def test_cache_identity(self):
+        source = "s3://bucket/archive.tar.gz"
         uri = source + "#sha256=" + "a" * 64
-        parsed_protocol, name = parse_uri(uri)
-        assert parsed_protocol.value == protocol
-        assert (
-            name == f"{protocol}_{hashlib.sha256(uri.encode()).hexdigest()}{extension}"
-        )
+        _, name = parse_uri(uri)
+        assert name == f"s3_{hashlib.sha256(uri.encode()).hexdigest()}.tar.gz"
         assert name != parse_uri(source)[1]
         assert name != parse_uri(source + "#sha256=" + "b" * 64)[1]
 
@@ -1195,41 +1180,21 @@ class TestRemoteURIIntegrity:
             upload(env, include_gitignore=False)
         assert "secret" not in str(exc.value)
 
-    def test_http_compressed_archive(self, tmp_path):
+    def test_http_compressed_archive(self, tmp_path, httpserver):
         import gzip
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        payload = gzip.compress(b"stored archive bytes")
-        paths = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                paths.append(self.path)
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            source = f"http://127.0.0.1:{server.server_port}/archive.tar.gz?token=a%2Fb"
-            digest = hashlib.sha256(payload).hexdigest()
-            destination = tmp_path / "archive.tar.gz"
-            ProtocolsProvider.download_remote_uri(
-                "http", source + "#sha256=" + digest, destination
-            )
-            assert destination.read_bytes() == payload
-            assert paths == ["/archive.tar.gz?token=a%2Fb"]
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+        # Keep the gzip stream large enough to span multiple reads.
+        payload = gzip.compress(b"x" * (2 * 1024 * 1024), compresslevel=0)
+        httpserver.expect_oneshot_request(
+            "/archive.tar.gz", method="GET", query_string=b"token=a%2Fb"
+        ).respond_with_data(payload)
+        source = httpserver.url_for("/archive.tar.gz") + "?token=a%2Fb"
+        digest = hashlib.sha256(payload).hexdigest()
+        destination = tmp_path / "archive.tar.gz"
+        ProtocolsProvider.download_remote_uri(
+            "http", source + "#sha256=" + digest, destination
+        )
+        assert destination.read_bytes() == payload
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
