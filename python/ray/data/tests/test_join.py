@@ -2711,6 +2711,19 @@ def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus)
     ]
 
 
+def test_join_filter_missing_payload_after_rename(ray_start_regular_shared_2_cpus):
+    import pyarrow as pa
+
+    left = ray.data.from_arrow(pa.table({"k": [1, 2]}))
+    right = ray.data.from_arrow(
+        [pa.table({"k": [1], "score": [5]}), pa.table({"k": [2]})]
+    ).rename_columns({"score": "renamed"})
+    result = left.join(right, join_type="inner", on=("k",), num_partitions=2).filter(
+        expr=col("renamed").is_null()
+    )
+    assert result.take_all() == [{"k": 2, "renamed": None}]
+
+
 if __name__ == "__main__":
     import sys
 

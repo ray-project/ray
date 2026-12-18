@@ -53,6 +53,9 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.numpy_support import _is_valid_column_values
 from ray.data._internal.output_buffer import OutputBlockSizeOption
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 from ray.data._internal.util import _truncated_repr
 from ray.data.block import (
     Block,
@@ -251,6 +254,29 @@ def plan_streaming_repartition_op(
     return operator
 
 
+def _fill_missing_filter_columns(block: Block, fields: Tuple[pa.Field, ...]) -> Block:
+    """Treat declared predicate columns absent from a block as typed nulls."""
+    if not fields:
+        return block
+    accessor = BlockAccessor.for_block(block)
+    names = set(accessor.column_names())
+    missing = [field for field in fields if field.name not in names]
+    if not missing:
+        return block
+    if isinstance(block, pa.Table):
+        for field in missing:
+            block = block.append_column(field, pa.nulls(len(block), type=field.type))
+        return block
+    if isinstance(block, pd.DataFrame):
+        block = block.copy(deep=False)
+        for field in missing:
+            block[field.name] = pd.Series(
+                pd.array([None] * len(block), dtype=pd.ArrowDtype(field.type)),
+                index=block.index,
+            )
+    return block
+
+
 def plan_filter_op(
     op: Filter,
     physical_children: List[PhysicalOperator],
@@ -266,11 +292,21 @@ def plan_filter_op(
     predicate_expr = op.predicate_expr
     compute = get_compute(op.compute)
     if predicate_expr is not None:
+        # Resolve against the final input, after all column substitutions. This
+        # avoids carrying stale schemas through logical filter rewrites.
+        schema = op.input_dependencies[0].infer_schema()
+        predicate_columns = get_column_references(predicate_expr)
+        fields = (
+            tuple(field for field in schema if field.name in predicate_columns)
+            if isinstance(schema, pa.Schema)
+            else ()
+        )
 
         def filter_block_fn(
             blocks: Iterable[Block], ctx: TaskContext
         ) -> Iterable[Block]:
             for block in blocks:
+                block = _fill_missing_filter_columns(block, fields)
                 block_accessor = BlockAccessor.for_block(block)
                 filtered_block = block_accessor.filter(predicate_expr)
                 yield filtered_block
