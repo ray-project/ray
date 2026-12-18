@@ -30,7 +30,7 @@ class CloudResourceMonitor(InstanceUpdatedSubscriber):
     ) -> None:
         self._last_unavailable_timestamp: Dict[NodeType, float] = {}
 
-    def allocation_timeout(self, failed_event: InstanceUpdateEvent):
+    def allocation_failed(self, failed_event: InstanceUpdateEvent):
         unavailable_timestamp = time.time()
         self._last_unavailable_timestamp[
             failed_event.instance_type
@@ -40,6 +40,9 @@ class CloudResourceMonitor(InstanceUpdatedSubscriber):
             f"unavailable at timestamp={unavailable_timestamp}. "
             f"We will lower its priority in feature schedules."
         )
+
+    def allocation_timeout(self, failed_event: InstanceUpdateEvent):
+        self.allocation_failed(failed_event)
 
     def allocation_succeeded(self, succeeded_event: InstanceUpdateEvent):
         if succeeded_event.instance_type in self._last_unavailable_timestamp:
@@ -52,8 +55,12 @@ class CloudResourceMonitor(InstanceUpdatedSubscriber):
 
     def notify(self, events: List[InstanceUpdateEvent]) -> None:
         for event in events:
-            if event.new_instance_status == Instance.ALLOCATION_TIMEOUT:
-                self.allocation_timeout(event)
+            if (
+                event.new_instance_status
+                in (Instance.ALLOCATION_TIMEOUT, Instance.ALLOCATION_FAILED)
+                and event.instance_type
+            ):
+                self.allocation_failed(event)
             elif (
                 event.new_instance_status == Instance.RAY_RUNNING
                 and event.instance_type
