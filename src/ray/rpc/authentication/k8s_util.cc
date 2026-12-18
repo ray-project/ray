@@ -14,7 +14,11 @@
 
 #include "ray/rpc/authentication/k8s_util.h"
 
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
 #include <boost/asio/connect.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
@@ -22,9 +26,13 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 #include <chrono>
+#include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "nlohmann/json.hpp"
 #include "ray/rpc/authentication/k8s_constants.h"
 #include "ray/util/logging.h"
@@ -53,6 +61,18 @@ std::string ReadFile(const std::string &path) {
 
 constexpr int kK8sApiTimeoutSecs = 5;
 
+// Where the pod's service account CA certificate and token are read from. Tests point
+// these at their own files with SetServiceAccountPaths.
+struct ServiceAccountPaths {
+  std::string ca_cert = kK8sCaCertPath;
+  std::string token = kK8sSaTokenPath;
+};
+
+ServiceAccountPaths &GetServiceAccountPaths() {
+  static auto *paths = new ServiceAccountPaths();
+  return *paths;
+}
+
 }  // namespace
 
 bool k8s_client_initialized = false;
@@ -60,6 +80,10 @@ std::once_flag k8s_client_config_flag;
 
 static const char *k8s_host = nullptr;
 static const char *k8s_port = nullptr;
+
+void SetServiceAccountPaths(std::string ca_cert_path, std::string sa_token_path) {
+  GetServiceAccountPaths() = {std::move(ca_cert_path), std::move(sa_token_path)};
+}
 
 void InitK8sClientConfig() {
   k8s_host = std::getenv(kK8sServiceHostEnvVar);
@@ -72,18 +96,18 @@ void InitK8sClientConfig() {
     return;
   }
 
-  std::string k8s_sa_token = ReadFile(kK8sSaTokenPath);
+  const ServiceAccountPaths &paths = GetServiceAccountPaths();
+  std::string k8s_sa_token = ReadFile(paths.token);
   if (k8s_sa_token.empty()) {
     RAY_LOG(WARNING) << "Failed to read Kubernetes service account token from "
-                     << kK8sSaTokenPath;
+                     << paths.token;
     k8s_host = nullptr;  // Invalidate config
     return;
   }
 
-  std::ifstream ca_cert_file(kK8sCaCertPath);
+  std::ifstream ca_cert_file(paths.ca_cert);
   if (!ca_cert_file.is_open()) {
-    RAY_LOG(WARNING) << "Failed to open Kubernetes CA certificate from "
-                     << kK8sCaCertPath;
+    RAY_LOG(WARNING) << "Failed to open Kubernetes CA certificate from " << paths.ca_cert;
     k8s_host = nullptr;  // Invalidate config
     return;
   }
@@ -91,13 +115,19 @@ void InitK8sClientConfig() {
   k8s_client_initialized = true;
 }
 
-static Status EstablishSslConnection(net::io_context &ioc,
-                                     ssl::context &ctx,
-                                     ssl::stream<beast::tcp_stream> &stream,
-                                     tcp::resolver &resolver,
-                                     std::chrono::steady_clock::time_point deadline) {
+// Opens a TLS connection to the Kubernetes API server. The handshake succeeds only if the
+// server's certificate chains to the service account CA and is issued to
+// KUBERNETES_SERVICE_HOST, as a DNS name or an IP address.
+//
+// The verification settings go on `ctx` before `stream` is created, because creating the
+// stream copies the context's verify mode into it: a change to `ctx` made afterwards
+// does not reach this connection.
+static Status ConnectToK8sApiServer(net::io_context &ioc,
+                                    ssl::context &ctx,
+                                    std::optional<ssl::stream<beast::tcp_stream>> &stream,
+                                    std::chrono::steady_clock::time_point deadline) {
   beast::error_code ec;
-  ctx.load_verify_file(kK8sCaCertPath, ec);
+  ctx.load_verify_file(GetServiceAccountPaths().ca_cert, ec);
   if (ec) {
     return Status::IOError(absl::StrCat("Failed to load CA cert: ", ec.message()));
   }
@@ -106,28 +136,62 @@ static Status EstablishSslConnection(net::io_context &ioc,
     return Status::IOError(absl::StrCat("Failed to set verify mode: ", ec.message()));
   }
 
-  beast::get_lowest_layer(stream).expires_at(deadline);
+  stream.emplace(ioc, ctx);
 
-  if (!SSL_set_tlsext_host_name(stream.native_handle(), k8s_host)) {
+  // Require the certificate to name the API server, not just any certificate the CA
+  // signed. The expected name is KUBERNETES_SERVICE_HOST: the kubelet sets it to the
+  // ClusterIP of the `kubernetes` Service, and a pod spec can override it with a DNS
+  // name. BoringSSL compares it with the certificate's subject alternative names during
+  // the handshake.
+  X509_VERIFY_PARAM *verify_param = SSL_get0_param(stream->native_handle());
+  beast::error_code address_ec;
+  net::ip::make_address(k8s_host, address_ec);
+  const bool host_is_ip = !address_ec;
+  const int expected_name_set =
+      host_is_ip
+          ? X509_VERIFY_PARAM_set1_ip_asc(verify_param, k8s_host)
+          : X509_VERIFY_PARAM_set1_host(verify_param, k8s_host, std::strlen(k8s_host));
+  if (expected_name_set != 1) {
+    return Status::IOError(absl::StrCat(
+        "Failed to set the expected Kubernetes API server name: ", k8s_host));
+  }
+
+  beast::get_lowest_layer(*stream).expires_at(deadline);
+
+  if (!SSL_set_tlsext_host_name(stream->native_handle(), k8s_host)) {
     ec = beast::error_code{static_cast<int>(::ERR_get_error()),
                            net::error::get_ssl_category()};
     return Status::IOError(absl::StrCat("Failed to set SNI hostname: ", ec.message()));
   }
 
+  tcp::resolver resolver(ioc);
   auto const results = resolver.resolve(k8s_host, k8s_port, ec);
   if (ec) {
     return Status::IOError(absl::StrCat("Failed to resolve K8s host: ", ec.message()));
   }
 
-  beast::get_lowest_layer(stream).connect(results, ec);
+  beast::get_lowest_layer(*stream).connect(results, ec);
   if (ec) {
     return Status::IOError(absl::StrCat("Failed to connect to K8s host: ", ec.message()));
   }
 
-  beast::get_lowest_layer(stream).expires_at(deadline);
-  stream.handshake(ssl::stream_base::client, ec);
+  beast::get_lowest_layer(*stream).expires_at(deadline);
+  stream->handshake(ssl::stream_base::client, ec);
   if (ec) {
-    return Status::IOError(absl::StrCat("SSL handshake failed: ", ec.message()));
+    std::string reason = ec.message();
+    const long verify_result = SSL_get_verify_result(stream->native_handle());
+    if (verify_result != X509_V_OK) {
+      absl::StrAppend(&reason,
+                      " (",
+                      X509_verify_cert_error_string(verify_result),
+                      "). The API server certificate must be signed by the CA in ",
+                      GetServiceAccountPaths().ca_cert,
+                      " and name ",
+                      k8s_host,
+                      ", the value of ",
+                      kK8sServiceHostEnvVar);
+    }
+    return Status::IOError(absl::StrCat("SSL handshake failed: ", reason));
   }
 
   return Status::OK();
@@ -140,17 +204,16 @@ Status K8sApiPost(const std::string &path,
     return Status::Invalid("Kubernetes client configuration is not initialized.");
   }
 
-  std::string k8s_sa_token = ReadFile(kK8sSaTokenPath);
+  std::string k8s_sa_token = ReadFile(GetServiceAccountPaths().token);
 
   try {
     auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(kK8sApiTimeoutSecs);
     net::io_context ioc;
     ssl::context ctx(ssl::context::tlsv12_client);
-    tcp::resolver resolver(ioc);
-    ssl::stream<beast::tcp_stream> stream(ioc, ctx);
-
-    RAY_RETURN_NOT_OK(EstablishSslConnection(ioc, ctx, stream, resolver, deadline));
+    std::optional<ssl::stream<beast::tcp_stream>> tls_stream;
+    RAY_RETURN_NOT_OK(ConnectToK8sApiServer(ioc, ctx, tls_stream, deadline));
+    ssl::stream<beast::tcp_stream> &stream = *tls_stream;
 
     http::request<http::string_body> req{http::verb::post, path, 11};
     req.set(http::field::host, k8s_host);
@@ -209,17 +272,16 @@ Status K8sApiGet(const std::string &path, nlohmann::json &response_json) {
     return Status::Invalid("Kubernetes client configuration is not initialized.");
   }
 
-  std::string k8s_sa_token = ReadFile(kK8sSaTokenPath);
+  std::string k8s_sa_token = ReadFile(GetServiceAccountPaths().token);
 
   try {
     auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(kK8sApiTimeoutSecs);
     net::io_context ioc;
     ssl::context ctx(ssl::context::tlsv12_client);
-    tcp::resolver resolver(ioc);
-    ssl::stream<beast::tcp_stream> stream(ioc, ctx);
-
-    RAY_RETURN_NOT_OK(EstablishSslConnection(ioc, ctx, stream, resolver, deadline));
+    std::optional<ssl::stream<beast::tcp_stream>> tls_stream;
+    RAY_RETURN_NOT_OK(ConnectToK8sApiServer(ioc, ctx, tls_stream, deadline));
+    ssl::stream<beast::tcp_stream> &stream = *tls_stream;
 
     http::request<http::empty_body> req{http::verb::get, path, 11};
     req.set(http::field::host, k8s_host);
@@ -281,17 +343,16 @@ Status K8sApiPut(const std::string &path,
     return Status::Invalid("Kubernetes client configuration is not initialized.");
   }
 
-  std::string k8s_sa_token = ReadFile(kK8sSaTokenPath);
+  std::string k8s_sa_token = ReadFile(GetServiceAccountPaths().token);
 
   try {
     auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(kK8sApiTimeoutSecs);
     net::io_context ioc;
     ssl::context ctx(ssl::context::tlsv12_client);
-    tcp::resolver resolver(ioc);
-    ssl::stream<beast::tcp_stream> stream(ioc, ctx);
-
-    RAY_RETURN_NOT_OK(EstablishSslConnection(ioc, ctx, stream, resolver, deadline));
+    std::optional<ssl::stream<beast::tcp_stream>> tls_stream;
+    RAY_RETURN_NOT_OK(ConnectToK8sApiServer(ioc, ctx, tls_stream, deadline));
+    ssl::stream<beast::tcp_stream> &stream = *tls_stream;
 
     http::request<http::string_body> req{http::verb::put, path, 11};
     req.set(http::field::host, k8s_host);
@@ -352,10 +413,11 @@ bool ValidateToken(const AuthenticationToken &token) {
                                      {"spec", {{"token", token_str}}}};
   nlohmann::json token_review_resp;
 
-  if (!k8s::K8sApiPost(
-           kAuthenticationV1TokenReviewPath, token_review_req, token_review_resp)
-           .ok()) {
-    RAY_LOG(WARNING) << "Kubernetes TokenReview request failed.";
+  Status token_review_status = k8s::K8sApiPost(
+      kAuthenticationV1TokenReviewPath, token_review_req, token_review_resp);
+  if (!token_review_status.ok()) {
+    RAY_LOG(WARNING) << "Kubernetes TokenReview request failed: "
+                     << token_review_status.ToString();
     return false;
   }
 
@@ -404,11 +466,13 @@ bool ValidateToken(const AuthenticationToken &token) {
                                               {"spec", spec}};
   nlohmann::json subject_access_review_resp;
 
-  if (!k8s::K8sApiPost(kAuthorizationV1SubjectAccessReviewPath,
-                       subject_access_review_req,
-                       subject_access_review_resp)
-           .ok()) {
-    RAY_LOG(WARNING) << "Kubernetes SubjectAccessReview request failed.";
+  Status subject_access_review_status =
+      k8s::K8sApiPost(kAuthorizationV1SubjectAccessReviewPath,
+                      subject_access_review_req,
+                      subject_access_review_resp);
+  if (!subject_access_review_status.ok()) {
+    RAY_LOG(WARNING) << "Kubernetes SubjectAccessReview request failed: "
+                     << subject_access_review_status.ToString();
     return false;
   }
 
