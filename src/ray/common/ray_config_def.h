@@ -1095,13 +1095,17 @@ RAY_CONFIG(std::string, TLS_SERVER_CERT, "")
 RAY_CONFIG(std::string, TLS_SERVER_KEY, "")
 RAY_CONFIG(std::string, TLS_CA_CERT, "")
 
-/// Location of Redis TLS credentials
-/// https://github.com/redis/hiredis/blob/c78d0926bf169670d15cfc1214e4f5d21673396b/README.md#hiredis-openssl-wrappers
+/// Location of Redis TLS credentials. The server certificate must chain to
+/// REDIS_CA_CERT or a CA in REDIS_CA_PATH, or to the system CAs when neither is set.
 RAY_CONFIG(std::string, REDIS_CA_CERT, "")
 RAY_CONFIG(std::string, REDIS_CA_PATH, "")
 
 RAY_CONFIG(std::string, REDIS_CLIENT_CERT, "")
 RAY_CONFIG(std::string, REDIS_CLIENT_KEY, "")
+/// The name, or IP address, that every Redis server's certificate must be
+/// valid for, also sent as SNI. When empty, it's the host being connected to.
+/// For an IP address that a Sentinel or a MOVED reply gives, it's the host in
+/// the Redis address, if that is a name.
 RAY_CONFIG(std::string, REDIS_SERVER_NAME, "")
 
 /// grpc delay testing flags

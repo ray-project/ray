@@ -33,6 +33,10 @@
 #include <winsock2.h>
 #endif
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
 #include "ray/asio/asio_util.h"
 #include "ray/gcs/store_client/redis_tcp_keepalive.h"
 #include "ray/util/network_util.h"
@@ -606,6 +610,20 @@ ExponentialBackoff MakeReconnectBackoff() {
       base_ms, RayConfig::instance().redis_retry_multiplier(), max_ms);
 }
 
+std::string SslContextError(std::string_view what) {
+  const char *reason = ERR_reason_error_string(ERR_get_error());
+  return absl::StrCat("Failed to construct a ssl context for redis client: ",
+                      what,
+                      ": ",
+                      reason == nullptr ? "unknown error" : reason);
+}
+
+bool IsIpAddress(const std::string &host) {
+  boost::system::error_code ec;
+  boost::asio::ip::make_address(host, ec);
+  return !ec;
+}
+
 }  // namespace
 
 RedisContext::RedisContext(instrumented_io_context &io_service,
@@ -615,46 +633,42 @@ RedisContext::RedisContext(instrumented_io_context &io_service,
       clock_(clock),
       metrics_(std::move(metrics)),
       context_(nullptr),
-      ssl_context_(nullptr),
+      ssl_ctx_(nullptr),
       redis_db_probe_timeout_milliseconds_(
           RayConfig::instance().redis_db_probe_timeout_milliseconds()),
       reconnect_backoff_(MakeReconnectBackoff()),
       resolver_(io_service) {
-  redisSSLContextError ssl_error;
   redisInitOpenSSL();
+  // Built here rather than with redisCreateSSLContext, which keeps its SSL_CTX
+  // private and never checks the server's name.
+  ssl_ctx_ = SSL_CTX_new(TLS_client_method());
+  RAY_CHECK(ssl_ctx_ != nullptr) << SslContextError("SSL_CTX_new failed");
+  RAY_CHECK(SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_2_VERSION));
+  SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
 
-  const char *cacert = nullptr;
-  if (!::RayConfig::instance().REDIS_CA_CERT().empty()) {
-    cacert = ::RayConfig::instance().REDIS_CA_CERT().c_str();
+  const std::string &cacert = RayConfig::instance().REDIS_CA_CERT();
+  const std::string &capath = RayConfig::instance().REDIS_CA_PATH();
+  if (!cacert.empty() || !capath.empty()) {
+    RAY_CHECK(SSL_CTX_load_verify_locations(ssl_ctx_,
+                                            cacert.empty() ? nullptr : cacert.c_str(),
+                                            capath.empty() ? nullptr : capath.c_str()))
+        << SslContextError("Failed to load REDIS_CA_CERT or REDIS_CA_PATH");
+  } else {
+    RAY_CHECK(SSL_CTX_set_default_verify_paths(ssl_ctx_))
+        << SslContextError("Failed to load the system CA certificates");
   }
 
-  const char *capath = nullptr;
-  if (!::RayConfig::instance().REDIS_CA_PATH().empty()) {
-    capath = ::RayConfig::instance().REDIS_CA_PATH().c_str();
+  const std::string &client_cert = RayConfig::instance().REDIS_CLIENT_CERT();
+  const std::string &client_key = RayConfig::instance().REDIS_CLIENT_KEY();
+  RAY_CHECK_EQ(client_cert.empty(), client_key.empty())
+      << "Failed to construct a ssl context for redis client: REDIS_CLIENT_CERT and "
+         "REDIS_CLIENT_KEY must be set together";
+  if (!client_cert.empty()) {
+    RAY_CHECK(SSL_CTX_use_certificate_chain_file(ssl_ctx_, client_cert.c_str()))
+        << SslContextError("Failed to load REDIS_CLIENT_CERT");
+    RAY_CHECK(SSL_CTX_use_PrivateKey_file(ssl_ctx_, client_key.c_str(), SSL_FILETYPE_PEM))
+        << SslContextError("Failed to load REDIS_CLIENT_KEY");
   }
-
-  const char *client_cert = nullptr;
-  if (!::RayConfig::instance().REDIS_CLIENT_CERT().empty()) {
-    client_cert = ::RayConfig::instance().REDIS_CLIENT_CERT().c_str();
-  }
-
-  const char *client_key = nullptr;
-  if (!::RayConfig::instance().REDIS_CLIENT_KEY().empty()) {
-    client_key = ::RayConfig::instance().REDIS_CLIENT_KEY().c_str();
-  }
-
-  const char *server_name = nullptr;
-  if (!::RayConfig::instance().REDIS_SERVER_NAME().empty()) {
-    server_name = ::RayConfig::instance().REDIS_SERVER_NAME().c_str();
-  }
-
-  ssl_error = REDIS_SSL_CTX_NONE;
-  ssl_context_ = redisCreateSSLContext(
-      cacert, capath, client_cert, client_key, server_name, &ssl_error);
-
-  RAY_CHECK(ssl_context_ != nullptr && ssl_error == REDIS_SSL_CTX_NONE)
-      << "Failed to construct a ssl context for redis client: "
-      << redisSSLContextGetError(ssl_error);
 }
 
 RedisContext::~RedisContext() {
@@ -663,10 +677,50 @@ RedisContext::~RedisContext() {
   // work or a flushed reconnect AUTH callback must see this object as gone.
   alive_.reset();
   Disconnect();
-  if (ssl_context_) {
-    redisFreeSSLContext(ssl_context_);
-    ssl_context_ = nullptr;
+  SSL_CTX_free(ssl_ctx_);
+}
+
+std::string RedisContext::TlsServerName(const std::string &host) const {
+  const std::string &server_name = RayConfig::instance().REDIS_SERVER_NAME();
+  if (!server_name.empty()) {
+    return server_name;
   }
+  // A Sentinel or MOVED reply may name a node by IP, which managed Redis
+  // certificates rarely list. Keep the configured name for those.
+  if (IsIpAddress(host) && !IsIpAddress(connect_host_)) {
+    return connect_host_;
+  }
+  return host;
+}
+
+Status RedisContext::InitiateTls(redisContext *context, const std::string &host) {
+  const std::string name = TlsServerName(host);
+  bssl::UniquePtr<SSL> ssl(SSL_new(ssl_ctx_));
+  if (ssl == nullptr) {
+    return Status::RedisError("Failed to create an SSL object for Redis");
+  }
+  const bool name_set =
+      IsIpAddress(name)
+          ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), name.c_str())
+          : SSL_set_tlsext_host_name(ssl.get(), name.c_str()) &&
+                SSL_set1_host(ssl.get(), name.c_str());
+  if (!name_set) {
+    return Status::RedisError(absl::StrCat("Invalid Redis TLS server name: ", name));
+  }
+  if (redisInitiateSSL(context, ssl.get()) != REDIS_OK) {
+    std::string error = context->errstr;
+    if (const long result = SSL_get_verify_result(ssl.get()); result != X509_V_OK) {
+      absl::StrAppend(&error, ": ", X509_verify_cert_error_string(result));
+    }
+    return Status::RedisError(
+        absl::StrCat("Failed to set up TLS with Redis expecting a certificate for ",
+                     name,
+                     ": ",
+                     error));
+  }
+  // hiredis frees it with the connection.
+  ssl.release();
+  return Status::OK();
 }
 
 void RedisContext::Disconnect() {
@@ -1356,7 +1410,9 @@ Status RedisContext::Connect(const std::string &address,
                              const std::string &username,
                              const std::string &password,
                              bool enable_ssl) {
-  ++connect_depth_;
+  if (++connect_depth_ == 1) {
+    connect_host_ = address;
+  }
   Status status = ConnectImpl(address, port, username, password, enable_ssl);
   // Leave before posting, so the posted handler sees connect_depth_ == 0.
   if (--connect_depth_ == 0 && dropped_while_connecting_.exchange(false) && status.ok()) {
@@ -1428,13 +1484,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
   }
 
   if (enable_ssl) {
-    if (ssl_context_ == nullptr) {
-      Disconnect();
-      return Status::RedisError("SSL context is not initialized for encrypted Redis");
-    }
-    if (redisInitiateSSLWithContext(context_.get(), ssl_context_) != REDIS_OK) {
-      Status status = Status::RedisError(
-          absl::StrCat("Failed to setup encrypted redis: ", context_->errstr));
+    if (Status status = InitiateTls(context_.get(), address); !status.ok()) {
       Disconnect();
       return status;
     }
@@ -1458,13 +1508,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
     async_context = std::move(resp.second);
   }
   if (enable_ssl) {
-    if (ssl_context_ == nullptr) {
-      Disconnect();
-      return Status::RedisError("SSL context is not initialized for encrypted Redis");
-    }
-    if (redisInitiateSSLWithContext(&async_context->c, ssl_context_) != REDIS_OK) {
-      Status status = Status::RedisError(
-          absl::StrCat("Failed to setup encrypted redis: ", async_context->errstr));
+    if (Status status = InitiateTls(&async_context->c, address); !status.ok()) {
       Disconnect();
       return status;
     }
@@ -1620,13 +1664,7 @@ Status RedisContext::RefreshPrimaryFromSentinel(const std::string &sentinel_ip) 
   // that accepts and then stalls.
   RAY_RETURN_NOT_OK(SetRedisProbeTimeout(sentinel_context.get(), timeout_ms));
   if (enable_ssl_) {
-    if (ssl_context_ == nullptr) {
-      return Status::RedisError("SSL context is not initialized for encrypted Redis");
-    }
-    if (redisInitiateSSLWithContext(sentinel_context.get(), ssl_context_) != REDIS_OK) {
-      return Status::RedisError(
-          absl::StrCat("Failed to setup encrypted redis: ", sentinel_context->errstr));
-    }
+    RAY_RETURN_NOT_OK(InitiateTls(sentinel_context.get(), origin_address_));
   }
   RAY_RETURN_NOT_OK(
       AuthenticateRedis(sentinel_context.get(), username_, password_, timeout_ms));
@@ -1673,13 +1711,7 @@ Status RedisContext::ConnectToResolvedAddress() {
   auto async_context = std::move(resp.second);
 
   if (enable_ssl_) {
-    if (ssl_context_ == nullptr) {
-      return Status::RedisError("SSL context is not initialized for encrypted Redis");
-    }
-    if (redisInitiateSSLWithContext(&async_context->c, ssl_context_) != REDIS_OK) {
-      return Status::RedisError(
-          absl::StrCat("Failed to setup encrypted redis: ", async_context->errstr));
-    }
+    RAY_RETURN_NOT_OK(InitiateTls(&async_context->c, address_));
   }
   // Startup proves the credentials on a synchronous probe before the async
   // AUTH goes out; a reconnect has no such probe. Send AUTH with a reply

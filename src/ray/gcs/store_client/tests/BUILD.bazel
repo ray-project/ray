@@ -232,6 +232,22 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "redis_context_tls_test",
+    size = "small",
+    srcs = ["redis_context_tls_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/asio:instrumented_io_context",
+        "//src/ray/common:ray_config",
+        "//src/ray/common:status",
+        "//src/ray/gcs/store_client:redis_store_client",
+        "//src/ray/util:clock",
+        "@boost//:asio",
+        "@boost//:asio_ssl",
+    ],
+)
+
+ray_cc_test(
     name = "redis_context_test",
     size = "small",
     srcs = ["redis_context_test.cc"],
