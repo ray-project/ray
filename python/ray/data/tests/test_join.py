@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import ray
@@ -2580,13 +2581,20 @@ def test_join_condition_requires_keys(ray_start_regular_shared_2_cpus):
         left.join(right, "inner", num_partitions=4, on=("k",), condition="a == b")
 
 
-def test_join_missing_payload_keeps_suffixes(ray_start_regular_shared_2_cpus):
-    import pyarrow as pa
-
-    left = ray.data.from_arrow(
-        [pa.table({"k": [1], "score": [7]}), pa.table({"k": [2, 3, 4, 5]})]
-    )
-    right = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4, 5], "score": [9] * 5}))
+@pytest.mark.parametrize(
+    "table,from_tables",
+    [
+        pytest.param(pa.table, ray.data.from_arrow, id="arrow"),
+        pytest.param(pd.DataFrame, ray.data.from_pandas, id="pandas"),
+    ],
+)
+def test_join_missing_payload_keeps_suffixes(
+    ray_start_regular_shared_2_cpus, table, from_tables
+):
+    # Only the first block declares score. With four partitions, some keys
+    # hash away from k=1 and their partition can lack the entire column.
+    left = from_tables([table({"k": [1], "score": [7]}), table({"k": [2, 3, 4, 5]})])
+    right = from_tables(table({"k": [1, 2, 3, 4, 5], "score": [9] * 5}))
     result = left.join(
         right,
         join_type="inner",
@@ -2605,7 +2613,6 @@ def test_join_missing_payload_keeps_suffixes(ray_start_regular_shared_2_cpus):
 def test_join_scan_filter_prunes_entire_input(
     ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
 ):
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
     pq.write_table(pa.table({"k": [1]}), tmp_path / "left.parquet")
@@ -2617,6 +2624,27 @@ def test_join_scan_filter_prunes_entire_input(
     )
     assert result.take_all() == []
     assert result.schema().names == ["k", "score"]
+
+
+def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus):
+    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4, 5], "score": [7] * 5}))
+    # V1 broadcasts the first block's schema, so put the sparse block first.
+    right = ray.data.from_arrow(
+        [pa.table({"k": [2]}), pa.table({"k": [1], "score": [9]})]
+    )
+    rows = left.join(
+        right,
+        join_type="left_outer",
+        on=("k",),
+        num_partitions=4,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).take_all()
+
+    # k=2 matches a sparse row and k=3..5 have no match.
+    assert sorted(rows, key=lambda row: row["k"]) == [
+        {"k": k, "score_l": 7, "score_r": 9 if k == 1 else None} for k in range(1, 6)
+    ]
 
 
 if __name__ == "__main__":
