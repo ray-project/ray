@@ -205,12 +205,29 @@ class InstanceUtil:
         return True
 
     @staticmethod
+    def is_solicited_stop(instance: Instance) -> bool:
+        """Returns True if the instance reached RAY_STOPPED via RAY_STOP_REQUESTED."""
+        if instance.status != Instance.RAY_STOPPED:
+            return False
+        hist = instance.status_history
+        return (
+            len(hist) >= 2 and hist[-2].instance_status == Instance.RAY_STOP_REQUESTED
+        ) or (
+            len(hist) >= 3
+            and hist[-2].instance_status == Instance.RAY_STOPPING
+            and hist[-3].instance_status == Instance.RAY_STOP_REQUESTED
+        )
+
+    @staticmethod
     def get_valid_transitions() -> Dict[
         "Instance.InstanceStatus", Set["Instance.InstanceStatus"]
     ]:
         return {
             # This is the initial status of a new instance.
             Instance.QUEUED: {
+                # A previous launch can complete after a timed-out request was
+                # requeued. Reconcile the late allocation without relaunching.
+                Instance.ALLOCATED,
                 # Cloud provider requested to launch a node for the instance.
                 # This happens when the a launch request is made to the node provider.
                 Instance.REQUESTED,
@@ -304,6 +321,9 @@ class InstanceUtil:
                 # Ray stop request failed (e.g. idle node no longer idle),
                 # ray is still running.
                 Instance.RAY_RUNNING,
+                # A cloud instance is being terminated (e.g. sibling worker in
+                # a multi-worker replica entered teardown).
+                Instance.TERMINATING,
                 # cloud instance somehow failed.
                 Instance.TERMINATED,
             },

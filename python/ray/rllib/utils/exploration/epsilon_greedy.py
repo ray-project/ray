@@ -3,10 +3,10 @@ from typing import Optional, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.models.action_dist import ActionDistribution
 from ray.rllib.models.torch.torch_action_dist import TorchMultiActionDistribution
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.exploration.exploration import Exploration, TensorType
 from ray.rllib.utils.framework import get_variable, try_import_tf, try_import_torch

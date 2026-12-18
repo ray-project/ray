@@ -1,10 +1,9 @@
 import dataclasses
 from typing import List, Optional
 
-import tree  # pip install dm_tree
-
 import ray
 from ray.rllib.policy.sample_batch import MultiAgentBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.minibatch_utils import (
     ShardBatchIterator,
     ShardEpisodesIterator,
