@@ -228,6 +228,7 @@ class CoreWorkerProcessImpl {
   std::unique_ptr<ray::stats::Gauge> owned_objects_size_counter_;
   std::unique_ptr<ray::stats::Count> object_recovery_attempts_counter_;
   std::unique_ptr<ray::stats::Count> task_retry_submissions_counter_;
+  /// Null unless task resource usage is enabled.
   std::unique_ptr<TaskResourceUsageMetrics> task_resource_usage_metrics_;
   std::unique_ptr<ray::stats::PercentileMetric> scheduler_placement_time_percentile_ms_;
 };

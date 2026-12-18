@@ -83,7 +83,9 @@ class TaskResourceUsageTracker {
 
     \return The task's usage. Nullopt if it ran for less than kSampleIntervalMs, if no
     sample was taken while it ran, or if child processes were running when it started or
-    finished.
+    finished. Without the peaks and memory if the task ran child processes, which the
+    samples don't cover. Without the CPU peak if readings were too far apart to compute
+    it, and without the memory if a peak could have been missed between them.
   */
   std::optional<rpc::TaskResourceUsage> FinishTask() ABSL_LOCKS_EXCLUDED(mutex_);
 
@@ -99,8 +101,12 @@ class TaskResourceUsageTracker {
   std::deque<ProcessUsage> recent_ ABSL_GUARDED_BY(mutex_);
   int64_t num_samples_ ABSL_GUARDED_BY(mutex_) = 0;
   int64_t peak_memory_bytes_ ABSL_GUARDED_BY(mutex_) = 0;
-  /// The highest average over any second so far.
+  /// The highest average over a second that ended with a reading.
   double peak_cpu_cores_ ABSL_GUARDED_BY(mutex_) = 0;
+  /// Whether readings were too far apart to compute a window's average.
+  bool cpu_window_too_coarse_ ABSL_GUARDED_BY(mutex_) = false;
+  /// Whether a sample saw a child process that the readings don't account for.
+  bool saw_children_ ABSL_GUARDED_BY(mutex_) = false;
   /// The longest time between two consecutive readings.
   absl::Duration longest_gap_ ABSL_GUARDED_BY(mutex_);
 };

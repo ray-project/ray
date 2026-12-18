@@ -878,20 +878,28 @@ def _task_usage_mean(metric: str) -> str:
     )
 
 
-def _task_usage_quantile(quantile: float, metric: str) -> str:
+def _task_usage_p95(metric: str, highest_bound: float) -> str:
     # The buckets aren't wrapped in rate() because that would miss tasks that finished
-    # before the first scrape, which can be all the tasks of a short job.
+    # before the first scrape, which can be all the tasks of a short job. A percentile
+    # in the bucket above the highest bound comes out as that bound, which would
+    # understate it, so those are left out.
     return (
-        f"histogram_quantile({quantile}, "
-        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le))"
+        "histogram_quantile(0.95, "
+        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le)) "
+        f"< {highest_bound:.0f}"
     )
+
+
+# The highest bucket bounds, see src/ray/core_worker/task_resource_usage_metrics.cc.
+_HIGHEST_CPU_BOUND = 70
+_HIGHEST_MEMORY_BOUND = 512 * 1024**3
 
 
 TASK_RESOURCE_USAGE_PANELS = [
     Panel(
         id=73,
         title="Task CPU Cores Used",
-        description="The CPU cores that each task used, by task name. A task might need anything between its average and its busiest second. This is what the task got, so a value close to num_cpus can mean that num_cpus limited it. "
+        description="The CPU cores that each task used, by task name. A task might need anything between its average and its busiest second. This is what the task got, so a value close to num_cpus can mean that num_cpus limited it. Percentiles are estimated from histogram buckets, and a 95th percentile above 70 cores isn't shown. "
         + _TASK_RESOURCE_USAGE_NOTE,
         unit="cores",
         targets=[
@@ -900,12 +908,12 @@ TASK_RESOURCE_USAGE_PANELS = [
                 legend="Mean: {{Name}}",
             ),
             Target(
-                expr=_task_usage_quantile(0.95, "task_cpu_cores_avg"),
-                legend="p95: {{Name}}",
+                expr=_task_usage_p95("task_cpu_cores_avg", _HIGHEST_CPU_BOUND),
+                legend="p95 (estimate): {{Name}}",
             ),
             Target(
-                expr=_task_usage_quantile(0.95, "task_cpu_cores_peak"),
-                legend="p95 of the busiest second: {{Name}}",
+                expr=_task_usage_p95("task_cpu_cores_peak", _HIGHEST_CPU_BOUND),
+                legend="p95 of the busiest second (estimate): {{Name}}",
             ),
         ],
         fill=0,
@@ -914,7 +922,7 @@ TASK_RESOURCE_USAGE_PANELS = [
     Panel(
         id=74,
         title="Task Memory Used",
-        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Tasks Killed by the OOM Killer. "
+        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Tasks Killed by the OOM Killer. Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
         + _TASK_RESOURCE_USAGE_NOTE,
         unit="bytes",
         targets=[
@@ -923,16 +931,12 @@ TASK_RESOURCE_USAGE_PANELS = [
                 legend="Mean peak: {{Name}}",
             ),
             Target(
-                expr=_task_usage_quantile(0.95, "task_memory_peak_bytes"),
-                legend="p95 peak: {{Name}}",
+                expr=_task_usage_p95("task_memory_peak_bytes", _HIGHEST_MEMORY_BOUND),
+                legend="p95 peak (estimate): {{Name}}",
             ),
             Target(
-                expr=_task_usage_quantile(1, "task_memory_peak_bytes"),
-                legend="Max peak, rounded up: {{Name}}",
-            ),
-            Target(
-                expr=_task_usage_quantile(0.95, "task_memory_growth_bytes"),
-                legend="p95 growth: {{Name}}",
+                expr=_task_usage_p95("task_memory_growth_bytes", _HIGHEST_MEMORY_BOUND),
+                legend="p95 growth (estimate): {{Name}}",
             ),
         ],
         fill=0,
@@ -941,12 +945,35 @@ TASK_RESOURCE_USAGE_PANELS = [
     Panel(
         id=75,
         title="Tasks Killed by the OOM Killer",
-        description="The number of tasks that the Ray Out of Memory killer killed, by task name. Their memory isn't part of Task Memory Used.",
+        description="The number of tasks that the Ray Out of Memory killer killed, by the task name that the worker was started for. Their memory isn't part of Task Memory Used. When Ray reuses a worker for tasks with other names, a kill can show up under one of those, so treat this as a hint.",
         unit="tasks",
         targets=[
             Target(
                 expr='sum(ray_memory_manager_worker_eviction_total{{Type="MemoryManager.TaskEviction.Total",{global_filters}}}) by (Name)',
                 legend="{{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=76,
+        title="Tasks Measured",
+        description="The number of tasks that the panels above are based on, by task name. Some tasks have an average but no busiest second or memory, for example tasks that run child processes. Names beyond the limit on time series are counted under (other). "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="tasks",
+        targets=[
+            Target(
+                expr="sum(ray_task_cpu_cores_avg_count{{{global_filters}}}) by (Name)",
+                legend="With average cores: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_cpu_cores_peak_count{{{global_filters}}}) by (Name)",
+                legend="With busiest second: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_memory_peak_bytes_count{{{global_filters}}}) by (Name)",
+                legend="With memory: {{Name}}",
             ),
         ],
         fill=0,
