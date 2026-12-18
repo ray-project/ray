@@ -43,6 +43,33 @@ def test_join_tables_deferred_payload_names(
     assert join_tables(left.slice(0, 0), right, **kwargs).schema == joined.schema
 
 
+@pytest.mark.parametrize(
+    "nested_type",
+    [
+        pytest.param(pa.list_(pa.int64()), id="list"),
+        pytest.param(pa.struct([("x", pa.int64())]), id="struct"),
+    ],
+)
+def test_join_tables_preserves_all_null_nested_payload(nested_type):
+    # A sparse partition can supply a typed null for the entire right payload.
+    # Its name must still participate in suffixing before Polars sees the data.
+    left = pa.table({"id": [1, 2], "score": [7, 8]})
+    right = pa.table({"id": [1], "score": pa.nulls(1, type=nested_type)})
+    joined = join_tables(
+        left,
+        right,
+        join_type=JoinType.LEFT_OUTER,
+        left_key_col_names=("id",),
+        right_key_col_names=("id",),
+        left_columns_suffix="_l",
+        right_columns_suffix="_r",
+    )
+    expected = pa.table(
+        {"id": [1, 2], "score_l": [7, 8], "score_r": pa.nulls(2, type=nested_type)}
+    )
+    assert joined.sort_by("id").equals(expected)
+
+
 def test_join_tables_fallback_suffix_collides_with_deferred_payload():
     left = pa.table({"id": [1], "v": [10], "v_x_x": [[30]]})
     right = pa.table({"id": [1], "v": [[20]]})
