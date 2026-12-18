@@ -235,6 +235,14 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
     def supports_predicate_pushdown(self) -> bool:
         return False
 
+    def supports_arithmetic_pushdown(self) -> bool:
+        """Whether the read computes pushed arithmetic with its columns' types.
+
+        Untyped, PyArrow computes arithmetic differently from Ray's row filter,
+        so the optimizer keeps it in a ``Filter`` above the read.
+        """
+        return False
+
     def get_current_predicate(self) -> Optional[Expr]:
         return None
 

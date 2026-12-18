@@ -14,7 +14,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import (
     Box,
     Dict as GymDict,
@@ -29,6 +28,7 @@ from ray import tune
 from ray._common.deprecation import Deprecated
 from ray.rllib.core import DEFAULT_MODULE_ID, Columns
 from ray.rllib.env.wrappers.atari_wrappers import is_atari, wrap_deepmind
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack
 from ray.rllib.utils.error import UnsupportedSpaceException
 from ray.rllib.utils.framework import try_import_jax, try_import_tf, try_import_torch
@@ -939,6 +939,9 @@ def get_cartpole_dataset_reader(batch_size: int = 1) -> "DatasetReader":
     dataset, _ = get_dataset_and_shards(
         AlgorithmConfig().offline_data(input_="dataset", input_config=input_config)
     )
+    # DatasetReader runs a `random_shuffle` each epoch. Materializing this small
+    # dataset once lets the shuffle plan one partition per block.
+    dataset = dataset.materialize()
     ioctx = IOContext(
         config=(
             AlgorithmConfig()
