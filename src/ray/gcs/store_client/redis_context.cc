@@ -328,6 +328,14 @@ void RedisRequestContext::HandleFailure(RedisRequestContext *request_cxt,
     delete request_cxt;
     return;
   }
+  if (request_cxt->redis_context_->IsFenced()) {
+    // Redis refused a write of this context as fenced, and the context sends
+    // nothing anymore: this GCS is no longer the leader. A retry would only be
+    // turned away as if the connection were down, so drop the request instead
+    // of starting an outage for it.
+    delete request_cxt;
+    return;
+  }
   bool refunded = false;
   if (!reached_redis) {
     // No answer about the command: the connection was gone, or it died with the
@@ -387,6 +395,24 @@ void RedisRequestContext::RedisResponseFn(redisAsyncContext *async_context,
                                           void *privdata) {
   auto *request_cxt = static_cast<RedisRequestContext *>(privdata);
   auto redis_reply = reinterpret_cast<redisReply *>(raw_reply);
+  if (redis_reply != nullptr && redis_reply->type == REDIS_REPLY_ERROR &&
+      absl::StartsWith(std::string_view(redis_reply->str, redis_reply->len),
+                       kFencedErrorPrefix)) {
+    // Redis refused the write because a GCS with a higher leader epoch has
+    // written: this one is no longer the leader. A retry would be refused the
+    // same way, and the caller must not be told the write happened, so the
+    // request ends here without its callback. The context stops sending
+    // commands and, outside tests, exits the process.
+    // Only the command and its key: the arguments can carry user data, such as the
+    // environment variables of a job's runtime env.
+    RAY_LOG(ERROR) << "Redis request [" << request_cxt->redis_cmds_[0] << " "
+                   << request_cxt->redis_cmds_[1]
+                   << "] was fenced and will not be retried.";
+    request_cxt->redis_context_->NotifyFenced(
+        std::string(redis_reply->str, redis_reply->len));
+    delete request_cxt;
+    return;
+  }
   // Error happened.
   if (redis_reply == nullptr || redis_reply->type == REDIS_REPLY_ERROR) {
     std::string error_msg =
@@ -489,6 +515,12 @@ void RedisRequestContext::Complete(RedisRequestContext *request_cxt,
 }
 
 void RedisRequestContext::Run() {
+  if (redis_context_->IsFenced()) {
+    // The context sends nothing anymore, so drop the request instead of retrying
+    // it to the end.
+    delete this;
+    return;
+  }
   if (pending_retries_ == 0) {
     RAY_LOG(FATAL) << "Failed to run redis cmds: [" << absl::StrJoin(redis_cmds_, " ")
                    << "] for " << RayConfig::instance().num_redis_request_retries()
@@ -1519,6 +1551,11 @@ void RedisContext::OnAsyncDisconnected() {
   }
   // Whatever connect was outstanding is settled now, one way or another.
   reconnect_pending_ = false;
+  if (redis_async_context_ != nullptr && redis_async_context_->IsFenced()) {
+    // A fenced context sends nothing anymore, so there is nothing to reconnect
+    // for. Outside tests the process is already exiting.
+    return;
+  }
   if (address_.empty()) {
     // Never finished a successful Connect(), so there is nothing to restore.
     return;
