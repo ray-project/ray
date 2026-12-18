@@ -1,6 +1,17 @@
 from enum import Enum
 from functools import cached_property, partial
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Collection,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import pyarrow as pa
 import pyarrow.dataset as pds
@@ -55,6 +66,23 @@ _ARROW_SCANNER_BATCH_READAHEAD = env_integer(
 # Maximum number of concurrent Python fragment scans per read task.
 # A value of 1 or less makes the task scan fragments sequentially.
 _MAX_FRAGMENT_WORKERS = env_integer("RAY_DATA_FILE_READER_MAX_FRAGMENT_WORKERS", 64)
+
+
+def file_dataset_schema(
+    schema: Optional[pa.Schema],
+    partition_keys: Collection[str],
+    synthesized_columns: Collection[str],
+) -> Optional[pa.Schema]:
+    """The schema a reader built with ``schema`` casts every batch to, ``None`` if it
+    casts to none; ``FileReader._file_dataset_schema`` has the reasons."""
+    if schema is None or any(isinstance(f.type, pa.ExtensionType) for f in schema):
+        return None
+    fields = [
+        f
+        for f in schema
+        if f.name not in partition_keys and f.name not in synthesized_columns
+    ]
+    return pa.schema(fields) if fields else None
 
 
 class FileFormat(str, Enum):
@@ -167,19 +195,11 @@ class FileReader(Reader[FileManifest]):
         match an on-disk column of the same name; stripping it keeps pyarrow
         from attempting that cast.
         """
-        schema = self._schema
-        if schema is None:
-            return None
-        if any(isinstance(f.type, pa.ExtensionType) for f in schema):
-            return None
-        partition_keys = self._partition_keys
-        synthesized = {c.name for c in self._synthesized_columns}
-        fields = [
-            f
-            for f in schema
-            if f.name not in partition_keys and f.name not in synthesized
-        ]
-        return pa.schema(fields) if fields else None
+        return file_dataset_schema(
+            schema=self._schema,
+            partition_keys=self._partition_keys,
+            synthesized_columns={c.name for c in self._synthesized_columns},
+        )
 
     def _broadcast_partition_value(
         self, name: str, value: Any, num_rows: int
@@ -312,7 +332,9 @@ class FileReader(Reader[FileManifest]):
         # (hive partition keys, ``path``, ``row_hash``). ``self._columns
         # is None`` means "no projection" — read every file column and
         # synthesize every available partition/synthesized column.
-        on_disk_column_names = self._on_disk_column_names(dataset)
+        on_disk_column_names = self._on_disk_column_names(dataset) - {
+            c.name for c in self._synthesized_columns
+        }
         if self._columns is None:
             columns_to_read_from_file: Optional[List[str]] = None
             columns_to_synthesize: Optional[Set[str]] = None
@@ -324,9 +346,6 @@ class FileReader(Reader[FileManifest]):
 
         scanner_kwargs = {
             "columns": columns_to_read_from_file,
-            "filter": (
-                self._predicate.to_pyarrow() if self._predicate is not None else None
-            ),
             "batch_size": self._resolve_batch_size(dataset, input_split),
             "batch_readahead": _ARROW_SCANNER_BATCH_READAHEAD,
         }
@@ -439,7 +458,9 @@ class FileReader(Reader[FileManifest]):
         before the dataset is built, so rows that repeat a path (the user
         listed the same file more than once) share one pyarrow fragment —
         but each row still yields its own :class:`ReadUnitFragment`, so
-        every listed copy is read.
+        every listed copy is read. A row whose chunk metadata names pieces of the
+        file needs a subclass that overrides :meth:`_get_chunk_fragments`; the
+        default raises :class:`NotImplementedError`.
 
         Subclasses that support per-row chunk metadata (e.g.
         :class:`ParquetFileReader`) override :meth:`_get_chunk_fragments` to
@@ -478,7 +499,10 @@ class FileReader(Reader[FileManifest]):
     ) -> List[ReadUnitFragment]:
         """Return the read units for a manifest row that carries chunk metadata.
 
-        Default impl ignores the metadata and reads the whole file.
+        A row whose metadata names no ``unit_ids`` is the whole file plus
+        estimates, so the default reads the whole file. It raises when the
+        metadata names pieces: reading the whole file for each piece would
+        return the file's rows once per piece.
 
         Args:
             fragment: The file's pyarrow fragment.
@@ -488,8 +512,17 @@ class FileReader(Reader[FileManifest]):
 
         Returns:
             The units to scan for this row, in order.
+
+        Raises:
+            NotImplementedError: If the row names pieces of the file and the
+                reader doesn't read chunked files.
         """
-        return [self._get_whole_file_fragment(fragment)]
+        if not tuple(chunk_metadata.get("unit_ids", ())):
+            return [self._get_whole_file_fragment(fragment)]
+        raise NotImplementedError(
+            f"{type(self).__name__} can't read a manifest row that carries "
+            f"chunk metadata, which {fragment.path} has."
+        )
 
     def _read_fragment_batches(
         self,
@@ -594,6 +627,7 @@ class FileReader(Reader[FileManifest]):
                 ),
                 f"read fragment {fragment.path}",
                 match=ctx.retried_io_errors,
+                max_attempts=ctx.io_retry_max_attempts,
             ):
                 if len(table) > 0:
                     yield table, ReadUnitPosition(
@@ -638,7 +672,13 @@ class FileReader(Reader[FileManifest]):
         a different scan schema override :meth:`_get_scan_schema` instead.
         """
         scanner = fragment.scanner(
-            **scanner_kwargs, schema=self._get_scan_schema(fragment, scanner_kwargs)
+            **scanner_kwargs,
+            filter=(
+                self._predicate.to_pyarrow(schema=self._schema)
+                if self._predicate is not None
+                else None
+            ),
+            schema=self._get_scan_schema(fragment, scanner_kwargs),
         )
         for tagged in scanner.scan_batches():
             yield pa.Table.from_batches(batches=[tagged.record_batch])
