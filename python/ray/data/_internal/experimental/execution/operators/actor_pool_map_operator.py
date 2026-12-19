@@ -44,6 +44,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    cast,
 )
 
 from typing_extensions import override
@@ -91,6 +92,7 @@ from ray.data._internal.execution.interfaces.common import (
     PlacementGroupIdStr,
 )
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, BlockSlice
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
 )
@@ -102,7 +104,11 @@ from ray.data._internal.execution.resource_bank import (
     ResourceBankBase,
     _prebuffer_blocks_from_object_cap,
 )
-from ray.data._internal.execution.util import memory_string, merge_label_selector
+from ray.data._internal.execution.util import (
+    alive_input_indices,
+    memory_string,
+    merge_label_selector,
+)
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
     _ActorOnlyOpMetrics,
 )
@@ -129,7 +135,11 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, ActorUnschedulableError, RayActorError
+from ray.exceptions import (
+    ActorUnavailableError,
+    ActorUnschedulableError,
+    RayActorError,
+)
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -314,6 +324,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Withheld reconstruction output (ref hex) -> the actor it is charged
         # to, for the withheld-deadlock check.
         self._withheld_producer: Dict[str, ActorId] = {}
+        # Task index -> ids of the inputs its retry reuses, which its abort
+        # leaves charged (see ``withhold_inputs_for_retry``).
+        self._inputs_reused_on_abort: Dict[int, AbstractSet[str]] = {}
         # Deadlocked actors waiting for node peers to free output budget, by
         # when each first waited (see ``relieve_withheld_deadlock``).
         self._withheld_wait_started: Dict[ActorId, float] = {}
@@ -756,7 +769,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             self._withheld_producer.pop(_ref_hex(ref), None)
 
     @override
-    def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
+    def _enqueue_reconstruction_output(
+        self, bundle: RefBundle, task_index: Optional[int]
+    ):
         # A plan whose input set is not complete yet may still withhold the
         # same block; it stays withheld until that plan releases it too.
         still_withheld = {
@@ -769,6 +784,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 continue
             self.resource_bank.on_output_released(ref=entry.ref)
             self._withheld_producer.pop(_ref_hex(entry.ref), None)
+        if task_index is None:
+            assert self._output_queue is not None
+            self._output_queue.add(bundle)
+            self._metrics.on_output_queued(bundle)
+            return
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override
@@ -1273,8 +1293,263 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
+        # A task aborted for a retry that reuses some of its inputs leaves
+        # them charged: the producer withholds them, or the queued retry
+        # holds them.
+        reused = self._inputs_reused_on_abort.pop(task_index, None)
         for entry in inputs.blocks:
-            self.resource_bank.on_block_consumed(input_ref=entry.ref)
+            if not reused or _ref_hex(entry.ref) not in reused:
+                self.resource_bank.on_block_consumed(input_ref=entry.ref)
+
+    # --- Retrying a failed task on its surviving inputs ---
+    #
+    # When a task of this operator fails, lineage reconstruction asks this
+    # operator, the consumer, which inputs the task's retry can reuse. The
+    # lineage tracker rebuilds only the others, and the producer withholds
+    # the reused ones like re-produced outputs, released with the rebuilt
+    # ones:
+    #
+    #   consumer.reusable_inputs_of_failed_task
+    #     |-> LineageTracker.input_slots_if_reuse_allowed
+    #     |                                         (no other plan needs it?)
+    #     '-> producer.reusable_inputs              (alive, and charged or
+    #                                                adopted by an actor?)
+    #   LineageTracker.register_task_failed(reused_inputs)
+    #                                               (skips their parents)
+    #   consumer.withhold_inputs_for_retry
+    #     '-> producer.withhold_reused_inputs       (released at once, or
+    #                                                with the last rebuilt one)
+
+    def reusable_inputs_of_failed_task(
+        self, task_index: int, error: Exception
+    ) -> List[ParentBlockOutput]:
+        """The inputs of failed task ``task_index`` that its retry can reuse,
+        in input order. Call before the task is aborted and its failure is
+        registered with the lineage tracker.
+
+        Args:
+            task_index: The failed task.
+            error: The task's error.
+
+        Returns:
+            The reusable inputs. Empty unless the lineage tracker allows reuse
+            and one upstream actor-only operator produced every input: it
+            withholds the reused ones for the retry.
+        """
+        lineage_tracker = self._lineage_tracker
+        assert lineage_tracker is not None
+        data_task = self._data_tasks[task_index]
+        # Only a lineage-tracked task is reconstructed.
+        assert data_task.lineage_task_id is not None
+        slots = lineage_tracker.input_slots_if_reuse_allowed(
+            data_task.lineage_task_id,
+            # A task serving several plans reuses nothing: the tracker sees the
+            # other plans whichever one is passed.
+            min(data_task.reconstruction_plan_ids, default=None),
+        )
+        producer = (
+            self.input_dependencies[0] if len(self.input_dependencies) == 1 else None
+        )
+        task_input = self._metrics.running_task_inputs(task_index)
+        if (
+            slots is None
+            or not isinstance(producer, ExperimentalActorPoolMapOperator)
+            or task_input is None
+            # A block taken twice, or one from the source, has no slot of its
+            # own.
+            or len(task_input.blocks) != len(slots)
+            or not all(
+                producer.owns_data_task(slot.parent_lineage_task_id) for slot in slots
+            )
+        ):
+            return []
+        return producer.reusable_inputs(task_input, slots, error)
+
+    def withhold_inputs_for_retry(
+        self,
+        task_index: int,
+        reconstruction_plan_id: ReconstructionPlanId,
+        reused_inputs: List[ParentBlockOutput],
+    ) -> bool:
+        """Hand failed task ``task_index``'s reused inputs to the producer,
+        which withholds them for the task's retry. Call right before the task
+        is aborted: the abort leaves them charged.
+
+        Args:
+            task_index: The failed task.
+            reconstruction_plan_id: The plan that retries the task.
+            reused_inputs: The inputs its retry reuses, from
+                ``reusable_inputs_of_failed_task``.
+
+        Returns:
+            Whether the retry's input set is complete, so its retry is queued.
+        """
+        lineage_tracker = self._lineage_tracker
+        task_input = self._metrics.running_task_inputs(task_index)
+        assert lineage_tracker is not None and task_input is not None
+        lineage_task_id = self._data_tasks[task_index].lineage_task_id
+        assert lineage_task_id is not None
+        # Every input of the task, in its first attempt's order. The failure
+        # registered all of them as owed to the plan.
+        slots = lineage_tracker.get_pending_children(
+            reused_inputs[0].parent_lineage_task_id, reconstruction_plan_id
+        )[lineage_task_id]
+        slices = cast(Tuple[Optional[BlockSlice], ...], task_input.slices)
+        bundles = {
+            slot: RefBundle(
+                blocks=(entry,),
+                owns_blocks=task_input.owns_blocks,
+                schema=task_input.schema,
+                slices=(block_slice,),
+            )
+            for slot, entry, block_slice in zip(slots, task_input.blocks, slices)
+        }
+        self._inputs_reused_on_abort[task_index] = frozenset(
+            _ref_hex(bundles[slot].blocks[0].ref) for slot in reused_inputs
+        )
+        producer = self.input_dependencies[0]
+        assert isinstance(producer, ExperimentalActorPoolMapOperator)
+        return producer.withhold_reused_inputs(
+            reconstruction_plan_id,
+            lineage_task_id,
+            slots,
+            {slot: bundles[slot] for slot in reused_inputs},
+        )
+
+    def reusable_inputs(
+        self,
+        task_input: RefBundle,
+        slots: List[ParentBlockOutput],
+        error: Exception,
+    ) -> List[ParentBlockOutput]:
+        """Which inputs of a downstream task that failed with ``error`` its
+        retry can reuse, in input order.
+
+        An input is reused if it is alive (see ``alive_input_indices``), and an
+        actor of this operator stays charged for it until the retry takes it,
+        so its bytes stay accounted for (see ``_actors_to_charge``).
+
+        Changes no state other than applying consumption reports the bank
+        already queued.
+        """
+        alive = alive_input_indices(task_input, error)
+        if not alive:
+            return []
+        # A consumer that took a same-node input reported it consumed, which
+        # the bank applies later. Apply it now, so an input it stops charging
+        # is seen as the orphan it is, not as charged to its producer.
+        self.resource_bank.drain_consumed_blocks()
+        actors = self._actors_to_charge([task_input.blocks[index] for index in alive])
+        return [
+            slots[index]
+            for index, actor_id in zip(alive, actors)
+            if actor_id is not None
+        ]
+
+    def _actors_to_charge(self, entries: List[BlockEntry]) -> List[Optional[ActorId]]:
+        """For each live block, the actor of this operator that stays charged
+        for it until a downstream task's retry takes it, or None:
+
+        - the actor the bank still charges for it, if alive (a cross-node
+          input stays charged to its producer until the task is done), or
+        - for an orphan (a same-node input stops being charged when the task
+          takes it), the serving actor on its node with the most output
+          budget left, which adopts it.
+
+        An adopted block counts against the actor's output budget until the
+        retry takes it, so an actor adopts only while it can still pull one
+        more block afterwards. Earlier orphans count against the budget of the
+        actor that adopts them. No budget is granted for adoption.
+        """
+        assigned_bytes: Counter = Counter()
+        assigned_blocks: Counter = Counter()
+        actors: List[Optional[ActorId]] = []
+        for entry in entries:
+            charged_to = self.resource_bank.producer_actor_id(ref=entry.ref)
+            if charged_to is not None:
+                actors.append(
+                    charged_to if self.actor_pool.has_actor(charged_to) else None
+                )
+                continue
+            node_id = entry.metadata.node_id
+            size_bytes = entry.metadata.size_bytes or 0
+            bytes_left: Dict[ActorId, float] = {}
+            for actor_id in (
+                self.actor_pool.serving_actor_ids_on_node(node_id) if node_id else []
+            ):
+                if not self.resource_bank.can_charge_actor(actor_id=actor_id):
+                    continue
+                budget = self.actor_pool.output_pull_budget(actor_id)
+                remaining_bytes = (
+                    budget.bytes_to_read - assigned_bytes[actor_id] - size_bytes
+                )
+                remaining_blocks = budget.blocks_to_read - assigned_blocks[actor_id] - 1
+                if remaining_bytes > 0 and remaining_blocks > 0:
+                    bytes_left[actor_id] = remaining_bytes
+            adopter = (
+                max(bytes_left, key=lambda actor_id: bytes_left[actor_id])
+                if bytes_left
+                else None
+            )
+            if adopter is not None:
+                assigned_bytes[adopter] += size_bytes
+                assigned_blocks[adopter] += 1
+            actors.append(adopter)
+        return actors
+
+    def withhold_reused_inputs(
+        self,
+        reconstruction_plan_id: ReconstructionPlanId,
+        child_task_id: LineageTaskId,
+        child_slots: List[ParentBlockOutput],
+        reused_inputs: Dict[ParentBlockOutput, RefBundle],
+    ) -> bool:
+        """Withhold a failed child task's reused inputs for its retry under
+        ``reconstruction_plan_id``, as if this operator had re-produced them,
+        and release the child's input set if that completes it.
+
+        Each block stays charged to, or is adopted by, the actor
+        ``_actors_to_charge`` picks: the same ones ``reusable_inputs`` picked,
+        since nothing changed the bank in between. Each block is marked
+        withheld and attributed to its actor, like an output withheld while a
+        re-run streams, so the withheld-deadlock check sees it. The block was
+        counted when it was made, so there is no new output sample.
+
+        Args:
+            reconstruction_plan_id: The plan that retries the child.
+            child_task_id: The lineage task ID of the failed child task.
+            child_slots: Every input of the child, in its first attempt's
+                order.
+            reused_inputs: The inputs its retry reuses, each as a one-block
+                bundle with the child's slice of it.
+
+        Returns:
+            Whether the child's input set was released: at once if every input
+            is reused, otherwise the last rebuilt input releases it.
+        """
+        entries = [bundle.blocks[0] for bundle in reused_inputs.values()]
+        found = self._actors_to_charge(entries)
+        assert None not in found, (reused_inputs, found)
+        actors = cast(List[ActorId], found)
+        for (slot, bundle), entry, actor_id in zip(
+            reused_inputs.items(), entries, actors
+        ):
+            if self.resource_bank.producer_actor_id(ref=entry.ref) is None:
+                self.resource_bank.adopt_orphan_block(
+                    ref=entry.ref, bm=entry.metadata, actor_id=actor_id
+                )
+            self.resource_bank.on_output_withheld(ref=entry.ref)
+            self._withheld_producer[_ref_hex(entry.ref)] = actor_id
+            displaced = self._store_withheld_output(
+                reconstruction_plan_id, slot, bundle
+            )
+            assert displaced is None, slot
+        for actor_id in set(actors):
+            self.actor_pool.on_output_budget_changed(actor_id)
+
+        return self._release_child_if_ready(
+            child_task_id, child_slots, [reconstruction_plan_id], parent_task_index=None
+        )
 
     def max_output_bytes_for_actor(self, actor_id: ActorId) -> float:
         """The (soft) maximum number of bytes that we can pull for this actor.

@@ -73,9 +73,12 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         super().__init__(*args, **kwargs)
 
     @abc.abstractmethod
-    def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
+    def _enqueue_reconstruction_output(
+        self, bundle: RefBundle, task_index: Optional[int]
+    ):
         """Add a released reconstruction input bundle to this operator's output
-        queue, on behalf of the task with ``task_index``."""
+        queue, on behalf of the task with ``task_index``. ``task_index`` is None
+        when this is a retry of a previously unsuccessful task."""
         ...
 
     def _is_seed_operator(self) -> bool:
@@ -402,7 +405,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         child_task_id: LineageTaskId,
         parent_block_dependencies: List[ParentBlockOutput],
         reconstruction_plan_ids: Iterable[ReconstructionPlanId],
-        task_index: int,
+        parent_task_index: Optional[int],
     ) -> bool:
         """Release one child reconstruction task's input set for every plan in
         ``reconstruction_plan_ids`` that withholds all of it.
@@ -428,8 +431,9 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 in its first attempt's input order, across all of its parents.
             reconstruction_plan_ids: The plans waiting on the child reconstruction
                 task, in the order to check them.
-            task_index: The index of the parent task. A released bundle is added to
+            parent_task_index: The index of the parent task. A released bundle is added to
                 the output queue under this key, so it is ordered with that task's outputs.
+                None when the withheld set is released to retry a previously unsuccessful task.
 
         Returns:
             True if any plan was released, either by joining a queued reconstruction
@@ -530,7 +534,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 ),
             )
         # Add to the output queue of the current task
-        self._enqueue_reconstruction_output(inputs, task_index)
+        self._enqueue_reconstruction_output(inputs, parent_task_index)
         return True
 
     def _drop_withheld_outputs(

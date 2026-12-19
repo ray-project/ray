@@ -149,6 +149,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
         failed_plan_ids,
         lost_error,
         abort_failed_task,
+        failed_task=None,
     ):
         reconstructed.append(lineage_task_id)
         abort_failed_task()

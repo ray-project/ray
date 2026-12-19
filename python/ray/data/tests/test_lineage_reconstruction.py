@@ -720,7 +720,7 @@ def test_release_child_waits_for_its_whole_input_and_joins_a_queued_retry(
                 assert producer._store_withheld_output(plan_id, slot, bundle) is None
 
     assert producer._release_child_if_ready(
-        child_task_id, slots, [plan_a, plan_b], task_index=0
+        child_task_id, slots, [plan_a, plan_b], parent_task_index=0
     )
     (released,) = _drain(producer)
     assert released.block_refs == [
@@ -733,7 +733,7 @@ def test_release_child_waits_for_its_whole_input_and_joins_a_queued_retry(
         plan_b: {slots[0]: copies[plan_b][0], slots[2]: copies[plan_b][2]}
     }
     assert not producer._release_child_if_ready(
-        child_task_id, slots, [plan_b], task_index=0
+        child_task_id, slots, [plan_b], parent_task_index=0
     )
 
     (replacement,) = _produced_bundles([[1]])
@@ -743,11 +743,186 @@ def test_release_child_waits_for_its_whole_input_and_joins_a_queued_retry(
     )
     producer._store_withheld_output(plan_b, slots[1], copies[plan_b][1])
     assert producer._release_child_if_ready(
-        child_task_id, slots, [plan_b], task_index=0
+        child_task_id, slots, [plan_b], parent_task_index=0
     )
     assert not producer.has_next()
     assert consumer._batched_plans == {child_task_id: {plan_b}}
     assert producer._reconstruction_outputs == {}
+
+
+def _seeds_feeding_one_child(
+    producer: MapOperator,
+    consumer: MapOperator,
+    tracker: LineageTracker,
+    seed_input: "RefBundle",
+    outputs_per_seed: List[List[List[int]]],
+):
+    """Record a first run in which each seed task emits the given outputs and
+    one child task consumes all of them, in seed order.
+
+    Args:
+        producer: The seed operator.
+        consumer: The operator that owns the child task.
+        tracker: The lineage tracker to record the first run in.
+        seed_input: The retained input of every seed.
+        outputs_per_seed: For each seed, the rows of each of its outputs.
+
+    Returns:
+        The seed task IDs, the child task ID, the child's input slots and the
+        first run's output bundles, flat in input order.
+    """
+    seed_task_ids = [
+        producer._lineage_task_id_for(index) for index in range(len(outputs_per_seed))
+    ]
+    child_task_id = consumer._lineage_task_id_for(0)
+    first_run = []
+    for seed_task_id, outputs in zip(seed_task_ids, outputs_per_seed):
+        bundles = _produced_bundles(outputs)
+        tracker.register_task_submission(seed_task_id, [])
+        tracker.register_seed_input(seed_task_id, seed_input)
+        for output_index, bundle in enumerate(bundles):
+            block_id = bundle.block_refs[0].hex()  # pyrefly: ignore
+            tracker.register_block_output(seed_task_id, block_id, output_index)
+            tracker.register_block_queued(seed_task_id, output_index)
+        tracker.register_task_complete(seed_task_id, num_outputs=len(bundles))
+        first_run.extend(bundles)
+    slots = tracker.resolve_dependencies(
+        b.block_refs[0].hex() for b in first_run  # pyrefly: ignore
+    )
+    tracker.register_task_submission(child_task_id, slots)
+    return seed_task_ids, child_task_id, slots, first_run
+
+
+def _withhold_reused(producer: MapOperator, plan: str, slots, child_task_id, reused):
+    """Withhold a failed child's reused inputs in ``producer`` and release the
+    child if they complete its input set, as the actor-only operator's
+    ``withhold_reused_inputs`` does through the same release check."""
+    for slot, bundle in reused:
+        producer._store_withheld_output(plan, slot, bundle)
+    # A generic map operator's output queue is keyed by the producing task, so
+    # these tests always leave an input to rebuild.
+    assert not producer._release_child_if_ready(
+        child_task_id, slots, [plan], parent_task_index=0
+    )
+
+
+@pytest.mark.parametrize(
+    "outputs_per_seed, reused_indices, rerun_seed, rebuilt_rows, expected",
+    [
+        # One block from each of two seeds; one is lost and the other reused.
+        pytest.param(
+            [[[1]], [[2]]],
+            {0},
+            1,
+            [[2]],
+            [("first_run", 0), ("rebuilt", 0)],
+            id="first_reused",
+        ),
+        pytest.param(
+            [[[1]], [[2]]],
+            {1},
+            0,
+            [[1]],
+            [("rebuilt", 0), ("first_run", 1)],
+            id="second_reused",
+        ),
+        # The first seed fed two blocks and only its first survives. It
+        # re-runs anyway for the second, and its copy of the first replaces
+        # the reused one.
+        pytest.param(
+            [[[1], [2]], [[3]]],
+            {0, 2},
+            0,
+            [[1], [2]],
+            [("rebuilt", 0), ("rebuilt", 1), ("first_run", 2)],
+            id="rebuilt_copy_replaces_reused_one",
+        ),
+    ],
+)
+def test_reused_input_is_released_with_the_rebuilt_one_in_input_order(
+    ray_start_regular_shared,  # noqa: F405
+    outputs_per_seed,
+    reused_indices,
+    rerun_seed,
+    rebuilt_rows,
+    expected,
+):
+    """A child loses some inputs and reuses the rest. Only the seed of a lost
+    block re-runs, and its stream releases the child once, on the reused and
+    rebuilt blocks in their original order."""
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids, child_task_id, slots, first_run = _seeds_feeding_one_child(
+        producer, consumer, tracker, seed_input, outputs_per_seed
+    )
+
+    reused = [(slots[index], first_run[index]) for index in sorted(reused_indices)]
+    seeds, plan = tracker.register_task_failed(
+        child_task_id, reused_inputs={slot for slot, _ in reused}
+    )
+    assert seeds == [seed_task_ids[rerun_seed]]
+    _withhold_reused(producer, plan, slots, child_task_id, reused)
+
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    rebuilt = _produced_bundles(rebuilt_rows)
+    _run_to_completion(producer, stamped, rebuilt)
+
+    (released,) = _drain(producer)
+    sources = {"first_run": first_run, "rebuilt": rebuilt}
+    assert released.block_refs == [
+        sources[source][index].block_refs[0] for source, index in expected
+    ]
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+    # The child's retry is accepted on its whole input, and the plan owes
+    # nothing more.
+    consumer._submit_data_task(MagicMock(), released)
+    for seed_task_id in seed_task_ids:
+        assert tracker.get_pending_children(seed_task_id, plan) == {}
+
+
+def test_reused_input_lost_after_release_is_rebuilt_in_a_second_round(
+    ray_start_regular_shared,  # noqa: F405
+):
+    """A child loses input B and reuses A. Once the rebuilt B' releases the
+    child, its re-run finds A lost too. The second round reuses B' and
+    rebuilds only A, releases the child again on A' and B', and leaves nothing
+    owed or withheld."""
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids, child_task_id, slots, first_run = _seeds_feeding_one_child(
+        producer, consumer, tracker, seed_input, [[[1]], [[2]]]
+    )
+
+    # Round 1: B is lost, A is reused. B' is rebuilt and the child is released.
+    seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={slots[0]})
+    assert seeds == [seed_task_ids[1]]
+    _withhold_reused(producer, plan, slots, child_task_id, [(slots[0], first_run[0])])
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt_b,) = _produced_bundles([[2]])
+    _run_to_completion(producer, stamped, [rebuilt_b])
+    (released,) = _drain(producer)
+    consumer._submit_data_task(MagicMock(), released)
+
+    # Round 2: the re-run fails on A. It reuses B' and only A is rebuilt.
+    seeds, second_plan = tracker.register_task_failed(
+        child_task_id, plan, reused_inputs={slots[1]}
+    )
+    assert (seeds, second_plan) == ([seed_task_ids[0]], plan)
+    _withhold_reused(producer, plan, slots, child_task_id, [(slots[1], rebuilt_b)])
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt_a,) = _produced_bundles([[1]])
+    _run_to_completion(producer, stamped, [rebuilt_a])
+
+    (released,) = _drain(producer)
+    assert released.block_refs == [rebuilt_a.block_refs[0], rebuilt_b.block_refs[0]]
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+    consumer._submit_data_task(MagicMock(), released)
+    for seed_task_id in seed_task_ids:
+        assert tracker.get_pending_children(seed_task_id, plan) == {}
 
 
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
@@ -831,6 +1006,7 @@ def test_failed_reconstruction_aborts_the_lost_task_once(
         failed_plan_ids,
         lost_error,
         abort_failed_task=None,
+        failed_task=None,
     ):
         _, task_index = parse_lineage_task_id(lineage_task_id)
         reconstruction_attempts.append(task_index)
