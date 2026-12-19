@@ -61,6 +61,8 @@ struct TaskStateUpdate {
   std::optional<uint32_t> pid = std::nullopt;
   /// If the task is paused by the debugger.
   std::optional<bool> is_debugger_paused = std::nullopt;
+  /// The resources the task used if it's a FINISHED or FAILED status change.
+  std::optional<rpc::TaskResourceUsage> resource_usage = std::nullopt;
 };
 
 }  // namespace observability

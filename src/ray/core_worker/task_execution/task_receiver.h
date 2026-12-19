@@ -29,6 +29,7 @@
 #include "ray/core_worker/task_execution/concurrency_group_manager.h"
 #include "ray/core_worker/task_execution/fiber.h"
 #include "ray/core_worker/task_execution/normal_task_execution_queue.h"
+#include "ray/core_worker/task_execution/task_resource_usage_tracker.h"
 #include "ray/core_worker/task_execution/thread_pool.h"
 #include "ray/raylet_rpc_client/raylet_client_interface.h"
 #include "ray/rpc/rpc_callback_types.h"
@@ -60,13 +61,15 @@ class TaskReceiver {
                ray::observability::RayEventRecorderInterface &ray_task_event_recorder,
                TaskHandler task_handler,
                ActorTaskExecutionArgWaiter &actor_task_execution_arg_waiter,
-               std::function<std::function<void()>()> initialize_thread_callback)
+               std::function<std::function<void()>()> initialize_thread_callback,
+               TaskResourceUsageTracker *resource_usage_tracker = nullptr)
       : task_handler_(std::move(task_handler)),
         task_execution_service_(task_execution_service),
         task_event_buffer_(task_event_buffer),
         ray_task_event_recorder_(ray_task_event_recorder),
         waiter_(actor_task_execution_arg_waiter),
         initialize_thread_callback_(std::move(initialize_thread_callback)),
+        resource_usage_tracker_(resource_usage_tracker),
         execute_task_callback_([this](TaskToExecute &task) { ExecuteTask(task); }),
         cancel_task_callback_([this](const TaskToExecute &task, const Status &status) {
           CancelTask(task, status);
@@ -167,6 +170,9 @@ class TaskReceiver {
 
   /// The language-specific callback function that initializes threads.
   std::function<std::function<void()>()> initialize_thread_callback_;
+
+  /// Measures the resources that normal tasks use. Null if that's disabled.
+  TaskResourceUsageTracker *resource_usage_tracker_;
 
   /// Queue-level callbacks passed to each execution queue at construction time. They
   /// capture only `this` and read all per-request state from the TaskToExecute argument.

@@ -518,12 +518,20 @@ CoreWorker::CoreWorker(
               args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
+    if (RayConfig::instance().enable_task_resource_usage()) {
+      task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
+      periodical_runner_->RunFnPeriodically(
+          [this] { task_resource_usage_tracker_->Sample(); },
+          TaskResourceUsageTracker::kSampleIntervalMs,
+          "CoreWorker.SampleTaskResourceUsage");
+    }
     task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
                                                     *task_event_buffer_,
                                                     *ray_task_event_recorder_,
                                                     execute_task,
                                                     *actor_task_execution_arg_waiter_,
-                                                    options_.initialize_thread_callback);
+                                                    options_.initialize_thread_callback,
+                                                    task_resource_usage_tracker_.get());
   }
 
   RegisterToGcs(options_.worker_launch_time_ms, options_.worker_launched_time_ms);

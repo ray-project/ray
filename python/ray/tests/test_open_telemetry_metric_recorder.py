@@ -25,6 +25,10 @@ from prometheus_client.core import REGISTRY
 from ray._private.metrics_agent import Counter, Gauge, Record
 from ray._private.telemetry import open_telemetry_metric_recorder
 from ray._private.telemetry.aggregated_histogram import _PrometheusMetricReader
+from ray._private.telemetry.metric_cardinality import (
+    MAX_TASK_RESOURCE_USAGE_SERIES,
+    MetricCardinality,
+)
 from ray._private.telemetry.metric_types import MetricType
 from ray._private.telemetry.open_telemetry_metric_recorder import (
     OpenTelemetryMetricRecorder,
@@ -486,6 +490,69 @@ def test_record_histogram_aggregated_batch_mixed_label_sets(
             )
             == 2
         )
+
+
+@patch("opentelemetry.metrics.set_meter_provider")
+@patch("opentelemetry.metrics.get_meter")
+def test_record_histogram_aggregated_batch_max_series(
+    mock_get_meter, mock_set_meter_provider, monkeypatch
+):
+    """Limited histograms share which task names keep a series of their own, and add
+    the rest to the overflow series without dropping a count."""
+    monkeypatch.setattr(
+        MetricCardinality,
+        "get_max_histogram_series",
+        lambda name: 3 if name.startswith("limited") else None,
+    )
+    recorder = OpenTelemetryMetricRecorder()
+    # An owner's own overflow doesn't use up a name. "c" comes too late in limited_a,
+    # so limited_b records it under the overflow name too, although it comes first.
+    for name, tasks in [
+        ("limited_a", ["(other)", "a", "b", "c", "a", "b"]),
+        ("limited_b", ["c", "d", "a", "b"]),
+        ("unlimited", ["a", "b", "c", "d"]),
+    ]:
+        for task in tasks:
+            recorder.record_histogram_aggregated_batch(
+                name, "", [_histogram_dp({"Name": task}, [1, 0, 0, 0], 0.5)]
+            )
+    (scope_metrics,) = recorder.aggregated_histogram_producer.produce()
+    counts = {
+        metric.name: {p.attributes["Name"]: p.count for p in metric.data.data_points}
+        for metric in scope_metrics.metrics
+    }
+    assert counts == {
+        "ray_limited_a": {"a": 2, "b": 2, "(other)": 2},
+        "ray_limited_b": {"a": 1, "b": 1, "(other)": 2},
+        "ray_unlimited": {"a": 1, "b": 1, "c": 1, "d": 1},
+    }
+
+
+@pytest.mark.parametrize("num_names", [499, 500, 501, 1000])
+@patch("opentelemetry.metrics.set_meter_provider")
+@patch("opentelemetry.metrics.get_meter")
+def test_record_histogram_aggregated_batch_max_series_keeps_every_count(
+    mock_get_meter, mock_set_meter_provider, num_names
+):
+    """Names that come back in turn, more of them than the limit, never make a series
+    lose counts it has exported."""
+    recorder = OpenTelemetryMetricRecorder()
+    previous = {}
+    for _ in range(3):
+        for i in range(num_names):
+            recorder.record_histogram_aggregated_batch(
+                "task_cpu_cores_avg",
+                "",
+                [_histogram_dp({"Name": f"task_{i}"}, [1, 0, 0, 0], 0.5)],
+            )
+        (scope_metrics,) = recorder.aggregated_histogram_producer.produce()
+        (metric,) = scope_metrics.metrics
+        counts = {p.attributes["Name"]: p.count for p in metric.data.data_points}
+        assert all(counts[name] >= count for name, count in previous.items())
+        previous = counts
+    assert sum(counts.values()) == 3 * num_names
+    assert len(counts) == min(num_names, MAX_TASK_RESOURCE_USAGE_SERIES)
+    assert counts["task_0"] == 3
 
 
 @patch("ray._private.telemetry.open_telemetry_metric_recorder.logger.warning")
