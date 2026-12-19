@@ -253,6 +253,13 @@ if setup_spec.type == SetupType.RAY:
             *pyarrow_deps,
             "fsspec",
         ],
+        "dask": [
+            # Keep in sync with python/requirements/ml/data-requirements.txt.
+            "dask[complete]>=2025.5.0; python_version < '3.15'",
+            # dask[complete] minus lz4, which has no cp315 wheel.
+            "dask[array,dataframe,diagnostics,distributed]>=2025.5.0; "
+            "python_version >= '3.15'",
+        ],
         "default": [
             # If adding dependencies necessary to launch the dashboard api server,
             # please add it to python/ray/dashboard/optional_deps.py as well.
