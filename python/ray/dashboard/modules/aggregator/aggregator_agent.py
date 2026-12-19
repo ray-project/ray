@@ -190,6 +190,12 @@ class AggregatorAgent(
             logger.info("Publishing events to the dashboard head is disabled")
             self._dashboard_head_publisher = NoopPublisher()
 
+        self._publishers = [
+            self._http_endpoint_publisher,
+            self._gcs_publisher,
+            self._dashboard_head_publisher,
+        ]
+
         # Metrics
         self._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
 
@@ -234,11 +240,18 @@ class AggregatorAgent(
             except Exception as e:
                 failed_count += 1
                 logger.error(
-                    f"Failed to add event with id={event.event_id.decode()} to buffer. "
+                    f"Failed to add event with id={event.event_id.hex()} to buffer. "
                     "Error: %s",
                     e,
                 )
 
+        # The task publishers only wake up for the events they publish, so wake them up
+        # to send dropped task attempts that are pending without such events.
+        await self._gcs_publisher.wake()
+        await self._dashboard_head_publisher.wake()
+
+        for publisher in self._publishers:
+            publisher.record_filtered_events()
         if received_count > 0:
             self._open_telemetry_metric_recorder.set_metric_value(
                 self._events_received_metric_name, self._common_tags, received_count
@@ -251,15 +264,17 @@ class AggregatorAgent(
         return events_event_aggregator_service_pb2.AddEventsReply()
 
     async def run(self, server) -> None:
+        # Register before AddEvents can be called so that no event is added before a
+        # publisher has a queue for it.
+        for publisher in self._publishers:
+            await publisher.register()
         if server:
             events_event_aggregator_service_pb2_grpc.add_EventAggregatorServiceServicer_to_server(
                 self, server
             )
         try:
             await asyncio.gather(
-                self._http_endpoint_publisher.run_forever(),
-                self._gcs_publisher.run_forever(),
-                self._dashboard_head_publisher.run_forever(),
+                *(publisher.run_forever() for publisher in self._publishers)
             )
         finally:
             self._executor.shutdown()

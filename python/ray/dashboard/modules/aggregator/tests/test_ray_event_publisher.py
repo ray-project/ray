@@ -11,6 +11,8 @@ from ray.dashboard.modules.aggregator.multi_consumer_event_buffer import (
     MultiConsumerEventBuffer,
 )
 from ray.dashboard.modules.aggregator.publisher.async_publisher_client import (
+    AsyncGCSTaskEventsPublisherClient,
+    AsyncHttpPublisherClient,
     PublisherClientInterface,
     PublishStats,
 )
@@ -38,6 +40,9 @@ class MockPublisherClient(PublisherClientInterface):
 
     def count_num_events_in_batch(self, batch) -> int:
         return self.batch_size
+
+    def can_expose_event(self, event) -> bool:
+        return True
 
     async def close(self) -> None:
         pass
@@ -158,6 +163,20 @@ class TestNoopPublisher:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+def test_can_expose_event_with_unknown_event_type(monkeypatch):
+    event = events_base_event_pb2.RayEvent(event_type=9999)
+    gcs_client = AsyncGCSTaskEventsPublisherClient(gcs_client=None, executor=None)
+    assert not gcs_client.can_expose_event(event)
+
+    monkeypatch.setattr(
+        "ray.dashboard.modules.aggregator.publisher.async_publisher_client."
+        "HTTP_EXPOSABLE_EVENT_TYPES",
+        "ALL",
+    )
+    http_client = AsyncHttpPublisherClient(endpoint="", executor=None)
+    assert http_client.can_expose_event(event)
 
 
 if __name__ == "__main__":

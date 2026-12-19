@@ -77,6 +77,12 @@ class TaskEventsMetadataBuffer:
             new_entry = self._current_metadata_batch.dropped_task_attempts.add()
             new_entry.CopyFrom(new_attempt)
 
+    def has_pending(self) -> bool:
+        """Return whether there are dropped task attempts that get() hasn't returned."""
+        return len(self._buffer) > 0 or (
+            len(self._current_metadata_batch.dropped_task_attempts) > 0
+        )
+
     def get(self) -> events_event_aggregator_service_pb2.TaskEventsMetadata:
         """Return the next buffered metadata entry or a snapshot of the current one and reset state."""
         if len(self._buffer) == 0:
