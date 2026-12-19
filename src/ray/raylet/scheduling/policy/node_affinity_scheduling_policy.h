@@ -28,13 +28,16 @@ namespace raylet_scheduling_policy {
 // hybrid policy will be used to select another node.
 class NodeAffinitySchedulingPolicy : public ISchedulingPolicy {
  public:
-  NodeAffinitySchedulingPolicy(scheduling::NodeID local_node_id,
-                               const absl::flat_hash_map<scheduling::NodeID, Node> &nodes,
-                               std::function<bool(scheduling::NodeID)> is_node_alive)
+  NodeAffinitySchedulingPolicy(
+      scheduling::NodeID local_node_id,
+      const absl::flat_hash_map<scheduling::NodeID, Node> &nodes,
+      std::function<bool(scheduling::NodeID)> is_node_alive,
+      const ClusterResourceManager *cluster_resource_manager = nullptr)
       : local_node_id_(local_node_id),
         nodes_(nodes),
         is_node_alive_(is_node_alive),
-        hybrid_policy_(local_node_id_, nodes_, is_node_alive_) {}
+        hybrid_policy_(local_node_id_, nodes_, is_node_alive_, cluster_resource_manager) {
+  }
 
   NodeSchedulingResult Schedule(const ResourceRequest &resource_request,
                                 SchedulingOptions options) override;

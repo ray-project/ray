@@ -19,8 +19,10 @@
 #include <optional>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/random/bit_gen_ref.h"
 #include "absl/random/random.h"
+#include "ray/raylet/scheduling/cluster_resource_manager.h"
 #include "ray/raylet/scheduling/policy/scheduling_policy.h"
 
 namespace ray {
@@ -51,10 +53,12 @@ class HybridSchedulingPolicy : public ISchedulingPolicy {
  public:
   HybridSchedulingPolicy(scheduling::NodeID local_node_id,
                          const absl::flat_hash_map<scheduling::NodeID, Node> &nodes,
-                         std::function<bool(scheduling::NodeID)> is_node_alive)
+                         std::function<bool(scheduling::NodeID)> is_node_alive,
+                         const ClusterResourceManager *cluster_resource_manager = nullptr)
       : local_node_id_(local_node_id),
         nodes_(nodes),
         is_node_alive_(is_node_alive),
+        cluster_resource_manager_(cluster_resource_manager),
         bitgen_(),
         bitgenref_(bitgen_) {}
 
@@ -113,14 +117,16 @@ class HybridSchedulingPolicy : public ISchedulingPolicy {
   /// nodes in the cluster.
   ///
   /// \return See `NodeSchedulingResult`.
-  NodeSchedulingResult ScheduleImpl(const ResourceRequest &resource_request,
-                                    float spread_threshold,
-                                    bool force_spillback,
-                                    bool require_available,
-                                    NodeFilter node_filter,
-                                    const std::string &preferred_node,
-                                    int32_t schedule_top_k_absolute,
-                                    float scheduler_top_k_fraction);
+  NodeSchedulingResult ScheduleImpl(
+      const ResourceRequest &resource_request,
+      float spread_threshold,
+      bool force_spillback,
+      bool require_available,
+      NodeFilter node_filter,
+      const std::string &preferred_node,
+      int32_t schedule_top_k_absolute,
+      float scheduler_top_k_fraction,
+      const absl::flat_hash_set<scheduling::NodeID> *candidate_nodes);
 
   /// Identifier of local node.
   const scheduling::NodeID local_node_id_;
@@ -129,6 +135,8 @@ class HybridSchedulingPolicy : public ISchedulingPolicy {
   const absl::flat_hash_map<scheduling::NodeID, Node> &nodes_;
   /// Function Checks if node is alive.
   std::function<bool(scheduling::NodeID)> is_node_alive_;
+  /// Optional resource manager providing an inverted index for custom resources.
+  const ClusterResourceManager *cluster_resource_manager_;
   /// Random number generator to choose a random node out of the top K.
   mutable absl::BitGen bitgen_;
   /// Using BitGenRef to simplify testing.

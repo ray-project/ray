@@ -295,7 +295,10 @@ NodeManager::NodeManager(
   RAY_LOG(INFO).WithField(kLogKeyNodeID, self_node_id_) << "Initializing NodeManager";
 
   periodical_runner_->RunFnPeriodically(
-      [this]() { cluster_lease_manager_.ScheduleAndGrantLeases(); },
+      [this]() {
+        cluster_lease_manager_.ScheduleAndGrantLeases(
+            /*try_schedule_infeasible=*/false);
+      },
       RayConfig::instance().worker_cap_initial_backoff_delay_ms(),
       "NodeManager.ScheduleAndGrantLeases");
 
@@ -604,7 +607,7 @@ void NodeManager::HandleJobStarted(const JobID &job_id, const JobTableData &job_
   // Leases of this job may already arrived but failed to pop a worker because the job
   // config is not local yet. So we trigger granting again here to try to
   // reschedule these leases.
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
 }
 
 void NodeManager::HandleJobFinished(const JobID &job_id, const JobTableData &job_data) {
@@ -932,7 +935,7 @@ void NodeManager::WarnAndGCStuckActors() {
   }
   // Try scheduling leases. Without this, if there's no more leases coming in,
   // deadlocked leases are never be scheduled.
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
 }
 
 void NodeManager::NodeAdded(const rpc::GcsNodeAddressAndLiveness &node_info) {
@@ -950,7 +953,14 @@ void NodeManager::NodeAdded(const rpc::GcsNodeAddressAndLiveness &node_info) {
   // Update the resource view if a new message has been sent.
   if (auto sync_msg = ray_syncer_.GetSyncMessage(node_id.Binary(),
                                                  syncer::MessageType::RESOURCE_VIEW)) {
-    ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW, {sync_msg});
+    ApplyResourceViewSyncMessages({sync_msg}, /*feasibility_changed=*/nullptr);
+  }
+  // Even if a cached RESOURCE_VIEW was already applied before NodeAdded (so
+  // total/labels did not change), IsNodeAlive flipped false -> true and
+  // previously infeasible leases may now be feasible.
+  if (cluster_resource_scheduler_.GetClusterResourceManager().HasNode(
+          scheduling::NodeID(node_id.Binary()))) {
+    cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
   }
 }
 
@@ -1082,14 +1092,18 @@ bool NodeManager::ResourceCreateUpdated(const NodeID &node_id,
     return false;
   }
 
+  bool capacity_updated = false;
   for (const auto &resource_id : createUpdatedResources.ResourceIds()) {
-    cluster_resource_scheduler_.GetClusterResourceManager().UpdateResourceCapacity(
-        scheduling::NodeID(node_id.Binary()),
-        resource_id,
-        createUpdatedResources.Get(resource_id).Double());
+    if (cluster_resource_scheduler_.GetClusterResourceManager().UpdateResourceCapacity(
+            scheduling::NodeID(node_id.Binary()),
+            resource_id,
+            createUpdatedResources.Get(resource_id).Double())) {
+      capacity_updated = true;
+    }
   }
-  RAY_LOG(DEBUG) << "[ResourceCreateUpdated] Updated cluster_resource_map.";
-  return true;
+  RAY_LOG(DEBUG) << "[ResourceCreateUpdated] Updated cluster_resource_map, changed="
+                 << capacity_updated;
+  return capacity_updated;
 }
 
 void NodeManager::HandleNotifyGCSRestart(rpc::NotifyGCSRestartRequest request,
@@ -1319,7 +1333,7 @@ Status NodeManager::RegisterForNewWorker(
     // If the worker failed to register to Raylet, trigger lease granting here to
     // allow new worker processes to be started (if capped by
     // maximum_startup_concurrency).
-    cluster_lease_manager_.ScheduleAndGrantLeases();
+    cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
   }
   return status;
 }
@@ -1439,7 +1453,7 @@ void NodeManager::HandleWorkerAvailable(const std::shared_ptr<WorkerInterface> &
     worker_pool_.PushWorker(worker);
   }
 
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
 }
 
 namespace {
@@ -1648,7 +1662,7 @@ void NodeManager::DisconnectClient(const std::shared_ptr<ClientConnection> &clie
     local_lease_manager_.ReleaseWorkerResources(worker);
 
     // Since some resources may have been released, we can try to grant more leases.
-    cluster_lease_manager_.ScheduleAndGrantLeases();
+    cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
   } else if (is_driver) {
     // The client is a driver.
     const auto job_id = worker->GetAssignedJobId();
@@ -2047,7 +2061,7 @@ void NodeManager::HandleCommitBundleResources(
   placement_group_resource_manager_.CommitBundles(bundle_specs);
   send_reply_callback(Status::OK(), nullptr, nullptr);
 
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
 }
 
 void NodeManager::HandleRemovePlacementGroupBundles(
@@ -2102,7 +2116,7 @@ void NodeManager::HandleRemovePlacementGroupBundles(
     RAY_CHECK_OK(placement_group_resource_manager_.ReturnBundle(bundle_spec));
   }
 
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
   send_reply_callback(Status::OK(), nullptr, nullptr);
 }
 
@@ -2193,7 +2207,7 @@ void NodeManager::HandleResizeLocalResourceInstances(
                   << debug_string(updated_total_map);
     RAY_LOG(INFO) << "Available resources: " << debug_string(updated_available_map);
     // Trigger scheduling to account for the new resources
-    cluster_lease_manager_.ScheduleAndGrantLeases();
+    cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
   }
 
   // Populate the reply with the current resource state
@@ -2386,7 +2400,7 @@ void NodeManager::HandleNotifyWorkerBlocked(
   }
 
   local_lease_manager_.ReleaseCpuResourcesFromBlockedWorker(worker);
-  cluster_lease_manager_.ScheduleAndGrantLeases();
+  cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
 }
 
 void NodeManager::HandleNotifyWorkerUnblocked(
@@ -2397,7 +2411,7 @@ void NodeManager::HandleNotifyWorkerUnblocked(
 
   if (worker->IsBlocked()) {
     local_lease_manager_.ReturnCpuResourcesToUnblockedWorker(worker);
-    cluster_lease_manager_.ScheduleAndGrantLeases();
+    cluster_lease_manager_.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
   }
 }
 
@@ -3300,42 +3314,64 @@ void NodeManager::RecordMetrics() {
   lease_dependency_manager_.RecordMetrics();
 }
 
+bool NodeManager::ApplyResourceViewSyncMessages(
+    const std::vector<std::shared_ptr<const syncer::RaySyncMessage>> &messages,
+    bool *feasibility_changed) {
+  bool resource_view_updated = false;
+  auto &cluster_resource_manager =
+      cluster_resource_scheduler_.GetClusterResourceManager();
+  for (const auto &message : messages) {
+    const NodeID node_id = NodeID::FromBinary(message->node_id());
+    // Resource sync and node liveness notifications can arrive out of order.
+    // SetNodeLabels/ResourceCreateUpdated below can recreate a removed node, so
+    // reject late resource views before mutating any resource-manager state.
+    // Do not require IsNodeAlive(): a new node's resource view may arrive before
+    // its ALIVE notification. Only an explicitly observed DEAD is terminal.
+    if (failed_nodes_cache_.contains(node_id)) {
+      RAY_LOG(DEBUG).WithField(node_id)
+          << "Ignoring resource view from a node already marked dead.";
+      continue;
+    }
+    syncer::ResourceViewSyncMessage resource_view_sync_message;
+    resource_view_sync_message.ParseFromString(message->sync_message());
+    const auto scheduling_node_id = scheduling::NodeID(node_id.Binary());
+    const bool was_draining = cluster_resource_manager.HasNode(scheduling_node_id) &&
+                              cluster_resource_manager.IsNodeDraining(scheduling_node_id);
+    // Set node labels when node added.
+    absl::flat_hash_map<std::string, std::string> node_labels =
+        MapFromProtobuf(resource_view_sync_message.labels());
+    const bool labels_updated = cluster_resource_manager.SetNodeLabels(
+        scheduling_node_id, std::move(node_labels));
+    ResourceRequest resources;
+    for (auto &resource_entry : resource_view_sync_message.resources_total()) {
+      resources.Set(scheduling::ResourceID(resource_entry.first),
+                    FixedPoint(resource_entry.second));
+    }
+    const bool capacity_updated = ResourceCreateUpdated(node_id, resources);
+    const bool usage_update = UpdateResourceUsage(node_id, resource_view_sync_message);
+    const bool draining_cleared =
+        was_draining && cluster_resource_manager.HasNode(scheduling_node_id) &&
+        !cluster_resource_manager.IsNodeDraining(scheduling_node_id);
+    if (feasibility_changed != nullptr) {
+      *feasibility_changed |= labels_updated || capacity_updated || draining_cleared;
+    }
+    resource_view_updated |=
+        labels_updated || capacity_updated || draining_cleared || usage_update;
+  }
+  return resource_view_updated;
+}
+
 void NodeManager::ConsumeSyncMessages(
     syncer::MessageType message_type,
     std::vector<std::shared_ptr<const syncer::RaySyncMessage>> messages) {
   if (message_type == syncer::MessageType::RESOURCE_VIEW) {
-    bool resource_view_updated = false;
-    for (const auto &message : messages) {
-      const NodeID node_id = NodeID::FromBinary(message->node_id());
-      // Resource sync and node liveness notifications can arrive out of order.
-      // SetNodeLabels/ResourceCreateUpdated below can recreate a removed node, so
-      // reject late resource views before mutating any resource-manager state.
-      // Do not require IsNodeAlive(): a new node's resource view may arrive before
-      // its ALIVE notification. Only an explicitly observed DEAD is terminal.
-      if (failed_nodes_cache_.contains(node_id)) {
-        RAY_LOG(DEBUG).WithField(node_id)
-            << "Ignoring resource view from a node already marked dead.";
-        continue;
-      }
-      syncer::ResourceViewSyncMessage resource_view_sync_message;
-      resource_view_sync_message.ParseFromString(message->sync_message());
-      // Set node labels when node added.
-      absl::flat_hash_map<std::string, std::string> node_labels =
-          MapFromProtobuf(resource_view_sync_message.labels());
-      cluster_resource_scheduler_.GetClusterResourceManager().SetNodeLabels(
-          scheduling::NodeID(node_id.Binary()), std::move(node_labels));
-      ResourceRequest resources;
-      for (auto &resource_entry : resource_view_sync_message.resources_total()) {
-        resources.Set(scheduling::ResourceID(resource_entry.first),
-                      FixedPoint(resource_entry.second));
-      }
-      const bool capacity_updated = ResourceCreateUpdated(node_id, resources);
-      const bool usage_update = UpdateResourceUsage(node_id, resource_view_sync_message);
-      resource_view_updated |= capacity_updated || usage_update;
-    }
+    bool feasibility_changed = false;
+    const bool resource_view_updated =
+        ApplyResourceViewSyncMessages(messages, &feasibility_changed);
     // One scheduling pass for the whole batch.
     if (resource_view_updated) {
-      cluster_lease_manager_.ScheduleAndGrantLeases();
+      cluster_lease_manager_.ScheduleAndGrantLeases(
+          /*try_schedule_infeasible=*/feasibility_changed);
     }
   } else if (message_type == syncer::MessageType::COMMANDS) {
     for (const auto &message : messages) {

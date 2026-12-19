@@ -24,6 +24,12 @@
 
 namespace ray {
 
+namespace {
+bool IsIndexedResource(scheduling::ResourceID resource_id) {
+  return !resource_id.IsPredefinedResource() && !resource_id.IsImplicitResource();
+}
+}  // namespace
+
 ClusterResourceManager::ClusterResourceManager(
     std::shared_ptr<PeriodicalRunnerInterface> periodical_runner)
     : periodical_runner_(std::move(periodical_runner)),
@@ -65,14 +71,88 @@ void ClusterResourceManager::AddOrUpdateNode(
   AddOrUpdateNode(node_id, node_resources);
 }
 
+void ClusterResourceManager::AddToResourceIndex(scheduling::NodeID node_id,
+                                                scheduling::ResourceID resource_id) {
+  if (!IsIndexedResource(resource_id)) {
+    return;
+  }
+  resource_to_nodes_[resource_id].insert(node_id);
+}
+
+void ClusterResourceManager::RemoveFromResourceIndex(scheduling::NodeID node_id,
+                                                     scheduling::ResourceID resource_id) {
+  if (resource_id.IsPredefinedResource()) {
+    return;
+  }
+  // Implicit resources are never inserted into `resource_to_nodes_`, so probing
+  // the map first avoids `IsImplicitResource()` (which locks `StringIdMap` and
+  // allocates via `Binary()`).
+  auto it = resource_to_nodes_.find(resource_id);
+  if (it == resource_to_nodes_.end()) {
+    return;
+  }
+  it->second.erase(node_id);
+  if (it->second.empty()) {
+    resource_to_nodes_.erase(it);
+  }
+}
+
+void ClusterResourceManager::IndexNodeResources(scheduling::NodeID node_id,
+                                                const NodeResourceSet &total) {
+  for (const auto &[resource_id, quantity] : total.Resources()) {
+    if (quantity > FixedPoint(0)) {
+      AddToResourceIndex(node_id, resource_id);
+    }
+  }
+}
+
+void ClusterResourceManager::UnindexNodeResources(scheduling::NodeID node_id,
+                                                  const NodeResourceSet &total) {
+  for (const auto &[resource_id, quantity] : total.Resources()) {
+    if (quantity > FixedPoint(0)) {
+      RemoveFromResourceIndex(node_id, resource_id);
+    }
+  }
+}
+
+void ClusterResourceManager::UpdateNodeResourceIndex(scheduling::NodeID node_id,
+                                                     const NodeResourceSet &old_total,
+                                                     const NodeResourceSet &new_total) {
+  const auto &new_map = new_total.Resources();
+  for (const auto &[resource_id, quantity] : old_total.Resources()) {
+    if (resource_id.IsPredefinedResource() || quantity <= FixedPoint(0)) {
+      continue;
+    }
+    const auto new_it = new_map.find(resource_id);
+    if (new_it == new_map.end() || new_it->second <= FixedPoint(0)) {
+      RemoveFromResourceIndex(node_id, resource_id);
+    }
+  }
+  const auto &old_map = old_total.Resources();
+  for (const auto &[resource_id, quantity] : new_map) {
+    if (resource_id.IsPredefinedResource() || quantity <= FixedPoint(0)) {
+      continue;
+    }
+    const auto old_it = old_map.find(resource_id);
+    if (old_it == old_map.end() || old_it->second <= FixedPoint(0)) {
+      AddToResourceIndex(node_id, resource_id);
+    }
+  }
+}
+
 void ClusterResourceManager::AddOrUpdateNode(scheduling::NodeID node_id,
                                              const NodeResources &node_resources) {
   auto it = nodes_.find(node_id);
   if (it == nodes_.end()) {
     // This node is new, so add it to the map.
     nodes_.emplace(node_id, node_resources);
+    IndexNodeResources(node_id, node_resources.total);
   } else {
     // This node exists, so update its resources.
+    const auto &old_total = it->second.GetLocalView().total;
+    if (old_total != node_resources.total) {
+      UpdateNodeResourceIndex(node_id, old_total, node_resources.total);
+    }
     it->second = Node(node_resources);
   }
 }
@@ -116,7 +196,13 @@ bool ClusterResourceManager::UpdateNode(
 
 bool ClusterResourceManager::RemoveNode(scheduling::NodeID node_id) {
   received_node_resources_.erase(node_id);
-  return nodes_.erase(node_id) != 0;
+  auto it = nodes_.find(node_id);
+  if (it == nodes_.end()) {
+    return false;
+  }
+  UnindexNodeResources(node_id, it->second.GetLocalView().total);
+  nodes_.erase(it);
+  return true;
 }
 
 bool ClusterResourceManager::SetNodeDraining(const scheduling::NodeID &node_id,
@@ -158,19 +244,26 @@ const NodeResources &ClusterResourceManager::GetNodeResources(
 
 int64_t ClusterResourceManager::NumNodes() const { return nodes_.size(); }
 
-void ClusterResourceManager::UpdateResourceCapacity(scheduling::NodeID node_id,
+bool ClusterResourceManager::UpdateResourceCapacity(scheduling::NodeID node_id,
                                                     scheduling::ResourceID resource_id,
                                                     double resource_total) {
   auto it = nodes_.find(node_id);
+  bool node_was_new = false;
   if (it == nodes_.end()) {
     NodeResources node_resources;
     it = nodes_.emplace(node_id, node_resources).first;
+    node_was_new = true;
+  }
+
+  FixedPoint resource_total_fp(resource_total);
+  const auto &const_view = it->second.GetLocalView();
+  auto local_total = const_view.total.Get(resource_id);
+  auto local_available = const_view.GetAvailableSum(resource_id);
+  if (!node_was_new && resource_total_fp == local_total && local_available >= 0) {
+    return false;
   }
 
   auto local_view = it->second.GetMutableLocalView();
-  FixedPoint resource_total_fp(resource_total);
-  auto local_total = local_view->total.Get(resource_id);
-  auto local_available = local_view->GetAvailableSum(resource_id);
   auto diff_capacity = resource_total_fp - local_total;
   auto total = local_total + diff_capacity;
   auto available = local_available + diff_capacity;
@@ -182,6 +275,16 @@ void ClusterResourceManager::UpdateResourceCapacity(scheduling::NodeID node_id,
   }
   local_view->total.Set(resource_id, total);
   local_view->SetAvailableResource(resource_id, available);
+
+  const bool had_positive = local_total > FixedPoint(0);
+  const bool has_positive = total > FixedPoint(0);
+  if (!had_positive && has_positive) {
+    AddToResourceIndex(node_id, resource_id);
+  } else if (had_positive && !has_positive) {
+    RemoveFromResourceIndex(node_id, resource_id);
+  }
+
+  return node_was_new || total != local_total;
 }
 
 std::string ClusterResourceManager::GetNodeResourceViewString(
@@ -274,15 +377,57 @@ std::string ClusterResourceManager::DebugString(
   return buffer.str();
 }
 
-void ClusterResourceManager::SetNodeLabels(
+bool ClusterResourceManager::SetNodeLabels(
     const scheduling::NodeID &node_id,
     absl::flat_hash_map<std::string, std::string> labels) {
   auto it = nodes_.find(node_id);
   if (it == nodes_.end()) {
     NodeResources node_resources;
-    it = nodes_.emplace(node_id, node_resources).first;
+    node_resources.labels = std::move(labels);
+    nodes_.emplace(node_id, std::move(node_resources));
+    return true;
+  }
+  if (it->second.GetLocalView().labels == labels) {
+    return false;
   }
   it->second.GetMutableLocalView()->labels = std::move(labels);
+  return true;
+}
+
+const absl::flat_hash_set<scheduling::NodeID> *
+ClusterResourceManager::GetNodesWithResource(scheduling::ResourceID resource_id) const {
+  auto it = resource_to_nodes_.find(resource_id);
+  if (it == resource_to_nodes_.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+const absl::flat_hash_set<scheduling::NodeID> *ClusterResourceManager::GetCandidateNodes(
+    const ResourceRequest &resource_request) const {
+  static const absl::flat_hash_set<scheduling::NodeID> kEmptyNodeSet;
+  const absl::flat_hash_set<scheduling::NodeID> *smallest_candidates = nullptr;
+  for (const auto &[resource_id, quantity] :
+       resource_request.GetResourceSet().Resources()) {
+    if (resource_id.IsPredefinedResource() || quantity <= FixedPoint(0)) {
+      continue;
+    }
+    // Probe `resource_to_nodes_` before calling `IsImplicitResource()` to avoid
+    // `StringIdMap` lock + string copy on present custom/PG resources (implicit
+    // resources are never inserted into the index).
+    auto it = resource_to_nodes_.find(resource_id);
+    if (it == resource_to_nodes_.end()) {
+      if (!resource_id.IsImplicitResource()) {
+        return &kEmptyNodeSet;
+      }
+      continue;
+    }
+    if (smallest_candidates == nullptr ||
+        it->second.size() < smallest_candidates->size()) {
+      smallest_candidates = &it->second;
+    }
+  }
+  return smallest_candidates;
 }
 
 const absl::flat_hash_map<std::string, std::string>
