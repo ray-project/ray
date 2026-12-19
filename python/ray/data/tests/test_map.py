@@ -3,8 +3,10 @@ import logging
 import math
 import os
 import random
+import socket
 import threading
 import time
+import types
 import warnings
 from typing import Callable, Iterable, Iterator, List, Literal, Optional
 from unittest.mock import Mock
@@ -1147,6 +1149,208 @@ def test_nonserializable_map_batches(
     # Check that the `inspect_serializability` trace was printed
     with pytest.raises(TypeError, match=r".*was found to be non-serializable.*"):
         x.map_batches(lambda _: lock).take(1)
+
+
+@pytest.mark.parametrize("mode", ["dict", "pandas", "actor_pool"])
+def test_unserializable_output_map_batches(ray_start_regular_shared, mode):
+    def _make_closed_socket():
+        s = socket.socket()
+        s.close()
+        return s
+
+    if mode == "dict":
+
+        def bad_batch_udf(batch):
+            return {"x": [_make_closed_socket()]}
+
+        ds = ray.data.from_items([1, 2, 3]).map_batches(bad_batch_udf)
+        expected_op = "MapBatches(bad_batch_udf)"
+    elif mode == "pandas":
+
+        def bad_df_udf(batch):
+            return pd.DataFrame({"a": [1], "x": [_make_closed_socket()]})
+
+        ds = ray.data.from_items([1, 2, 3]).map_batches(bad_df_udf)
+        expected_op = "MapBatches(bad_df_udf)"
+    else:
+
+        class BadActorUDF:
+            def __call__(self, batch):
+                return {"x": [_make_closed_socket()]}
+
+        ds = ray.data.from_items([1, 2, 3]).map_batches(
+            BadActorUDF, compute=ray.data.ActorPoolStrategy(size=1)
+        )
+        expected_op = "MapBatches(BadActorUDF)"
+
+    with pytest.raises(TypeError) as exc_info:
+        ds.take(1)
+
+    msg = str(exc_info.value)
+    assert f"Failed to serialize output of operator '{expected_op}'" in msg
+    assert "column 'x'" in msg
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+
+def test_unserializable_output_map_and_flat_map(ray_start_regular_shared):
+    def _make_closed_socket():
+        s = socket.socket()
+        s.close()
+        return s
+
+    # Sampled row 0 triggers SizeEstimator._real_size.
+    def bad_row_udf(row):
+        return {"x": _make_closed_socket()}
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map(bad_row_udf).take(1)
+    msg = str(exc_info.value)
+    assert "Failed to serialize output of operator 'Map(bad_row_udf)'" in msg
+    assert "column 'x'" in msg
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+    # Post-sampling row 15 bypasses SizeEstimator sampling and fails during
+    # ArrowBlockBuilder.build() -> ArrowPythonObjectArray._from_objects.
+    def late_bad_row_udf(row):
+        if row["id"] == 15:
+            return {"x": _make_closed_socket()}
+        return {"x": row["id"]}
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.range(20, override_num_blocks=1).map(late_bad_row_udf).take_all()
+    msg = str(exc_info.value)
+    assert "Failed to serialize output of operator 'Map(late_bad_row_udf)'" in msg
+    assert "column 'x'" in msg
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+    # flat_map returning an unpicklable object.
+    def bad_flat_map_udf(row):
+        return [{"x": _make_closed_socket()}]
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).flat_map(bad_flat_map_udf).take(1)
+    msg = str(exc_info.value)
+    assert "Failed to serialize output of operator 'FlatMap(bad_flat_map_udf)'" in msg
+    assert "column 'x'" in msg
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+
+def test_unserializable_output_fused_map_identifies_stage(ray_start_regular_shared):
+    class _MeshWrapper:
+        def __init__(self, sock):
+            self.sock = sock
+
+    def _make_closed_socket():
+        s = socket.socket()
+        s.close()
+        return s
+
+    def step1(row):
+        return {"item": row["item"] + 1}
+
+    def remesh_surface(row):
+        return {"a": 1, "mesh": _MeshWrapper(_make_closed_socket())}
+
+    # Downstream stage fails in a fused pipeline.
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map(step1).map(remesh_surface).take(1)
+    msg = str(exc_info.value)
+    assert (
+        "Failed to serialize output of operator 'Map(remesh_surface)' "
+        "(in fused operator 'Map(step1)->Map(remesh_surface)', column 'mesh')" in msg
+    )
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+    # Upstream stage fails in a fused pipeline.
+    def bad_step1(row):
+        return {"bad_col": _make_closed_socket()}
+
+    def step2(row):
+        return row
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map(bad_step1).map(step2).take(1)
+    msg = str(exc_info.value)
+    assert (
+        "Failed to serialize output of operator 'Map(bad_step1)' "
+        "(in fused operator 'Map(bad_step1)->Map(step2)', column 'bad_col')" in msg
+    )
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle 'socket' object" in msg
+
+
+def test_unserializable_udf_closure_identifies_stage_and_variable(
+    ray_start_regular_shared,
+):
+    lock = threading.Lock()
+
+    def bad_udf(batch):
+        return {"x": [lock]}
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map_batches(bad_udf).take(1)
+    assert type(exc_info.value) is TypeError
+    msg = str(exc_info.value)
+    assert "Failed to serialize UDF for operator 'MapBatches(bad_udf)'" in msg
+    assert "Checking Serializability of" in msg
+    assert "bad_udf" in msg
+    assert "cannot pickle '_thread.lock' object" in msg
+
+    def step1(row):
+        return {"item": row["item"] + 1}
+
+    def bad_stage2(row):
+        return {"item": row["item"], "l": lock}
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map(step1).map(bad_stage2).take(1)
+    assert type(exc_info.value) is TypeError
+    msg = str(exc_info.value)
+    assert (
+        "Failed to serialize UDF for operator 'Map(bad_stage2)' "
+        "(in fused operator 'Map(step1)->Map(bad_stage2)')" in msg
+    )
+    assert "Checking Serializability of" in msg
+    assert "bad_stage2" in msg
+    assert "cannot pickle '_thread.lock' object" in msg
+
+    class ActorWithBadArg:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __call__(self, batch):
+            return batch
+
+    with pytest.raises(TypeError) as exc_info:
+        ray.data.from_items([1, 2, 3]).map_batches(
+            ActorWithBadArg,
+            compute=ray.data.ActorPoolStrategy(size=1),
+            fn_constructor_kwargs={"lock": lock},
+        ).take(1)
+    assert type(exc_info.value) is TypeError
+    msg = str(exc_info.value)
+    assert "Failed to serialize UDF for operator 'MapBatches(ActorWithBadArg)'" in msg
+    assert "Checking Serializability of" in msg
+    assert "cannot pickle '_thread.lock' object" in msg
+
+
+def test_serializable_custom_object_outputs_unaffected(ray_start_regular_shared):
+    def make_row_obj(row):
+        return {"x": types.SimpleNamespace(val=row["id"])}
+
+    def make_batch_obj(batch):
+        return {"x": [types.SimpleNamespace(val=int(v)) for v in batch["id"]]}
+
+    out_map = ray.data.range(4).map(make_row_obj).take_all()
+    assert [r["x"].val for r in out_map] == [0, 1, 2, 3]
+
+    out_batch = ray.data.range(4).map_batches(make_batch_obj).take_all()
+    assert [r["x"].val for r in out_batch] == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("udf_kind", ["coroutine", "async_gen"])

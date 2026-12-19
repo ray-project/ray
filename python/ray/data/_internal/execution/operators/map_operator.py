@@ -323,7 +323,19 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         # _map_transformer_ref is lazily initialized on first access.
         # This ensures on_start callback (if registered) can modify the transformer
         # before serialization (e.g., for Iceberg schema evolution).
-        ref = ray.put(self._map_transformer)
+        try:
+            ref = ray.put(self._map_transformer)
+        except Exception as e:
+            from ray.data._internal.serialization_diagnostics import (
+                SERIALIZATION_ERROR_TYPES,
+                raise_unserializable_map_transformer_error,
+            )
+
+            if isinstance(e, SERIALIZATION_ERROR_TYPES):
+                raise_unserializable_map_transformer_error(
+                    self._map_transformer, self.name, e
+                )
+            raise
         self._warn_large_udf(ref)
         return ref
 

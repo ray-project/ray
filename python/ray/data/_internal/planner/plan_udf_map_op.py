@@ -193,6 +193,7 @@ def plan_project_op(
                 output_block_size_option=OutputBlockSizeOption.of(
                     target_max_block_size=data_context.target_max_block_size,
                 ),
+                name=op.name,
             )
         ],
         init_fn=init_fn,
@@ -229,6 +230,7 @@ def plan_streaming_repartition_op(
         output_block_size_option=OutputBlockSizeOption.of(
             target_num_rows_per_block=op.target_num_rows_per_block,  # To split n*target_max_block_size row into n blocks
         ),
+        name=op.name,
     )
     map_transformer = MapTransformer([transform_fn])
 
@@ -279,6 +281,7 @@ def plan_filter_op(
         transform_fn = BlockMapTransformFn(
             filter_block_fn,
             output_block_size_option=output_block_size_option,
+            name=op.name,
         )
     else:
         udf_is_callable_class = isinstance(op.fn, CallableClass)
@@ -314,6 +317,7 @@ def plan_filter_op(
         transform_fn = BlockMapTransformFn(
             filter_udf_block_fn,
             output_block_size_option=output_block_size_option,
+            name=op.name,
         )
 
     map_transformer = MapTransformer([transform_fn], init_fn=init_fn)
@@ -366,6 +370,7 @@ def plan_udf_map_op(
             batch_format=op.batch_format,
             zero_copy_batch=op.zero_copy_batch,
             output_block_size_option=output_block_size_option,
+            name=op.name,
         )
 
     else:
@@ -379,6 +384,7 @@ def plan_udf_map_op(
         transform_fn = RowMapTransformFn(
             udf_fn,
             output_block_size_option=output_block_size_option,
+            name=op.name,
         )
 
     map_transformer = MapTransformer([transform_fn], init_fn=init_fn)

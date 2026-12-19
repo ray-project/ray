@@ -4,8 +4,12 @@ import typing
 import numpy as np
 import pyarrow as pa
 
+import ray.cloudpickle as cloudpickle
 import ray.data._internal.object_extensions.pandas
-from ray._common.serialization import pickle_dumps
+from ray.data._internal.serialization_diagnostics import (
+    SERIALIZATION_ERROR_TYPES,
+    raise_unserializable_data_error,
+)
 from ray.data._internal.untrusted_unpickling import (  # noqa: F401  (re-exported)
     AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
     UntrustedUnpicklingError,
@@ -164,20 +168,35 @@ class ArrowPythonObjectScalar(pa.ExtensionScalar):
 class ArrowPythonObjectArray(pa.ExtensionArray):
     """Array class for ArrowPythonObjectType"""
 
-    def from_objects(
+    @staticmethod
+    def _from_objects(
         objects: typing.Union[np.ndarray, typing.Iterable[typing.Any]],
+        *,
+        column_name: typing.Optional[str] = None,
     ) -> "ArrowPythonObjectArray":
         if isinstance(objects, np.ndarray):
             objects = objects.tolist()
         type_ = ArrowPythonObjectType()
         all_dumped_bytes = []
         for obj in objects:
-            dumped_bytes = pickle_dumps(
-                obj, "Error pickling object to convert to Arrow"
-            )
+            try:
+                dumped_bytes = cloudpickle.dumps(obj)
+            except SERIALIZATION_ERROR_TYPES as e:
+                raise_unserializable_data_error(
+                    obj,
+                    e,
+                    column_name=column_name,
+                    context_msg="Error pickling object to convert to Arrow",
+                    infer_column_from_mapping=False,
+                )
             all_dumped_bytes.append(dumped_bytes)
         arr = pa.array(all_dumped_bytes, type=type_.storage_type)
         return type_.wrap_array(arr)
+
+    def from_objects(
+        objects: typing.Union[np.ndarray, typing.Iterable[typing.Any]],
+    ) -> "ArrowPythonObjectArray":
+        return ArrowPythonObjectArray._from_objects(objects)
 
     def to_numpy(
         self, zero_copy_only: bool = False, writable: bool = False

@@ -24,6 +24,10 @@ from ray.data._internal.execution.interfaces.task_context import (
     TaskContext,
 )
 from ray.data._internal.output_buffer import BlockOutputBuffer, OutputBlockSizeOption
+from ray.data._internal.serialization_diagnostics import (
+    SERIALIZATION_ERROR_TYPES,
+    attach_stage_context_if_serialization_error,
+)
 from ray.data.block import (
     BatchFormat,
     Block,
@@ -152,6 +156,7 @@ class MapTransformFn(ABC):
         *,
         output_block_size_option: Optional[OutputBlockSizeOption] = None,
         should_report_custom_op_stats: bool = False,
+        name: Optional[str] = None,
     ):
         """Initialize a :class:`MapTransformFn`.
 
@@ -167,11 +172,18 @@ class MapTransformFn(ABC):
                 :class:`BlockStatsOverride`, to the driver. Defaults to
                 ``False``, in which case the callable is invoked with
                 ``(data, ctx)`` only.
+            name: Optional logical operator/stage name (e.g. ``"MapBatches(f)"``)
+                used for error diagnostics.
         """
         self._fn = fn
         self._input_type = input_type
         self._output_block_size_option = output_block_size_option
         self._should_report_custom_op_stats = should_report_custom_op_stats
+        self._name = name
+
+    @property
+    def name(self) -> Optional[str]:
+        return self._name
 
     @abstractmethod
     def _post_process(self, results: Iterable[MapTransformFnData]) -> Iterable[Block]:
@@ -199,7 +211,10 @@ class MapTransformFn(ABC):
     def _shape_blocks(self, results: Iterable[MapTransformFnData]) -> Iterable[Block]:
         """Shape results into blocks using a buffer."""
         return _BlockShapingIterator(
-            results, self._input_type, self._output_block_size_option
+            results,
+            self._input_type,
+            self._output_block_size_option,
+            stage_name=self._name,
         )
 
     def steps(
@@ -743,6 +758,12 @@ class MapTransformer:
     ) -> list[Any]:
         return ones + others
 
+    def __repr__(self) -> str:
+        stage_names = [fn.name for fn in self._transform_fns if fn.name is not None]
+        if stage_names:
+            return f"MapTransformer({'->'.join(stage_names)})"
+        return super().__repr__()
+
 
 class RowMapTransformFn(MapTransformFn):
     """A rows-to-rows MapTransformFn."""
@@ -753,12 +774,14 @@ class RowMapTransformFn(MapTransformFn):
         *,
         output_block_size_option: OutputBlockSizeOption,
         should_report_custom_op_stats: bool = False,
+        name: Optional[str] = None,
     ):
         super().__init__(
             row_fn,
             input_type=MapTransformFnDataType.Row,
             output_block_size_option=output_block_size_option,
             should_report_custom_op_stats=should_report_custom_op_stats,
+            name=name,
         )
 
     def _pre_process(self, blocks: Iterable[Block]) -> Iterable[MapTransformFnData]:
@@ -814,12 +837,14 @@ class BatchMapTransformFn(MapTransformFn):
         output_block_size_option: Optional[OutputBlockSizeOption] = None,
         target_batch_size_bytes: int = _DEFAULT_BATCH_SIZE_BYTES,
         should_report_custom_op_stats: bool = False,
+        name: Optional[str] = None,
     ):
         super().__init__(
             batch_fn,
             input_type=MapTransformFnDataType.Batch,
             output_block_size_option=output_block_size_option,
             should_report_custom_op_stats=should_report_custom_op_stats,
+            name=name,
         )
 
         self._batch_size = batch_size
@@ -868,6 +893,7 @@ class BlockMapTransformFn(MapTransformFn):
         disable_block_shaping: bool = False,
         output_block_size_option: Optional[OutputBlockSizeOption] = None,
         should_report_custom_op_stats: bool = False,
+        name: Optional[str] = None,
     ):
         """Initializes the object with a transformation function, accompanying options, and
         configuration for handling blocks during processing.
@@ -881,6 +907,7 @@ class BlockMapTransformFn(MapTransformFn):
                 ``report_custom_op_stats`` callback argument and may report
                 per-task :class:`CustomOpStats`, or a per-block
                 :class:`BlockStatsOverride`, to the driver.
+            name: Optional logical operator/stage name used for error diagnostics.
         """
 
         super().__init__(
@@ -888,6 +915,7 @@ class BlockMapTransformFn(MapTransformFn):
             input_type=MapTransformFnDataType.Block,
             output_block_size_option=output_block_size_option,
             should_report_custom_op_stats=should_report_custom_op_stats,
+            name=name,
         )
 
         self._disable_block_shaping = disable_block_shaping
@@ -924,12 +952,14 @@ class _BlockShapingIterator(Iterator[Block]):
         results: Iterable[MapTransformFnData],
         input_type: MapTransformFnDataType,
         output_block_size_option: Optional[OutputBlockSizeOption],
+        stage_name: Optional[str] = None,
     ):
         self._results_iter = iter(results)
         self._buffer = BlockOutputBuffer(output_block_size_option)
         self._finalized = False
         # The error the results raised, held until the buffered rows are out.
         self._error: Optional[Exception] = None
+        self._stage_name = stage_name
 
         if input_type == MapTransformFnDataType.Block:
             self._append_buffer = self._buffer.add_block
@@ -939,6 +969,13 @@ class _BlockShapingIterator(Iterator[Block]):
             assert input_type == MapTransformFnDataType.Row
             self._append_buffer = self._buffer.add
 
+    def _with_stage_context(self, error: Exception) -> Optional[Exception]:
+        task_ctx = TaskContext.get_current()
+        op_name = task_ctx.op_name if task_ctx is not None else None
+        return attach_stage_context_if_serialization_error(
+            error, self._stage_name or op_name, op_name
+        )
+
     def __iter__(self) -> "_BlockShapingIterator":
         return self
 
@@ -946,7 +983,13 @@ class _BlockShapingIterator(Iterator[Block]):
         while True:
             # First, yield any ready blocks from buffer
             if self._buffer.has_next():
-                return self._buffer.next()
+                try:
+                    return self._buffer.next()
+                except SERIALIZATION_ERROR_TYPES as e:
+                    enriched = self._with_stage_context(e)
+                    if enriched is not None:
+                        raise enriched from (e.__cause__ or e)
+                    raise
 
             # If finalized, no more data
             elif self._finalized:
@@ -958,7 +1001,13 @@ class _BlockShapingIterator(Iterator[Block]):
             try:
                 # Fetch more results
                 result = next(self._results_iter)
-                self._append_buffer(result)
+                try:
+                    self._append_buffer(result)
+                except SERIALIZATION_ERROR_TYPES as e:
+                    enriched = self._with_stage_context(e)
+                    if enriched is not None:
+                        raise enriched from (e.__cause__ or e)
+                    raise
             except StopIteration:
                 self._buffer.finalize()
                 self._finalized = True
