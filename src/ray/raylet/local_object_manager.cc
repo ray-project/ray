@@ -564,7 +564,7 @@ void LocalObjectManager::ProcessSpilledObjectsDeleteQueue(uint32_t max_batch_siz
           << "local objects should contain the spilled object: " << object_id;
       spilled_bytes_current_ -= local_objects_.at(object_id).object_size_;
 
-      const WorkerID &producer_worker_id =
+      const WorkerID producer_worker_id =
           local_objects_.at(object_id).producer_worker_id_;
       if (!producer_worker_id.IsNil()) {
         on_spilled_copy_deleted_(object_id, producer_worker_id);

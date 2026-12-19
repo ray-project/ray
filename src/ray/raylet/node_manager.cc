@@ -2458,8 +2458,10 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
     // The store is asked only when the raylet believes a copy is here, so the common
     // cross-node case skips a plasma round trip on the main thread.
     if (lease_dependency_manager_.CheckObjectLocal(object_id)) {
+      // The producer's own pin may never arrive if it dies, and deleting a spilled
+      // copy clears objects_freed_at_consume_ only when the pin records a producer.
       const MovedObjectPinResult result =
-          PinAndReportMovedObject(object_id, refs[i].owner_address());
+          PinAndReportMovedObject(object_id, refs[i].owner_address(), producer_worker_id);
       if (result == MovedObjectPinResult::kPinned) {
         // A plain copy was already here, for example from the owner's ray.get on
         // this node, and is now the primary copy. No pull is needed.
@@ -2579,7 +2581,9 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
     owner_address.set_ip_address(object_info.owner_ip_address);
     owner_address.set_port(object_info.owner_port);
     owner_address.set_worker_id(object_info.owner_worker_id.Binary());
-    pin_missed = PinAndReportMovedObject(object_id, owner_address) ==
+    pin_missed = PinAndReportMovedObject(object_id,
+                                         owner_address,
+                                         /*producer_worker_id=*/WorkerID::Nil()) ==
                  MovedObjectPinResult::kNotInStore;
   }
   // Notify the task dependency manager that this object is local.
@@ -2891,7 +2895,9 @@ void NodeManager::HandlePinObjectIDs(rpc::PinObjectIDsRequest request,
 }
 
 NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
-    const ObjectID &object_id, const rpc::Address &owner_address) {
+    const ObjectID &object_id,
+    const rpc::Address &owner_address,
+    const WorkerID &producer_worker_id) {
   if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
     return MovedObjectPinResult::kPinned;
   }
@@ -2941,7 +2947,7 @@ NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
                                                  std::move(results),
                                                  owner_address,
                                                  /*generator_id=*/ObjectID::Nil(),
-                                                 /*producer_worker_id=*/WorkerID::Nil());
+                                                 producer_worker_id);
   object_directory_.ReportObjectPrimaryMoved(object_id, self_node_id_, owner_address);
   num_moved_objects_pinned_++;
   return MovedObjectPinResult::kPinned;

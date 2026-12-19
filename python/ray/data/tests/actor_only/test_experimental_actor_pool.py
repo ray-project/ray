@@ -2092,16 +2092,44 @@ def test_actors_are_never_restarted_by_ray_core():
         fn_restarts._merge_ray_remote_args()
 
 
-def test_init_death_budget_counts_only_init_failures(restore_data_context):
-    """``max_consecutive_actor_init_deaths`` is charged only when the actor's
-    ``__init__`` raised (a broken UDF). A process or node lost while starting
-    is not charged: the sizer just re-places the actor."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ray.exceptions.ActorUnschedulableError("hard affinity rejected"),
+            id="placement-rejected",
+        ),
+        # A lost node is one cause; the error doesn't say which.
+        pytest.param(
+            ray.exceptions.RayActorError(actor_init_failed=False),
+            id="lost-while-starting",
+        ),
+    ],
+)
+def test_failed_placement_refreshes_allocation_without_charging_budget(
+    restore_data_context, error
+):
+    """A rejected placement or an actor lost while starting doesn't charge
+    ``max_consecutive_actor_init_deaths``. It flags the op to refresh its
+    allocation, since the actor's node may be gone. Taking the flag clears
+    it."""
     restore_data_context.max_consecutive_actor_init_deaths = 0
     op = _make_actor_op({"num_cpus": 1})
 
-    lost = ray.exceptions.RayActorError(actor_init_failed=False)
-    op._on_actor_init_death(lost)
-    assert op._consecutive_actor_init_deaths == 0
+    op._on_actor_init_death(error)
+
+    assert (
+        op._consecutive_actor_init_deaths,
+        op.get_and_reset_placement_failed_flag(),
+        op.get_and_reset_placement_failed_flag(),
+    ) == (0, True, False)
+
+
+def test_init_death_budget_charges_init_failures(restore_data_context):
+    """An actor whose ``__init__`` raised (a broken UDF) charges
+    ``max_consecutive_actor_init_deaths``."""
+    restore_data_context.max_consecutive_actor_init_deaths = 0
+    op = _make_actor_op({"num_cpus": 1})
 
     broken_udf = ray.exceptions.RayActorError(actor_init_failed=True)
     with pytest.raises(ray.exceptions.RayActorError):
@@ -2166,17 +2194,12 @@ def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
 
 
 def test_data_default_scheduling_strategy_never_reaches_actors():
-    """Under the actor-only backend the sizer owns placement, so Ray Data's own
-    default ``scheduling_strategy`` ("SPREAD", stamped by read_api on every
-    read) must never reach ``ray.remote`` -- neither on a sizer-targeted
-    creation nor on an untargeted one.
+    """Under the actor-only backend the sizer owns placement, so a default
+    ``scheduling_strategy`` string ("SPREAD") must never reach ``ray.remote``
+    -- neither on a sizer-targeted creation nor on an untargeted one.
     """
-    op = _make_actor_op(
-        {"num_cpus": 1, "scheduling_strategy": "SPREAD"}, is_read_op=True
-    )
-    assert op._user_set_ray_remote_args["scheduling_strategy"] == "SPREAD"
+    op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": "SPREAD"})
     assert "scheduling_strategy" not in op._ray_remote_args
-    op.validate_ray_remote_args()  # Data's own stamp on a read: not rejected
     # Untargeted creation: nothing leaks through.
     assert "scheduling_strategy" not in op._merge_ray_remote_args()
     # Sizer-targeted creation: the resolved placement is what ray.remote sees.
@@ -2188,8 +2211,9 @@ def test_data_default_scheduling_strategy_never_reaches_actors():
 
 @pytest.mark.parametrize("strategy", ["SPREAD", "DEFAULT", "PACK"])
 def test_user_scheduling_strategy_string_is_rejected(strategy):
-    """The same string on a non-read op can only have come from the user, and
-    this backend does not honor it -- so say so instead of ignoring it."""
+    """A string strategy can only have come from the user, on reads too:
+    ``read_api`` doesn't stamp the default under this backend. The backend
+    doesn't honor it, so say so instead of ignoring it."""
     op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": strategy})
     with pytest.raises(NotImplementedError, match="scheduling_strategy"):
         op.validate_ray_remote_args()

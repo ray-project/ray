@@ -25,6 +25,9 @@ class Producer:
         # Wrapped so that the caller borrows the ref instead of getting the value.
         return [ray.put(np.zeros(size, dtype=np.uint8))]
 
+    def pass_to(self, consumer, size):
+        return ray.get(consumer.consume.remote(np.zeros(size, dtype=np.uint8)))
+
     def get_freed(self):
         return self.freed
 
@@ -70,6 +73,18 @@ def test_hook_runs_when_a_put_goes_out_of_scope(shutdown_only):
     object_id = ref.hex()
     del ref
     assert_freed_once(producer, [object_id])
+
+
+def test_hook_runs_for_a_large_task_argument(shutdown_only):
+    ray.init(num_cpus=1)
+    producer = Producer.remote()
+    consumer = Consumer.remote()
+    # Ray puts the argument into plasma for the producer, so the producer never sees
+    # its ID.
+    assert ray.get(producer.pass_to.remote(consumer, MiB)) == MiB
+    wait_for_condition(lambda: len(ray.get(producer.get_freed.remote())) == 1)
+    time.sleep(2)
+    assert len(ray.get(producer.get_freed.remote())) == 1
 
 
 @pytest.mark.parametrize("read_after_spill", [False, True])

@@ -155,7 +155,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._scheduler_wakeup.clear()
 
         # 1. Get the cluster snapshot view. This holds current, pending
-        # pg, and other node resource usage.
+        # pg, and other node resource usage. A failed actor placement (step 3)
+        # asks for a recomputed one, which a later step's view picks up.
         cluster_view = self._resource_reporter.get_cluster_view()
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
@@ -173,20 +174,29 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
 
-        # 3. If there are any operators that are IDLE, execute escape hatch
+        # 3. If an actor placement failed, ask for a recomputed
+        # reservation. The step doesn't wait for it.
+        if self._any_placement_failed(topology):
+            cluster_view = self._resource_reporter.get_cluster_view(recompute=True)
+
+        # 4. If there are any operators that are IDLE, execute escape hatch
         self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
-        # 4. Build a cluster snapshot if ready for sizing decision.
-        cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
-            cluster_view=cluster_view,
-            seconds_since_allocation_change=(
-                self._resource_reporter.seconds_since_allocation_change()
-            ),
-        )
-        if cluster_state_snapshot is not None:
-            self._sizer.perform_sizing_decision(
-                cluster_state_snapshot=cluster_state_snapshot
+        # 5. Build a cluster snapshot if ready for sizing decision. Sizing
+        # waits while a recomputed reservation is on its way: this step's view
+        # may still list the node a placement just failed on. Tasks
+        # keep launching meanwhile.
+        if not cluster_view.recompute_inflight:
+            cluster_state_snapshot = self._sizer.maybe_build_cluster_state_snapshot(
+                cluster_view=cluster_view,
+                seconds_since_allocation_change=(
+                    self._resource_reporter.seconds_since_allocation_change()
+                ),
             )
+            if cluster_state_snapshot is not None:
+                self._sizer.perform_sizing_decision(
+                    cluster_state_snapshot=cluster_state_snapshot
+                )
 
         # TODO(Justin): This is only here until the old backend is gone, but otherwise,
         # this can be shunted inside op.refresh_state() in the base class.
@@ -194,10 +204,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._release_drained_actors_of_completed_ops(topology)
         self._resource_bank.drain_consumed_blocks()
 
-        # 5. Launch tasks
+        # 6. Launch tasks
         num_launched = self._launch_tasks()
 
-        # 6. Update metrics and logs
+        # 7. Update metrics and logs
         self._sizer.observe_after_launch()
         self._sample_output_backpressure(topology)
         self._actor_only_metrics.maybe_update(
@@ -205,10 +215,31 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         )
         self._report_current_usage()
 
-        # 7. Node-level cluster autoscaling.
+        # 8. Node-level cluster autoscaling.
         self._cluster_autoscaler.try_trigger_scaling()
 
         return self._finalize_scheduling_loop_step(topology, completed, num_launched)
+
+    @staticmethod
+    def _any_placement_failed(topology: Topology) -> bool:
+        """Whether any op had an actor placement fail since the last step.
+        Clears every op's flag.
+
+        Args:
+            topology: The operators to check.
+
+        Returns:
+            True if at least one op's placement failed.
+        """
+        # A list, not ``any()``: every op's flag must be taken (and so
+        # cleared), or one left set would ask for another recompute later.
+        failed = [
+            op
+            for op in topology
+            if isinstance(op, ExperimentalActorPoolMapOperator)
+            and op.get_and_reset_placement_failed_flag()
+        ]
+        return bool(failed)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:
