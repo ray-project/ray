@@ -33,7 +33,6 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _file_server_name,
     _NodeFile,
     _NodeTable,
-    _run_chunk_ranges,
     _RunFile,
     _RunTable,
     disk_shuffle_dirs,
@@ -49,9 +48,6 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operat
     extract_partition_id,
     make_partition_sentinel,
 )
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_operator import (  # noqa: E501
-    _SHUFFLE_REDUCE_RUNTIME_ENV,
-)
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     SHUFFLE_PEAK_MEMORY_MULTIPLIER,
 )
@@ -63,7 +59,7 @@ from ray.data._internal.execution.operators.sort_shuffle import plan_range_parti
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
-from ray.data._internal.execution.util import merge_label_selector, merge_runtime_envs
+from ray.data._internal.execution.util import merge_label_selector
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
 from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
@@ -82,10 +78,15 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     """Regroups the disk-shuffle writers' handles into one bundle per partition.
 
     Each writer task (``plan_disk_hash_shuffle_map``) emits one handle block,
-    and every reduce task needs all of them. This driver-only op collects the
-    handles and, once every writer is done, emits one bundle per partition, as
-    ``ShuffleMapOp`` does for the object-store reduce. The reduce then submits
-    one task per ``add_input``, which the executor's backpressure paces.
+    and every reduce task needs all of them. This driver-only op buffers the
+    handle bundles as they arrive and, in ``all_inputs_done``, fetches them in
+    one ``ray.get``, folds them and emits one bundle per partition, as
+    ``ShuffleMapOp`` does for the object-store reduce. Like every other
+    synchronization barrier (``AllToAllOperator``), ``add_input`` does no
+    work: fetching each handle as it arrived blocked the scheduling thread
+    on one ``ray.get`` per writer task while it still had writers to
+    dispatch, leaving finished CPU slots idle. The reduce then submits one
+    task per ``add_input``, which the executor's backpressure paces.
 
     A partition's bundle holds one block entry per input: a ref to the
     input's node table, one object shared by every partition that maps each
@@ -97,7 +98,7 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     The op also owns the per-node ``ShuffleFileServer`` actors: it creates one
     per (shuffle_id, node_id) the first time a mapper handle from that node
-    arrives, and kills them, along with the on-disk directories, in
+    is folded, and kills them, along with the on-disk directories, in
     ``teardown``, which the reduce calls once no reducer can still need the
     files. Owning them here (not as detached actors created by map tasks) ties
     their lifetime to the driver, so they cannot outlive the job, and no server
@@ -143,6 +144,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         # (shuffle_id, node_id) -> owned ShuffleFileServer handle, created on
         # the first handle from that node and killed in teardown.
         self._file_servers: Dict[Tuple[str, str], "ray.actor.ActorHandle"] = {}
+        # Handle bundles buffered by ``_add_input_inner``, with their input
+        # index, until ``all_inputs_done`` fetches and folds them.
+        self._pending_handles: List[Tuple[RefBundle, int]] = []
         self._output_queue: deque = deque()
         self._estimated_num_output_bundles = num_partitions
 
@@ -170,15 +174,32 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         return True
 
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
-        handle_refs = [entry.ref for entry in refs.blocks]
-        handle_blocks = ray.get(handle_refs)  # pyrefly: ignore[no-matching-overload]
-        for handle_block in handle_blocks:
+        self._pending_handles.append((refs, input_index))
+        self._metrics.on_input_queued(refs, input_index=input_index)
+
+    def _fold_pending_handles(self) -> None:
+        """Fetch every buffered handle in one ``ray.get`` and fold it in."""
+        pending = self._pending_handles
+        if not pending:
+            return
+        handle_refs = [
+            (entry.ref, input_index)
+            for refs, input_index in pending
+            for entry in refs.blocks
+        ]
+        handle_blocks = ray.get(  # pyrefly: ignore[no-matching-overload]
+            [ref for ref, _ in handle_refs]
+        )
+        for handle_block, (_, input_index) in zip(handle_blocks, handle_refs):
             handle = handle_from_block(handle_block)
             self._record_handle(handle, input_index)
             self._fold_file_sizes(handle, input_index)
-        # Everything the handle says is folded in; drop the block so the
+        # Everything the handles say is folded in; drop the blocks so the
         # driver does not pin one handle per map task through the reduce.
-        refs.destroy_if_owned()
+        self._pending_handles = []
+        for refs, input_index in pending:
+            self._metrics.on_input_dequeued(refs, input_index=input_index)
+            refs.destroy_if_owned()
 
     def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
         """Grow the handle's node's per-partition file sizes to its records'
@@ -225,8 +246,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
         Named-actor creation registers the name with GCS synchronously, so a
         reducer's ``ray.get_actor`` can never run ahead of it; the actor's
-        startup overlaps the rest of the map phase. The served directory is
-        the one the planner handed the mappers for this shuffle.
+        startup overlaps the rest of the handle fold and the reduce's task
+        launch. The served directory is the one the planner handed the
+        mappers for this shuffle.
         """
         map_dir, _ = disk_shuffle_dirs(shuffle_id)
         return ShuffleFileServer.options(  # pyrefly: ignore[missing-attribute]
@@ -240,6 +262,7 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     def all_inputs_done(self) -> None:
         super().all_inputs_done()
+        self._fold_pending_handles()
         if not any(self._sizes_by_node_by_input):
             return
         self._emit_file_sizes()
@@ -326,6 +349,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     def _do_shutdown(self, force: bool = False) -> None:
         super()._do_shutdown(force)
+        for refs, _ in self._pending_handles:
+            refs.destroy_if_owned()
+        self._pending_handles.clear()
         self._output_queue.clear()
 
     def teardown(self) -> None:
@@ -345,10 +371,10 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
     sort their input and write it whole, as the range boundaries are not known
     while they run. Once every handle is in, this op computes the boundaries
     from the handles' key samples (or takes the user's), estimates each
-    partition's rows and bytes from the same samples, cuts every run's chunk
-    index into one byte range per partition (``_run_chunk_ranges``) and emits
-    one bundle per partition pointing at the run table (``_RunTable``) that
-    holds the ranges, in place of the hash shuffle's node table.
+    partition's rows and bytes from the same samples and emits one bundle per
+    partition pointing at the run table (``_RunTable``), in place of the hash
+    shuffle's node table. The runs' chunk indexes never reach the driver: a
+    reducer has each node's file server cut its runs to the reducer's range.
 
     Partition sizes are estimates, so every partition runs a reduce task; one
     with no rows emits an empty block from the task.
@@ -374,9 +400,8 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         self._rows_per_sample: List[float] = []
         self._bytes_per_sample: List[float] = []
         self._total_rows = 0
-        # Each run's file, chunk index and chunk first keys, cut into
-        # per-partition ranges once the boundaries are known.
-        self._runs: List[Tuple[_RunFile, np.ndarray, pa.Table]] = []
+        # Each run's file and row count; the runs with rows go to the reducers.
+        self._runs: List[Tuple[_RunFile, int]] = []
 
     @property
     def boundaries(self) -> Optional[List[Tuple]]:
@@ -388,8 +413,8 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         return self._inputs_complete and self._total_rows == 0
 
     def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
-        """Keep the run's chunk index for the cut at ``all_inputs_done`` and
-        commit its attempt token, as the base does for node files."""
+        """Keep the run's file for the run table and commit its attempt
+        token, as the base does for node files."""
         assert input_index == 0
         run = _RunFile(
             handle["shuffle_id"],
@@ -397,8 +422,7 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
             handle["path"],
             int(handle["map_id"]),
         )
-        chunk_index = np.asarray(handle["chunk_index"], dtype=np.int64).reshape(-1, 2)
-        self._runs.append((run, chunk_index, handle["chunk_first_keys"]))
+        self._runs.append((run, int(handle["run_num_rows"])))
         self._committed_token_by_map_id_by_input[0][run.map_id] = int(
             handle["attempt_token"]
         )
@@ -435,14 +459,11 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         self._key_samples.clear()
         self._rows_per_sample.clear()
         self._bytes_per_sample.clear()
-        ranges_by_run = {
-            run: _run_chunk_ranges(chunk_index, first_keys, boundaries, self._sort_key)
-            for run, chunk_index, first_keys in self._runs
-        }
+        runs = [run for run, num_rows in self._runs if num_rows > 0]
         self._runs.clear()
         table = ray.put(
             _RunTable(
-                ranges_by_run=ranges_by_run,
+                runs=runs,
                 committed_token_by_map_id=self._committed_token_by_map_id_by_input[0],
                 schema=self._schema_by_input[0],
                 sort_key=self._sort_key,
@@ -565,7 +586,6 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         remote_args: Dict[str, Any] = {
             "num_cpus": self._DEFAULT_SHUFFLE_REDUCE_TASK_NUM_CPUS,
             "scheduling_strategy": "SPREAD",
-            "runtime_env": _SHUFFLE_REDUCE_RUNTIME_ENV,
         }
         if memory_estimate > 0:
             remote_args["memory"] = memory_estimate
@@ -576,9 +596,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         user_runtime_env = user_args.pop("runtime_env", None)
         remote_args.update(user_args)
         if user_runtime_env is not None:
-            remote_args["runtime_env"] = merge_runtime_envs(
-                _SHUFFLE_REDUCE_RUNTIME_ENV, user_runtime_env
-            )
+            remote_args["runtime_env"] = user_runtime_env
         remote_args["name"] = self.name
         remote_args["num_returns"] = "streaming"
         remote_args = merge_label_selector(

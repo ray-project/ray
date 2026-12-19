@@ -51,7 +51,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1073741824"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
     cluster_compute: read_benchmark_compute.yaml
 
@@ -116,7 +116,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 3600
@@ -205,8 +205,8 @@
     byod:
       post_build_script: byod_install_pyiceberg.sh
       runtime_env:
-        # Footer read tuning: hold the pre-existing 64 MiB behaviour.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     cluster_compute: iceberg_benchmark_compute.yaml
 
   run:
@@ -242,9 +242,8 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
-        # Footer read tuning. The 84-group key is read-bound and wants large bins.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "536870912"
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -263,6 +262,7 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -276,10 +276,8 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
-        # Footer read tuning. The 7M-group key is shuffle-bound and measured
-        # best at 64 MiB.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -298,6 +296,7 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -315,9 +314,8 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning, as in aggregate_groups_low_cardinality.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "536870912"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
@@ -336,6 +334,7 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -353,9 +352,8 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning, as in aggregate_groups_high_cardinality.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
@@ -373,6 +371,7 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -387,7 +386,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -406,9 +404,9 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
-            # Footer read tuning. The disk variant leaves this at the
-            # 128 MiB default.
-            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
+            RAY_max_direct_call_object_size: "8192"
+            # Footer read tuning. The disk variant leaves this at the default.
+            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
 
     - __suffix__: disk
       cluster:
@@ -423,7 +421,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -442,9 +439,9 @@
         byod:
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
-            # Footer read tuning. The disk variant leaves this at the
-            # 128 MiB default.
-            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
+            RAY_max_direct_call_object_size: "8192"
+            # Footer read tuning. The disk variant leaves this at the default.
+            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
 
     - __suffix__: disk
       cluster:
@@ -520,7 +517,6 @@
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
         RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -559,10 +555,9 @@
       runtime_env:
         # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
         RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
-        # Footer read tuning. Row-group ``total_byte_size`` is misleading for
-        # this schema shape, so the budget is hand-set to land ~one file per
-        # bin; the footer pool and IO threads are sized for the column count.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "262144"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "27"
         RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
         RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
@@ -582,10 +577,9 @@
       runtime_env:
         # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
         RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
-        # Footer read tuning. Row-group ``total_byte_size`` is misleading for
-        # this schema shape, so the budget is hand-set to land ~one file per
-        # bin; the footer pool and IO threads are sized for the column count.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "40894464"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "22"
         RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
         RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
@@ -605,10 +599,9 @@
       runtime_env:
         # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
         RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
-        # Footer read tuning. Row-group ``total_byte_size`` is misleading for
-        # this schema shape, so the budget is hand-set to land ~one file per
-        # bin; the footer pool and IO threads are sized for the column count.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "4404020"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "9"
         RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
         RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
@@ -628,10 +621,9 @@
       runtime_env:
         # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
         RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
-        # Footer read tuning. Row-group ``total_byte_size`` is misleading for
-        # this schema shape, so the budget is hand-set to land ~one file per
-        # bin; the footer pool and IO threads are sized for the column count.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "2097152"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "21"
         RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
         RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
@@ -655,7 +647,7 @@
         # Footer read tuning.
         RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "50"
         RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_SIZE: "50"
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 300
@@ -759,7 +751,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
 
   variations:
@@ -898,6 +890,30 @@
           --limit-batches-per-worker=300 --num-runs=3
           --compare-pull-push --min-throughput-ratio=0.9
 
+    # The job runs with Ray Data lineage reconstruction, so push splits unequally.
+    # An equal split slices blocks in tasks lineage reconstruction doesn't track.
+    - __suffix__: peak_object_store_memory.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=50 --step-sleep-s=2.0
+          --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
+          --ray-data-lineage-reconstruction
+
+    - __suffix__: throughput.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 7200
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=300 --num-runs=3
+          --compare-pull-push --min-throughput-ratio=0.9
+          --ray-data-lineage-reconstruction
+
 #################
 # Iteration tests
 #################
@@ -961,8 +977,8 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        # Footer read tuning: hold the pre-existing 64 MiB behaviour.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
 
   run:
     timeout: 2400
@@ -1007,7 +1023,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 1800
@@ -1019,7 +1035,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 1800
@@ -1044,7 +1060,7 @@
     byod:
       runtime_env:
         # Footer read tuning.
-        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1073741824"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
         RAY_DATA_CLUSTER_SCALING_UP_UTIL_THRESHOLD: "0.6"
     anyscale_sdk_2026: true
     cluster_compute: fixed_size_cpu_compute.yaml
@@ -1287,8 +1303,24 @@
       num_nodes: 7
     script: python constraint_pg_scheduling.py
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# Dataset-size-dependent knobs for the two image classification tests below
+# (update together when resizing the dataset):
+# - `--data-directory` in both entries. The
+#   `air_benchmark_gpu_batch_inference_parquet_smoke_test` (release/BUILD.bazel)
+#   reads a separate 2-file copy, 1G-image-data-synthetic-raw-parquet-v2.
+# - The generator's `--num-files` / `--labels-from`
+#   (nightly_tests/dataset/generate_image_classification_parquet.py).
+# - The smoke-test file name (`part-00000.parquet`) in gpu_batch_inference.py
+#   and image_classification_from_parquet/main.py.
+# - `run.timeout` in both entries.
+# - Node count in fixed_size_gpu_compute.yaml (1 GPU per node), and
+#   `ActorPoolStrategy(max_size=10)` in gpu_batch_inference.py, which matches it.
+# - `INFERENCE_BATCH_SIZE` (900) in both scripts: total rows / batch size caps
+#   how many GPUs get work.
+# - Performance baselines reset whenever the dataset size changes.
+
+# 488,207 synthetic 256x256x3 images (~90 GiB of parquet, ~300 GB as float32
+# after preprocessing) on up to 10 GPUs: 10 g4dn.2xlarge.
 - name: "image_classification_fixed_size"
   python: "3.11"
   group: data-batch-inference
@@ -1297,27 +1329,15 @@
     anyscale_sdk_2026: true
     byod:
       type: torch-cu128
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
-      runtime_env:
-        # The dataset uses the legacy pickled tensor type. byod.Dockerfile sets
-        # this for the old base images, but ray-torch images don't go through it.
-        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
-        # The pinned pyarrow 19.0 is below Ray Data's supported minimum; skip
-        # the import-time floor check for this intentionally-old environment.
-        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python gpu_batch_inference.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# Same dataset and cluster as `image_classification_fixed_size`.
 # NOTE: This is almost identical to the `image_classification` test except it removes
 # non-default configurations and writes to cloud storage. After some period of time,
 # we should remove the legacy `image_classification` test and only keep this one.
@@ -1329,24 +1349,13 @@
     anyscale_sdk_2026: true
     byod:
       type: torch-cu128
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
-      runtime_env:
-        # The dataset uses the legacy pickled tensor type. byod.Dockerfile sets
-        # this for the old base images, but ray-torch images don't go through it.
-        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
-        # The pinned pyarrow 19.0 is below Ray Data's supported minimum; skip
-        # the import-time floor check for this intentionally-old environment.
-        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python image_classification_from_parquet/main.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
 - name: image_embedding_from_uris_{{case}}
   python: "3.11"
@@ -1460,7 +1469,7 @@
     script: python image_embedding_from_jsonl/main.py {{args}}
 
 - name: text_embedding_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
@@ -1582,7 +1591,6 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.

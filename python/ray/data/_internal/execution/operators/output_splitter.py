@@ -25,6 +25,7 @@ from ray.data._internal.execution.interfaces import (
     PhysicalOperator,
     RefBundle,
 )
+from ray.data._internal.execution.lineage_tracker import LineageTaskId
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
@@ -112,6 +113,10 @@ class OutputSplitter(InternalQueueOperatorMixin, PhysicalOperator):
 
         self._locality_hits = 0
         self._locality_misses = 0
+
+        # Executor thread only. The split each reconstructed block goes to,
+        # keyed by the lineage task whose input was lost.
+        self._reconstructed_block_splits: Dict[LineageTaskId, int] = {}
 
         logger.debug(
             f"OutputSplitter created: {n=}, {equal=}, {locality_hints=}, "
@@ -241,13 +246,53 @@ class OutputSplitter(InternalQueueOperatorMixin, PhysicalOperator):
         stats["output_splitter_overhead_time"] = self._output_splitter_overhead_time
         return stats
 
+    def route_reconstructed_block_to_split(
+        self, lineage_task_id: LineageTaskId, output_split_idx: int
+    ) -> None:
+        """Send the block reconstructed for an external consumer task to the
+        split that received the original block before it was lost. Executor
+        thread only.
+
+        Args:
+            lineage_task_id: The external task whose input was lost. The
+                reconstructed block carries it on its ``reconstruction_stamp``.
+            output_split_idx: The split that received the original block.
+        """
+        self._reconstructed_block_splits[lineage_task_id] = output_split_idx
+
     def _add_input_inner(self, bundle, input_index) -> None:
         if bundle.num_rows() is None:
             raise ValueError("OutputSplitter requires bundles with known row count")
+        if self._route_to_lost_input_split(bundle):
+            return
         self._buffer.add(bundle)
         self._metrics.on_input_queued(bundle, input_index=0)
         # Try dispatch buffered bundles
         self._try_dispatch_bundles()
+
+    def _route_to_lost_input_split(self, bundle: RefBundle) -> bool:
+        """Send a reconstructed block straight to the split that received
+        the original block before it was lost. Returns whether or not it was
+        routed.
+
+        The lost rows were already counted for that split, so the bundle skips
+        the buffer and the row counts. Counting them again, or sending them to
+        another split, would break an equal split's row counts.
+        """
+        stamp = bundle.reconstruction_stamp
+        if stamp is None:
+            return False
+        output_split_idx = self._reconstructed_block_splits.pop(
+            stamp.lineage_task_id, None
+        )
+        if output_split_idx is None:
+            # No split was recorded for the lost input. Dispatch it like any
+            # other input.
+            return False
+        bundle = replace(bundle, output_split_idx=output_split_idx)
+        self._output_queue.add(bundle)
+        self._metrics.on_output_queued(bundle)
+        return True
 
     def all_inputs_done(self) -> None:
         super().all_inputs_done()
