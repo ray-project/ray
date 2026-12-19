@@ -250,6 +250,18 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
         self,
         predicate_expr: Expr,
     ) -> LogicalOperator:
+        """Apply predicate pushdown and return the replacement subtree.
+
+        Args:
+            predicate_expr: Predicate offered for pushdown.
+
+        Returns:
+            1. ``self``: no pushdown; the caller keeps the original Filter.
+            2. Replacement subtree without a top-level Filter: offered predicate accepted.
+            3. Expression Filter wrapper: the unpushed predicate (possibly the full
+               offered predicate); the caller copies it with the original filter's
+               execution options.
+        """
         return self
 
 
