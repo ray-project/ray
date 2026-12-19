@@ -733,13 +733,9 @@ class ActorOnlyMetrics:
                 ObjStoreUnit.BLOCKS: [],
             }
             for actor_id in op.actor_pool.get_logical_ids():
-                live = resource_bank.live_object_store(actor_id=actor_id)
-                withheld_by_unit[ObjStoreUnit.BYTES].append(
-                    live.num_withheld_output_bytes
-                )
-                withheld_by_unit[ObjStoreUnit.BLOCKS].append(
-                    live.num_withheld_output_blocks
-                )
+                counts = resource_bank.get_actor_output_counts(actor_id=actor_id)
+                withheld_by_unit[ObjStoreUnit.BYTES].append(counts.withheld_bytes)
+                withheld_by_unit[ObjStoreUnit.BLOCKS].append(counts.withheld_blocks)
             for unit, values in withheld_by_unit.items():
                 if not values:
                     # No live actors: flush_stale resets any prior series.
