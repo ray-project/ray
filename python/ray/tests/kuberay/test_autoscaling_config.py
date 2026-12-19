@@ -25,6 +25,7 @@ from ray.autoscaler._private.kuberay.autoscaling_config import (
     _get_pod_scheduling_metadata,
     _get_ray_resources_from_group_spec,
     _get_required_node_labels,
+    _is_gpu_resource_key,
     _round_up_k8s_quantity,
 )
 from ray.util.debug import reset_log_once
@@ -494,6 +495,21 @@ def _get_autoscaling_config_with_v5litepod() -> dict[str, Any]:
     return config
 
 
+def _get_worker_group_with_dra_device_class(device_class: str, count: str) -> dict:
+    """CPU worker group whose container requests a DRA implicit extended resource.
+
+    DRA exposes a DeviceClass as an extended resource named
+    "deviceclass.resource.kubernetes.io/<device-class>" rather than as a
+    vendor-specific "<vendor>/gpu" key.
+    """
+    group = copy.deepcopy(get_basic_ray_cr()["spec"]["workerGroupSpecs"][0])
+    group["groupName"] = "dra-group"
+    group["template"]["spec"]["containers"][0]["resources"]["limits"][
+        f"deviceclass.resource.kubernetes.io/{device_class}"
+    ] = count
+    return group
+
+
 @pytest.mark.parametrize(
     "input,output",
     [
@@ -935,6 +951,29 @@ RAY_RESOURCES_TEST_DATA = (
             },
             id="tpu-group-v5litepod",
         ),
+        pytest.param(
+            _get_worker_group_with_dra_device_class("gpu.nvidia.com", "2"),
+            False,
+            {
+                "CPU": 1,
+                "memory": 536870912,
+                "Custom2": 5,
+                "Custom3": 1,
+                "GPU": 2,
+            },
+            id="dra-gpu-group",
+        ),
+        pytest.param(
+            _get_worker_group_with_dra_device_class("tpu.google.com", "4"),
+            False,
+            {
+                "CPU": 1,
+                "memory": 536870912,
+                "Custom2": 5,
+                "Custom3": 1,
+            },
+            id="dra-tpu-group-not-counted-as-gpu",
+        ),
     ]
 )
 
@@ -947,6 +986,27 @@ def test_get_ray_resources_from_group_spec(
     expected_resources: Dict[str, Any],
 ):
     assert _get_ray_resources_from_group_spec(group_spec, is_head) == expected_resources
+
+
+@pytest.mark.parametrize(
+    "key,expected",
+    [
+        ("nvidia.com/gpu", True),
+        ("amd.com/gpu", True),
+        ("intel.com/gpu", True),
+        ("deviceclass.resource.kubernetes.io/gpu.nvidia.com", True),
+        ("deviceclass.resource.kubernetes.io/gpu.example.com", True),
+        ("deviceclass.resource.kubernetes.io/tpu.google.com", False),
+        # A bare "gpu" device class still matches via the "gpu" suffix rule.
+        ("deviceclass.resource.kubernetes.io/gpu", True),
+        ("deviceclass.resource.kubernetes.io/mygpu.example.com", False),
+        ("google.com/tpu", False),
+        ("cpu", False),
+        ("memory", False),
+    ],
+)
+def test_is_gpu_resource_key(key: str, expected: bool):
+    assert _is_gpu_resource_key(key) is expected
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
