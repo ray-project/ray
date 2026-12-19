@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pytest
@@ -54,12 +54,16 @@ def ray_with_usage():
         )
 
 
+def _scrape() -> Dict[str, List[Any]]:
+    node = ray.nodes()[0]
+    address = build_address(node["NodeManagerAddress"], node["MetricsExportPort"])
+    return fetch_prometheus_metrics([address])
+
+
 def _samples(*suffixes: str) -> Dict[str, Dict[str, Dict[str, float]]]:
     """Return the value of each task resource usage metric by suffix and task name,
     all from one scrape."""
-    node = ray.nodes()[0]
-    address = build_address(node["NodeManagerAddress"], node["MetricsExportPort"])
-    samples = fetch_prometheus_metrics([address])
+    samples = _scrape()
     result = {}
     for suffix in suffixes:
         result[suffix] = {}
@@ -196,6 +200,15 @@ def test_growth_excludes_memory_left_by_earlier_task(ray_with_usage):
     usage = _usage("small")
     assert usage["task_memory_peak_bytes"] > 500 * MB
     assert usage["task_memory_growth_bytes"] < 50 * MB
+
+    # Prometheus estimates a percentile as if the values in a bucket were spread evenly
+    # across it, so small growth needs small buckets for its percentiles to be small.
+    buckets = {
+        float(sample.labels["le"]): sample.value
+        for sample in _scrape()["ray_task_memory_growth_bytes_bucket"]
+        if sample.labels["Name"] == "small"
+    }
+    assert buckets[32 * MB] == buckets[float("inf")] == 1
 
 
 def test_child_processes(ray_with_usage):
