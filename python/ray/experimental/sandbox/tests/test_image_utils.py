@@ -1,8 +1,10 @@
+import concurrent.futures
 import contextlib
 import hashlib
 import http.server
 import io
 import json
+import logging
 import mmap
 import os
 import re
@@ -704,6 +706,531 @@ def test_pull_nonexistent_image(tmp_path, fake_docker_hub):
             images_dir=str(images_dir),
             timeout_seconds=5.0,
         )
+
+
+def _dispatch(image):
+    """Send a build of ``image`` through the here-or-child dispatch."""
+    image_utils._build_rootfs_image_here_or_in_a_child(
+        image, "rootfs", "image-dir", 5.0, "blobs"
+    )
+
+
+def test_a_build_that_overlaps_another_runs_in_a_child(monkeypatch):
+    """A build that starts while another runs in this process goes to a child
+    interpreter, so the two don't share one interpreter lock; one that runs
+    alone stays in this process."""
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def here(*args):
+        calls.append(("here", args[0]))
+        started.set()
+        release.wait(10)
+
+    monkeypatch.setattr(image_utils, "_build_rootfs_image", here)
+    monkeypatch.setattr(
+        image_utils,
+        "_build_rootfs_image_in_a_child",
+        lambda *args: calls.append(("child", args[0])),
+    )
+    first = threading.Thread(target=_dispatch, args=("a",))
+    first.start()
+    assert started.wait(10)
+    _dispatch("b")
+    release.set()
+    first.join()
+    _dispatch("c")
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_a_child_interpreter_builds_the_same_image(
+    tmp_path, monkeypatch, fake_mkfs_erofs, umask
+):
+    """A child interpreter builds the image that this process would, byte for
+    byte and whatever the umask: a checkpoint restores only onto an identical
+    image, and which of the two builds an image depends on what else is being
+    pulled. A real mkfs.erofs builds the images where there is one; elsewhere
+    they are the tars that the stand-in mkfs.erofs is given."""
+    path = os.pathsep.join(
+        entry
+        for entry in os.environ["PATH"].split(os.pathsep)
+        if entry != str(fake_mkfs_erofs)
+    )
+    real_mkfs = shutil.which("mkfs.erofs", path=path)
+    if real_mkfs and "--tar" in image_utils._mkfs_erofs_help(real_mkfs):
+        monkeypatch.setenv("PATH", path)
+        image_utils.mkfs_erofs_path.cache_clear()
+    local_tar = tmp_path / "sample.tar"
+    with tarfile.open(str(local_tar), "w") as tar:
+        _add_member(
+            tar, "app/run.sh", b"#!/bin/sh\n", 1000, 1000, 0o755, mtime=_MEMBER_MTIME
+        )
+        _add_member(tar, "etc/shadow", b"root:*:1::::::\n", mode=0o000)
+        _add_member(tar, "usr/bin/sudo", b"\x7fELF", mode=0o4111)
+    digests = []
+    old_umask = os.umask(umask)
+    try:
+        for build in (
+            image_utils._build_rootfs_image,
+            image_utils._build_rootfs_image_in_a_child,
+        ):
+            image_dir = tmp_path / build.__name__
+            rootfs = image_dir / "rootfs"
+            rootfs.mkdir(parents=True)
+            # A pull gives the image's root this mode, whatever the umask.
+            rootfs.chmod(0o755)
+            build(str(local_tar), str(rootfs), str(image_dir), 5.0, str(tmp_path))
+            image = (image_dir / ROOTFS_IMAGE).read_bytes()
+            digests.append(hashlib.sha256(image).hexdigest())
+    finally:
+        os.umask(old_umask)
+    assert digests[0] == digests[1]
+
+
+def test_a_child_interpreter_runs_the_site_hooks(tmp_path, monkeypatch):
+    """A child starts the way a worker process does, so what a site hook sets
+    up there, such as trust in a private registry's CA, applies to the pulls
+    that a child makes too. What a hook prints doesn't hide a build's error."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(
+        "import os\n"
+        "open(os.environ['SITE_HOOK_RAN'], 'w').close()\n"
+        "print('a site hook ran')\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(hooks))
+    monkeypatch.setenv("SITE_HOOK_RAN", str(tmp_path / "ran"))
+    with pytest.raises(SandboxCreationError, match="not found"):
+        image_utils._build_rootfs_image_in_a_child(
+            str(tmp_path / "nonexistent_image.tar"),
+            str(tmp_path / "rootfs"),
+            str(tmp_path),
+            5.0,
+            str(tmp_path),
+        )
+    assert (tmp_path / "ran").exists()
+
+
+def test_a_build_runs_here_once_this_process_is_free(monkeypatch):
+    """A build that starts after this process's own build ended runs here,
+    even while a child still builds."""
+    child_started, child_release = threading.Event(), threading.Event()
+    here_started, here_release = threading.Event(), threading.Event()
+    calls = []
+
+    def here(*args):
+        calls.append(("here", args[0]))
+        here_started.set()
+        here_release.wait(10)
+
+    def child(*args):
+        calls.append(("child", args[0]))
+        child_started.set()
+        child_release.wait(10)
+
+    monkeypatch.setattr(image_utils, "_build_rootfs_image", here)
+    monkeypatch.setattr(image_utils, "_build_rootfs_image_in_a_child", child)
+    first = threading.Thread(target=_dispatch, args=("a",))
+    first.start()
+    assert here_started.wait(10)
+    second = threading.Thread(target=_dispatch, args=("b",))
+    second.start()
+    assert child_started.wait(10)
+    here_release.set()
+    first.join()
+    here_started.clear()
+    _dispatch("c")
+    child_release.set()
+    second.join()
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
+
+
+def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
+    monkeypatch, sandbox_log
+):
+    """With one child slot, a build that waits for a slot while builds run
+    here and in a child says so, and takes this process's place when its
+    build ends, not the child's."""
+    monkeypatch.setattr(image_utils, "_max_builds", lambda: 2)
+    here_started, here_release = threading.Event(), threading.Event()
+    child_started, child_release = threading.Event(), threading.Event()
+    calls = []
+
+    def here(*args):
+        calls.append(("here", args[0]))
+        here_started.set()
+        here_release.wait(10)
+
+    def child(*args):
+        calls.append(("child", args[0]))
+        child_started.set()
+        child_release.wait(10)
+
+    monkeypatch.setattr(image_utils, "_build_rootfs_image", here)
+    monkeypatch.setattr(image_utils, "_build_rootfs_image_in_a_child", child)
+    builds = [threading.Thread(target=_dispatch, args=(name,)) for name in "abc"]
+    builds[0].start()
+    assert here_started.wait(10)
+    builds[1].start()
+    assert child_started.wait(10)
+    here_started.clear()
+    with sandbox_log.at_level(logging.INFO, logger=image_utils.__name__):
+        builds[2].start()
+        # "a" ends only once the third waits for a slot: one that had yet
+        # to start would build here whenever it looked at this process.
+        deadline = time.monotonic() + 10
+        while not sandbox_log.records:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    assert sandbox_log.records[0].getMessage() == (
+        "Pulling image 'c' waits for a build slot: this process already runs "
+        "2 image builds."
+    )
+    # The third then takes this process's place when "a" ends, while "b"
+    # still builds in its child.
+    here_release.set()
+    builds[0].join()
+    assert here_started.wait(10)
+    child_release.set()
+    for build in builds[1:]:
+        build.join()
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
+
+
+def _run_child_build(tmp_path, build_body=None):
+    """Run the child entrypoint on a stand-in image_utils whose
+    ``_build_rootfs_image`` has the body ``build_body``, or on none at all."""
+    if build_body is not None:
+        (tmp_path / "image_utils.py").write_text(
+            "import logging, os, signal, threading, time\n\n\n"
+            "class SandboxCreationError(Exception):\n"
+            "    pass\n\n\n"
+            "def _build_rootfs_image():\n"
+            f"    {build_body}\n"
+        )
+    request = {
+        "packages": {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES},
+        "build": {},
+        "parent": os.getpid(),
+        "log_level": logging.INFO,
+    }
+    return subprocess.run(
+        # -S: a site hook of the environment the tests run in may import Ray,
+        # which sets up logging.
+        [sys.executable, "-S", image_utils._CHILD_ENTRYPOINT, json.dumps(request)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_a_child_reports_an_error_that_has_no_message(tmp_path):
+    """An error whose text is empty, such as MemoryError, comes back as its
+    type's name."""
+    result = _run_child_build(tmp_path, "raise MemoryError()")
+    assert result.returncode == 1
+    assert "Traceback (most recent call last)" in result.stderr
+    assert "MemoryError" in result.stderr
+    assert json.loads(result.stdout) == {"error": "MemoryError"}
+
+
+def test_a_child_prints_no_traceback_for_a_sandbox_creation_error(tmp_path):
+    """A SandboxCreationError's message is the whole error, as for an image
+    that doesn't exist: the worker's stderr gets no traceback for it."""
+    result = _run_child_build(tmp_path, "raise SandboxCreationError('no such image')")
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert json.loads(result.stdout) == {"error": "no such image"}
+
+
+def test_a_child_logs_what_the_parent_would(tmp_path):
+    """A child's log records reach stderr, the parent's, down to the level
+    the parent logs at and in the format of a worker's."""
+    result = _run_child_build(
+        tmp_path,
+        "log = logging.getLogger('ray.experimental.sandbox')\n"
+        "    log.debug('quiet')\n"
+        "    log.info('cached a layer')\n"
+        "    log.warning('no image config')",
+    )
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"INFO image_utils\.py:\d+ -- cached a layer", result.stderr)
+    assert re.search(r"WARNING image_utils\.py:\d+ -- no image config", result.stderr)
+    assert "quiet" not in result.stderr
+
+
+def test_an_interrupt_does_not_stop_a_child_build(tmp_path):
+    """A Ctrl-C in a driver's terminal signals a child build too. The build
+    goes on: stopping a pull is up to the parent."""
+    result = _run_child_build(
+        tmp_path, "os.kill(os.getpid(), signal.SIGINT)\n    time.sleep(0.2)"
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_failed_child_build_exits_without_waiting_for_its_downloads(tmp_path):
+    """When one layer fails while another's download has stalled, the child
+    reports the error and exits at once, as a build in the parent raises at
+    once. The pull holds the image's lock and a build slot until it does."""
+    result = _run_child_build(
+        tmp_path,
+        "threading.Thread(target=time.sleep, args=(120,)).start()\n"
+        "    raise RuntimeError('layer failed')",
+    )
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {"error": "layer failed"}
+
+
+@pytest.mark.parametrize(
+    "output", ["", "not an error", '"not an error"', '{"error": ""}']
+)
+def test_a_child_that_reports_no_error_fails_with_its_exit_status(
+    monkeypatch, tmp_path, output
+):
+    """A child that ends without reporting an error, as one that the kernel
+    kills does, still fails the pull with an explanation."""
+    child = tmp_path / "child.py"
+    child.write_text(f"import sys\nsys.stdout.write({output!r})\nsys.exit(3)\n")
+    monkeypatch.setattr(image_utils, "_CHILD_ENTRYPOINT", str(child))
+    with pytest.raises(SandboxCreationError, match="exit status 3"):
+        image_utils._build_rootfs_image_in_a_child("img", "/r", "/d", 5.0, "/b")
+
+
+def test_overlapping_pulls_build_one_image_here_and_one_in_a_child(
+    tmp_path, monkeypatch
+):
+    """Two pulls at once, end to end: the second image is built by a real
+    child interpreter while this process builds the first, and both land in
+    the cache."""
+    tars = []
+    for name in ("first", "second"):
+        tars.append(tmp_path / f"{name}.tar")
+        with tarfile.open(str(tars[-1]), "w") as tar:
+            info = tarfile.TarInfo("name.txt")
+            info.size = len(name)
+            tar.addfile(info, io.BytesIO(name.encode()))
+    images_dir = str(tmp_path / "images")
+    started, release = threading.Event(), threading.Event()
+    build_here = image_utils._build_rootfs_image
+    in_a_child = image_utils._build_rootfs_image_in_a_child
+    children = []
+
+    def held_build(*args):
+        started.set()
+        assert release.wait(60)
+        build_here(*args)
+
+    def counted_child(*args):
+        children.append(args[0])
+        in_a_child(*args)
+
+    monkeypatch.setattr(image_utils, "_build_rootfs_image", held_build)
+    monkeypatch.setattr(image_utils, "_build_rootfs_image_in_a_child", counted_child)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        first = pool.submit(
+            pull_and_extract_container_image, str(tars[0]), images_dir=images_dir
+        )
+        assert started.wait(30)
+        # This process is busy with the first image, so the second goes to a
+        # child, which builds it while the first is still held.
+        second_dir = pull_and_extract_container_image(
+            str(tars[1]), images_dir=images_dir
+        )
+        assert _image_file(second_dir, "name.txt") == b"second"
+        assert not first.done()
+        release.set()
+        assert _image_file(first.result(60), "name.txt") == b"first"
+    assert children == [str(tars[1])]
+
+
+def test_an_interrupted_build_leaves_no_directory_behind(tmp_path, monkeypatch):
+    """An interrupt, or an actor that exits, during a build isn't an
+    Exception. The build's directory in the cache still goes, because
+    nothing else ever removes it."""
+    local_tar = tmp_path / "sample.tar"
+    _write_sample_tar(local_tar)
+    images_dir = tmp_path / "images"
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        image_utils, "_build_rootfs_image_here_or_in_a_child", interrupted
+    )
+    with pytest.raises(KeyboardInterrupt):
+        pull_and_extract_container_image(str(local_tar), images_dir=str(images_dir))
+    assert [name for name in os.listdir(images_dir) if ".tmp." in name] == []
+
+
+def test_build_slots_follow_the_cpus_a_container_gets(tmp_path, monkeypatch):
+    """os.cpu_count() is the node's count. A process in a container with a
+    CPU limit, such as a Kubernetes Pod, sizes its build slots from the
+    limit, and from its CPU affinity."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(192)), raising=False
+    )
+    root = tmp_path / "cgroup"
+    root.mkdir()
+    proc = tmp_path / "proc-self-cgroup"
+
+    def usable():
+        return image_utils._usable_cpus(str(root), str(proc))
+
+    # With a cgroup namespace of its own, the container's cgroup is the top.
+    proc.write_text("0::/\n")
+    assert usable() == 192
+    (root / "cpu.max").write_text("max 100000\n")
+    assert usable() == 192
+    (root / "cpu.max").write_text("400000 100000\n")
+    assert usable() == 4
+    (root / "cpu.max").write_text("50000 100000\n")
+    assert usable() == 1
+    # Without one, as in a privileged Pod that sees the node's hierarchy, the
+    # quota is at the process's own cgroup or one above it.
+    (root / "cpu.max").write_text("max 100000\n")
+    pod = root / "kubepods" / "pod1"
+    (pod / "ctr").mkdir(parents=True)
+    proc.write_text("0::/kubepods/pod1/ctr\n")
+    assert usable() == 192
+    (pod / "cpu.max").write_text("800000 100000\n")
+    assert usable() == 8
+    (pod / "ctr" / "cpu.max").write_text("200000 100000\n")
+    assert usable() == 2
+    # cgroup v1.
+    proc.write_text("5:cpu,cpuacct:/kubepods/pod1\n1:name=systemd:/\n")
+    v1 = root / "cpu,cpuacct" / "kubepods" / "pod1"
+    v1.mkdir(parents=True)
+    (v1 / "cpu.cfs_period_us").write_text("100000\n")
+    (v1 / "cpu.cfs_quota_us").write_text("-1\n")
+    assert usable() == 192
+    (v1 / "cpu.cfs_quota_us").write_text("600000\n")
+    assert usable() == 6
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    assert usable() == 2
+    # A path that isn't under the hierarchy is ignored.
+    proc.write_text("0::/../../etc\n")
+    assert usable() == 2
+
+
+def test_a_child_reports_an_import_that_fails(tmp_path):
+    """A child that can't load image_utils sends the error back like any
+    other, rather than only a traceback and an exit status."""
+    result = _run_child_build(tmp_path)
+    assert result.returncode == 1
+    assert "image_utils" in json.loads(result.stdout)["error"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Needs a parent-death signal")
+def test_a_child_build_stops_when_its_parent_dies(tmp_path):
+    """A child whose parent dies would go on downloading and writing to the
+    image cache for a pull that nobody waits for. The kernel kills it."""
+    child = (
+        "import runpy, sys, time\n"
+        f"runpy.run_path({image_utils._CHILD_ENTRYPOINT!r})['_die_with_parent']"
+        "(int(sys.argv[1]))\n"
+        "print('armed', flush=True)\n"
+        "time.sleep(120)\n"
+    )
+    parent = (
+        "import os, subprocess, sys\n"
+        # The child holds none of this test's pipes, so one that outlives its
+        # parent fails the test below, not the wait for the parent's output.
+        "child = subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1], "
+        "str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, "
+        "text=True)\n"
+        "assert child.stdout.readline().strip() == 'armed'\n"
+        "print(child.pid, flush=True)\n"
+        "os._exit(0)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", parent, child],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    pid = int(result.stdout)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                # Gone, or a zombie that nobody has reaped yet.
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+        except FileNotFoundError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, signal.SIGKILL)
+        pytest.fail("the child outlived its parent")
+
+
+def test_a_child_build_loads_image_utils_without_ray():
+    """The child entrypoint loads image_utils and the few modules it needs,
+    not Ray, whose import would cost most of a second per build. Loading
+    them reads no cgroup files: only the parent sizes the build slots."""
+    load = (
+        f"runpy.run_path({image_utils._CHILD_ENTRYPOINT!r})['_load_image_utils']"
+        f"({image_utils._child_packages()!r})\n"
+    )
+    script = (
+        "import runpy, sys\n"
+        "opened = []\n"
+        "sys.addaudithook(lambda event, args: "
+        "event == 'open' and opened.append(str(args[0])))\n"
+        + load
+        + "print(hasattr(sys.modules['ray'], '__file__'))\n"
+        "print(' '.join(sorted(m for m in sys.modules if m.startswith('ray'))))\n"
+        "print([path for path in opened if 'cgroup' in path])\n"
+    )
+    result = subprocess.run(
+        # -S: a site hook of the environment the tests run in may import Ray.
+        [sys.executable, "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    ray_ran, modules, cgroup_files = result.stdout.splitlines()
+    assert ray_ran == "False"
+    assert cgroup_files == "[]"
+    assert set(modules.split()) <= {
+        "ray",
+        "ray.util",
+        "ray.util.annotations",
+        "ray.experimental",
+        "ray.experimental.sandbox",
+        "ray.experimental.sandbox.exceptions",
+        "ray.experimental.sandbox._internal",
+        "ray.experimental.sandbox._internal.docker_config",
+        "ray.experimental.sandbox._internal.image_utils",
+        "ray.experimental.sandbox._internal.layer_cache",
+    }, modules
+
+
+def test_a_child_build_keeps_a_package_that_a_site_hook_imported():
+    """A site hook may import Ray itself. The child entrypoint leaves that
+    package in place, for the hook's own use and Ray's exit handlers, and
+    stands in only for the packages that aren't loaded."""
+    load = (
+        f"runpy.run_path({image_utils._CHILD_ENTRYPOINT!r})['_load_image_utils']"
+        f"({image_utils._child_packages()!r})\n"
+    )
+    script = (
+        "import runpy, sys, types\n"
+        "ray = sys.modules['ray'] = types.ModuleType('ray')\n"
+        + load
+        + "print(sys.modules['ray'] is ray)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert result.stdout.strip() == "True"
 
 
 def test_pull_nonexistent_local_tar(tmp_path):
