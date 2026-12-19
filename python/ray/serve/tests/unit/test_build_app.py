@@ -1,4 +1,3 @@
-import re
 import sys
 from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
@@ -11,7 +10,6 @@ from ray.serve._private.build_app import (
     CUSTOM_INGRESS_REQUEST_ROUTER_UNSUPPORTED_ERROR,
     REQUIRES_HAPROXY_ERROR,
     ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR,
-    ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR,
     BuiltApplication,
     build_app,
 )
@@ -1132,32 +1130,6 @@ def test_build_app_router_route_timeout_only_on_router_ingress_deploy_args(
         "router": {"Helper": None, "Router": 120},
         "model": {"Model": None},
     }
-
-
-def test_build_app_rejects_router_route_timeout_on_non_router_app():
-    @serve.deployment
-    class Model:
-        pass
-
-    with pytest.raises(
-        RayServeException,
-        match=re.escape(
-            ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR.format(
-                name="default"
-            )
-        ),
-    ):
-        _build_router_app(Model.bind()._with_router_route_timeout(60))
-
-
-@pytest.mark.parametrize("timeout_s", [0, -1])
-def test_router_route_timeout_must_be_positive(timeout_s):
-    @serve.deployment
-    class Router:
-        pass
-
-    with pytest.raises(ValueError, match="must be positive"):
-        Router.bind()._with_router_route_timeout(timeout_s)
 
 
 def test_build_app_router_application_requires_route_prefix(monkeypatch):

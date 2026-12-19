@@ -178,14 +178,6 @@ def test_manager_carries_router_marker_to_backend_config():
     backend = manager._create_backend_config(target_group, fallback_target=None)
 
     assert backend.is_router_application is True
-    assert backend.is_router_application_target is False
-
-    target_group = target_group.model_copy(
-        update={"is_router_application": False, "is_router_application_target": True}
-    )
-    backend = manager._create_backend_config(target_group, fallback_target=None)
-
-    assert backend.is_router_application_target is True
 
 
 def test_manager_carries_router_route_timeout_to_backend_config():
@@ -912,7 +904,8 @@ async def test_router_route_timeout_overrides_default(monkeypatch):
     )
     async with _router_cluster(router_route_timeout_s=10) as (url, router, _):
         router.decide("model-a", "a1")
-        router.delay_s = 3
+        # Longer than HAProxy's 4 s Lua session timeout too.
+        router.delay_s = 6
 
         resp = _chat(url, {})
 

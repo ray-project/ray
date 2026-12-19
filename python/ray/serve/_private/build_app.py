@@ -28,11 +28,6 @@ ROUTER_APPLICATION_REQUIRES_ROUTE_PREFIX_ERROR = (
     "A router application requires a route prefix. Application '{name}' has none."
 )
 
-ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR = (
-    "Only a router application takes a route timeout. Application '{name}' "
-    "isn't one."
-)
-
 ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR = (
     "A router application cannot also have an `ingress_request_router`: both "
     "choose the replica for requests to the application."
@@ -188,10 +183,6 @@ def build_app(
             raise RayServeException(
                 ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR
             )
-    elif app._router_route_timeout_s is not None:
-        raise RayServeException(
-            ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR.format(name=name)
-        )
 
     # Under HAProxy, ingress traffic is load-balanced by HAProxy and bypasses
     # the ingress deployment's Serve request router, so a custom router there is

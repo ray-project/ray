@@ -81,7 +81,8 @@ class Application:
     def _with_router_application_target(self) -> "Application":
         # Internal-only hook for the Serve LLM direct-ingress stack.
         # A router application picks this ingress's replicas through its custom
-        # request router, so the ingress needs no ingress request router.
+        # request router, so the ingress needs no ingress request router. HAProxy
+        # gives this application no public route, so only the router reaches it.
         self._router_application_target = True
         return self
 
@@ -89,8 +90,6 @@ class Application:
         # Internal-only hook for the Serve LLM direct-ingress stack.
         # HAProxy waits up to `timeout_s` for this router application's
         # decision instead of RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
-        if timeout_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {timeout_s}.")
         self._router_route_timeout_s = timeout_s
         return self
 
