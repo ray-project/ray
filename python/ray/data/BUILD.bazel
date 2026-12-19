@@ -2423,6 +2423,35 @@ py_test(
 )
 
 py_test(
+    name = "test_video_decode",
+    size = "medium",
+    srcs = ["tests/test_video_decode.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_video_decode_gpu",
+    size = "medium",
+    srcs = ["tests/test_video_decode_gpu.py"],
+    tags = [
+        "exclusive",
+        "gpu",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_webdataset",
     size = "large",
     srcs = ["tests/datasource/test_webdataset.py"],
