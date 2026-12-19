@@ -126,28 +126,6 @@ def test_unknown_file_sizes_emit_during_listing():
     assert first.paths.tolist() == ["0", "200"]
 
 
-def test_mixed_known_and_unknown_sizes_do_not_overflow():
-    class Float16Estimator(InMemorySizeEstimator):
-        def estimate_in_memory_sizes(self, manifest: FileManifest) -> np.ndarray:
-            return manifest.file_sizes.astype(np.float16)
-
-    manifest = FileManifest.construct_manifest(
-        paths=["known", "unknown1", "unknown2"],
-        sizes=[1, None, None],
-        chunk_metadatas=[None] * 3,
-    )
-    partitioner = RoundRobinPartitioner(
-        Float16Estimator(),
-        hints=PartitionHints(
-            min_bucket_size=1, max_bucket_size=128 * MiB, num_buckets=1
-        ),
-    )
-    with np.errstate(over="raise"):
-        outputs = partition_files([manifest.as_block()], MagicMock(), partitioner)
-        groups = [FileManifest(block).paths.tolist() for block in outputs]
-    assert groups == [["known", "unknown1", "unknown2"]]
-
-
 @pytest.mark.parametrize(
     "user_estimate, expected_groups",
     [

@@ -1,6 +1,5 @@
 import functools
 import logging
-from numbers import Integral
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
@@ -19,11 +18,6 @@ logger = logging.getLogger(__name__)
 # Assumed decoded size when an estimate is missing. Two such files fill a
 # bucket at the default 128 MiB target block size.
 _DEFAULT_UNKNOWN_FILE_SIZE_BYTES: NumBytes = 64 * MiB
-
-
-def _native_weight(estimate: float) -> float:
-    # A fixed-width scalar can narrow the running total for the entire bucket.
-    return int(estimate) if isinstance(estimate, Integral) else float(estimate)
 
 
 class RoundRobinPartitioner(FilePartitioner):
@@ -68,7 +62,7 @@ class RoundRobinPartitioner(FilePartitioner):
                 "The size estimate for files without a size must be positive, "
                 f"got {fallback!r}"
             )
-        self._unknown_file_size_estimate_bytes = _native_weight(fallback)
+        self._unknown_file_size_estimate_bytes = fallback
         self._hints = hints
 
     @functools.cached_property
@@ -92,10 +86,6 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimates = (
             self._in_memory_size_estimator.estimate_in_memory_sizes(input_manifest)
         )
-        # Numeric arrays share one scalar type. Object arrays can mix ints and floats.
-        to_weight = {"f": float, "i": int, "u": int}.get(
-            in_memory_size_estimates.dtype.kind, _native_weight
-        )
         for (
             file_path,
             file_size,
@@ -105,7 +95,9 @@ class RoundRobinPartitioner(FilePartitioner):
             input_manifest.paths,
             input_manifest.file_sizes,
             input_manifest.file_chunk_metadatas,
-            in_memory_size_estimates,
+            # Native ints and floats, so a fixed-width dtype can't narrow the
+            # bucket total. ``None`` and NaN pass through unchanged.
+            in_memory_size_estimates.tolist(),
         ):
             # A missing estimate is None or NaN (x != x). Use the fallback
             # weight so these files fill buckets while keeping their listed sizes.
@@ -114,7 +106,7 @@ class RoundRobinPartitioner(FilePartitioner):
                 self._unknown_file_size_estimate_bytes
                 if in_memory_size_estimate is None
                 or in_memory_size_estimate != in_memory_size_estimate
-                else to_weight(in_memory_size_estimate),
+                else in_memory_size_estimate,
             )
 
     def has_partition(self) -> bool:
