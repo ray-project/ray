@@ -517,11 +517,16 @@ class KVTokenTracker:
 
     @property
     def _replica_sync_key(self) -> str:
-        """routing_stats key of this tracker's mesh endpoint. The key includes
-        the tracked deployment's name, so a P/D router's prefill and decode
-        trackers advertise separate endpoints and each peers only with its own
-        stage."""
-        return f"{KV_REPLICA_SYNC_METADATA_KEY}:{self._serve_deployment_id.name}"
+        """routing_stats key of this tracker's mesh endpoint. The key names the
+        tracked deployment and its app, so each tracker in a router replica
+        advertises its own endpoint and peers only with trackers of the same
+        deployment. For example, a P/D router's prefill and decode trackers, or
+        a router's trackers of same-named deployments in two apps."""
+        deployment_id = self._serve_deployment_id
+        return (
+            f"{KV_REPLICA_SYNC_METADATA_KEY}:"
+            f"{deployment_id.app_name}:{deployment_id.name}"
+        )
 
     def replica_sync_routing_stats(self) -> Dict[str, Any]:
         """Routing stats advertising this tracker's replica mesh endpoint."""

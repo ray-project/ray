@@ -559,7 +559,7 @@ def _router_targets(endpoints_by_id):
                 actor_name=f"actor-{uid}",
                 max_ongoing_requests=1000,
                 routing_stats=(
-                    {"kv_replica_sync_metadata:LLMServer": {"endpoint": endpoint}}
+                    {"kv_replica_sync_metadata:app:LLMServer": {"endpoint": endpoint}}
                     if endpoint
                     else {}
                 ),
@@ -624,6 +624,23 @@ async def test_longpoll_drives_mesh_peers_and_lifecycle_sources():
             ("register", "tcp://e:3"),
         ],
     )
+
+
+def test_same_named_deployments_get_separate_mesh_keys():
+    """A router replica can track deployments with the same name from two apps.
+    Each tracker advertises its mesh endpoint under its own routing stats key, so
+    neither replaces the other's when the router merges them."""
+    stats = {}
+    for port, app_name in ((5001, "app-a"), (5002, "app-b")):
+        tracker = _NoServiceTracker(
+            serve_deployment_id=DeploymentID(name="LLMServer", app_name=app_name)
+        )
+        # Only the advertised endpoint matters here, not a running service.
+        tracker._svc = object()
+        tracker._replica_sync_port = port
+        stats.update(tracker.replica_sync_routing_stats())
+    endpoints = {entry["endpoint"].rsplit(":", 1)[1] for entry in stats.values()}
+    assert endpoints == {"5001", "5002"}
 
 
 @pytest.mark.asyncio
