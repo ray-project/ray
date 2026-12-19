@@ -18,6 +18,38 @@ NODE_DEATH_CAUSE_RAYLET_DIED = "NodeTerminated"
 # e.g., cpu_4_ondemand.
 NodeType = str
 
+# Prefix for synthetic pending replica/domain IDs assigned in-memory during a
+# schedule() pass (never serialized to LaunchRequest). Leading NUL prevents
+# collisions with valid user label values.
+PENDING_DOMAIN_PREFIX = "\x00pending_domain_"
+
+# Floating-point tolerance for comparing resource quantities.
+RESOURCE_EPSILON = 1e-9
+
+
+class SchedulingNodeStatus(Enum):
+    """The status of a scheduling node (`SchedulingNode`)"""
+
+    # The node is added by the ResourceDemandScheduler.
+    TO_LAUNCH = "TO_LAUNCH"
+    # The node is pending, i.e. there's already an autoscaler instance being launched
+    # The node is schedulable. It could be running ray or pending to run ray. Either
+    # Way, it should be able to accept new resource requests/resource constraints.
+    SCHEDULABLE = "SCHEDULABLE"
+    # The node is to be terminated by the ResourceDemandScheduler
+    TO_TERMINATE = "TO_TERMINATE"
+
+
+class ResourceRequestSource(Enum):
+    """The source of the resource request."""
+
+    # The resource request is from demand, e.g. ray tasks/actors,
+    # placement groups, etc.
+    PENDING_DEMAND = "PENDING_DEMAND"
+    # The resource request is from the cluster resource constraints, i.e.
+    # from ray.autoscaler.sdk.request_resources().
+    CLUSTER_RESOURCE_CONSTRAINT = "CLUSTER_RESOURCE_CONSTRAINT"
+
 
 @dataclass
 class ResourceUsage:
