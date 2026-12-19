@@ -11,6 +11,7 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
 )
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
+    SupportsLimitPushdown,
     SupportsPartitionPruning,
 )
 from ray.data._internal.logical.interfaces import (
@@ -415,6 +416,13 @@ class ReadFiles(
         return combine_predicates(predicate, partition_predicate)
 
     def apply_predicate(self, predicate_expr: Expr) -> LogicalOperator:
+        if (
+            isinstance(self.scanner, SupportsLimitPushdown)
+            and self.scanner.pushed_limit() is not None
+        ):
+            # Neither row filtering nor partition pruning commutes with a
+            # limit that was already applied to this read.
+            return self
         if self.block_udf is not None:
             if self.block_udf_modified_columns is None:
                 # The transform's effects are unknown; keep every predicate

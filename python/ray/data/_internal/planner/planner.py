@@ -299,6 +299,8 @@ def plan_join_op(
         num_partitions=logical_op.num_outputs,
         partition_size_hint=logical_op.partition_size_hint,
         aggregator_ray_remote_args_override=logical_op.aggregator_ray_remote_args,
+        left_schema=logical_op.input_dependencies[0].infer_schema(),
+        right_schema=logical_op.input_dependencies[1].infer_schema(),
     )
 
 
