@@ -197,12 +197,40 @@ class TorchLearner(Learner):
         return grads
 
     @override(Learner)
+    def postprocess_gradients(self, gradients_dict: ParamDict) -> ParamDict:
+        if gradients_dict and self._grad_scalers is not None:
+            for pid, grad in gradients_dict.items():
+                self._params[pid].grad = grad
+            unscaled_optimizers = set()
+            for module_id in self.module.keys():
+                if module_id not in self._grad_scalers:
+                    continue
+                scaler = self._grad_scalers[module_id]
+                for _, optimizer in self.get_optimizers_for_module(module_id):
+                    if id(optimizer) in unscaled_optimizers:
+                        continue
+                    if any(
+                        p.grad is not None
+                        for group in optimizer.param_groups
+                        for p in group["params"]
+                    ):
+                        scaler.unscale_(optimizer)
+                        unscaled_optimizers.add(id(optimizer))
+            gradients_dict = {
+                pid: self._params[pid].grad
+                for pid in gradients_dict
+                if self._params[pid].grad is not None
+            }
+        return super().postprocess_gradients(gradients_dict)
+
+    @override(Learner)
     def apply_gradients(self, gradients_dict: ParamDict) -> None:
         # Set the gradient of the parameters.
         for pid, grad in gradients_dict.items():
-            # If updates should not be skipped turn `nan` and `inf` gradients to zero.
+            # With a scaler, leave non-finite gradients visible to scaler.step().
             if (
-                not self.config.torch_skip_nan_gradients
+                self._grad_scalers is None
+                and not self.config.torch_skip_nan_gradients
                 and not torch.isfinite(grad).all()
             ):
                 # Warn the user about `nan` gradients.
@@ -250,15 +278,20 @@ class TorchLearner(Learner):
 
                 # Step through the scaler (unscales gradients, if applicable).
                 if self._grad_scalers is not None:
-                    scaler = self._grad_scalers[module_id]
-                    scaler.step(optim)
-                    self.metrics.log_value(
-                        (module_id, "_torch_grad_scaler_current_scale"),
-                        scaler.get_scale(),
-                        window=1,  # snapshot in time, no EMA/mean.
-                    )
-                    # Update the scaler.
-                    scaler.update()
+                    if module_id in self._grad_scalers and any(
+                        param.grad is not None
+                        for group in optim.param_groups
+                        for param in group["params"]
+                    ):
+                        scaler = self._grad_scalers[module_id]
+                        scaler.step(optim)
+                        self.metrics.log_value(
+                            (module_id, "_torch_grad_scaler_current_scale"),
+                            scaler.get_scale(),
+                            window=1,  # snapshot in time, no EMA/mean.
+                        )
+                        # Update the scaler.
+                        scaler.update()
                 # `step` the optimizer (default), but only if all gradients are finite.
                 elif self.config.torch_skip_nan_gradients or all(
                     param.grad is None or torch.isfinite(param.grad).all()
