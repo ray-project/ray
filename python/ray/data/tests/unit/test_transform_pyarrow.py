@@ -1,5 +1,6 @@
 import itertools
 import re
+import sys
 import types
 from typing import Iterable
 
@@ -371,6 +372,71 @@ def test_hash_partition_falls_back_when_polars_fails(monkeypatch):
     t = pa.Table.from_pydict({"k": [str(i) for i in range(30)]})
     parts = hash_partition(t, hash_cols=["k"], num_partitions=5)
     assert pa.concat_tables(parts.values()).sort_by("k") == t.sort_by("k")
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pa.float16(),
+        pa.float32(),
+        pa.float64(),
+        pa.dictionary(pa.int32(), pa.float64()),
+    ],
+)
+def test_hash_partition_signed_zero_without_polars(monkeypatch, dtype):
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    seen_dfs = []
+    orig_hash = pd.util.hash_pandas_object
+
+    def _spy_hash(obj, *args, **kwargs):
+        seen_dfs.append(obj)
+        return orig_hash(obj, *args, **kwargs)
+
+    monkeypatch.setattr(pd.util, "hash_pandas_object", _spy_hash)
+
+    vals_in = [-0.0, 0.0, -0.0, 0.0, -np.inf, np.inf, np.nan, None]
+    if pa.types.is_dictionary(dtype):
+        col = pa.array(vals_in, type=dtype.value_type).dictionary_encode()
+    else:
+        col = pa.array(vals_in, type=dtype)
+
+    table = pa.table({"k": col, "id": list(range(8))})
+    parts = hash_partition(table, hash_cols=["k"], num_partitions=16)
+
+    # All -0.0 and +0.0 rows (ids 0..3) must land in the same partition.
+    zero_parts = [
+        pid for pid, part in parts.items() if any(i < 4 for i in part["id"].to_pylist())
+    ]
+    assert len(zero_parts) == 1
+    assert sorted(i for part in parts.values() for i in part["id"].to_pylist()) == list(
+        range(8)
+    )
+
+    # Verify -0.0 was canonicalized to +0.0 before hash_pandas_object saw it
+    # (so pandas < 3.0 bit-pattern hashing also agrees), while preserving NaN/null/inf.
+    assert len(seen_dfs) == 1
+    vals = seen_dfs[0]["k"].tolist()
+    for i in range(4):
+        assert vals[i] == 0.0 and not np.signbit(vals[i])
+    assert vals[4] == -np.inf and vals[5] == np.inf
+    assert np.isnan(vals[6]) and pd.isna(vals[7])
+
+
+def test_hash_partition_signed_zero_unhashable_composite_without_polars(monkeypatch):
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    table = pa.table(
+        {
+            "k_list": pa.array([[1], [1]]),
+            "k_f16": pa.array([-0.0, 0.0], type=pa.float16()),
+            "id": [0, 1],
+        }
+    )
+    parts = hash_partition(table, hash_cols=["k_list", "k_f16"], num_partitions=16)
+    assert len(parts) == 1
+    only_part = next(iter(parts.values()))
+    assert sorted(only_part["id"].to_pylist()) == [0, 1]
 
 
 def test_shuffle():
