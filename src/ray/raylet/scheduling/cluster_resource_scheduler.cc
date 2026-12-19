@@ -359,11 +359,14 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     return NodeSchedulingResult::NoNodeAvailable();
   }
 
-  // Don't send an actor lease to a remote node that has no available resources for it.
-  // Queueing on a busy node only pays off for short-running tasks, and when the local
-  // resource view is stale the guess is often wrong, which causes extra spillback hops.
-  // Keep the lease in the queue instead; it's retried when the resource view changes.
-  // A hard node affinity lease must still go to its target node.
+  // Don't send an actor lease to a remote node that is feasible but has no available
+  // resources for it. Sending a lease to a busy node only pays off for short-running
+  // tasks, not for long-running actors, whose long waiting time causes extra spillback
+  // hops. Keep the lease in the local queue instead, it's retried when a node becomes
+  // available for it. A hard node affinity lease must still go to its target node,
+  // because ClusterLeaseManager cancels any hard node affinity lease that isn't
+  // scheduled. A draining node still sends the lease, because otherwise it would wait
+  // in the queue until the node dies and GCS reschedules the actor.
   if (lease_spec.IsActorCreationTask() && !lease_spec.HasHardNodeAffinity() &&
       !local_resource_manager_->IsLocalNodeDraining()) {
     return NodeSchedulingResult::NoNodeAvailable();
