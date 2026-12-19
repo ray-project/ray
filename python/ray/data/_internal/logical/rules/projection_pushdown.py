@@ -502,6 +502,7 @@ class ProjectionPushdown(Rule):
         if (
             isinstance(input_op, LogicalOperatorSupportsProjectionPushdown)
             and input_op.supports_projection_pushdown()
+            and input_op._can_pushdown_projection(current_project.exprs)
         ):
             # Collect the set of input columns this ``Project`` reads.
             # ``None`` means "all columns" (a ``StarExpr`` is present, so
@@ -522,6 +523,24 @@ class ProjectionPushdown(Rule):
                 # schema is known, so this is the common path.)
                 required_columns = _collect_referenced_columns(current_project.exprs)
 
+            has_renames = any(isinstance(e, AliasExpr) for e in current_project.exprs)
+            all_col_refs = all(
+                _is_col_expr(e) for e in _filter_out_star(current_project.exprs)
+            )
+            is_pure_prune = not has_renames and all_col_refs
+            # A scheduled Project survives optimization. Rebuilding its Read
+            # on every pass can enumerate all fragments again to infer schema.
+            # Column order matters even when the set of columns is unchanged.
+            keep_scheduled = (
+                is_pure_prune and current_project._has_explicit_scheduling()
+            )
+            if (
+                keep_scheduled
+                and required_columns
+                and list(input_op.get_projection_map() or ()) == required_columns
+            ):
+                return current_project
+
             # Build a pure-prune projection map (identity, no renames).
             projection_map = (
                 None
@@ -530,28 +549,12 @@ class ProjectionPushdown(Rule):
             )
             projected_input_op = input_op.apply_projection(projection_map)
 
-            # If the ``Project`` is a pure-prune (only ``col()`` refs,
-            # no renames, no computed expressions), the projection
-            # pushdown into the read op fully subsumes it — discard it.
-            # Otherwise (renames or computed expressions present), keep
-            # the ``Project`` on top so it runs above the (pruned) read.
-            # Physical operator fusion later merges the kept ``Project``
-            # into the same ``MapOperator`` as the read, so the
-            # runtime cost is the same either way.
-            has_renames = any(isinstance(e, AliasExpr) for e in current_project.exprs)
-            all_col_refs = all(
-                _is_col_expr(e) for e in _filter_out_star(current_project.exprs)
-            )
-            is_pure_prune = not has_renames and all_col_refs
-            if is_pure_prune:
+            # The read only subsumes a plain selection. Renames, computed
+            # expressions and explicit scheduling still need the Project.
+            if is_pure_prune and not keep_scheduled:
                 return projected_input_op
 
-            return Project(
-                exprs=current_project.exprs,
-                input_dependencies=[projected_input_op],
-                compute=current_project.compute,
-                ray_remote_args=current_project.ray_remote_args,
-            )
+            return replace(current_project, input_dependencies=[projected_input_op])
 
         return current_project
 
