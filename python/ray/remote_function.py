@@ -225,10 +225,11 @@ class RemoteFunction:
           (for example, ``ray list tasks``), which is useful for debugging and
           observability. Names don't need to be unique. Defaults to the remote
           function's name.
-        - ``label_selector`` (Dict[str, str]): If specified, the labels required for the node on
-          which this actor can be scheduled on. The label selector consist of key-value pairs,
-          where the keys are label names and the value are expressions consisting of an operator
-          with label values or just a value to indicate equality.
+        - ``label_selector`` (Dict[str, Union[str, List[str]]]): If specified, the labels required
+          for the node on which this actor can be scheduled on. The label selector consist of
+          key-value pairs, where the keys are label names and the value are expressions consisting
+          of an operator with label values or just a value to indicate equality. A value can be a
+          list of expressions that a node must all match.
         - ``fallback_strategy`` (List[Dict[str, Any]]): If specified, expresses soft constraints
           through a list of decorator options to fall back on when scheduling on a node.
         - ``accelerator_type``: If specified, requires that the task or actor run
