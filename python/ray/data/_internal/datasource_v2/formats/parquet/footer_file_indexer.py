@@ -34,9 +34,6 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
     _shuffle_file_infos,
 )
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicates,
-)
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
     FooterReaderActor,
@@ -286,6 +283,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             file_infos,
             filesystem=filesystem,
             pruners=pruners,
+            preserve_order=preserve_order,
             predicate=predicate,
             limit=limit,
             projected_columns=projected_columns,
@@ -326,6 +324,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             file_infos,
             filesystem=filesystem,
             pruners=pruners,
+            preserve_order=preserve_order,
             predicate=predicate,
             limit=limit,
             projected_columns=projected_columns,
@@ -340,6 +339,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         *,
         filesystem: Optional["FileSystem"],
         pruners: Optional[List["FilePruner"]],
+        preserve_order: bool,
         predicate: Optional["Expr"],
         limit: Optional[int],
         projected_columns: Optional[List[str]],
@@ -361,17 +361,16 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         coalesce_bytes = self._coalesce_bytes
         if shuffle_row_groups:
             coalesce_bytes = max(coalesce_bytes, self._small_shuffle_chunk_size)
-        read_predicate = combine_predicates(
-            predicate,
-            partition_pruner.predicate if partition_pruner is not None else None,
-        )
-        # A filtered count (no limit, no columns) needs only how many rows
-        # survive, so fully matched row groups are answered from the footer.
-        stub_fully_matched = (
-            read_predicate is not None
-            and limit is None
+        # Without a limit, a file whose folders supply every projected column is
+        # answered from row counts: an empty projection is a ``count()``, and
+        # ``groupby("year").count()`` projects the folder column ``year``. The
+        # reader yields those rows first, so ``preserve_order`` keeps only counts.
+        footer_answer_columns = (
+            frozenset(projected_columns)
+            if limit is None
             and projected_columns is not None
-            and len(projected_columns) == 0
+            and not (preserve_order and projected_columns)
+            else None
         )
         with reader_actor_pool(
             FooterReaderActor,
@@ -391,7 +390,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             sizing_config=self._sizing_config,
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
-            stub_fully_matched=stub_fully_matched,
+            footer_answer_columns=footer_answer_columns,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:

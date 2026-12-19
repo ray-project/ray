@@ -187,10 +187,11 @@ def test_packer_preserves_unit_multiplicity_of_duplicated_files(
     assert sorted(pairs) == expected
 
 
-def test_bin_to_manifest_merges_runs_by_stub() -> None:
-    # A stubbed run gets its own row and the rest merge into one, so a copy is
-    # opened once no matter how many row groups alternate. A matched run that
-    # costs nothing but has no ``matched_rows`` is read with the rest.
+def test_bin_to_manifest_merges_runs_by_needs_read() -> None:
+    # A run answered from the footer gets its own row and the rest merge into
+    # one, so a copy is opened once no matter how many row groups alternate. A
+    # matched run that costs nothing but has no ``matched_rows`` is read with
+    # the rest.
     packer = OnlineBinPacker(max_bin_bytes=1000)
     packer.add_input(
         _file(

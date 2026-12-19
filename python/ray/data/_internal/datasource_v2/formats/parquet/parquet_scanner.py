@@ -88,8 +88,9 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     def push_min_max(self, columns: List[str]) -> Optional["ParquetScanner"]:
         if self.min_max_columns == tuple(columns):
             return self
-        # Statistics cover every row only when no filter or limit drops rows.
-        if not self.metadata_row_count_is_exact():
+        # A limit keeps an unknown subset of rows, which statistics can't tell.
+        # Under a filter the reader answers only fully matched row groups.
+        if self.limit is not None:
             return None
         schema = self.read_schema()
         not_stored = self.partition_columns | self._synthesized_column_names()
@@ -187,9 +188,5 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
             synthesized_columns=self.synthesized_columns,
             schema=self.schema,
             parquet_format_kwargs=dict(self.parquet_format_kwargs),
-            # A filter or limit pushed after the min/max would leave rows the
-            # statistics still count.
-            min_max_columns=(
-                self.min_max_columns if self.metadata_row_count_is_exact() else ()
-            ),
+            min_max_columns=self.min_max_columns,
         )
