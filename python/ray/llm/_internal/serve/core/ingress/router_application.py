@@ -28,6 +28,13 @@ from ray.llm._internal.serve.constants import (
     get_llm_serve_runtime_env,
 )
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
+from ray.llm._internal.serve.core.ingress.middleware import (
+    CROSS_ORIGIN_ERROR_MESSAGE,
+    CROSS_ORIGIN_ERROR_TYPE,
+    get_allowed_origins,
+    get_cors_options,
+    is_cross_origin_request,
+)
 from ray.llm._internal.serve.core.ingress.router import (
     _BODY_TRUNCATED_HEADER,
     _get_routing_payload_from_body,
@@ -144,16 +151,7 @@ def _has_valid_api_key(
     return any(secrets.compare_digest(token_hash, key_hash) for key_hash in key_hashes)
 
 
-_CORS_OPTIONS = {
-    "allow_origins": ["*"],
-    "allow_credentials": True,
-    "allow_methods": ["*"],
-    "allow_headers": ["*"],
-}
-
 router_app = FastAPI()
-router_app.add_middleware(CORSMiddleware, **_CORS_OPTIONS)
-_cors_middleware = CORSMiddleware(router_app, **_CORS_OPTIONS)
 
 
 @serve._router_application
@@ -175,6 +173,12 @@ class RouterApplication:
         self._api_key_hashes = {
             config.model_id: _api_key_hashes(config) for config in llm_configs
         }
+        # The router accepts every origin that some model application trusts.
+        # Each application still checks its own origins, so such an origin can
+        # list the other models through the router but can't call them.
+        allowed_origins = get_allowed_origins(llm_configs)
+        self._allowed_origins = frozenset(o.encode() for o in allowed_origins)
+        self._cors = CORSMiddleware(router_app, **get_cors_options(allowed_origins))
         # Resolve every handle in parallel without gating router health on them.
         self._handles: Dict[str, "asyncio.Task[DeploymentHandle]"] = {
             model_id: asyncio.create_task(self._resolve_handle(app_name))
@@ -186,6 +190,29 @@ class RouterApplication:
 
     @router_app.post("/internal/route")
     async def route(self, request: Request):
+        # HAProxy replaces Host with the router's own address.
+        if is_cross_origin_request(
+            request.headers.raw, self._allowed_origins, host_header=b"x-forwarded-host"
+        ):
+            return _error(
+                status.HTTP_403_FORBIDDEN,
+                CROSS_ORIGIN_ERROR_MESSAGE,
+                CROSS_ORIGIN_ERROR_TYPE,
+            )
+
+        response = await self._route(request)
+        origin = request.headers.get("origin")
+        if (
+            isinstance(response, JSONResponse)
+            and origin is not None
+            and self._cors.is_allowed_origin(origin)
+        ):
+            response.headers.update(self._cors.simple_headers)
+            if not self._cors.allow_all_origins:
+                self._cors.allow_explicit_origin(response.headers, origin)
+        return response
+
+    async def _route(self, request: Request):
         request_target = request.headers.get(
             SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER, ""
         )
@@ -199,7 +226,7 @@ class RouterApplication:
             and "origin" in request.headers
             and "access-control-request-method" in request.headers
         ):
-            response = _cors_middleware.preflight_response(request.headers)
+            response = self._cors.preflight_response(request.headers)
             response.headers[SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER] = "1"
             return response
 
