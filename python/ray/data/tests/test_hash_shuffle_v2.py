@@ -334,6 +334,43 @@ def test_multi_column_keys(
     assert out.count() == 500
 
 
+@pytest.mark.parametrize("sort", [False, True])
+@pytest.mark.parametrize(
+    "other_block",
+    [
+        pytest.param(
+            pa.table({"k": pa.array([1, 2, 3], pa.int64()), "x": pa.nulls(3)}),
+            id="null_typed_column",
+        ),
+        pytest.param(
+            pa.table({"k": [1.0, 2.0, 3.0], "x": [4.0, 5.0, 6.0]}), id="float_key"
+        ),
+    ],
+)
+def test_repartition_keys_with_mismatched_block_types(
+    ray_start_regular_shared_2_cpus,
+    disable_fallback_to_object_extension,
+    use_disk,
+    sort,
+    other_block,
+):
+    """Blocks may disagree on a column's type (an all-null column, or an int64
+    key that is float64 elsewhere): shards are promoted when concatenated, and
+    equal keys still land in one block."""
+    # One map task per block, so the shards reach the reducer unmerged.
+    DataContext.get_current().shuffle_input_batch_bytes = 0
+    block = pa.table({"k": pa.array([1, 2, 3], pa.int64()), "x": [1.0, 2.0, 3.0]})
+
+    out = (
+        ray.data.from_arrow([block, other_block])
+        .repartition(4, keys=["k"], sort=sort)
+        .materialize()
+    )
+
+    _assert_keys_colocated(_keys_per_block(out, ["k"]))
+    assert out.count() == 6
+
+
 def test_more_partitions_than_keys_emits_empty_blocks(
     ray_start_regular_shared_2_cpus,
     disable_fallback_to_object_extension,

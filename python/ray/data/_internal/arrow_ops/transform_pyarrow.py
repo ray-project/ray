@@ -138,6 +138,37 @@ def _dictionary_decoded_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
     return dtype
 
 
+def _numeric_hash_key(column: "pyarrow.ChunkedArray") -> "pyarrow.ChunkedArray":
+    """Return an int64 column to hash in place of a numeric key ``column``.
+
+    Blocks of one dataset can hold the same key as integers in one block and
+    floats in another (e.g. two CSV files, one inferred as double), and both
+    hash implementations hash by type, so ``1`` and ``1.0`` would land in
+    different partitions. Integers keep their value (uint64 above the int64
+    range wraps, which keeps them distinct), so integer keys partition as
+    before. Floats holding an integer in the int64 range become that integer;
+    other floats (``1.5``, NaN, inf) keep their bit pattern, which at worst
+    shares a partition with some integer.
+    """
+    import pyarrow.compute as pac
+
+    if pyarrow.types.is_integer(column.type):
+        return column.cast(pyarrow.int64(), safe=False)
+
+    values = column.cast(pyarrow.float64())
+    # int64 holds [-2**63, 2**63), so -2.0**63 is integral but 2.0**63 is not.
+    is_integral = pac.and_(
+        pac.equal(values, pac.floor(values)),
+        pac.and_(pac.greater_equal(values, -(2.0**63)), pac.less(values, 2.0**63)),
+    )
+    as_int = pac.cast(pac.if_else(is_integral, values, 0.0), pyarrow.int64())
+    bits = pyarrow.chunked_array(
+        [chunk.view(pyarrow.int64()) for chunk in values.chunks],
+        type=pyarrow.int64(),
+    )
+    return pac.if_else(is_integral, as_int, bits)
+
+
 def _hash_partition_vectorized(
     projected_table: "pyarrow.Table",
     num_partitions: int,
@@ -153,6 +184,25 @@ def _hash_partition_vectorized(
     Returns:
         np.ndarray: Array of hashed values for each row.
     """
+    # Polars hashes dictionary (Categorical) values differently from the same
+    # values plainly encoded, so a dict-encoded block would partition a key
+    # differently from a plain-encoded block of the same dataset. Decode to
+    # the value type (at any nesting depth) before hashing. Likewise hash
+    # numeric keys as int64 (see `_numeric_hash_key`). Both run before picking
+    # the implementation so that the fallback gets them too.
+    decoded_schema = pyarrow.schema(
+        [f.with_type(_dictionary_decoded_type(f.type)) for f in projected_table.schema]
+    )
+    if decoded_schema != projected_table.schema:
+        projected_table = projected_table.cast(decoded_schema)
+    for i, field in enumerate(projected_table.schema):
+        if pyarrow.types.is_integer(field.type) or pyarrow.types.is_floating(
+            field.type
+        ):
+            projected_table = projected_table.set_column(
+                i, field.name, _numeric_hash_key(projected_table.column(i))
+            )
+
     try:
         import polars as pl
         from polars.exceptions import PolarsError
@@ -161,16 +211,6 @@ def _hash_partition_vectorized(
 
     if _has_unhashable_polars_types(projected_table.schema):
         return _hash_partition(projected_table, num_partitions=num_partitions)
-
-    # Polars hashes dictionary (Categorical) values differently from the same
-    # values plainly encoded, so a dict-encoded block would partition a key
-    # differently from a plain-encoded block of the same dataset. Decode to
-    # the value type (at any nesting depth) before hashing.
-    decoded_schema = pyarrow.schema(
-        [f.with_type(_dictionary_decoded_type(f.type)) for f in projected_table.schema]
-    )
-    if decoded_schema != projected_table.schema:
-        projected_table = projected_table.cast(decoded_schema)
 
     try:
         df: "pl.DataFrame" = pl.from_arrow(projected_table, rechunk=False)
