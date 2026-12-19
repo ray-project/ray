@@ -1303,16 +1303,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     # --- Retrying a failed task on its surviving inputs ---
     #
     # When a task of this operator fails, lineage reconstruction asks this
-    # operator, the consumer, which inputs the task's retry can reuse. The
-    # lineage tracker rebuilds only the others, and the producer withholds
-    # the reused ones like re-produced outputs, released with the rebuilt
-    # ones:
+    # operator, the consumer, for the inputs the task's retry may reuse, and
+    # the producer which of them it can. The lineage tracker rebuilds only the
+    # others, and the producer withholds the reused ones like re-produced
+    # outputs, released with the rebuilt ones. The executor makes each call:
     #
-    #   consumer.reusable_inputs_of_failed_task
-    #     |-> LineageTracker.input_slots_if_reuse_allowed
-    #     |                                         (no other plan needs it?)
-    #     '-> producer.reusable_inputs              (alive, and charged or
-    #                                                adopted by an actor?)
+    #   consumer.input_reuse_candidates
+    #     '-> LineageTracker.input_slots_if_reuse_allowed
+    #                                               (no other plan needs it?)
+    #   producer.reusable_inputs                    (produced here, alive, and
+    #                                                charged or adopted by an
+    #                                                actor?)
     #   LineageTracker.register_task_failed(reused_inputs)
     #                                               (skips their parents)
     #   producer.withhold_reused_inputs             (released at once, or
@@ -1320,22 +1321,21 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     #   DataOpTask.mark_aborted(reused_input_refs)
     #     '-> consumer._on_task_done                (leaves them charged)
 
-    def reusable_inputs_of_failed_task(
-        self, task_index: int, error: Exception
+    def input_reuse_candidates(
+        self, task_index: int
     ) -> Dict[ParentBlockOutput, RefBundle]:
-        """The inputs of failed task ``task_index`` that its retry can reuse,
-        in input order. Call before the task is aborted and its failure is
-        registered with the lineage tracker.
+        """The inputs of failed task ``task_index`` that its retry may reuse if
+        they are still alive, in input order. Call before the task is aborted
+        and its failure is registered with the lineage tracker.
 
         Args:
             task_index: The failed task.
-            error: The task's error.
 
         Returns:
-            Each reusable input, as a one-block bundle with the task's slice of
-            it. Empty unless the lineage tracker allows reuse and one upstream
-            actor-only operator produced every input: it withholds the reused
-            ones for the retry (see ``withhold_reused_inputs``).
+            Each input, keyed by its slot, as a one-block bundle with the
+            task's slice of it. Empty unless the lineage tracker allows reuse.
+            Which ones are still alive is for the producer to check (see
+            ``reusable_inputs``).
         """
         lineage_tracker = self._lineage_tracker
         assert lineage_tracker is not None
@@ -1348,23 +1348,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # other plans whichever one is passed.
             min(data_task.reconstruction_plan_ids, default=None),
         )
-        producer = (
-            self.input_dependencies[0] if len(self.input_dependencies) == 1 else None
-        )
         task_input = self._metrics.running_task_inputs(task_index)
         if (
             slots is None
-            or not isinstance(producer, ExperimentalActorPoolMapOperator)
             or task_input is None
             # A block taken twice, or one from the source, has no slot of its
             # own.
             or len(task_input.blocks) != len(slots)
-            or not all(
-                producer.owns_data_task(slot.parent_lineage_task_id) for slot in slots
-            )
         ):
             return {}
-        reusable = set(producer.reusable_inputs(task_input, slots, error))
         slices = cast(Tuple[Optional[BlockSlice], ...], task_input.slices)
         return {
             slot: RefBundle(
@@ -1374,38 +1366,51 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 slices=(block_slice,),
             )
             for slot, entry, block_slice in zip(slots, task_input.blocks, slices)
-            if slot in reusable
         }
 
     def reusable_inputs(
         self,
-        task_input: RefBundle,
-        slots: List[ParentBlockOutput],
+        candidates: Dict[ParentBlockOutput, RefBundle],
         error: Exception,
-    ) -> List[ParentBlockOutput]:
-        """Which inputs of a downstream task that failed with ``error`` its
-        retry can reuse, in input order.
+    ) -> Dict[ParentBlockOutput, RefBundle]:
+        """Which of a downstream task's reuse candidates its retry can reuse,
+        in input order, after the task failed with ``error``.
 
-        An input is reused if it is alive (see ``alive_input_indices``), and an
-        actor of this operator stays charged for it until the retry takes it,
-        so its bytes stay accounted for (see ``_actors_to_charge``).
+        An input is reused if this operator produced it, it is alive (see
+        ``alive_input_indices``), and an actor of this operator stays charged
+        for it until the retry takes it, so its bytes stay accounted for (see
+        ``_actors_to_charge``). Nothing is reused unless this operator produced
+        every candidate.
 
         Changes no state other than applying consumption reports the bank
         already queued.
+
+        Args:
+            candidates: The failed task's ``input_reuse_candidates``.
+            error: The task's error.
+
+        Returns:
+            The reusable candidates.
         """
-        alive = alive_input_indices(task_input, error)
+        if not all(
+            self.owns_data_task(slot.parent_lineage_task_id) for slot in candidates
+        ):
+            return {}
+        slots = list(candidates)
+        entries = [candidates[slot].blocks[0] for slot in slots]
+        alive = alive_input_indices(entries, error)
         if not alive:
-            return []
+            return {}
         # A consumer that took a same-node input reported it consumed, which
         # the bank applies later. Apply it now, so an input it stops charging
         # is seen as the orphan it is, not as charged to its producer.
         self.resource_bank.drain_consumed_blocks()
-        actors = self._actors_to_charge([task_input.blocks[index] for index in alive])
-        return [
-            slots[index]
+        actors = self._actors_to_charge([entries[index] for index in alive])
+        return {
+            slots[index]: candidates[slots[index]]
             for index, actor_id in zip(alive, actors)
             if actor_id is not None
-        ]
+        }
 
     def _actors_to_charge(self, entries: List[BlockEntry]) -> List[Optional[ActorId]]:
         """For each live block, the actor of this operator that stays charged

@@ -189,10 +189,10 @@ def _lost_error(ref_hex: str = ray.ObjectRef.nil().hex()) -> ObjectLostError:
 def test_reusable_inputs_of_failed_task(
     monkeypatch, error, lost, num_input_blocks, expected_reused
 ):
-    _, _, consumer = _ops(_first_run(), num_input_blocks=num_input_blocks)
+    _, producer, consumer = _ops(_first_run(), num_input_blocks=num_input_blocks)
     _locate(monkeypatch, lost=lost)
 
-    reused = consumer.reusable_inputs_of_failed_task(0, error)
+    reused = producer.reusable_inputs(consumer.input_reuse_candidates(0), error)
 
     assert {slot: bundle.blocks for slot, bundle in reused.items()} == {
         SLOTS[index]: (_BLOCKS[index],) for index in expected_reused
@@ -280,18 +280,10 @@ def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
         None if ref in orphan_refs else PRODUCER
     )
     producer.actor_pool.serving_actor_ids_on_node.return_value = [OTHER_PRODUCER]
-    reused_slots = [SLOTS[index] for index in reused]
-    _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(reused_slots))
-    released = producer.withhold_reused_inputs(
-        plan,
-        CHILD,
-        {
-            SLOTS[index]: RefBundle(
-                blocks=(_BLOCKS[index],), schema=None, owns_blocks=True
-            )
-            for index in reused
-        },
-    )
+    candidates = consumer.input_reuse_candidates(0)
+    reused_inputs = {SLOTS[index]: candidates[SLOTS[index]] for index in reused}
+    _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(reused_inputs))
+    released = producer.withhold_reused_inputs(plan, CHILD, reused_inputs)
     return bank, producer, consumer, plan, released
 
 
