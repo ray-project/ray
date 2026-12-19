@@ -1112,6 +1112,15 @@ def read_videos(
     Each row in the resulting dataset represents a video frame. The column names default
     to "frame", "frame_index" and "frame_timestamp".
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. If you encounter a
+        DataSourceV2 limitation, use the V1 reader by setting
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray. This shared setting also affects other readers, such as
+        ``read_parquet()``.
+
     Examples:
         >>> import ray
         >>> path = "s3://anonymous@ray-example-data/basketball.mp4"
@@ -1194,6 +1203,41 @@ def read_videos(
     Returns:
         A :class:`~ray.data.Dataset` containing video frames from the video files.
     """
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.video.video_datasource_v2 import (
+            VideoDatasourceV2,
+        )
+
+        datasource_v2 = VideoDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            include_timestamps=include_timestamps,
+            fps=fps,
+            resize=resize,
+            filesystem=filesystem,
+            open_stream_args=arrow_open_stream_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
     datasource = VideoDatasource(
         paths,
         filesystem=filesystem,

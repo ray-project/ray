@@ -1,0 +1,519 @@
+"""Video decoding with torchcodec, on the CPU or on the GPU's hardware decoder.
+
+This module is Ray Data's only adapter over torchcodec: it opens decoders, picks
+the CUDA backend, turns torchcodec's silent CPU fallback into an error, and
+yields frames in batches with the columns ``ray.data.read_videos`` produces:
+``frame`` (``(N, H, W, 3)`` uint8 RGB), ``frame_index`` (int64) and, optionally,
+``frame_timestamp`` (``(N, 2)`` float64 ``[start, end)`` seconds). Every tensor
+in a batch is on the decoder's device::
+
+    encoded video --open_decoder--> VideoDecoder (CPU, or NVDEC on CUDA)
+        --iter_frames--> sampled (fps) or windowed frames, in batches sized
+                         to DataContext.target_max_block_size
+        --_columns-----> resized on the device, as the columns above
+
+Decoders open in exact seek mode, so frame counts and indices are exact.
+Batches bound memory, so a long video never holds all its full-size frames at
+once. NVDEC can lose an open-GOP keyframe that a seek lands on;
+``_iter_window`` and ``_redecode_lost_frames`` work around it, so CUDA returns
+the frames CPU decoding does.
+"""
+
+import math
+import os
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
+
+from packaging.version import Version
+
+if TYPE_CHECKING:
+    import torch
+    from torchcodec import FrameBatch
+    from torchcodec.decoders import VideoDecoder, VideoStreamMetadata
+
+# On CUDA, torchcodec 0.10 converts BT.601 and untagged video to RGB with the
+# wrong matrix and range (fixed in 0.11), and releases before 0.13 mishandle
+# MPEG-4 Part 2 and 4:4:4 video. 0.14 is the oldest release tested on GPUs; it
+# works with torch 2.11 and later.
+MIN_CUDA_TORCHCODEC_VERSION = (0, 14)
+
+# NVIDIA's codec support matrix, which says what each GPU's NVDEC can decode.
+NVDEC_SUPPORT_MATRIX_URL = (
+    "https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new"
+)
+
+# Timestamps are float seconds, so a frame that starts exactly at a window edge
+# can map to an index a hair above a whole number; this keeps it in the window.
+_FRAME_INDEX_TOLERANCE = 1e-6
+
+# `_resize` filters in float32, 4 bytes for each byte of a frame, so it resizes
+# a quarter of a batch at a time to keep that copy the size of the batch.
+_RESIZE_CHUNKS = 4
+
+
+def validate_fps(fps: Optional[int]) -> None:
+    if fps is not None and (not isinstance(fps, int) or fps <= 0):
+        raise ValueError(
+            f"Expected `fps` to be a positive integer, but got {fps} instead."
+        )
+
+
+def validate_resize(resize: Optional[Tuple[int, int]]) -> None:
+    if resize is None:
+        return
+    if len(resize) != 2 or not all(isinstance(dim, int) for dim in resize):
+        raise ValueError(
+            "Expected `resize` to contain two integers for height and "
+            f"width, but got {resize} instead."
+        )
+    if resize[0] <= 0 or resize[1] <= 0:
+        raise ValueError(
+            "Expected `resize` to contain positive integers, but got "
+            f"{resize} instead."
+        )
+
+
+def frame_stride(source_fps: Optional[float], fps: Optional[int]) -> int:
+    """Keep every ``stride``-th frame to sample ``source_fps`` down to ``fps``."""
+    if fps is None or not source_fps:
+        return 1
+    return max(1, round(source_fps / fps))
+
+
+def open_decoder(
+    source: Union[bytes, str, os.PathLike, BinaryIO],
+    *,
+    device: Union[str, "torch.device"],
+) -> "VideoDecoder":
+    """Open a torchcodec decoder that returns NHWC uint8 frames on ``device``.
+
+    On CUDA, NVDEC decodes and frames never pass through host memory.
+    torchcodec falls back to CPU decoding silently when NVDEC can't decode a
+    video; this raises instead, with the cause and the fix.
+
+    The decoder scans the stream once when it opens ("exact" seek mode), so
+    frame counts, indices and stream bounds are exact.
+
+    Args:
+        source: Encoded video: bytes, a local path, or a seekable binary file.
+        device: ``"cpu"`` or a CUDA device.
+
+    Returns:
+        A torchcodec ``VideoDecoder``.
+    """
+    import torch
+
+    try:
+        torch_device = torch.device(device)
+    except RuntimeError:  # Not a device name torch knows, such as "gpu".
+        torch_device = None
+    if torch_device is None or torch_device.type not in ("cpu", "cuda"):
+        raise ValueError(
+            "Video can be decoded on 'cpu' or 'cuda', but got device "
+            f"{str(device)!r}."
+        )
+    device = torch_device
+    # torchcodec reads any binary file object with `read` and `seek`, though
+    # its annotations name only two classes, and takes paths as `str`.
+    source = cast(Any, os.fspath(source) if isinstance(source, os.PathLike) else source)
+    if isinstance(source, bytes) and not source:
+        raise ValueError("Can't decode an empty video: the source has 0 bytes.")
+    is_mpeg_ts = _is_mpeg_ts(source)
+    try:
+        import torchcodec
+        from torchcodec.decoders import VideoDecoder, set_cuda_backend
+    except ImportError as e:
+        raise ImportError(
+            "Decoding video requires torchcodec. Install it with `pip install "
+            "torchcodec`; to decode on GPUs, install the CUDA build that matches "
+            "your torch version."
+        ) from e
+    if device.type == "cpu":
+        decoder = VideoDecoder(
+            source, device=device, seek_mode="exact", dimension_order="NHWC"
+        )
+        if is_mpeg_ts:
+            _raise_if_seeks_miss(decoder)
+        return decoder
+
+    if Version(torchcodec.__version__).release < MIN_CUDA_TORCHCODEC_VERSION:
+        raise RuntimeError(
+            "Decoding on 'cuda' needs torchcodec 0.14 or later, but this "
+            f"process has {torchcodec.__version__}. Earlier releases have CUDA "
+            "decoding bugs, such as wrong colors and mishandled MPEG-4 Part 2 "
+            "video. Upgrade torchcodec (0.14 works with torch 2.11 or later), "
+            "or decode on 'cpu'."
+        )
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Video decoding on 'cuda' was requested, but this process sees no "
+            "CUDA device. Reserve a GPU for the Ray task or actor that decodes, "
+            "for example with `num_gpus=1` in `map_batches`."
+        )
+    try:
+        # This backend, torchcodec's default, calls NVDEC directly instead of
+        # through FFmpeg, so it doesn't need an FFmpeg built with CUDA, and it
+        # knows whether it can decode the video as soon as the decoder is
+        # created. Naming it keeps a future default from changing that.
+        with set_cuda_backend("nvdec"):
+            decoder = VideoDecoder(
+                source, device=device, seek_mode="exact", dimension_order="NHWC"
+            )
+    except RuntimeError as e:
+        if "Unsupported device" in str(e):
+            raise RuntimeError(
+                "This torchcodec build can't decode on CUDA. Install the CUDA "
+                "build that matches your torch version, for example "
+                "`pip install torchcodec --index-url "
+                "https://download.pytorch.org/whl/cu130`."
+            ) from e
+        raise
+    if decoder.cpu_fallback:
+        raise RuntimeError(
+            f"NVDEC can't decode this video ({decoder.cpu_fallback}). If NVCUVID "
+            "is unavailable, this process can't load NVIDIA's video decoding "
+            "library (libnvcuvid); in a container, set NVIDIA_DRIVER_CAPABILITIES "
+            "to include 'video'. If the video isn't supported, this GPU can't "
+            "decode its codec, profile, bit depth or chroma format (see "
+            f"{NVDEC_SUPPORT_MATRIX_URL}); decode it on CPU instead."
+        )
+    if is_mpeg_ts:
+        _raise_if_seeks_miss(decoder)
+    return decoder
+
+
+def _is_mpeg_ts(source: Union[bytes, str, BinaryIO]) -> bool:
+    """Whether ``source`` starts like an MPEG transport stream: packets of 188
+    bytes, or 192 in M2TS, with the byte "G" at the same place in each."""
+    if isinstance(source, bytes):
+        head = source[:1024]
+    elif isinstance(source, str):
+        if not os.path.isfile(source):
+            return False  # The decoder reports the missing file.
+        with open(source, "rb") as f:
+            head = f.read(1024)
+    else:
+        head = source.read(1024)
+        source.seek(0)
+    return any(
+        head[start::size].startswith(b"GGGG")
+        for size in (188, 192)
+        for start in range(size)
+    )
+
+
+def _raise_if_seeks_miss(decoder: "VideoDecoder") -> None:
+    """Raise if ``decoder`` doesn't return the first frame when asked for it.
+
+    In MPEG-TS video with B-frames, torchcodec's exact seek mode misses the
+    keyframe it seeks to and returns a frame from a later GOP, with no error
+    (torchcodec 0.10 to 1.0). Every seek in such a video misses, so the first
+    frame shows it. Without B-frames, seeks are right.
+    """
+    # TODO: Remove once torchcodec fixes
+    # https://github.com/meta-pytorch/torchcodec/issues/1893.
+    if not len(decoder):
+        return
+    begin, cause = decoder.metadata.begin_stream_seconds or 0.0, None
+    try:
+        missed = decoder.get_frame_at(0).pts_seconds - begin > 1e-3
+    except RuntimeError as e:
+        if "no more frames" not in str(e):
+            raise
+        missed, cause = True, e  # There was no later GOP to return a frame from.
+    if missed:
+        raise RuntimeError(
+            "torchcodec returns the wrong frames for this MPEG-TS video, since "
+            "it has B-frames (https://github.com/meta-pytorch/torchcodec/issues/"
+            "1893). Convert it to MP4, which doesn't need re-encoding: "
+            "`ffmpeg -i video.ts -c copy video.mp4`."
+        ) from cause
+
+
+def _frame_period(decoder: "VideoDecoder") -> Optional[float]:
+    """The average time between frames, in seconds.
+
+    That's the stream's length over its number of frames. But when a file
+    doesn't store its last frame's duration, FFmpeg 5.1 to 7.1 end the stream
+    where that frame starts, so its length covers one frame less. The header's
+    frame rate tells which, though it can be rounded, so it isn't used as is.
+    """
+    metadata = decoder.metadata
+    header_fps = metadata.average_fps_from_header
+    num_frames = metadata.num_frames_from_content
+    length = (metadata.end_stream_seconds_from_content or 0.0) - (
+        metadata.begin_stream_seconds or 0.0
+    )
+    if not num_frames or length <= 0:
+        return 1 / header_fps if header_fps else None
+    if not header_fps or num_frames == 1:
+        return length / num_frames
+    return min(
+        length / num_frames,
+        length / (num_frames - 1),
+        key=lambda period: abs(period * header_fps - 1),
+    )
+
+
+def iter_frames(
+    decoder: "VideoDecoder",
+    *,
+    fps: Optional[int] = None,
+    start_seconds: Optional[float] = None,
+    end_seconds: Optional[float] = None,
+    resize: Optional[Tuple[int, int]] = None,
+    include_timestamps: bool = False,
+    frames_per_batch: Optional[int] = None,
+) -> Iterator[Dict[str, "torch.Tensor"]]:
+    """Decode frames in stream order, in batches of at most ``frames_per_batch``.
+
+    ``fps`` keeps every ``frame_stride``-th frame, counted from the video's
+    first frame. A time window keeps the frames that start in
+    ``[start_seconds, end_seconds)``, so windows that share an edge never share
+    a frame, and windows that tile a video yield the frames the whole video
+    does. ``frame_index`` is the frame's position in the video.
+
+    Without a window, only kept frames are converted to RGB. A window is
+    decoded straight through, every frame converted, since that's what keeps
+    NVDEC exact (see ``_iter_window``). Each batch is resized before the next
+    is decoded, so full-size frames never exceed one batch in memory.
+    ``frames_per_batch`` defaults to what fits ``DataContext``'s target block
+    size at the stream's resolution.
+    """
+    import torch
+    from torchcodec import FrameBatch
+
+    metadata = decoder.metadata
+    if frames_per_batch is None:
+        frames_per_batch = _default_frames_per_batch(metadata)
+    # The header's frame rate is the one read_videos' decord path samples with.
+    stride = frame_stride(metadata.average_fps_from_header or metadata.average_fps, fps)
+
+    begin, period = metadata.begin_stream_seconds or 0.0, _frame_period(decoder)
+    if start_seconds is None and end_seconds is None:
+        indices = range(0, len(decoder), stride)
+        for i in range(0, len(indices), frames_per_batch):
+            chunk = list(indices[i : i + frames_per_batch])
+            batch = decoder.get_frames_at(chunk)
+            if stride > 1 and period:
+                # Sampled frames are reached by seeking.
+                _redecode_lost_frames(
+                    decoder, batch, indices=chunk, begin=begin, period=period
+                )
+            yield _columns(
+                batch,
+                torch.as_tensor(chunk, dtype=torch.int64),
+                resize=resize,
+                include_timestamps=include_timestamps,
+                period=period,
+            )
+        return
+
+    if period is None:
+        # The exact seek mode knows it for any stream that has frames.
+        return
+    start = begin if start_seconds is None else max(start_seconds, begin)
+    # Not the stream's end: when a file doesn't store the last frame's
+    # duration, the stream ends where that frame starts, which would drop it.
+    stop = math.inf if end_seconds is None else end_seconds
+    if start >= stop:
+        return
+    windowed = _iter_window(
+        decoder,
+        start=start,
+        stop=stop,
+        frames_per_batch=frames_per_batch,
+        begin=begin,
+        period=period,
+    )
+    for first, batch in windowed:
+        pts = batch.pts_seconds
+        frame_index = torch.arange(first, first + len(pts))
+        keep = (pts >= start) & (pts < stop) & (frame_index % stride == 0)
+        if not keep.any():
+            continue
+        if not keep.all():
+            rows = keep.nonzero().flatten()
+            if stride == 1:
+                # Without `fps`, frames are dropped only at the window's edges:
+                # slice, so the kept frames aren't copied. With `fps`, copy, so
+                # a few kept frames don't keep their whole batch in memory.
+                rows = slice(int(rows[0]), int(rows[-1]) + 1)
+            batch = FrameBatch(
+                data=batch.data[rows],
+                pts_seconds=pts[rows],
+                duration_seconds=batch.duration_seconds[rows],
+            )
+            frame_index = frame_index[rows]
+        yield _columns(
+            batch,
+            frame_index,
+            resize=resize,
+            include_timestamps=include_timestamps,
+            period=period,
+        )
+
+
+def empty_frames(
+    decoder: "VideoDecoder",
+    *,
+    resize: Optional[Tuple[int, int]] = None,
+    include_timestamps: bool = False,
+) -> Dict[str, "torch.Tensor"]:
+    """A zero-frame batch with the shapes and device ``iter_frames`` yields."""
+    import torch
+
+    # torchcodec rejects an empty index list; an empty time range returns a
+    # correctly shaped, empty batch on the decoder's device.
+    begin = decoder.metadata.begin_stream_seconds or 0.0
+    batch = decoder.get_frames_played_in_range(begin, begin)
+    return _columns(
+        batch,
+        torch.zeros(0, dtype=torch.int64),
+        resize=resize,
+        include_timestamps=include_timestamps,
+    )
+
+
+def _iter_window(
+    decoder: "VideoDecoder",
+    *,
+    start: float,
+    stop: float,
+    frames_per_batch: int,
+    begin: float,
+    period: float,
+) -> Iterator[Tuple[int, "FrameBatch"]]:
+    """Yield the index of the first frame and a torchcodec ``FrameBatch`` of
+    consecutive frames, from the frame before ``start`` (alone in the first
+    batch) through the first that starts at or after ``stop``, or the last
+    frame. The caller drops the frames outside the window.
+
+    ``begin`` is the stream's start and ``period`` its average frame duration,
+    in seconds. For constant frame rate video, each batch holds at most
+    ``frames_per_batch`` frames.
+    """
+    num_frames = len(decoder)
+
+    def index_at(seconds: float) -> int:
+        # The first frame starting at or after `seconds`, for constant frame
+        # rate video.
+        index = (seconds - begin) / period - _FRAME_INDEX_TOLERANCE
+        return math.ceil(min(index, num_frames))
+
+    stop_index = index_at(stop)
+    index = min(max(index_at(start) - 1, 0), num_frames - 1)
+    if index > 0:
+        # A seek can lose the open-GOP keyframe it lands on (see
+        # `_redecode_lost_frames`), so seek to the frame before the window,
+        # alone, and while the frame returned already starts in the window,
+        # because of that or a variable frame rate estimate, seek further
+        # back. Then decode only consecutive frames.
+        # TODO: Seek straight to the window once torchcodec fixes
+        # https://github.com/meta-pytorch/torchcodec/issues/1896.
+        back = 1
+        lead = decoder.get_frames_in_range(index, index + 1)
+        while index > 0 and float(lead.pts_seconds[0]) >= start:
+            index, back = max(index - back, 0), 2 * back
+            lead = decoder.get_frames_in_range(index, index + 1)
+        yield index, lead
+        index += 1
+    while index < num_frames:
+        last = min(index + frames_per_batch, max(stop_index, index) + 1, num_frames)
+        batch = decoder.get_frames_in_range(index, last)
+        yield index, batch
+        index = last
+        if float(batch.pts_seconds[-1]) >= stop:
+            return
+
+
+def _redecode_lost_frames(
+    decoder: "VideoDecoder",
+    batch: "FrameBatch",
+    *,
+    indices: List[int],
+    begin: float,
+    period: float,
+) -> None:
+    """Replace, in place, the frames of ``batch`` that NVDEC lost.
+
+    When a seek lands on an open-GOP keyframe (common in HEVC), NVDEC can lose
+    it and return the next frame in its place, with that frame's timestamp
+    (torchcodec 0.14 to 1.0). Decoding into the keyframe from the frame before
+    it is always right. A frame counts as lost when its timestamp doesn't
+    match its index, which for variable frame rate video can also re-decode
+    frames that were right.
+    """
+    # TODO: Remove once torchcodec fixes
+    # https://github.com/meta-pytorch/torchcodec/issues/1896.
+    if not batch.data.is_cuda:
+        return
+    found = ((batch.pts_seconds - begin) / period).round().tolist()
+    for row, (index, at) in enumerate(zip(indices, found)):
+        if index > 0 and at != index:
+            pair = decoder.get_frames_in_range(index - 1, index + 1)
+            batch.data[row] = pair.data[1]
+            batch.pts_seconds[row] = pair.pts_seconds[1]
+            batch.duration_seconds[row] = pair.duration_seconds[1]
+
+
+def _columns(
+    batch: "FrameBatch",
+    frame_index: "torch.Tensor",
+    *,
+    resize: Optional[Tuple[int, int]],
+    include_timestamps: bool,
+    period: Optional[float] = None,
+) -> Dict[str, "torch.Tensor"]:
+    import torch
+
+    frames = batch.data if resize is None else _resize(batch.data, resize)
+    columns = {"frame": frames, "frame_index": frame_index.to(frames.device)}
+    if include_timestamps:
+        start, duration = batch.pts_seconds, batch.duration_seconds
+        if period:
+            # On CUDA, torchcodec reports a duration of 0 for some frames of
+            # some MPEG-4 Part 2 video. Use the average frame duration instead.
+            # TODO: Remove once torchcodec reports these durations (seen
+            # through torchcodec 1.0).
+            duration = torch.where(duration > 0, duration, period)
+        columns["frame_timestamp"] = torch.stack([start, start + duration], dim=1).to(
+            frames.device
+        )
+    return columns
+
+
+def _resize(frames: "torch.Tensor", size: Tuple[int, int]) -> "torch.Tensor":
+    """Resize NHWC uint8 frames to ``size`` with antialiased bilinear filtering."""
+    import torch.nn.functional as F
+
+    out = frames.new_empty((frames.shape[0], *size, frames.shape[3]))
+    step = max(1, math.ceil(frames.shape[0] / _RESIZE_CHUNKS))
+    for i in range(0, frames.shape[0], step):
+        resized = F.interpolate(
+            frames[i : i + step].permute(0, 3, 1, 2).float(),
+            size=size,
+            mode="bilinear",
+            antialias=True,
+            align_corners=False,
+        )
+        out[i : i + step] = resized.round_().clamp_(0, 255).permute(0, 2, 3, 1)
+    return out
+
+
+def _default_frames_per_batch(metadata: "VideoStreamMetadata") -> int:
+    from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
+
+    target = DataContext.get_current().target_max_block_size
+    frame_bytes = (metadata.height or 1) * (metadata.width or 1) * 3
+    return max(1, (target or DEFAULT_TARGET_MAX_BLOCK_SIZE) // frame_bytes)
