@@ -711,13 +711,16 @@ class Worker:
         if self._file_rotation_enabled:
             return
 
+        offsets = self._get_task_log_offsets()
+        if offsets is None:
+            return
+
         self.core_worker.record_task_log_start(
             task_id,
             attempt_number,
             self.get_out_file_path(),
             self.get_err_file_path(),
-            self.get_current_out_offset(),
-            self.get_current_err_offset(),
+            *offsets,
         )
 
     def record_task_log_end(self, task_id: TaskID, attempt_number: int):
@@ -737,12 +740,11 @@ class Worker:
         if self._file_rotation_enabled:
             return
 
-        self.core_worker.record_task_log_end(
-            task_id,
-            attempt_number,
-            self.get_current_out_offset(),
-            self.get_current_err_offset(),
-        )
+        offsets = self._get_task_log_offsets()
+        if offsets is None:
+            return
+
+        self.core_worker.record_task_log_end(task_id, attempt_number, *offsets)
 
     def get_out_file_path(self) -> str:
         """Get the out log file path"""
@@ -751,6 +753,18 @@ class Worker:
     def get_err_file_path(self) -> str:
         """Get the err log file path"""
         return self._err_filepath if self._err_filepath is not None else ""
+
+    def _get_task_log_offsets(self) -> Optional[Tuple[int, int]]:
+        """Skip the offset pair if a log disappears rather than report a false zero."""
+        try:
+            return self.get_current_out_offset(), self.get_current_err_offset()
+        except FileNotFoundError as exc:
+            if log_once("missing_task_log_file"):
+                logger.warning(
+                    "Skipping task log offset recording because %s is missing.",
+                    exc.filename,
+                )
+            return None
 
     def get_current_out_offset(self) -> int:
         """Get the current offset of the out file if seekable, else 0"""
