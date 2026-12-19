@@ -4,6 +4,7 @@ import copy
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ray._raylet import IMPLICIT_RESOURCE_PREFIX
@@ -437,6 +438,14 @@ def _count_pending_usage(nodes: Iterable[SchedulingNode]) -> Tuple[int, int]:
 
 
 @dataclass
+class _GangPlacement:
+    rank: Tuple
+    added: List[SchedulingNode]
+    replaced: List[SchedulingNode]
+    static_requests: Optional[List[ResourceRequest]]
+
+
+@dataclass
 class _GangSearch:
     """Evaluates single-domain and unlabeled gang placements for a STRICT_PACK request."""
 
@@ -454,7 +463,7 @@ class _GangSearch:
     try_schedule_fn: Callable
     worker_node_types: Dict[NodeType, NodeTypeConfig]
     pinned: bool = False
-    best: Optional[Tuple[Tuple, List[SchedulingNode]]] = None
+    best: Optional[_GangPlacement] = None
 
     def __post_init__(self) -> None:
         self.node_type_configs = self.gang_ctx.get_node_type_configs()
@@ -468,14 +477,6 @@ class _GangSearch:
                 if qty > 0:
                     self.req_resource_totals[res_name] += qty
         self.shapes = ResourceRequestUtil.collect_unique_resource_shapes(self.requests)
-        self.orig_to_launch = Counter(
-            n.node_type
-            for n in self.all_nodes
-            if n.status == SchedulingNodeStatus.TO_LAUNCH
-        )
-        self.orig_pending_reqs, self.orig_used_pending = _count_pending_usage(
-            self.all_nodes
-        )
 
     def node_type_rank(self, nt: NodeType) -> Tuple[float, int, float]:
         cfg = self.node_type_configs.get(nt)
@@ -511,51 +512,38 @@ class _GangSearch:
 
     def _consider(
         self,
-        nodes: Optional[List[SchedulingNode]],
         target_domain: str,
-        added: Optional[List[SchedulingNode]] = None,
-        replaced: Optional[List[SchedulingNode]] = None,
+        added: List[SchedulingNode],
+        replaced: List[SchedulingNode],
+        static_requests: Optional[List[ResourceRequest]] = None,
     ) -> bool:
-        cand = added if added is not None else nodes
-        assert cand is not None
+        # A skipped duplicate still counts as a running label observation for
+        # the static trial, even though only one row can supply capacity.
+        observed = (
+            chain(added, self.skipped_static_nodes)
+            if static_requests is not None
+            else added
+        )
         has_running = any(
             n.is_running
             and n.labels.get(self.locality_label) == target_domain
             and n.status != SchedulingNodeStatus.TO_TERMINATE
             and not n.is_leaving
-            for n in cand
+            for n in observed
         )
-        cand_pend, cand_used_pend = _count_pending_usage(cand)
-        if replaced is not None:
-            base_len = len(replaced)
-            base_pend, base_used_pend = _count_pending_usage(replaced)
-            base_tl = (
-                Counter(
-                    n.node_type
-                    for n in replaced
-                    if n.status == SchedulingNodeStatus.TO_LAUNCH
-                )
-                if len(cand) > base_len
-                else None
-            )
-        else:
-            base_len = len(self.all_nodes)
-            base_pend = self.orig_pending_reqs
-            base_used_pend = self.orig_used_pending
-            base_tl = self.orig_to_launch
-        num_to_launch = len(cand) - base_len
+        cand_pend, cand_used_pend = _count_pending_usage(added)
+        base_pend, base_used_pend = _count_pending_usage(replaced)
+        num_to_launch = len(added) - len(replaced)
         new_pending_reqs = cand_pend - base_pend
         new_used_pending = cand_used_pend - base_used_pend
         launch_neg_rank = (0.0, 0, 0.0)
         if num_to_launch > 0:
-            assert base_tl is not None
-            launched = (
-                Counter(
-                    n.node_type
-                    for n in cand
-                    if n.status == SchedulingNodeStatus.TO_LAUNCH
-                )
-                - base_tl
+            launched = Counter(
+                n.node_type for n in added if n.status == SchedulingNodeStatus.TO_LAUNCH
+            ) - Counter(
+                n.node_type
+                for n in replaced
+                if n.status == SchedulingNodeStatus.TO_LAUNCH
             )
             r0, r1, r2 = min(map(self.node_type_rank, launched))
             launch_neg_rank = (-r0, -r1, -r2)
@@ -571,15 +559,26 @@ class _GangSearch:
             not has_running,
             new_used_pending,
         )
-        if self.best is None or rank_key < self.best[0]:
-            if nodes is None:
-                assert added is not None and replaced is not None
-                rep_ids = {id(n) for n in replaced}
-                nodes = [n for n in self.all_nodes if id(n) not in rep_ids] + list(
-                    added
-                )
-            self.best = (rank_key, nodes)
+        if self.best is None or rank_key < self.best.rank:
+            self.best = _GangPlacement(rank_key, added, replaced, static_requests)
         return num_to_launch == 0 and new_pending_reqs == 0
+
+    def best_nodes(self) -> List[SchedulingNode]:
+        assert self.best is not None
+        if len(self.best.replaced) == len(self.all_nodes):
+            return self.best.added
+        if self.best.static_requests is not None:
+            # Replay only the winning static trial to preserve _try_schedule's
+            # cluster-wide node order for tie breaks on subsequent requests.
+            nodes, infeasible = self.try_schedule_fn(
+                self.gang_ctx,
+                self.best.static_requests,
+                ResourceRequestSource.PENDING_DEMAND,
+            )
+            assert not infeasible
+            return nodes + copy.deepcopy(self.skipped_static_nodes)
+        rep_ids = {id(n) for n in self.best.replaced}
+        return [n for n in self.all_nodes if id(n) not in rep_ids] + self.best.added
 
     @staticmethod
     def _prep_siblings(
@@ -729,12 +728,7 @@ class _GangSearch:
         if dom_res is None:
             return False
         added_nodes, replaced_nodes = dom_res
-        return self._consider(
-            None,
-            domain_val,
-            added=added_nodes,
-            replaced=replaced_nodes,
-        )
+        return self._consider(domain_val, added=added_nodes, replaced=replaced_nodes)
 
     def _requests_already_pinned_to(self, domain_val: str) -> bool:
         return self.pinned and all(
@@ -742,66 +736,77 @@ class _GangSearch:
             for r in self.requests
         )
 
+    def _static_trial(
+        self, domain_nodes: List[SchedulingNode], domain_val: str
+    ) -> "ResourceDemandScheduler.ScheduleContext":
+        # _try_schedule prefers siblings of committed replicas. Other domains
+        # can affect that preference only for multi-worker types in this trial.
+        replica_types = self.gang_ctx.get_multihost_replica_sizes().keys() & {
+            n.node_type for n in domain_nodes
+        }
+        if replica_types:
+            nodes = [
+                n
+                for n in self.gang_ctx.peek_nodes()
+                if n.node_type in replica_types
+                or n.labels.get(self.locality_label) == domain_val
+            ]
+        else:
+            nodes = sorted(domain_nodes, key=lambda n: not n.is_running)
+
+        # assign_planned_slots can supply a worker index at launch even when
+        # the worker group has no fixed label for this key.
+        available = {}
+        for nt, count in self.node_type_available.items():
+            cfg = self.node_type_configs[nt]
+            if cfg.labels.get(self.locality_label) == domain_val or (
+                cfg.replica_config is not None
+                and cfg.replica_config.worker_index_label_key == self.locality_label
+            ):
+                available[nt] = count
+        return self.gang_ctx.restricted_to(nodes, node_type_available=available)
+
     def evaluate_existing_domains(self, existing_domains: List[str]) -> bool:
         """Evaluate existing domains; return True on optimal 0-launch running hit."""
         for domain_val in existing_domains:
-            if domain_val not in self.static_domains:
-                domain_nodes = self.domains[domain_val]
-                pending_siblings = self._collect_pending_siblings(
-                    domain_nodes, domain_val
+            domain_nodes = self.domains.get(domain_val, [])
+            if domain_nodes and self._evaluate_dynamic_domain(
+                domain_nodes,
+                domain_nodes,
+                self._collect_pending_siblings(domain_nodes, domain_val),
+                domain_val,
+            ):
+                return True
+            # A launch cannot beat a placement on existing capacity.
+            if domain_val not in self.static_domains or (
+                self.best is not None and not self.best.rank[0]
+            ):
+                continue
+            domain_reqs = (
+                self.requests
+                if self._requests_already_pinned_to(domain_val)
+                else _add_label_constraints_to_requests(
+                    self.requests,
+                    [
+                        LabelSelectorConstraint(
+                            label_key=self.locality_label,
+                            operator=_LABEL_OPERATOR_IN,
+                            label_values=[domain_val],
+                        )
+                    ],
                 )
-                if self._evaluate_dynamic_domain(
-                    domain_nodes,
-                    domain_nodes,
-                    pending_siblings,
-                    domain_val,
-                ):
-                    return True
-            else:
-                # Try 0-launch placement on live nodes first (running-only before
-                # mixed running+booting, then + eligible pending siblings), matching
-                # dynamic-domain symmetry.
-                live_dom = self.domains.get(domain_val)
-                if live_dom:
-                    pending_siblings = self._collect_pending_siblings(
-                        live_dom, domain_val
-                    )
-                    if self._evaluate_dynamic_domain(
-                        live_dom,
-                        live_dom,
-                        pending_siblings,
-                        domain_val,
-                    ):
-                        return True
-                # Skip launching in this static domain once any 0-launch placement
-                # has been found (all 0-launch options on live_dom were checked above).
-                if self.best is not None and not self.best[0][0]:
-                    continue
-                domain_reqs = (
-                    self.requests
-                    if self._requests_already_pinned_to(domain_val)
-                    else _add_label_constraints_to_requests(
-                        self.requests,
-                        [
-                            LabelSelectorConstraint(
-                                label_key=self.locality_label,
-                                operator=_LABEL_OPERATOR_IN,
-                                label_values=[domain_val],
-                            )
-                        ],
-                    )
-                )
-                nodes, infeasible = self.try_schedule_fn(
-                    self.gang_ctx, domain_reqs, ResourceRequestSource.PENDING_DEMAND
-                )
-                if not infeasible:
-                    full_nodes = (
-                        nodes + copy.deepcopy(self.skipped_static_nodes)
-                        if self.skipped_static_nodes
-                        else nodes
-                    )
-                    if self._consider(full_nodes, domain_val):
-                        return True
+            )
+            trial = self._static_trial(domain_nodes, domain_val)
+            nodes, infeasible = self.try_schedule_fn(
+                trial, domain_reqs, ResourceRequestSource.PENDING_DEMAND
+            )
+            if not infeasible and self._consider(
+                domain_val,
+                added=nodes,
+                replaced=trial.peek_nodes(),
+                static_requests=domain_reqs,
+            ):
+                return True
         return False
 
     def schedule_unlabeled_for_node_type(self, nt: NodeType) -> None:
@@ -810,7 +815,7 @@ class _GangSearch:
         size = self.node_type_configs[nt].workers_per_replica
         avail = self.node_type_available.get(nt, 0)
         can_launch = (
-            (self.best is None or self.best[0][0])
+            (self.best is None or self.best.rank[0])
             and avail >= size
             and (self.headroom is None or self.headroom >= size)
         )
@@ -838,7 +843,7 @@ class _GangSearch:
                 or n.replica_id in sched_rids
             ):
                 n.labels[self.locality_label] = pending_domain
-        self._consider(None, pending_domain, added=scheduled, replaced=pool)
+        self._consider(pending_domain, added=scheduled, replaced=pool)
 
 
 def _try_schedule_bundle_selector(
@@ -994,11 +999,10 @@ def _try_schedule_bundle_selector(
 
     existing_domains = sorted(candidate_domains, key=search.domain_rank)
     if search.evaluate_existing_domains(existing_domains):
-        assert search.best is not None
-        return search.best[1], []
+        return search.best_nodes(), []
 
     if not pinned:
-        if search.best is None or search.best[0][0]:
+        if search.best is None or search.best.rank[0]:
             for nt in sorted(
                 exclusive_domain_types,
                 key=search.node_type_rank,
@@ -1021,4 +1025,6 @@ def _try_schedule_bundle_selector(
         ):
             search.schedule_unlabeled_for_node_type(nt)
 
-    return (search.best[1], []) if search.best is not None else (all_nodes, requests)
+    return (
+        (search.best_nodes(), []) if search.best is not None else (all_nodes, requests)
+    )

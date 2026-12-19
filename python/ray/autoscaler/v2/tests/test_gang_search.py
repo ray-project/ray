@@ -1288,6 +1288,129 @@ def test_f3_static_domain_running_first_zero_launch_gate_and_pinned_dedup():
     )
 
 
+def test_static_domain_can_launch_a_replica_with_a_matching_worker_index():
+    cfgs = {
+        "cpu": _nt("cpu", _C4, labels={_WID: "0"}),
+        "tpu": _nt("tpu", _T4, sz=2, dom=_SLICE, wid=_WID),
+    }
+    # The TPU group only gets the matching label when its replica is built.
+    _up(cfgs, [], {"tpu": 2}, [_sp(_WID, _T4, 1, pin="0")])
+
+
+def test_static_domain_accounts_for_committed_siblings_in_other_domains():
+    cfgs = {
+        "fixed": _nt("fixed", _G4R, labels={_CK: "a"}),
+        "multi": _nt("multi", _G4R, sz=2, mx=4, dom=_SLICE, wid=_WID),
+    }
+    insts = [
+        _run(
+            "multi",
+            f"{rep}-{wid}",
+            _G4R,
+            {_CK: clique, _SLICE: rep, _WID: wid},
+            rep=rep,
+            used=_G4R if (rep, wid) == ("r1", "1") else None,
+        )
+        for rep in ("r0", "r1")
+        for wid, clique in (("0", "a"), ("1", "b"))
+    ]
+    # Busy r1-1 in b makes r1-0 the preferred worker in a. That leaves r0-0
+    # for the bundle pinned to r0, and the fixed group can launch the third.
+    gang = _lgang(
+        [
+            _req(_GPU4, [(_WID, _IN, ["0"]), (_CK, _IN, ["a"])]),
+            _req(_GPU4, [(_SLICE, _IN, ["r0"])]),
+            _req(_GPU4),
+        ],
+        label=_CK,
+        pin="a",
+    )
+    _up(cfgs, insts, {"fixed": 1}, [gang])
+
+
+def test_static_domain_launch_preserves_tie_break_for_later_requests():
+    gpu = {"GPU": 8}
+    cfgs = {nt: _nt(nt, gpu, mx=2, labels={_CK: nt}) for nt in ("a", "b")}
+    insts = [
+        _run("b", "b0", gpu, {_CK: "b"}, used=_GPU4),
+        _run("a", "a0", gpu, {_CK: "a"}),
+    ]
+    gang = _sp(_CK, _GPU4, 2, pin="a")
+    ctx = _mk_ctx(cfgs, insts, [gang])
+    assert not ResourceDemandScheduler._sched_gang_resource_requests(ctx, [gang])
+    # All three nodes now have four free GPUs. The node used by the gang comes
+    # first in the scheduler's output, even though b0 came first in the input.
+    assert not ResourceDemandScheduler._sched_resource_requests(ctx, [_req(_GPU4)])
+    assert [
+        n.im_instance_id
+        for n in ctx.peek_nodes()
+        if len(n.get_sched_requests(_PD)) == 2
+    ] == ["a0"]
+
+
+def test_static_domain_ranking_counts_a_skipped_duplicate_as_running():
+    cfgs = {nt: _nt(nt, _G4R, mx=2, labels={_CK: nt}) for nt in ("a", "b")}
+    cfgs["multi"] = _nt("multi", _G4R, sz=2, mx=2)
+    insts = [
+        _run("multi", "new", _G4R, {_CK: "c"}, used=_G4R, rep="r", cid="c0"),
+        _run("multi", "old", _G4R, {_CK: "b"}, rep="r", cid="c0"),
+        _run("multi", "sib", _G4R, {_CK: "c"}, used=_G4R, rep="r", cid="c1"),
+    ]
+    # The old raylet breaks the tie in favor of b but adds no capacity.
+    _up(cfgs, insts, {"b": 1}, [_sp(_CK, _GPU4, 1)])
+
+
+def test_static_domain_launch_keeps_draining_replica_rows():
+    cfgs = {
+        "fixed": _nt("fixed", _GPU4, mx=1, labels={_CK: "a"}),
+        "multi": _nt("multi", _GPU4, sz=2, mx=2),
+    }
+    insts = [
+        _pend("multi", "stopping", _SR, rep="r"),
+        _run("multi", "sibling", _GPU4, {_CK: "a"}, rep="r"),
+    ]
+    gang = _sp(_CK, _GPU4, 1)
+    nodes, inf = _try_sched_gang(_mk_ctx(cfgs, insts, [gang]), gang)
+    assert not inf
+    assert [n.node_type for n in nodes if n.get_sched_requests(_PD)] == ["fixed"]
+    assert sorted(n.im_instance_id for n in nodes if n.is_leaving) == [
+        "sibling",
+        "stopping",
+    ]
+
+
+def test_static_domain_launch_breaks_ties_in_favor_of_running_nodes():
+    labels = {_CK: "a"}
+    cfgs = {"gpu": _nt("gpu", _GPU4, mx=3, labels=labels)}
+    insts = [
+        _pend("gpu", "boot", _ALLOC, cid="pod-boot"),
+        _run("gpu", "run", _GPU4, labels),
+    ]
+    # All three bundles need separate nodes. The largest goes to the running
+    # node even though the booting node comes first in the input.
+    gang = _lgang([_req({"GPU": n}) for n in (4, 3, 3)], label=_CK)
+    nodes, inf = _try_sched_gang(_mk_ctx(cfgs, insts, [gang]), gang)
+    assert not inf
+    assert {
+        n.im_instance_id: [r.resources_bundle["GPU"] for r in n.get_sched_requests(_PD)]
+        for n in nodes
+    } == {"run": [4], "boot": [3], None: [3]}
+
+
+def test_static_domain_launch_combines_single_and_multi_worker_types():
+    labels = {_CK: "a"}
+    cfgs = {
+        "fixed": _nt("fixed", _GPU4, mx=2, labels=labels),
+        "multi": _nt("multi", _GPU4, sz=2, mx=2),
+    }
+    insts = [
+        _run("fixed", "single", _GPU4, labels),
+        _run("multi", "m0", _GPU4, labels, rep="r"),
+        _run("multi", "m1", _GPU4, labels, rep="r"),
+    ]
+    _up(cfgs, insts, {"fixed": 1}, [_sp(_CK, _GPU4, 4)])
+
+
 def test_f5_contradictory_pinned_gang_does_not_outrank_valid_pinned_gang():
     """F5: `_gang_request_sort_key` treats contradictory pinned gangs (`allowed=set()`)
     as unpinned (`bool(allowed) == False`), matching `_pinned_gang_specs`."""
@@ -1387,6 +1510,18 @@ def test_gang_search_schedule_in_domain_prefers_running_over_booting():
     gang = _sp(_SLICE, _T4, 2, "_pg_run_pref")
     upd, inf = _try_sched_gang(_mk_ctx(cfgs, xs, [gang]), gang)
     assert not inf and sorted(_svals(upd, "im_instance_id")) == ["r-0", "r-1"]
+
+
+def test_unpinned_gang_cannot_pool_booting_nodes_under_a_busy_domain():
+    gpu = {"GPU": 8}
+    cfgs = {nt: _nt(nt, gpu, mx=2) for nt in ("gpu-a", "gpu-b")}
+    insts = [
+        _run("gpu-a", "busy", gpu, {_CK: "c0"}, used=gpu),
+        _pend("gpu-a", "boot-a", _ALLOC, cid="pod-a"),
+        _pend("gpu-b", "boot-b", _ALLOC, cid="pod-b"),
+    ]
+    # Neither booting node has a known clique. Only gpu-b can launch a sibling.
+    _up(cfgs, insts, {"gpu-b": 1}, [_sp(_CK, gpu, 2)])
 
 
 def test_gang_pending_sibling_selection_deterministic_across_equal_rank_types():
