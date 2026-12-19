@@ -984,6 +984,15 @@ def read_audio(
 
     The column names default to "amplitude" and "sample_rate".
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. It types
+        ``amplitude`` as a variable-shaped tensor, because files differ in
+        length. To use the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray.
+
     Examples:
         >>> import ray
         >>> path = "s3://anonymous@air-example-data-2/6G-audio-data-LibriSpeech-train-clean-100-flac/train-clean-100/5022/29411/5022-29411-0000.flac"
@@ -991,7 +1000,7 @@ def read_audio(
         >>> ds.schema()
         Column       Type
         ------       ----
-        amplitude    ArrowTensorTypeV2(shape=(1, 191760), dtype=float)
+        amplitude    ArrowVariableShapedTensorType(ndim=2, dtype=float)
         sample_rate  int64
 
     Args:
@@ -1050,6 +1059,38 @@ def read_audio(
         A :class:`~ray.data.Dataset` containing audio amplitudes and associated
         metadata.
     """  # noqa: E501
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.audio.audio_datasource_v2 import (
+            AudioDatasourceV2,
+        )
+
+        datasource_v2 = AudioDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            filesystem=filesystem,
+            open_stream_args=arrow_open_stream_args,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(override_num_blocks=override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
     datasource = AudioDatasource(
         paths,
         filesystem=filesystem,
