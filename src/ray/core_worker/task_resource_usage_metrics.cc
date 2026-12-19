@@ -89,9 +89,13 @@ std::unique_ptr<TaskResourceUsageMetrics> CreateTaskResourceUsageMetrics() {
   for (int i = 0; i <= 26; i++) {
     memory_bounds.push_back(std::round(64.0 * 1024 * 1024 * std::pow(2, i / 2.0)));
   }
-  // Many tasks don't grow the worker's memory at all. Without a bucket for that,
-  // percentiles would put them anywhere up to 64 MiB.
+  // Many tasks grow the worker's memory by nothing or by a few MiB. Without buckets
+  // below 64 MiB, a percentile of such growth would come out near 61 MiB, because
+  // Prometheus places values evenly within a bucket.
   std::vector<double> growth_bounds = {0};
+  for (int mib = 1; mib < 64; mib *= 2) {
+    growth_bounds.push_back(mib * 1024.0 * 1024);
+  }
   growth_bounds.insert(growth_bounds.end(), memory_bounds.begin(), memory_bounds.end());
   return std::make_unique<TaskResourceUsageMetrics>(
       std::make_unique<stats::Histogram>(
