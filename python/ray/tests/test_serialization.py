@@ -5,6 +5,7 @@ import logging
 import re
 import string
 import sys
+import threading
 import weakref
 from dataclasses import make_dataclass
 
@@ -17,6 +18,7 @@ import ray.cluster_utils
 import ray.exceptions
 from ray import cloudpickle
 from ray._common.test_utils import is_named_tuple
+from ray.util import check_serialize
 
 logger = logging.getLogger(__name__)
 
@@ -877,6 +879,252 @@ def test_streaming_generator_replay_inconsistent_error_deserialization(monkeypat
     assert isinstance(result, StreamingGeneratorReplayInconsistentError)
     assert isinstance(result, RaySystemError)  # inheritance sanity
     assert expected_message in str(result)
+
+
+@pytest.mark.parametrize(
+    "make_container, expected_path",
+    [
+        (lambda lock: {"ok": 1, "bad": lock}, ("['bad']",)),
+        (lambda lock: [1, "ok", lock], ("[2]",)),
+        (lambda lock: (1, lock), ("[1]",)),
+        (lambda lock: {lock}, ("{0}",)),
+        (lambda lock: collections.namedtuple("Pair", "good bad")(1, lock), ("bad",)),
+    ],
+)
+def test_inspect_serializability_containers(make_container, expected_path):
+    lock = threading.Lock()
+    container = make_container(lock)
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        container, print_file=out
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.parent is container
+    assert failure.path == expected_path
+    assert "Did not find non-serializable object in dict instance" not in out.getvalue()
+
+
+def test_inspect_serializability_nested_container():
+    class Inner:
+        def __init__(self, lock):
+            self.lock = lock
+
+    class Holder:
+        def __init__(self, items):
+            self.items = items
+
+    lock = threading.Lock()
+    inner = Inner(lock)
+    holder = Holder({"primary": inner})
+    serializable, failures = check_serialize.inspect_serializability(
+        holder, name="holder", print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.parent is inner
+    assert failure.path == ("holder", "items", "['primary']", "lock")
+
+
+def test_inspect_serializability_mapping_keys():
+    class Key:
+        def __repr__(self):
+            raise RuntimeError("cannot display key")
+
+    lock = threading.Lock()
+    key = Key()
+    serializable, failures = check_serialize.inspect_serializability(
+        {key: lock}, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("[<Key>]",)
+
+    key.lock = lock
+    serializable, failures = check_serialize.inspect_serializability(
+        {key: "value"}, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("key(<Key>)", "lock")
+
+
+def test_inspect_serializability_long_mapping_key():
+    lock = threading.Lock()
+    mapping = {"start" + "x" * 200 + "end": lock}
+    serializable, failures = check_serialize.inspect_serializability(
+        mapping, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    (name,) = failure.path
+    assert name.startswith("['start") and name.endswith("end']")
+    assert "..." in name and len(name) <= 82
+
+
+def test_inspect_serializability_container_attributes():
+    class CustomDict(dict):
+        pass
+
+    lock = threading.Lock()
+    mapping = CustomDict(ok=1)
+    mapping.lock = lock
+    serializable, failures = check_serialize.inspect_serializability(
+        mapping, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("lock",)
+
+    mapping = collections.defaultdict(lambda: lock, ok=1)
+    serializable, failures = check_serialize.inspect_serializability(
+        mapping, depth=2, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("default_factory", "lock")
+
+
+def test_inspect_serializability_cyclic_container():
+    lock = threading.Lock()
+    items = []
+    items.append(items)
+    items.append(lock)
+    serializable, failures = check_serialize.inspect_serializability(
+        items, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.parent is items
+    assert failure.path == ("[1]",)
+
+
+def test_inspect_serializability_container_depth_zero():
+    items = [threading.Lock()]
+    serializable, failures = check_serialize.inspect_serializability(
+        items, name="items", depth=0, print_file=io.StringIO()
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is items
+    assert failure.parent is None
+    assert failure.path == ("items",)
+
+
+@pytest.mark.parametrize("base", [dict, list, set, collections.namedtuple("Empty", [])])
+def test_inspect_serializability_broken_iteration(base):
+    class BrokenContainer(base):
+        def __reduce__(self):
+            raise TypeError("cannot serialize container")
+
+        def __iter__(self):
+            raise RuntimeError("cannot iterate")
+
+        def items(self):
+            yield "ok", []
+            raise RuntimeError("cannot finish iteration")
+
+    container = BrokenContainer()
+    container.lock = threading.Lock()
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        container, print_file=out
+    )
+    assert not serializable
+    assert "cannot serialize container" in out.getvalue()
+    (failure,) = failures
+    assert failure.obj is container.lock
+    assert failure.path == ("lock",)
+
+
+def test_inspect_serializability_broken_items_property():
+    class BrokenMapping(dict):
+        @property
+        def items(self):
+            raise RuntimeError("cannot access items")
+
+        def __reduce__(self):
+            raise TypeError("cannot serialize mapping")
+
+    mapping = BrokenMapping()
+    mapping.lock = threading.Lock()
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        mapping, print_file=out
+    )
+    assert not serializable
+    assert "cannot serialize mapping" in out.getvalue()
+    (failure,) = failures
+    assert failure.obj is mapping.lock
+    assert failure.path == ("lock",)
+
+
+def test_inspect_serializability_large_containers():
+    lock = threading.Lock()
+
+    # Built-in list with 5,000 non-trivial dicts before the lock: binary search
+    # locates index 5000 without truncation or printing passing elements.
+    large_list = [{"i": i} for i in range(5000)] + [lock]
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        large_list, name="large_list", print_file=out
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("large_list", "[5000]")
+    output = out.getvalue()
+    assert "Serializing '[5000]'" in output
+    assert "Serializing '[0]'" not in output
+
+    # Built-in dict with 5,000 non-trivial dict values before the lock.
+    large_dict = {f"k{i}": {"i": i} for i in range(5000)}
+    large_dict["target"] = lock
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        large_dict, name="large_dict", print_file=out
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("large_dict", "['target']")
+    output = out.getvalue()
+    assert "Serializing '['target']'" in output
+    assert "Serializing '['k0']'" not in output
+
+
+def test_inspect_serializability_custom_sequence_inspects_attributes():
+    from collections.abc import Sequence
+
+    class CustomSequence(Sequence):
+        def __init__(self, items):
+            self._items = items
+
+        def __getitem__(self, index):
+            return self._items[index]
+
+        def __len__(self):
+            return len(self._items)
+
+    lock = threading.Lock()
+    seq = CustomSequence([1, {"a": 1}, {"b": 2}, lock])
+    out = io.StringIO()
+    serializable, failures = check_serialize.inspect_serializability(
+        seq, name="seq", print_file=out
+    )
+    assert not serializable
+    (failure,) = failures
+    assert failure.obj is lock
+    assert failure.path == ("seq", "_items", "[3]")
+    assert "Serializing '[1]'" not in out.getvalue()
 
 
 if __name__ == "__main__":
