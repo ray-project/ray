@@ -7,7 +7,9 @@ This module tests:
 """
 
 from datetime import date, datetime
+from decimal import Decimal
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
@@ -192,6 +194,47 @@ class TestToPyArrow:
         """Parquet statistics skip row groups only for a date literal."""
         schema = pa.schema([("d", pa.date32())])
         assert ray_expr.to_pyarrow(schema=schema).equals(expected())
+
+    @pytest.mark.parametrize(
+        "ray_expr,expected",
+        [
+            pytest.param(
+                col("price") >= 1,
+                lambda: pc.greater_equal(pc.field("price"), pc.scalar(Decimal(1))),
+                id="int_becomes_decimal",
+            ),
+            pytest.param(
+                col("price") == np.int64(100),
+                lambda: pc.equal(pc.field("price"), pc.scalar(Decimal(100))),
+                id="numpy_int_becomes_decimal",
+            ),
+            pytest.param(
+                col("i") >= 1,
+                lambda: pc.greater_equal(pc.field("i"), pc.scalar(1)),
+                id="int_column_unchanged",
+            ),
+            pytest.param(
+                col("price") >= 1.5,
+                lambda: pc.greater_equal(pc.field("price"), pc.scalar(1.5)),
+                id="float_unchanged",
+            ),
+        ],
+    )
+    def test_int_compared_with_decimal_column(self, ray_expr, expected):
+        """PyArrow can't bind an int64 literal to a decimal column."""
+        schema = pa.schema([("price", pa.decimal128(10, 2)), ("i", pa.int64())])
+        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
+
+    @pytest.mark.parametrize(
+        "column,value_type",
+        [("f32", pa.float32()), ("f64", pa.float64())],
+        ids=["float32_column", "float64_column"],
+    )
+    def test_is_in_values_take_float32_column_type(self, column, value_type):
+        """Float64 values against a float32 column defeat statistics pruning."""
+        schema = pa.schema([("f32", pa.float32()), ("f64", pa.float64())])
+        expected = pc.is_in(pc.field(column), pa.array([0.1], value_type))
+        assert col(column).is_in([0.1]).to_pyarrow(schema=schema).equals(expected)
 
     # ── Boolean Expressions ──
 
