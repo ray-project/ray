@@ -209,6 +209,32 @@ def test_launch_prometheus_exits_cleanly_when_config_write_fails(
     assert "ray_prometheus.yml" in caplog.text
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX execute permissions")
+def test_launch_prometheus_exits_when_binary_is_not_executable(
+    auth_env, monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("RAY_AUTH_MODE", "disabled")
+    reset_auth_token_state()
+    prometheus_dir = tmp_path / "prom"
+    prometheus_dir.mkdir()
+    binary = prometheus_dir / "prometheus"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o644)
+    monkeypatch.setattr(
+        install_and_start_prometheus,
+        "download_prometheus",
+        lambda: (True, f"{prometheus_dir}.tar.gz"),
+    )
+    monkeypatch.setattr(
+        install_and_start_prometheus, "install_prometheus", lambda _: True
+    )
+
+    result = CliRunner().invoke(metrics_group, ["launch-prometheus"])
+
+    assert result.exit_code == 1
+    assert "Failed to start Prometheus" in caplog.text
+
+
 def test_write_prometheus_config_is_owner_only_and_replaces_old_file(tmp_path):
     victim = tmp_path / "victim"
     victim.write_text("untouched")
@@ -272,6 +298,18 @@ def test_shutdown_prometheus(auth_env):
     time.sleep(5)
     result = runner.invoke(metrics_group, ["shutdown-prometheus"])
     assert result.exit_code == 0
+
+
+def test_shutdown_prometheus_exits_on_http_error(monkeypatch):
+    response = requests.Response()
+    response.status_code = 403
+    response.url = "http://localhost:9090/-/quit"
+    monkeypatch.setattr(requests, "post", lambda url: response)
+
+    result = CliRunner().invoke(metrics_group, ["shutdown-prometheus"])
+
+    assert result.exit_code == 1
+    assert "403" in result.output
 
 
 def test_prometheus_config_content():

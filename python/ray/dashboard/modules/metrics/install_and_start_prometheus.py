@@ -299,8 +299,9 @@ def main():
     except OSError as e:
         logging.error(f"Failed to prepare the Prometheus config: {e}")
         sys.exit(1)
-    if process:
-        print_shutdown_message(process.pid)
+    if process is None:
+        sys.exit(1)
+    print_shutdown_message(process.pid)
 
 
 if __name__ == "__main__":
