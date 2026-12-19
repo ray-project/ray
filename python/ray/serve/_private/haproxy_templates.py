@@ -62,7 +62,7 @@ HAPROXY_CONFIG_TEMPLATE = """global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log {{ config.log_target }} local0 info
-    stats socket {{ config.socket_path }} mode 666 level admin expose-fd listeners
+    stats socket {{ config.socket_path }} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn {{ config.maxconn }}
     nbthread {{ config.nbthread }}

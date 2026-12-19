@@ -33,7 +33,6 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _file_server_name,
     _NodeFile,
     _NodeTable,
-    _run_chunk_ranges,
     _RunFile,
     _RunTable,
     disk_shuffle_dirs,
@@ -372,10 +371,10 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
     sort their input and write it whole, as the range boundaries are not known
     while they run. Once every handle is in, this op computes the boundaries
     from the handles' key samples (or takes the user's), estimates each
-    partition's rows and bytes from the same samples, cuts every run's chunk
-    index into one byte range per partition (``_run_chunk_ranges``) and emits
-    one bundle per partition pointing at the run table (``_RunTable``) that
-    holds the ranges, in place of the hash shuffle's node table.
+    partition's rows and bytes from the same samples and emits one bundle per
+    partition pointing at the run table (``_RunTable``), in place of the hash
+    shuffle's node table. The runs' chunk indexes never reach the driver: a
+    reducer has each node's file server cut its runs to the reducer's range.
 
     Partition sizes are estimates, so every partition runs a reduce task; one
     with no rows emits an empty block from the task.
@@ -401,9 +400,8 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         self._rows_per_sample: List[float] = []
         self._bytes_per_sample: List[float] = []
         self._total_rows = 0
-        # Each run's file, chunk index and chunk first keys, cut into
-        # per-partition ranges once the boundaries are known.
-        self._runs: List[Tuple[_RunFile, np.ndarray, pa.Table]] = []
+        # Each run's file and row count; the runs with rows go to the reducers.
+        self._runs: List[Tuple[_RunFile, int]] = []
 
     @property
     def boundaries(self) -> Optional[List[Tuple]]:
@@ -415,8 +413,8 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         return self._inputs_complete and self._total_rows == 0
 
     def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
-        """Keep the run's chunk index for the cut at ``all_inputs_done`` and
-        commit its attempt token, as the base does for node files."""
+        """Keep the run's file for the run table and commit its attempt
+        token, as the base does for node files."""
         assert input_index == 0
         run = _RunFile(
             handle["shuffle_id"],
@@ -424,8 +422,7 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
             handle["path"],
             int(handle["map_id"]),
         )
-        chunk_index = np.asarray(handle["chunk_index"], dtype=np.int64).reshape(-1, 2)
-        self._runs.append((run, chunk_index, handle["chunk_first_keys"]))
+        self._runs.append((run, int(handle["run_num_rows"])))
         self._committed_token_by_map_id_by_input[0][run.map_id] = int(
             handle["attempt_token"]
         )
@@ -462,14 +459,11 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         self._key_samples.clear()
         self._rows_per_sample.clear()
         self._bytes_per_sample.clear()
-        ranges_by_run = {
-            run: _run_chunk_ranges(chunk_index, first_keys, boundaries, self._sort_key)
-            for run, chunk_index, first_keys in self._runs
-        }
+        runs = [run for run, num_rows in self._runs if num_rows > 0]
         self._runs.clear()
         table = ray.put(
             _RunTable(
-                ranges_by_run=ranges_by_run,
+                runs=runs,
                 committed_token_by_map_id=self._committed_token_by_map_id_by_input[0],
                 schema=self._schema_by_input[0],
                 sort_key=self._sort_key,

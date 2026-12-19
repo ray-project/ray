@@ -312,6 +312,22 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
     return producer_freed_callback_.concurrency_group;
   }
 
+  /**
+   * The producer ID to record on the plasma objects this worker creates: its own ID if
+   * its actor defines the `__on_object_freed__` hook, else Nil.
+   */
+  WorkerID ProducerFreedCallbackWorkerId() const {
+    return producer_freed_callback_.enabled ? GetWorkerID() : WorkerID::Nil();
+  }
+
+  /**
+   * Run the actor's `__on_object_freed__` hook for an object it created, in the hook's
+   * concurrency group. Returns right away; does nothing if the actor has no hook.
+   *
+   * \param[in] object_id The freed object.
+   */
+  void ScheduleOnObjectFreedHook(const ObjectID &object_id);
+
   WorkerType GetWorkerType() const { return options_.worker_type; }
 
   Language GetLanguage() const { return options_.language; }
@@ -667,6 +683,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param[in] object_id Object ID specified by the user.
   /// \param[in] owner_address The address of the object's owner.
   /// \param[out] data Buffer for the user to write the object into.
+  /// \param[in] created_by_worker Whether this worker creates the object, as opposed to
+  /// restoring it from a spilled file. Only an object the worker creates records it as
+  /// the producer.
   /// \return Status.
   Status CreateExisting(const std::shared_ptr<Buffer> &metadata,
                         const size_t data_size,
@@ -1501,6 +1520,11 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   void HandlePlasmaObjectReady(rpc::PlasmaObjectReadyRequest request,
                                rpc::PlasmaObjectReadyReply *reply,
                                rpc::SendReplyCallback send_reply_callback);
+
+  /// Implements gRPC server handler.
+  void HandleOnObjectFreed(rpc::OnObjectFreedRequest request,
+                           rpc::OnObjectFreedReply *reply,
+                           rpc::SendReplyCallback send_reply_callback);
 
   /// Creates a new mutable object.
   void HandleRegisterMutableObjectReader(rpc::RegisterMutableObjectReaderRequest request,
@@ -2354,8 +2378,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
     std::string concurrency_group;
   };
 
-  /// Set once on the actor creation path, before any actor method or RPC for the actor
-  /// runs, so it is read without a lock.
+  /// Set on the task execution thread on the actor creation path, before `__init__`
+  /// runs. Read on that thread or by actor methods, which run after it, so no lock is
+  /// needed.
   ProducerFreedCallbackInfo producer_freed_callback_;
 
   // Shutdown synchronization primitives
