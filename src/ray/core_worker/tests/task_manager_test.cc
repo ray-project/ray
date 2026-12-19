@@ -396,10 +396,24 @@ TEST_F(TaskManagerTest, TestRecordsResourceUsageOfSuccessfulTasksOnly) {
 
 // A worker with resource usage enabled can run a task for an owner without it.
 TEST_F(TaskManagerTest, TestIgnoresResourceUsageWhenDisabled) {
+  // Its own, since a TaskManager sets a callback on the reference counter that must not
+  // outlive it.
+  auto reference_counter = std::make_shared<ReferenceCounter>(
+      addr_,
+      publisher_.get(),
+      subscriber_.get(),
+      /*is_node_dead=*/[](const NodeID &) { return false; },
+      /*free_object_on_nodes_async=*/
+      [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
+      *std::make_shared<ray::observability::FakeGauge>(),
+      *std::make_shared<ray::observability::FakeGauge>(),
+      lineage_pinning_enabled_);
+  auto store =
+      std::make_shared<CoreWorkerMemoryStore>(io_context_.GetIoService(), clock_);
   ray::observability::FakeRayEventRecorder recorder;
   TaskManager manager(
-      *store_,
-      *reference_counter_,
+      *store,
+      *reference_counter,
       /*put_in_local_plasma_callback=*/
       [](const RayObject &, const ObjectID &) { return Status::OK(); },
       [](TaskSpecification &, uint32_t) {},
@@ -1694,6 +1708,8 @@ TEST_F(TaskManagerLineageTest, TestRecordsResourceUsageOfTheFirstExecutionOnly) 
   const auto values = fake_task_avg_cpu_cores_->GetTagToValue();
   ASSERT_EQ(values.size(), 1);
   EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
+  // Lets the task manager release the task's lineage.
+  reference_counter_->RemoveLocalReference(spec.ReturnId(0), nullptr);
 }
 
 TEST_F(TaskManagerLineageTest, TestResubmitTaskWithTensorTransportFails) {
