@@ -739,6 +739,30 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         else:
             raise TypeError(f"Unsupported block type: {block_type}")
 
+    def _with_block_index(self, result: Any) -> Any:
+        """Give a newly built Series the index of the pandas block.
+
+        PyArrow-backed functions, random(), uuid() and the like return a Series
+        with a default RangeIndex. pandas aligns by label, so on a block with any
+        other index the values would land on the wrong rows.
+
+        Args:
+            result: The value an expression evaluated to.
+
+        Returns:
+            The value, relabelled if it's a Series with a default RangeIndex.
+        """
+        if (
+            isinstance(result, pd.Series)
+            and isinstance(self.block, pd.DataFrame)
+            and isinstance(result.index, pd.RangeIndex)
+            and result.index.equals(pd.RangeIndex(len(self.block)))
+        ):
+            # A shallow copy, so that the caller's Series isn't modified.
+            result = result.copy(deep=False)
+            result.index = self.block.index
+        return result
+
     def visit_column(self, expr: ColumnExpr) -> Union[BlockColumn, ScalarType]:
         """Visit a column expression and return the column data.
 
@@ -811,7 +835,7 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
                 f"pyarrow.ChunkedArray)"
             )
 
-        return result
+        return self._with_block_index(result)
 
     def visit_alias(self, expr: AliasExpr) -> Union[BlockColumn, ScalarType]:
         """Visit an alias expression and return the renamed result.
@@ -898,7 +922,7 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
 
         block_type = self.block_accessor.block_type()
         if block_type == BlockType.PANDAS:
-            return pd.Series(ids)
+            return self._with_block_index(pd.Series(ids))
         elif block_type == BlockType.ARROW:
             return pa.array(ids)
         else:
@@ -917,13 +941,14 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
             eval_random,
         )
 
-        return eval_random(
+        values = eval_random(
             self.block_accessor.num_rows(),
             self.block_accessor.block_type(),
             seed=expr.seed,
             reseed_after_execution=expr.reseed_after_execution,
             instance_id=expr._instance_id,
         )
+        return self._with_block_index(values)
 
     def visit_uuid(self, expr: UUIDExpr) -> Union[BlockColumn, ScalarType]:
         """Visit a uuid expression and return the result of the operation.
@@ -936,9 +961,10 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         """
         from ray.data._internal.planner.plan_expression.synthetic_impl import eval_uuid
 
-        return eval_uuid(
+        values = eval_uuid(
             self.block_accessor.num_rows(), self.block_accessor.block_type()
         )
+        return self._with_block_index(values)
 
 
 def eval_expr(expr: Expr, block: Block) -> Union[BlockColumn, ScalarType]:
