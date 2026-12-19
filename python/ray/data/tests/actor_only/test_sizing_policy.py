@@ -99,6 +99,15 @@ class _Pool:
     def max_actor_concurrency(self):
         return 1
 
+    def max_tasks_in_flight_per_actor(self):
+        return 2
+
+    def num_serving_actors(self):
+        return self.current
+
+    def num_tasks_waiting_at_actors(self):
+        return 0
+
 
 class _Op:
     def __init__(
@@ -122,6 +131,11 @@ class _Op:
         self.input_dependencies = []
         # Actors per node, as ``actor_counts_by_node`` reports them.
         self.actors_by_node: Dict[str, int] = {}
+        # No task has finished, so the op's tasks count as slow.
+        self.metrics = SimpleNamespace(
+            average_num_inputs_per_task=None,
+            average_total_task_completion_time_s=None,
+        )
 
     @property
     def actor_pool(self):
@@ -211,11 +225,20 @@ def _profiles(ops, next_ops=None):
     )
 
 
+# Queued input deep enough that the upscale ceiling never cuts an upscale.
+_DEEP_BACKLOG = 10_000
+
+
+def _op_state(queued: int) -> Any:
+    """An op state with ``queued`` input blocks."""
+    return SimpleNamespace(total_enqueued_input_blocks=lambda: queued)
+
+
 def _decision_ctx(
     ops, snapshot: ClusterStateSnapshot, *, bottleneck_snapshot, phase
 ) -> DecisionContext:
     return DecisionContext(
-        topology=cast(Any, {op: SimpleNamespace() for op in ops}),
+        topology=cast(Any, {op: _op_state(_DEEP_BACKLOG) for op in ops}),
         phase=phase,
         capacity=first_fit_ledger(snapshot),
         apmo_profiles=cast(Any, _profiles(ops)),
@@ -428,13 +451,15 @@ def test_step_sizes_settle_when_an_op_keeps_turning_around():
 @pytest.mark.parametrize(
     "after, next_delta",
     [
-        # Cut from +5 to +2 (0.2 moved): the next step doubles that, to 0.4.
-        pytest.param(12, 4, id="part-landed"),
+        # All +5 landed: the step doubles, to x2.
+        pytest.param(15, 10, id="all-landed"),
+        # Cut from +5 to +1: the next upscale keeps the 0.5 step it asked for.
+        pytest.param(11, 5, id="one-landed"),
         # Nothing landed: the next try uses the same step.
         pytest.param(10, 5, id="nothing-landed"),
     ],
 )
-def test_step_sizes_adapt_to_what_landed(after, next_delta):
+def test_upscale_keeps_the_step_it_asked_for(after, next_delta):
     op = _op("op")
     steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
     steps.record(op=op, direction=Direction.UP, before=10, after=after)
@@ -681,6 +706,32 @@ def test_wanted_change_steps_an_active_op_from_its_window(
     assert (decision.rule, _delta(decision)) == expected
 
 
+@pytest.mark.parametrize(
+    "queued, expected",
+    [
+        # 4 actors, slow tasks: 2 waiting tasks want 2 more actors, so the
+        # whole step of 2 fits.
+        pytest.param(2, (OpRule.UPSCALE_BOTTLENECK, 2), id="waiting-tasks-step-up"),
+        # Nothing waits, so the ceiling is the 4 serving actors.
+        pytest.param(0, (OpRule.NONE, 0), id="nothing-waiting-no-step"),
+    ],
+)
+def test_wanted_change_caps_a_step_at_the_waiting_tasks(queued, expected):
+    """A step upscale grows an op only as far as its serving actors plus the
+    actors its waiting tasks need."""
+    op = _op("op")
+    policy, _ = _policy([op])
+    ctx = _ctx(
+        [op],
+        bottleneck_snapshot=_bottleneck_snapshot(
+            {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+        ),
+    )
+    ctx.topology = cast(Any, {op: _op_state(queued)})
+    decision = policy.wanted_change(op=op, ctx=ctx)
+    assert (decision.rule, _delta(decision)) == expected
+
+
 def test_wanted_change_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
     busy, named = _op("busy"), _op("named")
     policy, _ = _policy([busy, named])
@@ -811,10 +862,10 @@ def test_decide_adapts_the_step_only_for_a_resize_it_made():
     # The step adapts once the actors land, not at the decision.
     assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
-    # 3 of the 5 actors started: 0.3 moved, so the next step is 0.6.
+    # 3 of the 5 actors started: the cut upscale keeps its 0.5 step.
     op.actor_pool.current = 13
     policy.record_landed_upscales(landed=statuses.on_tick(now=1.0))
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 6
+    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
 
 def test_decide_records_a_downscale_at_the_decision():

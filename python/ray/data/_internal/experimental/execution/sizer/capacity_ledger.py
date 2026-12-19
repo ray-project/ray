@@ -33,6 +33,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
     PLACEMENT_RESOURCE_DIMS,
+    max_placeable_actors,
     pack_actors,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -150,6 +151,22 @@ class ConstraintAwareCapacityLedger:
         schedulable = self._capacity.schedulable_nodes_by_op.get(op, frozenset())
         return [node for node in self.free if node in schedulable]
 
+    def _num_actors_in_free_share(
+        self, op: ExperimentalActorPoolMapOperator, share_fraction: float
+    ) -> Optional[int]:
+        """Count how many of ``op``'s actors fit on its nodes' free room, and
+        return ``share_fraction`` of that count, at least one. Return None
+        when ``op``'s actors request no resources: free room does not limit
+        them."""
+        per_actor = op.actor_pool.per_actor_resource_usage()
+        fits = sum(
+            max_placeable_actors(self.free[node_id], per_actor)
+            for node_id in self.free_nodes(op)
+        )
+        if math.isinf(fits):
+            return None
+        return max(1, math.floor(fits * share_fraction + FIT_EPS))
+
     def _schedulable_slots(
         self, op: ExperimentalActorPoolMapOperator
     ) -> Tuple[Dict, List[Hashable]]:
@@ -168,7 +185,11 @@ class ConstraintAwareCapacityLedger:
     # --- spending -------------------------------------------------------------
 
     def grant_op_up_to(
-        self, op: ExperimentalActorPoolMapOperator, request: ActorPoolScalingRequest
+        self,
+        op: ExperimentalActorPoolMapOperator,
+        request: ActorPoolScalingRequest,
+        *,
+        free_share_fraction: Optional[float] = None,
     ) -> Optional[ScaleUpRequest]:
         """Grant as many of the upscale ``request``'s actors as fit, as a
         request that says where they go, or None if none fit. Debits the grant
@@ -180,6 +201,12 @@ class ConstraintAwareCapacityLedger:
         packed into its PG bundles or slots, or placed on nodes, and the grant
         is cut to the ones that fit. A non-PG op's request names the nodes; a
         PG op's is untargeted, since its placement group picks.
+
+        ``free_share_fraction`` caps the new actors a non-PG op places on
+        nodes at that fraction of the free room left on its nodes
+        (``_num_actors_in_free_share``), so one upscale does not take all of
+        it. The actors it cuts count in the shortfall. ``make_room`` fits them in free room first, so it
+        removes no actors for them while free room is left.
         """
         assert not self._upscales_done, "upscale granted after room making began"
         want = request.delta
@@ -214,6 +241,13 @@ class ConstraintAwareCapacityLedger:
                 )
             )
         else:
+            num_actors_in_free_share = (
+                self._num_actors_in_free_share(op, free_share_fraction)
+                if free_share_fraction is not None
+                else None
+            )
+            if num_actors_in_free_share is not None:
+                num_new = min(num_new, num_actors_in_free_share)
             nodes = (
                 self._placement.place_upscale(
                     op,

@@ -1,12 +1,19 @@
-"""How far an op may upscale: its pool's max size, or the actors its
-remaining work can use once every upstream op has completed."""
+"""The upscale ceiling: the most actors an op may upscale to.
+
+The ceiling is the op's serving actors plus the actors its waiting tasks
+need. A waiting task is queued input, or a task in flight that waits behind a
+running task on its actor. Slow tasks get an actor per task slot, so they run
+in parallel. Fast tasks fill each new actor to its max tasks in flight, so
+they wait at fewer actors and keep their locality. An op with no waiting
+tasks does not grow.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
-from ray.data._internal.execution.execution_flags import SIZER_UTIL_THRESHOLD
+from ray.data._internal.execution import execution_flags
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.streaming_executor_state import OpState
@@ -16,48 +23,44 @@ if TYPE_CHECKING:
 
 
 def upscale_ceiling(
-    *, op: "ExperimentalActorPoolMapOperator", op_state: Optional["OpState"]
-) -> int:
-    """Most actors ``op`` may upscale to: its pool's bounded max size, or
-    fewer once every upstream op has completed and its remaining work needs
-    fewer. Every upscale stays within it. Without an ``op_state`` only the
-    pool bounds it."""
-    ceiling = op.actor_pool.bounded_max_size()
-    remaining = (
-        None if op_state is None else remaining_work_cap(op=op, op_state=op_state)
-    )
-    return ceiling if remaining is None else min(ceiling, remaining)
-
-
-def remaining_work_cap(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
-) -> Optional[int]:
-    """Most actors ``op`` can still use, or None while more input can come.
-
-    Once every upstream op has completed, the op's backlog (queued plus
-    in-flight inputs) is all the work it has left.
-    """
-    upstream = op.input_dependencies
-    if not upstream or not all(dep.has_completed() for dep in upstream):
-        return None
-    return max(op.actor_pool.min_size(), backlog_actor_target(op=op, op_state=op_state))
+) -> int:
+    """Most actors ``op`` may upscale to: its serving actors plus
+    ``backlog_actor_target``, clamped to the pool's [min size, bounded max
+    size]."""
+    pool = op.actor_pool
+    want = pool.num_serving_actors() + backlog_actor_target(op=op, op_state=op_state)
+    return min(pool.bounded_max_size(), max(pool.min_size(), want))
 
 
 def backlog_actor_target(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
 ) -> int:
-    """Actors needed to work through what this op currently has.
+    """Actors needed for this op's waiting tasks: its queued tasks plus its
+    tasks in flight that wait behind a running task.
 
-    Counts in-flight tasks as well as the queue: a well-sized steady-state
-    pool has a shallow queue but deep in-flight work, and demand that
-    collapsed the moment the queue drained would sawtooth. Divided by what
-    one actor can run concurrently at the target utilization.
+    Each new actor takes ``max_actor_concurrency`` waiting tasks when the
+    op's tasks are slow, and ``max_tasks_in_flight_per_actor`` when they are
+    fast (``tasks_are_slow``).
     """
     pool = op.actor_pool
     avg = op.metrics.average_num_inputs_per_task or 1
-    enqueued = op_state.total_enqueued_input_blocks()
-    expected = math.ceil(enqueued / avg)
-    total_tasks = pool.num_tasks_in_flight() + expected
-    return math.ceil(
-        total_tasks / (pool.max_actor_concurrency() * SIZER_UTIL_THRESHOLD)
+    queued = math.ceil(op_state.total_enqueued_input_blocks() / avg)
+    waiting = queued + pool.num_tasks_waiting_at_actors()
+    per_actor = (
+        pool.max_actor_concurrency()
+        if tasks_are_slow(op)
+        else pool.max_tasks_in_flight_per_actor()
     )
+    return math.ceil(waiting / max(1, per_actor))
+
+
+def tasks_are_slow(op: "ExperimentalActorPoolMapOperator") -> bool:
+    """Whether ``op``'s tasks take at least
+    ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S`` on average. Tasks count as slow until
+    one finishes, and never count as slow while the threshold is unset."""
+    threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+    if threshold_s is None:
+        return False
+    duration_s = op.metrics.average_total_task_completion_time_s
+    return duration_s is None or duration_s >= threshold_s
