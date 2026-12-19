@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import functools
+import numbers
 import uuid as builtin_uuid
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -265,6 +267,10 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
         A naive midnight ``datetime`` compared with a date column becomes that
         date. It compares the same, and only a literal of the column's type
         lets PyArrow skip Parquet row groups by their statistics.
+
+        An integer compared with a decimal column becomes a ``Decimal``.
+        PyArrow can't bind an int64 literal to a decimal column (it raises
+        "Precision is not great enough"), while Ray's row filter compares them.
         """
         side, other = side._unalias(), other._unalias()
         if isinstance(side, LiteralExpr) and isinstance(other, ColumnExpr):
@@ -278,6 +284,13 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
                 and pyarrow.types.is_date(other_type)
             ):
                 return pc.scalar(value.date())
+            if (
+                isinstance(value, numbers.Integral)
+                and not isinstance(value, bool)
+                and other_type is not None
+                and pyarrow.types.is_decimal(other_type)
+            ):
+                return pc.scalar(decimal.Decimal(int(value)))
         return self.visit(side)
 
     def visit_column(self, expr: "ColumnExpr") -> "pyarrow.compute.Expression":
@@ -298,6 +311,20 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
                     if isinstance(right_value, list)
                     else pa.array([right_value])
                 )
+                left_type = (
+                    expr.left.get_type(self._schema)
+                    if self._schema is not None
+                    else None
+                )
+                if (
+                    left_type is not None
+                    and pa.types.is_float32(left_type)
+                    and pa.types.is_float64(right.type)
+                ):
+                    # Ray's row filter casts the values to the column's type.
+                    # Left float64, PyArrow's statistics check reads a float32
+                    # minimum like 0.1 as just above 0.1 and skips its row group.
+                    right = right.cast(left_type)
             else:
                 raise ValueError(
                     f"is_in/not_in operations require the right operand to be a "
@@ -523,7 +550,10 @@ class Expr(ABC):
                 arithmetic computes the same values as Ray Data does on a
                 block, and a date column compared with a midnight
                 ``datetime`` gets a date literal, which Parquet statistics can
-                skip row groups by. Without it, PyArrow's own rules apply:
+                skip row groups by. An int compared with a decimal column
+                becomes a ``Decimal``, and float64 ``is_in`` values against a
+                float32 column become float32, so both compare as Ray Data
+                does on a block. Without it, PyArrow's own rules apply:
                 integer ``/`` truncates and a number takes the column's width.
 
         Returns:
