@@ -2153,7 +2153,7 @@ def test_dead_actor_is_released_before_its_task_is_reversed():
         _make_bundle(100),
         task_index=0,
         exception=ray.exceptions.RayActorError(),
-        inputs_reused_by_retry=None,
+        reused_input_refs=(),
         actor_to_return=mock.Mock(name="actor"),
     )
 
@@ -2177,7 +2177,7 @@ def test_dead_actor_is_released_when_reconstruction_could_not_start():
         exception=LineageReconstructionError(
             ray.exceptions.RayActorError(), "reconstruction is disabled"
         ),
-        inputs_reused_by_retry=None,
+        reused_input_refs=(),
         actor_to_return=actor,
     )
 

@@ -15,6 +15,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -49,10 +50,7 @@ from ray.data.context import DataContext
 from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
 
 if TYPE_CHECKING:
-    from ray.data._internal.execution.lineage_tracker import (
-        InputsReusedByRetry,
-        LineageTracker,
-    )
+    from ray.data._internal.execution.lineage_tracker import LineageTracker
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
     from ray.data._internal.execution.resource_bank import ResourceBankBase
     from ray.data.block import BlockMetadataWithSchema
@@ -175,16 +173,19 @@ class TaskExecDriverStats:
     task_output_backpressure_s: float
 
 
-# Called as (exception, worker_stats, driver_stats, aborted). ``aborted`` is True
-# only for a task torn down because lineage reconstruction is rebuilding its lost
-# output; ``exception`` is then the lost-object error (see
-# ``DataOpTask.mark_aborted``).
+# Called as (exception, worker_stats, driver_stats, aborted, reused_input_refs).
+# ``aborted`` is True only for a task torn down because lineage reconstruction is
+# rebuilding its lost output; ``exception`` is then the lost-object error, and
+# ``reused_input_refs`` are the task's input blocks that its retry reuses, which
+# the operator keeps for the retry instead of releasing. They are empty otherwise
+# (see ``DataOpTask.mark_aborted``).
 TaskDoneCallbackType = Callable[
     [
         Optional[Exception],
         Optional[TaskExecWorkerStats],
         Optional[TaskExecDriverStats],
         bool,
+        Sequence[ray.ObjectRef],
     ],
     None,
 ]
@@ -241,7 +242,7 @@ class DataOpTask(OpTask):
         block_ref_counter: BlockRefCounter,
         producer_id: str,
         output_ready_callback: Callable[[RefBundle], None] = lambda bundle: None,
-        task_done_callback: TaskDoneCallbackType = lambda exc, worker_stats, driver_stats, aborted: None,
+        task_done_callback: TaskDoneCallbackType = lambda exc, worker_stats, driver_stats, aborted, reused_input_refs: None,
         block_ready_callback: Callable[
             [ray.ObjectRef[Block]], None
         ] = lambda block_ref: None,
@@ -301,7 +302,6 @@ class DataOpTask(OpTask):
         self._producer_id: str = producer_id
         self._lineage_task_id = lineage_task_id
         self._reconstruction_plan_ids: FrozenSet[str] = reconstruction_plan_ids
-        self._inputs_reused_by_retry: Optional["InputsReusedByRetry"] = None
 
         # If the generator hasn't produced block metadata yet, or if the block metadata
         # object isn't available after we get a reference, we need store the pending
@@ -544,12 +544,6 @@ class DataOpTask(OpTask):
         return self._reconstruction_plan_ids
 
     @property
-    def inputs_reused_by_retry(self) -> Optional["InputsReusedByRetry"]:
-        """The inputs this task's retry reuses, set by ``mark_aborted`` for the
-        done-callback to read; None otherwise."""
-        return self._inputs_reused_by_retry
-
-    @property
     def has_finished(self) -> bool:
         return self._state is TaskGeneratorState.FINISHED
 
@@ -621,6 +615,7 @@ class DataOpTask(OpTask):
                 None,  # TaskExecStats
                 None,  # TaskExecDriverStats
                 False,  # aborted
+                (),  # reused_input_refs
             )
         else:
             self._task_done_callback(
@@ -632,6 +627,7 @@ class DataOpTask(OpTask):
                     task_output_backpressure_s=self._total_output_backpressure_s,
                 ),
                 False,  # aborted
+                (),  # reused_input_refs
             )
         self._state = TaskGeneratorState.FINISHED
 
@@ -639,7 +635,7 @@ class DataOpTask(OpTask):
         self,
         exception: Exception,
         aborted_for_reconstruction: bool = False,
-        inputs_reused_by_retry: Optional["InputsReusedByRetry"] = None,
+        reused_input_refs: Sequence[ray.ObjectRef] = (),
     ) -> None:
         """Tear down a task whose output was lost, without reading its stream.
 
@@ -647,10 +643,10 @@ class DataOpTask(OpTask):
         ``aborted_for_reconstruction``, lineage reconstruction is re-running the
         task to rebuild its lost output, so the done-callback gets
         ``aborted=True`` and the operator doesn't count the task as finished or
-        failed: the re-run task is counted instead. ``inputs_reused_by_retry``
-        are inputs the re-run reuses: the done-callback reads them from
-        ``inputs_reused_by_retry`` and keeps them for the re-run instead of
-        releasing them.
+        failed: the re-run task is counted instead. ``reused_input_refs`` are
+        the task's input blocks that the re-run reuses: the done-callback gets
+        them, and the operator keeps them for the re-run instead of releasing
+        them.
 
         Transitions the task to FINISHED and runs the normal done-callback
         so the owning operator releases every resource the task reserved --
@@ -668,13 +664,13 @@ class DataOpTask(OpTask):
         # Only lineage reconstruction re-runs a task, so only a lineage-tracked
         # task can be aborted for it.
         assert not aborted_for_reconstruction or self.is_lineage_tracked
-        assert inputs_reused_by_retry is None or aborted_for_reconstruction
-        self._inputs_reused_by_retry = inputs_reused_by_retry
+        assert not reused_input_refs or aborted_for_reconstruction
         self._task_done_callback(
             exception,
             None,  # TaskExecStats
             None,  # TaskExecDriverStats
             aborted_for_reconstruction,  # aborted
+            reused_input_refs,
         )
         self._state = TaskGeneratorState.FINISHED
 

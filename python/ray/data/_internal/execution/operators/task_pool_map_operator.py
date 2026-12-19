@@ -1,12 +1,12 @@
 import copy
 import math
 import warnings
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from ray.data._internal.execution.lineage_tracker import InputsReusedByRetry
+    import ray
 
 from typing_extensions import override
 
@@ -292,7 +292,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             inputs: RefBundle,
             task_index: int,
             exception: Optional[Exception],
-            inputs_reused_by_retry: Optional["InputsReusedByRetry"],
+            reused_input_refs: Sequence["ray.ObjectRef"],
         ) -> None:
             self._current_logical_usage = self._current_logical_usage.subtract(
                 logical_usage

@@ -10,6 +10,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -607,6 +608,7 @@ class GPUShuffleOperator(PhysicalOperator, SubProgressBarMixin):
             worker_stats=None,
             driver_stats=None,
             aborted: bool = False,
+            reused_input_refs: Sequence[ray.ObjectRef] = (),
             rank: int = -1,
         ) -> None:
             self._extraction_tasks.pop(rank, None)

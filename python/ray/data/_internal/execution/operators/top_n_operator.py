@@ -9,6 +9,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Union,
     cast,
 )
@@ -327,6 +328,7 @@ class TopNMergeOperator(InternalQueueOperatorMixin, PhysicalOperator):
         task_exec_stats: Optional[TaskExecWorkerStats],
         task_exec_driver_stats: Optional[TaskExecDriverStats],
         aborted: bool,
+        reused_input_refs: Sequence[ray.ObjectRef],
     ) -> None:
         assert self._merge.task is not None
         self._metrics.on_task_finished(

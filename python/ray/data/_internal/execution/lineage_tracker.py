@@ -114,20 +114,6 @@ class ParentBlockOutput:
     output_index: OutputIndex
 
 
-@dataclass(frozen=True)
-class InputsReusedByRetry:
-    """The inputs a failed task's retry reuses. The failed attempt's abort
-    carries them to its operator, which hands them to their producer to
-    withhold for the retry instead of releasing them."""
-
-    # The failed task.
-    lineage_task_id: LineageTaskId
-    # The plan that retries it.
-    reconstruction_plan_id: ReconstructionPlanId
-    # The reused inputs, in the task's input order.
-    reused_inputs: Tuple[ParentBlockOutput, ...]
-
-
 @dataclass(eq=False, repr=False)
 class TaskNode:
     """A node within the lineage graph tracking the children and parents of a task.

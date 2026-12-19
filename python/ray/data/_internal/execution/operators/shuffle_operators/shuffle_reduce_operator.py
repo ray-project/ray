@@ -2,7 +2,7 @@ import functools
 import logging
 import typing
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import pyarrow as pa
 
@@ -442,6 +442,7 @@ class ShuffleReduceOp(PhysicalOperator):
         task_exec_stats: Optional[TaskExecWorkerStats],
         task_exec_driver_stats: Optional[TaskExecDriverStats],
         aborted: bool,
+        reused_input_refs: Sequence[ray.ObjectRef],
     ) -> None:
         """Callback when a reduce task finishes (with or without exception)."""
         for input_bundle in input_bundles:

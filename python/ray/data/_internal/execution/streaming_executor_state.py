@@ -18,8 +18,10 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
+    cast,
 )
 
 import ray
@@ -45,7 +47,6 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     is_data_lineage_recoverable_error,
 )
 from ray.data._internal.execution.lineage_tracker import (
-    InputsReusedByRetry,
     LineageTaskId,
     ParentBlockOutput,
     ReconstructionPlanId,
@@ -768,7 +769,7 @@ def _reconstruct_lost_object(
     lineage_task_id: LineageTaskId,
     failed_plan_ids: FrozenSet[ReconstructionPlanId],
     lost_error: Exception,
-    abort_failed_task: Optional[Callable[[Optional[InputsReusedByRetry]], None]] = None,
+    abort_failed_task: Optional[Callable[[Sequence[ray.ObjectRef]], None]] = None,
     failed_task: Optional[Tuple["ExperimentalActorPoolMapOperator", int]] = None,
 ) -> None:
     """Plan and trigger a reconstruction for a task that hit a lost object.
@@ -785,9 +786,10 @@ def _reconstruct_lost_object(
        traces the plan to the seeds to re-run, skipping the parents of the
        reused inputs.
     2. Look up each seed's retained input and operator.
-    3. Abort the failed attempt. The abort hands the reused inputs to their
-       producer operator, which withholds them and releases the retry's input
-       set if they complete it, and stops charging the rest of its inputs.
+    3. Hand the reused inputs to their producer operator, which withholds
+       them and releases the retry's input set if they complete it. Then
+       abort the failed attempt with the reused inputs, so its operator stops
+       charging only the rest of its inputs.
     4. Re-inject each seed's input, or add the plan to its queued re-run.
 
     Args:
@@ -798,8 +800,8 @@ def _reconstruct_lost_object(
         failed_plan_ids: The plans the task served, or empty for a fresh attempt.
         lost_error: The error raised when reading the lost object.
         abort_failed_task: Called once reconstruction can start, before any seed
-            input is re-injected, with the inputs the failed task's retry
-            reuses, or None. Not called if reconstruction can't start.
+            input is re-injected, with the failed task's input blocks that its
+            retry reuses. Not called if reconstruction can't start.
             External consumer tasks run outside the executor and have no task to
             abort, so they leave it unset.
         failed_task: The failed task's operator and task index. Given on the
@@ -820,7 +822,7 @@ def _reconstruct_lost_object(
     # re-executed only for the plans whose trace returned it.
     seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
     reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
-    reused_inputs: List[ParentBlockOutput] = []
+    reused_inputs: Dict[ParentBlockOutput, RefBundle] = {}
     if failed_task is not None:
         failed_op, task_index = failed_task
         reused_inputs = failed_op.reusable_inputs_of_failed_task(task_index, lost_error)
@@ -875,20 +877,34 @@ def _reconstruct_lost_object(
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
-    inputs_reused_by_retry = None
     if reused_inputs:
-        assert failed_task is not None and abort_failed_task is not None
+        assert failed_task is not None
         failed_op, _ = failed_task
         # The tracker reuses inputs only for a task no other plan needs.
         (reconstruction_plan_id,) = reconstruction_plan_ids
+        # ``reusable_inputs_of_failed_task`` reuses inputs only from an
+        # actor-only producer.
+        producer = cast(
+            "ExperimentalActorPoolMapOperator", failed_op.input_dependencies[0]
+        )
         # The producer's output queue gets the retry's input, so the producer
         # and everything downstream are reopened, as for a re-injected seed.
-        _clear_downstream_completion_state(topology, failed_op.input_dependencies[0])
-        inputs_reused_by_retry = InputsReusedByRetry(
-            lineage_task_id, reconstruction_plan_id, tuple(reused_inputs)
+        _clear_downstream_completion_state(topology, producer)
+        released = producer.withhold_reused_inputs(
+            reconstruction_plan_id, lineage_task_id, reused_inputs
+        )
+        logger.info(
+            "[lineage-reconstruction] Task %s reuses %d of its input block(s) for "
+            "plan %s. %s",
+            lineage_task_id,
+            len(reused_inputs),
+            reconstruction_plan_id,
+            "Its input set is complete, so its retry is queued now."
+            if released
+            else "They are withheld until the rest are rebuilt.",
         )
     if abort_failed_task is not None:
-        abort_failed_task(inputs_reused_by_retry)
+        abort_failed_task([bundle.blocks[0].ref for bundle in reused_inputs.values()])
 
     for seed_id, seed_op, seed_input in resubmissions:
         # Clear the completion state of the seed op and everything downstream so a
@@ -1041,10 +1057,10 @@ def recover_or_count_lost_output(
             error,
             # Abort the task so the operator releases every resource it reserved. It's
             # not counted as failed since its lost output is being reconstructed.
-            abort_failed_task=lambda inputs_reused_by_retry: task.mark_aborted(
+            abort_failed_task=lambda reused_input_refs: task.mark_aborted(
                 error,
                 aborted_for_reconstruction=True,
-                inputs_reused_by_retry=inputs_reused_by_retry,
+                reused_input_refs=reused_input_refs,
             ),
             failed_task=failed_task,
         )

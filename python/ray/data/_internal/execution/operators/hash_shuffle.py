@@ -21,6 +21,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -1122,6 +1123,7 @@ class HashShufflingOperatorBase(PhysicalOperator, SubProgressBarMixin):
             task_exec_stats: Optional[TaskExecWorkerStats],
             task_exec_driver_stats: Optional[TaskExecDriverStats],
             aborted: bool,
+            reused_input_refs: Sequence[ray.ObjectRef],
         ):
             # NOTE: `TaskExecStats` could be null in case there's no blocks
             #       emitted (current limitation, since it's emitted along with

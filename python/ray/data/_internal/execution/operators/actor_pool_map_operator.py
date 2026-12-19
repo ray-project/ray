@@ -16,6 +16,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -28,10 +29,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from ray.data._internal.execution.block_ref_counter import BlockRefCounter
-    from ray.data._internal.execution.lineage_tracker import (
-        InputsReusedByRetry,
-        LineageTracker,
-    )
+    from ray.data._internal.execution.lineage_tracker import LineageTracker
     from ray.data._internal.execution.resource_bank import ResourceBankBase
 import ray
 from ray.actor import ActorHandle
@@ -625,7 +623,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                 inputs: RefBundle,
                 task_index: int,
                 exception: Optional[Exception],
-                inputs_reused_by_retry: Optional["InputsReusedByRetry"],
+                reused_input_refs: Sequence[ray.ObjectRef],
                 actor_to_return: ActorHandle,
             ):
                 # Return the actor that was running the task to the pool.

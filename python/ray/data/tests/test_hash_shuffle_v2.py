@@ -902,7 +902,7 @@ def test_disk_shuffle_reduce_op_emits_partitions_in_order(restore_data_context):
     for partition_id in (1, 0):
         op._handle_reduce_output_ready(partition_id, outputs[partition_id])
         assert op.has_next() == (partition_id == 0)
-        op._handle_reduce_done(partition_id, None, None, None, False)
+        op._handle_reduce_done(partition_id, None, None, None, False, ())
 
     assert [op.get_next() for _ in range(2)] == outputs
     assert not op.has_next()
