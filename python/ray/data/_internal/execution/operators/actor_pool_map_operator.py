@@ -86,6 +86,10 @@ from ray.util.debug import log_once
 from ray.util.scheduling_strategies import SchedulingStrategyT
 
 logger = logging.getLogger(__name__)
+# Reused across executions so that rerunning the same pipeline doesn't build
+# and register a new actor class with Ray every time (see #68527).
+_MAP_WORKER_CLS_CACHE: Dict[str, type] = {}
+_ACTOR_CLS_CACHE: Dict[type, Any] = {}
 
 _ACTOR_STATE_DEAD = gcs_pb2.ActorTableData.ActorState.DEAD
 _ACTOR_STATE_ALIVE = gcs_pb2.ActorTableData.ActorState.ALIVE
@@ -342,7 +346,11 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         dynamically create a new class per operator with a unique name.
         Overridable so a backend can further configure the class.
         """
-        return type(map_worker_cls_name, (_MapWorker,), {})
+        cls = _MAP_WORKER_CLS_CACHE.get(map_worker_cls_name)
+        if cls is None:
+            cls = type(map_worker_cls_name, (_MapWorker,), {})
+            _MAP_WORKER_CLS_CACHE[map_worker_cls_name] = cls
+        return cls
 
     def _apply_default_actor_task_remote_args(
         self,
@@ -389,7 +397,13 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
 
-        self._actor_cls = ray.remote(**self._ray_remote_args)(self._map_worker_cls)
+        # Settings are applied per actor via .options() in _start_actor, so the
+        # class can be registered with Ray once and reused across executions.
+        actor_cls = _ACTOR_CLS_CACHE.get(self._map_worker_cls)
+        if actor_cls is None:
+            actor_cls = ray.remote(self._map_worker_cls)
+            _ACTOR_CLS_CACHE[self._map_worker_cls] = actor_cls
+        self._actor_cls = actor_cls
         self._scale_to_initial_size()
         self.wait_for_min_actors()
 
