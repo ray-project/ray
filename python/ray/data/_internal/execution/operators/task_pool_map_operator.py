@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from ray.data._internal.execution.lineage_tracker import InputsReusedByRetry
+
 from typing_extensions import override
 
 from ray.data._internal.execution.bundle_queue import (
@@ -287,7 +289,10 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         self._current_logical_usage = self._current_logical_usage.add(logical_usage)
 
         def task_done_callback(
-            inputs: RefBundle, task_index: int, exception: Optional[Exception]
+            inputs: RefBundle,
+            task_index: int,
+            exception: Optional[Exception],
+            inputs_reused_by_retry: Optional["InputsReusedByRetry"],
         ) -> None:
             self._current_logical_usage = self._current_logical_usage.subtract(
                 logical_usage

@@ -972,7 +972,7 @@ def test_lost_reconstruction_task_is_re_traced_under_its_plan(
         consumer_task_id,
         consumer_task.reconstruction_plan_ids,
         lost_error,
-        abort_failed_task=lambda: consumer_task.mark_aborted(
+        abort_failed_task=lambda inputs_reused_by_retry: consumer_task.mark_aborted(
             lost_error, aborted_for_reconstruction=True
         ),
     )

@@ -16,6 +16,7 @@ from ray.data._internal.execution.interfaces.ref_bundle import (
     ReconstructionStamp,
 )
 from ray.data._internal.execution.lineage_tracker import (
+    InputsReusedByRetry,
     LineageTracker,
     ParentBlockOutput,
 )
@@ -57,7 +58,6 @@ def _op(op_id: str, bank: Any, tracker: Optional[LineageTracker]) -> Any:
     op._output_queue = DrainingActorPriorityBundleQueue()
     op._task_ray_id = {}
     op._withheld_producer = {}
-    op._inputs_reused_on_abort = {}
     op._data_tasks = {}
     op._reconstruction_outputs = {}
     op._batched_plans = {}
@@ -261,7 +261,7 @@ def test_orphans_go_to_the_actor_with_the_most_output_budget(
 
 def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
     """Register ``CHILD``'s failure, reusing the inputs at ``reused``, and
-    hand them to the producer, as the executor does right before the abort.
+    abort it with them, as the executor does.
 
     Args:
         reused: Indices of the inputs the child's retry reuses.
@@ -269,8 +269,7 @@ def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
             ``OTHER_PRODUCER``, the only serving actor, adopts.
 
     Returns:
-        The bank, the producer, the consumer, the plan and whether the child
-        was released.
+        The bank, the producer, the consumer and the plan.
     """
     tracker = _first_run()
     bank, producer, consumer = _ops(tracker)
@@ -281,17 +280,23 @@ def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
     producer.actor_pool.serving_actor_ids_on_node.return_value = [OTHER_PRODUCER]
     reused_slots = [SLOTS[index] for index in reused]
     _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(reused_slots))
-    released = consumer.withhold_inputs_for_retry(0, plan, reused_slots)
-    return bank, producer, consumer, plan, released
+    consumer._task_ray_id[0] = "task-0"
+    consumer._on_task_done(
+        consumer._metrics.running_task_inputs.return_value,
+        0,
+        _lost_error(),
+        InputsReusedByRetry(CHILD, plan, tuple(reused_slots)),
+        actor_to_return=MagicMock(),
+    )
+    return bank, producer, consumer, plan
 
 
 def test_partly_reused_input_waits_withheld_in_the_producer():
     """Two of three inputs are reused: the producer withholds them, charged
     and attributed to their actors, and releases nothing until the lost one is
     rebuilt."""
-    bank, producer, _, plan, released = _hand_off([0, 2], orphans={0})
+    bank, producer, _, plan = _hand_off([0, 2], orphans={0})
 
-    assert not released
     assert not producer._output_queue.has_next()
     held = producer._reconstruction_outputs[plan]
     assert {slot: bundle.blocks for slot, bundle in held.items()} == {
@@ -311,9 +316,8 @@ def test_wholly_reused_input_is_released_at_once():
     """Every input is reused: the producer releases them at once as the
     child's stamped retry, and records it as the consumer's queued retry so a
     later plan can join it."""
-    _, producer, consumer, plan, released = _hand_off([0, 1, 2])
+    _, producer, consumer, plan = _hand_off([0, 1, 2])
 
-    assert released
     retry = producer._output_queue.get_next()
     assert not producer._output_queue.has_next()
     assert retry.block_refs == [entry.ref for entry in _BLOCKS]
@@ -328,20 +332,11 @@ def test_wholly_reused_input_is_released_at_once():
 def test_aborted_task_leaves_its_reused_inputs_charged():
     """The failed attempt's abort stops charging only the inputs its retry
     doesn't reuse."""
-    bank, _, consumer, _, _ = _hand_off([0, 2])
-    consumer._task_ray_id[0] = "task-0"
-
-    consumer._on_task_done(
-        consumer._metrics.running_task_inputs.return_value,
-        0,
-        None,
-        actor_to_return=MagicMock(),
-    )
+    bank, _, _, _ = _hand_off([0, 2])
 
     assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
         _BLOCKS[1].ref
     ]
-    assert consumer._inputs_reused_on_abort == {}
 
 
 if __name__ == "__main__":

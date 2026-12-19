@@ -152,7 +152,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
         failed_task=None,
     ):
         reconstructed.append(lineage_task_id)
-        abort_failed_task()
+        abort_failed_task(None)
 
     monkeypatch.setattr(
         "ray.data._internal.execution.streaming_executor_state."
