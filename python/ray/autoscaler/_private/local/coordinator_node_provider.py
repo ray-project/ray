@@ -3,9 +3,6 @@ import logging
 from http.client import RemoteDisconnected
 from typing import Dict
 
-from ray._private.authentication.http_token_authentication import (
-    format_authentication_http_error,
-)
 from ray.autoscaler.node_provider import NodeProvider
 from ray.autoscaler.tags import TAG_RAY_CLUSTER_NAME
 from ray.exceptions import AuthenticationError
@@ -72,9 +69,17 @@ class CoordinatorSenderNodeProvider(NodeProvider):
             )
             raise
 
-        auth_error = format_authentication_http_error(r.status_code, r.reason)
-        if auth_error:
-            raise AuthenticationError(auth_error)
+        if r.status_code in (401, 403):
+            problem = (
+                "requires an auth token, but this machine has none"
+                if r.status_code == 401
+                else "rejected this machine's auth token"
+            )
+            raise AuthenticationError(
+                f"The coordinator server at {self.coordinator_address} {problem}. "
+                "Put the coordinator server's token in ~/.ray/auth_token, or set "
+                "RAY_AUTH_TOKEN_PATH to a file that holds it."
+            )
         r.raise_for_status()
         response = r.json()
         return response

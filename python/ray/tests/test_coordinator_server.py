@@ -16,9 +16,6 @@ import requests
 from ray._common.network_utils import build_address, find_free_port
 from ray._common.test_utils import wait_for_condition
 from ray._common.utils import get_default_ray_temp_dir
-from ray._private.authentication.authentication_constants import (
-    TOKEN_AUTH_ERROR_MESSAGE,
-)
 from ray._private.authentication.http_token_authentication import (
     get_auth_headers_if_auth_enabled,
 )
@@ -462,11 +459,16 @@ def _accepts_connections(port: int) -> bool:
 
 
 def _call(
-    address: str, body: bytes, headers: Optional[Dict[str, str]] = None
+    address: str,
+    body: bytes,
+    headers: Optional[Dict[str, str]] = None,
+    method: str = "GET",
 ) -> requests.Response:
     if headers is None:
         headers = get_auth_headers_if_auth_enabled({})
-    return requests.get(f"http://{address}", data=body, headers=headers, timeout=10)
+    return requests.request(
+        method, f"http://{address}", data=body, headers=headers, timeout=10
+    )
 
 
 @pytest.mark.parametrize(
@@ -478,14 +480,18 @@ def _call(
         (False, {}, 200),
     ],
 )
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
 def test_coordinator_server_requires_token_when_auth_enabled(
-    enable_token_auth: bool, headers: Optional[Dict[str, str]], expected_status: int
+    enable_token_auth: bool,
+    headers: Optional[Dict[str, str]],
+    expected_status: int,
+    method: str,
 ) -> None:
     with hold_test_auth_mode(enable_token_auth), _coordinator_server(
         ["10.0.0.1"]
     ) as address:
         body = json.dumps({"type": "non_terminated_nodes", "args": [{}]}).encode()
-        assert _call(address, body, headers).status_code == expected_status
+        assert _call(address, body, headers, method).status_code == expected_status
 
 
 @pytest.mark.parametrize(
@@ -565,8 +571,12 @@ def test_coordinator_sender_raises_auth_error_on_rejected_token(
         provider = CoordinatorSenderNodeProvider(
             {"coordinator_address": address}, "cluster"
         )
-        with pytest.raises(AuthenticationError, match="Authentication failed"):
+        with pytest.raises(AuthenticationError) as exc_info:
             provider.non_terminated_nodes({})
+        assert (
+            f"The coordinator server at {address} rejected this machine's auth token"
+            in str(exc_info.value)
+        )
 
 
 @pytest.mark.parametrize("coordinator_auth_mode", ["disabled", "token"])
@@ -590,7 +600,9 @@ def test_coordinator_sender_without_a_token(
         else:
             with pytest.raises(AuthenticationError) as exc_info:
                 provider.non_terminated_nodes({})
-            assert TOKEN_AUTH_ERROR_MESSAGE in str(exc_info.value)
+            assert f"The coordinator server at {address} requires an auth token" in str(
+                exc_info.value
+            )
 
 
 @pytest.mark.parametrize("client_auth_mode", ["token", "disabled"])

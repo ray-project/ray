@@ -95,20 +95,15 @@ def runner_handler(node_provider):
                 self.send_header(key, value)
             self.end_headers()
 
-        def do_HEAD(self):
-            """HTTP HEAD handler method."""
-            self._do_header()
-
-        def do_GET(self):
-            """Processes requests from remote CoordinatorSenderNodeProvider."""
+        def _authorize(self) -> bool:
             if is_token_auth_enabled():
                 auth_header = self.headers.get(AUTHORIZATION_HEADER_NAME)
                 if not auth_header:
                     self.send_error(401, "Missing authentication token")
-                    return
+                    return False
                 if not validate_request_token(auth_header):
                     self.send_error(403, "Invalid authentication token")
-                    return
+                    return False
             elif (
                 self.headers.get(AUTHORIZATION_HEADER_NAME)
                 and not warned_of_ignored_token.is_set()
@@ -120,6 +115,17 @@ def runner_handler(node_provider):
                     "clusters use token authentication, restart it without "
                     "RAY_AUTH_MODE=disabled."
                 )
+            return True
+
+        def do_HEAD(self):
+            """HTTP HEAD handler method."""
+            if self._authorize():
+                self._do_header()
+
+        def do_GET(self):
+            """Processes requests from remote CoordinatorSenderNodeProvider."""
+            if not self._authorize():
+                return
             if self.headers["content-length"]:
                 raw_data = (
                     self.rfile.read(int(self.headers["content-length"]))
