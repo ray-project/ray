@@ -546,6 +546,7 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
       *task_by_state_gauge_,
       *total_lineage_bytes_gauge_,
       *task_retry_submissions_counter_,
+      task_resource_usage_metrics_.get(),
       /*free_actor_object_callback=*/
       [this](const ObjectID &object_id) {
         auto core_worker = GetCoreWorker();
@@ -909,6 +910,9 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
       new ray::stats::Count(GetObjectRecoveryAttemptsCountMetric()));
   task_retry_submissions_counter_ = std::unique_ptr<ray::stats::Count>(
       new ray::stats::Count(GetTaskRetrySubmissionsCountMetric()));
+  if (RayConfig::instance().enable_task_resource_usage()) {
+    task_resource_usage_metrics_ = CreateTaskResourceUsageMetrics();
+  }
   scheduler_placement_time_percentile_ms_ = GetSchedulerPlacementTimePercentileMsMetric();
 
   // Dependencies for the RayTaskEventRecorder.

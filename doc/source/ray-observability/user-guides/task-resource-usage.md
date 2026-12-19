@@ -1,0 +1,82 @@
+---
+myst:
+  html_meta:
+    description: "Measure the CPU cores and memory that Ray tasks use, and use the results to set num_cpus and memory. Covers how to turn on the metrics, how to read them, and what they leave out."
+---
+
+(task-resource-usage)=
+
+# Measure task resource usage
+
+Ray schedules a task by the `num_cpus` and `memory` that you request, not by what the task uses. Request too much and the cluster sits partly idle. Request too little and tasks slow each other down or run out of memory. To choose these values from data, have Ray measure each task.
+
+Ray measures normal tasks on Linux. It doesn't measure actor methods, because an actor's process can do other work while a method runs. For actors, use the `ray_component_*` metrics in {ref}`system-metrics`, which report the usage of each process.
+
+## Turn on the measurement
+
+Set the following environment variable on every node before you start Ray:
+
+```bash
+export RAY_enable_task_resource_usage=1
+ray start --head
+```
+
+Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard shows them by task name.
+
+Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it, or about 13 µs if the worker has 100 threads, because Linux adds up the CPU time of every thread. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time.
+
+## Choose resource requests
+
+Ray reports CPU and memory as a range, because a single number can mislead.
+
+| Metric | What it tells you |
+| --- | --- |
+| `ray_task_cpu_cores_avg` | The average number of cores a task used over its whole run, including child processes. Time spent blocked, such as in `ray.get` or on a network read, lowers it. |
+| `ray_task_cpu_cores_peak` | The average number of cores over the task's busiest second, estimated from samples every 100 ms. For a task shorter than a second, this is the average. A longer task that's busiest at its start and end can show less than its average. |
+| `ray_task_memory_growth_bytes` | How far the worker's memory rose above its level at the start of the task. |
+| `ray_task_memory_peak_bytes` | The worker's highest memory while the task ran. It includes the Python interpreter, imported modules, and anything that earlier tasks left behind in the same worker. |
+
+Ray reads memory as the worker's resident pages minus shared ones, which Linux reports in `/proc/self/statm`. That's mostly memory that the process allocated, such as the Python heap and NumPy arrays. It leaves out the object store, other shared memory, and memory-mapped files. Memory that a task freed but the allocator kept still counts.
+
+To choose `num_cpus`, start from the average cores. If the busiest second is much higher, either the task waits for part of its run, or Ray stored a large result, as described in the next section. Set `num_cpus` near the average to run more tasks at once, or near the busiest second to avoid contention.
+
+To choose `memory`, start from a high percentile of the peak. If the growth is much lower than the peak, another task probably left memory behind in the worker, and the task needs less than the peak suggests. The measurements can't tell you the least memory that a task can run in, so lower `memory` in steps, and watch for tasks that Ray kills for running out of memory and for retries.
+
+For example, the following query returns the 95th percentile of peak memory for each task name:
+
+```text
+histogram_quantile(0.95, sum by (Name, le) (ray_task_memory_peak_bytes_bucket))
+```
+
+## Read the numbers correctly
+
+Keep the following in mind:
+
+- **The CPU metrics show what a task got, not what it could use.** Ray sets `OMP_NUM_THREADS` to `num_cpus`, so a NumPy task with `num_cpus=1` uses about one core even if it would run faster with eight. If usage is close to the request, try a larger request and compare. See {ref}`the note on OMP_NUM_THREADS <omp-num-thread-note>`.
+- **Tasks that run out of memory aren't included.** Ray can't measure a task that it kills. Before you lower `memory`, check `ray_memory_manager_worker_eviction_total` for the same task name. It counts kills by the name of the task that a worker was started for, so when Ray reuses a worker for a task with another name, the kill can show up under the first name.
+- **Tasks are grouped by name.** Two functions with the same name share their time series, and so does one function that runs with different `num_cpus`, or in different jobs on the same cluster. To size a task, give it a name of its own or measure it on a cluster of its own.
+- **Percentiles are estimates.** Prometheus estimates them from the histogram's buckets, so they can be off by up to the width of a bucket. Each memory bucket ends 1.4 times higher than the one below it, and each CPU bucket up to 2.5 times higher. The dashboard doesn't show a 95th percentile above the highest bucket, which is 512 GiB or 70 cores. Means come from the sums of the values, so the buckets don't affect them.
+- **Memory is sampled every 100 ms.** Shorter spikes can be missed.
+- **The CPU metrics include Ray's work for the task.** Besides the function itself, they count loading the function, reading its arguments, and storing its results. Storing a large result uses several threads for a moment, and more on the first run in a worker. For example, a task that keeps one core busy for a second and returns 256 MiB can show about 1.2 cores on average, and 3 cores on average with 5 in its busiest second on its first run in a worker. Loading the function on its first run in a worker can add about 0.1 s of CPU, and more if it imports modules.
+- **Background threads count.** If a task leaves a thread running, Ray counts that thread's usage toward the next task in the same worker.
+- **Detached processes don't count.** Ray can't see the usage of a process that a task detaches from the worker, such as a daemon.
+
+Ray reports nothing when it can't measure a task correctly:
+
+- A task that's shorter than 100 ms has no values, because Ray needs a sample from while the task ran. If most runs of a task are shorter, the metrics describe only its longest runs, such as the first run in each worker, which might also import modules.
+- A task that fails or that you cancel has no values, because it might have stopped early.
+- When lineage reconstruction runs a finished task again to recover its results, that run has no values, so that each task counts once.
+- A task that starts child processes and waits for them has only an average CPU value, because Ray doesn't measure the memory of child processes.
+- A task longer than a second has no busiest-second value if Ray's samples were more than 250 ms apart, and no memory values if they were more than a second apart, because a peak could fall between them.
+- A task that starts or ends while child processes are running has no values.
+- If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has values, because Ray can't tell whether child processes are running.
+
+To see how many tasks each value is based on, see the **Tasks Measured** panel, or query `ray_task_cpu_cores_avg_count`.
+
+## Limit the number of time series
+
+The task's owner, which is the process that called `.remote()`, records the metrics. The number of time series therefore depends on the number of task names, not on the number of tasks. Each name adds about 100 time series on each node that submits tasks.
+
+If you give tasks individual names with `.options(name=...)`, each process keeps the first 100 names and records the rest under `(other)`. The metrics agent on each node keeps the first 499 names that it receives and adds the others to `(other)` too, so no measurement is lost. A task that you name `(other)` is counted with them. If many nodes submit tasks and there are too many time series, set `RAY_metric_cardinality_level=low` to combine all names.
+
+The limit on each node applies to Ray's default OpenTelemetry metrics at the default cardinality level. With `RAY_enable_open_telemetry=0` or `RAY_metric_cardinality_level=legacy`, only the limit on each process applies.

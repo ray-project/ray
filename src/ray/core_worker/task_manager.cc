@@ -1295,6 +1295,7 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
                                       bool is_application_error) {
   RAY_LOG(DEBUG) << "Completing task " << task_id;
 
+  bool is_canceled = false;
   bool first_execution = false;
   const auto store_in_plasma_ids =
       GetTaskReturnObjectsToStoreInPlasma(task_id, &first_execution);
@@ -1459,6 +1460,7 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
                    << it->second.reconstructable_return_ids_.size()
                    << " plasma returns in scope";
     it->second.num_successful_executions_++;
+    is_canceled = it->second.is_canceled_;
 
     if (is_application_error) {
       SetTaskStatus(
@@ -1519,6 +1521,14 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
     } else {
       MarkEndOfStream(generator_id, streaming_generator_return_count);
     }
+  }
+
+  // A failed or canceled attempt may have stopped early, so its usage says little about
+  // what the task needs. Cancellation isn't reported as an application error. Count a
+  // task once, not again when lineage reconstruction runs it to recover its results.
+  if (task_resource_usage_metrics_ != nullptr && reply.has_resource_usage() &&
+      first_execution && !is_application_error && !is_canceled) {
+    task_resource_usage_metrics_->Add(spec.GetName(), reply.resource_usage());
   }
 
   RemoveFinishedTaskReferences(spec, release_lineage, worker_addr, reply.borrowed_refs());
@@ -2312,6 +2322,10 @@ void TaskManager::FillTaskInfo(rpc::GetCoreWorkerStatsReply *reply,
 }
 
 void TaskManager::RecordMetrics() {
+  // Before taking mu_, so that recording a batch doesn't hold up completing tasks.
+  if (task_resource_usage_metrics_ != nullptr) {
+    task_resource_usage_metrics_->Flush();
+  }
   absl::MutexLock lock(&mu_);
   total_lineage_bytes_gauge_.Record(total_lineage_footprint_bytes_);
   // Re-assert every live owner-side task state each tick, not just transitions:
