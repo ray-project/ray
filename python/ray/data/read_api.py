@@ -2540,7 +2540,7 @@ def read_json(
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """  # noqa: E501
 
-    if isinstance(include_paths, str):
+    if not isinstance(include_paths, bool):
         raise TypeError(
             "`include_paths` must be a boolean for `read_json`. Custom path "
             "column names are only supported on `read_parquet` with "
