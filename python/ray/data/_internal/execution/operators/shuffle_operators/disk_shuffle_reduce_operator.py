@@ -774,7 +774,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         task_exec_stats: Optional[TaskExecWorkerStats],
         task_exec_driver_stats: Optional[TaskExecDriverStats],
         aborted: bool,
-        reused_input_refs: Sequence[ray.ObjectRef],
+        reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]],
     ) -> None:
         if partition_id not in self._shuffle_reduce_tasks:
             return

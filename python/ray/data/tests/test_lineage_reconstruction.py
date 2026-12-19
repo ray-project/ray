@@ -229,7 +229,7 @@ def test_losses_before_the_seed_is_submitted_share_one_reconstruction_task(
 
     # Completing releases nothing more.
     task._task_done_callback(
-        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, ()
+        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, None
     )
     assert not producer.has_next()
 
@@ -298,7 +298,7 @@ def test_joined_plans_sharing_a_child_release_it_once(
 
     # Completing releases nothing more.
     task._task_done_callback(
-        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, ()
+        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, None
     )
     assert not producer.has_next()
 
@@ -452,7 +452,7 @@ def _run_to_completion(
     for bundle in outputs:
         task._output_ready_callback(bundle)
     task._task_done_callback(
-        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, ()
+        None, None, TaskExecDriverStats(task_output_backpressure_s=0.0), False, None
     )
     return task
 
@@ -972,7 +972,7 @@ def test_lost_reconstruction_task_is_re_traced_under_its_plan(
         consumer_task_id,
         consumer_task.reconstruction_plan_ids,
         lost_error,
-        abort_failed_task=lambda reused_input_refs: consumer_task.mark_aborted(
+        abort_failed_task=lambda reused_inputs_on_failure: consumer_task.mark_aborted(
             lost_error, aborted_for_reconstruction=True
         ),
     )

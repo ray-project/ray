@@ -292,7 +292,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             inputs: RefBundle,
             task_index: int,
             exception: Optional[Exception],
-            reused_input_refs: Sequence["ray.ObjectRef"],
+            reused_inputs_on_failure: Optional[Sequence["ray.ObjectRef"]],
         ) -> None:
             self._current_logical_usage = self._current_logical_usage.subtract(
                 logical_usage

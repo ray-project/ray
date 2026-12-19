@@ -623,7 +623,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                 inputs: RefBundle,
                 task_index: int,
                 exception: Optional[Exception],
-                reused_input_refs: Sequence[ray.ObjectRef],
+                reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]],
                 actor_to_return: ActorHandle,
             ):
                 # Return the actor that was running the task to the pool.

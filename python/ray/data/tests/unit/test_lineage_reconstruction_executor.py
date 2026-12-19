@@ -39,7 +39,9 @@ def _done_call(error, aborted_for_reconstruction=False):
 def _recording_done_callback(done_calls):
     """A done-callback that records the error and abort flag of each call."""
 
-    def task_done_callback(exc, worker_stats, driver_stats, aborted, reused_input_refs):
+    def task_done_callback(
+        exc, worker_stats, driver_stats, aborted, reused_inputs_on_failure
+    ):
         done_calls.append(_done_call(exc, aborted))
 
     return task_done_callback
@@ -123,7 +125,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
 
     calls = []
     task = _abortable_task(
-        lambda exc, worker_stats, driver_stats, aborted, reused_input_refs: calls.append(
+        lambda exc, worker_stats, driver_stats, aborted, reused_inputs_on_failure: calls.append(
             exc
         )
     )
@@ -154,7 +156,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
         failed_task=None,
     ):
         reconstructed.append(lineage_task_id)
-        abort_failed_task(())
+        abort_failed_task(None)
 
     monkeypatch.setattr(
         "ray.data._internal.execution.streaming_executor_state."

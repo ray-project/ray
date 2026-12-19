@@ -608,7 +608,7 @@ class GPUShuffleOperator(PhysicalOperator, SubProgressBarMixin):
             worker_stats=None,
             driver_stats=None,
             aborted: bool = False,
-            reused_input_refs: Sequence[ray.ObjectRef] = (),
+            reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]] = None,
             rank: int = -1,
         ) -> None:
             self._extraction_tasks.pop(rank, None)

@@ -173,19 +173,20 @@ class TaskExecDriverStats:
     task_output_backpressure_s: float
 
 
-# Called as (exception, worker_stats, driver_stats, aborted, reused_input_refs).
-# ``aborted`` is True only for a task torn down because lineage reconstruction is
-# rebuilding its lost output; ``exception`` is then the lost-object error, and
-# ``reused_input_refs`` are the task's input blocks that its retry reuses, which
-# the operator keeps for the retry instead of releasing. They are empty otherwise
-# (see ``DataOpTask.mark_aborted``).
+# Called as (exception, worker_stats, driver_stats, aborted,
+# reused_inputs_on_failure). ``aborted`` is True only for a task torn down because
+# lineage reconstruction is rebuilding its lost output; ``exception`` is then the
+# lost-object error. ``reused_inputs_on_failure`` is set only when that rebuild
+# retries the failed task on some of its own inputs (actor-only backend only): they
+# are the input blocks the retry needs, which the operator keeps available for it
+# instead of releasing. It is None otherwise (see ``DataOpTask.mark_aborted``).
 TaskDoneCallbackType = Callable[
     [
         Optional[Exception],
         Optional[TaskExecWorkerStats],
         Optional[TaskExecDriverStats],
         bool,
-        Sequence[ray.ObjectRef],
+        Optional[Sequence[ray.ObjectRef]],
     ],
     None,
 ]
@@ -242,7 +243,7 @@ class DataOpTask(OpTask):
         block_ref_counter: BlockRefCounter,
         producer_id: str,
         output_ready_callback: Callable[[RefBundle], None] = lambda bundle: None,
-        task_done_callback: TaskDoneCallbackType = lambda exc, worker_stats, driver_stats, aborted, reused_input_refs: None,
+        task_done_callback: TaskDoneCallbackType = lambda exc, worker_stats, driver_stats, aborted, reused_inputs_on_failure: None,
         block_ready_callback: Callable[
             [ray.ObjectRef[Block]], None
         ] = lambda block_ref: None,
@@ -615,7 +616,7 @@ class DataOpTask(OpTask):
                 None,  # TaskExecStats
                 None,  # TaskExecDriverStats
                 False,  # aborted
-                (),  # reused_input_refs
+                None,  # reused_inputs_on_failure
             )
         else:
             self._task_done_callback(
@@ -627,7 +628,7 @@ class DataOpTask(OpTask):
                     task_output_backpressure_s=self._total_output_backpressure_s,
                 ),
                 False,  # aborted
-                (),  # reused_input_refs
+                None,  # reused_inputs_on_failure
             )
         self._state = TaskGeneratorState.FINISHED
 
@@ -635,7 +636,7 @@ class DataOpTask(OpTask):
         self,
         exception: Exception,
         aborted_for_reconstruction: bool = False,
-        reused_input_refs: Sequence[ray.ObjectRef] = (),
+        reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]] = None,
     ) -> None:
         """Tear down a task whose output was lost, without reading its stream.
 
@@ -643,10 +644,13 @@ class DataOpTask(OpTask):
         ``aborted_for_reconstruction``, lineage reconstruction is re-running the
         task to rebuild its lost output, so the done-callback gets
         ``aborted=True`` and the operator doesn't count the task as finished or
-        failed: the re-run task is counted instead. ``reused_input_refs`` are
-        the task's input blocks that the re-run reuses: the done-callback gets
-        them, and the operator keeps them for the re-run instead of releasing
-        them.
+        failed: the re-run task is counted instead.
+
+        ``reused_inputs_on_failure`` is set only when the re-run is a retry of
+        this failed task on some of its own inputs, which only the actor-only
+        backend does: they are the input blocks that must stay available for
+        the retry. The done-callback gets them, and the operator keeps them
+        instead of releasing them.
 
         Transitions the task to FINISHED and runs the normal done-callback
         so the owning operator releases every resource the task reserved --
@@ -664,13 +668,13 @@ class DataOpTask(OpTask):
         # Only lineage reconstruction re-runs a task, so only a lineage-tracked
         # task can be aborted for it.
         assert not aborted_for_reconstruction or self.is_lineage_tracked
-        assert not reused_input_refs or aborted_for_reconstruction
+        assert not reused_inputs_on_failure or aborted_for_reconstruction
         self._task_done_callback(
             exception,
             None,  # TaskExecStats
             None,  # TaskExecDriverStats
             aborted_for_reconstruction,  # aborted
-            reused_input_refs,
+            reused_inputs_on_failure,
         )
         self._state = TaskGeneratorState.FINISHED
 

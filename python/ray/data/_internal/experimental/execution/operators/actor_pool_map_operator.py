@@ -1266,14 +1266,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         inputs: RefBundle,
         task_index: int,
         exception: Optional[Exception],
-        reused_input_refs: Sequence["BlockRef"],
+        reused_inputs_on_failure: Optional[Sequence["BlockRef"]],
         actor_to_return: ActorHandle,
     ) -> None:
         """Reverse the in-flight accounting a finished task held, and release
         the actor right away if the task failed because it died, so nothing
         else is dispatched to it before the next state refresh.
 
-        A task aborted for a retry that reuses some of its inputs leaves those
+        A task that lineage reconstruction aborted to retry it on some of its
+        own inputs gets them as ``reused_inputs_on_failure`` and leaves them
         charged: the producer withholds them, or the queued retry holds them.
 
         The bank and pool calls are tolerant of an already-released actor (a
@@ -1295,7 +1296,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
-        reused = {_ref_hex(ref) for ref in reused_input_refs}
+        reused = {_ref_hex(ref) for ref in reused_inputs_on_failure or ()}
         for entry in inputs.blocks:
             if _ref_hex(entry.ref) not in reused:
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
@@ -1318,7 +1319,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     #                                               (skips their parents)
     #   producer.withhold_reused_inputs             (released at once, or
     #                                                with the last rebuilt one)
-    #   DataOpTask.mark_aborted(reused_input_refs)
+    #   DataOpTask.mark_aborted(reused_inputs_on_failure)
     #     '-> consumer._on_task_done                (leaves them charged)
 
     def input_reuse_candidates(
