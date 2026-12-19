@@ -24,6 +24,7 @@ steps:
       - linux_wheels
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - name: ray-cpp-core-build
     label: "wanda: cpp core (x86_64)"
@@ -73,6 +74,7 @@ steps:
       - linux_wheels
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":tapioca: build: jar"
     key: java_wheels
@@ -343,6 +345,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   # Python 3.15 only has cpu images for now: no CUDA until cupy ships cp315
   # wheels, and no TPU yet.
@@ -523,6 +526,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":crane: publish: ray-llm py{{array.python}} {{array.platform}} (x86_64)"
     key: ray_llm_images_cuda_push
@@ -546,6 +550,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":crane: publish: ray-llm-extra py{{array.python}} {{array.platform}} (x86_64)"
     key: ray_llm_extra_images_cuda_push
@@ -569,6 +574,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":tapioca: smoke test build-wheel.sh --help"
     tags:
@@ -609,6 +615,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
     commands:
       - bazel run .buildkite:copy_files -- --destination docker_login
       - bazel run //ci/ray_ci/automation:generate_index -- --prefix nightly
