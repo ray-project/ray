@@ -69,11 +69,12 @@ class LanceDatasourceV2(DataSourceWithMetadata[FileManifest]):
         _check_import(self, module="lance", package="pylance")
         import lance
 
-        # The worker may have a different cwd containing a different table at
-        # the same relative path (even at the same version and fragment IDs).
+        # The worker may have a different cwd or home directory containing a
+        # different table at the same path (even at the same version and
+        # fragment IDs). Expand "~" here, as Lance would, before abspath.
         uri = os.fspath(uri)
         if os.path.splitdrive(uri)[0] or not urlsplit(uri).scheme:
-            uri = os.path.abspath(uri)
+            uri = os.path.abspath(os.path.expanduser(uri))
         if batch_size is not None and batch_size <= 0:
             raise ValueError("Lance batch_size must be positive")
         if filter is not None and not isinstance(filter, str):
@@ -109,9 +110,15 @@ class LanceDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 raise UnsupportedLanceSchema("Lance requires top-level column names")
             if schema.get_field_index(name) == -1:
                 raise ValueError(f"Unknown Lance column {name!r}")
-        self._schema = pa.schema(
-            [schema.field(name) for name in names], metadata=schema.metadata
-        )
+        # Pin what a scan returns rather than the stored types. By default,
+        # Lance reads blob columns, including blob fields nested in structs,
+        # as position and size descriptors. The filter doesn't change the
+        # output fields.
+        self._schema = dataset.scanner(columns=names).projected_schema
+        if self._schema.names != names:
+            raise ValueError(
+                f"Expected Lance columns {names}, got {self._schema.names}"
+            )
         # Native SQL can reference columns outside the explicit projection.
         self._row_width = estimate_row_width(
             schema if filter is not None else self._schema
