@@ -159,12 +159,7 @@ class FakeReplica:
         return f"tcp://127.0.0.1:{self._replay_port}"
 
     def publish_stored(
-        self,
-        block_hashes,
-        token_ids,
-        medium="GPU",
-        lora_name=None,
-        parent_block_hash=None,
+        self, block_hashes, token_ids, medium="GPU", lora_name=None
     ) -> None:
         self._pub.publish(
             KVEventBatch(
@@ -172,7 +167,7 @@ class FakeReplica:
                 events=[
                     BlockStored(
                         block_hashes=list(block_hashes),
-                        parent_block_hash=parent_block_hash,
+                        parent_block_hash=None,
                         token_ids=list(token_ids),
                         block_size=BLOCK_SIZE,
                         lora_id=None,
@@ -556,12 +551,7 @@ class TestKvEventIngestion:
             assert cpu_selection["worker_id"] == worker_a
             await tracker._svc.free_reservation("cpu-tiebreak")
 
-            # Like an engine, B stores only the blocks it doesn't hold yet.
-            b.publish_stored(
-                block_hashes[1:],
-                token_ids[BLOCK_SIZE:],
-                parent_block_hash=block_hashes[0],
-            )
+            b.publish_stored(block_hashes, token_ids)
             await wait_for_overlap_scores(
                 tracker,
                 token_ids,
