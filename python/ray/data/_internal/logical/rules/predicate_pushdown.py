@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
+    derive_implied_predicate,
     has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
@@ -30,7 +31,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
     get_column_references,
 )
-from ray.data.expressions import BinaryExpr, Expr, Operation, col
+from ray.data.expressions import Expr, Operation, col
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -262,6 +263,13 @@ class PredicatePushdown(Rule):
         input_op = filter_op.input_dependencies[0]
         predicate_expr = filter_op.predicate_expr
 
+        # Do not relocate a filter whose predicate is non-idempotent
+        # (random/uuid/monotonically_increasing_id): pushing it or any of its
+        # conjuncts into a read, through a pass-through operator, into Union
+        # branches, or to a Join side changes the rows the expression sees.
+        if not predicate_expr.is_idempotent():
+            return filter_op
+
         # Case 1: Check if operator supports predicate pushdown (e.g., Read).
         # The read stage never renames columns (renaming is always carried
         # by an ``AliasExpr`` in a ``Project`` operator above the read), so
@@ -296,14 +304,6 @@ class PredicatePushdown(Rule):
             if split.residual is None:
                 return result_op
             return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
-
-        # Datasource pushdown (Case 1) only lowers PyArrow-convertible (hence
-        # idempotent) conjuncts. Beyond that, do not relocate a filter whose predicate
-        # is non-idempotent (random/uuid/monotonically_increasing_id): pushing it
-        # through a pass-through operator, into Union branches, or to a Join side
-        # changes the row set / position the expression is evaluated over.
-        if not predicate_expr.is_idempotent():
-            return filter_op
 
         # Case 2: Check if operator allows predicates to pass through
         if isinstance(input_op, LogicalOperatorSupportsPredicatePassThrough):
@@ -496,48 +496,15 @@ class PredicatePushdown(Rule):
         output_to_input_by_side: Tuple[Dict[str, str], Dict[str, str]],
         side: JoinSide,
     ) -> Optional[Expr]:
-        """Derives the weaker predicate for each side.
+        """The weaker predicate ``predicate`` implies about ``side`` alone.
 
-        A predicate side can evaluate is returned as is. Otherwise there are
-        2 cases here:
-        1. If the predicate op is AND: keep the conjuncts that derive something
-           and AND them.
-
-        2. If the predicate op is OR: derive each branch for this side and OR
-        them; if any branch derives nothing, return None.
-
-        Anything else (NOT, a comparison across both sides) yields None.
+        See ``derive_implied_predicate``; NOT, or a comparison across both
+        sides, derives nothing.
         """
-        if cls._can_push_to_side(join, output_to_input_by_side, side, predicate):
-            return predicate
-        if not isinstance(predicate, BinaryExpr):
-            return None
-
-        if predicate.op == Operation.AND:
-            derived_conjuncts = [
-                cls._derive_one_sided_predicate(
-                    conjunct, join, output_to_input_by_side, side
-                )
-                for conjunct in _flatten_and_split_predicate_chain(
-                    predicate, Operation.AND
-                )
-            ]
-            return _combine_predicate_chain(
-                [d for d in derived_conjuncts if d is not None], Operation.AND
-            )
-
-        if predicate.op == Operation.OR:
-            derived_branches: List[Expr] = []
-            for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
-                derived_branch = cls._derive_one_sided_predicate(
-                    branch, join, output_to_input_by_side, side
-                )
-                if derived_branch is None:
-                    return None
-                append_unique_predicate(derived_branches, derived_branch)
-            return _combine_predicate_chain(derived_branches, Operation.OR)
-
-        return None
+        return derive_implied_predicate(
+            predicate,
+            lambda p: cls._can_push_to_side(join, output_to_input_by_side, side, p),
+        )
 
     @classmethod
     def _clone_op_with_new_inputs(

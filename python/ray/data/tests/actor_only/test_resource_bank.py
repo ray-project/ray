@@ -1,6 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple, cast
+from typing import Any, Dict, List, Tuple, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,6 +11,7 @@ from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
+    DEFAULT_BYTES_PER_OUTPUT,
     ActorPoolAccounting,
     ActorPoolOperator,
     LiveObjStore,
@@ -54,8 +55,10 @@ class _FakeActorPool:
         *,
         max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
+        bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
         self._max_concurrency = max_concurrency
+        self._bytes_per_output_by_node = bytes_per_output_by_node or {}
         # Shaped like the real pool's index, since the fake op's
         # ``actor_counts_by_node`` derives its per-node status breakdown from
         # it -- the (op, node) scope's prebuffer estimate reads that.
@@ -73,14 +76,10 @@ class _FakeActorPool:
     def num_active_actors(self) -> int:
         return sum(len(states) for states in self._node_to_actor_states.values())
 
-    def average_bytes_per_output(self) -> float | None:
-        """The pool's sizing hint, from configured per-actor output budgets.
-
-        Optional on the accounting protocol -- the fake returns None so the
-        tests exercise the 128 MiB default, and
-        ``test_pool_sizing_hint_is_used_before_any_block_is_observed`` covers
-        the case where a pool does publish one.
-        """
+    def estimate_bytes_per_output(self, node_id: str) -> float | None:
+        """The pool's per-node block-size estimate. None unless the test sets
+        one, so most tests see the 128 MiB default."""
+        return self._bytes_per_output_by_node.get(node_id)
 
 
 class _FakeActorOp:
@@ -98,14 +97,20 @@ class _FakeActorOp:
         prebuffered_outputs: int = 0,
         max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
+        bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
         self._ray_remote_args = {
             "_actor_generator_backpressure_num_objects": prebuffered_outputs * 2,
         }
         self._ray_actor_task_remote_args = {}
+        # No target block size, so the cold estimate falls through to the
+        # 128 MiB default unless a test sets one.
+        self.target_max_block_size_override: int | None = None
+        self.data_context = DataContext(target_max_block_size=None)
         self._actor_pool = _FakeActorPool(
             max_concurrency=max_concurrency,
             active_actors_by_node=active_actors_by_node,
+            bytes_per_output_by_node=bytes_per_output_by_node,
         )
 
     @property
@@ -129,6 +134,7 @@ def _make_op(
     *,
     num_active_actors: int = 0,
     active_actors_by_node: Dict[str, int] | None = None,
+    bytes_per_output_by_node: Dict[str, float] | None = None,
 ) -> PhysicalOperator:
     """Build a fake actor operator, typed as ``PhysicalOperator``.
 
@@ -136,6 +142,7 @@ def _make_op(
         prebuffered_outputs: Generator backpressure cap, in outputs per actor.
         num_active_actors: Actors the pool reports as active, all on ``NODE``.
         active_actors_by_node: Per-node counts; overrides ``num_active_actors``.
+        bytes_per_output_by_node: The pool's per-node block-size estimates.
 
     Returns:
         The fake operator.
@@ -147,6 +154,7 @@ def _make_op(
         _FakeActorOp(
             prebuffered_outputs=prebuffered_outputs,
             active_actors_by_node=active_actors_by_node,
+            bytes_per_output_by_node=bytes_per_output_by_node,
         ),
     )
 
@@ -189,6 +197,21 @@ def _consume(bank: ResourceBank, *refs: _FakeRef) -> None:
     for ref in refs:
         bank.on_block_consumed(input_ref=cast(ObjectRef[Block], ref))
     bank.drain_consumed_blocks()
+
+
+class _FakeFreedCallbacks:
+    """Stands in for Ray Core's out-of-scope callbacks: records each one so a
+    test can report the free."""
+
+    def __init__(self):
+        self.callbacks: Dict[str, Any] = {}
+
+    def __call__(self, ref: Any, callback: Any) -> bool:
+        self.callbacks[ref.hex()] = callback
+        return True
+
+    def free(self, ref: _FakeRef) -> None:
+        self.callbacks.pop(ref.hex())(bytes.fromhex(ref.hex()))
 
 
 def _total_blocks_bytes(usage: LiveObjStore) -> Tuple[int, int]:
@@ -255,8 +278,141 @@ def test_prebuffer_estimate_treats_absent_backpressure_keys_as_disabled():
     assert num_prebuffered_objects(op=op_capped) == 3
 
 
+def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOperator:
+    """A fake actor operator with generator backpressure disabled, whose
+    finished tasks averaged ``outputs_per_finished_task`` outputs."""
+    op = cast(Any, _make_op())
+    op._ray_remote_args = {}
+    op._ray_actor_task_remote_args = {}
+    op.metrics = MagicMock(average_num_outputs_per_task=outputs_per_finished_task)
+    return cast(PhysicalOperator, op)
+
+
+def test_output_consumed_listener_hears_the_producer_at_drain():
+    """A listener learns which actor's output was consumed, when
+    ``drain_consumed_blocks`` applies it: that is when the actor's output
+    budget frees, not when the consumption is queued."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_uncapped_op(outputs_per_finished_task=None)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+    heard: List[str] = []
+    bank.add_output_consumed_listener(heard.append)
+    ref = _new_output(bank, op, "out-0", task_id=TASK)
+
+    bank.on_block_consumed(input_ref=cast(ObjectRef[Block], ref))
+    assert heard == []
+    bank.drain_consumed_blocks()
+    assert heard == [ACTOR]
+
+
+def test_uncapped_prebuffer_estimate_excludes_outputs_already_produced():
+    """Without a generator cap, an actor's prebuffer is what its tasks in
+    flight have left to produce. A single long task (e.g. file listing) that
+    has produced far more blocks than the per-actor output limit, all of them
+    consumed, must not be charged for them as prebuffered."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_uncapped_op(outputs_per_finished_task=None)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+    refs = [_new_output(bank, op, f"out-{i}", task_id=TASK) for i in range(500)]
+    _consume(bank, *refs)
+
+    # No finished task to learn from: assume one block is buffered.
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_pulled_output_blocks == 0
+    assert usage.num_prebuffered_output_blocks == 1
+
+
+@pytest.mark.parametrize(
+    "outputs_per_finished_task, produced, expected",
+    [
+        pytest.param(10, 3, 7, id="remaining-outputs"),
+        pytest.param(10, 25, 1, id="overran-the-average"),
+    ],
+)
+def test_uncapped_prebuffer_estimate_uses_finished_task_average(
+    outputs_per_finished_task, produced, expected
+):
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_uncapped_op(outputs_per_finished_task=outputs_per_finished_task)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+
+    # A finished task's outputs no longer count toward the in-flight ones.
+    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(1), input_bms=[])
+    done = [_new_output(bank, op, f"done-{i}", task_id=_tid(1)) for i in range(10)]
+    bank.on_task_completed(op=op, task_id=_tid(1))
+    _consume(bank, *done)
+
+    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(2), input_bms=[])
+    for i in range(produced):
+        _new_output(bank, op, f"live-{i}", task_id=_tid(2))
+
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_prebuffered_output_blocks == expected
+
+
+@pytest.mark.parametrize(
+    "pool_estimate, target_override, context_target, expected_bytes_per_block",
+    [
+        pytest.param(4 << 20, 2 << 20, 8 << 20, 4 << 20, id="pool-estimate"),
+        pytest.param(None, 2 << 20, 8 << 20, 2 << 20, id="op-target"),
+        pytest.param(None, None, 8 << 20, 8 << 20, id="context-target"),
+        pytest.param(None, None, None, DEFAULT_BYTES_PER_OUTPUT, id="default"),
+    ],
+)
+def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
+    pool_estimate: float | None,
+    target_override: int | None,
+    context_target: int | None,
+    expected_bytes_per_block: int,
+):
+    """Before any output is measured, an actor's prebuffer is charged at the
+    pool's estimate for its node. Without one (every actor on the node has an
+    unlimited budget), the operator's target block size, then 128 MiB."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_op(
+        prebuffered_outputs=2,
+        bytes_per_output_by_node={NODE: pool_estimate} if pool_estimate else None,
+    )
+    fake_op = cast(_FakeActorOp, op)
+    fake_op.target_max_block_size_override = target_override
+    fake_op.data_context.target_max_block_size = context_target
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_prebuffered_output_bytes == 2 * expected_bytes_per_block
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == (
+        expected_bytes_per_block
+    )
+
+
+def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
+    """A block size measured on one node must not stand in for another node's,
+    whose actors have a different output budget."""
+    bank = ResourceBank(data_context=DataContext.get_current())
+    op = _make_op(
+        prebuffered_outputs=2,
+        bytes_per_output_by_node={NODE: 4 << 20, NODE_B: 8 << 20},
+    )
+    bank.maybe_register_actor(op=op, actor_id="actor-a", node_id=NODE)
+    bank.maybe_register_actor(op=op, actor_id="actor-b", node_id=NODE_B)
+    bank.on_task_submitted(actor_id="actor-a", task_id=_tid(1), input_bms=[])
+    bank.on_task_submitted(actor_id="actor-b", task_id=_tid(2), input_bms=[])
+
+    _new_output(bank, op, "out-a", task_id=_tid(1), node=NODE, size_bytes=300)
+
+    usage_a = bank.live_object_store(actor_id="actor-a")
+    usage_b = bank.live_object_store(actor_id="actor-b")
+    assert usage_a.num_prebuffered_output_bytes == 2 * 300
+    assert usage_b.num_prebuffered_output_bytes == 2 * (8 << 20)
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == 300
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE_B) == 8 << 20
+
+
 def test_source_output_created_consumed_and_duplicate_consumption_is_idempotent():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     source_op = _make_op()
 
     ref = _new_output(bank, source_op, "source-0")
@@ -278,7 +434,7 @@ def test_source_output_created_consumed_and_duplicate_consumption_is_idempotent(
 
 @pytest.mark.parametrize("num_outputs", [2, 4, 8])
 def test_actor_multi_output_task_drains_after_completion(num_outputs: int):
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -314,7 +470,7 @@ def test_actor_multi_output_task_drains_after_completion(num_outputs: int):
 
 
 def test_cross_node_input_counts_secondary_copy_until_task_completion():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     source_op = _make_op()
     actor_op = _make_op()
 
@@ -346,7 +502,7 @@ def test_cross_node_input_counts_secondary_copy_until_task_completion():
 
 
 def test_local_input_transfers_primary_copy_without_double_count_after_drain():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     source_op = _make_op()
     actor_op = _make_op()
 
@@ -378,7 +534,7 @@ def test_local_input_transfers_primary_copy_without_double_count_after_drain():
 
 
 def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     # One actor stays busy (a single in-flight task), so its pool reports one
     # active actor for the op-scope prebuffer estimate.
     actor_op = _make_op(prebuffered_outputs=2, num_active_actors=1)
@@ -423,7 +579,7 @@ def test_downscaling_an_actor_stops_counting_its_outputs():
     tracking. The operator and node scopes still count them, so the totals
     those drive stay correct.
     """
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -450,7 +606,7 @@ def test_downscaling_an_actor_stops_counting_its_outputs():
 
 
 def test_actor_can_downscale_after_outputs_are_consumed():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -467,7 +623,7 @@ def test_actor_can_downscale_after_outputs_are_consumed():
 
 
 def test_finalize_dataset_clears_all_outputs_inputs_and_refs():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     op1 = _make_op()
     op2 = _make_op()
 
@@ -496,8 +652,8 @@ def test_finalize_dataset_clears_all_outputs_inputs_and_refs():
 
 
 def test_resource_bank_instances_are_isolated():
-    bank1 = ResourceBank()
-    bank2 = ResourceBank()
+    bank1 = ResourceBank(data_context=DataContext.get_current())
+    bank2 = ResourceBank(data_context=DataContext.get_current())
     op1 = _make_op()
     op2 = _make_op()
 
@@ -514,7 +670,7 @@ def test_resource_bank_instances_are_isolated():
 
 
 def test_global_cumulative_object_store_merges_operator_trackers():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     op1 = _make_op()
     op2 = _make_op()
 
@@ -529,7 +685,7 @@ def test_global_cumulative_object_store_merges_operator_trackers():
 
 
 def test_late_task_completion_and_actor_lookup_after_finalize_are_noops():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -547,7 +703,7 @@ def test_late_task_completion_and_actor_lookup_after_finalize_are_noops():
 def test_actor_is_registered_on_one_node_for_life():
     """Actors are never restarted, so they never change nodes: re-sighting on
     the same node is a no-op, and a different node is a bookkeeping bug."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -557,7 +713,7 @@ def test_actor_is_registered_on_one_node_for_life():
 
 
 def test_op_node_scope_is_joined_on_both_operator_and_node():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     op_a, op_b = _make_op(), _make_op()
 
     # op_a runs on both nodes; op_b only on NODE. Inputs are all produced on
@@ -617,7 +773,7 @@ def test_op_node_scope_sums_to_the_operator_and_node_scopes(input_node):
     """Grafana derives the per-operator and per-node views by summing the
     (op, node) series over the other dimension, so the joined scope has to agree
     with both scopes it is derived from."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id="a-on-A", node_id=NODE)
@@ -682,7 +838,7 @@ def test_op_node_scope_sums_to_the_operator_and_node_scopes(input_node):
 def test_op_node_scope_outlives_the_actors_that_created_it():
     """The exported series has to stay monotonic for windowed Grafana queries:
     an operator's last actor leaving a node must not zero out its history."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -740,7 +896,7 @@ def test_retried_task_reyielding_the_same_object_ref_is_a_rematerialization():
     """Streaming-generator return ids are derived from (task_id, put_index),
     so a retried task yields the very same ObjectRefs. That is one logical
     object re-materialized, not a second one."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -775,7 +931,7 @@ def test_task_submitted_to_a_draining_actor_is_tracked():
     """A downscaled actor is DRAINING, not gone: it drains its in-flight
     work and can still be handed a task. Its row lives in the downscaled index,
     so every lookup has to go through ``get_actor_info``."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -805,7 +961,7 @@ def test_consuming_a_downscaled_actors_outputs_does_not_go_negative():
     and a negative reads as extra output budget rather than none, since the
     budget is the limit minus what the entry holds.
     """
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -843,7 +999,7 @@ def test_a_draining_task_can_still_produce_outputs_after_downscale():
     against the actor as usual. Only what it produced before the downscale is
     dropped.
     """
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -868,7 +1024,7 @@ def test_a_draining_task_can_still_produce_outputs_after_downscale():
 def test_operator_estimate_equals_the_sum_of_its_per_node_estimates():
     """Every scope has to derive the prebuffer from the same actor rows, or an
     operator's total stops agreeing with the nodes it is spread over."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op(
         prebuffered_outputs=2, active_actors_by_node={NODE: 1, NODE_B: 1}
     )
@@ -899,7 +1055,7 @@ def test_operator_estimate_equals_the_sum_of_its_per_node_estimates():
 
 
 def test_finalize_dataset_releases_everything_it_tracked():
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
 
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
@@ -926,7 +1082,7 @@ def test_finalize_dataset_releases_everything_it_tracked():
 def test_query_apis_hand_back_detached_snapshots():
     """The scheduling loop reads these every tick; handing out live state lets
     a caller corrupt the bank by mutating what it was given."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
     _new_output(bank, actor_op, "snapshot", node=NODE)
 
@@ -964,6 +1120,74 @@ def test_backpressure_cap_converts_objects_to_blocks(cap: int, expected_blocks: 
     assert num_prebuffered_objects(op=op) == expected_blocks
 
 
+@pytest.mark.parametrize(
+    "has_external_consumer, event, expected_pulled",
+    [
+        # materialize() may keep every output: consumed when taken.
+        (False, None, [100, 0, 0]),
+        # An iterator drops it: consumed when Core frees it.
+        (True, "free", [100, 100, 0]),
+        # An iterator whose caller keeps it: consumed once a consumer waits.
+        (True, "wait", [100, 100, 0]),
+    ],
+)
+def test_taken_output_stays_pulled_until_freed_only_for_iterators(
+    has_external_consumer: bool, event: Any, expected_pulled: Any
+):
+    freed = _FakeFreedCallbacks()
+    bank = ResourceBank(
+        data_context=DataContext.get_current(),
+        has_external_consumer=has_external_consumer,
+        add_object_out_of_scope_callback=freed,
+    )
+    op = _make_op()
+    ref = _new_output(bank, op, "aa01")
+
+    def pulled() -> int:
+        return bank.live_object_store(op=op).num_pulled_output_bytes
+
+    observed = [pulled()]
+    bank.on_output_taken_from_sink_operator(ref=cast(ObjectRef[Block], ref))
+    bank.drain_consumed_blocks()
+    observed.append(pulled())
+    if event == "free":
+        freed.free(ref)
+        bank.drain_consumed_blocks()
+    elif event == "wait":
+        bank.release_taken_sink_outputs()
+        # The free that comes later releases nothing twice.
+        freed.free(ref)
+        bank.drain_consumed_blocks()
+    observed.append(pulled())
+    assert (observed, bank.live_block_refs, bank._taken_sink_refs) == (
+        expected_pulled,
+        {},
+        set(),
+    )
+
+
+def test_free_reported_before_the_take_is_applied_still_consumes():
+    """Core can report the free before the executor applies the take."""
+    freed = _FakeFreedCallbacks()
+    bank = ResourceBank(
+        data_context=DataContext.get_current(),
+        has_external_consumer=True,
+        add_object_out_of_scope_callback=freed,
+    )
+    op = _make_op()
+    ref = _new_output(bank, op, "aa01")
+
+    bank.on_output_taken_from_sink_operator(ref=cast(ObjectRef[Block], ref))
+    freed.free(ref)
+    bank.drain_consumed_blocks()
+
+    assert (
+        bank.live_object_store(op=op).num_pulled_output_bytes,
+        bank.live_block_refs,
+        bank._taken_sink_refs,
+    ) == (0, {}, set())
+
+
 if __name__ == "__main__":
     import sys
 
@@ -975,7 +1199,7 @@ def test_withheld_outputs_stay_pulled_and_are_marked_until_released():
     so it stays counted as pulled against its producer; it is also counted as
     withheld until the child's input set is released, or the block is
     consumed."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
@@ -1009,7 +1233,7 @@ def test_reserved_headroom_is_not_free_twice():
     """Free object store is what the node holds minus Data blocks minus what
     escape hatches already reserved there, so two grants can't count the same
     bytes."""
-    bank = ResourceBank()
+    bank = ResourceBank(data_context=DataContext.get_current())
     actor_op = _make_op()
     bank.set_node_view(node_view={NODE: ExecutionResources(object_store_memory=1000)})
     bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)

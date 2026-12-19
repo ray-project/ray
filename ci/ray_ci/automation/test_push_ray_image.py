@@ -43,7 +43,20 @@ class TestWandaImageName:
                 "ray-extra-py3.11-cpu",
             ),
             # TPU images
-            (RayType.RAY, "3.11", "tpu", DEFAULT_ARCHITECTURE, "ray-py3.11-tpu"),
+            (
+                RayType.RAY,
+                "3.11",
+                "tpu-jax",
+                DEFAULT_ARCHITECTURE,
+                "ray-py3.11-tpu-jax",
+            ),
+            (
+                RayType.RAY,
+                "3.12",
+                "tpu-torch",
+                DEFAULT_ARCHITECTURE,
+                "ray-py3.12-tpu-torch",
+            ),
             # CUDA images
             (
                 RayType.RAY,
@@ -120,17 +133,22 @@ class TestVariationSuffix:
 
 class TestPythonSuffixes:
     @pytest.mark.parametrize(
-        ("python_version", "expected"),
+        ("python_version", "platform", "expected"),
         [
             (
                 DEFAULT_PYTHON_TAG_VERSION,
+                "cpu",
                 ["-py" + DEFAULT_PYTHON_TAG_VERSION.replace(".", ""), ""],
             ),  # default gets empty suffix too
-            ("3.99", ["-py399"]),  # non-default gets no empty suffix
+            ("3.99", "cpu", ["-py399"]),  # non-default gets no empty suffix
+            ("3.11", "tpu-jax", ["-py311"]),  # non-default for TPU gets no empty suffix
+            ("3.12", "tpu-jax", ["-py312", ""]),
+            ("3.11", "tpu-torch", ["-py311"]),
+            ("3.12", "tpu-torch", ["-py312", ""]),
         ],
     )
-    def test_python_suffixes(self, python_version, expected):
-        ctx = make_ctx(python_version=python_version)
+    def test_python_suffixes(self, python_version, platform, expected):
+        ctx = make_ctx(python_version=python_version, platform=platform)
         assert ctx._python_suffixes() == expected
 
 
@@ -143,7 +161,8 @@ class TestPlatformSuffixes:
             ("cpu", RayType.RAY_EXTRA, ["-cpu", ""]),
             ("cpu", RayType.RAY_ML, ["-cpu"]),  # ray-ml doesn't get empty for cpu
             # TPU images
-            ("tpu", RayType.RAY, ["-tpu"]),
+            ("tpu-jax", RayType.RAY, ["-tpu-jax", "-tpu"]),
+            ("tpu-torch", RayType.RAY, ["-tpu-torch"]),
             # CUDA images
             ("cu11.7.1-cudnn8", RayType.RAY, ["-cu117"]),
             ("cu11.8.0-cudnn8", RayType.RAY, ["-cu118"]),
@@ -257,6 +276,68 @@ class TestDestinationTags:
         # Should NOT have empty python suffix variants
         assert "nightly.260107.abc123-cu121" not in tags
         assert "nightly-gpu" not in tags
+
+    @mock.patch("ci.ray_ci.automation.push_ray_image.datetime")
+    def test_nightly_tpu_default_and_non_default_python(self, mock_datetime):
+        """Test TPU nightly tags default to Python 3.12 and alias -tpu to tpu-jax."""
+        mock_datetime.now.return_value.strftime.return_value = "260107"
+        ctx_jax_default = make_ctx(
+            python_version="3.12",
+            platform="tpu-jax",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_jax_default.destination_tags()) == {
+            "nightly.260107.abc123-py312-tpu-jax",
+            "nightly.260107.abc123-tpu-jax",
+            "nightly.260107.abc123-py312-tpu",
+            "nightly.260107.abc123-tpu",
+            "nightly-py312-tpu-jax",
+            "nightly-tpu-jax",
+            "nightly-py312-tpu",
+            "nightly-tpu",
+        }
+
+        ctx_jax_py311 = make_ctx(
+            python_version="3.11",
+            platform="tpu-jax",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_jax_py311.destination_tags()) == {
+            "nightly.260107.abc123-py311-tpu-jax",
+            "nightly.260107.abc123-py311-tpu",
+            "nightly-py311-tpu-jax",
+            "nightly-py311-tpu",
+        }
+
+        ctx_torch_default = make_ctx(
+            python_version="3.12",
+            platform="tpu-torch",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_torch_default.destination_tags()) == {
+            "nightly.260107.abc123-py312-tpu-torch",
+            "nightly.260107.abc123-tpu-torch",
+            "nightly-py312-tpu-torch",
+            "nightly-tpu-torch",
+        }
+
+        ctx_torch_py311 = make_ctx(
+            python_version="3.11",
+            platform="tpu-torch",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_torch_py311.destination_tags()) == {
+            "nightly.260107.abc123-py311-tpu-torch",
+            "nightly-py311-tpu-torch",
+        }
 
     def test_release_gpu(self):
         """Test: 2.53.0.abc123-py311-cu121"""

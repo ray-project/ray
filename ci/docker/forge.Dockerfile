@@ -82,7 +82,7 @@ curl -fsSL https://astral.sh/uv/0.11.33/install.sh | env UV_UNMANAGED_INSTALL="/
 
 mkdir -p /usr/local/python
 # Install Python using uv
-UV_PYTHON_VERSION=3.10
+UV_PYTHON_VERSION=3.11
 uv python install --install-dir /usr/local/python "$UV_PYTHON_VERSION"
 
 export UV_PYTHON_INSTALL_DIR=/usr/local/python
@@ -112,6 +112,7 @@ chmod 0644 /etc/profile.d/zz-rayci-pypi-proxy.sh /etc/rayci/bazel_mirror_downloa
 addgroup --gid 1001 docker0  # Used on old buildkite AMIs before 2023
 addgroup --gid 993 docker1
 addgroup --gid 992 docker    # buildkite AMI as of 2025-06-07
+addgroup --gid 994 docker2   # Elastic CI Stack v6.71.10 AMIs (x86_64 and arm64)
 
 # Install bazelisk
 npm install -g @bazel/bazelisk
@@ -122,6 +123,7 @@ adduser --home /home/forge --uid 2000 forge --gid 100
 usermod -a -G docker0 forge
 usermod -a -G docker1 forge
 usermod -a -G docker forge
+usermod -a -G docker2 forge
 
 # Create a shared directory for the ray repository checkout.
 mkdir /rayci
