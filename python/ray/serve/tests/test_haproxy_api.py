@@ -313,7 +313,7 @@ global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log 127.0.0.1:514 local0 info
-    stats socket {socket_path} mode 666 level admin expose-fd listeners
+    stats socket {socket_path} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn 1000
     nbthread 2
@@ -2235,6 +2235,9 @@ async def test_start(haproxy_api_cleanup):
 
         assert api._proc is not None, "HAProxy process should exist"
         assert api._is_running(), "HAProxy should be running"
+
+        # The admin socket should only be accessible to its owner.
+        assert stat.S_IMODE(os.stat(socket_path).st_mode) == 0o600
 
         # Verify config file contains expected content
         with open(config_file_path, "r") as f:

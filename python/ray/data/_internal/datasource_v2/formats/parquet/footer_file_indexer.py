@@ -283,6 +283,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             file_infos,
             filesystem=filesystem,
             pruners=pruners,
+            preserve_order=preserve_order,
             predicate=predicate,
             limit=limit,
             projected_columns=projected_columns,
@@ -323,6 +324,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             file_infos,
             filesystem=filesystem,
             pruners=pruners,
+            preserve_order=preserve_order,
             predicate=predicate,
             limit=limit,
             projected_columns=projected_columns,
@@ -337,6 +339,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         *,
         filesystem: Optional["FileSystem"],
         pruners: Optional[List["FilePruner"]],
+        preserve_order: bool,
         predicate: Optional["Expr"],
         limit: Optional[int],
         projected_columns: Optional[List[str]],
@@ -358,6 +361,17 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         coalesce_bytes = self._coalesce_bytes
         if shuffle_row_groups:
             coalesce_bytes = max(coalesce_bytes, self._small_shuffle_chunk_size)
+        # Without a limit, a file whose folders supply every projected column is
+        # answered from row counts: an empty projection is a ``count()``, and
+        # ``groupby("year").count()`` projects the folder column ``year``. The
+        # reader yields those rows first, so ``preserve_order`` keeps only counts.
+        footer_answer_columns = (
+            frozenset(projected_columns)
+            if limit is None
+            and projected_columns is not None
+            and not (preserve_order and projected_columns)
+            else None
+        )
         with reader_actor_pool(
             FooterReaderActor,
             num_actors=self._num_actors,
@@ -376,6 +390,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             sizing_config=self._sizing_config,
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
+            footer_answer_columns=footer_answer_columns,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:

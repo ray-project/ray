@@ -392,7 +392,7 @@ def _python_key(version: str) -> tuple[int, ...]:
 def _platform_key(platform: str) -> tuple[int, ...]:
     if platform == "cpu":
         return (0,)
-    if platform == "tpu":
+    if platform == "tpu" or (platform.startswith("tpu-") and len(platform) > 4):
         return (1,)
     match = re.match(r"cu(\d+)\.(\d+)", platform)
     return (2, int(match.group(1)), int(match.group(2))) if match else (3,)
@@ -419,11 +419,10 @@ def _image_sort_key(image: Image) -> tuple:
     return (
         image.image_type,
         image.architecture,
-        _platform_key(image.platform),
+        _platform_sort_key(image.platform),
         _python_key(image.python_version),
         # Ties, such as "3.13" and "3.13t" or two broken records, by text,
         # so the report's order never depends on the directory listing.
-        image.platform,
         image.python_version,
         image.name,
     )
