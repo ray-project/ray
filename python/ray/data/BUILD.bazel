@@ -52,7 +52,29 @@ py_test_module_list(
         "tests/parquet_test_utils.py",
         "tests/schema_planning_utils.py",
     ],
-    files = glob(["tests/datasource_v2/test_*.py"]),
+    files = glob(
+        ["tests/datasource_v2/test_*.py"],
+        exclude = ["tests/datasource_v2/test_orc_stripe_indexer.py"],
+    ),
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "tests/datasource_v2/test_orc_stripe_indexer",
+    size = "medium",
+    srcs = ["tests/datasource_v2/test_orc_stripe_indexer.py"],
+    data = [
+        "tests/datasource_v2/data/empty.orc",
+        "tests/datasource_v2/data/no-index.orc",
+    ],
+    main = "tests/datasource_v2/test_orc_stripe_indexer.py",
     tags = [
         "exclusive",
         "team:data",
