@@ -31,7 +31,9 @@ Ray supports both *single program, multiple data* (SPMD) and *multiple program, 
 
 On [TPU7x](https://cloud.google.com/tpu/docs/tpu7x#dual-chiplet_architecture), each physical chip contains two compute chiplets that expose two logical TPU devices, so a four-chip `tpu7x-standard-4t` host has eight logical devices. By default, Ray registers one `TPU` resource per physical chip, which is `{"TPU": 4}` on this host and matches host-level SPMD workloads such as JAX.
 
-To run one process per logical device on TPU7x, set `RAY_TPU_RESOURCE_PER_CHIP=2` on both the head and worker containers and set `resources: '"{\"TPU\": 8}"'` in `rayStartParams` on the worker group. Each logical TPU device exposes half of the physical chip's HBM, or 96 GiB on TPU7x, so an eight-chip `2x2x2` slice launches 16 `{"TPU": 1}` workers with 96 GiB of HBM each.
+To run one process per logical device on TPU7x, set `RAY_TPU_RESOURCE_PER_CHIP=2` on both the head and worker containers. With that setting, the Raylet auto-detects eight `TPU` resources on a four-chip TPU7x host by scaling the physical chip count. Each logical TPU device exposes half of the physical chip's HBM, or 96 GiB on TPU7x, so an eight-chip `2x2x2` slice launches 16 `{"TPU": 1}` workers with 96 GiB of HBM each.
+
+On KubeRay, also declare `TPU: "8"` in `workerGroupSpecs[].resources` on KubeRay 1.5.0 or later, or set `resources: '"{\"TPU\": 8}"'` in `rayStartParams`. Without an explicit override, KubeRay forwards the container's `google.com/tpu` limit to `ray start`, and the Ray autoscaler doesn't read `RAY_TPU_RESOURCE_PER_CHIP`. Use only one of those two fields per worker group, because the top-level field takes precedence and KubeRay rejects groups that set resource fields in both.
 
 (kuberay-tpu-get-started)=
 
@@ -165,7 +167,9 @@ trainer.fit()
 
 After KubeRay starts a Pod with TPU resources, the Pod can run tasks and actors that request TPUs. Ray exposes TPUs as a {ref}`custom resource <custom-resources>`, so a task or actor requests them with a decorator such as `@ray.remote(resources={"TPU": 1})`.
 
-When a worker requests a subset of a host's TPUs, Ray sets `TPU_VISIBLE_CHIPS` to the assigned physical chip indices and `TPU_VISIBLE_DEVICES` to the assigned logical device IDs. For one- or two-chip allocations, Ray also sets sub-host bounds, and on full-host allocations it clears both visibility variables so the framework uses the entire host. For details, see {ref}`Accelerator support <accelerator-support>`.
+When a worker requests a subset of a host's TPUs, Ray sets `TPU_VISIBLE_CHIPS` to the sorted physical chip indices and sets `TPU_VISIBLE_DEVICES` for device-level visibility. With `RAY_TPU_RESOURCE_PER_CHIP=2` on TPU7x, or on hosts with one device per chip, `TPU_VISIBLE_DEVICES` matches the assigned IDs directly and `TPU_VISIBLE_CHIPS` collapses logical device IDs to their physical chips.
+
+In the default `RAY_TPU_RESOURCE_PER_CHIP=1` mode on a dual-VFIO TPU7x host, Ray multiplies each assigned chip ID by two so `TPU_VISIBLE_DEVICES` points to the first PCI function index of each chip, such as 0, 2, 4, or 6 on a four-chip host. For one- or two-physical-chip sub-host allocations, Ray also sets `TPU_CHIPS_PER_HOST_BOUNDS` and `TPU_HOST_BOUNDS`. On full-host allocations matching the node's detected TPU count, Ray clears both visibility variables so the framework uses the entire host. For details, see {ref}`Accelerator support <accelerator-support>`.
 
 (kuberay-tpu-labels)=
 
@@ -241,9 +245,11 @@ Each bundle in a single-slice placement group carries the same `ray.io/tpu-slice
 
 #### `SubslicePlacementGroup`
 
-{class}`~ray.util.tpu.SubslicePlacementGroup` reserves a contiguous whole-host subslice within a larger multi-host TPU slice so multiple workloads can share the slice while keeping ICI topology alignment. On the first call for an undiscovered parent slice, {func}`ray.util.tpu.subslice_placement_group` temporarily reserves the parent slice to query physical chip coordinates through JAX, caches each host's mesh position, and releases unused hosts. Install `jax[tpu]` on the TPU worker nodes for this initial discovery step.
+{class}`~ray.util.tpu.SubslicePlacementGroup` reserves a contiguous subslice within a larger single-host or multi-host TPU slice so multiple workloads can share the slice while keeping ICI topology alignment. Multi-host subslices claim whole hosts. Single-host and sub-host subslices, such as `1x1` on a four-chip TPU v5e or v6e host or `2x2` on an eight-chip host, require only enough free TPU resources for their chips, so multiple sub-host subslices can share one host.
 
-After the placement group is ready, call {meth}`~ray.util.tpu.SubslicePlacementGroup.get_jax_env_vars` or {meth}`~ray.util.tpu.SubslicePlacementGroup.get_torchtpu_env_vars` to derive the subslice's distributed environment variables from the placed hosts.
+On the first call for an undiscovered parent slice, {func}`ray.util.tpu.subslice_placement_group` temporarily reserves the parent slice, caches each host's mesh position, and releases unused hosts. For multi-host parent slices, discovery queries physical chip coordinates through JAX when installed and falls back to `libtpu.sdk`, so install `jax[tpu]` or a `libtpu` build that includes `libtpu.sdk` on TPU worker nodes. Single-host parent slices return coordinates directly without importing JAX or `libtpu` or opening VFIO devices.
+
+After the placement group is ready, call {meth}`~ray.util.tpu.SubslicePlacementGroup.get_jax_env_vars` or {meth}`~ray.util.tpu.SubslicePlacementGroup.get_torchtpu_env_vars` to derive the subslice's distributed environment variables from the placed hosts. For sub-host subslices, `get_jax_env_vars` also sets `ALLOW_MULTIPLE_LIBTPU_LOAD="1"`, and concurrent multi-device TorchTPU subslices on the same host need distinct `slicebuilder_port` values or explicit `slicebuilder_addresses`.
 
 #### TPU Pod information utilities
 
@@ -253,7 +259,7 @@ The following helper functions in `ray.util.tpu` query TPU slice metadata and co
 - {func}`ray.util.tpu.get_current_pod_worker_count`: Returns the number of hosts in the TPU Pod slice that the worker belongs to, or `None` when the worker isn't on a TPU.
 - {func}`ray.util.tpu.get_num_tpu_chips_on_node`: Returns the number of TPU chips on the current node, or `0` when it finds none.
 - {func}`ray.util.tpu.get_num_ready_tpu_slices`: Returns the number of ready, idle TPU slices that match `topology` and `accelerator_type`.
-- {func}`ray.util.tpu.get_torchtpu_env_vars`: Returns `TORCH_TPU_TOPOLOGY`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`, `MASTER_ADDR`, and host environment variables for TorchTPU workers.
+- {func}`ray.util.tpu.get_torchtpu_env_vars`: Returns `TORCH_TPU_TOPOLOGY`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`, `MASTER_ADDR`, host variables, and optional per-rank `torch.distributed` variables for TorchTPU workers.
 - {func}`ray.util.tpu.get_jax_env_vars`: Returns `TPU_WORKER_HOSTNAMES`, `TPU_PROCESS_ADDRESSES`, `TPU_PROCESS_PORT`, and optional bounds variables for JAX workers.
 - {func}`ray.util.tpu.get_tpu_coordinator_env_vars`: Returns the `MEGASCALE_*` environment variables that multi-slice coordination requires.
 
@@ -286,7 +292,9 @@ Run tasks or actors on every host of a multi-host replica. Ray considers a host 
 
 To use TPUs, set `google.com/tpu` in the `limits` and `requests` of the container in each TPU `workerGroupSpecs` entry of your RayCluster. This resource tells GKE how many TPU chips to attach to each Pod. Set `numOfHosts` on the worker group to specify the number of TPU hosts per replica. For multi-host worker groups, KubeRay treats each replica as a TPU Pod slice rather than a single worker and creates `numOfHosts` worker Pods per replica. GKE schedules the Pods onto the right machines with the `cloud.google.com/gke-tpu-accelerator` and `cloud.google.com/gke-tpu-topology` node selectors.
 
-In `headGroupSpec`, set `num-cpus: "0"` under `rayStartParams` so Ray advertises zero logical CPUs on the head Pod and doesn't schedule CPU tasks, actors, or dataset preprocessing onto it. When a TPU7x worker group runs one process per logical device, also set `RAY_TPU_RESOURCE_PER_CHIP=2` on the head container so driver-side slice placement calculations match the worker nodes. For more head Pod settings, see {ref}`RayCluster configuration <kuberay-num-cpus>`.
+In `headGroupSpec`, set `num-cpus: "0"` under `rayStartParams` so Ray advertises zero logical CPUs on the head Pod and doesn't schedule CPU tasks, actors, or dataset preprocessing onto it. When a TPU7x worker group runs one process per logical device, also set `RAY_TPU_RESOURCE_PER_CHIP=2` on the head container so driver-side slice placement calculations match the worker nodes.
+
+Match the Ray and Python versions across the head and worker images. Unqualified TPU image tags such as `-tpu`, `-tpu-jax`, and `-tpu-torch` default to Python 3.12, while non-TPU tags default to Python 3.11, so pair those TPU worker images with a `-py312-cpu` head tag or use the same TPU image on both. For details, see {ref}`Docker source images <docker-images>` and {ref}`RayCluster configuration <kuberay-num-cpus>`.
 
 ```yaml
 headGroupSpec:
@@ -296,6 +304,7 @@ headGroupSpec:
     spec:
       containers:
         - name: ray-head
+          # Match the worker image's Ray and Python version; use -py312-cpu with Python 3.12 TPU tags.
           image: rayproject/ray:2.59.0
           # Set when a TPU7x worker group uses one process per logical device:
           # env:
