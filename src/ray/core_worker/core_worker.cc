@@ -518,12 +518,16 @@ CoreWorker::CoreWorker(
               args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
-    task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
-                                                    *task_event_buffer_,
-                                                    *ray_task_event_recorder_,
-                                                    execute_task,
-                                                    *actor_task_execution_arg_waiter_,
-                                                    options_.initialize_thread_callback);
+    task_receiver_ = std::make_unique<TaskReceiver>(
+        task_execution_service_,
+        *task_event_buffer_,
+        *ray_task_event_recorder_,
+        execute_task,
+        *actor_task_execution_arg_waiter_,
+        options_.initialize_thread_callback,
+        [this](const WorkerID &caller) {
+          WatchWorkerFailure(caller, /*watch_actor_queue=*/true);
+        });
   }
 
   RegisterToGcs(options_.worker_launch_time_ms, options_.worker_launched_time_ms);
@@ -902,7 +906,7 @@ void CoreWorker::RegisterToGcs(int64_t worker_launch_time_ms,
   gcs_client_->Workers().AsyncAdd(worker_data, nullptr);
 }
 
-void CoreWorker::SubscribeToOwnerWorkerFailure(const WorkerID &owner_worker_id) {
+void CoreWorker::WatchWorkerFailure(const WorkerID &worker_id, bool watch_actor_queue) {
   // The claim insert and the subscribe call happen under the same lock so
   // they cannot interleave with HandleOwnerDied, which erases the claim and
   // unsubscribes under mutex_ as well. Without this, a death sweep running
@@ -912,26 +916,25 @@ void CoreWorker::SubscribeToOwnerWorkerFailure(const WorkerID &owner_worker_id) 
   // queues pubsub commands and never re-enters CoreWorker, so no callback
   // can try to retake mutex_ from under us.
   absl::MutexLock lock(&mutex_);
-  if (!subscribed_bp_owners_.insert(owner_worker_id).second) {
+  auto [watch, inserted] = watched_workers_.try_emplace(worker_id, watch_actor_queue);
+  if (!inserted) {
+    watch->second |= watch_actor_queue;
     return;
   }
-  // Watch for this owner's death so its streaming-generator tasks parked in
-  // WaitUntilObjectConsumed / ReserveActorWideSlot get unblocked and finished
-  // tasks with unconsumed objects don't leak their actor-wide BP slot.
   // Prefer weak_from_this over shared_from_this: we only need a weak
   // capture (a strong one would cycle with gcs_client_), and
   // shared_from_this can throw bad_weak_ptr.
   std::weak_ptr<CoreWorker> weak_self = weak_from_this();
   gcs_client_->Workers().AsyncSubscribeToWorkerFailure(
-      owner_worker_id,
-      [weak_self, owner_worker_id](const rpc::WorkerDeltaData &) {
+      worker_id,
+      [weak_self, worker_id](const rpc::WorkerDeltaData &) {
         std::shared_ptr<CoreWorker> self = weak_self.lock();
         if (self != nullptr) {
-          self->HandleOwnerDied(owner_worker_id);
+          self->HandleOwnerDied(worker_id);
         }
       },
       /*done=*/
-      [weak_self, owner_worker_id](const Status &subscribe_status) {
+      [weak_self, worker_id](const Status &subscribe_status) {
         // The GCS does not replay messages published before the subscription
         // was established. If the owner died in that window no notification
         // will ever arrive, so fetch its liveness once to close the race.
@@ -948,8 +951,8 @@ void CoreWorker::SubscribeToOwnerWorkerFailure(const WorkerID &owner_worker_id) 
           return;
         }
         self->gcs_client_->Workers().AsyncGet(
-            owner_worker_id,
-            [weak_self, owner_worker_id, subscribe_status](
+            worker_id,
+            [weak_self, worker_id, subscribe_status](
                 const Status &status,
                 const std::optional<rpc::WorkerTableData> &worker_data) {
               std::shared_ptr<CoreWorker> fetch_self = weak_self.lock();
@@ -964,28 +967,26 @@ void CoreWorker::SubscribeToOwnerWorkerFailure(const WorkerID &owner_worker_id) 
               }
               const bool definitely_dead =
                   worker_data.has_value() && !worker_data->is_alive();
-              // Alive workers are always in the worker table (they add
-              // themselves on startup), but the table evicts old dead
-              // entries. A missing row after a successful subscribe therefore
-              // means dead-and-trimmed. If the subscribe failed, missing is
-              // ambiguous — keep the bookkeeping for AsyncResubscribe rather
-              // than sweeping BP state on no evidence.
+              // Keep the existing backpressure fallback for a missing row
+              // after a successful subscribe. Actor queues require positive
+              // proof of death because a lookup may race worker registration.
               const bool missing_after_successful_subscribe =
                   !worker_data.has_value() && subscribe_status.ok();
               if (definitely_dead || missing_after_successful_subscribe) {
-                fetch_self->HandleOwnerDied(owner_worker_id);
+                fetch_self->HandleOwnerDied(worker_id, definitely_dead);
               }
             });
       });
 }
 
-void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
+void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner, bool confirmed_dead) {
   // Snapshot affected entries under the lock; act on them after releasing.
   struct DeadOwnerEntry {
     std::shared_ptr<TaskGeneratorBackpressureWaiter> waiter;
     std::shared_ptr<ActorTaskBackpressureMetadata> actor_metadata;
   };
   std::vector<DeadOwnerEntry> dead_entries;
+  bool reclaim_actor_queue = false;
   {
     absl::MutexLock lock(&mutex_);
     std::vector<ObjectID> to_erase;
@@ -1002,10 +1003,13 @@ void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
     for (const auto &generator_id : to_erase) {
       generator_backpressure_states_.erase(generator_id);
     }
-    if (subscribed_bp_owners_.erase(dead_owner) > 0) {
-      // The owner is dead; its keyed subscription can never fire again.
+    auto watch = watched_workers_.find(dead_owner);
+    if (watch != watched_workers_.end() && (confirmed_dead || !watch->second)) {
+      reclaim_actor_queue = watch->second;
+      watched_workers_.erase(watch);
+      // This keyed subscription is no longer needed.
       // Unsubscribe under mutex_ so this cannot interleave with a straggler
-      // SubscribeToOwnerWorkerFailure (which subscribes under mutex_ as
+      // WatchWorkerFailure (which subscribes under mutex_ as
       // well): a late unsubscribe landing after a fresh subscribe would tear
       // down the new watch while its claim remains, leaving the owner
       // unwatched. If a straggler registers after this sweep, its liveness
@@ -1030,6 +1034,17 @@ void CoreWorker::HandleOwnerDied(const WorkerID &dead_owner) {
   // the teardown above freed shared budget.
   if (!dead_entries.empty()) {
     NotifyAsyncGeneratorBackpressureUnblock(ObjectID::Nil(), /*notify_all=*/true);
+  }
+  // A missing table row is enough to release generator backpressure, but
+  // actor ordering must survive a liveness lookup that raced registration.
+  if (reclaim_actor_queue) {
+    task_execution_service_.post(
+        [weak_self = weak_from_this(), dead_owner]() {
+          if (auto self = weak_self.lock()) {
+            self->task_receiver_->OnActorCallerDied(dead_owner);
+          }
+        },
+        "CoreWorker.OnActorCallerDied");
   }
 }
 
@@ -3667,9 +3682,9 @@ Status CoreWorker::ReportGeneratorItemReturns(
     }
     // handles race where ReportGeneratorItemReturns is received after the owner has died.
     // in this case generator_backpressure_states_ will be set but owner is dead.
-    // SubscribeToOwnerWorkerFailure ensures that the owner is alive and if not handle the
+    // WatchWorkerFailure ensures that the owner is alive and if not handle the
     // cleanup by calling HandleOwnerDied again.
-    SubscribeToOwnerWorkerFailure(owner_worker_id);
+    WatchWorkerFailure(owner_worker_id);
   }
 
   client->ReportGeneratorItemReturns(
@@ -3730,7 +3745,7 @@ void CoreWorker::RegisterGeneratorBackpressureState(
   // running tasks parked in WaitUntilObjectConsumed / ReserveActorWideSlot
   // would otherwise hang, and finished actor-wide tasks would leak shared
   // budget. call_once inside makes this cheap after the first registration.
-  SubscribeToOwnerWorkerFailure(WorkerID::FromBinary(owner_address.worker_id()));
+  WatchWorkerFailure(WorkerID::FromBinary(owner_address.worker_id()));
 }
 
 void CoreWorker::MarkGeneratorBackpressureTaskFinished(const ObjectID &generator_id) {

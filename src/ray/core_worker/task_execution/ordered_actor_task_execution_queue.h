@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <memory>
 #include <string>
@@ -36,7 +37,9 @@ namespace core {
 
 /// Used to ensure serial order of task execution per actor handle.
 /// See core_worker.proto for a description of the ordering protocol.
-class OrderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
+class OrderedActorTaskExecutionQueue
+    : public ActorTaskExecutionQueueInterface,
+      public std::enable_shared_from_this<OrderedActorTaskExecutionQueue> {
  public:
   OrderedActorTaskExecutionQueue(
       instrumented_io_context &task_execution_service,
@@ -48,6 +51,7 @@ class OrderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
       ExecuteTaskCallback execute_task,
       CancelTaskCallback cancel_task);
 
+  bool Empty() const override;
   void Stop() override;
 
   void EnqueueTask(int64_t seq_no,
@@ -98,6 +102,10 @@ class OrderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
 
   /// Per-concurrency-group ordering states.
   absl::flat_hash_map<std::string, ConcurrencyGroupOrderingState> group_states_;
+
+  // Multiple queued attempts can share a TaskID. Track posted requests
+  // separately from cancellation state so none are lost during reclamation.
+  std::atomic<size_t> num_posted_requests_{0};
 
   /// The id of the thread that constructed this scheduling queue.
   std::thread::id main_thread_id_;
