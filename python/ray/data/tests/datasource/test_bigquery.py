@@ -1,4 +1,6 @@
+import gc
 import os
+import weakref
 from typing import Iterator
 from unittest import mock
 
@@ -240,6 +242,21 @@ class TestWriteBigQuery:
 
     def _extract_write_result(self, stats: Iterator[Block]):
         return dict(next(stats).iloc[0])
+
+    def test_write_does_not_retain_datasinks(self, ray_start_regular_shared):
+        block = pa.table({"data": pa.array([], type=pa.int64())})
+        sink_refs = []
+        for _ in range(3):
+            sink = BigQueryDatasink(
+                project_id=_TEST_GCP_PROJECT_ID,
+                dataset=_TEST_BQ_DATASET,
+            )
+            sink_refs.append(weakref.ref(sink))
+            sink.write([block], TaskContext(1, ""))
+            del sink
+
+        gc.collect()
+        assert [ref() for ref in sink_refs] == [None] * len(sink_refs)
 
     def test_write(self, ray_get_mock):
         bq_datasink = BigQueryDatasink(
