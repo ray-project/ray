@@ -14,6 +14,7 @@ from ray.data.datasource.partitioning import (
     PathPartitionParser,
     _broadcast_partition_value,
     _cast_value,
+    _partition_field_types_to_pa_schema,
 )
 from ray.data.expressions import Expr
 
@@ -66,6 +67,22 @@ def resolve_partitioning(
     for path in paths:
         parser(path)
     return resolved
+
+
+def partition_value_schema(
+    schema: Optional[pa.Schema], partitioning: Optional[Partitioning]
+) -> Optional[pa.Schema]:
+    """Return the schema that types the partition values parsed from paths.
+
+    That's the planned schema when there is one. A format that plans no
+    schema, such as video, whose frame shapes vary by file, types them with
+    the partitioning's ``field_types`` instead, as V1 does.
+    """
+    if schema is not None or partitioning is None or not partitioning.field_types:
+        return schema
+    return _partition_field_types_to_pa_schema(
+        list(partitioning.field_types), partitioning.field_types
+    )
 
 
 def _partition_table(values: dict[str, Any], schema: pa.Schema | None) -> pa.Table:

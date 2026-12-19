@@ -60,6 +60,7 @@ def _make_root(tmp_path) -> _LeRobotRoot:
         storage_options={},
         stats_json="{}",
         frame_tolerance_s=0.05,
+        decode_device="cpu",
         delta_steps={},
     )
 

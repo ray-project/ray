@@ -390,6 +390,16 @@ Video
 
    read_videos
 
+.. currentmodule:: ray.data.util.video
+
+.. autosummary::
+   :nosignatures:
+   :toctree: doc/
+
+   decode_video
+
+.. currentmodule:: ray.data
+
 WebDataset
 ^^^^^^^^^^
 
