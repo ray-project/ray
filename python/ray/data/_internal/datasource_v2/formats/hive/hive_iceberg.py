@@ -73,7 +73,7 @@ def create_iceberg_datasource(
     # The read uses the name mapping for files without field IDs. Other
     # properties are for writing or I/O setup and may contain credentials.
     name_mapping_key = "schema.name-mapping.default"
-    name_mapping = metadata.properties.get(name_mapping_key)
+    name_mapping = properties.get(name_mapping_key)
     metadata = metadata.model_copy(
         update={"properties": {name_mapping_key: name_mapping} if name_mapping else {}}
     )

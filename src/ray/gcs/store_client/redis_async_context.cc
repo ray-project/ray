@@ -17,12 +17,14 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifndef _WIN32
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "ray/common/ray_config.h"
 
@@ -35,13 +37,56 @@ namespace ray {
 namespace gcs {
 namespace {
 
+// Runs the write ARGV[4] on KEYS[1] with arguments ARGV[5..], unless the record
+// at ARGV[1], "<epoch>:<owner>", has a higher epoch than the writer's epoch
+// ARGV[2], or the same epoch and another owner than the writer's owner ARGV[3];
+// see RedisAsyncContext::EnableFencing. The record is only written when it
+// changes, so a leader's writes do not each cost a second write. The epoch is
+// all digits, so the first ':' ends it whatever the owner contains. A record
+// without an owner, a bare epoch, yields to a writer with that epoch, and one
+// that does not start with a number counts as missing.
+constexpr std::string_view kFencedWriteScript = R"(
+local stored = redis.call('GET', ARGV[1])
+local mine = ARGV[2] .. ':' .. ARGV[3]
+if stored ~= mine then
+  local epoch = tonumber(ARGV[2])
+  local stored_epoch = nil
+  local stored_owner = nil
+  if stored then
+    local sep = string.find(stored, ':', 1, true)
+    if sep then
+      stored_epoch = tonumber(string.sub(stored, 1, sep - 1))
+      stored_owner = string.sub(stored, sep + 1)
+    else
+      stored_epoch = tonumber(stored)
+    end
+  end
+  if stored_epoch and (stored_epoch > epoch or
+      (stored_epoch == epoch and stored_owner and stored_owner ~= ARGV[3])) then
+    return redis.error_reply('FENCED: this GCS writes with leader epoch ' .. ARGV[2] ..
+      ' as ' .. ARGV[3] .. ', but ' .. ARGV[1] .. ' holds ' .. stored)
+  end
+  redis.call('SET', ARGV[1], mine)
+end
+return redis.call(ARGV[4], KEYS[1], unpack(ARGV, 5))
+)";
+
+bool IsFencedReply(const redisReply &reply) {
+  return reply.type == REDIS_REPLY_ERROR &&
+         absl::StartsWith(std::string_view(reply.str, reply.len), kFencedErrorPrefix);
+}
+
 // Reply callback of a write watermark marker. Only a rejection is of interest:
 // the write before it may have gone through, for example an HDEL that Redis
 // accepts at its memory limit while it refuses the marker's HSET with -OOM.
-void MarkerReplyFn(redisAsyncContext * /*context*/,
-                   void *raw_reply,
-                   void * /*privdata*/) {
+void MarkerReplyFn(redisAsyncContext *context, void *raw_reply, void * /*privdata*/) {
   auto *reply = static_cast<redisReply *>(raw_reply);
+  if (reply != nullptr && IsFencedReply(*reply)) {
+    // A reply means the connection, and with it the RedisAsyncContext, is alive.
+    static_cast<RedisAsyncContext *>(context->ev.data)
+        ->NotifyFenced(std::string(reply->str, reply->len));
+    return;
+  }
   if (reply != nullptr && reply->type == REDIS_REPLY_ERROR) {
     RAY_LOG_EVERY_MS(WARNING, 10000)
         << "Redis rejected a write watermark marker: "
@@ -284,7 +329,7 @@ void RedisAsyncContext::EnableWriteWatermark(WriteWatermark watermark) {
   // the other's write and the marker can't be left behind. (Today resuming
   // also runs under mutex_, from the reconnect check's reply.)
   first_marker_pending_ = true;
-  if (!redis_async_context_ || commands_paused_) {
+  if (!redis_async_context_ || commands_paused_ || fenced_) {
     return;
   }
   QueueFirstMarkerLocked();
@@ -300,9 +345,7 @@ void RedisAsyncContext::QueueFirstMarkerLocked() {
   const size_t argvlen[] = {
       4, write_watermark_->key.size(), write_watermark_->field.size(), value.size()};
   auto *privdata = new FirstMarker{alive_, n};
-  if (redisAsyncCommandArgv(
-          redis_async_context_.get(), &FirstMarkerReplyFn, privdata, 4, argv, argvlen) !=
-      REDIS_OK) {
+  if (QueueWriteLocked(&FirstMarkerReplyFn, privdata, 4, argv, argvlen) != REDIS_OK) {
     delete privdata;
     RAY_LOG(WARNING) << "Failed to queue the first write watermark marker: "
                      << redis_async_context_->errstr;
@@ -318,6 +361,11 @@ void RedisAsyncContext::FirstMarkerReplyFn(redisAsyncContext *context,
   std::unique_ptr<FirstMarker> marker(static_cast<FirstMarker *>(privdata));
   auto *reply = static_cast<redisReply *>(raw_reply);
   if (reply == nullptr || marker->alive.expired()) {
+    return;
+  }
+  if (IsFencedReply(*reply)) {
+    static_cast<RedisAsyncContext *>(context->ev.data)
+        ->NotifyFenced(std::string(reply->str, reply->len));
     return;
   }
   if (reply->type == REDIS_REPLY_ERROR) {
@@ -342,6 +390,78 @@ void RedisAsyncContext::AckWrite(uint64_t n) {
 }
 
 uint64_t RedisAsyncContext::LastAckedWrite() const { return last_acked_write_.load(); }
+
+void RedisAsyncContext::EnableFencing(
+    Fencing fencing, std::function<void(const std::string &)> on_fenced) {
+  RAY_CHECK(!fencing.owner.empty()) << "Fencing needs an owner.";
+  std::lock_guard<std::mutex> lock(mutex_);
+  fencing_epoch_str_ = std::to_string(fencing.epoch);
+  fencing_ = std::move(fencing);
+  on_fenced_ = std::move(on_fenced);
+}
+
+std::optional<RedisAsyncContext::Fencing> RedisAsyncContext::GetFencing() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return fencing_;
+}
+
+void RedisAsyncContext::NotifyFenced(const std::string &error) {
+  // Turn away what is submitted from here on, markers included: this process is
+  // no longer the leader, and every further write would be rejected the same way.
+  if (fenced_.exchange(true)) {
+    return;
+  }
+  if (on_fenced_) {
+    on_fenced_(error);
+    return;
+  }
+  RAY_LOG(FATAL) << "Redis rejected a GCS write as fenced: another GCS has taken over "
+                    "as the leader. Exiting to avoid split-brain. "
+                 << error;
+}
+
+int RedisAsyncContext::QueueWriteLocked(redisCallbackFn *fn,
+                                        void *privdata,
+                                        int argc,
+                                        const char **argv,
+                                        const size_t *argvlen) {
+  if (!fencing_.has_value()) {
+    return redisAsyncCommandArgv(
+        redis_async_context_.get(), fn, privdata, argc, argv, argvlen);
+  }
+  RAY_CHECK_GE(argc, 2) << "A fenced write needs a key.";
+  RAY_CHECK(argvlen != nullptr) << "A fenced write needs its argument lengths.";
+  RAY_CHECK_LE(argc - 2, kMaxFencedWriteArguments)
+      << "Too many arguments for a fenced Redis write. With GCS leader election "
+         "enabled, maximum_gcs_storage_operation_batch_size must not exceed "
+      << kMaxFencedWriteArguments << ".";
+  // EVAL script 1 <key> <epoch key> <epoch> <owner> <command> <arguments...>
+  const std::string &epoch = fencing_epoch_str_;
+  std::vector<const char *> fenced_argv = {"EVAL",
+                                           kFencedWriteScript.data(),
+                                           "1",
+                                           argv[1],
+                                           fencing_->epoch_key.data(),
+                                           epoch.data(),
+                                           fencing_->owner.data(),
+                                           argv[0]};
+  std::vector<size_t> fenced_argvlen = {4,
+                                        kFencedWriteScript.size(),
+                                        1,
+                                        argvlen[1],
+                                        fencing_->epoch_key.size(),
+                                        epoch.size(),
+                                        fencing_->owner.size(),
+                                        argvlen[0]};
+  fenced_argv.insert(fenced_argv.end(), argv + 2, argv + argc);
+  fenced_argvlen.insert(fenced_argvlen.end(), argvlen + 2, argvlen + argc);
+  return redisAsyncCommandArgv(redis_async_context_.get(),
+                               fn,
+                               privdata,
+                               static_cast<int>(fenced_argv.size()),
+                               fenced_argv.data(),
+                               fenced_argvlen.data());
+}
 
 void RedisAsyncContext::PauseCommands(bool paused) {
   commands_paused_.store(paused);
@@ -385,7 +505,7 @@ Status RedisAsyncContext::RedisAsyncCommand(redisCallbackFn *fn,
   {
     // `redisAsyncCommand` will mutate `redis_async_context_`, use a lock to protect it.
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!redis_async_context_ || commands_paused_) {
+    if (!redis_async_context_ || commands_paused_ || fenced_) {
       va_end(ap);
       return Status::Disconnected("Redis is disconnected");
     }
@@ -415,11 +535,14 @@ Status RedisAsyncContext::RedisAsyncCommandArgv(
     std::optional<absl::FunctionRef<void()>> on_accepted,
     uint64_t *write_number) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!redis_async_context_ || commands_paused_) {
+  if (!redis_async_context_ || commands_paused_ || fenced_) {
     return Status::Disconnected("Redis is disconnected");
   }
-  const int ret_code = redisAsyncCommandArgv(
-      redis_async_context_.get(), fn, privdata, argc, argv, argvlen);
+  const int ret_code =
+      write_number != nullptr
+          ? QueueWriteLocked(fn, privdata, argc, argv, argvlen)
+          : redisAsyncCommandArgv(
+                redis_async_context_.get(), fn, privdata, argc, argv, argvlen);
   if (ret_code == REDIS_ERR) {
     return Status::RedisError(std::string(redis_async_context_->errstr));
   }
@@ -446,7 +569,7 @@ void RedisAsyncContext::AppendMarkerLocked(bool about_to_flush) {
   // reply was flushed with such a marker behind it, and a Redis that lost the
   // write lost that marker too. During a reconnect, commands are held and the
   // check must read what the previous connection left, so add none.
-  if (!write_watermark_.has_value() || commands_paused_) {
+  if (!write_watermark_.has_value() || commands_paused_ || fenced_) {
     return;
   }
   if (first_marker_pending_) {
@@ -466,8 +589,8 @@ void RedisAsyncContext::AppendMarkerLocked(bool about_to_flush) {
   // here is not needed.
   const bool dispatch_pending =
       about_to_flush ? write_dispatch_pending_.exchange(true) : false;
-  const int ret_code = redisAsyncCommandArgv(
-      redis_async_context_.get(), &MarkerReplyFn, /*privdata=*/nullptr, 4, argv, argvlen);
+  const int ret_code =
+      QueueWriteLocked(&MarkerReplyFn, /*privdata=*/nullptr, 4, argv, argvlen);
   if (about_to_flush) {
     write_dispatch_pending_ = dispatch_pending;
   }

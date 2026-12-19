@@ -156,7 +156,8 @@ def _read_iceberg_io_properties(cursor, bucket: str) -> Dict[str, str]:
     for prefix in ("iceberg.catalog-default.", "iceberg.catalog.default_iceberg."):
         for key in ("type", "catalog-impl", "io-impl", "uri"):
             value = _read_hive_setting(cursor, prefix + key)
-            if value is not None and (key != "type" or value != "hive"):
+            allowed = (None, "hive") if key == "type" else (None,)
+            if value not in allowed:
                 raise ValueError(
                     "Hive Iceberg direct-read requires the default Hive catalog "
                     f"and FileIO. Check {prefix}{key} and any same-named hivevar."

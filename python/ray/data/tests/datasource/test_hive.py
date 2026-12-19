@@ -7,6 +7,8 @@ from typing import Any, Callable, cast
 import pyarrow as pa
 import pytest
 
+from ray.data.datatype import DataType
+from ray.data.expressions import col, udf
 from ray.data.read_api import read_hive
 
 
@@ -26,9 +28,13 @@ def hive_source(ray_start_regular_shared, tmp_path):
                 self.description = [("__ray_hive_row", "INT", *self.description[0][2:])]
                 self.batches = [[(1,)], [(1,)]]
                 return
+            rows = [(1, "a"), (2, "b")]
+            if "WHERE (`id` >= CAST('2' AS BIGINT))" in statement:
+                rows = rows[1:]
             projected = statement.startswith("SELECT `name`")
             self.description = self.description[1:] if projected else self.description
-            rows = [("a",), ("b",)] if projected else [(1, "a"), (2, "b")]
+            if projected:
+                rows = [(name,) for _, name in rows]
             self.batches = [rows]
 
     factory = partial(lambda password: _Connection(Cursor()), "synthetic_password")
@@ -37,7 +43,6 @@ def hive_source(ray_start_regular_shared, tmp_path):
 
 def test_table_projection_through_public_api(hive_source):
     from ray.data._internal.metadata_exporter import sanitize_for_struct
-    from ray.data.expressions import col
 
     ds, trace, factory = hive_source
     exported = str(sanitize_for_struct(ds._logical_plan.dag._get_args(), 1000))
@@ -50,12 +55,43 @@ def test_table_projection_through_public_api(hive_source):
     assert trace.read_text() == "SELECT 1 AS `__ray_hive_row` FROM `analytics`.`events`"
     rows = ds.filter(expr=col("id") >= 2).select_columns(["name"]).limit(1).take_all()
     assert [row["name"] for row in rows] == ["b"]
+    assert trace.read_text() == (
+        "SELECT `name` FROM `analytics`.`events` WHERE (`id` >= CAST('2' AS BIGINT)) LIMIT 1"
+    )
+    rows = (
+        ds.filter(expr=(col("id") >= 2) | col("name").str.match_regex("^missing$"))
+        .limit(1)
+        .take_all()
+    )
+    assert [dict(row) for row in rows] == [{"id": 2, "name": "b"}]
     assert trace.read_text() == "SELECT * FROM `analytics`.`events`"
     source_limited = read_hive("analytics.events", limit=2, connection_factory=factory)
     for limited in (source_limited, ds.limit(2)):
         rows = limited.filter(expr=col("id") >= 2).limit(1).take_all()
         assert [row["id"] for row in rows] == [2]
         assert trace.read_text() == "SELECT * FROM `analytics`.`events` LIMIT 2"
+
+
+def _name_is_a(values):
+    return pa.array([value == "a" for value in values.to_pylist()], type=pa.bool_())
+
+
+_name_is_a = cast(
+    Callable[..., Any], udf(return_dtype=DataType.from_arrow(pa.bool_()))(_name_is_a)
+)
+
+
+def test_table_filter_pushes_comparison_before_udf(hive_source):
+    dataset, trace, _ = hive_source
+    rows = (
+        dataset.filter(expr=col("id") >= 2)
+        .filter(expr=_name_is_a(col("name")))
+        .take_all()
+    )
+    assert rows == []
+    assert trace.read_text() == (
+        "SELECT * FROM `analytics`.`events` WHERE (`id` >= CAST('2' AS BIGINT))"
+    )
 
 
 @pytest.mark.parametrize(

@@ -114,13 +114,30 @@ def smi_get_device_unique_id(dev):
 
 # ── Utilization ───────────────────────────────────────────────────────────────
 
-def smi_get_device_utilization(dev):
-    """Return GPU busy percent (0-100) for GPU dev."""
+def smi_get_device_utilization(dev, raise_errors=False):
+    """Return GPU busy percent (0-100) for GPU dev, or -1 on error.
+
+    With raise_errors=True, raise the AmdSmiLibraryException instead of
+    returning -1, so the caller can tell an unsupported query from a failed one.
+    """
     try:
         return amdsmi.amdsmi_get_gpu_busy_percent(_handles[dev])
     except AmdSmiLibraryException as e:
+        if raise_errors:
+            raise
         logging.debug("smi_get_device_utilization(%d) failed: %s", dev, e)
         return -1
+
+
+def smi_get_error_name(error):
+    """Return the amd-smi status name of error, e.g. AMDSMI_STATUS_NOT_SUPPORTED.
+
+    Falls back to the exception class name for errors without a known status.
+    """
+    try:
+        return "AMDSMI_STATUS_" + amdsmi.AmdSmiStatus(error.get_error_code()).name
+    except Exception:
+        return type(error).__name__
 
 
 def smi_get_device_memory_busy(dev):
