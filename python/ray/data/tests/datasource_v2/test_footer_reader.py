@@ -22,8 +22,6 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReader,
-    _filter_null_state,
-    _FilterNullState,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
@@ -78,23 +76,6 @@ def test_footer_reader_uses_explicit_io_retry_config(
             reader._read_and_chunk(FileInfo("ids.parquet", 123))
 
     assert metadata.call_count == expected_calls
-
-
-def _filter_leaves(reader, metadata):
-    return reader._locate_filter_columns(metadata.schema)
-
-
-def _null_state(reader, metadata, rg_idx=0):
-    """Run the null-count check the way ``_rg_can_fully_match`` does."""
-    row_group = metadata.row_group(rg_idx)
-    indices = _filter_leaves(reader, metadata).indices
-    return _filter_null_state(row_group, indices)
-
-
-def _rg_can_fully_match(reader, metadata, rg_idx=0):
-    """Run the fully-match guard the way ``_read_and_chunk`` does."""
-    row_group = metadata.row_group(rg_idx)
-    return reader._rg_can_fully_match(row_group, _filter_leaves(reader, metadata))
 
 
 def test_partition_parser_is_reused_by_concurrent_footer_reads(tmp_path, monkeypatch):
@@ -311,51 +292,6 @@ def test_arithmetic_prunes_only_files_stored_at_the_read_types(
 
     # Only a file stored at the read's types is pruned on arithmetic.
     assert (len(chunks.row_groups) == 0) == (not matches and read == stored)
-
-
-class _FakeStatistics:
-    def __init__(self, has_null_count, null_count):
-        self.has_null_count = has_null_count
-        self.null_count = null_count
-
-
-class _FakeColumn:
-    def __init__(self, path, statistics):
-        self.path = self.path_in_schema = path
-        self.statistics = statistics
-        self.physical_type = "INT64"
-        self.logical_type = None
-
-
-class _FakeMetadata:
-    """Enough of ``FileMetaData`` for ``_filter_null_state``: one row group.
-
-    Doubles as its own ``ParquetSchema`` and ``RowGroupMetaData``, since the
-    leaves line up one-to-one. Statistics states that no PyArrow writer emits
-    -- notably a ``Statistics`` with ``has_null_count`` false -- are reachable
-    in files written by other Parquet implementations, so they are faked rather
-    than written.
-    """
-
-    def __init__(self, *columns):
-        self._columns = columns
-
-    def row_group(self, rg_idx):
-        return self
-
-    @property
-    def schema(self):
-        return self
-
-    @property
-    def num_columns(self):
-        return len(self._columns)
-
-    def __len__(self):
-        return len(self._columns)
-
-    def column(self, j):
-        return self._columns[j]
 
 
 class TestReadAndChunk:
@@ -580,15 +516,15 @@ class TestNullsAreNeverExactSurvivors:
         right and this case silently wrong: the guard finds no matching leaf,
         concludes "no nulls", and the group is marked fully matched.
         """
-        path, _ = _write(
+        path, size = _write(
             tmp_path / "dotted.parquet",
             pa.table({column: pa.array([35, 40, 45, None], pa.int64())}),
             row_group_size=4,
         )
         reader = _reader(filter_expr=col(column) >= 30)
 
-        state = _null_state(reader, pq.ParquetFile(path).metadata)
-        assert state == _FilterNullState.HAS_NULLS
+        chunks = reader._read_and_chunk(FileInfo(path, size))
+        assert not any(rg.fully_matched for rg in chunks.row_groups)
 
     def test_file_without_statistics_fails_closed(self, tmp_path):
         """No statistics at all means nothing was verified, so assume nulls.
@@ -604,124 +540,10 @@ class TestNullsAreNeverExactSurvivors:
         )
         reader = _reader(filter_expr=col("id") >= 30)
 
-        state = _null_state(reader, pq.ParquetFile(path).metadata)
-        assert state == _FilterNullState.UNKNOWN
         assert not any(
             rg.fully_matched
             for rg in reader._read_and_chunk(FileInfo(path, size)).row_groups
         )
-
-    @pytest.mark.parametrize(
-        "statistics,expected",
-        [
-            pytest.param([None], _FilterNullState.UNKNOWN, id="no-statistics"),
-            pytest.param(
-                [_FakeStatistics(has_null_count=False, null_count=0)],
-                _FilterNullState.UNKNOWN,
-                id="null-count-absent",
-            ),
-            pytest.param(
-                [_FakeStatistics(has_null_count=True, null_count=1)],
-                _FilterNullState.HAS_NULLS,
-                id="null-count-positive",
-            ),
-            pytest.param(
-                [_FakeStatistics(has_null_count=True, null_count=0)],
-                _FilterNullState.NULL_FREE,
-                id="null-count-zero",
-            ),
-            pytest.param(
-                [
-                    _FakeStatistics(has_null_count=False, null_count=0),
-                    _FakeStatistics(has_null_count=True, null_count=1),
-                ],
-                _FilterNullState.HAS_NULLS,
-                id="absent-then-positive",
-            ),
-            pytest.param(
-                [
-                    _FakeStatistics(has_null_count=True, null_count=1),
-                    _FakeStatistics(has_null_count=False, null_count=0),
-                ],
-                _FilterNullState.HAS_NULLS,
-                id="positive-then-absent",
-            ),
-        ],
-    )
-    def test_only_a_written_zero_null_count_counts_as_null_free(
-        self, statistics, expected
-    ):
-        """A null count is only trustworthy when the writer actually wrote one.
-
-        ``null_count`` reads as ``0`` on statistics that never recorded it, so
-        the value is meaningless unless ``has_null_count`` is set. A null recorded
-        in one column still wins over a missing count in another, in either order.
-        """
-        row_group = _FakeMetadata(
-            *(_FakeColumn(f"c{i}", stats) for i, stats in enumerate(statistics))
-        )
-
-        assert _filter_null_state(row_group, list(range(len(statistics)))) == expected
-
-    def test_unlocatable_predicate_column_fails_closed(self, tmp_path):
-        """Not finding a predicate column means unverified, not fully matched.
-
-        The found columns can still be null-free; ``_rg_can_fully_match`` is
-        what fails closed on the missing one.
-        """
-        path, _ = _write(
-            tmp_path / "missing.parquet",
-            pa.table({"id": pa.array([35, 40, 45, 50], pa.int64())}),
-            row_group_size=4,
-        )
-        reader = _reader(filter_expr=col("id") >= 30)
-        reader.filter_columns = ["id", "not_in_this_file"]
-        metadata = pq.ParquetFile(path).metadata
-
-        assert _null_state(reader, metadata) == _FilterNullState.NULL_FREE
-        assert not _rg_can_fully_match(reader, metadata)
-
-    def test_survives_a_sharper_statistics_pruner(self, tmp_path):
-        """Correctness must not rest on PyArrow declining to prune.
-
-        PyArrow currently does not use ``null_count`` to sharpen the inverted
-        predicate, so ``~filter`` fails to prune and the negation test looks
-        safe. Pruning would be *semantically correct* here, though -- no row
-        satisfies ``id < 30``. This stands in for an engine that does prune, and
-        pins that the null check alone carries the invariant.
-        """
-        path, size = _write(
-            tmp_path / "adv.parquet",
-            pa.table({"id": pa.array([35, 40, 45, None], pa.int64())}),
-            row_group_size=4,
-        )
-        reader = _reader(filter_expr=col("id") >= 30)
-
-        class _PrunesInvertedPredicate:
-            def __init__(self, fragment, positive):
-                self._fragment, self._positive = fragment, positive
-
-            def __getattr__(self, name):
-                return getattr(self._fragment, name)
-
-            def split_by_row_group(self, expr):
-                if str(expr) != str(self._positive):
-                    return []
-                return self._fragment.split_by_row_group(expr)
-
-        class _Format:
-            def __init__(self, real, positive):
-                self._real, self._positive = real, positive
-
-            def make_fragment(self, *args, **kwargs):
-                return _PrunesInvertedPredicate(
-                    self._real.make_fragment(*args, **kwargs), self._positive
-                )
-
-        reader.file_format = _Format(reader.file_format, reader.filter)
-        chunks = reader._read_and_chunk(FileInfo(path, size))
-
-        assert not any(rg.fully_matched for rg in chunks.row_groups)
 
 
 class TestFloatsAreNeverExactSurvivors:
@@ -749,7 +571,6 @@ class TestFloatsAreNeverExactSurvivors:
         statistics = metadata.row_group(0).column(0).statistics
         assert (statistics.min, statistics.max) == (35.0, 40.0)
         assert statistics.null_count == 0 and statistics.has_null_count
-        assert _null_state(reader, metadata) == _FilterNullState.NULL_FREE
 
         chunks = reader._read_and_chunk(FileInfo(path, size))
 
@@ -797,67 +618,6 @@ class TestFloatsAreNeverExactSurvivors:
 
         assert all(rg.fully_matched for rg in chunks.row_groups)
 
-    @pytest.mark.parametrize(
-        "column,arrow_type,expected",
-        [
-            pytest.param("id", pa.float64(), True, id="double"),
-            pytest.param("id", pa.float32(), True, id="float"),
-            # Half floats ride on FIXED_LEN_BYTE_ARRAY, so a physical-type check
-            # alone would miss them; only the logical type gives them away.
-            pytest.param("id", pa.float16(), True, id="float16"),
-            pytest.param("id", pa.int64(), False, id="int"),
-            # A wide decimal shares the half float's physical type -- the reason
-            # the check reads the logical type rather than widening to cover
-            # FIXED_LEN_BYTE_ARRAY -- but cannot be NaN.
-            pytest.param("id", pa.decimal128(21, 2), False, id="decimal"),
-            pytest.param("sepal.length", pa.float64(), True, id="dotted-flat-name"),
-        ],
-    )
-    def test_leaf_classification(self, tmp_path, column, arrow_type, expected):
-        values = pa.array([1, 2, 3]).cast(arrow_type)
-        path, _ = _write(
-            tmp_path / "leaf.parquet",
-            pa.table({column: values}),
-            row_group_size=3,
-        )
-        reader = _reader(filter_expr=col(column) >= 0)
-
-        leaves = _filter_leaves(reader, pq.ParquetFile(path).metadata)
-
-        assert leaves.all_filter_columns_found
-        assert leaves.has_float_leaf is expected
-
-    def test_a_nested_float_leaf_disqualifies_its_top_level_column(self, tmp_path):
-        """A predicate names a top-level column; any leaf under it can be NaN."""
-        path, _ = _write(
-            tmp_path / "nested.parquet",
-            pa.table({"outer": [{"a": 1, "b": 2.0}] * 3}),
-            row_group_size=3,
-        )
-        reader = _reader(filter_expr=col("outer") >= 0)
-        metadata = pq.ParquetFile(path).metadata
-
-        leaves = _filter_leaves(reader, metadata)
-
-        assert [metadata.schema.column(j).path for j in leaves.indices] == [
-            "outer.a",
-            "outer.b",
-        ]
-        assert leaves.has_float_leaf
-        assert not _rg_can_fully_match(reader, metadata)
-
-    def test_a_file_without_statistics_still_reports_its_float_leaves(self, tmp_path):
-        """Leaf types come off the schema, which a statistics-less file still has."""
-        path, _ = _write(
-            tmp_path / "nostats.parquet",
-            pa.table({"id": pa.array([35.0, 40.0], pa.float64())}),
-            row_group_size=2,
-            write_statistics=False,
-        )
-        reader = _reader(filter_expr=col("id") >= 30)
-
-        assert _filter_leaves(reader, pq.ParquetFile(path).metadata).has_float_leaf
-
 
 class TestMissingFilterColumnsSkipPruning:
     """A file that predates a filter column must not abort footer reads.
@@ -902,34 +662,6 @@ class TestMissingFilterColumnsSkipPruning:
         assert set(by_path) == {with_b[0], without_b[0]}
         assert all(rg.fully_matched for rg in by_path[with_b[0]].row_groups)
         assert not any(rg.fully_matched for rg in by_path[without_b[0]].row_groups)
-
-    def test_split_exception_keeps_every_group(self, four_row_groups):
-        """A raise from the *positive* split must fail closed, not abort."""
-        path, size = four_row_groups
-        reader = _reader(filter_expr=col("id") >= 50)
-
-        class _Raises:
-            def __init__(self, fragment):
-                self._fragment = fragment
-
-            def __getattr__(self, name):
-                return getattr(self._fragment, name)
-
-            def split_by_row_group(self, expr):
-                raise RuntimeError("injected split failure")
-
-        class _Format:
-            def __init__(self, real):
-                self._real = real
-
-            def make_fragment(self, *args, **kwargs):
-                return _Raises(self._real.make_fragment(*args, **kwargs))
-
-        reader.file_format = _Format(reader.file_format)
-        chunks = reader._read_and_chunk(FileInfo(path, size))
-
-        assert [rg.unit_ids[0] for rg in chunks.row_groups] == [0, 1, 2, 3]
-        assert not any(rg.fully_matched for rg in chunks.row_groups)
 
 
 class TestSizingLeaves:
