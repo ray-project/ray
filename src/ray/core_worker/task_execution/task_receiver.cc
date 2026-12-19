@@ -211,44 +211,50 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                       reply,
                       std::move(send_reply_callback)));
   } else if (task_spec.IsActorTask()) {
-    auto it = actor_task_execution_queues_.find(task_spec.CallerWorkerId());
-    if (it == actor_task_execution_queues_.end()) {
-      it = actor_task_execution_queues_
-               .emplace(
-                   task_spec.CallerWorkerId(),
-                   allow_out_of_order_execution_
-                       ? std::unique_ptr<ActorTaskExecutionQueueInterface>(
-                             std::make_unique<UnorderedActorTaskExecutionQueue>(
-                                 task_execution_service_,
-                                 waiter_,
-                                 task_event_buffer_,
-                                 ray_task_event_recorder_,
-                                 pool_manager_,
-                                 fiber_state_manager_,
-                                 is_asyncio_,
-                                 fiber_max_concurrency_,
-                                 concurrency_groups_,
-                                 execute_task_callback_,
-                                 cancel_task_callback_))
-                       : std::unique_ptr<ActorTaskExecutionQueueInterface>(
-                             std::make_unique<OrderedActorTaskExecutionQueue>(
-                                 task_execution_service_,
-                                 waiter_,
-                                 task_event_buffer_,
-                                 ray_task_event_recorder_,
-                                 pool_manager_,
-                                 RayConfig::instance()
-                                     .actor_scheduling_queue_max_reorder_wait_seconds(),
-                                 execute_task_callback_,
-                                 cancel_task_callback_)))
-               .first;
+    const auto caller_worker_id = task_spec.CallerWorkerId();
+    std::shared_ptr<ActorTaskExecutionQueueInterface> queue;
+    bool new_caller = false;
+    {
+      absl::MutexLock lock(&actor_queues_mutex_);
+      auto [it, inserted] = actor_task_execution_queues_.try_emplace(caller_worker_id);
+      new_caller = inserted;
+      if (new_caller) {
+        if (allow_out_of_order_execution_) {
+          it->second =
+              std::make_shared<UnorderedActorTaskExecutionQueue>(task_execution_service_,
+                                                                 waiter_,
+                                                                 task_event_buffer_,
+                                                                 ray_task_event_recorder_,
+                                                                 pool_manager_,
+                                                                 fiber_state_manager_,
+                                                                 is_asyncio_,
+                                                                 fiber_max_concurrency_,
+                                                                 concurrency_groups_,
+                                                                 execute_task_callback_,
+                                                                 cancel_task_callback_);
+        } else {
+          it->second = std::make_shared<OrderedActorTaskExecutionQueue>(
+              task_execution_service_,
+              waiter_,
+              task_event_buffer_,
+              ray_task_event_recorder_,
+              pool_manager_,
+              RayConfig::instance().actor_scheduling_queue_max_reorder_wait_seconds(),
+              execute_task_callback_,
+              cancel_task_callback_);
+        }
+      }
+      queue = it->second;
     }
-    it->second->EnqueueTask(request.sequence_number(),
-                            request.client_processed_up_to(),
-                            TaskToExecute(std::move(task_spec),
-                                          std::move(resource_ids),
-                                          reply,
-                                          std::move(send_reply_callback)));
+    if (new_caller) {
+      watch_actor_caller_(caller_worker_id);
+    }
+    queue->EnqueueTask(request.sequence_number(),
+                       request.client_processed_up_to(),
+                       TaskToExecute(std::move(task_spec),
+                                     std::move(resource_ids),
+                                     reply,
+                                     std::move(send_reply_callback)));
   } else {
     normal_task_execution_queue_->EnqueueTask(
         TaskToExecute(std::move(task_spec),
@@ -299,16 +305,56 @@ void TaskReceiver::ExecuteQueuedNormalTasks() {
 
 bool TaskReceiver::CancelQueuedActorTask(const WorkerID &caller_worker_id,
                                          const TaskID &task_id) {
-  bool task_found = false;
-  auto it = actor_task_execution_queues_.find(caller_worker_id);
-  if (it != actor_task_execution_queues_.end()) {
-    task_found = it->second->CancelTaskIfFound(task_id);
+  std::shared_ptr<ActorTaskExecutionQueueInterface> queue;
+  {
+    absl::MutexLock lock(&actor_queues_mutex_);
+    auto it = actor_task_execution_queues_.find(caller_worker_id);
+    if (it != actor_task_execution_queues_.end()) {
+      queue = it->second;
+    }
   }
+  return queue != nullptr && queue->CancelTaskIfFound(task_id);
+}
 
-  // Return false if either:
-  //   (1) there is no scheduling queue for the caller
-  //   (2) the specified task_id was not found in the scheduling queue
-  return task_found;
+void TaskReceiver::OnActorCallerDied(const WorkerID &caller_worker_id) {
+  if (stopping_) {
+    return;
+  }
+  dead_actor_callers_.insert(caller_worker_id);
+  ReclaimDeadActorQueues();
+  if (!dead_actor_callers_.empty() && !actor_queue_reclaimer_) {
+    actor_queue_reclaimer_ = PeriodicalRunner::Create(task_execution_service_);
+    actor_queue_reclaimer_->RunFnPeriodically([this]() { ReclaimDeadActorQueues(); },
+                                              /*period_ms=*/1000,
+                                              "TaskReceiver.ReclaimDeadActorQueues");
+  }
+}
+
+void TaskReceiver::ReclaimDeadActorQueues() {
+  if (stopping_) {
+    actor_queue_reclaimer_.reset();
+    return;
+  }
+  {
+    absl::MutexLock lock(&actor_queues_mutex_);
+    for (auto caller = dead_actor_callers_.begin();
+         caller != dead_actor_callers_.end();) {
+      auto queue = actor_task_execution_queues_.find(*caller);
+      if (queue == actor_task_execution_queues_.end()) {
+        dead_actor_callers_.erase(caller++);
+      } else if (queue->second.use_count() == 1 && queue->second->Empty()) {
+        // The map owns the only reference, so nothing is using the queue on
+        // a pool thread or fiber. Do not stop the actor-wide executors here.
+        actor_task_execution_queues_.erase(queue);
+        dead_actor_callers_.erase(caller++);
+      } else {
+        ++caller;
+      }
+    }
+  }
+  if (dead_actor_callers_.empty()) {
+    actor_queue_reclaimer_.reset();
+  }
 }
 
 bool TaskReceiver::CancelQueuedNormalTask(TaskID task_id) {
@@ -355,8 +401,23 @@ void TaskReceiver::Stop() {
   if (stopping_.exchange(true)) {
     return;
   }
-  for (const auto &[_, scheduling_queue] : actor_task_execution_queues_) {
-    scheduling_queue->Stop();
+  std::vector<std::shared_ptr<ActorTaskExecutionQueueInterface>> actor_queues;
+  {
+    absl::MutexLock lock(&actor_queues_mutex_);
+    actor_queues.reserve(actor_task_execution_queues_.size());
+    for (const auto &[_, queue] : actor_task_execution_queues_) {
+      actor_queues.push_back(queue);
+    }
+  }
+  if (actor_queues.empty()) {
+    pool_manager_->Stop();
+    if (fiber_state_manager_) {
+      fiber_state_manager_->Stop();
+    }
+  } else {
+    for (const auto &queue : actor_queues) {
+      queue->Stop();
+    }
   }
   if (normal_task_execution_queue_) {
     normal_task_execution_queue_->Stop();

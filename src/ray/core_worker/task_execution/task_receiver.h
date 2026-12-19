@@ -21,7 +21,10 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "ray/asio/instrumented_io_context.h"
+#include "ray/asio/periodical_runner.h"
 #include "ray/common/id.h"
 #include "ray/common/ray_object.h"
 #include "ray/core_worker/task_event_buffer.h"
@@ -55,18 +58,21 @@ class TaskReceiver {
       std::string *actor_repr_name,
       std::string *application_error)>;
 
-  TaskReceiver(instrumented_io_context &task_execution_service,
-               worker::TaskEventBuffer &task_event_buffer,
-               ray::observability::RayEventRecorderInterface &ray_task_event_recorder,
-               TaskHandler task_handler,
-               ActorTaskExecutionArgWaiter &actor_task_execution_arg_waiter,
-               std::function<std::function<void()>()> initialize_thread_callback)
+  TaskReceiver(
+      instrumented_io_context &task_execution_service,
+      worker::TaskEventBuffer &task_event_buffer,
+      ray::observability::RayEventRecorderInterface &ray_task_event_recorder,
+      TaskHandler task_handler,
+      ActorTaskExecutionArgWaiter &actor_task_execution_arg_waiter,
+      std::function<std::function<void()>()> initialize_thread_callback,
+      std::function<void(const WorkerID &)> watch_actor_caller = [](const WorkerID &) {})
       : task_handler_(std::move(task_handler)),
         task_execution_service_(task_execution_service),
         task_event_buffer_(task_event_buffer),
         ray_task_event_recorder_(ray_task_event_recorder),
         waiter_(actor_task_execution_arg_waiter),
         initialize_thread_callback_(std::move(initialize_thread_callback)),
+        watch_actor_caller_(std::move(watch_actor_caller)),
         execute_task_callback_([this](TaskToExecute &task) { ExecuteTask(task); }),
         cancel_task_callback_([this](const TaskToExecute &task, const Status &status) {
           CancelTask(task, status);
@@ -112,6 +118,10 @@ class TaskReceiver {
   /// This method is idempotent.
   bool CancelQueuedActorTask(const WorkerID &caller_worker_id, const TaskID &task_id);
 
+  /// Called on the task execution thread after the GCS confirms the caller
+  /// has exited. Already queued work is allowed to drain.
+  void OnActorCallerDied(const WorkerID &caller_worker_id);
+
   void Stop();
 
   /**
@@ -127,6 +137,8 @@ class TaskReceiver {
   void RunOnActorExecutor(const std::string &concurrency_group, std::function<void()> fn);
 
  private:
+  friend class TaskReceiverTest;
+
   /// Set up the configs for an actor.
   /// This should be called once for the actor creation task.
   void SetupActor(bool is_asyncio,
@@ -146,6 +158,8 @@ class TaskReceiver {
   /// Reply that a queued task was canceled before it started executing. Invoked by the
   /// execution queues via `cancel_task_callback_`. Reads per-request state from `task`.
   void CancelTask(const TaskToExecute &task, const Status &status);
+
+  void ReclaimDeadActorQueues();
 
   // True once shutdown begins. Requests to execute new tasks will be rejected.
   std::atomic<bool> stopping_ = false;
@@ -167,6 +181,7 @@ class TaskReceiver {
 
   /// The language-specific callback function that initializes threads.
   std::function<std::function<void()>()> initialize_thread_callback_;
+  std::function<void(const WorkerID &)> watch_actor_caller_;
 
   /// Queue-level callbacks passed to each execution queue at construction time. They
   /// capture only `this` and read all per-request state from the TaskToExecute argument.
@@ -174,11 +189,14 @@ class TaskReceiver {
   ExecuteTaskCallback execute_task_callback_;
   CancelTaskCallback cancel_task_callback_;
 
-  /// Queue of actor tasks waiting to execute, keyed on the ID of the worker that
-  /// submitted the task.
-  /// TODO(ekl) GC these queues once the handle is no longer active.
-  absl::flat_hash_map<WorkerID, std::unique_ptr<ActorTaskExecutionQueueInterface>>
-      actor_task_execution_queues_;
+  // The actor execution thread owns ordering state. Cancellation and shutdown
+  // also look up queues from other threads, so protect the map itself.
+  absl::Mutex actor_queues_mutex_;
+  absl::flat_hash_map<WorkerID, std::shared_ptr<ActorTaskExecutionQueueInterface>>
+      actor_task_execution_queues_ ABSL_GUARDED_BY(actor_queues_mutex_);
+  // Main actor execution thread only. Entries are kept here only while
+  // their queues still exist.
+  absl::flat_hash_set<WorkerID> dead_actor_callers_;
 
   // Queue of normal (non-actor) tasks waiting to execute.
   std::unique_ptr<NormalTaskExecutionQueue> normal_task_execution_queue_;
@@ -204,6 +222,9 @@ class TaskReceiver {
   /// The concurrency groups of this worker's actor, computed from actor creation task
   /// spec.
   std::vector<ConcurrencyGroup> concurrency_groups_;
+
+  // Destroy the runner before the state its callback uses.
+  std::shared_ptr<PeriodicalRunner> actor_queue_reclaimer_;
 };
 
 }  // namespace core

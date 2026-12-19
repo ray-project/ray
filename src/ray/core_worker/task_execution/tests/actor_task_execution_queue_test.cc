@@ -168,14 +168,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestTaskEvents) {
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   JobID job_id = JobID::FromInt(1);
   TaskID task_id_1 = TaskID::FromRandom(job_id);
   TaskSpecification task_spec_without_dependency;
@@ -254,14 +256,16 @@ TEST_P(OrderedActorTaskExecutionQueueRecorderTest, RecordsToRecorderWhenEnabled)
   auto execute_task = [](TaskToExecute &task) {};
   auto cancel_task = [](const TaskToExecute &task, const Status &status) {};
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec;
   task_spec.GetMutableMessage().set_task_id(
       TaskID::FromRandom(JobID::FromInt(1)).Binary());
@@ -304,14 +308,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestInOrder) {
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec;
   task_spec.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   EnqueueWithFetch(queue, waiter, 0, -1, MakeTaskToExecute(task_spec));
@@ -356,14 +362,16 @@ TEST(OrderedActorTaskExecutionQueueTest, ShutdownCancelsQueuedAndWaitsForRunning
     }
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task_blocking,
-                                       cancel_task_count);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task_blocking,
+                                                       cancel_task_count);
+  auto &queue = *queue_owner;
   TaskSpecification ts;
   ts.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   // Enqueue a running task and a queued task.
@@ -404,14 +412,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestWaitForObjects) {
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec_without_dependency;
   task_spec_without_dependency.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   TaskSpecification task_spec_with_dependency;
@@ -470,14 +480,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestWaitForObjectsNotSubjectToSeqTimeou
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec_without_dependency;
   task_spec_without_dependency.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   TaskSpecification task_spec_with_dependency;
@@ -520,14 +532,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSeqWaitTimeout) {
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec;
   task_spec.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   EnqueueWithFetch(queue, waiter, 2, -1, MakeTaskToExecute(task_spec));
@@ -568,14 +582,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestSkipAlreadyProcessedByClient) {
     n_canceled++;
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       1,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       1,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
   TaskSpecification task_spec;
   task_spec.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
   EnqueueWithFetch(queue, waiter, 2, 2, MakeTaskToExecute(task_spec));
@@ -634,14 +650,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestRetryInOrderOrderedActorTaskExecuti
     reject_seq_nos.push_back(task.TaskSpec().ConcurrencyGroupSequenceNumber());
   };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       2,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       2,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
 
   // Submitting 0 with dep, 1, 3 (retry of 2), and 4 (with client_processed_up_to = 2 bc 2
   // failed to send), 6 (retry of 5) with dep.
@@ -697,14 +715,16 @@ TEST(OrderedActorTaskExecutionQueueTest, TestPerConcurrencyGroupOrdering) {
   };
   auto cancel_task = [](const TaskToExecute &, const Status &) { FAIL(); };
 
-  OrderedActorTaskExecutionQueue queue(io_service,
-                                       waiter,
-                                       task_event_buffer,
-                                       ray_task_event_recorder,
-                                       pool_manager,
-                                       2,
-                                       execute_task,
-                                       cancel_task);
+  auto queue_owner =
+      std::make_shared<OrderedActorTaskExecutionQueue>(io_service,
+                                                       waiter,
+                                                       task_event_buffer,
+                                                       ray_task_event_recorder,
+                                                       pool_manager,
+                                                       2,
+                                                       execute_task,
+                                                       cancel_task);
+  auto &queue = *queue_owner;
 
   auto make_task = [](const std::string &group, int64_t seq_no) {
     auto spec = CreateActorTaskSpec(seq_no);
@@ -763,17 +783,19 @@ TEST(UnorderedActorTaskExecutionQueueTest, TestTaskEvents) {
     n_canceled++;
   };
 
-  UnorderedActorTaskExecutionQueue queue(io_service,
-                                         waiter,
-                                         task_event_buffer,
-                                         ray_task_event_recorder,
-                                         pool_manager,
-                                         /*fiber_state_manager=*/nullptr,
-                                         /*is_asyncio=*/false,
-                                         /*fiber_max_concurrency=*/1,
-                                         /*concurrency_groups=*/{},
-                                         execute_task,
-                                         cancel_task);
+  auto queue_owner = std::make_shared<UnorderedActorTaskExecutionQueue>(
+      io_service,
+      waiter,
+      task_event_buffer,
+      ray_task_event_recorder,
+      pool_manager,
+      /*fiber_state_manager=*/nullptr,
+      /*is_asyncio=*/false,
+      /*fiber_max_concurrency=*/1,
+      /*concurrency_groups=*/std::vector<ConcurrencyGroup>{},
+      execute_task,
+      cancel_task);
+  auto &queue = *queue_owner;
   JobID job_id = JobID::FromInt(1);
   TaskID task_id_1 = TaskID::FromRandom(job_id);
   TaskSpecification task_spec_without_dependency;
@@ -855,7 +877,7 @@ TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttempts) {
   };
 
   [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
-  UnorderedActorTaskExecutionQueue queue(
+  auto queue_owner = std::make_shared<UnorderedActorTaskExecutionQueue>(
       io_service,
       waiter,
       task_event_buffer,
@@ -866,9 +888,10 @@ TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttempts) {
       /*fiber_state_manager=*/nullptr,
       /*is_asyncio=*/false,
       /*fiber_max_concurrency=*/1,
-      /*concurrency_groups=*/{},
+      /*concurrency_groups=*/std::vector<ConcurrencyGroup>{},
       execute_task,
       cancel_task);
+  auto &queue = *queue_owner;
   JobID job_id = JobID::FromInt(1);
   TaskID task_id = TaskID::FromRandom(job_id);
 
@@ -946,7 +969,7 @@ TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttemptsCancellat
   };
 
   [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
-  UnorderedActorTaskExecutionQueue queue(
+  auto queue_owner = std::make_shared<UnorderedActorTaskExecutionQueue>(
       io_service,
       waiter,
       task_event_buffer,
@@ -957,9 +980,10 @@ TEST(UnorderedActorTaskExecutionQueueTest, TestSameTaskMultipleAttemptsCancellat
       /*fiber_state_manager=*/nullptr,
       /*is_asyncio=*/false,
       /*fiber_max_concurrency=*/1,
-      /*concurrency_groups=*/{},
+      /*concurrency_groups=*/std::vector<ConcurrencyGroup>{},
       execute_task,
       cancel_task);
+  auto &queue = *queue_owner;
   JobID job_id = JobID::FromInt(1);
   TaskID task_id = TaskID::FromRandom(job_id);
 
