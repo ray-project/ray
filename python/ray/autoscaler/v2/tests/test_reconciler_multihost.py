@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from ray._common.utils import binary_to_hex
+from ray.autoscaler._private.kuberay.autoscaling_config import (
+    _derive_autoscaling_config_from_ray_cr,
+)
 from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
     KUBERAY_LABEL_KEY_REPLICA_NAME,
     KubeRayProvider,
@@ -69,6 +72,7 @@ from ray.autoscaler.v2.tests.test_reconciler import (
 from ray.autoscaler.v2.tests.util import MockSubscriber, create_instance
 from ray.autoscaler.v2.utils import ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
+    ClusterResourceConstraint,
     ClusterResourceState,
     GangResourceRequest,
     NodeState,
@@ -5320,6 +5324,124 @@ class TestReconcilerMultiHost:
         assert err_insts["t-old"].status == Instance.TERMINATION_FAILED
         assert err_insts["t-new"].status == Instance.TERMINATION_FAILED
         assert err_insts["t-other"].status == S_TERMING
+
+    def test_kuberay_cr_accelerator_type_resource_constraints_and_single_host_seam(
+        self,
+    ):
+        """Verify KubeRay CR derivation enables accelerator_type scheduling seams.
+
+        Checks parallel multi-slice scale-up via cluster resource constraints,
+        single-host TPU scale-from-zero without head resources, and infeasibility
+        for mismatched generations or explicit zero overrides.
+        """
+        ray_cr = get_basic_ray_cr()
+        ray_cr["metadata"]["namespace"] = "default"
+        ray_cr["spec"]["headGroupSpec"]["rayStartParams"] = {"num-cpus": "0"}
+        base = ray_cr["spec"]["workerGroupSpecs"][0]
+        v5e_group = _cr_worker_group(
+            base,
+            "v5e-16",
+            4,
+            2,
+            _TPU_4CHIP_LIMITS,
+            {_GKE_TPU_ACCEL: "tpu-v5-lite-podslice", _GKE_TPU_TOPO: "4x4"},
+        )
+        v6e_single = _cr_worker_group(
+            base,
+            "v6e-4",
+            1,
+            2,
+            _TPU_4CHIP_LIMITS,
+            {_GKE_TPU_ACCEL: "tpu-v6e-slice", _GKE_TPU_TOPO: "2x2"},
+        )
+        v4_disabled = _cr_worker_group(
+            base,
+            "v4-disabled",
+            2,
+            1,
+            _TPU_4CHIP_LIMITS,
+            {_GKE_TPU_ACCEL: "tpu-v4-podslice", _GKE_TPU_TOPO: "2x2x2"},
+        )
+        v4_disabled["resources"] = {"TPU": "4", "accelerator_type:TPU-V4": "0"}
+        ray_cr["spec"]["workerGroupSpecs"] = [v5e_group, v6e_single, v4_disabled]
+
+        acfg = AutoscalingConfig(
+            _derive_autoscaling_config_from_ray_cr(ray_cr), skip_content_hash=True
+        )
+        node_types = acfg.get_node_type_configs()
+        assert node_types["v5e-16"].resources["accelerator_type:TPU-V5LITEPOD"] == 1
+        assert node_types["v5e-16"].replica_config is not None
+        assert node_types["v5e-16"].replica_config.head_resources == (
+            "TPU-v5litepod-16-head",
+        )
+        assert node_types["v6e-4"].resources["accelerator_type:TPU-V6E"] == 1
+        assert node_types["v4-disabled"].resources["accelerator_type:TPU-V4"] == 0
+
+        scheduler = ResourceDemandScheduler()
+
+        def _schedule(*, constraints=(), gangs=()):
+            return scheduler.schedule(
+                SchedulingRequest(
+                    node_type_configs=node_types,
+                    cluster_resource_constraints=list(constraints),
+                    gang_resource_requests=list(gangs),
+                    idle_timeout_s=60.0,
+                    disable_launch_config_check=True,
+                )
+            )
+
+        # 1. Parallel multi-slice 0 -> 2 scale-up from cluster_resource_constraints.
+        multi_slice_reply = _schedule(
+            constraints=[
+                ClusterResourceConstraint(
+                    resource_requests=[
+                        _pending(
+                            {
+                                "CPU": 1,
+                                "TPU": 4,
+                                "accelerator_type:TPU-V5LITEPOD": 0.001,
+                            },
+                            8,
+                        )
+                    ]
+                )
+            ]
+        )
+        assert not multi_slice_reply.infeasible_cluster_resource_constraints
+        assert {r.instance_type: r.count for r in multi_slice_reply.to_launch} == {
+            "v5e-16": 8
+        }
+
+        # 2. Single-host TPU scale-from-zero (0 -> 1) without TPU-*-head resource.
+        single_host_reply = _schedule(
+            gangs=[
+                GangResourceRequest(
+                    requests=[
+                        ResourceRequestUtil.make(
+                            {"CPU": 1, "TPU": 4, "accelerator_type:TPU-V6E": 0.001}
+                        )
+                    ]
+                )
+            ]
+        )
+        assert not single_host_reply.infeasible_gang_resource_requests
+        assert {r.instance_type: r.count for r in single_host_reply.to_launch} == {
+            "v6e-4": 1
+        }
+
+        # 3. Negative counter-cases: mismatched TPU generation and explicit 0 override.
+        for accel_key in ("accelerator_type:TPU-V5P", "accelerator_type:TPU-V4"):
+            infeasible_reply = _schedule(
+                constraints=[
+                    ClusterResourceConstraint(
+                        resource_requests=[
+                            _pending({"CPU": 1, "TPU": 4, accel_key: 0.001}, 1)
+                        ]
+                    )
+                ]
+            )
+            assert len(infeasible_reply.infeasible_cluster_resource_constraints) == 1
+            assert infeasible_reply.to_launch == []
 
 
 if __name__ == "__main__":
