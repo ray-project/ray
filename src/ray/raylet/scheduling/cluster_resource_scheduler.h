@@ -16,6 +16,7 @@
 
 #include <gtest/gtest_prod.h>
 
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -139,6 +140,24 @@ class ClusterResourceScheduler {
 
   bool IsLocalNodeWithRaylet() { return is_local_node_with_raylet_; }
 
+  /// Start without other nodes' resource views, for a raylet that gets them only after
+  /// asking (raylet_lazy_resource_view_subscription). Leases that need other nodes are
+  /// held until the views arrive: until SetClusterViewReady, GetBestSchedulableNode
+  /// returns NoNodeAvailable for such a lease and calls `request_cluster_view`, which
+  /// must be idempotent.
+  ///
+  /// \param request_cluster_view Asks for the other nodes' resource views.
+  void EnableLazyClusterView(std::function<void()> request_cluster_view);
+
+  /// The other nodes' resource views have arrived; schedule with them from now on.
+  void SetClusterViewReady();
+
+  /// Whether placing the lease needs other nodes' resource views that haven't
+  /// arrived yet. False only when the lease is pinned to this node, so that other
+  /// nodes can't change where it goes: a hard affinity to this node, or a specific
+  /// placement group bundle on this node.
+  bool IsWaitingForClusterView(const LeaseSpecification &lease_spec) const;
+
  private:
   void Init(std::shared_ptr<PeriodicalRunnerInterface> periodical_runner,
             const NodeResources &local_node_resources,
@@ -213,6 +232,10 @@ class ClusterResourceScheduler {
       bundle_scheduling_policy_;
   /// Whether there is a raylet on the local node.
   bool is_local_node_with_raylet_ = true;
+
+  /// See EnableLazyClusterView.
+  bool cluster_view_ready_ = true;
+  std::function<void()> request_cluster_view_;
 
   friend class ClusterResourceSchedulerTest;
   FRIEND_TEST(ClusterResourceSchedulerTest, PopulatePredefinedResources);

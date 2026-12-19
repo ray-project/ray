@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,9 +40,13 @@ class RayClientBidiReactor : public RaySyncerBidiReactorBase<ClientBidiReactor> 
       std::function<void(RaySyncerBidiReactor *, bool)> cleanup_cb,
       std::unique_ptr<ray::rpc::syncer::RaySyncer::Stub> stub,
       size_t max_batch_size,
-      uint64_t max_batch_delay_ms);
+      uint64_t max_batch_delay_ms,
+      const std::vector<MessageType> &lazy_message_types = {},
+      SubscriptionControlCallback on_subscribe_done = nullptr);
 
   ~RayClientBidiReactor() override = default;
+
+  void Subscribe(MessageType message_type) override;
 
  private:
   void DoDisconnect() override;
@@ -55,6 +60,9 @@ class RayClientBidiReactor : public RaySyncerBidiReactorBase<ClientBidiReactor> 
   grpc::ClientContext client_context_;
 
   std::unique_ptr<ray::rpc::syncer::RaySyncer::Stub> stub_;
+
+  /// The message types the stream was opened lazy for.
+  std::array<bool, kComponentArraySize> lazy_{};
 };
 
 }  // namespace ray::syncer

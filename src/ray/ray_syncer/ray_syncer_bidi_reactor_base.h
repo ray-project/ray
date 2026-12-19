@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -47,16 +49,24 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   ///     the environment.
   /// \param max_batch_size The maximum number of messages in a batch.
   /// \param max_batch_delay_ms The maximum delay time to wait before sending a batch.
+  /// \param on_subscribe Called when the remote subscribes to a message type. The
+  ///     handler replies with StartSending.
+  /// \param on_subscribe_done Called when the remote finishes its reply to this node's
+  ///     subscription to a message type, after every message of the reply is processed.
   RaySyncerBidiReactorBase(
       instrumented_io_context &io_context,
       std::string remote_node_id,
       std::function<void(std::vector<std::shared_ptr<const RaySyncMessage>>)>
           message_processor,
       size_t max_batch_size,
-      uint64_t max_batch_delay_ms)
+      uint64_t max_batch_delay_ms,
+      SubscriptionControlCallback on_subscribe = nullptr,
+      SubscriptionControlCallback on_subscribe_done = nullptr)
       : RaySyncerBidiReactor(std::move(remote_node_id)),
         io_context_(io_context),
         message_processor_(std::move(message_processor)),
+        on_subscribe_(std::move(on_subscribe)),
+        on_subscribe_done_(std::move(on_subscribe_done)),
         max_batch_size_(max_batch_size),
         max_batch_delay_ms_(std::chrono::milliseconds(max_batch_delay_ms)),
         batch_timer_(io_context),
@@ -80,6 +90,12 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     if (!IsValidMessageType(message_type)) {
       RAY_LOG_EVERY_MS(WARNING, 1000)
           << "Dropping sync message with invalid message type " << message_type;
+      return false;
+    }
+
+    // The remote hasn't subscribed to this type yet. Leave its version untracked so the
+    // snapshot sent on subscription includes this message.
+    if (held_until_subscribed_[message_type]) {
       return false;
     }
 
@@ -129,6 +145,22 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     return true;
   }
 
+  void StartSending(
+      MessageType message_type,
+      const std::vector<std::shared_ptr<const RaySyncMessage>> &snapshot) override {
+    if (*IsDisconnected()) {
+      return;
+    }
+    held_until_subscribed_[message_type] = false;
+    for (const auto &message : snapshot) {
+      PushToSendingQueue(message);
+    }
+    // StartSend drains the whole sending buffer into one batch, so the marker goes out
+    // with the last of the snapshot, or after it if a batch is already in flight.
+    subscribe_done_pending_[message_type] = true;
+    SendNow();
+  }
+
   virtual ~RaySyncerBidiReactorBase() {
     if (batch_timer_active_) {
       batch_timer_.cancel();
@@ -145,12 +177,42 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   /// The io context
   instrumented_io_context &io_context_;
 
+  /// Hold back messages of `message_type` until the remote subscribes. For a server
+  /// whose client opened the stream lazy for the type.
+  void HoldUntilSubscribed(MessageType message_type) {
+    held_until_subscribed_[message_type] = true;
+  }
+
+  /// Send the remote a subscription to `message_type`. For a client that opened the
+  /// stream lazy for the type.
+  void SendSubscription(MessageType message_type) {
+    if (*IsDisconnected()) {
+      return;
+    }
+    subscribe_pending_[message_type] = true;
+    SendNow();
+  }
+
  private:
+  /// Send the sending buffer and pending controls now instead of waiting for the batch
+  /// timer.
+  void SendNow() {
+    if (batch_timer_active_) {
+      batch_timer_.cancel();
+      batch_timer_active_ = false;
+    }
+    StartSend();
+  }
+
   void ProcessBufferedSyncMessages() {
     ReceivedBuffer buffer;
+    TypeFlags subscribe{};
+    TypeFlags subscribe_done{};
     {
       absl::MutexLock lock(&received_mutex_);
       buffer.swap(received_buffer_);
+      std::swap(subscribe, received_subscribe_);
+      std::swap(subscribe_done, received_subscribe_done_);
     }
     RAY_LOG(DEBUG) << absl::StrFormat("Processing %d buffered messages from %s",
                                       buffer.size(),
@@ -182,6 +244,18 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     if (!accepted.empty()) {
       message_processor_(std::move(accepted));
     }
+    // The message processor applies the messages before returning, so a snapshot that
+    // ends in this batch is in place before its marker is handled.
+    for (size_t i = 0; i < kComponentArraySize; ++i) {
+      if (subscribe[i] && on_subscribe_) {
+        on_subscribe_(this, static_cast<MessageType>(i));
+      }
+    }
+    for (size_t i = 0; i < kComponentArraySize; ++i) {
+      if (subscribe_done[i] && on_subscribe_done_) {
+        on_subscribe_done_(this, static_cast<MessageType>(i));
+      }
+    }
   }
 
   void SendNext() {
@@ -190,7 +264,8 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   }
 
   void StartSend() {
-    if (sending_ || sending_buffer_.empty()) {
+    if (sending_ || (sending_buffer_.empty() && !Any(subscribe_pending_) &&
+                     !Any(subscribe_done_pending_))) {
       return;
     }
 
@@ -207,6 +282,17 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
                      << " to message batch";
       *message_batch->add_messages() = *message;
     }
+
+    for (size_t i = 0; i < kComponentArraySize; ++i) {
+      if (subscribe_pending_[i]) {
+        message_batch->add_subscribe(static_cast<MessageType>(i));
+      }
+      if (subscribe_done_pending_[i]) {
+        message_batch->add_subscribe_done(static_cast<MessageType>(i));
+      }
+    }
+    subscribe_pending_.fill(false);
+    subscribe_done_pending_.fill(false);
 
     RAY_LOG(DEBUG) << "Created message batch containing "
                    << message_batch->messages_size() << " messages";
@@ -262,8 +348,11 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
       return;
     }
 
-    // Real peers never send an empty batch, so it doesn't count as liveness.
-    if (receiving_message_batch_.messages().empty()) {
+    // Real peers never send a batch without messages or controls, so it doesn't count
+    // as liveness.
+    if (receiving_message_batch_.messages().empty() &&
+        receiving_message_batch_.subscribe().empty() &&
+        receiving_message_batch_.subscribe_done().empty()) {
       RAY_LOG_EVERY_MS(WARNING, 1000) << "Dropping empty sync message batch from node "
                                       << NodeID::FromBinary(GetRemoteNodeID());
       StartPull();
@@ -273,7 +362,19 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     bool buffer_was_empty = false;
     {
       absl::MutexLock lock(&received_mutex_);
-      buffer_was_empty = received_buffer_.empty();
+      buffer_was_empty = received_buffer_.empty() && !Any(received_subscribe_) &&
+                         !Any(received_subscribe_done_);
+      // Skip unknown types, like unknown message types below.
+      for (int message_type : receiving_message_batch_.subscribe()) {
+        if (IsValidMessageType(message_type)) {
+          received_subscribe_[message_type] = true;
+        }
+      }
+      for (int message_type : receiving_message_batch_.subscribe_done()) {
+        if (IsValidMessageType(message_type)) {
+          received_subscribe_done_[message_type] = true;
+        }
+      }
       for (auto &message : *receiving_message_batch_.mutable_messages()) {
         // Skip unknown types instead of disconnecting; a newer peer may send them.
         const int message_type = static_cast<int>(message.message_type());
@@ -324,6 +425,8 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseBatchTimeoutTriggerSend);
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseDropsMalformedMessages);
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseReadsAreNotGatedByProcessing);
+  FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseHoldsTypeUntilSubscribed);
+  FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseSubscriptionControlFollowsMessages);
 
   friend struct SyncerServerTest;
 
@@ -342,6 +445,10 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   const std::function<void(std::vector<std::shared_ptr<const RaySyncMessage>>)>
       message_processor_;
 
+  /// Handlers of subscription control; see the constructor.
+  const SubscriptionControlCallback on_subscribe_;
+  const SubscriptionControlCallback on_subscribe_done_;
+
  private:
   /// Buffering all the updates. Sending will be done in an async way.
   absl::flat_hash_map<std::pair<std::string, MessageType>,
@@ -356,6 +463,21 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
 
   bool sending_ = false;
 
+  /// One flag per message type.
+  using TypeFlags = std::array<bool, kComponentArraySize>;
+
+  static bool Any(const TypeFlags &flags) {
+    return std::find(flags.begin(), flags.end(), true) != flags.end();
+  }
+
+  /// Types whose messages are held back until the remote subscribes; see
+  /// HoldUntilSubscribed.
+  TypeFlags held_until_subscribed_{};
+
+  /// Controls to set on the next batch sent.
+  TypeFlags subscribe_pending_{};
+  TypeFlags subscribe_done_pending_{};
+
   /// Messages read from the remote but not yet applied, one per (node, message type)
   /// with the newest version winning, like sending_buffer_. Filled on the gRPC thread,
   /// drained on the io context; see the note on MessageType in ray_syncer.proto.
@@ -363,6 +485,9 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
       absl::flat_hash_map<std::pair<std::string, MessageType>, RaySyncMessage>;
   absl::Mutex received_mutex_;
   ReceivedBuffer received_buffer_ ABSL_GUARDED_BY(received_mutex_);
+  /// Controls read with the messages in received_buffer_.
+  TypeFlags received_subscribe_ ABSL_GUARDED_BY(received_mutex_){};
+  TypeFlags received_subscribe_done_ ABSL_GUARDED_BY(received_mutex_){};
 
   /// Batch configuration
   const size_t max_batch_size_;
