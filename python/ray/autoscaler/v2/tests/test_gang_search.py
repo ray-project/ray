@@ -1328,24 +1328,31 @@ def test_static_domain_accounts_for_committed_siblings_in_other_domains():
     _up(cfgs, insts, {"fixed": 1}, [gang])
 
 
-def test_static_domain_launch_preserves_tie_break_for_later_requests():
+def test_static_domain_skips_unlaunchable_infeasible_trial():
     gpu = {"GPU": 8}
-    cfgs = {nt: _nt(nt, gpu, mx=2, labels={_CK: nt}) for nt in ("a", "b")}
-    insts = [
-        _run("b", "b0", gpu, {_CK: "b"}, used=_GPU4),
-        _run("a", "a0", gpu, {_CK: "a"}),
-    ]
-    gang = _sp(_CK, _GPU4, 2, pin="a")
+    cfgs = {nt: _nt(nt, gpu, mx=1, labels={_CK: nt}) for nt in ("a", "b")}
+    insts = [_run(nt, f"{nt}0", gpu, {_CK: nt}) for nt in ("a", "b")]
+    gang = _sp(_CK, gpu, 2)
     ctx = _mk_ctx(cfgs, insts, [gang])
-    assert not ResourceDemandScheduler._sched_gang_resource_requests(ctx, [gang])
-    # All three nodes now have four free GPUs. The node used by the gang comes
-    # first in the scheduler's output, even though b0 came first in the input.
-    assert not ResourceDemandScheduler._sched_resource_requests(ctx, [_req(_GPU4)])
-    assert [
-        n.im_instance_id
-        for n in ctx.peek_nodes()
-        if len(n.get_sched_requests(_PD)) == 2
-    ] == ["a0"]
+    calls = 0
+    orig = ResourceDemandScheduler._try_schedule
+
+    def counting_try_schedule(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    _, inf = _try_schedule_bundle_selector(
+        ctx, gang.bundle_selectors[0], try_schedule_fn=counting_try_schedule
+    )
+    assert inf and calls == 0
+
+    cfgs["a"] = _nt("a", gpu, mx=2, labels={_CK: "a"})
+    ctx_ok = _mk_ctx(cfgs, insts, [gang])
+    _, inf_ok = _try_schedule_bundle_selector(
+        ctx_ok, gang.bundle_selectors[0], try_schedule_fn=counting_try_schedule
+    )
+    assert not inf_ok and calls == 1
 
 
 def test_static_domain_ranking_counts_a_skipped_duplicate_as_running():

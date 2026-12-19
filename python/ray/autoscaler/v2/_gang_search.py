@@ -442,7 +442,6 @@ class _GangPlacement:
     rank: Tuple
     added: List[SchedulingNode]
     replaced: List[SchedulingNode]
-    static_requests: Optional[List[ResourceRequest]]
 
 
 @dataclass
@@ -515,15 +514,11 @@ class _GangSearch:
         target_domain: str,
         added: List[SchedulingNode],
         replaced: List[SchedulingNode],
-        static_requests: Optional[List[ResourceRequest]] = None,
+        is_static: bool = False,
     ) -> bool:
         # A skipped duplicate still counts as a running label observation for
         # the static trial, even though only one row can supply capacity.
-        observed = (
-            chain(added, self.skipped_static_nodes)
-            if static_requests is not None
-            else added
-        )
+        observed = chain(added, self.skipped_static_nodes) if is_static else added
         has_running = any(
             n.is_running
             and n.labels.get(self.locality_label) == target_domain
@@ -560,23 +555,11 @@ class _GangSearch:
             new_used_pending,
         )
         if self.best is None or rank_key < self.best.rank:
-            self.best = _GangPlacement(rank_key, added, replaced, static_requests)
+            self.best = _GangPlacement(rank_key, added, replaced)
         return num_to_launch == 0 and new_pending_reqs == 0
 
     def best_nodes(self) -> List[SchedulingNode]:
         assert self.best is not None
-        if len(self.best.replaced) == len(self.all_nodes):
-            return self.best.added
-        if self.best.static_requests is not None:
-            # Replay only the winning static trial to preserve _try_schedule's
-            # cluster-wide node order for tie breaks on subsequent requests.
-            nodes, infeasible = self.try_schedule_fn(
-                self.gang_ctx,
-                self.best.static_requests,
-                ResourceRequestSource.PENDING_DEMAND,
-            )
-            assert not infeasible
-            return nodes + copy.deepcopy(self.skipped_static_nodes)
         rep_ids = {id(n) for n in self.best.replaced}
         return [n for n in self.all_nodes if id(n) not in rep_ids] + self.best.added
 
@@ -782,6 +765,22 @@ class _GangSearch:
                 self.best is not None and not self.best.rank[0]
             ):
                 continue
+            trial = self._static_trial(domain_nodes, domain_val)
+            can_launch_any = any(
+                cnt >= self.node_type_configs[nt].workers_per_replica
+                and (
+                    self.headroom is None
+                    or self.headroom >= self.node_type_configs[nt].workers_per_replica
+                )
+                for nt, cnt in trial.get_node_type_available().items()
+            )
+            if not can_launch_any and not _domain_fits_resource_totals(
+                domain_nodes,
+                self.req_resource_totals,
+                self.shapes,
+                self.min_nodes_needed,
+            ):
+                continue
             domain_reqs = (
                 self.requests
                 if self._requests_already_pinned_to(domain_val)
@@ -796,7 +795,6 @@ class _GangSearch:
                     ],
                 )
             )
-            trial = self._static_trial(domain_nodes, domain_val)
             nodes, infeasible = self.try_schedule_fn(
                 trial, domain_reqs, ResourceRequestSource.PENDING_DEMAND
             )
@@ -804,7 +802,7 @@ class _GangSearch:
                 domain_val,
                 added=nodes,
                 replaced=trial.peek_nodes(),
-                static_requests=domain_reqs,
+                is_static=True,
             ):
                 return True
         return False
