@@ -42,6 +42,7 @@ from typing import (
     List,
     NoReturn,
     Optional,
+    Sequence,
     Set,
     Tuple,
     cast,
@@ -324,9 +325,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Withheld reconstruction output (ref hex) -> the actor it is charged
         # to, for the withheld-deadlock check.
         self._withheld_producer: Dict[str, ActorId] = {}
-        # Task index -> ids of the inputs its retry reuses, which its abort
-        # leaves charged (see ``withhold_inputs_for_retry``).
-        self._inputs_reused_on_abort: Dict[int, AbstractSet[str]] = {}
         # Deadlocked actors waiting for node peers to free output budget, by
         # when each first waited (see ``relieve_withheld_deadlock``).
         self._withheld_wait_started: Dict[ActorId, float] = {}
@@ -1268,11 +1266,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         inputs: RefBundle,
         task_index: int,
         exception: Optional[Exception],
+        reused_inputs_on_failure: Optional[Sequence["BlockRef"]],
         actor_to_return: ActorHandle,
     ) -> None:
         """Reverse the in-flight accounting a finished task held, and release
         the actor right away if the task failed because it died, so nothing
         else is dispatched to it before the next state refresh.
+
+        A task that lineage reconstruction aborted to retry it on some of its
+        own inputs gets them as ``reused_inputs_on_failure`` and leaves them
+        charged: the producer withholds them, or the queued retry holds them.
 
         The bank and pool calls are tolerant of an already-released actor (a
         forced shutdown, or an earlier failed task on the same dead actor,
@@ -1293,12 +1296,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
-        # A task aborted for a retry that reuses some of its inputs leaves
-        # them charged: the producer withholds them, or the queued retry
-        # holds them.
-        reused = self._inputs_reused_on_abort.pop(task_index, None)
+        reused = {_ref_hex(ref) for ref in reused_inputs_on_failure or ()}
         for entry in inputs.blocks:
-            if not reused or _ref_hex(entry.ref) not in reused:
+            if _ref_hex(entry.ref) not in reused:
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
 
     # --- Retrying a failed task on its surviving inputs ---
@@ -1317,9 +1317,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     #                                                actor?)
     #   LineageTracker.register_task_failed(reused_inputs)
     #                                               (skips their parents)
-    #   consumer.withhold_inputs_for_retry
-    #     '-> producer.withhold_reused_inputs       (released at once, or
+    #   producer.withhold_reused_inputs             (released at once, or
     #                                                with the last rebuilt one)
+    #   DataOpTask.mark_aborted(reused_inputs_on_failure)
+    #     '-> consumer._on_task_done                (leaves them charged)
 
     def input_reuse_candidates(
         self, task_index: int
@@ -1367,44 +1368,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             for slot, entry, block_slice in zip(slots, task_input.blocks, slices)
         }
-
-    def withhold_inputs_for_retry(
-        self,
-        task_index: int,
-        reconstruction_plan_id: ReconstructionPlanId,
-        reused_inputs: Dict[ParentBlockOutput, RefBundle],
-    ) -> bool:
-        """Hand failed task ``task_index``'s reused inputs to the producer,
-        which withholds them for the task's retry. Call right before the task
-        is aborted: the abort leaves them charged.
-
-        Args:
-            task_index: The failed task.
-            reconstruction_plan_id: The plan that retries the task.
-            reused_inputs: The inputs its retry reuses, from the producer's
-                ``reusable_inputs``.
-
-        Returns:
-            Whether the retry's input set is complete, so its retry is queued.
-        """
-        lineage_tracker = self._lineage_tracker
-        assert lineage_tracker is not None
-        lineage_task_id = self._data_tasks[task_index].lineage_task_id
-        assert lineage_task_id is not None
-        # Every input of the task, in its first attempt's order. The failure
-        # registered all of them as owed to the plan.
-        slots = lineage_tracker.get_pending_children(
-            next(iter(reused_inputs)).parent_lineage_task_id, reconstruction_plan_id
-        )[lineage_task_id]
-        self._inputs_reused_on_abort[task_index] = frozenset(
-            _ref_hex(bundle.blocks[0].ref) for bundle in reused_inputs.values()
-        )
-        # A map operator has one input operator.
-        (producer,) = self.input_dependencies
-        assert isinstance(producer, ExperimentalActorPoolMapOperator)
-        return producer.withhold_reused_inputs(
-            reconstruction_plan_id, lineage_task_id, slots, reused_inputs
-        )
 
     def reusable_inputs(
         self,
@@ -1505,7 +1468,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self,
         reconstruction_plan_id: ReconstructionPlanId,
         child_task_id: LineageTaskId,
-        child_slots: List[ParentBlockOutput],
         reused_inputs: Dict[ParentBlockOutput, RefBundle],
     ) -> bool:
         """Withhold a failed child task's reused inputs for its retry under
@@ -1522,15 +1484,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Args:
             reconstruction_plan_id: The plan that retries the child.
             child_task_id: The lineage task ID of the failed child task.
-            child_slots: Every input of the child, in its first attempt's
-                order.
-            reused_inputs: The inputs its retry reuses, each as a one-block
-                bundle with the child's slice of it.
+            reused_inputs: The inputs its retry reuses, from the child's
+                ``reusable_inputs_of_failed_task``.
 
         Returns:
             Whether the child's input set was released: at once if every input
             is reused, otherwise the last rebuilt input releases it.
         """
+        lineage_tracker = self._lineage_tracker
+        assert lineage_tracker is not None
+        # Every input of the child, in its first attempt's order. Its failure
+        # registered all of them as owed to the plan.
+        child_slots = lineage_tracker.get_pending_children(
+            next(iter(reused_inputs)).parent_lineage_task_id, reconstruction_plan_id
+        )[child_task_id]
         entries = [bundle.blocks[0] for bundle in reused_inputs.values()]
         found = self._actors_to_charge(entries)
         assert None not in found, (reused_inputs, found)

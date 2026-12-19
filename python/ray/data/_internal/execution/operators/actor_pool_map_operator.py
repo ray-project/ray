@@ -16,6 +16,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -622,6 +623,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                 inputs: RefBundle,
                 task_index: int,
                 exception: Optional[Exception],
+                reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]],
                 actor_to_return: ActorHandle,
             ):
                 # Return the actor that was running the task to the pool.

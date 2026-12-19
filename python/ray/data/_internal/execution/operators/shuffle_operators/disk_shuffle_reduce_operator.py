@@ -2,7 +2,7 @@ import functools
 import logging
 import typing
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -774,6 +774,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         task_exec_stats: Optional[TaskExecWorkerStats],
         task_exec_driver_stats: Optional[TaskExecDriverStats],
         aborted: bool,
+        reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]],
     ) -> None:
         if partition_id not in self._shuffle_reduce_tasks:
             return

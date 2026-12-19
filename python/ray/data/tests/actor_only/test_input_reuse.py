@@ -57,7 +57,6 @@ def _op(op_id: str, bank: Any, tracker: Optional[LineageTracker]) -> Any:
     op._output_queue = DrainingActorPriorityBundleQueue()
     op._task_ray_id = {}
     op._withheld_producer = {}
-    op._inputs_reused_on_abort = {}
     op._data_tasks = {}
     op._reconstruction_outputs = {}
     op._batched_plans = {}
@@ -263,7 +262,7 @@ def test_orphans_go_to_the_actor_with_the_most_output_budget(
 
 def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
     """Register ``CHILD``'s failure, reusing the inputs at ``reused``, and
-    hand them to the producer, as the executor does right before the abort.
+    hand them to the producer, as the executor does before the abort.
 
     Args:
         reused: Indices of the inputs the child's retry reuses.
@@ -284,7 +283,7 @@ def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
     candidates = consumer.input_reuse_candidates(0)
     reused_inputs = {SLOTS[index]: candidates[SLOTS[index]] for index in reused}
     _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(reused_inputs))
-    released = consumer.withhold_inputs_for_retry(0, plan, reused_inputs)
+    released = producer.withhold_reused_inputs(plan, CHILD, reused_inputs)
     return bank, producer, consumer, plan, released
 
 
@@ -331,20 +330,20 @@ def test_wholly_reused_input_is_released_at_once():
 def test_aborted_task_leaves_its_reused_inputs_charged():
     """The failed attempt's abort stops charging only the inputs its retry
     doesn't reuse."""
-    bank, _, consumer, _, _ = _hand_off([0, 2])
+    bank, _, consumer = _ops()
     consumer._task_ray_id[0] = "task-0"
 
     consumer._on_task_done(
         consumer._metrics.running_task_inputs.return_value,
         0,
-        None,
+        _lost_error(),
+        [_BLOCKS[0].ref, _BLOCKS[2].ref],
         actor_to_return=MagicMock(),
     )
 
     assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
         _BLOCKS[1].ref
     ]
-    assert consumer._inputs_reused_on_abort == {}
 
 
 if __name__ == "__main__":

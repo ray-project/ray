@@ -1,10 +1,12 @@
 import copy
 import math
 import warnings
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+    import ray
 
 from typing_extensions import override
 
@@ -287,7 +289,10 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         self._current_logical_usage = self._current_logical_usage.add(logical_usage)
 
         def task_done_callback(
-            inputs: RefBundle, task_index: int, exception: Optional[Exception]
+            inputs: RefBundle,
+            task_index: int,
+            exception: Optional[Exception],
+            reused_inputs_on_failure: Optional[Sequence["ray.ObjectRef"]],
         ) -> None:
             self._current_logical_usage = self._current_logical_usage.subtract(
                 logical_usage

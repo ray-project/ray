@@ -18,6 +18,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -724,11 +725,24 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         inputs: RefBundle,
         task_output_ready_callback: Optional[Callable[[RefBundle], None]] = None,
         task_done_callback: Optional[
-            Callable[[RefBundle, int, Optional[Exception]], None]
+            Callable[
+                [
+                    RefBundle,
+                    int,
+                    Optional[Exception],
+                    Optional[Sequence[ray.ObjectRef]],
+                ],
+                None,
+            ]
         ] = None,
         task_resource_request: Optional[Dict[str, float]] = None,
     ):
-        """Submit a new data-handling task."""
+        """Submit a new data-handling task. ``task_done_callback`` gets the
+        task's input, index and error, and ``reused_inputs_on_failure``: if
+        lineage reconstruction aborted the failed task to retry it on some of
+        its own inputs (actor-only backend only), the input blocks that must
+        stay available for the retry; otherwise None (see
+        ``DataOpTask.mark_aborted``)."""
         # TODO(hchen):
         # 1. Move this to the base PhyscialOperator class.
         # 2. This method should only take a block-processing function as input,
@@ -867,6 +881,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             task_exec_stats: Optional[TaskExecWorkerStats],
             task_exec_driver_stats: Optional[TaskExecDriverStats],
             aborted: bool,
+            reused_inputs_on_failure: Optional[Sequence[ray.ObjectRef]],
         ):
             # NOTE: `TaskExecStats` could be null in case there's no blocks
             #       emitted (current limitation, since it's emitted along with
@@ -923,7 +938,9 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             # Notify output queue that this task is complete.
             self._output_queue.finalize(key=task_index)
             if task_done_callback:
-                task_done_callback(inputs, task_index, exception)
+                task_done_callback(
+                    inputs, task_index, exception, reused_inputs_on_failure
+                )
 
         data_task = DataOpTask(
             task_index,

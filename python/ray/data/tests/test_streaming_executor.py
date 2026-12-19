@@ -1943,7 +1943,13 @@ class TestDataOpTask:
             raise_exception=AssertionError("Block generation failed"),
         )
 
-        def verify_exception(exc, task_exec_stats, task_exec_driver_stats, aborted):
+        def verify_exception(
+            exc,
+            task_exec_stats,
+            task_exec_driver_stats,
+            aborted,
+            reused_inputs_on_failure,
+        ):
             assert isinstance(exc, AssertionError)
             assert not aborted
             assert task_exec_stats is None
@@ -1985,7 +1991,7 @@ class TestDataOpTask:
             streaming_gen,
             BlockRefCounter(),
             "test_op",
-            task_done_callback=lambda exc, worker_stats, driver_stats, aborted: (
+            task_done_callback=lambda exc, worker_stats, driver_stats, aborted, reused_inputs_on_failure: (
                 done_errors.append(exc)
             ),
             lineage_task_id=lineage_task_id,
@@ -2675,7 +2681,13 @@ class TestDataOpTask:
 
         captured_stats = {}
 
-        def capture_done(exc, task_exec_stats, task_exec_driver_stats, aborted):
+        def capture_done(
+            exc,
+            task_exec_stats,
+            task_exec_driver_stats,
+            aborted,
+            reused_inputs_on_failure,
+        ):
             captured_stats["exc"] = exc
             captured_stats["task_exec_stats"] = task_exec_stats
             captured_stats["task_exec_driver_stats"] = task_exec_driver_stats
