@@ -1529,6 +1529,49 @@ def test_user_config_redeploy_has_no_outdated_replicas(mock_deployment_state_man
     assert ds.get_outdated_replica_ids() == set()
 
 
+def test_unmet_rules_message_on_a_healthy_deployment(mock_deployment_state_manager):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=2, version="1")
+    assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+    rule = "topology_spread[ray.io/availability-zone>=2]"
+    dsm._deployment_scheduler.get_unmet_rules = lambda deployment_id: [rule]
+    dsm.update()
+    assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+    assert ds.curr_status_info.message == f"Unmet placement rules: {rule}."
+
+    dsm._deployment_scheduler.get_unmet_rules = lambda deployment_id: []
+    dsm.update()
+    assert ds.curr_status_info.message == ""
+
+
+@pytest.mark.parametrize(
+    "status",
+    [DeploymentStatus.HEALTHY, DeploymentStatus.UPDATING, DeploymentStatus.UNHEALTHY],
+)
+def test_unmet_rules_message_appends_to_other_messages(
+    mock_deployment_state_manager, status
+):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=1, version="1")
+    ds._curr_status_info = ds._curr_status_info._updated_copy(
+        status=status, message="Something else."
+    )
+
+    rule = "topology_spread[ray.io/node-id>=2]"
+    ds.update_unmet_rules_message([rule])
+    ds.update_unmet_rules_message([rule])
+    assert ds.curr_status_info.status == status
+    assert ds.curr_status_info.message == (
+        f"Something else. Unmet placement rules: {rule}."
+    )
+
+    ds.update_unmet_rules_message([])
+    assert ds.curr_status_info.message == "Something else."
+
+
 def test_redeploy_different_num_replicas(mock_deployment_state_manager):
     """Tests status changes when redeploying with different num_replicas.
 

@@ -13,11 +13,12 @@ from ray.serve._private.deployment_scheduler import (
     ReplicaSchedulingRequest,
     SpreadDeploymentSchedulingPolicy,
 )
-from ray.serve._private.domain_probe import DomainProbe
+from ray.serve._private.domain_probe import DOMAIN_PROBE_NAME_PREFIX, DomainProbe
 from ray.serve._private.test_utils import check_apps_running, get_node_id
 from ray.serve._private.utils import get_head_node_id
 from ray.serve.schema import DeploymentSchema, ServeApplicationSchema, ServeDeploySchema
 from ray.tests.conftest import *  # noqa
+from ray.util.state import list_actors
 
 
 @ray.remote(num_cpus=1)
@@ -911,6 +912,51 @@ def test_killed_domain_probe_reports_dead(ray_shutdown):
     probe.kill()
     wait_for_condition(probe.dead)
     assert probe.landed_node() is None
+
+
+def test_held_replica_runs_once_a_missing_zone_joins(ray_cluster):
+    zone = "ray.io/availability-zone"
+    head = ray_cluster.add_node(num_cpus=1, labels={zone: "a"})
+    ray_cluster.wait_for_nodes()
+    ray.init(address=ray_cluster.address)
+
+    @serve.deployment(
+        num_replicas=2,
+        ray_actor_options={"num_cpus": 0.5},
+        topology_spread=[{"label_key": zone, "min_domains": 2, "required": True}],
+    )
+    class Zoned:
+        def __call__(self):
+            return ray.get_runtime_context().get_node_id()
+
+    serve._run(Zoned.bind(), _blocking=False)
+
+    def actors(prefix, state):
+        return [
+            actor
+            for actor in list_actors(filters=[("state", "=", state)])
+            if (actor.name or "").startswith(prefix)
+        ]
+
+    def replica_nodes():
+        return sorted(
+            actor.node_id for actor in actors("SERVE_REPLICA::default#Zoned", "ALIVE")
+        )
+
+    wait_for_condition(
+        lambda: len(actors(DOMAIN_PROBE_NAME_PREFIX, "PENDING_CREATION")) == 1
+    )
+    wait_for_condition(lambda: replica_nodes() == [head.node_id])
+
+    zone_b = ray_cluster.add_node(num_cpus=1, labels={zone: "b"})
+    wait_for_condition(
+        lambda: replica_nodes() == sorted([head.node_id, zone_b.node_id]),
+        timeout=60,
+    )
+    wait_for_condition(
+        lambda: not actors(DOMAIN_PROBE_NAME_PREFIX, "ALIVE")
+        and not actors(DOMAIN_PROBE_NAME_PREFIX, "PENDING_CREATION")
+    )
 
 
 if __name__ == "__main__":
