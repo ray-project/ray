@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from hypothesis import given, settings, strategies as st
+from packaging.version import Version
 from pyiceberg import (
     catalog as pyi_catalog,
     expressions as pyi_expr,
@@ -5106,14 +5107,17 @@ class TestIcebergDatasourceV2:
             return isinstance(value, float) and math.isnan(value)
 
         def exact_float_bounds(values, width) -> bool:
-            """No NaN for the bounds to leave out, and not only +inf or only
-            -inf, which Arrow writes as the largest finite float."""
+            """No NaN for the bounds to leave out, and no bound equal to the
+            largest finite float, which Arrow before 25 also writes for only
+            +inf or only -inf."""
             present = [v for v in values if v is not None]
             if not present:
                 return True
             if not nan_counts_recorded or any(map(is_nan, present)):
                 return False
             largest = float(np.finfo(width).max)
+            if Version(pa.__version__) >= Version("25.0.0"):
+                return min(present) != largest and max(present) != -largest
             return min(present) < largest and max(present) > -largest
 
         schema = pa.schema(
