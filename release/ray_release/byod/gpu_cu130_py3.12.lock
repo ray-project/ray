@@ -675,7 +675,7 @@ cryptography==50.0.2 \
     #   msal
     #   pyjwt
     #   pyopenssl
-cuda-bindings==13.0.3 ; sys_platform == 'linux' \
+cuda-bindings==13.0.3 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:1769956c8d868fe16535e02201b0b9e8a485f4e83024f9010f3e9b48a4387aa1 \
     --hash=sha256:193762306b6032c00a141fc38bcef92c6fb4d332fd2d6a550c7f950e7fd8acd8 \
     --hash=sha256:3ab845487ca2c14accdcb393a559a3070469ea4b591d05e6ef439471f47f3e24 \
@@ -701,10 +701,10 @@ cuda-bindings==13.0.3 ; sys_platform == 'linux' \
     --hash=sha256:fb16a7f769c9c67469add7a1d9f6c14dd44637f6921cb6b9eb82cb5015b35c3d \
     --hash=sha256:fce6d6b162457475b35e1a259ab643e683d1d20a84459fea898782e2f1e10a3b
     # via torch
-cuda-pathfinder==1.8.2 ; sys_platform == 'linux' \
+cuda-pathfinder==1.8.2 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:4e65059febdb4d19d5cbc4798677e19db2b582f2f702f457b609e571690d357e
     # via cuda-bindings
-cupy-cuda13x==13.6.0 \
+cupy-cuda13x==13.6.0 ; python_full_version < '3.15' \
     --hash=sha256:015a052ec46bad154a74ff04c9c5aea2a8ab441f2d6ae3824bdfe3db0eeb4d2e \
     --hash=sha256:0c6586c28a3209b3022c4482d3020e77fca9c82095839ba95ef86e61c5be3dc8 \
     --hash=sha256:3e60748647b5bda97ece87ea75c71d1375ec6437fd1fe48a15a24b08e007b5ad \
@@ -867,7 +867,7 @@ fastjsonschema==2.21.2 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   nbformat
-fastrlock==0.8.3 \
+fastrlock==0.8.3 ; python_full_version < '3.15' \
     --hash=sha256:001fd86bcac78c79658bac496e8a17472d64d558cd2227fdc768aa77f877fe40 \
     --hash=sha256:04bb5eef8f460d13b8c0084ea5a9d3aab2c0573991c880c0a34a56bb14951d30 \
     --hash=sha256:05029d7080c0c61a81d5fee78e842c9a1bf22552cd56129451a252655290dcef \
@@ -940,7 +940,7 @@ fastrlock==0.8.3 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   cupy-cuda13x
-filelock==3.29.0 \
+filelock==3.29.0 ; python_full_version < '3.15' \
     --hash=sha256:69974355e960702e789734cb4871f884ea6fe50bd8404051a3530bc07809cf90 \
     --hash=sha256:96f5f6344709aa1572bbf631c640e4ebeeb519e08da902c39a001882f30ac258
     # via
@@ -1648,7 +1648,7 @@ mistune==3.4.0 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   nbconvert
-mpmath==1.3.0 \
+mpmath==1.3.0 ; python_full_version < '3.15' \
     --hash=sha256:7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f \
     --hash=sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c
     # via sympy
@@ -1868,7 +1868,7 @@ nest-asyncio==1.6.0 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   ipykernel
-networkx==3.6.1 \
+networkx==3.6.1 ; python_full_version < '3.15' \
     --hash=sha256:26b7c357accc0c8cde558ad486283728b65b6a95d85ee1cd66bafab4c8168509 \
     --hash=sha256:d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762
     # via torch
@@ -1939,7 +1939,7 @@ numpy==2.2.6 \
     #   -r docker/base-deps/requirements.in
     #   cupy-cuda13x
     #   datasketches
-nvidia-cublas==13.1.0.3 ; sys_platform == 'linux' \
+nvidia-cublas==13.1.0.3 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:2a3b94a37def342471c59fad7856caee4926809a72dd5270155d6a31b5b277be \
     --hash=sha256:c86fc7f7ae36d7528288c5d88098edcb7b02c633d262e7ddbb86b0ad91be5df2 \
     --hash=sha256:ee8722c1f0145ab246bccb9e452153b5e0515fd094c3678df50b2a0888b8b171
@@ -1947,62 +1947,62 @@ nvidia-cublas==13.1.0.3 ; sys_platform == 'linux' \
     #   nvidia-cudnn-cu13
     #   nvidia-cusolver
     #   torch
-nvidia-cuda-cupti==13.0.85 ; sys_platform == 'linux' \
+nvidia-cuda-cupti==13.0.85 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:4eb01c08e859bf924d222250d2e8f8b8ff6d3db4721288cf35d14252a4d933c8 \
     --hash=sha256:683f58d301548deeefcb8f6fac1b8d907691b9d8b18eccab417f51e362102f00 \
     --hash=sha256:796bd679890ee55fb14a94629b698b6db54bcfd833d391d5e94017dd9d7d3151
     # via torch
-nvidia-cuda-nvrtc==13.0.88 ; sys_platform == 'linux' \
+nvidia-cuda-nvrtc==13.0.88 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:6bcd4e7f8e205cbe644f5a98f2f799bef9556fefc89dd786e79a16312ce49872 \
     --hash=sha256:ad9b6d2ead2435f11cbb6868809d2adeeee302e9bb94bcf0539c7a40d80e8575 \
     --hash=sha256:d27f20a0ca67a4bb34268a5e951033496c5b74870b868bacd046b1b8e0c3267b
     # via torch
-nvidia-cuda-runtime==13.0.96 ; sys_platform == 'linux' \
+nvidia-cuda-runtime==13.0.96 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:7f82250d7782aa23b6cfe765ecc7db554bd3c2870c43f3d1821f1d18aebf0548 \
     --hash=sha256:ef9bcbe90493a2b9d810e43d249adb3d02e98dd30200d86607d8d02687c43f55 \
     --hash=sha256:f79298c8a098cec150a597c8eba58ecdab96e3bdc4b9bc4f9983635031740492
     # via torch
-nvidia-cudnn-cu13==9.15.1.9 ; sys_platform == 'linux' \
+nvidia-cudnn-cu13==9.15.1.9 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:44cd2ec83c3ef62a7357614bd02ce7f3dac35ffcbb04ad20999e730741f0ba17 \
     --hash=sha256:e99068ca372b9791483759705ff79545e6e0ab5fe6352772e084cc6d1a419ab6 \
     --hash=sha256:ebc9a647918df0d7298d67cfaf41579fd4c78ead9aba246f5ad9414d61b9ec4c
     # via torch
-nvidia-cufft==12.0.0.61 ; sys_platform == 'linux' \
+nvidia-cufft==12.0.0.61 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:2708c852ef8cd89d1d2068bdbece0aa188813a0c934db3779b9b1faa8442e5f5 \
     --hash=sha256:2abce5b39d2f5ae12730fb7e5db6696533e36c26e2d3e8fd1750bdd2853364eb \
     --hash=sha256:6c44f692dce8fd5ffd3e3df134b6cdb9c2f72d99cf40b62c32dde45eea9ddad3
     # via torch
-nvidia-cufile==1.15.1.6 ; sys_platform == 'linux' \
+nvidia-cufile==1.15.1.6 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:08a3ecefae5a01c7f5117351c64f17c7c62efa5fffdbe24fc7d298da19cd0b44 \
     --hash=sha256:bdc0deedc61f548bddf7733bdc216456c2fdb101d020e1ab4b88d232d5e2f6d1
     # via torch
-nvidia-curand==10.4.0.35 ; sys_platform == 'linux' \
+nvidia-curand==10.4.0.35 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:133df5a7509c3e292aaa2b477afd0194f06ce4ea24d714d616ff36439cee349a \
     --hash=sha256:1aee33a5da6e1db083fe2b90082def8915f30f3248d5896bcec36a579d941bfc \
     --hash=sha256:65b1710aa6961d326b411e314b374290904c5ddf41dc3f766ebc3f1d7d4ca69f
     # via torch
-nvidia-cusolver==12.0.4.66 ; sys_platform == 'linux' \
+nvidia-cusolver==12.0.4.66 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:02c2457eaa9e39de20f880f4bd8820e6a1cfb9f9a34f820eb12a155aa5bc92d2 \
     --hash=sha256:0a759da5dea5c0ea10fd307de75cdeb59e7ea4fcb8add0924859b944babf1112 \
     --hash=sha256:16515bd33a8e76bb54d024cfa068fa68d30e80fc34b9e1090813ea9362e0cb65
     # via torch
-nvidia-cusparse==12.6.3.3 ; sys_platform == 'linux' \
+nvidia-cusparse==12.6.3.3 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:2b3c89c88d01ee0e477cb7f82ef60a11a4bcd57b6b87c33f789350b59759360b \
     --hash=sha256:80bcc4662f23f1054ee334a15c72b8940402975e0eab63178fc7e670aa59472c \
     --hash=sha256:cbcf42feb737bd7ec15b4c0a63e62351886bd3f975027b8815d7f720a2b5ea79
     # via
     #   nvidia-cusolver
     #   torch
-nvidia-cusparselt-cu13==0.8.0 ; sys_platform == 'linux' \
+nvidia-cusparselt-cu13==0.8.0 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:25e30a8a7323935d4ad0340b95a0b69926eee755767e8e0b1cf8dd85b197d3fd \
     --hash=sha256:400c6ed1cf6780fc6efedd64ec9f1345871767e6a1a0a552a1ea0578117ea77c \
     --hash=sha256:e80212ed7b1afc97102fbb2b5c82487aa73f6a0edfa6d26c5a152593e520bb8f
     # via torch
-nvidia-nccl-cu13==2.28.9 ; sys_platform == 'linux' \
+nvidia-nccl-cu13==2.28.9 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:01c873ba1626b54caa12272ed228dc5b2781545e0ae8ba3f432a8ef1c6d78643 \
     --hash=sha256:e4553a30f34195f3fa1da02a6da3d6337d28f2003943aa0a3d247bbc25fefc42
     # via torch
-nvidia-nvjitlink==13.0.88 ; sys_platform == 'linux' \
+nvidia-nvjitlink==13.0.88 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:13a74f429e23b921c1109976abefacc69835f2f433ebd323d3946e11d804e47b \
     --hash=sha256:634e96e3da9ef845ae744097a1f289238ecf946ce0b82e93cdce14b9782e682f \
     --hash=sha256:e931536ccc7d467a98ba1d8b89ff7fa7f1fa3b13f2b0069118cd7f47bff07d0c
@@ -2011,11 +2011,11 @@ nvidia-nvjitlink==13.0.88 ; sys_platform == 'linux' \
     #   nvidia-cusolver
     #   nvidia-cusparse
     #   torch
-nvidia-nvshmem-cu13==3.4.5 ; sys_platform == 'linux' \
+nvidia-nvshmem-cu13==3.4.5 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:290f0a2ee94c9f3687a02502f3b9299a9f9fe826e6d0287ee18482e78d495b80 \
     --hash=sha256:6dc2a197f38e5d0376ad52cd1a2a3617d3cdc150fd5966f4aee9bcebb1d68fe9
     # via torch
-nvidia-nvtx==13.0.85 ; sys_platform == 'linux' \
+nvidia-nvtx==13.0.85 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:4936d1d6780fbe68db454f5e72a42ff64d1fd6397df9f363ae786930fd5c1cd4 \
     --hash=sha256:cb7780edb6b14107373c835bf8b72e7a178bac7367e23da7acb108f973f157a6 \
     --hash=sha256:d66ea44254dd3c6eacc300047af6e1288d2269dd072b417e0adffbf479e18519
@@ -2753,7 +2753,7 @@ stack-data==0.6.3 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   ipython
-sympy==1.14.0 \
+sympy==1.14.0 ; python_full_version < '3.15' \
     --hash=sha256:d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517 \
     --hash=sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5
     # via torch
@@ -2783,7 +2783,7 @@ tinycss2==1.4.0 \
     # via
     #   -c python/deplocks/base_extra_testdeps/ray-gpu-cu130-base_extra_testdeps_py3.12.lock
     #   bleach
-torch==2.10.0+cu130 \
+torch==2.10.0+cu130 ; python_full_version < '3.15' \
     --hash=sha256:0de43ec229a78a2e80ae8578252f9eb14f898457d1cf2be81c8c91a4108c6c79 \
     --hash=sha256:0f8566d1b3d8353b7f18d5a15375a00dae89d886bb7d01143bb394f475832286 \
     --hash=sha256:18f87ae628c02f095f2e97756e4fa249ceef6ed6e87d5a3c79b5338abf842511 \
@@ -2849,7 +2849,7 @@ traitlets==5.14.3 \
     #   nbclient
     #   nbconvert
     #   nbformat
-triton==3.6.0 ; sys_platform == 'linux' \
+triton==3.6.0 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:0075039ff27765480083b1a109999bf27110f3542f1f9fad95f0f9065a36da79 \
     --hash=sha256:20ed2f770f7217b8a994cba99e7cac37e7be735a3991344990b80ab4fea964c4 \
     --hash=sha256:290687f4f310ce794a07d6a43fa94dea9bda86615bf04578533378503bed715a \

@@ -250,7 +250,7 @@
   working_dir: hello_world_tests
   matrix:
     setup:
-      python: ["3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13", "3.15"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -270,7 +270,7 @@
   working_dir: hello_world_tests
   matrix:
     setup:
-      python: ["3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13", "3.15"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -1357,7 +1357,7 @@
   working_dir: jobs_tests
   matrix:
     setup:
-      python: ["3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13", "3.15"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -2946,7 +2946,7 @@
   working_dir: microbenchmark
   matrix:
     setup:
-      python: ["3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13", "3.15"]
 
   cluster:
     anyscale_sdk_2026: true
@@ -2967,7 +2967,7 @@
   working_dir: microbenchmark
   matrix:
     setup:
-      python: ["3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13", "3.15"]
 
   cluster:
     anyscale_sdk_2026: true
