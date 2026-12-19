@@ -315,7 +315,7 @@ class Join(
         )
         from ray.data.util.expression_utils import (
             _combine_predicate_chain,
-            _flatten_predicate_chain,
+            _flatten_and_split_predicate_chain,
         )
 
         for name in get_column_references(condition):
@@ -329,7 +329,7 @@ class Join(
         pairs = set(zip(self.left_key_columns, self.right_key_columns))
         pairs.update(zip(left_keys, right_keys))
         residual: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(condition, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(condition, Operation.AND):
             pair = _as_cross_side_equality(conjunct, left_columns, right_columns)
             if pair is None:
                 residual.append(conjunct)
@@ -497,6 +497,15 @@ class Join(
             output_name(c, right_renamed, self.right_columns_suffix): c
             for c in right_columns
         }
+        # A coalesced-away key does not produce an output under its old name.
+        # A second suffix can reuse that name for an unrelated payload column.
+        if self.join_type is JoinType.RIGHT_OUTER:
+            coalesced, keys = left, left_keys
+        else:
+            coalesced, keys = right, right_keys
+        for key in keys - shared_keys:
+            coalesced.pop(key, None)
+
         # Same-name keys are the one name both sides may emit: they hold the
         # same values, so a predicate on them can go to either side.
         emitted_by_both = (left.keys() & right.keys()) - shared_keys

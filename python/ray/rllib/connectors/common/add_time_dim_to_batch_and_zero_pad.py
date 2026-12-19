@@ -2,13 +2,13 @@ from typing import Any, Dict, List, Optional
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.multi_rl_module import MultiRLModule
 from ray.rllib.core.rl_module.rl_module import RLModule
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.postprocessing.zero_padding import (
     create_mask_and_seq_lens,
