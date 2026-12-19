@@ -1063,6 +1063,35 @@ RAY_CONFIG(int64_t, grpc_client_keepalive_timeout_ms, 120000)
 
 RAY_CONFIG(int64_t, grpc_client_idle_timeout_ms, 1800000)
 
+/// Whether the gRPC server sends keepalive pings on connections that have no
+/// outstanding RPCs (GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS). When true,
+/// server pings (interval: grpc_keepalive_time_ms) also fire on idle
+/// connections, which both refreshes middlebox (NAT/IPVS/conntrack)
+/// forwarding state and lets the server detect dead peers on idle
+/// connections. Default false preserves the previous hardcoded behavior.
+RAY_CONFIG(bool, grpc_server_keepalive_permit_without_calls, false)
+
+/// Server-side maximum idle time in milliseconds for a connection with no
+/// outstanding RPCs (GRPC_ARG_MAX_CONNECTION_IDLE_MS). On expiry the server
+/// sends GOAWAY and closes the connection, reclaiming its fd without
+/// depending on any client packet (protects against dead clients whose
+/// FIN/RST was lost by an expired middlebox forwarding entry).
+/// -1 (default): do not set the channel arg (gRPC default: infinite).
+RAY_CONFIG(int64_t, grpc_server_max_connection_idle_ms, -1)
+
+/// Server-side maximum connection age in milliseconds
+/// (GRPC_ARG_MAX_CONNECTION_AGE_MS). On expiry the server sends GOAWAY and
+/// starts draining. -1 (default): do not set (gRPC default: infinite).
+RAY_CONFIG(int64_t, grpc_server_max_connection_age_ms, -1)
+
+/// Grace period in milliseconds for outstanding RPCs to complete after the
+/// max_connection_age GOAWAY, before the connection is forcibly closed
+/// (GRPC_ARG_MAX_CONNECTION_AGE_GRACE_MS). Only meaningful when
+/// grpc_server_max_connection_age_ms is set; provides a bounded fd-release
+/// guarantee for connections with hung streaming/long-poll RPCs.
+/// -1 (default): do not set (gRPC default: infinite).
+RAY_CONFIG(int64_t, grpc_server_max_connection_age_grace_ms, -1)
+
 /// grpc streaming buffer size
 /// Set it to 512kb
 RAY_CONFIG(int64_t, grpc_stream_buffer_size, 512 * 1024);
