@@ -84,6 +84,9 @@ void ClusterResourceManager::RemoveFromResourceIndex(scheduling::NodeID node_id,
   if (resource_id.IsPredefinedResource()) {
     return;
   }
+  // Implicit resources are never inserted into `resource_to_nodes_`, so probing
+  // the map first avoids `IsImplicitResource()` (which locks `StringIdMap` and
+  // allocates via `Binary()`).
   auto it = resource_to_nodes_.find(resource_id);
   if (it == resource_to_nodes_.end()) {
     return;
@@ -409,6 +412,9 @@ const absl::flat_hash_set<scheduling::NodeID> *ClusterResourceManager::GetCandid
     if (resource_id.IsPredefinedResource() || quantity <= FixedPoint(0)) {
       continue;
     }
+    // Probe `resource_to_nodes_` before calling `IsImplicitResource()` to avoid
+    // `StringIdMap` lock + string copy on present custom/PG resources (implicit
+    // resources are never inserted into the index).
     auto it = resource_to_nodes_.find(resource_id);
     if (it == resource_to_nodes_.end()) {
       if (!resource_id.IsImplicitResource()) {
