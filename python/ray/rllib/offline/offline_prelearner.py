@@ -225,7 +225,7 @@ class OfflinePreLearner:
         )
         # Remove all data from modules that should not be trained. We do
         # not want to pass around more data than necessary.
-        for module_id in batch:
+        for module_id in list(batch):
             if not self._should_module_be_updated(module_id, batch):
                 del batch[module_id]
 
