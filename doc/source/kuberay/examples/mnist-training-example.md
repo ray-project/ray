@@ -24,7 +24,7 @@ Follow [this document](kuberay-operator-deploy) to install the latest stable Kub
 
 ## Step 3: Create a RayJob
 
-A RayJob consists of a RayCluster custom resource and a job that can you can submit to the RayCluster. With RayJob, KubeRay creates a RayCluster and submits a job when the cluster is ready. The following is a CPU-only RayJob description YAML file for MNIST training on a PyTorch model.
+A RayJob consists of a RayCluster custom resource and a job that you can submit to the RayCluster. With RayJob, KubeRay creates a RayCluster and submits a job when the cluster is ready. The following is a CPU-only RayJob description YAML file for MNIST training on a PyTorch model.
 
 ```sh
 # Download `ray-job.pytorch-mnist.yaml`
@@ -45,7 +45,6 @@ kubectl apply -f ray-job.pytorch-mnist.yaml
 # Make sure all the Pods are in the `Running` status.
 kubectl get pods
 # NAME                                                             READY   STATUS    RESTARTS   AGE
-# kuberay-operator-6dddd689fb-ksmcs                                1/1     Running   0          6m8s
 # rayjob-pytorch-mnist-raycluster-rkdmq-small-group-worker-c8bwx   1/1     Running   0          5m32s
 # rayjob-pytorch-mnist-raycluster-rkdmq-small-group-worker-s7wvm   1/1     Running   0          5m32s
 # rayjob-pytorch-mnist-nxmj2                                       1/1     Running   0          4m17s
@@ -76,7 +75,6 @@ After seeing `JOB_STATUS` marked as `SUCCEEDED`, you can check the training logs
 # Check Pods name.
 kubectl get pods
 # NAME                                                             READY   STATUS      RESTARTS   AGE
-# kuberay-operator-6dddd689fb-ksmcs                                1/1     Running     0          113m
 # rayjob-pytorch-mnist-raycluster-rkdmq-small-group-worker-c8bwx   1/1     Running     0          38m
 # rayjob-pytorch-mnist-raycluster-rkdmq-small-group-worker-s7wvm   1/1     Running     0          38m
 # rayjob-pytorch-mnist-nxmj2                                       0/1     Completed   0          38m
@@ -90,31 +88,23 @@ kubectl logs -f rayjob-pytorch-mnist-nxmj2
 # 2024-06-16 22:23:01,844 SUCC cli.py:61 -- Job 'rayjob-pytorch-mnist-l6ccc' submitted successfully
 # 2024-06-16 22:23:01,844 SUCC cli.py:62 -- -------------------------------------------------------
 # ...
-# (RayTrainWorker pid=1138, ip=10.244.0.18)
-#   0%|          | 0/26421880 [00:00<?, ?it/s]
-# (RayTrainWorker pid=1138, ip=10.244.0.18)
-#   0%|          | 32768/26421880 [00:00<01:27, 301113.97it/s]
+# (TrainController pid=1709) Started training worker group of size 2:
+# (TrainController pid=1709) - (ip=10.244.0.8, pid=915) world_rank=0, local_rank=0, node_rank=0
+# (TrainController pid=1709) - (ip=10.244.0.7, pid=979) world_rank=1, local_rank=0, node_rank=1
+# (RayTrainWorker pid=979, ip=10.244.0.7)
+#   0%|          | 0.00/26.4M [00:00<?, ?B/s]
+# (RayTrainWorker pid=979, ip=10.244.0.7)
+#   0%|          | 32.8k/26.4M [00:00<01:27, 302kB/s]
 # ...
-# Training finished iteration 10 at 2024-06-16 22:33:05. Total running time: 7min 9s
-# ╭───────────────────────────────╮
-# │ Training result               │
-# ├───────────────────────────────┤
-# │ checkpoint_dir_name           │
-# │ time_this_iter_s      28.2635 │
-# │ time_total_s          423.388 │
-# │ training_iteration         10 │
-# │ accuracy               0.8748 │
-# │ loss                  0.35477 │
-# ╰───────────────────────────────╯
-
-# Training completed after 10 iterations at 2024-06-16 22:33:06. Total running time: 7min 10s
-
-# Training result: Result(
-#   metrics={'loss': 0.35476621258825347, 'accuracy': 0.8748},
-#   path='/home/ray/ray_results/TorchTrainer_2024-06-16_22-25-55/TorchTrainer_122aa_00000_0_2024-06-16_22-25-55',
-#   filesystem='local',
-#   checkpoint=None
-# )
+# (RayTrainWorker pid=915, ip=10.244.0.8) Reporting training result 1: TrainingReport(checkpoint=None, metrics={'loss': 0.5227730670771279, 'accuracy': 0.8048}, validation_spec=None)
+# ...
+# (RayTrainWorker pid=979, ip=10.244.0.7) Reporting training result 1: TrainingReport(checkpoint=None, metrics={'loss': 0.5468853113417047, 'accuracy': 0.7996}, validation_spec=None)
+# ...
+# (RayTrainWorker pid=915, ip=10.244.0.8) Reporting training result 10: TrainingReport(checkpoint=None, metrics={'loss': 0.3538251826926447, 'accuracy': 0.8728}, validation_spec=None)
+# ...
+# Training result: Result(metrics=None, checkpoint=None, error=None, path='/home/ray/ray_results/ray_train_run-2026-12-18_21-05-41', metrics_dataframe=None, best_checkpoints=[], _storage_filesystem=<pyarrow._fs.LocalFileSystem object at 0x7c24dc04ceb0>)
+# ...
+# (RayTrainWorker pid=979, ip=10.244.0.7) Reporting training result 10: TrainingReport(checkpoint=None, metrics={'loss': 0.36765313090179297, 'accuracy': 0.864}, validation_spec=None)
 # ...
 ```
 
