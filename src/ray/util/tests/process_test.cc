@@ -24,11 +24,13 @@
 #include <boost/process/child.hpp>
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "ray/util/logging.h"
 #include "ray/util/process_utils.h"
+#include "ray/util/windows_utf8.h"
 
 namespace ray {
 
@@ -139,5 +141,81 @@ TEST(UtilTest, ProcessLifetimePipeDetectsEofAndDupCloexec) {
   EXPECT_EQ(pid_only.DupLifetimeFd(), -1);
 }
 #endif
+
+#ifdef _WIN32
+namespace {
+
+std::wstring GetSystemDir() {
+  wchar_t system_dir[MAX_PATH];
+  const UINT len = GetSystemDirectoryW(system_dir, MAX_PATH);
+  RAY_CHECK(len > 0 && len < MAX_PATH) << "GetSystemDirectoryW failed";
+  return std::wstring(system_dir, len);
+}
+
+// Spawns args through Process and returns the child's exit code, or -1 if the spawn
+// failed.
+int SpawnAndWait(const std::vector<std::string> &args,
+                 const ProcessEnvironment &env = {}) {
+  std::vector<const char *> argv;
+  for (const std::string &arg : args) {
+    argv.push_back(arg.c_str());
+  }
+  argv.push_back(nullptr);
+  std::error_code ec;
+  Process proc(argv.data(), ec, /*decouple=*/false, env);
+  EXPECT_FALSE(ec) << "spawn failed: " << ec.message();
+  if (ec) {
+    return -1;
+  }
+  return proc.Wait();
+}
+
+}  // namespace
+
+// Regression test for https://github.com/ray-project/ray/issues/64222.
+// U+03A9 (Omega) has no equivalent in most ANSI code pages; code page 1252 maps it
+// to 'O'. CreateProcessA turned the path below into one that doesn't exist.
+TEST(UtilTest, SpawnsExecutableFromNonAsciiPath) {
+  wchar_t temp_dir[MAX_PATH];
+  const DWORD len = GetTempPathW(MAX_PATH, temp_dir);
+  ASSERT_TRUE(len > 0 && len < MAX_PATH);
+  // The PID keeps the ANSI-mangled form of this path from existing by accident.
+  const std::wstring dir = std::wstring(temp_dir, len) + L"ray_process_test_Ω_" +
+                           std::to_wstring(GetCurrentProcessId());
+  ASSERT_TRUE(CreateDirectoryW(dir.c_str(), nullptr) ||
+              GetLastError() == ERROR_ALREADY_EXISTS);
+  // hostname.exe takes no arguments and exits 0, so any failure is the spawn's.
+  const std::wstring exe = dir + L"\\hostname.exe";
+  ASSERT_TRUE(CopyFileW((GetSystemDir() + L"\\hostname.exe").c_str(),
+                        exe.c_str(),
+                        /*bFailIfExists=*/FALSE))
+      << "CopyFileW failed with error " << GetLastError();
+
+  EXPECT_EQ(SpawnAndWait({WideToUtf8(exe)}), 0);
+
+  DeleteFileW(exe.c_str());
+  RemoveDirectoryW(dir.c_str());
+}
+
+// Both the inherited environment and the env argument must reach the child intact.
+// The old code read the narrow CRT environment and built an ANSI environment block.
+TEST(UtilTest, PassesNonAsciiEnvironmentToChild) {
+  ASSERT_TRUE(SetEnvironmentVariableW(L"RAY_PROCESS_TEST_INHERITED", L"Ω"));
+  const std::string powershell =
+      WideToUtf8(GetSystemDir() + L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+  // Exits 7 only if both variables hold exactly U+03A9.
+  const int exit_code =
+      SpawnAndWait({powershell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "if ($env:RAY_PROCESS_TEST_INHERITED -ceq [string][char]0x3A9 -and "
+                    "$env:RAY_PROCESS_TEST_EXPLICIT -ceq [string][char]0x3A9) { exit 7 } "
+                    "else { exit 3 }"},
+                   {{"RAY_PROCESS_TEST_EXPLICIT", "\xCE\xA9"}});
+  SetEnvironmentVariableW(L"RAY_PROCESS_TEST_INHERITED", nullptr);
+  EXPECT_EQ(exit_code, 7);
+}
+#endif  // _WIN32
 
 }  // namespace ray
