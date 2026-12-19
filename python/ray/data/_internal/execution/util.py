@@ -10,6 +10,7 @@ from typing import (
     Generator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -22,7 +23,7 @@ from ray.experimental.locations import get_local_object_locations
 
 if TYPE_CHECKING:
     from ray._raylet import StreamingGeneratorStats
-    from ray.data._internal.execution.interfaces import RefBundle
+    from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
     from ray.data.block import BlockMetadataWithSchema
 
 
@@ -178,7 +179,9 @@ def make_callable_class_single_threaded(callable_cls: CallableClass) -> Callable
     return _SingleThreadedWrapper
 
 
-def alive_input_indices(task_input: "RefBundle", error: Exception) -> List[int]:
+def alive_input_indices(
+    input_blocks: Sequence["BlockEntry"], error: Exception
+) -> List[int]:
     """Indices of the input blocks of a task that failed with ``error`` that
     are still alive. Empty unless the error says which inputs are bad: the
     task's own actor died (none), or an input was lost (that one).
@@ -186,12 +189,12 @@ def alive_input_indices(task_input: "RefBundle", error: Exception) -> List[int]:
     A location lookup is a snapshot: a block can still be lost after it.
 
     Args:
-        task_input: The failed task's input.
+        input_blocks: The failed task's input blocks.
         error: The task's error: an ``ObjectLostError`` or ``RayActorError``,
             as lineage reconstruction gets them.
 
     Returns:
-        The indices into ``task_input.blocks``, in order.
+        The indices into ``input_blocks``, in order.
     """
     # Reading an input that holds a producer's death raises the error wrapped
     # in ``RayTaskError``, which doesn't say which input it was. Only the
@@ -215,11 +218,11 @@ def alive_input_indices(task_input: "RefBundle", error: Exception) -> List[int]:
     # driver owns every block, so the lookup is local.
     # ``Any``: block refs are typed ``ray.types.ObjectRef``, which the lookup
     # doesn't accept and which declares no ``hex``.
-    refs: List[Any] = [entry.ref for entry in task_input.blocks]
+    refs: List[Any] = [entry.ref for entry in input_blocks]
     locations: Dict[Any, Dict[str, Any]] = get_local_object_locations(refs)
     alive = [
         index
-        for index, (entry, ref) in enumerate(zip(task_input.blocks, refs))
+        for index, (entry, ref) in enumerate(zip(input_blocks, refs))
         if (node_ids := (locations.get(ref) or {}).get("node_ids") or [])
         and (entry.metadata.node_id is None or entry.metadata.node_id in node_ids)
         and ref.hex() != lost_object_id

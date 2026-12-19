@@ -779,10 +779,11 @@ def _reconstruct_lost_object(
 
     Steps:
 
-    1. The failed task's operator picks the inputs its retry reuses, if the
-       tracker allows reuse. Register the failure with the tracker, which
-       traces the plan to the seeds to re-run, skipping the parents of the
-       reused inputs.
+    1. The failed task's operator, the consumer, names the inputs its retry
+       may reuse, if the tracker allows reuse, and their producer operator
+       picks the ones still alive. Register the failure with the tracker,
+       which traces the plan to the seeds to re-run, skipping the parents of
+       the reused inputs.
     2. Look up each seed's retained input and operator.
     3. Hand the reused inputs to their producer operator, which withholds
        them and releases the retry's input set if they complete it. Then
@@ -818,10 +819,18 @@ def _reconstruct_lost_object(
     # re-executed only for the plans whose trace returned it.
     seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
     reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
-    reused_inputs: List[ParentBlockOutput] = []
+    reused_inputs: Dict[ParentBlockOutput, RefBundle] = {}
     if failed_task is not None:
+        from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
+            ExperimentalActorPoolMapOperator,
+        )
+
         failed_op, task_index = failed_task
-        reused_inputs = failed_op.reusable_inputs_of_failed_task(task_index, lost_error)
+        candidates = failed_op.input_reuse_candidates(task_index)
+        # A map operator has one input operator.
+        (producer,) = failed_op.input_dependencies
+        if candidates and isinstance(producer, ExperimentalActorPoolMapOperator):
+            reused_inputs = producer.reusable_inputs(candidates, lost_error)
     reused_slots = frozenset(reused_inputs)
     try:
         if failed_plan_ids:
