@@ -452,41 +452,56 @@ def test_build_serve_application_excludes_router_from_fastapi_ingress_count():
     ]
 
 
-def test_build_serve_application_puts_router_marker_on_ingress_args():
+_ROUTER_MARKERS = pytest.mark.parametrize(
+    "marker", ["router_application", "router_application_target"]
+)
+
+
+@_ROUTER_MARKERS
+def test_build_serve_application_puts_router_marker_on_ingress_args(marker):
     @serve.deployment
     class Helper:
         pass
 
-    @serve.deployment
-    @serve._router_application
-    class Router:
+    class Ingress:
         def __init__(self, helper):
             pass
 
-    app = Router.bind(Helper.bind())
+    if marker == "router_application":
+        app = serve.deployment(serve._router_application(Ingress)).bind(Helper.bind())
+    else:
+        app = (
+            serve.deployment(Ingress)
+            .bind(Helper.bind())
+            ._with_router_application_target()
+        )
     deploy_args = _build_serve_application_deploy_args(app)
-    assert {
-        args["deployment_name"]: args["router_application"] for args in deploy_args
-    } == {"Helper": False, "Router": True}
+    assert {args["deployment_name"]: args[marker] for args in deploy_args} == {
+        "Helper": False,
+        "Ingress": True,
+    }
 
 
+@_ROUTER_MARKERS
 class TestRouterApplicationState:
     def test_manager_reads_marker_from_ingress_deployment(
-        self, mocked_application_state_manager
+        self, mocked_application_state_manager, marker
     ):
         app_state_manager, _, _ = mocked_application_state_manager
         ingress_params = deployment_params("router", "/")
-        ingress_params["router_application"] = True
+        ingress_params[marker] = True
         app_state_manager.deploy_app(
             "app1",
             [ingress_params, deployment_params("other")],
             ApplicationArgsProto(external_scaler_enabled=False),
         )
 
-        assert app_state_manager.is_router_application("app1")
-        assert not app_state_manager.is_router_application("missing")
+        assert getattr(app_state_manager, f"is_{marker}")("app1")
+        assert not getattr(app_state_manager, f"is_{marker}")("missing")
 
-    def test_manager_defaults_to_not_router(self, mocked_application_state_manager):
+    def test_manager_defaults_to_not_router(
+        self, mocked_application_state_manager, marker
+    ):
         app_state_manager, _, _ = mocked_application_state_manager
         app_state_manager.deploy_app(
             "app1",
@@ -494,34 +509,34 @@ class TestRouterApplicationState:
             ApplicationArgsProto(external_scaler_enabled=False),
         )
 
-        assert not app_state_manager.is_router_application("app1")
+        assert not getattr(app_state_manager, f"is_{marker}")("app1")
 
     def test_marker_on_non_ingress_deployment_is_ignored(
-        self, mocked_application_state_manager
+        self, mocked_application_state_manager, marker
     ):
         """Only the ingress deployment's marker describes the application."""
         app_state_manager, _, _ = mocked_application_state_manager
         other_params = deployment_params("other")
-        other_params["router_application"] = True
+        other_params[marker] = True
         app_state_manager.deploy_app(
             "app1",
             [deployment_params("a", "/"), other_params],
             ApplicationArgsProto(external_scaler_enabled=False),
         )
 
-        assert not app_state_manager.is_router_application("app1")
+        assert not getattr(app_state_manager, f"is_{marker}")("app1")
 
-    def test_deployment_info_keeps_marker(self):
+    def test_deployment_info_keeps_marker(self, marker):
         params = deployment_params("router", "/")
-        params["router_application"] = True
+        params[marker] = True
         info = deploy_args_to_deployment_info(**params, app_name="app1")
 
-        assert info.update(route_prefix="/new").router_application
-        assert cloudpickle.loads(cloudpickle.dumps(info)).router_application
-        assert DeploymentInfo.from_proto(info.to_proto()).router_application
-        assert not DeploymentInfo.from_proto(
-            deployment_info("a", "/").to_proto()
-        ).router_application
+        assert getattr(info.update(route_prefix="/new"), marker)
+        assert getattr(cloudpickle.loads(cloudpickle.dumps(info)), marker)
+        assert getattr(DeploymentInfo.from_proto(info.to_proto()), marker)
+        assert not getattr(
+            DeploymentInfo.from_proto(deployment_info("a", "/").to_proto()), marker
+        )
 
 
 @pytest.mark.parametrize("uses_multiplexing", [False, True])
@@ -611,12 +626,13 @@ def test_application_state_clears_stale_ingress_request_router(
     assert application_state.ingress_request_router_deployment is None
 
 
+@_ROUTER_MARKERS
 def test_application_state_preserves_router_metadata_during_rebuild(
-    mocked_application_state,
+    mocked_application_state, marker
 ):
     application_state, _ = mocked_application_state
     router_params = deployment_params("Router", "/")
-    router_params["router_application"] = True
+    router_params[marker] = True
     router_info = deploy_args_to_deployment_info(**router_params, app_name="test_app")
 
     application_state._set_target_state(
@@ -626,7 +642,7 @@ def test_application_state_preserves_router_metadata_during_rebuild(
         target_config=None,
     )
     assert application_state.ingress_deployment == "Router"
-    assert application_state.is_router_application
+    assert getattr(application_state, f"is_{marker}")
 
     # The old router continues serving while the replacement build is pending.
     application_state._set_target_state(
@@ -636,7 +652,7 @@ def test_application_state_preserves_router_metadata_during_rebuild(
         target_config=None,
     )
     assert application_state.ingress_deployment == "Router"
-    assert application_state.is_router_application
+    assert getattr(application_state, f"is_{marker}")
 
     # A completed non-router replacement updates the retained metadata.
     application_state._set_target_state(
@@ -646,15 +662,16 @@ def test_application_state_preserves_router_metadata_during_rebuild(
         target_config=None,
     )
     assert application_state.ingress_deployment == "Ingress"
-    assert not application_state.is_router_application
+    assert not getattr(application_state, f"is_{marker}")
 
 
+@_ROUTER_MARKERS
 def test_application_state_clears_router_metadata_on_delete(
-    mocked_application_state,
+    mocked_application_state, marker
 ):
     application_state, _ = mocked_application_state
     router_params = deployment_params("Router", "/")
-    router_params["router_application"] = True
+    router_params[marker] = True
     router_info = deploy_args_to_deployment_info(**router_params, app_name="test_app")
     application_state._set_target_state(
         {"Router": router_info},
@@ -666,7 +683,7 @@ def test_application_state_clears_router_metadata_on_delete(
     application_state._set_target_state_deleting()
 
     assert application_state.ingress_deployment is None
-    assert not application_state.is_router_application
+    assert not getattr(application_state, f"is_{marker}")
 
 
 class TestApplicationStatusInfo:

@@ -25,6 +25,7 @@ class DeploymentInfo:
         target_capacity: Optional[float] = None,
         target_capacity_direction: Optional[TargetCapacityDirection] = None,
         router_application: bool = False,
+        router_application_target: bool = False,
     ):
         self.deployment_config = deployment_config
         self.replica_config = replica_config
@@ -43,6 +44,7 @@ class DeploymentInfo:
         self.ingress = ingress
         self.ingress_request_router = ingress_request_router
         self.router_application = router_application
+        self.router_application_target = router_application_target
 
         self.target_capacity = target_capacity
         self.target_capacity_direction = target_capacity_direction
@@ -54,6 +56,7 @@ class DeploymentInfo:
 
     def __setstate__(self, d: Dict[Any, Any]) -> None:
         d.setdefault("router_application", False)
+        d.setdefault("router_application_target", False)
         self.__dict__ = d
         self._cached_actor_def = None
 
@@ -78,6 +81,7 @@ class DeploymentInfo:
             target_capacity=self.target_capacity,
             target_capacity_direction=self.target_capacity_direction,
             router_application=self.router_application,
+            router_application_target=self.router_application_target,
         )
 
     def set_target_capacity(
@@ -152,6 +156,7 @@ class DeploymentInfo:
             "target_capacity_direction": target_capacity_direction,
             "ingress_request_router": proto.ingress_request_router,
             "router_application": proto.router_application,
+            "router_application_target": proto.router_application_target,
         }
 
         return cls(**data)
@@ -177,6 +182,7 @@ class DeploymentInfo:
             data["target_capacity_direction"] = self.target_capacity_direction.name
         data["ingress_request_router"] = self.ingress_request_router
         data["router_application"] = self.router_application
+        data["router_application_target"] = self.router_application_target
         return DeploymentInfoProto(**data)
 
     def to_dict(self):

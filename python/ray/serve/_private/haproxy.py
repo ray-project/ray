@@ -641,6 +641,10 @@ class BackendConfig:
     # When set, the application serves as an application level router.
     is_router_application: bool = False
 
+    # When set, only router applications route to this application, so it
+    # gets no public route.
+    is_router_application_target: bool = False
+
     # The app name for this backend.
     app_name: str = field(default_factory=str)
 
@@ -920,7 +924,9 @@ class HAProxyConfig:
             routes = {
                 be.path_prefix: be.app_name
                 for be in backends
-                if be.app_name and be.path_prefix
+                if be.app_name
+                and be.path_prefix
+                and not be.is_router_application_target
             }
             routes_json = json.dumps(routes, separators=(",", ":"), ensure_ascii=False)
 
@@ -2379,6 +2385,7 @@ class HAProxyManager(ProxyActorInterface):
             fallback_server=fallback_server,
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
+            is_router_application_target=target_group.is_router_application_target,
         )
 
     async def _reload_haproxy(self) -> None:

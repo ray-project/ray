@@ -177,6 +177,14 @@ def test_manager_carries_router_marker_to_backend_config():
     backend = manager._create_backend_config(target_group, fallback_target=None)
 
     assert backend.is_router_application is True
+    assert backend.is_router_application_target is False
+
+    target_group = target_group.model_copy(
+        update={"is_router_application": False, "is_router_application_target": True}
+    )
+    backend = manager._create_backend_config(target_group, fallback_target=None)
+
+    assert backend.is_router_application_target is True
 
 
 class TestRouterApplicationMaps:
@@ -329,8 +337,10 @@ async def _router_cluster(
     router_scaled_to_zero: bool = False,
     router_fallback: bool = False,
     remote_router: bool = False,
+    router_targets: Tuple[str, ...] = (),
 ):
-    """HAProxy with a router at `router_prefix` and model-a, model-b, control."""
+    """HAProxy with a router at `router_prefix` and model-a, model-b, control.
+    The apps in `router_targets` are marked as router application targets."""
     with tempfile.TemporaryDirectory() as temp_dir:
         haproxy_port = find_free_port()
         replica_names = ["a1", "b1", "b2", "c1"]
@@ -375,6 +385,8 @@ async def _router_cluster(
             ),
             _backend("control", "/v1/control", [_server("control", "c1", ports["c1"])]),
         ]
+        for backend in backends:
+            backend.is_router_application_target = backend.app_name in router_targets
         if extra_app:
             backends.append(
                 BackendConfig(
@@ -757,6 +769,29 @@ async def test_fails_closed_when_router_unreachable(router_cluster):
         lambda: _chat(url, {}).headers.get("x-serve-reason") == "router_unreachable",
         timeout=10,
     )
+
+
+@pytest.mark.asyncio
+async def test_router_application_target_has_no_public_route():
+    """Only the router reaches an application marked as its target. A request to
+    the target's own prefix gets a 404, and doesn't fall through to the router's
+    shorter prefix. The routes list leaves the target out."""
+    async with _router_cluster(router_targets=("model-a",)) as (url, router, _):
+        router.decide("model-a", "a1")
+        assert _chat(url, {}).json()["replica"] == "a1"
+        num_router_calls = len(router.calls)
+
+        resp = requests.post(
+            f"{url}/v1/model-a/v1/chat/completions", json={}, timeout=15
+        )
+
+        assert resp.status_code == 404, resp.text
+        assert len(router.calls) == num_router_calls
+        resp = requests.post(f"{url}/v1/model-b/v1/chat/completions", timeout=15)
+        assert resp.status_code == 200, resp.text
+        routes = requests.get(f"{url}/-/routes", timeout=15).json()
+        assert "/v1/model-a" not in routes
+        assert routes["/v1/model-b"] == "model-b"
 
 
 @pytest.mark.asyncio

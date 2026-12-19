@@ -1776,6 +1776,11 @@ class TargetGroup(BaseModel):
         description="Whether the ingress routes requests to other applications' "
         "replicas. HTTP target groups only.",
     )
+    is_router_application_target: bool = Field(
+        False,
+        description="Whether only router applications route requests to this "
+        "application, so it has no public route. HTTP target groups only.",
+    )
 
 
 @PublicAPI(stability="alpha")

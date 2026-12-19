@@ -1300,6 +1300,7 @@ class ServeController:
                         "ingress_request_router": args.ingress_request_router,
                         "uses_multiplexing": args.uses_multiplexing,
                         "router_application": args.router_application,
+                        "router_application_target": args.router_application_target,
                         "route_prefix": (
                             args.route_prefix if args.HasField("route_prefix") else None
                         ),
@@ -1773,6 +1774,9 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        is_router_application_target = (
+            self.application_state_manager.is_router_application_target(app_name)
+        )
 
         # Get running replicas for the ingress deployment
         replica_details = self._get_running_replica_details_for_ingress_deployment(
@@ -1811,6 +1815,7 @@ class ServeController:
                     ingress_router_fallback=ingress_router_fallback,
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    is_router_application_target=is_router_application_target,
                 )
             )
 
@@ -1849,6 +1854,9 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        is_router_application_target = (
+            self.application_state_manager.is_router_application_target(app_name)
+        )
 
         if self._ha_proxy_enabled:
             http_targets = []
@@ -1872,6 +1880,7 @@ class ServeController:
                     ingress_request_router_targets=[],
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    is_router_application_target=is_router_application_target,
                 )
             )
         if include_grpc:

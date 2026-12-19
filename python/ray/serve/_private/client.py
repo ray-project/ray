@@ -307,6 +307,9 @@ class ServeControllerClient:
                         deployment.func_or_class
                     ),
                     router_application=is_ingress and app.is_router_application,
+                    router_application_target=(
+                        is_ingress and app.is_router_application_target
+                    ),
                 )
 
                 deployment_args_proto = DeploymentArgs()
@@ -333,6 +336,9 @@ class ServeControllerClient:
                 ]
                 deployment_args_proto.router_application = deployment_args[
                     "router_application"
+                ]
+                deployment_args_proto.router_application_target = deployment_args[
+                    "router_application_target"
                 ]
 
                 deployment_args_list.append(deployment_args_proto.SerializeToString())

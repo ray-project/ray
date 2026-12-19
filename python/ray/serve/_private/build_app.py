@@ -91,6 +91,9 @@ class BuiltApplication:
     ingress_request_router_deployment: Optional[Deployment] = None
     # When set, the application serves as an application level router.
     is_router_application: bool = False
+    # When set, only router applications route to this application. HAProxy
+    # gives it no public route.
+    is_router_application_target: bool = False
 
     def validate_single_fastapi_ingress(self) -> None:
         """Validate that the application has at most one FastAPI ingress."""
@@ -260,6 +263,7 @@ def build_app(
         external_scaler_enabled=external_scaler_enabled,
         ingress_request_router_deployment=ingress_request_router_deployment,
         is_router_application=is_router_application,
+        is_router_application_target=app._router_application_target,
     )
 
 

@@ -1521,6 +1521,53 @@ def test_deploy_config_rejects_custom_ingress_request_router(ray_shutdown):
     wait_for_condition(deploy_failed)
 
 
+@pytest.mark.parametrize("declarative", [False, True])
+def test_router_application_target_has_no_public_route(ray_shutdown, declarative):
+    """Only a router application reaches an application marked as its target.
+    A request to the target's own route prefix gets a 404, and doesn't fall
+    through to the router's shorter prefix."""
+    ray.init(num_cpus=8)
+    serve.start()
+    module = "ray.serve.tests.test_config_files.router_application_target"
+    if declarative:
+        _get_global_client().deploy_apps(
+            ServeDeploySchema.model_validate(
+                {
+                    "applications": [
+                        {
+                            "name": "target",
+                            "route_prefix": "/target",
+                            "import_path": f"{module}.target_app",
+                        },
+                        {
+                            "name": "router",
+                            "route_prefix": "/",
+                            "import_path": f"{module}.router_app",
+                        },
+                    ]
+                }
+            )
+        )
+    else:
+        from ray.serve.tests.test_config_files import router_application_target
+
+        serve.run(
+            router_application_target.target_app, name="target", route_prefix="/target"
+        )
+        serve.run(router_application_target.router_app, name="router", route_prefix="/")
+
+    def routed_through_router():
+        response = httpx.post("http://localhost:8000/v1/chat", timeout=10)
+        assert response.status_code == 200, response.text
+        assert response.json()["path"] == "/target/v1/chat"
+        return True
+
+    wait_for_condition(routed_through_router, timeout=60)
+    response = httpx.post("http://localhost:8000/target/v1/chat", timeout=10)
+    assert response.status_code == 404, response.text
+    assert httpx.get("http://localhost:8000/-/routes").json() == {"/": "router"}
+
+
 @pytest.mark.parametrize("router_scaled_to_zero", [False, True])
 def test_router_application_dispatches_across_applications(
     ray_shutdown, router_scaled_to_zero
