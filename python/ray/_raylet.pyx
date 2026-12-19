@@ -1013,7 +1013,9 @@ cdef store_task_errors(
     # MAX_APPLICATION_ERROR_LENGTH characters of the error message.
     if application_error != NULL:
         if ray_constants.MAX_APPLICATION_ERROR_LENGTH == 0:
-            application_error[0] = b""
+            # Not empty, since the core worker takes an empty error to mean that
+            # the task succeeded.
+            application_error[0] = b"(message omitted: RAY_MAX_APPLICATION_ERROR_LENGTH=0)"
         else:
             application_error[0] = str(failure_object)[-ray_constants.MAX_APPLICATION_ERROR_LENGTH:]
 
