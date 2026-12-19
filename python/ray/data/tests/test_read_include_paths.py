@@ -21,8 +21,8 @@ def test_read_csv_rejects_non_bool_include_paths(tmp_path, include_paths, dataso
         ray.data.read_csv(str(path), include_paths=include_paths)
 
 
-@pytest.mark.parametrize("include_paths", ["src", ""])
-def test_read_json_rejects_string_include_paths(tmp_path, include_paths, datasource_v2):
+@pytest.mark.parametrize("include_paths", ["src", "", 1, [], None])
+def test_read_json_rejects_non_bool_include_paths(tmp_path, include_paths, datasource_v2):
     path = tmp_path / "data.json"
     path.write_text('{"id": 1}\n')
     with pytest.raises(TypeError, match="`include_paths` must be a boolean"):
