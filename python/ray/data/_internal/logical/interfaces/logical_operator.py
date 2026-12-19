@@ -259,8 +259,7 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
             1. ``self``: no pushdown; the caller keeps the original Filter.
             2. Replacement subtree without a top-level Filter: offered predicate accepted.
             3. Expression Filter wrapper: the unpushed predicate (possibly the full
-               offered predicate); the caller copies it with the original filter's
-               execution options.
+               offered predicate). The caller assigns its execution options.
         """
         return self
 

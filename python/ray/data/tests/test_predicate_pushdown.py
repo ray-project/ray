@@ -1829,25 +1829,29 @@ def test_partial_pushdown_preserves_execution_options(
     path = str(tmp_path / "data.parquet")
     pq.write_table(pa.table({"id": list(range(4))}), path)
     pq.write_table(pa.table({"id": [-1]}), tmp_path / "other.parquet")
-    # The id conditions accept both files. The path residual must reject the
-    # other file before the UDF runs, and both residuals must keep the options.
+    # Only the path predicate can drop -1 before the UDF runs.
     ds = ray.data.read_parquet(
         str(tmp_path),
         include_paths=True,
         partitioning=None,
         override_num_blocks=1,
     ).filter(
-        expr=(col("id") > -2)
-        & (col("path") == path)
-        & execution_options_probe(col("id"))
-        & (col("id") < 3),
+        expr=(col("path") == path) & execution_options_probe(col("id")),
         **execution_options,
     )
 
-    assert rows_same(
-        ds.to_pandas(),
-        pd.DataFrame({"id": [2], "path": [path]}),
-    )
+    def check_output(filtered, expected_ids, expected_read_rows):
+        assert rows_same(
+            filtered.to_pandas(), pd.DataFrame({"id": expected_ids, "path": path})
+        )
+        (read,) = filtered.get_stats_summary().parents[0].operators_stats
+        assert read.operator_name.startswith("ReadFiles")
+        assert read.output_num_rows.sum == expected_read_rows
+
+    check_output(ds, [2, 3], expected_read_rows=4)
+    # Push new conditions through the existing split without losing the path check.
+    bounds = (col("id") > -2) & (col("id") < 3)
+    check_output(ds.filter(expr=bounds, **execution_options), [2], expected_read_rows=3)
 
 
 def test_relocated_filter_preserves_execution_options(

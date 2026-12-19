@@ -418,6 +418,8 @@ class Filter(
     min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
     per_block_limit: Optional[int] = None
     processed_join_conjuncts: Tuple[Expr, ...] = ()
+    # Keep a read residual separate from the downstream filter across optimizer passes.
+    is_read_residual: bool = False
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)

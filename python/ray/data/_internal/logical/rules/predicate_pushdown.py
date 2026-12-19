@@ -23,6 +23,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
+    ReadFiles,
     Repartition,
     Union,
 )
@@ -85,7 +86,12 @@ class PredicatePushdown(Rule):
 
     @classmethod
     def _is_valid_filter_operator(cls, op: LogicalOperator) -> bool:
-        return isinstance(op, Filter) and op.is_expression_based()
+        # Don't retry a read residual or fuse it back into the downstream filter.
+        return (
+            isinstance(op, Filter)
+            and op.is_expression_based()
+            and not op.is_read_residual
+        )
 
     @classmethod
     def _copy_filter(
@@ -98,6 +104,7 @@ class PredicatePushdown(Rule):
             input_dependencies=[input_op],
             per_block_limit=None,
             processed_join_conjuncts=(),
+            is_read_residual=False,
         )
 
     @classmethod
@@ -122,6 +129,7 @@ class PredicatePushdown(Rule):
         # Combine predicates
         combined_predicate = op.predicate_expr & input_op.predicate_expr
 
+        # Fall back to defaults on conflicts so fusion still exposes pushable predicates.
         execution_options: Dict[str, Any] = {}
         if (
             op.compute == input_op.compute
@@ -293,9 +301,16 @@ class PredicatePushdown(Rule):
         # by an ``AliasExpr`` in a ``Project`` operator above the read), so
         # the predicate above the read is already in the same column
         # namespace the scanner sees — no rebinding is required here.
+        # Push new conjuncts past a previous split without resubmitting its residual.
+        read = input_op
+        read_residual = None
+        if isinstance(input_op, Filter) and input_op.is_read_residual:
+            read = input_op.input_dependencies[0]
+            read_residual = input_op.predicate_expr
+
         if (
-            isinstance(input_op, LogicalOperatorSupportsPredicatePushdown)
-            and input_op.supports_predicate_pushdown()
+            isinstance(read, LogicalOperatorSupportsPredicatePushdown)
+            and read.supports_predicate_pushdown()
         ):
             # Datasources evaluate pushed predicates via PyArrow. A predicate
             # that can't be lowered to PyArrow (e.g. it contains a UDF) must
@@ -304,28 +319,41 @@ class PredicatePushdown(Rule):
             # a Filter above the read.
             split = cls._split_by_convertibility(
                 predicate=predicate_expr,
-                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
+                pushes_arithmetic=read.supports_arithmetic_pushdown(),
             )
 
             if split.convertible is None:
                 return filter_op
 
-            result_op = input_op.apply_predicate(split.convertible)
+            result_op = read.apply_predicate(split.convertible)
 
             # If the operator is unchanged (e.g., predicate references partition columns
             # that can't be pushed down), keep the Filter operator
-            if result_op is input_op:
+            if result_op is read:
                 return filter_op
 
-            # By apply_predicate's contract, a returned expression Filter wraps
-            # the unpushed predicate. Keep it below the non-convertible residual
-            # so it filters rows first, preserving execution options for both.
-            if cls._is_valid_filter_operator(result_op):
-                result_op = cls._copy_filter(
-                    filter_op,
-                    predicate_expr=result_op.predicate_expr,
-                    input_op=result_op.input_dependencies[0],
+            if isinstance(result_op, Filter) and result_op.predicate_expr is not None:
+                read_residual = (
+                    result_op.predicate_expr
+                    if read_residual is None
+                    else read_residual & result_op.predicate_expr
                 )
+                result_op = result_op.input_dependencies[0]
+
+            if read_residual is not None:
+                if split.residual is not None and isinstance(result_op, ReadFiles):
+                    # Let the read task filter rows before the downstream filter runs.
+                    result_op = Filter(
+                        predicate_expr=read_residual,
+                        input_dependencies=[result_op],
+                        compute=result_op.compute,
+                        ray_remote_args=result_op.ray_remote_args,
+                        is_read_residual=True,
+                    )
+                else:
+                    result_op = cls._copy_filter(
+                        filter_op, predicate_expr=read_residual, input_op=result_op
+                    )
             if split.residual is None:
                 return result_op
             return cls._copy_filter(
