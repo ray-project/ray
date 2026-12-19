@@ -1375,12 +1375,12 @@ class ServeStatus:
             A map from node ID to proxy status.
         applications: The live applications in the cluster.
         target_capacity: the target capacity percentage for all replicas across the
-            cluster.
+            cluster. Defaults to None.
     """
 
     proxies: Dict[str, ProxyStatus] = field(default_factory=dict)
     applications: Dict[str, ApplicationStatusOverview] = field(default_factory=dict)
-    target_capacity: Optional[float] = TARGET_CAPACITY_FIELD
+    target_capacity: Optional[float] = None
 
 
 @PublicAPI(stability="stable")
