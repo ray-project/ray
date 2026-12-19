@@ -36,7 +36,9 @@ class TaskResourceUsageMetricsTest : public ::testing::Test {
         std::make_unique<TaskResourceUsageMetrics>(make_fake(&avg_cpu_cores_),
                                                    make_fake(&peak_cpu_cores_),
                                                    make_fake(&memory_growth_bytes_),
-                                                   make_fake(&peak_memory_bytes_));
+                                                   make_fake(&peak_memory_bytes_),
+                                                   make_fake(&gpu_utilization_percent_),
+                                                   make_fake(&peak_gpu_memory_bytes_));
   }
 
   // The fakes add up the values recorded for each set of tags.
@@ -44,6 +46,8 @@ class TaskResourceUsageMetricsTest : public ::testing::Test {
   observability::FakeCounter *peak_cpu_cores_;
   observability::FakeCounter *memory_growth_bytes_;
   observability::FakeCounter *peak_memory_bytes_;
+  observability::FakeCounter *gpu_utilization_percent_;
+  observability::FakeCounter *peak_gpu_memory_bytes_;
   std::unique_ptr<TaskResourceUsageMetrics> metrics_;
 };
 
@@ -53,6 +57,9 @@ TEST_F(TaskResourceUsageMetricsTest, RecordsEachFieldByTaskName) {
   usage.set_peak_cpu_cores(4);
   usage.set_start_memory_bytes(100);
   usage.set_peak_memory_bytes(700);
+  usage.set_gpu_utilization_percent(85);
+  usage.set_start_gpu_memory_bytes(300);
+  usage.set_peak_gpu_memory_bytes(900);
   metrics_->Add("f", usage);
   metrics_->Flush();
 
@@ -61,6 +68,8 @@ TEST_F(TaskResourceUsageMetricsTest, RecordsEachFieldByTaskName) {
   EXPECT_EQ(peak_cpu_cores_->GetTagToValue(), (Values{{{{"Name", "f"}}, 4}}));
   EXPECT_EQ(memory_growth_bytes_->GetTagToValue(), (Values{{{{"Name", "f"}}, 600}}));
   EXPECT_EQ(peak_memory_bytes_->GetTagToValue(), (Values{{{{"Name", "f"}}, 700}}));
+  EXPECT_EQ(gpu_utilization_percent_->GetTagToValue(), (Values{{{{"Name", "f"}}, 85}}));
+  EXPECT_EQ(peak_gpu_memory_bytes_->GetTagToValue(), (Values{{{{"Name", "f"}}, 900}}));
 }
 
 TEST_F(TaskResourceUsageMetricsTest, SkipsFieldsThatWereNotMeasured) {
@@ -73,6 +82,8 @@ TEST_F(TaskResourceUsageMetricsTest, SkipsFieldsThatWereNotMeasured) {
   EXPECT_TRUE(peak_cpu_cores_->GetTagToValue().empty());
   EXPECT_TRUE(memory_growth_bytes_->GetTagToValue().empty());
   EXPECT_TRUE(peak_memory_bytes_->GetTagToValue().empty());
+  EXPECT_TRUE(gpu_utilization_percent_->GetTagToValue().empty());
+  EXPECT_TRUE(peak_gpu_memory_bytes_->GetTagToValue().empty());
 }
 
 TEST_F(TaskResourceUsageMetricsTest, LimitsTheNumberOfNames) {

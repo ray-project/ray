@@ -20,6 +20,21 @@ describe("formatResourceUsage", () => {
     );
   });
 
+  it("says that the GPU values are for the whole devices", () => {
+    expect(
+      formatResourceUsage({
+        avg_cpu_cores: 1,
+        gpu_utilization_percent: 87.4,
+        start_gpu_memory_bytes: 512 * MiB,
+        peak_gpu_memory_bytes: 3 * GiB,
+      }),
+    ).toEqual(
+      "1.00 CPU cores on average, 87% GPU utilization on average, " +
+        "3.0 GiB peak GPU memory, " +
+        "512.0 MiB at the start (whole GPUs, including other processes)",
+    );
+  });
+
   it("leaves out what wasn't measured", () => {
     expect(formatResourceUsage({ avg_cpu_cores: 0 })).toEqual(
       "0.00 CPU cores on average",

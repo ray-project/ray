@@ -196,6 +196,9 @@ cdef extern from "ray/core_worker/core_worker.h" nogil:
                               c_bool recursive)
         c_bool IsTaskCanceled(const CTaskID &task_id) const
         void RestartTaskResourceUsage()
+        void SetTaskGpuUsage(double utilization_percent,
+                             int64_t start_memory_bytes,
+                             int64_t peak_memory_bytes)
         c_bool ShouldInterruptTaskForCancellation() const
 
         unique_ptr[CProfileEvent] CreateProfileEvent(

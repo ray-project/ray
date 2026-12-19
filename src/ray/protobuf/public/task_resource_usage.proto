@@ -35,4 +35,14 @@ message TaskResourceUsage {
   // started and waited for. Excludes network traffic and reads from the page cache.
   optional int64 disk_read_bytes = 5;
   optional int64 disk_write_bytes = 6;
+  // The GPU fields are set only for a Python task that requested whole NVIDIA GPUs and
+  // ran for at least a second. They describe the task's whole devices, so they include
+  // any other process on those devices.
+  // Share of time that a kernel ran on the devices, in percent, averaged over every
+  // sample that the driver took while the task ran.
+  optional double gpu_utilization_percent = 7;
+  // GPU memory in use on the devices, summed, when the task started and at its highest,
+  // read about once a second.
+  optional int64 start_gpu_memory_bytes = 8;
+  optional int64 peak_gpu_memory_bytes = 9;
 }

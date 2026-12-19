@@ -201,5 +201,29 @@ inline ray::stats::Histogram GetTaskMemoryPeakBytesHistogramMetric() {
   };
 }
 
+inline ray::stats::Histogram GetTaskGpuUtilizationPercentHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"task_gpu_utilization_percent",
+      /*description=*/
+      "Average utilization of the whole GPUs that a task requested, over the task.",
+      /*unit=*/"percent",
+      // With buckets at 0 and 1, a percentile of idle GPUs comes out near 0.
+      /*boundaries=*/{0, 1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100},
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetTaskGpuMemoryPeakBytesHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"task_gpu_memory_peak_bytes",
+      /*description=*/
+      "Peak GPU memory in use on the whole GPUs that a task requested, summed over "
+      "the GPUs and including other processes on them.",
+      /*unit=*/"bytes",
+      /*boundaries=*/GetTaskMemoryBytesBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
 }  // namespace core
 }  // namespace ray

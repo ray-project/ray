@@ -2523,6 +2523,52 @@ cdef void execute_task(
                 raise_sys_exit_with_custom_error_message("exit_actor() is called.")
 
 
+cdef int64_t whole_gpus_requested(
+        const unordered_map[c_string, double] &c_resources):
+    """The number of whole GPUs that a task requested, or 0 for none or part of one."""
+    cdef:
+        c_string gpu = b"GPU"
+        # The name of the GPUs of a task in a placement group starts with this.
+        c_string gpu_group = b"GPU_group_"
+        double num_gpus = 0
+        unordered_map[c_string, double].const_iterator it = c_resources.const_begin()
+    while it != c_resources.const_end():
+        if (dereference(it).first == gpu or
+                dereference(it).first.substr(0, gpu_group.size()) == gpu_group):
+            num_gpus = max(num_gpus, dereference(it).second)
+        postincrement(it)
+    if num_gpus < 1 or num_gpus != <int64_t>num_gpus:
+        return 0
+    return <int64_t>num_gpus
+
+
+cdef object start_task_gpu_usage(int64_t num_gpus):
+    """Start measuring the GPUs of a normal task.
+
+    Returns the sampler to pass to finish_task_gpu_usage, or None.
+    """
+    try:
+        from ray._private import task_gpu_usage
+        return task_gpu_usage.start_task(num_gpus)
+    except Exception as e:
+        # Never fail a task because its GPUs couldn't be measured.
+        logger.debug(f"Failed to measure the GPUs of a task: {e}")
+        return None
+
+
+cdef finish_task_gpu_usage(gpu_sampler):
+    """Add the GPU usage of the task that just ran to what it reports."""
+    try:
+        usage = gpu_sampler.finish()
+    except Exception as e:
+        # Never fail a task because its GPUs couldn't be measured.
+        logger.debug(f"Failed to measure the GPUs of a task: {e}")
+        return
+    if usage is not None:
+        CCoreWorkerProcess.GetCoreWorker().SetTaskGpuUsage(
+            usage[0], usage[1], usage[2])
+
+
 cdef execute_task_with_cancellation_handler(
         const CAddress &caller_address,
         CTaskType task_type,
@@ -2617,17 +2663,27 @@ cdef execute_task_with_cancellation_handler(
                 c_defined_concurrency_groups)
 
     execution_info = execution_infos.get(function_descriptor)
-    if not execution_info:
+    loaded_function = not execution_info
+    if loaded_function:
         execution_info = manager.get_execution_info(
             job_id, function_descriptor)
         execution_infos[function_descriptor] = execution_info
-        if <int>task_type == <int>TASK_TYPE_NORMAL_TASK:
-            # A worker loads each function once, which runs the imports of its module.
-            # Leave that out of what the task used, so that the first run in a worker
-            # isn't measured differently from the others.
-            CCoreWorkerProcess.GetCoreWorker().RestartTaskResourceUsage()
 
     global current_task_id
+
+    gpu_sampler = None
+    if <int>task_type == <int>TASK_TYPE_NORMAL_TASK:
+        num_gpus = 0
+        if RayConfig.instance().enable_task_resource_usage():
+            num_gpus = whole_gpus_requested(c_resources)
+            if num_gpus > 0:
+                gpu_sampler = start_task_gpu_usage(num_gpus)
+        if loaded_function or num_gpus > 0:
+            # A worker loads each function once, which runs the imports of its module,
+            # and the first read of a worker's GPUs starts NVML, even if it then finds
+            # that it can't measure them. Leave both out of what the task used, so that
+            # the first run in a worker isn't measured differently from the others.
+            CCoreWorkerProcess.GetCoreWorker().RestartTaskResourceUsage()
 
     try:
         task_id = (ray._private.worker.
@@ -2696,6 +2752,8 @@ cdef execute_task_with_cancellation_handler(
             current_task_id = None
 
         if (<int>task_type == <int>TASK_TYPE_NORMAL_TASK):
+            if gpu_sampler is not None:
+                finish_task_gpu_usage(gpu_sampler)
             if original_visible_accelerator_env_vars:
                 # Reset the visible accelerator env vars for normal tasks, since they may be reused.
                 ray._private.utils.reset_visible_accelerator_env_vars(original_visible_accelerator_env_vars)

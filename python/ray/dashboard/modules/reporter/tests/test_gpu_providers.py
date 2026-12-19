@@ -165,6 +165,97 @@ class TestNvidiaGpuProvider(unittest.TestCase):
         """Test provider name."""
         self.assertEqual(self.provider.get_provider_name(), GpuProviderType.NVIDIA)
 
+    def _provider_with(self, mock_pynvml, gpu_names):
+        """A new provider, so that no devices are cached yet, whose GPUs have taken
+        the utilization samples in self.samples: (timestamp, percent) by handle."""
+        provider = NvidiaGpuProvider()
+        self.provider = provider
+        self._configure_nvidia_collection(mock_pynvml, gpu_names)
+
+        class MockNVMLErrorNotFound(mock_pynvml.NVMLError):
+            pass
+
+        mock_pynvml.NVMLError_NotFound = MockNVMLErrorNotFound
+        mock_pynvml.NVML_GPU_UTILIZATION_SAMPLES = 1
+        self.samples = {"gpu-0": [(100, 30), (200, 50)], "gpu-1": [(150, 10)]}
+
+        def get_samples(handle, sample_type, since):
+            assert sample_type == 1
+            new = [
+                Mock(timeStamp=ts, sampleValue=Mock(uiVal=value))
+                for ts, value in self.samples[handle]
+                if ts > since
+            ]
+            if not new:
+                raise MockNVMLErrorNotFound()
+            return 1, new
+
+        mock_pynvml.nvmlDeviceGetSamples.side_effect = get_samples
+        return provider
+
+    def test_read_devices_by_index(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["NVIDIA L4", "NVIDIA L4"])
+        self.assertEqual(provider.read_devices(["1"]), [(512 * MB, [(150, 10)])])
+        # Each read returns the samples since the previous read of the same device.
+        self.assertEqual(
+            provider.read_devices(["0", "1"]),
+            [(256 * MB, [(100, 30), (200, 50)]), (512 * MB, [])],
+        )
+        self.samples["gpu-1"].append((250, 90))
+        self.assertEqual(provider.read_devices(["1"]), [(512 * MB, [(250, 90)])])
+        # NVML stays open, and the devices are looked up once.
+        self.assertEqual(mock_pynvml.nvmlDeviceGetMigMode.call_count, 3)
+        mock_pynvml.nvmlShutdown.assert_not_called()
+
+    def test_read_devices_by_uuid(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["NVIDIA L4", "NVIDIA A10G"])
+        mock_pynvml.nvmlDeviceGetHandleByUUID.side_effect = {"GPU-b": "gpu-1"}.get
+        self.assertEqual(provider.read_devices(["GPU-b"]), [(512 * MB, [(150, 10)])])
+
+    def test_read_devices_rejects_indices_that_cuda_might_order_differently(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["NVIDIA L4", "NVIDIA A10G"])
+        with patch.dict(os.environ, {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}):
+            self.assertIsNone(provider.read_devices(["0"]))
+        provider = self._provider_with(mock_pynvml, ["NVIDIA L4", "NVIDIA A10G"])
+        with patch.dict(os.environ, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}):
+            self.assertEqual(
+                provider.read_devices(["0"]), [(256 * MB, [(100, 30), (200, 50)])]
+            )
+
+    def test_read_devices_rejects_mig(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["NVIDIA A100"])
+        self.assertIsNone(provider.read_devices(["MIG-abc"]))
+        mock_pynvml.nvmlDeviceGetMigMode.return_value = (True, True)
+        self.assertIsNone(provider.read_devices(["0"]))
+
+    def test_read_devices_skips_devices_that_may_crash_on_nvml_calls(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["PPU-ZW810"])
+        self.assertIsNone(provider.read_devices(["0"]))
+        mock_pynvml.nvmlDeviceGetSamples.assert_not_called()
+
+    def test_read_devices_skips_every_device_if_told_to(self):
+        mock_pynvml = Mock()
+        with patch.dict(os.environ, {"RAY_SKIP_PROCESS_UTIL_API": "1"}):
+            provider = self._provider_with(mock_pynvml, ["NVIDIA L4"])
+        self.assertIsNone(provider.read_devices(["0"]))
+        mock_pynvml.nvmlDeviceGetSamples.assert_not_called()
+
+    def test_read_devices_returns_none_if_a_read_fails(self):
+        mock_pynvml = Mock()
+        provider = self._provider_with(mock_pynvml, ["NVIDIA L4"])
+        mock_pynvml.nvmlDeviceGetSamples.side_effect = mock_pynvml.NVMLError(
+            "not supported"
+        )
+        self.assertIsNone(provider.read_devices(["0"]))
+
+    def test_other_providers_dont_read_devices(self):
+        self.assertIsNone(AmdGpuProvider().read_devices(["0"]))
+
     @patch("ray._private.thirdparty.pynvml", create=True)
     def test_is_available_success(self, mock_pynvml):
         """Test is_available when NVIDIA GPU is available."""

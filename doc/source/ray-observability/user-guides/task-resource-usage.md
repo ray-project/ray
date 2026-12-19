@@ -8,7 +8,7 @@ myst:
 
 # Measure task resource usage
 
-Ray schedules a task by the `num_cpus` and `memory` that you request, not by what the task uses. Request too much and the cluster sits partly idle. Request too little and tasks slow each other down or run out of memory. To choose these values from data, have Ray measure each task.
+Ray schedules a task by the `num_cpus`, `num_gpus`, and `memory` that you request, not by what the task uses. Request too much and the cluster sits partly idle. Request too little and tasks slow each other down or run out of memory. To choose these values from data, have Ray measure each task.
 
 Ray measures normal tasks on Linux. It doesn't measure actor methods, because an actor's process can do other work while a method runs. For actors, use the `ray_component_*` metrics in {ref}`system-metrics`, which report the usage of each process.
 
@@ -25,7 +25,7 @@ Workers inherit the variable from their node, and so do drivers that `ray job su
 
 Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard, which starts collapsed, shows them by task name.
 
-Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it. That grows with the worker's threads, because Linux adds up the CPU time of every thread: about 13 µs with 100 threads, and about 90 µs with 1,000, which matters only for tasks that take a millisecond or less. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time.
+Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it. That grows with the worker's threads, because Linux adds up the CPU time of every thread: about 13 µs with 100 threads, and about 90 µs with 1,000, which matters only for tasks that take a millisecond or less. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time. A task with GPUs spends about 2 ms more at its start and 2 ms at its end to read them. The first such task in a worker also spends about 30 ms starting NVML, which Ray doesn't count toward the task. If you set `num_gpus` in `@ray.remote`, every such task runs in a new worker by default, so every one of them spends it.
 
 ## Choose resource requests
 
@@ -49,6 +49,33 @@ For example, the following query returns the 95th percentile of peak memory for 
 ```text
 histogram_quantile(0.95, sum by (Name, le) (ray_task_memory_peak_bytes_bucket))
 ```
+
+## Measure GPUs
+
+For a Python task that requests whole NVIDIA GPUs, such as with `num_gpus=1`, Ray also reads the task's GPUs about once a second while it runs. The following metrics show what it read:
+
+| Metric | What it tells you |
+| --- | --- |
+| `ray_task_gpu_utilization_percent` | The share of time that a kernel ran on the task's GPUs, averaged over its GPUs and over every sample that the GPU driver took while the task ran, such as every 200 ms on an L4. |
+| `ray_task_gpu_memory_peak_bytes` | The highest GPU memory in use while the task ran, added up over its GPUs. |
+
+The **Task GPU Utilization** and **Task GPU Memory Used** panels show them. A task's details in the state API also include the GPU memory in use when it started.
+
+Ray reads these values for the whole GPU, as `nvidia-smi` does, so they include every process on it. Ray gives a task that requests whole GPUs those GPUs to itself, but processes outside Ray still count. If you set `num_gpus` in `@ray.remote`, each task runs in a new worker by default, which exits when the task ends. Otherwise, such as with `.options(num_gpus=1)`, or if you raise `max_calls`, Ray reuses workers, and memory that an earlier task kept in the worker counts toward the next one, such as the freed GPU memory that PyTorch keeps in a cache.
+
+Utilization tells you how often a kernel ran, not how much of the GPU it used: a small kernel that runs all the time shows 100%. A task with low utilization, whose GPU memory fits beside other tasks, could share a GPU with a `num_gpus` below 1.
+
+Ray doesn't measure the GPUs of the following tasks:
+
+- A task that runs for less than about a second, because Ray needs a reading from while it ran.
+- A task that requests part of a GPU, because other tasks share the device.
+- A task on a GPU in MIG mode or on a GPU that isn't NVIDIA's, and a Java or C++ task.
+- A task on a node with more than one model of GPU, unless `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set there, because Ray can't tell which device CUDA gave the task.
+- A task during which Ray couldn't read the GPUs for more than 5 seconds, for example because the task held Python's global interpreter lock, or during which the GPU driver dropped utilization samples, because it keeps them only for several seconds, or a GPU took none.
+- A task in a worker started with `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1`, because it can use other GPUs than the ones it got.
+- A task on a device whose name Ray knows to crash on some NVML calls, such as the devices that `RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES` lists, and any task if `RAY_SKIP_PROCESS_UTIL_API` is set.
+
+Ray reads GPU memory about once a second, so a spike that's shorter can be missed. PyTorch usually keeps the memory of a spike in its cache, where Ray still sees it.
 
 ## Look at a single task
 
@@ -74,6 +101,8 @@ The state API returns the same values to Python scripts, in a `resource_usage` d
 | `peak_cpu_cores` | The average number of cores over the busiest second, as a float |
 | `start_memory_bytes`, `peak_memory_bytes` | The worker's memory at the start of the task and at its peak, in bytes |
 | `disk_read_bytes`, `disk_write_bytes` | The bytes read from and written to disk |
+| `gpu_utilization_percent` | For a task with whole NVIDIA GPUs, the share of time that a kernel ran on them, as a float |
+| `start_gpu_memory_bytes`, `peak_gpu_memory_bytes` | The GPU memory in use at the start of the task and at its peak, in bytes, for the whole devices |
 
 A key is missing when Ray couldn't measure that value.
 
@@ -143,18 +172,18 @@ Ray reports nothing when it can't measure a task correctly:
 - A task that's shorter than 100 ms has no values, because Ray needs a sample from while the task ran. If most runs of a task are shorter, the metrics describe only its longest runs.
 - The metrics leave out a task that fails or that you cancel, because it might have stopped early.
 - The metrics leave out a run of a finished task that lineage reconstruction starts to recover its results, so that each task counts once.
-- A task that starts child processes and waits for them has no memory or busiest-second values, because Ray doesn't sample child processes.
+- A task that starts child processes and waits for them has no memory or busiest-second values, because Ray doesn't sample child processes. Libraries can start them too: importing PyTorch 2.16 runs `ldconfig`. Ray starts measuring after it loads the task's function, so this only matters if the task imports such a library inside the function.
 - A task longer than a second has no busiest-second value if Ray's samples were more than 250 ms apart, and no memory values if they were more than a second apart, because a peak could fall between them.
-- A task that starts or ends while child processes are running has no values.
+- A task that starts or ends while child processes are running has no CPU, memory, or disk values. Its GPU values, which cover whole devices anyway, remain.
 - If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has values, because Ray can't tell whether child processes are running.
 
-To see how many tasks each value is based on, see the **Tasks Measured** panel, or query `ray_task_cpu_cores_avg_count`.
+To see how many tasks each value is based on, see the **Tasks Measured** panel, or query `ray_task_cpu_cores_avg_count`, and `ray_task_gpu_utilization_percent_count` for GPUs.
 
 ## Limit the number of time series
 
-The task's owner, which is the process that called `.remote()`, records the metrics. The number of time series therefore depends on the number of task names, not on the number of tasks. Each name adds about 100 time series on each node that submits tasks.
+The task's owner, which is the process that called `.remote()`, records the metrics. The number of time series therefore depends on the number of task names, not on the number of tasks. Each name adds about 110 time series on each node that submits tasks, or about 150 if its tasks use GPUs.
 
-If you give tasks individual names with `.options(name=...)`, each process keeps the first 100 names and records the rest under `(other)`. The metrics agent on each node keeps the first 499 names that it receives and adds the others to `(other)` too, so no measurement is lost. At that limit, the node exports about 50,000 of these time series. A task that you name `(other)` is counted with them. If many nodes submit tasks and there are too many time series, set `RAY_metric_cardinality_level=low` to combine all names.
+If you give tasks individual names with `.options(name=...)`, each process keeps the first 100 names and records the rest under `(other)`. The metrics agent on each node keeps the first 499 names that it receives and adds the others to `(other)` too, so no measurement is lost. At that limit, the node exports about 53,000 of these time series, or up to about 77,000 if the tasks use GPUs. A task that you name `(other)` is counted with them. If many nodes submit tasks and there are too many time series, set `RAY_metric_cardinality_level=low` to combine all names.
 
 The agent keeps its names until it restarts, for every job on the node. On a cluster that runs many jobs, the names of later jobs can end up under `(other)`, and the agent logs a warning when that starts.
 

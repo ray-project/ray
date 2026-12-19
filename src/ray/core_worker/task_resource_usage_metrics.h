@@ -52,7 +52,9 @@ class TaskResourceUsageMetrics {
       std::unique_ptr<observability::MetricInterface> avg_cpu_cores,
       std::unique_ptr<observability::MetricInterface> peak_cpu_cores,
       std::unique_ptr<observability::MetricInterface> memory_growth_bytes,
-      std::unique_ptr<observability::MetricInterface> peak_memory_bytes);
+      std::unique_ptr<observability::MetricInterface> peak_memory_bytes,
+      std::unique_ptr<observability::MetricInterface> gpu_utilization_percent,
+      std::unique_ptr<observability::MetricInterface> peak_gpu_memory_bytes);
 
   /// Add the usage of one successful task, to be recorded with the next batch or by
   /// Flush(). Fields that aren't set are skipped.
@@ -72,6 +74,8 @@ class TaskResourceUsageMetrics {
   const std::unique_ptr<observability::MetricInterface> peak_cpu_cores_;
   const std::unique_ptr<observability::MetricInterface> memory_growth_bytes_;
   const std::unique_ptr<observability::MetricInterface> peak_memory_bytes_;
+  const std::unique_ptr<observability::MetricInterface> gpu_utilization_percent_;
+  const std::unique_ptr<observability::MetricInterface> peak_gpu_memory_bytes_;
 
   absl::Mutex mutex_;
   absl::flat_hash_set<std::string> names_ ABSL_GUARDED_BY(mutex_);

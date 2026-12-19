@@ -1,5 +1,7 @@
 # ruff: noqa: E501
 
+from typing import Optional
+
 from ray.dashboard.modules.metrics.dashboards.common import (
     K8S_DISK_USAGE_NOTE,
     DashboardConfig,
@@ -878,21 +880,28 @@ def _task_usage_mean(metric: str) -> str:
     )
 
 
-def _task_usage_p95(metric: str, highest_bound: float) -> str:
+def _task_usage_p95(metric: str, highest_bound: Optional[float]) -> str:
     # The buckets aren't wrapped in rate() because that would miss tasks that finished
     # before the first scrape, which can be all the tasks of a short job. A percentile
     # in the bucket above the highest bound comes out as that bound, which would
-    # understate it, so those are left out.
-    return (
+    # understate it, so those are left out. A metric with no values above its highest
+    # bound has no such bucket.
+    quantile = (
         "histogram_quantile(0.95, "
-        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le)) "
-        f"< {highest_bound:.0f}"
+        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le))"
     )
+    return quantile if highest_bound is None else f"{quantile} < {highest_bound:.0f}"
 
 
 # The highest bucket bounds, see src/ray/core_worker/metrics.h.
 _HIGHEST_CPU_BOUND = 70
 _HIGHEST_MEMORY_BOUND = 512 * 1024**3
+
+_TASK_GPU_NOTE = (
+    "Only for tasks that requested whole NVIDIA GPUs and ran for at least a second. The "
+    "values are for the whole GPUs, read about once a second, so they include any other "
+    "process on them. "
+)
 
 
 TASK_RESOURCE_USAGE_PANELS = [
@@ -943,6 +952,48 @@ TASK_RESOURCE_USAGE_PANELS = [
         stack=False,
     ),
     Panel(
+        id=77,
+        title="Task GPU Utilization",
+        description="The average utilization of each task's GPUs while it ran, by task name: the share of time that a kernel ran. A task that keeps its GPU busy only part of the time could share it with others, with num_gpus below 1. Percentiles are estimated from histogram buckets. "
+        + _TASK_GPU_NOTE
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="%",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_gpu_utilization_percent"),
+                legend="Mean: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_gpu_utilization_percent", None),
+                legend="p95 (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=78,
+        title="Task GPU Memory Used",
+        description="The peak GPU memory in use while each task ran, by task name, summed over the task's GPUs. When Ray reuses workers for these tasks, as it does unless num_gpus is set in @ray.remote, it includes memory that earlier tasks in the same worker kept, such as PyTorch's cache. Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
+        + _TASK_GPU_NOTE
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="bytes",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_gpu_memory_peak_bytes"),
+                legend="Mean peak: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95(
+                    "task_gpu_memory_peak_bytes", _HIGHEST_MEMORY_BOUND
+                ),
+                legend="p95 peak (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
         id=75,
         title="Ray OOM Kills (Tasks)",
         description="The number of tasks that the Ray Out of Memory killer killed, by the task name that the worker was started for. Their memory isn't part of Task Memory Used. When Ray reuses a worker for tasks with other names, a kill can show up under one of those, so treat this as a hint.",
@@ -974,6 +1025,10 @@ TASK_RESOURCE_USAGE_PANELS = [
             Target(
                 expr="sum(ray_task_memory_peak_bytes_count{{{global_filters}}}) by (Name)",
                 legend="With memory: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_gpu_utilization_percent_count{{{global_filters}}}) by (Name)",
+                legend="With GPUs: {{Name}}",
             ),
         ],
         fill=0,

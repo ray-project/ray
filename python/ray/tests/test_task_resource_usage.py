@@ -21,9 +21,13 @@ from ray._private.telemetry.metric_cardinality import (
     TASK_RESOURCE_USAGE_METRICS,
     MetricCardinality,
 )
+from ray.util.placement_group import placement_group
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from ray.util.state import list_tasks
 
 MB = 1024 * 1024
+# The metrics that every measured task has, unlike the GPU ones.
+CPU_AND_MEMORY_METRICS = [m for m in TASK_RESOURCE_USAGE_METRICS if "_gpu_" not in m]
 
 # Workers can't import this module, so send them the functions that tasks call.
 ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -330,7 +334,8 @@ def test_generator_and_single_use_worker(ray_with_usage):
     assert [ray.get(ref) for ref in generator.remote()] == [0, 1, 2]
     ray.get([single_use.remote() for _ in range(3)])
     ray.get([without_events.remote() for _ in range(2)])
-    assert None not in _usage("generator").values()
+    usage = _usage("generator")
+    assert None not in [usage[metric] for metric in CPU_AND_MEMORY_METRICS]
     counts = _samples("count")["count"]["task_cpu_cores_avg"]
     assert counts["single_use"] == 3
     assert counts["without_events"] == 2
@@ -505,8 +510,54 @@ def test_off_by_default():
         ray.get(task.remote())
         wait_for_condition(tasks_finished, timeout=30)
         names = fetch_prometheus_metrics([address])
-        assert not [name for name in names if "task_cpu" in name or "task_mem" in name]
+        assert not [
+            name
+            for name in names
+            if any(name.startswith(f"ray_{m}") for m in TASK_RESOURCE_USAGE_METRICS)
+        ]
         assert _task_usage("task") == [None]
+    finally:
+        ray.shutdown()
+
+
+def _nvml_available() -> bool:
+    try:
+        from ray._private.thirdparty import pynvml
+
+        pynvml.nvmlInit()
+        pynvml.nvmlShutdown()
+        return True
+    except Exception:
+        return False
+
+
+def test_tasks_with_gpus_that_cant_be_read():
+    """Tasks that request whole GPUs run, and report their CPU usage, when Ray can't
+    read the GPUs, both on their own and in a placement group."""
+    ray.shutdown()
+    ray.init(
+        num_cpus=2, num_gpus=1, _system_config={"enable_task_resource_usage": True}
+    )
+    try:
+
+        @ray.remote(num_gpus=1)
+        def uses_gpu():
+            _use_cpu(0.3)
+            return ray.get_runtime_context().get_accelerator_ids()["GPU"]
+
+        assert ray.get(uses_gpu.remote()) == ["0"]
+        pg = placement_group([{"CPU": 1, "GPU": 1}])
+        ray.get(pg.ready())
+        in_group = uses_gpu.options(
+            name="uses_gpu_in_group",
+            scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg),
+        )
+        assert ray.get(in_group.remote()) == ["0"]
+        for name in ("uses_gpu", "uses_gpu_in_group"):
+            (usage,) = _task_usage(name)
+            assert usage["avg_cpu_cores"] > 0.5
+            if not _nvml_available():
+                assert not [key for key in usage if "gpu" in key]
     finally:
         ray.shutdown()
 

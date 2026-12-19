@@ -351,6 +351,8 @@ class TaskManagerTest : public ::testing::Test {
       std::unique_ptr<ray::observability::FakeHistogram>(fake_task_avg_cpu_cores_),
       std::make_unique<ray::observability::FakeHistogram>(),
       std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>(),
       std::make_unique<ray::observability::FakeHistogram>()};
   TaskManager manager_;
   int num_retries_ = 0;

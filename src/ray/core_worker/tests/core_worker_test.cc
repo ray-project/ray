@@ -421,6 +421,8 @@ class CoreWorkerTest : public ::testing::Test {
       std::make_unique<ray::observability::FakeHistogram>(),
       std::make_unique<ray::observability::FakeHistogram>(),
       std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>(),
       std::make_unique<ray::observability::FakeHistogram>()};
   ray::observability::FakeCounter fake_object_recovery_attempts_counter_;
   ray::observability::FakeGauge fake_total_lineage_bytes_gauge_;
