@@ -16,10 +16,17 @@ from ray.rllib.connectors.learner import (
     BatchIndividualItems,
     LearnerConnectorPipeline,
 )
+from ray.rllib.connectors.learner.general_advantage_estimation import (
+    GeneralAdvantageEstimation,
+)
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.core.rl_module.apis.value_function_api import ValueFunctionAPI
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
+from ray.rllib.core.rl_module.multi_rl_module import MultiRLModule
+from ray.rllib.core.rl_module.torch.torch_rl_module import TorchRLModule
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
+from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.postprocessing.value_predictions import compute_value_targets
 from ray.rllib.utils.postprocessing.zero_padding import unpad_data_if_necessary
@@ -116,6 +123,91 @@ def test_no_cross_episode_leak(ep1_term, ep2_term):
         lambda_=1.0,
     )
     np.testing.assert_allclose(pair[:2], solo[:2], atol=1e-4)
+
+
+class _ZeroValueModule(TorchRLModule, ValueFunctionAPI):
+    def compute_values(self, batch, embeddings=None):
+        return torch.zeros_like(batch[Columns.REWARDS])
+
+    def is_stateful(self):
+        return self.model_config.get("max_seq_len") is not None
+
+
+@pytest.mark.parametrize(
+    "mask,rewards,expected",
+    [
+        ([True, True, False], [1.0, 3.0, 0.0], [-1.0, 1.0, 0.0]),
+        ([True, False, False], [1.0, 3.0, 0.0], [0.0, 0.0, 0.0]),
+        ([True, True, False], [2.0, 2.0, 0.0], [0.0, 0.0, 0.0]),
+        ([True, True, False], [2.0, 2.0, 1e35], [0.0, 0.0, 0.0]),
+        ([False, False, False], [1.0, 3.0, 0.0], [0.0, 0.0, 0.0]),
+        (None, [1.0, 3.0, 0.0], [-0.267261, 1.336306, -1.069045]),
+    ],
+)
+def test_gae_standardizes_using_only_loss_timesteps(mask, rewards, expected):
+    episode = SingleAgentEpisode(
+        observations=[0, 0, 0, 0],
+        actions=[0, 0, 0],
+        rewards=rewards,
+        len_lookback_buffer=0,
+    )
+    batch = {
+        Columns.REWARDS: torch.tensor(rewards),
+        Columns.TERMINATEDS: torch.zeros(3, dtype=torch.bool),
+        Columns.TRUNCATEDS: torch.zeros(3, dtype=torch.bool),
+    }
+    if mask is not None:
+        batch[Columns.LOSS_MASK] = torch.tensor(mask)
+
+    modules = MultiRLModule()
+    modules.add_module(DEFAULT_MODULE_ID, _ZeroValueModule(model_config={}))
+    # A large excluded value must not overflow when the valid variance is zero.
+    with np.errstate(over="raise", invalid="raise"):
+        out = GeneralAdvantageEstimation(gamma=0.0, lambda_=0.0)(
+            episodes=[episode], batch={DEFAULT_MODULE_ID: batch}, rl_module=modules
+        )[DEFAULT_MODULE_ID]
+
+    np.testing.assert_allclose(out[Postprocessing.ADVANTAGES], expected, atol=1e-6)
+    np.testing.assert_array_equal(
+        out[Postprocessing.VALUE_TARGETS], batch[Columns.REWARDS]
+    )
+
+
+def test_gae_loss_mask_stays_aligned_across_padded_chunks():
+    # First episode uses two chunks; the second starts on its own row.
+    episodes = [
+        SingleAgentEpisode(
+            observations=[0] * (len(rewards) + 1),
+            actions=[0] * len(rewards),
+            rewards=rewards,
+            len_lookback_buffer=0,
+        )
+        for rewards in ([1.0, 3.0, 0.0], [5.0, 0.0])
+    ]
+    batch = {
+        Columns.REWARDS: torch.tensor([[1.0, 3.0], [0.0, 99.0], [5.0, 0.0]]),
+        Columns.TERMINATEDS: torch.zeros((3, 2), dtype=torch.bool),
+        Columns.TRUNCATEDS: torch.zeros((3, 2), dtype=torch.bool),
+        Columns.LOSS_MASK: torch.tensor([[True, True], [False, False], [True, False]]),
+    }
+
+    modules = MultiRLModule()
+    modules.add_module(
+        DEFAULT_MODULE_ID, _ZeroValueModule(model_config={"max_seq_len": 2})
+    )
+    out = GeneralAdvantageEstimation(gamma=0.0, lambda_=0.0)(
+        episodes=episodes, batch={DEFAULT_MODULE_ID: batch}, rl_module=modules
+    )[DEFAULT_MODULE_ID]
+
+    scale = np.sqrt(1.5)
+    np.testing.assert_allclose(
+        out[Postprocessing.ADVANTAGES],
+        [[-scale, 0.0], [0.0, 0.0], [scale, 0.0]],
+        atol=1e-6,
+    )
+    np.testing.assert_array_equal(
+        out[Postprocessing.VALUE_TARGETS], [[1.0, 3.0], [0.0, 0.0], [5.0, 0.0]]
+    )
 
 
 # 2x2 deterministic FrozenLake used for the end-to-end convergence check below:
