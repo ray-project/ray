@@ -11,8 +11,8 @@ from ray.data.tests.conftest import *  # noqa
 from ray.tests.conftest import *  # noqa
 
 
-@pytest.mark.parametrize("include_paths", ["src", ""])
-def test_read_csv_rejects_string_include_paths(tmp_path, include_paths, datasource_v2):
+@pytest.mark.parametrize("include_paths", ["src", "", 1, [], None])
+def test_read_csv_rejects_non_bool_include_paths(tmp_path, include_paths, datasource_v2):
     # The check runs before a datasource is selected, so the same TypeError is
     # raised on both the V1 and V2 paths.
     path = tmp_path / "data.csv"
