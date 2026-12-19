@@ -47,10 +47,9 @@ class SGLangEngineWrapper:
         # We need to rename the `model` to `model_path` for SGLang.
         kwargs["model_path"] = self.model
 
-        # Set the skip_tokenizer_init to True by default for SGLang engine
-        # because we will not use the tokenizer/detokenizer in SGLang engine
-        # by default.
-        kwargs["skip_tokenizer_init"] = kwargs.pop("skip_tokenizer_init", True)
+        # The processor already resolved these, but the stage can be built
+        # without it.
+        kwargs = task_cls.resolve_engine_kwargs(kwargs)
 
         try:
             import sglang
@@ -100,7 +99,8 @@ class SGLangEngineWrapper:
         async with self.semaphore:
             output = await self.task.run(self.engine, request)
         if self.task.params_column is not None:
-            output["params"] = str(params)
+            # A task can record the params it sent instead.
+            output.setdefault("params", str(params))
         return request_id, idx_in_batch, output, time.perf_counter() - t
 
     def shutdown(self):
