@@ -5,6 +5,7 @@ import logging
 import os
 import socket
 import sys
+import time
 import traceback
 from collections import defaultdict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
@@ -144,6 +145,61 @@ def jsonify_asdict(o) -> str:
 # Metrics the reporter records, keyed by name.
 METRICS = {
     # GPU collection health
+    # GPU activity through GPM (Hopper and newer)
+    "node_gpu_sm_active_percent": Gauge(
+        "node_gpu_sm_active_percent",
+        "Share of the GPU's SMs that had work, averaged over the time since the "
+        "previous poll (0-100). NVML GPM SM_UTIL; Hopper and newer only.",
+        "percentage",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_sm_active_seconds_total": Counter(
+        "node_gpu_sm_active_seconds_total",
+        "Cumulative SM-active seconds of the GPU (SM-active share times time); "
+        "rate() of this is the SM-active share at any scrape interval.",
+        "seconds",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_graphics_engine_active_percent": Gauge(
+        "node_gpu_graphics_engine_active_percent",
+        "Share of time the GPU's graphics/compute engine was active over the time "
+        "since the previous poll (0-100). NVML GPM GRAPHICS_UTIL, the same quantity "
+        "as DCGM_FI_PROF_GR_ENGINE_ACTIVE; Hopper and newer only. Counts engine "
+        "cycles, so it reads high for bursty work on GPUs that gate the engine "
+        "clock while idle.",
+        "percentage",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_sm_occupancy_percent": Gauge(
+        "node_gpu_sm_occupancy_percent",
+        "Resident warps as a share of the maximum the GPU's SMs can hold, averaged "
+        "over the time since the previous poll (0-100). NVML GPM SM_OCCUPANCY, the "
+        "same quantity as DCGM_FI_PROF_SM_OCCUPANCY; Hopper and newer only.",
+        "percentage",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_tensor_active_percent": Gauge(
+        "node_gpu_tensor_active_percent",
+        "Share of time any tensor core pipe was active, averaged over the time "
+        "since the previous poll (0-100). NVML GPM ANY_TENSOR_UTIL, the same "
+        "quantity as DCGM_FI_PROF_PIPE_TENSOR_ACTIVE; Hopper and newer only.",
+        "percentage",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_dram_active_percent": Gauge(
+        "node_gpu_dram_active_percent",
+        "Share of the GPU memory bandwidth in use, averaged over the time since "
+        "the previous poll (0-100). NVML GPM DRAM_BW_UTIL, the same quantity as "
+        "DCGM_FI_PROF_DRAM_ACTIVE; Hopper and newer only.",
+        "percentage",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_poll_duration_seconds": Gauge(
+        "node_gpu_poll_duration_seconds",
+        "Time the dashboard agent spent reading GPU metrics in its last poll",
+        "seconds",
+        NODE_TAG_KEYS,
+    ),
     "node_gpu_collection_errors_total": Counter(
         "node_gpu_collection_errors_total",
         "Number of failed reads of a GPU metric source on a ray node, by the "
@@ -690,7 +746,8 @@ class ReporterAgent(
 
         # Create GPU metric provider instance
         self._gpu_metric_provider = GpuMetricProvider(
-            enable_metric_report=dashboard_agent.enable_gpu_metrics
+            enable_metric_report=dashboard_agent.enable_gpu_metrics,
+            enable_gpm_metrics=dashboard_agent.enable_gpu_gpm_metrics,
         )
         self._npu_metric_provider = NpuMetricProvider()
 
@@ -1401,7 +1458,9 @@ class ReporterAgent(
         self._disk_io_stats_hist.append((now, disk_stats))
         disk_speed_stats = self._compute_speed_from_hist(self._disk_io_stats_hist)
 
+        gpu_poll_start = time.monotonic()
         gpus = self._get_gpu_usage()
+        gpu_poll_duration_s = time.monotonic() - gpu_poll_start
         npus = self._get_npu_usage()
         raylet = self._get_raylet()
         stats = {
@@ -1425,6 +1484,10 @@ class ReporterAgent(
             "disk_io": disk_stats,
             "disk_io_speed": disk_speed_stats,
             "gpus": gpus,
+            # Also reported when every read failed; absent on nodes without GPUs.
+            "gpu_poll_duration_s": gpu_poll_duration_s
+            if self._gpu_metric_provider.get_provider_name() is not None
+            else None,
             "npus": npus,
             "tpus": self._get_tpu_usage(),
             "network": network_stats,
@@ -1993,7 +2056,47 @@ class ReporterAgent(
                                 tags=gpu_tags,
                             )
                         )
+                    # GPM metrics; absent when not measured.
+                    if gpu.get("sm_active_percent") is not None:
+                        gpu_records_to_add.append(
+                            Record(
+                                gauge=METRICS["node_gpu_sm_active_percent"],
+                                value=gpu["sm_active_percent"],
+                                tags=gpu_tags,
+                            )
+                        )
+                    # Gauges read straight from GPM; absent when not measured.
+                    for field in (
+                        "graphics_engine_active_percent",
+                        "sm_occupancy_percent",
+                        "tensor_active_percent",
+                        "dram_active_percent",
+                    ):
+                        if gpu.get(field) is not None:
+                            gpu_records_to_add.append(
+                                Record(
+                                    gauge=METRICS[f"node_gpu_{field}"],
+                                    value=gpu[field],
+                                    tags=gpu_tags,
+                                )
+                            )
+                    if gpu.get("sm_active_seconds") is not None:
+                        gpu_records_to_add.append(
+                            Record(
+                                gauge=METRICS["node_gpu_sm_active_seconds_total"],
+                                value=gpu["sm_active_seconds"],
+                                tags=gpu_tags,
+                            )
+                        )
                     records_reported.extend(gpu_records_to_add)
+        if stats.get("gpu_poll_duration_s") is not None:
+            records_reported.append(
+                Record(
+                    gauge=METRICS["node_gpu_poll_duration_seconds"],
+                    value=stats["gpu_poll_duration_s"],
+                    tags=node_tags,
+                )
+            )
 
         # -- GPU collection health --
         for (
