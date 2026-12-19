@@ -338,8 +338,9 @@ class KVTokenTracker:
             try:
                 # The selection service reads its router config from the
                 # environment once, at construction.
-                # TODO(jeffreywang): Pass the router config to SelectionService's
-                # constructor once it takes one, and remove _override_env.
+                # TODO(https://github.com/ai-dynamo/dynamo/issues/21232): Pass the
+                # router config to SelectionService's constructor and remove
+                # _override_env.
                 with _override_env(self._selection_svc_env):
                     self._svc = SelectionService(
                         indexer_threads=self._indexer_threads,
