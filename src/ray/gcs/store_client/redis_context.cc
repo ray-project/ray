@@ -624,6 +624,37 @@ bool IsIpAddress(const std::string &host) {
   return !ec;
 }
 
+void FreeTlsServerName(void * /*parent*/,
+                       void *name,
+                       CRYPTO_EX_DATA * /*ad*/,
+                       int /*index*/,
+                       long /*argl*/,
+                       void * /*argp*/) {
+  delete static_cast<std::string *>(name);
+}
+
+// The SSL ex_data slot holding the name LogFailedTlsCheck reports.
+int TlsServerNameIndex() {
+  static const int index =
+      SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, FreeTlsServerName);
+  return index;
+}
+
+// On a non-blocking connection the handshake ends after InitiateTls returns,
+// and hiredis reports a failed check only as an I/O error.
+int LogFailedTlsCheck(int ok, X509_STORE_CTX *store) {
+  if (!ok) {
+    const SSL *ssl = static_cast<const SSL *>(
+        X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+    const std::string *name =
+        static_cast<const std::string *>(SSL_get_ex_data(ssl, TlsServerNameIndex()));
+    RAY_LOG(WARNING) << "Redis server's TLS certificate failed the check"
+                     << (name != nullptr ? " for " + *name : "") << ": "
+                     << X509_verify_cert_error_string(X509_STORE_CTX_get_error(store));
+  }
+  return ok;
+}
+
 }  // namespace
 
 RedisContext::RedisContext(instrumented_io_context &io_service,
@@ -711,6 +742,15 @@ Status RedisContext::InitiateTls(redisContext *context, const std::string &host)
   }
   if (!name_set) {
     return Status::RedisError(absl::StrCat("Invalid Redis TLS server name: ", name));
+  }
+  if (!(context->flags & REDIS_BLOCK)) {
+    if (check_name) {
+      std::unique_ptr<std::string> logged_name = std::make_unique<std::string>(name);
+      if (SSL_set_ex_data(ssl.get(), TlsServerNameIndex(), logged_name.get())) {
+        logged_name.release();
+      }
+    }
+    SSL_set_verify(ssl.get(), SSL_VERIFY_PEER, LogFailedTlsCheck);
   }
   if (redisInitiateSSL(context, ssl.get()) != REDIS_OK) {
     std::string error = context->errstr;

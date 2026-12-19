@@ -15,14 +15,21 @@
 #include <array>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/ray_config.h"
@@ -37,13 +44,13 @@ namespace {
 using boost::asio::ip::tcp;
 
 // Test certificates, valid until 2126. Generated with:
-//   openssl req -x509 -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
-//     -keyout ca.key -out ca.crt -days 36500 -subj '/CN=Test Redis CA' \
+//   openssl req -x509 -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256
+//     -keyout ca.key -out ca.crt -days 36500 -subj '/CN=Test Redis CA'
 //     -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign'
-//   openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+//   openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256
 //     -keyout localhost.key -out localhost.csr -subj '/CN=localhost'
-//   openssl x509 -req -in localhost.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
-//     -days 36500 -sha256 -out localhost.crt \
+//   openssl x509 -req -in localhost.csr -CA ca.crt -CAkey ca.key -CAcreateserial
+//     -days 36500 -sha256 -out localhost.crt
 //     -extfile <(echo 'subjectAltName=DNS:localhost')
 // and the same for the other two with CN=ip, IP:127.0.0.1 and CN=other,
 // DNS:other.example.
@@ -159,22 +166,38 @@ bool PopCommand(std::string *buffer, std::vector<std::string> *command) {
   return true;
 }
 
+// Replies by command name. Commands not listed get +OK.
+using Replies = std::map<std::string, std::string>;
+
 // One TLS connection to FakeTlsRedis.
 class FakeTlsRedisSession : public std::enable_shared_from_this<FakeTlsRedisSession> {
  public:
   FakeTlsRedisSession(tcp::socket socket,
                       boost::asio::ssl::context &ssl_context,
-                      std::string del_reply)
-      : stream_(std::move(socket), ssl_context), del_reply_(std::move(del_reply)) {}
+                      const Replies &replies,
+                      std::function<void()> on_failed_handshake)
+      : stream_(std::move(socket), ssl_context),
+        replies_(replies),
+        on_failed_handshake_(std::move(on_failed_handshake)) {}
 
   void Start() {
     stream_.async_handshake(
         boost::asio::ssl::stream_base::server,
         [self = shared_from_this()](const boost::system::error_code &ec) {
-          if (!ec) {
-            self->Read();
+          if (ec) {
+            // Not when Close() cut it short.
+            if (ec != boost::asio::error::operation_aborted) {
+              self->on_failed_handshake_();
+            }
+            return;
           }
+          self->Read();
         });
+  }
+
+  void Close() {
+    boost::system::error_code ec;
+    stream_.lowest_layer().close(ec);
   }
 
  private:
@@ -194,14 +217,8 @@ class FakeTlsRedisSession : public std::enable_shared_from_this<FakeTlsRedisSess
     output_.clear();
     std::vector<std::string> command;
     while (PopCommand(&input_, &command)) {
-      if (command[0] == "INFO") {
-        // Neither a Sentinel nor a cluster.
-        output_ += "$0\r\n\r\n";
-      } else if (command[0] == "DEL") {
-        output_ += del_reply_;
-      } else {
-        output_ += "+OK\r\n";
-      }
+      const Replies::const_iterator reply = replies_.find(command[0]);
+      output_ += reply != replies_.end() ? reply->second : "+OK\r\n";
     }
     if (output_.empty()) {
       Read();
@@ -218,28 +235,29 @@ class FakeTlsRedisSession : public std::enable_shared_from_this<FakeTlsRedisSess
   }
 
   boost::asio::ssl::stream<tcp::socket> stream_;
-  const std::string del_reply_;
+  const Replies &replies_;
+  const std::function<void()> on_failed_handshake_;
   std::array<char, 4096> chunk_;
   std::string input_;
   std::string output_;
 };
 
 // A TLS server that presents the given certificate and answers the commands
-// RedisContext::Connect() sends.
+// RedisContext sends.
 class FakeTlsRedis {
  public:
-  /// \param del_reply The reply to DEL, which Connect() sends to find the
-  /// cluster leader.
+  /// \param replies Replaces the defaults below: INFO says this is neither a
+  /// Sentinel nor a cluster, and DEL, which Connect() sends to find the cluster
+  /// leader, finds no key.
   FakeTlsRedis(const tcp::endpoint &endpoint,
                const char *cert,
                const char *key,
-               std::string del_reply = ":0\r\n")
+               Replies replies = {})
       : ssl_context_(boost::asio::ssl::context::tls_server),
-        acceptor_(io_context_, endpoint),
-        del_reply_(std::move(del_reply)) {
-    ssl_context_.use_certificate_chain(boost::asio::buffer(cert, std::strlen(cert)));
-    ssl_context_.use_private_key(boost::asio::buffer(key, std::strlen(key)),
-                                 boost::asio::ssl::context::pem);
+        replies_(std::move(replies)),
+        acceptor_(io_context_, endpoint) {
+    replies_.insert({{"INFO", "$0\r\n\r\n"}, {"DEL", ":0\r\n"}});
+    UseCertificate(cert, key);
     port_ = acceptor_.local_endpoint().port();
     Accept();
     thread_ = std::thread([this] { io_context_.run(); });
@@ -252,27 +270,85 @@ class FakeTlsRedis {
 
   int port() const { return port_; }
 
- private:
-  void Accept() {
-    acceptor_.async_accept([this](const boost::system::error_code &ec,
-                                  tcp::socket socket) {
-      if (ec) {
-        return;
+  /// Waits for a handshake to fail after the last Restart(), as when a client
+  /// rejects the certificate.
+  bool WaitForFailedHandshake() {
+    std::unique_lock<std::mutex> lock(mu_);
+    return failed_handshake_cv_.wait_for(
+        lock, std::chrono::seconds(10), [this] { return failed_handshakes_ > 0; });
+  }
+
+  /// Presents `cert` from now on, and closes every open connection.
+  void Restart(const char *cert, const char *key) {
+    std::promise<void> done;
+    boost::asio::post(io_context_, [&] {
+      UseCertificate(cert, key);
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        failed_handshakes_ = 0;
       }
-      std::make_shared<FakeTlsRedisSession>(std::move(socket), ssl_context_, del_reply_)
-          ->Start();
-      Accept();
+      for (const std::weak_ptr<FakeTlsRedisSession> &session : sessions_) {
+        if (std::shared_ptr<FakeTlsRedisSession> open = session.lock()) {
+          open->Close();
+        }
+      }
+      sessions_.clear();
+      done.set_value();
     });
+    done.get_future().wait();
+  }
+
+ private:
+  void UseCertificate(const char *cert, const char *key) {
+    ssl_context_.use_certificate_chain(boost::asio::buffer(cert, std::strlen(cert)));
+    ssl_context_.use_private_key(boost::asio::buffer(key, std::strlen(key)),
+                                 boost::asio::ssl::context::pem);
+  }
+
+  void Accept() {
+    acceptor_.async_accept(
+        [this](const boost::system::error_code &ec, tcp::socket socket) {
+          if (ec) {
+            return;
+          }
+          std::shared_ptr<FakeTlsRedisSession> session =
+              std::make_shared<FakeTlsRedisSession>(
+                  std::move(socket), ssl_context_, replies_, [this] {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    ++failed_handshakes_;
+                    failed_handshake_cv_.notify_all();
+                  });
+          sessions_.push_back(session);
+          session->Start();
+          Accept();
+        });
   }
 
   // Before io_context_, so sessions that pending handlers hold go first.
   boost::asio::ssl::context ssl_context_;
+  Replies replies_;
+  std::mutex mu_;
+  std::condition_variable failed_handshake_cv_;
+  int failed_handshakes_ = 0;
   boost::asio::io_context io_context_;
   tcp::acceptor acceptor_;
-  const std::string del_reply_;
+  std::vector<std::weak_ptr<FakeTlsRedisSession>> sessions_;
   int port_ = 0;
   std::thread thread_;
 };
+
+// A RESP bulk string.
+std::string Bulk(const std::string &value) {
+  return "$" + std::to_string(value.size()) + "\r\n" + value + "\r\n";
+}
+
+// What a Sentinel answers when its one primary is at `host`:`port`.
+Replies SentinelReplies(const std::string &host, int port) {
+  return {{"INFO", Bulk("# Sentinel")},
+          {"SENTINEL",
+           "*1\r\n*4\r\n" + Bulk("ip") + Bulk(host) + Bulk("port") +
+               Bulk(std::to_string(port))}};
+}
 
 // Where Connect("localhost") dials: the first address the name resolves to.
 tcp::endpoint LocalhostEndpoint() {
@@ -302,7 +378,7 @@ class RedisContextTlsTest : public ::testing::Test {
   }
 
   Status Connect(const std::string &host, int port) {
-    instrumented_io_context io_service{/*enable_lag_probe=*/false,
+    instrumented_io_context io_service{/*emit_metrics=*/false,
                                        /*running_on_single_thread=*/true};
     FakeClock clock;
     RedisContext context(io_service, clock);
@@ -382,10 +458,11 @@ TEST_F(RedisContextTlsTest, ChecksAMovedIpAgainstTheConfiguredHost) {
     FakeTlsRedis leader(Ipv4LoopbackEndpoint(),
                         right_cert ? kLocalhostCert : kOtherCert,
                         right_cert ? kLocalhostKey : kOtherKey);
-    FakeTlsRedis follower(LocalhostEndpoint(),
-                          kLocalhostCert,
-                          kLocalhostKey,
-                          "-MOVED 0 127.0.0.1:" + std::to_string(leader.port()) + "\r\n");
+    FakeTlsRedis follower(
+        LocalhostEndpoint(),
+        kLocalhostCert,
+        kLocalhostKey,
+        {{"DEL", "-MOVED 0 127.0.0.1:" + std::to_string(leader.port()) + "\r\n"}});
     Status status = Connect("localhost", follower.port());
     if (right_cert) {
       EXPECT_TRUE(status.ok()) << status.ToString();
@@ -395,6 +472,68 @@ TEST_F(RedisContextTlsTest, ChecksAMovedIpAgainstTheConfiguredHost) {
                 std::string::npos)
           << status.ToString();
     }
+  }
+}
+
+// A reconnect asks the Sentinel, dialed at the IP its name resolved to, for the
+// primary, which it names by IP. Both handshakes check the configured name.
+TEST_F(RedisContextTlsTest, ReconnectThroughSentinelChecksTheConfiguredHost) {
+  // Have no IP SAN, so only the configured name can match them.
+  FakeTlsRedis primary(Ipv4LoopbackEndpoint(), kLocalhostCert, kLocalhostKey);
+  FakeTlsRedis sentinel(LocalhostEndpoint(),
+                        kLocalhostCert,
+                        kLocalhostKey,
+                        SentinelReplies("127.0.0.1", primary.port()));
+  instrumented_io_context io_service;
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work =
+      boost::asio::make_work_guard(io_service.get_executor());
+  std::thread io_thread([&io_service] { io_service.run(); });
+  FakeClock clock;
+  std::unique_ptr<RedisContext> context =
+      std::make_unique<RedisContext>(io_service, clock);
+  // Destroy the context only once its io_context has stopped.
+  absl::Cleanup stop = [&] {
+    work.reset();
+    io_service.stop();
+    io_thread.join();
+    context.reset();
+  };
+  ASSERT_TRUE(context
+                  ->Connect("localhost",
+                            sentinel.port(),
+                            /*username=*/"",
+                            /*password=*/"",
+                            /*enable_ssl=*/true)
+                  .ok());
+  std::function<std::future<Status>()> set = [&context] {
+    std::shared_ptr<std::promise<Status>> done = std::make_shared<std::promise<Status>>();
+    context->RunArgvAsync(
+        {"SET", "key", "value"},
+        [done](const std::shared_ptr<CallbackReply> &reply) {
+          done->set_value(reply->ReadAsStatus());
+        },
+        kNoTable);
+    return done->get_future();
+  };
+  // Lets the async connection finish its handshake before the restarts.
+  std::future<Status> result = set();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+  ASSERT_TRUE(result.get().ok());
+
+  for (FakeTlsRedis *server : {&sentinel, &primary}) {
+    SCOPED_TRACE(server == &sentinel ? "sentinel" : "primary");
+    server->Restart(kOtherCert, kOtherKey);
+    if (server != &primary) {
+      // Drops the connection.
+      primary.Restart(kLocalhostCert, kLocalhostKey);
+    }
+    result = set();
+    ASSERT_TRUE(server->WaitForFailedHandshake());
+    EXPECT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+
+    server->Restart(kLocalhostCert, kLocalhostKey);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+    EXPECT_TRUE(result.get().ok());
   }
 }
 

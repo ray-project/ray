@@ -244,6 +244,7 @@ ray_cc_test(
         "//src/ray/util:clock",
         "@boost//:asio",
         "@boost//:asio_ssl",
+        "@com_google_absl//absl/cleanup",
     ],
 )
 
