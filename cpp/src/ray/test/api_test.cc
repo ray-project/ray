@@ -86,6 +86,15 @@ class Counter {
     return count;
   }
 
+  std::vector<std::string> GetRuntimeContextInActor() {
+    return {ray::GetJobId(),
+            ray::GetNodeId(),
+            ray::GetWorkerId(),
+            ray::GetTaskId(),
+            ray::GetActorId(),
+            ray::GetPlacementGroupId()};
+  }
+
   std::string GetVal(ray::ObjectRef<std::string> obj) { return *obj.Get(); }
 
   int GetIntVal(ray::ObjectRef<ray::ObjectRef<int>> obj) {
@@ -108,7 +117,20 @@ RAY_REMOTE(Counter::FactoryCreate,
            &Counter::Add,
            &Counter::GetVal,
            &Counter::GetIntVal,
-           &Counter::GetList);
+           &Counter::GetList,
+           &Counter::GetRuntimeContextInActor);
+
+/// Returns the job, node, worker, task, actor and placement group IDs, in that order.
+std::vector<std::string> GetRuntimeContextInTask() {
+  return {ray::GetJobId(),
+          ray::GetNodeId(),
+          ray::GetWorkerId(),
+          ray::GetTaskId(),
+          ray::GetActorId(),
+          ray::GetPlacementGroupId()};
+}
+
+RAY_REMOTE(GetRuntimeContextInTask);
 
 TEST(RayApiTest, LogTest) {
   const std::string app_name = "cpp_worker";
@@ -295,6 +317,24 @@ TEST(RayApiTest, ActorTest) {
   EXPECT_EQ(return3, 6);
   EXPECT_EQ(return4, 12);
   EXPECT_EQ(return5, 6);
+}
+
+TEST(RayApiTest, RuntimeContextTest) {
+  ray::RayConfig config;
+  config.local_mode = true;
+  ray::Init(config);
+  // Local mode has a job and a worker ID, but no node, task, actor or placement group.
+  auto driver_ids = GetRuntimeContextInTask();
+  EXPECT_EQ(ray::JobID::FromHex(driver_ids[0]).Hex(), driver_ids[0]);
+  EXPECT_EQ(ray::WorkerID::FromHex(driver_ids[2]).Hex(), driver_ids[2]);
+  std::vector<std::string> expected{driver_ids[0], "", driver_ids[2], "", "", ""};
+  EXPECT_EQ(driver_ids, expected);
+
+  // Local mode runs every task in the driver process, so tasks and actors see the same
+  // IDs.
+  EXPECT_EQ(*ray::Task(GetRuntimeContextInTask).Remote().Get(), expected);
+  auto actor = ray::Actor(Counter::FactoryCreate).Remote();
+  EXPECT_EQ(*actor.Task(&Counter::GetRuntimeContextInActor).Remote().Get(), expected);
 }
 
 TEST(RayApiTest, GetActorTest) {

@@ -92,6 +92,15 @@ ray::ActorHandle<Counter> Counter::CreateChildActor(std::string actor_name) {
 
 std::string Counter::GetNamespaceInActor() { return ray::GetNamespace(); }
 
+std::vector<std::string> Counter::GetRuntimeContextInActor() {
+  return {ray::GetJobId(),
+          ray::GetNodeId(),
+          ray::GetWorkerId(),
+          ray::GetTaskId(),
+          ray::GetActorId(),
+          ray::GetPlacementGroupId()};
+}
+
 std::string Counter::CreateNestedChildActor(std::string actor_name) {
   child_actor = ray::Actor(RAY_FUNC(Counter::FactoryCreate)).SetName(actor_name).Remote();
   child_actor.Task(&Counter::GetCount).Remote().Get();
@@ -118,6 +127,7 @@ RAY_REMOTE(RAY_FUNC(Counter::FactoryCreate),
            &Counter::CheckRestartInActorCreationTask,
            &Counter::CheckRestartInActorTask,
            &Counter::GetNamespaceInActor,
+           &Counter::GetRuntimeContextInActor,
            &Counter::GetVal,
            &Counter::GetIntVal,
            &Counter::Initialized,

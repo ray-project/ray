@@ -31,6 +31,9 @@ std::tuple<int, std::string> GetTuple(std::tuple<int, std::string> tp);
 
 std::string GetNamespaceInTask();
 
+/// Returns the job, node, worker, task, actor and placement group IDs, in that order.
+std::vector<std::string> GetRuntimeContextInTask();
+
 struct Student {
   std::string name;
   int age;
