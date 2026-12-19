@@ -278,9 +278,14 @@ def _format_router_application_pools_lua(
 
         local_pool_lua = format_pool(colocated)
         remote_pool_lua = format_pool(remote)
+        timeout_lua = (
+            f"t = {float(backend.router_route_timeout_s)}, "
+            if backend.router_route_timeout_s is not None
+            else ""
+        )
         entries.append(
             f"    [{_lua_str(backend.name)}] = {{ app = {_lua_str(backend.app_name)}, "
-            f"p = {_lua_str(backend.path_prefix or '/')}, "
+            f"p = {_lua_str(backend.path_prefix or '/')}, {timeout_lua}"
             f"local_pool = {{ {local_pool_lua} }}, "
             f"remote_pool = {{ {remote_pool_lua} }} }}"
         )
@@ -644,6 +649,10 @@ class BackendConfig:
     # When set, only router applications route to this application, so it
     # gets no public route.
     is_router_application_target: bool = False
+
+    # How long to wait for a router application's decision. None uses
+    # RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+    router_route_timeout_s: Optional[float] = None
 
     # The app name for this backend.
     app_name: str = field(default_factory=str)
@@ -2386,6 +2395,7 @@ class HAProxyManager(ProxyActorInterface):
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
             is_router_application_target=target_group.is_router_application_target,
+            router_route_timeout_s=target_group.router_route_timeout_s,
         )
 
     async def _reload_haproxy(self) -> None:

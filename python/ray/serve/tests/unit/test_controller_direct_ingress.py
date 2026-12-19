@@ -61,6 +61,7 @@ class FakeApplicationStateManager:
         ingress_request_router_deployments=None,
         router_applications=None,
         router_application_targets=None,
+        router_route_timeouts=None,
     ):
         self.app_statuses = app_statuses
         self.route_prefixes = route_prefixes
@@ -70,6 +71,7 @@ class FakeApplicationStateManager:
         )
         self.router_applications = set(router_applications or [])
         self.router_application_targets = set(router_application_targets or [])
+        self.router_route_timeouts = router_route_timeouts or {}
 
     def list_app_statuses(self):
         return self.app_statuses
@@ -88,6 +90,9 @@ class FakeApplicationStateManager:
 
     def is_router_application_target(self, app_name):
         return app_name in self.router_application_targets
+
+    def get_router_route_timeout_s(self, app_name):
+        return self.router_route_timeouts.get(app_name)
 
 
 class FakeProxyState:
@@ -892,7 +897,8 @@ def test_get_target_groups_marks_router_application_on_http_only(
     marked_apps_kwarg: str,
     marker: str,
 ):
-    """Only the HTTP target group carries the router or router target marker."""
+    """Only the HTTP target group carries the router or router target marker,
+    and the router route timeout."""
     app_name = "router"
     ingress_deployment_id = DeploymentID(name="Router", app_name=app_name)
     replica_id = ReplicaID(unique_id="r1", deployment_id=ingress_deployment_id)
@@ -901,6 +907,7 @@ def test_get_target_groups_marks_router_application_on_http_only(
         app_statuses={app_name: {}, "model": {}},
         route_prefixes={app_name: "/", "model": "/v1/model"},
         ingress_deployments={app_name: ingress_deployment_id.name},
+        router_route_timeouts={app_name: 120.0},
         **{marked_apps_kwarg: [app_name]},
     )
     direct_ingress_controller.deployment_state_manager = FakeDeploymentStateManager(
@@ -926,9 +933,12 @@ def test_get_target_groups_marks_router_application_on_http_only(
 
     target_groups = direct_ingress_controller.get_target_groups(app_name=app_name)
 
-    assert [(tg.protocol, getattr(tg, marker)) for tg in target_groups] == [
-        (RequestProtocol.HTTP, True),
-        (RequestProtocol.GRPC, False),
+    assert [
+        (tg.protocol, getattr(tg, marker), tg.router_route_timeout_s)
+        for tg in target_groups
+    ] == [
+        (RequestProtocol.HTTP, True, 120.0),
+        (RequestProtocol.GRPC, False, None),
     ]
     assert target_groups[0].targets == [
         Target(ip="10.0.0.1", port=http_port, instance_id="", name="r1")
@@ -944,13 +954,15 @@ def test_get_target_groups_keeps_router_marker_with_no_running_replicas(
     marked_apps_kwarg: str,
     marker: str,
 ):
-    """A scaled-to-zero router application or router target keeps its marker."""
+    """A scaled-to-zero router application or router target keeps its marker,
+    and the router route timeout."""
     direct_ingress_controller._ha_proxy_enabled = ha_proxy_enabled
     app_name = "router"
     direct_ingress_controller.application_state_manager = FakeApplicationStateManager(
         app_statuses={app_name: {}},
         route_prefixes={app_name: "/"},
         ingress_deployments={app_name: "Router"},
+        router_route_timeouts={app_name: 120.0},
         **{marked_apps_kwarg: [app_name]},
     )
     direct_ingress_controller.deployment_state_manager = FakeDeploymentStateManager(
@@ -964,9 +976,12 @@ def test_get_target_groups_keeps_router_marker_with_no_running_replicas(
         app_name=app_name, from_proxy_manager=True
     )
 
-    assert [(tg.protocol, getattr(tg, marker)) for tg in target_groups] == [
-        (RequestProtocol.HTTP, True),
-        (RequestProtocol.GRPC, False),
+    assert [
+        (tg.protocol, getattr(tg, marker), tg.router_route_timeout_s)
+        for tg in target_groups
+    ] == [
+        (RequestProtocol.HTTP, True, 120.0),
+        (RequestProtocol.GRPC, False, None),
     ]
 
 

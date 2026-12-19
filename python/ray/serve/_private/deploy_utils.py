@@ -35,6 +35,7 @@ def get_deploy_args(
     uses_multiplexing: bool = False,
     router_application: bool = False,
     router_application_target: bool = False,
+    router_route_timeout_s: Optional[float] = None,
 ) -> Dict:
     """Takes a deployment's configuration, and returns the arguments needed
     for the controller to deploy it.
@@ -63,6 +64,7 @@ def get_deploy_args(
         "uses_multiplexing": uses_multiplexing,
         "router_application": router_application,
         "router_application_target": router_application_target,
+        "router_route_timeout_s": router_route_timeout_s,
     }
 
     return controller_deploy_args
@@ -80,6 +82,7 @@ def deploy_args_to_deployment_info(
     uses_multiplexing: bool = False,
     router_application: bool = False,
     router_application_target: bool = False,
+    router_route_timeout_s: Optional[float] = None,
     **kwargs,
 ) -> DeploymentInfo:
     """Takes deployment args passed to the controller after building an application and
@@ -159,6 +162,7 @@ def deploy_args_to_deployment_info(
         ingress_request_router=ingress_request_router,
         router_application=router_application,
         router_application_target=router_application_target,
+        router_route_timeout_s=router_route_timeout_s,
     )
 
 

@@ -291,6 +291,7 @@ class ApplicationState:
         self._ingress_request_router_deployment_name: Optional[str] = None
         self._is_router_application = False
         self._is_router_application_target = False
+        self._router_route_timeout_s: Optional[float] = None
 
         self._status: ApplicationStatus = ApplicationStatus.DEPLOYING
         self._deployment_timestamp = time.time()
@@ -376,6 +377,10 @@ class ApplicationState:
         return self._is_router_application_target
 
     @property
+    def router_route_timeout_s(self) -> Optional[float]:
+        return self._router_route_timeout_s
+
+    @property
     def api_type(self) -> APIType:
         return self._target_state.api_type
 
@@ -448,6 +453,7 @@ class ApplicationState:
         ingress_request_router_deployment_name = None
         is_router_application = False
         is_router_application_target = False
+        router_route_timeout_s = None
 
         if deployment_infos is not None:
             for name, info in deployment_infos.items():
@@ -455,6 +461,7 @@ class ApplicationState:
                     ingress_deployment_name = name
                     is_router_application = info.router_application
                     is_router_application_target = info.router_application_target
+                    router_route_timeout_s = info.router_route_timeout_s
                 if info.ingress_request_router:
                     ingress_request_router_deployment_name = name
 
@@ -492,6 +499,7 @@ class ApplicationState:
             )
             self._is_router_application = is_router_application
             self._is_router_application_target = is_router_application_target
+            self._router_route_timeout_s = router_route_timeout_s
         self._target_state = target_state
 
     def _set_target_state_deleting(self):
@@ -1534,6 +1542,12 @@ class ApplicationStateManager:
 
         return self._application_states[name].is_router_application_target
 
+    def get_router_route_timeout_s(self, name: str) -> Optional[float]:
+        if name not in self._application_states:
+            return None
+
+        return self._application_states[name].router_route_timeout_s
+
     def get_app_source(self, name: str) -> APIType:
         return self._application_states[name].api_type
 
@@ -1853,6 +1867,9 @@ def build_serve_application(
                     router_application=is_ingress and built_app.is_router_application,
                     router_application_target=(
                         is_ingress and built_app.is_router_application_target
+                    ),
+                    router_route_timeout_s=(
+                        built_app.router_route_timeout_s if is_ingress else None
                     ),
                 )
             )

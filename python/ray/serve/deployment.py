@@ -67,6 +67,8 @@ class Application:
         self._ingress_request_router: Optional["Application"] = None
         # Whether a router application picks this application's ingress replicas.
         self._router_application_target = False
+        # How long HAProxy waits for this router application's decision.
+        self._router_route_timeout_s: Optional[float] = None
 
     def _with_ingress_request_router(
         self, ingress_request_router: "Application"
@@ -81,6 +83,15 @@ class Application:
         # A router application picks this ingress's replicas through its custom
         # request router, so the ingress needs no ingress request router.
         self._router_application_target = True
+        return self
+
+    def _with_router_route_timeout(self, timeout_s: float) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # HAProxy waits up to `timeout_s` for this router application's
+        # decision instead of RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+        if timeout_s <= 0:
+            raise ValueError(f"timeout_s must be positive, got {timeout_s}.")
+        self._router_route_timeout_s = timeout_s
         return self
 
 

@@ -3,7 +3,7 @@
 local DIRECT_RESPONSE_HEADER = "${DIRECT_RESPONSE_HEADER}"
 local ORIGINAL_METHOD_HEADER = "${ORIGINAL_METHOD_HEADER}"
 
--- router backend -> { app, p = route prefix, local_pool, remote_pool }
+-- router backend -> { app, p = route prefix, t = timeout or nil, local_pool, remote_pool }
 local ROUTERS = ${ROUTERS}
 
 -- app name -> { b = backend, p = route prefix, d = ingress deployment, r = { replica_id = server } }
@@ -153,6 +153,7 @@ local function route(txn, router)
         headers = headers,
         body = body,
         path = moved_path("/internal/route", "/", router.p),
+        timeout_s = router.t,
     }
 
     local start = _rr_cursor[router.app] or 0

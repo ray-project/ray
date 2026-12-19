@@ -379,6 +379,7 @@ message DeploymentInfo {
   bool ingress_request_router = 10;
   bool router_application = 11;
   bool router_application_target = 12;
+  optional double router_route_timeout_s = 13;
 }
 
 // Wrap DeploymentInfo and route. The "" route value need to be convert to None/null.
@@ -542,6 +543,7 @@ message DeploymentArgs {
   bool uses_multiplexing = 9;
   bool router_application = 10;
   bool router_application_target = 11;
+  optional double router_route_timeout_s = 12;
 }
 
 message ApplicationArgs {

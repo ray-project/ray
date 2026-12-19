@@ -1,5 +1,6 @@
+import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
 
 import pytest
@@ -10,6 +11,7 @@ from ray.serve._private.build_app import (
     CUSTOM_INGRESS_REQUEST_ROUTER_UNSUPPORTED_ERROR,
     REQUIRES_HAPROXY_ERROR,
     ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR,
+    ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR,
     BuiltApplication,
     build_app,
 )
@@ -928,8 +930,10 @@ def _build_router_app(app: Application, route_prefix: Optional[str] = "/"):
 
 def _router_application_deploy_args(
     built_apps: List[BuiltApplication],
-) -> Dict[str, Dict[str, bool]]:
-    """Returns `{app: {deployment: router_application}}` sent to the controller."""
+    field: Callable[[Any], Any] = lambda args: args.router_application,
+) -> Dict[str, Dict[str, Any]]:
+    """Returns `{app: {deployment: field(args)}}` for the deployment args sent to
+    the controller. `field` defaults to the router application marker."""
     from ray.serve.generated.serve_pb2 import DeploymentArgs
 
     client = object.__new__(ServeControllerClient)
@@ -953,7 +957,7 @@ def _router_application_deploy_args(
     ), _ = client._controller.deploy_applications.remote.call_args
     return {
         app_name: {
-            args.deployment_name: args.router_application
+            args.deployment_name: field(args)
             for args in map(DeploymentArgs.FromString, args_list)
         }
         for app_name, args_list in name_to_deployment_args_list.items()
@@ -1082,6 +1086,78 @@ def test_build_app_router_application_marker_only_on_ingress_deploy_args(
         "router": {"Helper": False, "Router": True},
         "model": {"Model": False},
     }
+
+
+def test_build_app_router_route_timeout_only_on_router_ingress_deploy_args(
+    monkeypatch,
+):
+    monkeypatch.setattr("ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", True)
+
+    @serve.deployment
+    class Helper:
+        pass
+
+    @serve.deployment
+    @serve._router_application
+    class Router:
+        def __init__(self, helper):
+            pass
+
+    @serve.deployment
+    class Model:
+        pass
+
+    router = build_app(
+        Router.bind(Helper.bind())._with_router_route_timeout(120),
+        name="router",
+        route_prefix="/",
+        make_deployment_handle=FakeDeploymentHandle.from_deployment,
+    )
+    model = build_app(
+        Model.bind(),
+        name="model",
+        route_prefix="/v1/model",
+        make_deployment_handle=FakeDeploymentHandle.from_deployment,
+    )
+
+    assert router.router_route_timeout_s == 120
+    assert _router_application_deploy_args(
+        [router, model],
+        field=lambda args: (
+            args.router_route_timeout_s
+            if args.HasField("router_route_timeout_s")
+            else None
+        ),
+    ) == {
+        "router": {"Helper": None, "Router": 120},
+        "model": {"Model": None},
+    }
+
+
+def test_build_app_rejects_router_route_timeout_on_non_router_app():
+    @serve.deployment
+    class Model:
+        pass
+
+    with pytest.raises(
+        RayServeException,
+        match=re.escape(
+            ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR.format(
+                name="default"
+            )
+        ),
+    ):
+        _build_router_app(Model.bind()._with_router_route_timeout(60))
+
+
+@pytest.mark.parametrize("timeout_s", [0, -1])
+def test_router_route_timeout_must_be_positive(timeout_s):
+    @serve.deployment
+    class Router:
+        pass
+
+    with pytest.raises(ValueError, match="must be positive"):
+        Router.bind()._with_router_route_timeout(timeout_s)
 
 
 def test_build_app_router_application_requires_route_prefix(monkeypatch):

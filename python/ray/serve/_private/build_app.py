@@ -28,6 +28,11 @@ ROUTER_APPLICATION_REQUIRES_ROUTE_PREFIX_ERROR = (
     "A router application requires a route prefix. Application '{name}' has none."
 )
 
+ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR = (
+    "Only a router application takes a route timeout. Application '{name}' "
+    "isn't one."
+)
+
 ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR = (
     "A router application cannot also have an `ingress_request_router`: both "
     "choose the replica for requests to the application."
@@ -94,6 +99,9 @@ class BuiltApplication:
     # When set, only router applications route to this application. HAProxy
     # gives it no public route.
     is_router_application_target: bool = False
+    # How long HAProxy waits for a router application's decision. None uses
+    # RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+    router_route_timeout_s: Optional[float] = None
 
     def validate_single_fastapi_ingress(self) -> None:
         """Validate that the application has at most one FastAPI ingress."""
@@ -180,6 +188,10 @@ def build_app(
             raise RayServeException(
                 ROUTER_APPLICATION_WITH_INGRESS_REQUEST_ROUTER_ERROR
             )
+    elif app._router_route_timeout_s is not None:
+        raise RayServeException(
+            ROUTER_ROUTE_TIMEOUT_REQUIRES_ROUTER_APPLICATION_ERROR.format(name=name)
+        )
 
     # Under HAProxy, ingress traffic is load-balanced by HAProxy and bypasses
     # the ingress deployment's Serve request router, so a custom router there is
@@ -264,6 +276,7 @@ def build_app(
         ingress_request_router_deployment=ingress_request_router_deployment,
         is_router_application=is_router_application,
         is_router_application_target=app._router_application_target,
+        router_route_timeout_s=app._router_route_timeout_s,
     )
 
 

@@ -187,6 +187,24 @@ def test_manager_carries_router_marker_to_backend_config():
     assert backend.is_router_application_target is True
 
 
+def test_manager_carries_router_route_timeout_to_backend_config():
+    manager_cls = HAProxyManager.__ray_metadata__.modified_class
+    manager = manager_cls.__new__(manager_cls)
+    manager._node_ip_address = "10.0.0.1"
+    target_group = TargetGroup(
+        protocol=RequestProtocol.HTTP,
+        route_prefix="/",
+        app_name="router",
+        targets=[Target(ip="10.0.0.1", port=9000, instance_id="", name="r1")],
+        is_router_application=True,
+        router_route_timeout_s=120.0,
+    )
+
+    backend = manager._create_backend_config(target_group, fallback_target=None)
+
+    assert backend.router_route_timeout_s == 120.0
+
+
 class TestRouterApplicationMaps:
     def test_pool_prefers_colocated_replicas_with_remote_fallbacks(self):
         backend = _backend(
@@ -338,6 +356,7 @@ async def _router_cluster(
     router_fallback: bool = False,
     remote_router: bool = False,
     router_targets: Tuple[str, ...] = (),
+    router_route_timeout_s: Optional[float] = None,
 ):
     """HAProxy with a router at `router_prefix` and model-a, model-b, control.
     The apps in `router_targets` are marked as router application targets."""
@@ -368,6 +387,7 @@ async def _router_cluster(
                 router_prefix,
                 router_servers,
                 is_router_application=True,
+                router_route_timeout_s=router_route_timeout_s,
                 fallback_server=(
                     ServerConfig(name="proxy", host="127.0.0.1", port=ports["r1"])
                     if router_fallback
@@ -853,6 +873,23 @@ async def test_fails_closed_when_router_times_out(monkeypatch):
         assert resp.status_code == 503
         assert resp.headers["x-serve-reason"] == "router_timeout"
         assert time.monotonic() - start < 3
+
+
+@pytest.mark.asyncio
+async def test_router_route_timeout_overrides_default(monkeypatch):
+    """A router application's own route timeout replaces the default one."""
+    monkeypatch.setattr(
+        "ray.serve._private.haproxy.RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S",
+        1,
+    )
+    async with _router_cluster(router_route_timeout_s=10) as (url, router, _):
+        router.decide("model-a", "a1")
+        router.delay_s = 3
+
+        resp = _chat(url, {})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["replica"] == "a1"
 
 
 @pytest.mark.asyncio

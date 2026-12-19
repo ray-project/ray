@@ -1301,6 +1301,11 @@ class ServeController:
                         "uses_multiplexing": args.uses_multiplexing,
                         "router_application": args.router_application,
                         "router_application_target": args.router_application_target,
+                        "router_route_timeout_s": (
+                            args.router_route_timeout_s
+                            if args.HasField("router_route_timeout_s")
+                            else None
+                        ),
                         "route_prefix": (
                             args.route_prefix if args.HasField("route_prefix") else None
                         ),
@@ -1777,6 +1782,9 @@ class ServeController:
         is_router_application_target = (
             self.application_state_manager.is_router_application_target(app_name)
         )
+        router_route_timeout_s = (
+            self.application_state_manager.get_router_route_timeout_s(app_name)
+        )
 
         # Get running replicas for the ingress deployment
         replica_details = self._get_running_replica_details_for_ingress_deployment(
@@ -1816,6 +1824,7 @@ class ServeController:
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
                     is_router_application_target=is_router_application_target,
+                    router_route_timeout_s=router_route_timeout_s,
                 )
             )
 
@@ -1857,6 +1866,9 @@ class ServeController:
         is_router_application_target = (
             self.application_state_manager.is_router_application_target(app_name)
         )
+        router_route_timeout_s = (
+            self.application_state_manager.get_router_route_timeout_s(app_name)
+        )
 
         if self._ha_proxy_enabled:
             http_targets = []
@@ -1881,6 +1893,7 @@ class ServeController:
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
                     is_router_application_target=is_router_application_target,
+                    router_route_timeout_s=router_route_timeout_s,
                 )
             )
         if include_grpc:

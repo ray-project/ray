@@ -310,6 +310,9 @@ class ServeControllerClient:
                     router_application_target=(
                         is_ingress and app.is_router_application_target
                     ),
+                    router_route_timeout_s=(
+                        app.router_route_timeout_s if is_ingress else None
+                    ),
                 )
 
                 deployment_args_proto = DeploymentArgs()
@@ -340,6 +343,10 @@ class ServeControllerClient:
                 deployment_args_proto.router_application_target = deployment_args[
                     "router_application_target"
                 ]
+                if deployment_args["router_route_timeout_s"] is not None:
+                    deployment_args_proto.router_route_timeout_s = deployment_args[
+                        "router_route_timeout_s"
+                    ]
 
                 deployment_args_list.append(deployment_args_proto.SerializeToString())
 

@@ -52,7 +52,7 @@ end
 
 local function call_router(server, request)
     local sock = core.tcp()
-    sock:settimeout(ROUTER_REQUEST_TIMEOUT_S)
+    sock:settimeout(request.timeout_s or ROUTER_REQUEST_TIMEOUT_S)
     local connected
     if server.port then
         connected = sock:connect(server.host, server.port)
