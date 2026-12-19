@@ -429,14 +429,14 @@ def parse_and_validate_env_vars(env_vars: Dict[str, str]) -> Optional[Dict[str, 
             will include the type of the invalid value.
     """
     assert env_vars is not None
-    if len(env_vars) == 0:
-        return None
-
     if not isinstance(env_vars, dict):
         raise TypeError(
             "runtime_env['env_vars'] must be of type "
             f"Dict[str, str], got {type(env_vars)}"
         )
+
+    if len(env_vars) == 0:
+        return None
 
     for key, val in env_vars.items():
         if not isinstance(key, str):
