@@ -258,6 +258,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             op_name=self.name,
             target_max_block_size_override=self.target_max_block_size_override,
             rerun_policy=_task_rerun_policy(dynamic_ray_remote_args),
+            expected_input_block_rows=self._expected_input_block_rows(bundle),
         )
         dynamic_ray_remote_args["name"] = self.name
         logical_usage = ExecutionResources.from_resource_dict(dynamic_ray_remote_args)
