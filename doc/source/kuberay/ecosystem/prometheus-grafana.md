@@ -273,7 +273,7 @@ metadata:
     release: prometheus
 spec:
   groups:
-- #  Rules within a group are run periodically with the same evaluation interval(30s in this example).
+  - #  Rules within a group are run periodically with the same evaluation interval(30s in this example).
     name: ray-cluster-main-staging-gcs.rules
     # How often rules in the group are evaluated.
     interval: 30s
@@ -284,13 +284,13 @@ spec:
       record: ray_gcs_availability_30d
       # PromQL expression.
       expr: |
-      (
-        100 * (
-          sum(rate(ray_gcs_update_resource_usage_time_bucket{container="ray-head", le="20.0"}[30d]))
-          /
-          sum(rate(ray_gcs_update_resource_usage_time_count{container="ray-head"}[30d]))
+        (
+          100 * (
+            sum(rate(ray_gcs_update_resource_usage_time_bucket{container="ray-head", le="20.0"}[30d]))
+            /
+            sum(rate(ray_gcs_update_resource_usage_time_count{container="ray-head"}[30d]))
+          )
         )
-      )
 ```
 
 * The PromQL expression above is:
