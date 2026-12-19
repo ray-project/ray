@@ -301,3 +301,9 @@ def test_join_tables_reused_coalesced_key_declines_filter_pushdown(make_logical_
     assert plan.dag.predicate_expr is not None
     assert plan.dag.predicate_expr.structurally_equals(predicate)
     assert plan.dag.input_dependencies == [join]
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))
