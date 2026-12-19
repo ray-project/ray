@@ -10,7 +10,7 @@ from ray.data._internal.logical.operators import Join, JoinType
 from ray.data._internal.util import MiB, rows_same
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
-from ray.data.expressions import col
+from ray.data.expressions import col, lit
 from ray.exceptions import RayTaskError
 from ray.tests.conftest import *  # noqa
 
@@ -2231,6 +2231,14 @@ def _expected_condition_join(left: Dataset, right: Dataset, how: str):
     return expected.drop(columns=["k2"])
 
 
+def _expected_inner_join_where(left: Dataset, right: Dataset, keep):
+    """The ``k = k2`` matches that satisfy ``keep`` (a predicate over the
+    merged pandas frame), whether the join hashes on a conjunct or evaluates
+    it on each match."""
+    pairs = left.to_pandas().merge(right.to_pandas(), left_on="k", right_on="k2")
+    return pairs[keep(pairs)].drop(columns=["k2"])
+
+
 def _optimized_join(ds: Dataset) -> Join:
     from ray.data._internal.logical.optimizers import LogicalOptimizer
 
@@ -2320,10 +2328,9 @@ def test_join_condition_skips_pairs_already_in_keys(ray_start_regular_shared_2_c
     assert rows_same(joined.to_pandas()[expected.columns], expected)
 
 
-def test_join_condition_residual_is_rejected(ray_start_regular_shared_2_cpus):
+def test_join_condition_residual_filters_key_matches(ray_start_regular_shared_2_cpus):
     """Non-equality conjuncts stay on the operator as the residual condition,
-    which nothing can execute yet, so planning fails instead of silently
-    dropping them."""
+    which the join evaluates on each pair the keys matched."""
     left, right = _join_condition_inputs()
 
     joined = left.join(
@@ -2340,18 +2347,30 @@ def test_join_condition_residual_is_rejected(ray_start_regular_shared_2_cpus):
     assert join_op.right_condition_key_columns == ("b",)
     assert join_op.condition.structurally_equals(col("x") < col("y"))
 
-    with pytest.raises(NotImplementedError, match="Only equalities"):
-        joined.materialize()
+    expected = _expected_inner_join_where(
+        left,
+        right,
+        lambda pairs: (pairs["a"] == pairs["b"]) & (pairs["x"] < pairs["y"]),
+    )
+    actual = joined.to_pandas()
+    assert rows_same(actual[expected.columns], expected)
+    assert joined.schema().names == list(actual.columns)
 
 
 @pytest.mark.parametrize(
-    "condition",
-    [col("a") == col("a"), col("a") == 1, col("x") < col("y")],
+    "condition, keep",
+    [
+        (col("a") == col("a"), lambda pairs: pairs["a"] == pairs["a"]),
+        (col("a") == 1, lambda pairs: pairs["a"] == 1),
+        (col("x") < col("y"), lambda pairs: pairs["x"] < pairs["y"]),
+    ],
     ids=["same_side", "literal", "non_equality"],
 )
-def test_join_condition_without_cross_side_equality_is_rejected(
-    ray_start_regular_shared_2_cpus, condition
+def test_join_condition_without_cross_side_equality_is_residual(
+    ray_start_regular_shared_2_cpus, condition, keep
 ):
+    """A conjunct that isn't a cross-side equality can't become a key, so the
+    whole condition is evaluated on the ``on`` matches."""
     left, right = _join_condition_inputs()
 
     joined = left.join(
@@ -2367,8 +2386,230 @@ def test_join_condition_without_cross_side_equality_is_rejected(
     assert join_op.left_key_columns == ("k",)
     assert join_op.left_condition_key_columns == ()
     assert join_op.condition.structurally_equals(condition)
-    with pytest.raises(NotImplementedError, match="Only equalities"):
-        joined.materialize()
+
+    expected = _expected_inner_join_where(left, right, keep)
+    assert rows_same(joined.to_pandas()[expected.columns], expected)
+
+
+# Key matches under ``v < w``: id 1 has a passing pair ((1, 3)), a failing one
+# ((5, 3)) and a null one; id 2 only failing pairs, once per duplicate left row;
+# id 3 has no right row and id 4 no left row.
+_RESIDUAL_LEFT = [
+    {"id": 1, "v": 1},
+    {"id": 1, "v": 5},
+    {"id": 1, "v": None},
+    {"id": 2, "v": 1},
+    {"id": 2, "v": 1},
+    {"id": 3, "v": 0},
+]
+_RESIDUAL_RIGHT = [{"id": 1, "w": 3}, {"id": 2, "w": 0}, {"id": 4, "w": 9}]
+_RESIDUAL_MATCH = {"id": 1, "v": 1, "w": 3}
+_RESIDUAL_LEFT_ONLY = [
+    {**row, "w": None} for row in _RESIDUAL_LEFT if row != {"id": 1, "v": 1}
+]
+_RESIDUAL_RIGHT_ONLY = [{"id": 2, "v": None, "w": 0}, {"id": 4, "v": None, "w": 9}]
+_RESIDUAL_EXPECTED = {
+    "inner": [_RESIDUAL_MATCH],
+    "left_outer": [_RESIDUAL_MATCH, *_RESIDUAL_LEFT_ONLY],
+    "right_outer": [_RESIDUAL_MATCH, *_RESIDUAL_RIGHT_ONLY],
+    "full_outer": [_RESIDUAL_MATCH, *_RESIDUAL_LEFT_ONLY, *_RESIDUAL_RIGHT_ONLY],
+    "left_semi": [{"id": 1, "v": 1}],
+    "left_anti": [row for row in _RESIDUAL_LEFT if row != {"id": 1, "v": 1}],
+    "right_semi": [{"id": 1, "w": 3}],
+    "right_anti": [{"id": 2, "w": 0}, {"id": 4, "w": 9}],
+}
+
+
+def _sorted_rows(rows):
+    return sorted(rows, key=lambda row: repr(sorted(row.items())))
+
+
+def _block_schemas(ds: Dataset):
+    """The distinct schemas of the dataset's blocks, metadata aside."""
+    from ray.data.block import BlockAccessor
+
+    return {
+        BlockAccessor.for_block(ray.get(ref))
+        .schema()
+        .to_string(show_schema_metadata=False)
+        for bundle in ds.materialize().iter_internal_ref_bundles()
+        for ref in bundle.block_refs
+    }
+
+
+@pytest.mark.parametrize("join_type", list(_RESIDUAL_EXPECTED))
+def test_join_condition_residual_has_on_clause_semantics(
+    ray_start_regular_shared_2_cpus, join_type
+):
+    """A key match that fails the residual is not a match: an outer join
+    emits the row padded with nulls instead of dropping it (``(1, 5)``,
+    ``(1, None)`` and both ``(2, 1)`` rows on the left, ``(2, 0)`` on the right
+    have only failing pairs), semi/anti joins count passing pairs only, and a
+    row with no key match at all (``id`` 3 and 4) is treated as before.
+    ``join().filter()`` can't express this for any join type but inner. The
+    main pass and the null-padded tail must agree on one block schema."""
+    left = ray.data.from_items(_RESIDUAL_LEFT)
+    right = ray.data.from_items(_RESIDUAL_RIGHT)
+
+    joined = left.join(
+        right,
+        join_type,
+        num_partitions=2,
+        on=("id",),
+        condition=col("v") < col("w"),
+    )
+
+    expected = _RESIDUAL_EXPECTED[join_type]
+    assert _sorted_rows(joined.take_all()) == _sorted_rows(expected)
+    assert sorted(joined.schema().names) == sorted(expected[0])
+    assert len(_block_schemas(joined)) == 1
+
+
+@pytest.mark.parametrize(
+    "join_type, residual_reads_list",
+    [
+        ("inner", False),
+        ("full_outer", True),
+        ("left_semi", True),
+        ("right_anti", False),
+    ],
+)
+def test_join_condition_residual_with_unjoinable_columns(
+    ray_start_regular_shared_2_cpus, join_type, residual_reads_list
+):
+    """List columns are re-attached to the matches before the residual runs,
+    so it can read one (``emb``, on the right) even when that side isn't
+    output, as in a left semi join; they come through in the output as usual."""
+    left = ray.data.from_items([{**row, "tags": [row["id"]]} for row in _RESIDUAL_LEFT])
+    right = ray.data.from_items(
+        [{**row, "emb": [float(row["w"])]} for row in _RESIDUAL_RIGHT]
+    )
+    condition = col("v") < col("w")
+    if residual_reads_list:
+        condition = condition & col("emb").is_not_null()
+
+    joined = left.join(
+        right,
+        join_type,
+        num_partitions=2,
+        on=("id",),
+        condition=condition,
+    )
+
+    def _left(row):
+        return {**row, "tags": [row["id"]]}
+
+    def _right(row):
+        return {**row, "emb": [float(row["w"])]}
+
+    match = {**_RESIDUAL_MATCH, "tags": [1], "emb": [3.0]}
+    expected = {
+        "inner": [match],
+        "full_outer": [
+            match,
+            *({**_left(row), "emb": None} for row in _RESIDUAL_LEFT_ONLY),
+            *({**_right(row), "tags": None} for row in _RESIDUAL_RIGHT_ONLY),
+        ],
+        "left_semi": [_left({"id": 1, "v": 1})],
+        "right_anti": [_right(row) for row in _RESIDUAL_EXPECTED["right_anti"]],
+    }[join_type]
+
+    def _plain(row):
+        return {
+            name: list(value)
+            if name in ("tags", "emb") and value is not None
+            else value
+            for name, value in row.items()
+        }
+
+    assert _sorted_rows(_plain(row) for row in joined.take_all()) == _sorted_rows(
+        expected
+    )
+
+
+@pytest.mark.parametrize("join_type", ["left_outer", "left_anti"])
+def test_join_condition_residual_spans_streaming_batches(
+    ray_start_regular_shared_2_cpus, join_type
+):
+    """Each partition holds far more pairs than one streaming batch, so the
+    rows an outer or anti join preserves are recorded across batches."""
+    n = 120_000
+    thresholds = [n // 4, n // 2, 3 * n // 4]
+    left = ray.data.range(n).map_batches(
+        lambda batch: {"k": batch["id"] % 4, "x": batch["id"]}, batch_format="numpy"
+    )
+    right = ray.data.from_items(
+        [{"k2": k, "y": y} for k in range(4) for y in thresholds]
+    )
+
+    joined = left.join(
+        right,
+        join_type,
+        num_partitions=2,
+        on=("k",),
+        right_on=("k2",),
+        condition=col("x") < col("y"),
+    )
+
+    passing_pairs = (np.arange(n)[:, None] < np.array(thresholds)[None, :]).sum(axis=1)
+    unmatched_rows = int((passing_pairs == 0).sum())
+    expected = {
+        "left_outer": int(passing_pairs.sum()) + unmatched_rows,
+        "left_anti": unmatched_rows,
+    }[join_type]
+    assert joined.count() == expected
+    assert len(_block_schemas(joined)) == 1
+
+
+@pytest.mark.parametrize(
+    "join_type", ["left_semi", "left_anti", "right_semi", "right_anti"]
+)
+def test_join_condition_residual_semi_anti_need_no_suffix(
+    ray_start_regular_shared_2_cpus, join_type
+):
+    """Only one side is output, so overlapping names need no suffix even though
+    the residual is evaluated on an inner pass over both sides, and a right
+    column already named like Polars' default suffix doesn't collide."""
+    left = ray.data.from_items(
+        [{"id": 1, "v": 1, "name": "a"}, {"id": 2, "v": 1, "name": "b"}]
+    )
+    right = ray.data.from_items(
+        [
+            {"id": 1, "w": 2, "name": "x", "name_right": "p"},
+            {"id": 2, "w": 0, "name": "y", "name_right": "q"},
+        ]
+    )
+
+    joined = left.join(
+        right,
+        join_type,
+        num_partitions=2,
+        on=("id",),
+        condition=col("v") < col("w"),
+    )
+
+    expected = {
+        "left_semi": [{"id": 1, "v": 1, "name": "a"}],
+        "left_anti": [{"id": 2, "v": 1, "name": "b"}],
+        "right_semi": [{"id": 1, "w": 2, "name": "x", "name_right": "p"}],
+        "right_anti": [{"id": 2, "w": 0, "name": "y", "name_right": "q"}],
+    }[join_type]
+    assert _sorted_rows(joined.take_all()) == _sorted_rows(expected)
+
+
+def test_join_condition_without_columns_is_rejected(ray_start_regular_shared_2_cpus):
+    """A residual that reads no column has no pair to be evaluated on."""
+    left, right = _join_condition_inputs()
+
+    with pytest.raises(ValueError, match="references no column"):
+        left.join(
+            right,
+            "inner",
+            num_partitions=4,
+            on=("k",),
+            right_on=("k2",),
+            condition=(col("a") == col("b")) & lit(True),
+        )
 
 
 def test_join_condition_unknown_column_is_rejected(ray_start_regular_shared_2_cpus):
@@ -2404,31 +2645,56 @@ def test_join_condition_ambiguous_column_is_rejected(ray_start_regular_shared_2_
 
 
 @pytest.mark.parametrize(
-    "condition",
+    "condition, condition_keys, residual, keep",
     [
-        col("k") == col("b"),
-        (col("a") == col("b")) & (col("a") == col("y")),
-        (col("a") == col("b")) & (col("x") == col("b")),
+        (
+            col("k") == col("b"),
+            ((), ()),
+            col("k") == col("b"),
+            lambda pairs: pairs["k"] == pairs["b"],
+        ),
+        (
+            (col("a") == col("b")) & (col("a") == col("y")),
+            (("a",), ("b",)),
+            col("a") == col("y"),
+            lambda pairs: (pairs["a"] == pairs["b"]) & (pairs["a"] == pairs["y"]),
+        ),
+        (
+            (col("a") == col("b")) & (col("x") == col("b")),
+            (("a",), ("b",)),
+            col("x") == col("b"),
+            lambda pairs: (pairs["a"] == pairs["b"]) & (pairs["x"] == pairs["b"]),
+        ),
     ],
     ids=["reuses_on_column", "left_column_twice", "right_column_twice"],
 )
-def test_join_condition_repeated_key_column_is_rejected(
-    ray_start_regular_shared_2_cpus, condition
+def test_join_condition_repeated_key_column_stays_residual(
+    ray_start_regular_shared_2_cpus, condition, condition_keys, residual, keep
 ):
     """Hash partitioning needs distinct column names per side, so a second
-    equality on a column that is already matched on is rejected rather than
-    hashed twice (``validate_schemas`` is off by default)."""
+    equality on a column that is already matched on isn't hashed twice; it is
+    evaluated on the matches like any other residual conjunct."""
     left, right = _join_condition_inputs()
 
-    with pytest.raises(ValueError, match="already a join key.*filter"):
-        left.join(
-            right,
-            "inner",
-            num_partitions=4,
-            on=("k",),
-            right_on=("k2",),
-            condition=condition,
-        )
+    joined = left.join(
+        right,
+        "inner",
+        num_partitions=4,
+        on=("k",),
+        right_on=("k2",),
+        condition=condition,
+    )
+
+    join_op = _optimized_join(joined)
+    assert join_op.left_key_columns == ("k",)
+    assert (
+        join_op.left_condition_key_columns,
+        join_op.right_condition_key_columns,
+    ) == condition_keys
+    assert join_op.condition.structurally_equals(residual)
+
+    expected = _expected_inner_join_where(left, right, keep)
+    assert rows_same(joined.to_pandas()[expected.columns], expected)
 
 
 def test_join_condition_resolution_is_cached(ray_start_regular_shared_2_cpus):
@@ -2549,14 +2815,20 @@ def test_join_condition_validate_schemas_checks_extracted_keys(
         )
 
 
-def test_join_condition_needs_inferable_schemas(ray_start_regular_shared_2_cpus):
-    """A row UDF hides the output schema, so the condition's columns can't be
-    attributed to a side and the join reports it."""
+def test_join_condition_is_evaluated_in_the_join_when_schemas_are_unknown(
+    ray_start_regular_shared_2_cpus,
+):
+    """Row UDFs hide both input schemas, so ``ExtractEquiJoinKeys`` can't turn
+    ``a = b`` into a key at planning time; the join resolves the whole
+    condition against the partition's blocks and evaluates it on the ``k = k2``
+    matches instead. The right input only has ``k2 = 0``, so partitions with
+    no right rows see a synthesized empty side without ``b``."""
     left, right = _join_condition_inputs()
-    left = left.map(lambda row: row)
-
-    joined = left.join(
-        right,
+    right = ray.data.from_items(
+        [{"k2": 0, "b": i % 3, "y": i * 10} for i in range(0, 12, 4)]
+    )
+    mapped = left.map(lambda row: row).join(
+        right.map(lambda row: row),
         "inner",
         num_partitions=4,
         on=("k",),
@@ -2564,8 +2836,13 @@ def test_join_condition_needs_inferable_schemas(ray_start_regular_shared_2_cpus)
         condition=col("a") == col("b"),
     )
 
-    with pytest.raises(ValueError, match="could not be inferred"):
-        joined.materialize()
+    join_op = _optimized_join(mapped)
+    assert join_op.left_condition_key_columns == ()
+    assert join_op.condition.structurally_equals(col("a") == col("b"))
+
+    expected = _expected_condition_join(left, right, "inner")
+    assert len(expected) == 6
+    assert rows_same(mapped.to_pandas()[expected.columns], expected)
 
 
 def test_join_condition_requires_keys(ray_start_regular_shared_2_cpus):
