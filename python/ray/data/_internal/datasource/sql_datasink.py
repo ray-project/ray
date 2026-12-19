@@ -1,3 +1,4 @@
+import numbers
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, cast
 
 from ray.data._internal.datasource.sql_datasource import Connection, _connect
@@ -17,7 +18,11 @@ class SQLDatasink(Datasink[Optional[List[str]]]):
         column_names: Optional[List[str]],
         batch_size: int = 128,
     ):
-        if not isinstance(batch_size, int) or batch_size < 1:
+        if (
+            not isinstance(batch_size, numbers.Integral)
+            or isinstance(batch_size, bool)
+            or batch_size < 1
+        ):
             raise ValueError(
                 f"`batch_size` must be a positive integer, got {batch_size}."
             )

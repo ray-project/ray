@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 from typing import Generator
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -333,6 +334,7 @@ def test_write_sql_many_rows(num_blocks: int, temp_database: str):
         # The default is 128 rows per call.
         ({}, [128, 128, 44]),
         ({"batch_size": 100}, [100, 100, 100]),
+        ({"batch_size": np.int64(100)}, [100, 100, 100]),
         # A remainder smaller than the batch is still written.
         ({"batch_size": 250}, [250, 50]),
         ({"batch_size": 1000}, [300]),
@@ -393,7 +395,7 @@ def test_write_sql_many_rows_with_batch_size(num_blocks: int, temp_database: str
     assert result.fetchall() == [(i,) for i in range(1000)]
 
 
-@pytest.mark.parametrize("batch_size", (0, -1, None, 1.5))
+@pytest.mark.parametrize("batch_size", (0, -1, None, 1.5, True, False))
 def test_write_sql_invalid_batch_size(batch_size, temp_database: str):
     with sqlite3.connect(temp_database) as db:
         db.execute("CREATE TABLE test(id)")
