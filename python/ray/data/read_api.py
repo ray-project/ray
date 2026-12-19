@@ -2858,7 +2858,7 @@ def read_csv(
     if not isinstance(validate_chunk_boundaries, bool):
         raise TypeError("validate_chunk_boundaries must be a bool")
 
-    if isinstance(include_paths, str):
+    if not isinstance(include_paths, bool):
         raise TypeError(
             "`include_paths` must be a boolean for `read_csv`. Custom path "
             "column names are only supported on `read_parquet` with "
