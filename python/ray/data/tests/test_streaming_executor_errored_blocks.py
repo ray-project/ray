@@ -1,5 +1,6 @@
 import time
 
+import pandas as pd
 import pytest
 
 import ray
@@ -50,6 +51,27 @@ def test_max_errored_blocks(
         assert res == list(range(num_errored_blocks, num_tasks))
         stats = ds._get_stats_summary()
         assert stats.extra_metrics["num_tasks_failed"] == num_errored_blocks
+
+
+def test_metadata_serialization_error_counts_as_failed_task(restore_data_context):
+    ctx = restore_data_context
+    ctx.max_errored_blocks = 1
+    ctx.batch_to_block_arrow_format = False
+
+    def encode(batch):
+        if batch["id"][0] == 0:
+            # The block can be shipped, but its pandas schema cannot be pickled.
+            class LocalValue:
+                pass
+
+            return pd.DataFrame({"id": pd.Categorical([LocalValue()])})
+        return pd.DataFrame({"id": batch["id"]})
+
+    ds = ray.data.range(2, override_num_blocks=2).map_batches(
+        encode, batch_size=1, max_retries=0
+    )
+    assert ds.take_all() == [{"id": 1}]
+    assert ds._get_stats_summary().extra_metrics["num_tasks_failed"] == 1
 
 
 def test_map_retry_after_partial_output_returns_every_row_once(restore_data_context):

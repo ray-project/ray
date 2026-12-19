@@ -46,7 +46,12 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
+from ray.exceptions import (
+    ActorUnavailableError,
+    ObjectLostError,
+    RayActorError,
+    RayTaskError,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -467,9 +472,7 @@ class DataOpTask(OpTask):
 
             # Delegate metadata fetch + emit (inline) or defer (threaded). The
             # fetcher reads the pair off the task (``pending_block_ref`` /
-            # ``pending_meta_ref``). A None result means the metadata isn't
-            # available yet: leave the pair pending (refs stay set) and retry
-            # next call.
+            # ``pending_meta_ref``). Stop pulling on timeout or producer failure.
             object_size = metadata_fetcher.in_data_ready_get_object_size(self)
             if object_size is None:
                 break
@@ -566,6 +569,23 @@ class DataOpTask(OpTask):
     def is_drained(self) -> bool:
         return self._state is TaskGeneratorState.DRAINED
 
+    def drain_on_metadata_task_error(
+        self, meta_ref: ray.ObjectRef, error: BaseException
+    ) -> bool:
+        """Record a producer failure delivered in its own metadata slot."""
+        if (
+            not isinstance(error, RayTaskError)
+            or meta_ref.task_id() != self.get_task_id()
+            or (self.is_lineage_tracked and is_data_lineage_recoverable_error(error))
+        ):
+            return False
+        if self._pending_meta_ref == meta_ref:
+            self._pending_block_ref = ray.ObjectRef.nil()
+            self._pending_meta_ref = ray.ObjectRef.nil()
+        self._task_error = error
+        self._state = TaskGeneratorState.DRAINED
+        return True
+
     def has_pending_emits(self) -> bool:
         return self._pending_emit_count > 0
 
@@ -581,9 +601,7 @@ class DataOpTask(OpTask):
         """Deserialize ``meta_bytes``, emit the block's ``RefBundle``, and
         return ``meta.size_bytes`` (the inline mode's output-budget size).
 
-        Never returns None: for ``in_data_ready_get_object_size`` callers, None
-        is reserved for "pair not consumed, retry", and this method has already
-        emitted the block. In practice ``RefBundle`` requires a known
+        In practice ``RefBundle`` requires a known
         ``size_bytes`` (the emit raises otherwise), so the ``or 0`` is
         defensive."""
         meta_with_schema: BlockMetadataWithSchema = pickle.loads(meta_bytes)
