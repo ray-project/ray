@@ -10,6 +10,7 @@ import pytest
 
 import ray
 from ray import cloudpickle
+from ray.data._internal.datasource.lance_datasource import LanceDatasource
 from ray.data._internal.datasource_v2.formats.lance.lance_datasource_v2 import (
     LanceDatasourceV2,
 )
@@ -366,6 +367,106 @@ def test_relative_path_pinned_on_driver(tmp_path, monkeypatch, uri):
     monkeypatch.chdir(tmp_path / "worker")
     actual = next(_reader(source).read(next(_list(source))))
     assert actual.to_pydict() == {"id": [10]}
+
+
+@pytest.mark.parametrize("uri", ["~/t.lance", Path("~/t.lance")], ids=["str", "path"])
+def test_home_path_pinned_on_driver(tmp_path, monkeypatch, uri):
+    # Lance expands "~" itself, so a literal "~" directory under the cwd must
+    # not shadow the table in the driver's home directory.
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    for path, value in [(home, 10), (cwd / "~", 99)]:
+        path.mkdir(parents=True)
+        lance.write_dataset(pa.table({"id": [value]}), str(path / "t.lance"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+    source = LanceDatasourceV2(uri)
+    monkeypatch.setenv("HOME", str(tmp_path / "worker"))
+    actual = next(_reader(source).read(next(_list(source))))
+    assert actual.to_pydict() == {"id": [10]}
+
+
+def test_file_uri_is_not_rewritten(tmp_path, monkeypatch):
+    path = tmp_path / "t.lance"
+    lance.write_dataset(pa.table({"id": [10]}), str(path))
+    monkeypatch.chdir(tmp_path)
+    source = LanceDatasourceV2(path.as_uri())
+    actual = next(_reader(source).read(next(_list(source))))
+    assert actual.to_pydict() == {"id": [10]}
+
+
+_BLOB = pa.field("blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"})
+_BLOB_VALUES = [b"a", b"bb", b"ccc", b"dddd"]
+
+
+def _blob_dataset(tmp_path, layout):
+    uri = str(tmp_path / f"{layout}.lance")
+    ids = pa.field("id", pa.int64())
+    if layout == "blob":
+        schema = pa.schema([ids, _BLOB])
+        table = pa.table({"id": range(4), "blob": _BLOB_VALUES}, schema=schema)
+        return lance.write_dataset(table, uri, max_rows_per_file=2)
+    if layout == "blob_v2":
+        if not hasattr(lance, "blob_array"):
+            pytest.skip("Blob v2 requires a newer PyLance")
+        table = pa.table(
+            {
+                "id": pa.array(range(4), pa.int64()),
+                "blob": lance.blob_array(_BLOB_VALUES),
+            }
+        )
+        return lance.write_dataset(
+            table, uri, max_rows_per_file=2, data_storage_version="2.2"
+        )
+    if layout == "nested":
+        struct = pa.struct([_BLOB.with_name("data"), pa.field("x", pa.int32())])
+        schema = pa.schema([ids, pa.field("blob", struct)])
+        rows = [{"data": v, "x": i} for i, v in enumerate(_BLOB_VALUES)]
+        table = pa.table({"id": range(4), "blob": rows}, schema=schema)
+        return lance.write_dataset(table, uri, max_rows_per_file=2)
+    # The first fragment predates the blob column.
+    assert layout == "evolved"
+    lance.write_dataset(pa.table({"id": pa.array([0, 1], pa.int64())}), uri)
+    lance.dataset(uri).add_columns(_BLOB)
+    table = pa.table(
+        {"id": [2, 3], "blob": _BLOB_VALUES[2:]}, schema=pa.schema([ids, _BLOB])
+    )
+    return lance.write_dataset(table, uri, mode="append")
+
+
+@pytest.mark.parametrize("layout", ["blob", "blob_v2", "nested", "evolved"])
+@pytest.mark.parametrize(
+    "columns, filter",
+    [(None, None), (["blob", "id"], "id > 0")],
+    ids=["all", "projected"],
+)
+def test_blob_columns_read_as_descriptors(tmp_path, layout, columns, filter):
+    ds = _blob_dataset(tmp_path, layout)
+    names = columns or ds.schema.names
+    expected = ds.scanner(columns=names, filter=filter).to_table().sort_by("id")
+    source = LanceDatasourceV2(ds.uri, columns=columns, filter=filter, batch_size=1)
+    schema = source.infer_schema(None)
+    assert schema.equals(expected.schema, check_metadata=True)
+    assert schema.field("blob").type != ds.schema.field("blob").type
+    # Blob widths are unknown, so each fragment gets its own native scan
+    # and the reader validates every fragment's schema against the pin.
+    reader = _reader(source)
+    actual = pa.concat_tables([t for m in _list(source) for t in reader.read(m)])
+    assert actual.sort_by("id").equals(expected, check_metadata=True)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("layout", ["blob", "blob_v2"])
+def test_blob_columns_match_v1(
+    ray_start_regular_shared, datasource_v2, tmp_path, layout
+):
+    ds = _blob_dataset(tmp_path, layout)
+    # Use the V1 datasource directly, since read_lance() may route to V2.
+    v1 = ray.data.read_datasource(LanceDatasource(ds.uri))
+    v2 = _read_datasource_v2(LanceDatasourceV2(ds.uri))
+    expected = pa.concat_tables(ray.get(v1.to_arrow_refs())).sort_by("id")
+    actual = pa.concat_tables(ray.get(v2.to_arrow_refs())).sort_by("id")
+    assert actual.equals(expected, check_metadata=True)
+    assert v2.schema().base_schema.equals(expected.schema, check_metadata=True)
 
 
 def test_streaming_releases_first_batch(vectors, monkeypatch):
