@@ -110,7 +110,7 @@ local function fail(txn, reason)
     txn:set_var("txn.router_failed", reason)
 end
 
--- use-server skips a DOWN server and load-balances, so reject it here.
+-- Requests pin only to a server that is up.
 local function server_is_up(backend_name, server_name)
     local ok, up = pcall(function()
         local status = core.backends[backend_name].servers[server_name]:get_stats()["status"]
@@ -211,18 +211,16 @@ local function route(txn, router)
         return fail(txn, "unknown_application")
     end
     txn:set_var("txn.serve_deployment", target.d)
-    local server_name = target.r[replica_id]
-    if not server_name then
-        return fail(txn, "unknown_replica_id")
-    end
-    if not server_is_up(target.b, server_name) then
-        return fail(txn, "replica_unavailable")
-    end
 
     set_router_response_headers(txn, response_body)
     txn.http:req_set_path(moved_path(txn.sf:path(), router.p, target.p))
-    txn:set_var("txn.router_server", server_name)
     txn:set_var("txn.router_backend", target.b)
+    -- A replica this proxy doesn't know yet, or one that is down, falls back to
+    -- the application's other replicas. The decision's request headers still apply.
+    local server_name = target.r[replica_id]
+    if server_name and server_is_up(target.b, server_name) then
+        txn:set_var("txn.router_server", server_name)
+    end
 end
 
 core.register_action("route_via_router_application", {"http-req"}, function(txn)

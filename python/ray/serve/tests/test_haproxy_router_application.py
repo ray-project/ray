@@ -721,17 +721,6 @@ async def test_returns_marked_responses_directly(router_cluster):
             {"application": "router", "replica_id": _replica_id("router", "r1")},
             "unknown_application",
         ),
-        (
-            200,
-            {"application": "model-a", "replica_id": _replica_id("model-a", "gone")},
-            "unknown_replica_id",
-        ),
-        # A replica of another application does not resolve.
-        (
-            200,
-            {"application": "model-a", "replica_id": _replica_id("model-b", "b1")},
-            "unknown_replica_id",
-        ),
     ],
 )
 async def test_fails_closed_on_bad_decision(router_cluster, status, decision, reason):
@@ -748,14 +737,51 @@ async def test_fails_closed_on_bad_decision(router_cluster, status, decision, re
 
 
 @pytest.mark.asyncio
-async def test_fails_closed_when_selected_replica_is_down(router_cluster):
-    """A DOWN pinned replica is not swapped for another one."""
+@pytest.mark.parametrize(
+    "replica_id",
+    [
+        # A replica this proxy doesn't know yet, such as one that just started.
+        _replica_id("model-b", "new"),
+        # A replica of another application does not resolve.
+        _replica_id("model-a", "a1"),
+    ],
+)
+async def test_unknown_replica_falls_back_to_application(router_cluster, replica_id):
+    """The request goes to one of the chosen application's replicas and keeps the
+    decision's request headers."""
+    url, router, _ = router_cluster
+    header = "x-serve-router-kv-token-key"
+    router.response = (
+        200,
+        json.dumps(
+            {
+                "application": "model-b",
+                "replica_id": replica_id,
+                "request_headers": {header: "from-router"},
+            }
+        ),
+    )
+
+    replicas = set()
+    for _ in range(4):
+        resp = _chat(url, {})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["path"] == "/v1/model-b/v1/chat/completions"
+        assert resp.json()["serve_headers"] == {header: "from-router"}
+        replicas.add(resp.json()["replica"])
+    assert replicas == {"b1", "b2"}
+
+
+@pytest.mark.asyncio
+async def test_down_replica_falls_back_to_application(router_cluster):
     url, router, replicas = router_cluster
     router.decide("model-b", "b1")
+    assert _chat(url, {}).json()["replica"] == "b1"
+
     replicas["b1"].should_exit = True
 
     await async_wait_for_condition(
-        lambda: _chat(url, {}).headers.get("x-serve-reason") == "replica_unavailable",
+        lambda: all(_chat(url, {}).json()["replica"] == "b2" for _ in range(4)),
         timeout=15,
     )
 
