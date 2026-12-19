@@ -233,6 +233,7 @@ class LLMRouter:
         try:
             return await self.route_request(request)
         except (RuntimeError, DeploymentUnavailableError) as e:
+            logger.exception("Failed to route the request, returning 503.")
             raise HTTPException(status_code=503, detail=str(e))
 
     async def route_request(self, request: Request) -> Dict[str, Any]:
