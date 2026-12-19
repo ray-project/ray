@@ -448,7 +448,8 @@ void NodeManager::RegisterGcs() {
     // because the node wasn't up when the job started). JobStarted +
     // JobFinished events both need to be processed because we need to persist
     // the job config of dead jobs in order for detached actors to function
-    // properly.
+    // properly. `HandleJobStarted` tells the worker pool whether the job is dead,
+    // so that the runtime env of a dead job isn't eagerly installed.
     HandleJobStarted(job_id, job_data);
     if (job_data.is_dead()) {
       HandleJobFinished(job_id, job_data);
@@ -600,7 +601,7 @@ void NodeManager::HandleJobStarted(const JobID &job_id, const JobTableData &job_
       << "HandleJobStarted Driver pid " << job_data.driver_pid()
       << " is dead: " << job_data.is_dead()
       << " driver address: " << job_data.driver_address().ip_address();
-  worker_pool_.HandleJobStarted(job_id, job_data.config());
+  worker_pool_.HandleJobStarted(job_id, job_data.config(), job_data.is_dead());
   // Leases of this job may already arrived but failed to pop a worker because the job
   // config is not local yet. So we trigger granting again here to try to
   // reschedule these leases.

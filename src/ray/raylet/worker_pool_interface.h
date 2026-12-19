@@ -189,7 +189,8 @@ class WorkerPoolInterface : public IOWorkerPoolInterface {
   virtual ~WorkerPoolInterface() = default;
 
   virtual void HandleJobStarted(const JobID &job_id,
-                                const rpc::JobConfig &job_config) = 0;
+                                const rpc::JobConfig &job_config,
+                                bool is_dead) = 0;
 
   virtual void HandleJobFinished(const JobID &job_id) = 0;
 
