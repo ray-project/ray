@@ -667,8 +667,11 @@ def test_lance_filtered_count_and_split(
 ):
     scanner = None
     if filter_kind == "pushdown":
+        # Planning may build a scanner to resolve the projected schema, but
+        # must not read data through it.
         scanner = Mock(side_effect=AssertionError("Planning must not scan data"))
-        monkeypatch.setattr(lance.LanceDataset, "scanner", scanner)
+        for method in ("to_reader", "to_table", "to_batches", "count_rows"):
+            monkeypatch.setattr(lance.LanceScanner, method, scanner)
         ds = ray.data.read_lance(lance_count_dataset.uri, override_num_blocks=4)
         ds = ds.filter(expr=col("id") >= 21)
         rows = ds.take(1)
