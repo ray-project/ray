@@ -364,7 +364,8 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
   // resource view is stale the guess is often wrong, which causes extra spillback hops.
   // Keep the lease in the queue instead; it's retried when the resource view changes.
   // A hard node affinity lease must still go to its target node.
-  if (lease_spec.IsActorCreationTask() && !lease_spec.HasHardNodeAffinity()) {
+  if (lease_spec.IsActorCreationTask() && !lease_spec.HasHardNodeAffinity() &&
+      !local_resource_manager_->IsLocalNodeDraining()) {
     return NodeSchedulingResult::NoNodeAvailable();
   }
 
