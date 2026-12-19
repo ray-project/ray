@@ -3,6 +3,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ray.data._internal.arrow_block import ArrowBlockBuilder
 from ray.data._internal.block_builder import BlockBuilder
+from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import Block, BlockAccessor, BlockType, DataBatch
 
 
@@ -44,14 +45,21 @@ class DelegatingBlockBuilder(BlockBuilder):
             return
         if self._builder is None:
             self._builder = accessor.builder()
+            self._builder.add_block(accessor.to_block())
         else:
-            block_type = accessor.block_type()
-            assert block_type == self._inferred_block_type, (
-                block_type,
-                self._inferred_block_type,
-            )
+            self._builder.add_block(self._to_inferred_block_type(block))
 
-        self._builder.add_block(accessor.to_block())
+    def _to_inferred_block_type(self, block: Block) -> Block:
+        # A dataset can hold both Arrow and Pandas blocks, e.g. the union of a
+        # `from_pandas` dataset with one read from files. Convert to the type
+        # this builder already holds, like `normalize_block_types` does for the
+        # sort and aggregate reduce.
+        target_type = self._inferred_block_type
+        assert target_type is not None
+        accessor = BlockAccessor.for_block(block)
+        if accessor.block_type() == target_type:
+            return accessor.to_block()
+        return TableBlockAccessor.try_convert_block_type(block, target_type)
 
     def will_build_yield_copy(self) -> bool:
         if self._builder is None:
@@ -72,7 +80,11 @@ class DelegatingBlockBuilder(BlockBuilder):
                 self._builder.add_block(self._empty_block)
             else:
                 self._builder = ArrowBlockBuilder()
-        return self._builder.build(additional_blocks=additional_blocks)
+        return self._builder.build(
+            additional_blocks=[
+                self._to_inferred_block_type(block) for block in additional_blocks
+            ]
+        )
 
     def num_rows(self) -> int:
         return self._builder.num_rows() if self._builder is not None else 0
