@@ -231,7 +231,8 @@ Ray Serve LLM keeps the KV cache and token load views synchronized across ingres
 
 ```yaml
 applications:
-  # The router application routes to the application with this name.
+  # The router application routes to the application named by its
+  # backend_app_name argument, pd-backend by default.
   - name: pd-backend
     route_prefix: /pd-backend
     import_path: ray.serve.llm:build_pd_openai_app
@@ -270,13 +271,22 @@ For each chat or completions request, a router replica:
 1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
 1. **Requests the router doesn't split**: The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
 1. **Connectors**: The router supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
-1. **Routing timeout**: Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 10 minutes:
+1. **Long prefills**: Prefill runs before the router returns its decision, so HAProxy waits for it, up to 10 minutes by default. Router replicas that shut down also wait that long for their in-flight requests. To change both, set `route_timeout_s` in the router application's arguments:
 
-   ```bash
-   export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=600
+   ```yaml
+   args:
+     <<: *pd_args
+     route_timeout_s: 900
    ```
 
-1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. So does a request that the router sends to a decode replica that just started and that HAProxy hasn't loaded yet. Retry these requests.
+   HAProxy reloads when replicas start or stop, and its old process ends requests still running 120 seconds after a reload. If prefill plus the response can take longer, raise that limit, and close the old process's idle connections sooner so it can exit:
+
+   ```bash
+   export RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S=900
+   export RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S=10
+   ```
+
+1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
 
 ## Router availability
 
