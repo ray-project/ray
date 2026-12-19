@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import os
 import sys
 from typing import Dict, List, Optional, overload
@@ -840,6 +841,41 @@ class TestAppBuilder:
             assert args.message == "hiya"
             assert args.num_replicas == 3
             return self.A.options(num_replicas=args.num_replicas).bind(args.message)
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
+        def build(args: "TestAppBuilder.TypedArgs") -> "TestAppBuilder.Missing":
+            """Builder with string annotations, as `from __future__ import
+            annotations` produces, and a return annotation that cannot be
+            evaluated."""
+
+            assert isinstance(args, self.TypedArgs)
+            assert args.num_replicas == 3
+            return self.A.options(num_replicas=args.num_replicas).bind(args.message)
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
+        def build(args: "TestAppBuilder.Missing"):
+            """Builder with a string annotation that cannot be evaluated."""
+
+            assert args == args_dict
+            return self.A.bind()
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
+        class CallableBuilder:
+            def __call__(self, args: "TestAppBuilder.TypedArgs"):
+                assert isinstance(args, TestAppBuilder.TypedArgs)
+                return TestAppBuilder.A.bind()
+
+        @functools.wraps(CallableBuilder())
+        def build(*args, **kwargs):
+            """Wrapper whose unwrapped callable has no `__globals__`."""
+
+            return build.__wrapped__(*args, **kwargs)
 
         app = call_user_app_builder_with_args_if_necessary(build, args_dict)
         assert isinstance(app, Application)
