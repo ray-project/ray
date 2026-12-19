@@ -26,6 +26,8 @@ TASK_RESOURCE_USAGE_METRICS: List[str] = [
     "task_cpu_cores_peak",
     "task_memory_growth_bytes",
     "task_memory_peak_bytes",
+    "task_gpu_utilization_percent",
+    "task_gpu_memory_peak_bytes",
 ]
 # How many label sets the metrics agent keeps for these metrics, including the one for
 # overflow. Every process that submits tasks can report names of its own, so a node could

@@ -2902,6 +2902,15 @@ void CoreWorker::RestartTaskResourceUsage() {
   }
 }
 
+void CoreWorker::SetTaskGpuUsage(double utilization_percent,
+                                 int64_t start_memory_bytes,
+                                 int64_t peak_memory_bytes) {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->SetGpuUsage(
+        utilization_percent, start_memory_bytes, peak_memory_bytes);
+  }
+}
+
 bool CoreWorker::AddObjectOutOfScopeOrFreedCallback(
     const ObjectID &object_id, const std::function<void(const ObjectID &)> &callback) {
   auto wrapped = [&object_freed_callback_service = object_freed_callback_service_,

@@ -30,6 +30,9 @@ export type TaskResourceUsage = {
   peak_memory_bytes?: number;
   disk_read_bytes?: number;
   disk_write_bytes?: number;
+  gpu_utilization_percent?: number;
+  start_gpu_memory_bytes?: number;
+  peak_gpu_memory_bytes?: number;
 };
 
 export type Task = {

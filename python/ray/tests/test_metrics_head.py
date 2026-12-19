@@ -352,11 +352,13 @@ def test_task_resource_usage_panels():
             f'sum(ray_{metric}_count{{SessionName="s"}}) by (Name)'
         )
 
-    def p95(metric, highest_bound):
-        return (
+    def p95(metric, highest_bound=None):
+        quantile = (
             f'histogram_quantile(0.95, sum(ray_{metric}_bucket{{SessionName="s"}}) '
-            f"by (Name, le)) < {highest_bound}"
+            "by (Name, le))"
         )
+        # Utilization can't exceed its highest bucket, 100%.
+        return quantile if highest_bound is None else f"{quantile} < {highest_bound}"
 
     def count(metric):
         return f'sum(ray_{metric}_count{{SessionName="s"}}) by (Name)'
@@ -377,6 +379,17 @@ def test_task_resource_usage_panels():
             p95("task_memory_growth_bytes", 512 * 2**30),
         ),
     ]
+    assert queries("Task GPU Utilization") == [
+        ("Mean: {{Name}}", mean("task_gpu_utilization_percent")),
+        ("p95 (estimate): {{Name}}", p95("task_gpu_utilization_percent")),
+    ]
+    assert queries("Task GPU Memory Used") == [
+        ("Mean peak: {{Name}}", mean("task_gpu_memory_peak_bytes")),
+        (
+            "p95 peak (estimate): {{Name}}",
+            p95("task_gpu_memory_peak_bytes", 512 * 2**30),
+        ),
+    ]
     assert queries("Ray OOM Kills (Tasks)") == [
         (
             "{{Name}}",
@@ -388,6 +401,7 @@ def test_task_resource_usage_panels():
         ("With average cores: {{Name}}", count("task_cpu_cores_avg")),
         ("With busiest second: {{Name}}", count("task_cpu_cores_peak")),
         ("With memory: {{Name}}", count("task_memory_peak_bytes")),
+        ("With GPUs: {{Name}}", count("task_gpu_utilization_percent")),
     ]
     # The metrics agent limits the series of every histogram that the panels show.
     shown = {

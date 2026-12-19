@@ -249,6 +249,54 @@ TEST_F(TaskResourceUsageTrackerTest, RestartDoesNothingBetweenTasks) {
   EXPECT_FALSE(tracker_.FinishTask().has_value());
 }
 
+TEST_F(TaskResourceUsageTrackerTest, ReportsTheGpuUsageOfTheTaskOnly) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(500), /*cores=*/1, /*memory_bytes=*/100);
+  tracker_.SetGpuUsage(/*utilization_percent=*/75,
+                       /*start_memory_bytes=*/1000,
+                       /*peak_memory_bytes=*/3000);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_DOUBLE_EQ(usage->gpu_utilization_percent(), 75);
+  EXPECT_EQ(usage->start_gpu_memory_bytes(), 1000);
+  EXPECT_EQ(usage->peak_gpu_memory_bytes(), 3000);
+
+  // The next task's GPUs weren't measured.
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(500), /*cores=*/1, /*memory_bytes=*/100);
+  const auto next = tracker_.FinishTask();
+  ASSERT_TRUE(next.has_value());
+  EXPECT_FALSE(next->has_gpu_utilization_percent());
+  EXPECT_FALSE(next->has_start_gpu_memory_bytes());
+  EXPECT_FALSE(next->has_peak_gpu_memory_bytes());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, IgnoresGpuUsageBetweenTasks) {
+  tracker_.SetGpuUsage(/*utilization_percent=*/75,
+                       /*start_memory_bytes=*/1000,
+                       /*peak_memory_bytes=*/3000);
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(500), /*cores=*/1, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_FALSE(usage->has_gpu_utilization_percent());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, KeepsGpuUsageOfATaskThatRanChildren) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(500), /*cores=*/0, /*memory_bytes=*/100);
+  RunChild(/*cpu=*/absl::Seconds(1));
+  Advance(absl::Milliseconds(500), /*cores=*/0, /*memory_bytes=*/100);
+  tracker_.SetGpuUsage(/*utilization_percent=*/75,
+                       /*start_memory_bytes=*/1000,
+                       /*peak_memory_bytes=*/3000);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  // The GPU readings cover the whole devices, so they include the children.
+  EXPECT_FALSE(usage->has_peak_memory_bytes());
+  EXPECT_EQ(usage->peak_gpu_memory_bytes(), 3000);
+}
+
 TEST_F(TaskResourceUsageTrackerTest, CountsTheCpuOfChildrenButNotTheirMemory) {
   tracker_.StartTask();
   RunFor(absl::Milliseconds(500), /*cores=*/0, /*memory_bytes=*/100);
@@ -309,6 +357,25 @@ TEST_F(TaskResourceUsageTrackerTest, ReportsNothingIfAChildOutlivesTheTask) {
   usage_->has_unaccounted_children = false;
   RunChild(/*cpu=*/absl::Hours(1));
   EXPECT_FALSE(tracker_.FinishTask().has_value());
+}
+
+TEST_F(TaskResourceUsageTrackerTest, KeepsOnlyGpuUsageIfAChildOutlivesTheTask) {
+  tracker_.StartTask();
+  RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+  usage_->has_unaccounted_children = true;
+  tracker_.SetGpuUsage(/*utilization_percent=*/75,
+                       /*start_memory_bytes=*/1000,
+                       /*peak_memory_bytes=*/3000);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  // The child's usage could be in the CPU and disk values, but not in the GPU ones,
+  // which cover the whole devices.
+  EXPECT_FALSE(usage->has_avg_cpu_cores());
+  EXPECT_FALSE(usage->has_disk_read_bytes());
+  EXPECT_FALSE(usage->has_peak_memory_bytes());
+  EXPECT_EQ(usage->gpu_utilization_percent(), 75);
+  EXPECT_EQ(usage->start_gpu_memory_bytes(), 1000);
+  EXPECT_EQ(usage->peak_gpu_memory_bytes(), 3000);
 }
 
 TEST_F(TaskResourceUsageTrackerTest, OmitsPeaksIfSamplingPaused) {

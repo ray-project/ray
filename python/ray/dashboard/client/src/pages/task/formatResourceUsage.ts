@@ -45,5 +45,24 @@ export const formatResourceUsage = (usage: TaskResourceUsage) => {
   if (isNumber(usage.disk_write_bytes)) {
     parts.push(`${formatBytes(usage.disk_write_bytes)} written to disk`);
   }
+  const gpuParts: string[] = [];
+  if (isNumber(usage.gpu_utilization_percent)) {
+    gpuParts.push(
+      `${usage.gpu_utilization_percent.toFixed(0)}% GPU utilization on average`,
+    );
+  }
+  if (isNumber(usage.peak_gpu_memory_bytes)) {
+    gpuParts.push(
+      `${formatBytes(usage.peak_gpu_memory_bytes)} peak GPU memory`,
+    );
+  }
+  if (isNumber(usage.start_gpu_memory_bytes)) {
+    gpuParts.push(`${formatBytes(usage.start_gpu_memory_bytes)} at the start`);
+  }
+  if (gpuParts.length > 0) {
+    // The GPU values are read for the whole devices.
+    gpuParts[gpuParts.length - 1] += " (whole GPUs, including other processes)";
+    parts.push(...gpuParts);
+  }
   return parts.join(", ");
 };

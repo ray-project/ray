@@ -162,6 +162,12 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
 * - `ray_task_memory_peak_bytes`
   - `Name`
   - Histogram of the worker's peak memory, excluding the object store, while each successful normal task ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_task_gpu_utilization_percent`
+  - `Name`
+  - Histogram of the share of time that a kernel ran on each successful normal task's GPUs, in percent, for Python tasks that requested whole NVIDIA GPUs. Averaged over every sample that the GPU driver took while the task ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_task_gpu_memory_peak_bytes`
+  - `Name`
+  - Histogram of the peak GPU memory in use on each successful normal task's GPUs, added up over the GPUs and including other processes on them, for Python tasks that requested whole NVIDIA GPUs. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
 * - `ray_actors`
   - `Name`, `State`
   - Current number of actors in each state described in [rpc::ActorTableData::ActorState](https://github.com/ray-project/ray/blob/b3799a53dcabd8d1a4d20f22faa98e781b0059c7/src/ray/protobuf/gcs.proto#L79). ALIVE has two sub-states: ALIVE_IDLE, and ALIVE_RUNNING_TASKS. An actor is considered ALIVE_IDLE if it is not running any tasks.

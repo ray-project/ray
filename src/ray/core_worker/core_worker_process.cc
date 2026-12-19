@@ -920,7 +920,11 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
         std::unique_ptr<ray::stats::Histogram>(
             new ray::stats::Histogram(GetTaskMemoryGrowthBytesHistogramMetric())),
         std::unique_ptr<ray::stats::Histogram>(
-            new ray::stats::Histogram(GetTaskMemoryPeakBytesHistogramMetric())));
+            new ray::stats::Histogram(GetTaskMemoryPeakBytesHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskGpuUtilizationPercentHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskGpuMemoryPeakBytesHistogramMetric())));
   }
   scheduler_placement_time_percentile_ms_ = GetSchedulerPlacementTimePercentileMsMetric();
 

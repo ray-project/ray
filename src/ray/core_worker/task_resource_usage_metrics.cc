@@ -26,11 +26,15 @@ TaskResourceUsageMetrics::TaskResourceUsageMetrics(
     std::unique_ptr<observability::MetricInterface> avg_cpu_cores,
     std::unique_ptr<observability::MetricInterface> peak_cpu_cores,
     std::unique_ptr<observability::MetricInterface> memory_growth_bytes,
-    std::unique_ptr<observability::MetricInterface> peak_memory_bytes)
+    std::unique_ptr<observability::MetricInterface> peak_memory_bytes,
+    std::unique_ptr<observability::MetricInterface> gpu_utilization_percent,
+    std::unique_ptr<observability::MetricInterface> peak_gpu_memory_bytes)
     : avg_cpu_cores_(std::move(avg_cpu_cores)),
       peak_cpu_cores_(std::move(peak_cpu_cores)),
       memory_growth_bytes_(std::move(memory_growth_bytes)),
-      peak_memory_bytes_(std::move(peak_memory_bytes)) {}
+      peak_memory_bytes_(std::move(peak_memory_bytes)),
+      gpu_utilization_percent_(std::move(gpu_utilization_percent)),
+      peak_gpu_memory_bytes_(std::move(peak_gpu_memory_bytes)) {}
 
 void TaskResourceUsageMetrics::Add(const std::string &task_name,
                                    const rpc::TaskResourceUsage &usage) {
@@ -70,6 +74,12 @@ void TaskResourceUsageMetrics::RecordBatch(const Batch &batch) {
       memory_growth_bytes_->Record(usage.peak_memory_bytes() - usage.start_memory_bytes(),
                                    {{"Name", name}});
       peak_memory_bytes_->Record(usage.peak_memory_bytes(), {{"Name", name}});
+    }
+    if (usage.has_gpu_utilization_percent()) {
+      gpu_utilization_percent_->Record(usage.gpu_utilization_percent(), {{"Name", name}});
+    }
+    if (usage.has_peak_gpu_memory_bytes()) {
+      peak_gpu_memory_bytes_->Record(usage.peak_gpu_memory_bytes(), {{"Name", name}});
     }
   }
 }

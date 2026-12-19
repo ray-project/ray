@@ -85,21 +85,39 @@ class TaskResourceUsageTracker {
   void Sample() ABSL_LOCKS_EXCLUDED(mutex_);
 
   /**
+    Add the GPU usage that the worker's language runtime measured for the running task,
+    which FinishTask reports with the rest. Does nothing if no task is running.
+  */
+  void SetGpuUsage(double utilization_percent,
+                   int64_t start_memory_bytes,
+                   int64_t peak_memory_bytes) ABSL_LOCKS_EXCLUDED(mutex_);
+
+  /**
     Stop tracking the task.
 
-    \return The task's usage. Nullopt if it ran for less than kSampleIntervalMs, if no
-    sample was taken while it ran, if the usage couldn't be read, or if child processes
-    were running when it started or finished. Without the peaks and memory if the task
-    ran child processes, which the samples don't cover. Without the CPU peak if two
-    readings were more than 250 ms apart, and without the memory if more than a second
-    apart, because a peak could have been missed between them.
+    \return The task's usage, with the GPU usage if SetGpuUsage was called. Nullopt if
+    the task ran for less than kSampleIntervalMs, or if no sample was taken while it
+    ran. Only the GPU usage, or nullopt without it, if the usage couldn't be read or if
+    child processes were running when the task started or finished. Without the peaks
+    and memory if the task ran child processes, which the samples don't cover. Without
+    the CPU peak if two readings were more than 250 ms apart, and without the memory if
+    more than a second apart, because a peak could have been missed between them.
   */
   std::optional<rpc::TaskResourceUsage> FinishTask() ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  struct GpuUsage {
+    double utilization_percent;
+    int64_t start_memory_bytes;
+    int64_t peak_memory_bytes;
+  };
+
   /// Start measuring a task from this reading.
   void Reset(const std::optional<ProcessUsage> &start)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  static void SetGpuUsageFields(const GpuUsage &gpu_usage,
+                                rpc::TaskResourceUsage &result);
 
   void AddReading(const ProcessUsage &usage) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
@@ -108,6 +126,8 @@ class TaskResourceUsageTracker {
   absl::Mutex mutex_;
   /// The reading when the running task started. Nullopt if no task is running.
   std::optional<ProcessUsage> start_ ABSL_GUARDED_BY(mutex_);
+  /// The running task's GPU usage, if SetGpuUsage was called.
+  std::optional<GpuUsage> gpu_usage_ ABSL_GUARDED_BY(mutex_);
   /// The readings of about the last second, to compute peak_cpu_cores_.
   std::deque<ProcessUsage> recent_ ABSL_GUARDED_BY(mutex_);
   int64_t num_samples_ ABSL_GUARDED_BY(mutex_) = 0;

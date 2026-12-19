@@ -1262,8 +1262,17 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// Leave what the running normal task used so far out of its resource usage. A worker
   /// calls this after it loads the task's function for the first time, so that loading,
   /// which imports modules and happens once per worker, doesn't count toward the task.
-  /// Does nothing unless RAY_enable_task_resource_usage is on.
+  /// It also calls this after it reads the GPUs of a task that requested whole GPUs,
+  /// which starts NVML the first time. Does nothing unless
+  /// RAY_enable_task_resource_usage is on.
   void RestartTaskResourceUsage();
+
+  /// Add the GPU usage that the language runtime measured for the running normal task to
+  /// the usage that the task reports. Does nothing unless RAY_enable_task_resource_usage
+  /// is on.
+  void SetTaskGpuUsage(double utilization_percent,
+                       int64_t start_memory_bytes,
+                       int64_t peak_memory_bytes);
 
   /// True when this thread is running a task that was marked canceled (ray.cancel on
   /// sync actor workers). Safe from periodic / io threads: no-op without job + task.
