@@ -308,6 +308,14 @@ def test_validate_commit_rejects_malformed_image_config(tmp_path, config):
         image_push.validate_commit(base, "registry.example/target:new", str(tmp_path))
 
 
+@pytest.mark.parametrize("base", ["/data/app.tar", "./app.tar.gz"])
+def test_validate_commit_rejects_a_local_archive_base(tmp_path, base):
+    """A commit builds on its base image's registry manifest, which a local
+    archive doesn't have; re-pulling the archive wouldn't help."""
+    with pytest.raises(SandboxError, match="this is a local archive"):
+        image_push.validate_commit(base, "registry.example/target:new", str(tmp_path))
+
+
 @pytest.mark.parametrize("layers", [None, {}, [None], [{}], [{"digest": None}]])
 def test_validate_commit_rejects_malformed_manifest_layers(tmp_path, layers):
     base = "registry.example/source:old"

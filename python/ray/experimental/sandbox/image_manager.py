@@ -130,7 +130,9 @@ class BaseImageManager(ABC):
         """Pull a container image into the local cache or storage.
 
         Args:
-            image: Container image reference (e.g. 'python:3.10-slim') or path to local tar archive.
+            image: Container image reference (e.g. 'python:3.10-slim') or path
+                to a local ``docker save`` archive, OCI image layout archive,
+                or flat root filesystem tar.
             timeout_seconds: Timeout for network operations.
             instance_id: The sandbox instance that will use the image. When
                 given, the image is pinned in the cache until
@@ -316,7 +318,9 @@ class ImageManager(BaseImageManager):
         passing ``instance_id`` pins the image until ``release_image``.
 
         Args:
-            image: Container image name (e.g. 'busybox:latest') or path to local tar archive.
+            image: Container image reference (e.g. 'busybox:latest') or path to
+                a local ``docker save`` archive, OCI image layout archive, or
+                flat root filesystem tar.
             timeout_seconds: Timeout for network operations.
             instance_id: The sandbox instance that will use the image.
 
@@ -414,7 +418,7 @@ class ImageManager(BaseImageManager):
             Configured working directory string, or None if not specified.
         """
         cfg = self.get_image_config(image)
-        return cfg.get("config", {}).get("WorkingDir")
+        return (cfg.get("config") or {}).get("WorkingDir")
 
     def get_envs(self, image: str) -> List[str]:
         """Extract the default environment variables list from the container image configuration.
@@ -426,7 +430,7 @@ class ImageManager(BaseImageManager):
             List of 'KEY=VALUE' environment variable strings.
         """
         cfg = self.get_image_config(image)
-        return cfg.get("config", {}).get("Env") or []
+        return (cfg.get("config") or {}).get("Env") or []
 
     def create_oci_spec(
         self,
