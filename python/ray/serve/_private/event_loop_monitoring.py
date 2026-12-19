@@ -91,6 +91,8 @@ class EventLoopMonitor:
     TAG_KEY_COMPONENT = "component"
     TAG_KEY_LOOP_TYPE = "loop_type"
     TAG_KEY_ACTOR_ID = "actor_id"
+    TAG_KEY_DEPLOYMENT = "deployment"
+    TAG_KEY_APPLICATION = "application"
 
     # Component types
     COMPONENT_PROXY = "proxy"
@@ -120,10 +122,14 @@ class EventLoopMonitor:
             extra_tags: Optional dictionary of additional tags to include in metrics.
         """
         self._interval_s = interval_s
+        # Keep the tag schema identical across all emitters (replica, proxy, router)
+        # so OpenCensus / Prometheus scrapes do not fail on label count mismatches.
         self._tags = {
             self.TAG_KEY_COMPONENT: component,
             self.TAG_KEY_LOOP_TYPE: loop_type,
             self.TAG_KEY_ACTOR_ID: actor_id,
+            self.TAG_KEY_DEPLOYMENT: "",
+            self.TAG_KEY_APPLICATION: "",
         }
         if extra_tags:
             self._tags.update(extra_tags)
