@@ -1521,6 +1521,62 @@ def test_deploy_config_rejects_custom_ingress_request_router(ray_shutdown):
     wait_for_condition(deploy_failed)
 
 
+@pytest.mark.parametrize("router_times_out", [False, True])
+def test_router_application_cancels_abandoned_route_call(
+    ray_shutdown, router_times_out
+):
+    """Serve cancels the router's route handler when HAProxy closes the routing
+    call, after the route timeout or once the client goes away."""
+    ray.init(num_cpus=8)
+    serve.start()
+    router_api = FastAPI()
+
+    @serve.deployment
+    @serve._router_application
+    @serve.ingress(router_api)
+    class Router:
+        def __init__(self):
+            self._started = False
+            self._cancelled = False
+
+        @router_api.post("/internal/route")
+        async def route(self):
+            self._started = True
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self._cancelled = True
+                raise
+
+        def get_state(self):
+            return self._started, self._cancelled
+
+    route_timeout_s = 2 if router_times_out else 60
+    handle = serve.run(
+        Router.bind()._with_router_route_timeout(route_timeout_s),
+        name="router",
+        route_prefix="/",
+    )
+    wait_for_condition(
+        lambda: "/" in httpx.get("http://localhost:8000/-/routes").json()
+    )
+
+    if router_times_out:
+        response = httpx.post("http://localhost:8000/v1/chat", timeout=30)
+        assert response.headers["x-serve-reason"] == "router_timeout"
+    else:
+        with socket.create_connection(("localhost", 8000)) as client:
+            client.sendall(
+                b"POST /v1/chat HTTP/1.1\r\nHost: serve\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            wait_for_condition(lambda: handle.get_state.remote().result()[0])
+
+    wait_for_condition(
+        lambda: handle.get_state.remote().result() == (True, True), timeout=10
+    )
+
+
 @pytest.mark.parametrize("declarative", [False, True])
 def test_router_application_target_has_no_public_route(ray_shutdown, declarative):
     """Only a router application reaches an application marked as its target.

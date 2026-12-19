@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -299,6 +300,8 @@ class FakeRouter:
         self.response_headers: Dict[str, str] = {}
         self.stream_response = False
         self.delay_s = 0.0
+        # Set when the proxy closes the connection while this router waits.
+        self.disconnected = threading.Event()
         app = FastAPI()
 
         @app.get("/-/healthz")
@@ -322,7 +325,12 @@ class FakeRouter:
                     "headers": dict(request.headers),
                 }
             )
-            await asyncio.sleep(self.delay_s)
+            deadline = time.monotonic() + self.delay_s
+            while time.monotonic() < deadline:
+                if await request.is_disconnected():
+                    self.disconnected.set()
+                    return Response(status_code=499)
+                await asyncio.sleep(0.05)
             status, body = self.response
             if self.stream_response:
                 midpoint = len(body) // 2
@@ -873,6 +881,37 @@ async def test_fails_closed_when_router_times_out(monkeypatch):
         assert resp.status_code == 503
         assert resp.headers["x-serve-reason"] == "router_timeout"
         assert time.monotonic() - start < 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_times_out", [False, True])
+async def test_router_connection_closes_when_request_is_abandoned(router_times_out):
+    """The proxy closes its connection to the router when the route times out or
+    the client goes away, so the router can cancel the work it does for the
+    request."""
+    route_timeout_s = 1 if router_times_out else 30
+    async with _router_cluster(router_route_timeout_s=route_timeout_s) as (
+        url,
+        router,
+        _,
+    ):
+        router.decide("model-a", "a1")
+        router.delay_s = 20
+        start = time.monotonic()
+
+        if router_times_out:
+            assert _chat(url, {}).headers["x-serve-reason"] == "router_timeout"
+        else:
+            host, port = url.removeprefix("http://").split(":")
+            with socket.create_connection((host, int(port))) as client:
+                client.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: serve\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                )
+                await async_wait_for_condition(lambda: router.calls, timeout=5)
+
+        assert router.disconnected.wait(timeout=5)
+        assert time.monotonic() - start < 5
 
 
 @pytest.mark.asyncio
