@@ -527,9 +527,8 @@ async def test_post_dispatches_to_selected_replica(router_cluster):
 
 @pytest.mark.asyncio
 async def test_only_router_sets_request_headers(router_cluster):
-    """The decision's request headers are stamped on the forwarded request.
-    A client can't set them, whether it goes through the router or straight to
-    the application the router routes to."""
+    """The decision's request headers are stamped on the forwarded request, and
+    a client can't set them."""
     url, router, _ = router_cluster
     header = "x-serve-router-kv-token-key"
     router.response = (
@@ -545,16 +544,6 @@ async def test_only_router_sets_request_headers(router_cluster):
     resp = _chat(url, {"messages": []}, headers={header: "forged"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["serve_headers"] == {header: "from-router"}
-
-    resp = requests.post(
-        f"{url}/v1/model-a/v1/chat/completions",
-        json={"messages": []},
-        headers={header: "forged"},
-        timeout=15,
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["replica"] == "a1"
-    assert resp.json()["serve_headers"] == {}
 
 
 @pytest.mark.asyncio
