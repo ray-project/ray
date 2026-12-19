@@ -327,6 +327,89 @@ def test_write_sql_many_rows(num_blocks: int, temp_database: str):
     assert result.fetchall() == [(i,) for i in range(1000)]
 
 
+@pytest.mark.parametrize(
+    "kwargs, expected_rows_per_call",
+    [
+        # The default is 128 rows per call.
+        ({}, [128, 128, 44]),
+        ({"batch_size": 100}, [100, 100, 100]),
+        # A remainder smaller than the batch is still written.
+        ({"batch_size": 250}, [250, 50]),
+        ({"batch_size": 1000}, [300]),
+        ({"batch_size": 1}, [1] * 300),
+    ],
+)
+def test_write_sql_batch_size(temp_database: str, kwargs, expected_rows_per_call):
+    with sqlite3.connect(temp_database) as db:
+        db.execute("CREATE TABLE test(id)")
+    rows_per_call = []
+
+    class RecordingCursor(sqlite3.Cursor):
+        def executemany(self, sql, values):
+            rows_per_call.append(len(values))
+            return super().executemany(sql, values)
+
+    class RecordingConnection:
+        def __init__(self):
+            self._connection = sqlite3.connect(temp_database)
+
+        def cursor(self):
+            return self._connection.cursor(RecordingCursor)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    sink = SQLDatasink(
+        "INSERT INTO test VALUES(?)",
+        RecordingConnection,
+        column_names=["id"],
+        **kwargs,
+    )
+    sink.write(
+        [pa.table({"id": list(range(300))})],
+        TaskContext(task_idx=0, op_name="Write"),
+    )
+
+    assert rows_per_call == expected_rows_per_call
+    with sqlite3.connect(temp_database) as db:
+        assert db.execute("SELECT * FROM test ORDER BY id").fetchall() == [
+            (i,) for i in range(300)
+        ]
+
+
+@pytest.mark.parametrize("num_blocks", (1, 20))
+def test_write_sql_many_rows_with_batch_size(num_blocks: int, temp_database: str):
+    connection = sqlite3.connect(temp_database)
+    connection.cursor().execute("CREATE TABLE test(id)")
+    dataset = ray.data.range(1000).repartition(num_blocks)
+
+    dataset.write_sql(
+        "INSERT INTO test VALUES(?)",
+        lambda: sqlite3.connect(temp_database),
+        batch_size=300,
+    )
+
+    result = connection.cursor().execute("SELECT * FROM test ORDER BY id")
+    assert result.fetchall() == [(i,) for i in range(1000)]
+
+
+@pytest.mark.parametrize("batch_size", (0, -1, None, 1.5))
+def test_write_sql_invalid_batch_size(batch_size, temp_database: str):
+    with sqlite3.connect(temp_database) as db:
+        db.execute("CREATE TABLE test(id)")
+    dataset = ray.data.range(1)
+
+    with pytest.raises(ValueError, match="`batch_size` must be a positive integer"):
+        dataset.write_sql(
+            "INSERT INTO test VALUES(?)",
+            lambda: sqlite3.connect(temp_database),
+            batch_size=batch_size,
+        )
+
+    with sqlite3.connect(temp_database) as db:
+        assert db.execute("SELECT * FROM test").fetchall() == []
+
+
 def test_write_sql_nonexistant_table(temp_database: str):
     dataset = ray.data.range(1)
     with pytest.raises(sqlite3.OperationalError):

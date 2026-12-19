@@ -10,18 +10,21 @@ if TYPE_CHECKING:
 
 
 class SQLDatasink(Datasink[Optional[List[str]]]):
-
-    _MAX_ROWS_PER_WRITE = 128
-
     def __init__(
         self,
         sql: str,
         connection_factory: Callable[[], Connection],
         column_names: Optional[List[str]],
+        batch_size: int = 128,
     ):
+        if not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(
+                f"`batch_size` must be a positive integer, got {batch_size}."
+            )
         self.sql = sql
         self.connection_factory = connection_factory
         self.column_names = column_names
+        self.batch_size = batch_size
 
     def write(
         self,
@@ -54,8 +57,8 @@ class SQLDatasink(Datasink[Optional[List[str]]]):
                 values = []
                 for row in block_accessor.iter_rows(public_row_format=False):
                     values.append(tuple(row[name] for name in column_names))
-                    assert len(values) <= self._MAX_ROWS_PER_WRITE, len(values)
-                    if len(values) == self._MAX_ROWS_PER_WRITE:
+                    assert len(values) <= self.batch_size, len(values)
+                    if len(values) == self.batch_size:
                         cursor.executemany(self.sql, values)
                         values = []
 
