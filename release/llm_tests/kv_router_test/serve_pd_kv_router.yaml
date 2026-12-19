@@ -2,11 +2,10 @@
 # prefill and two decode replicas, and a router application in front of it.
 #
 # Requires RAY_SERVE_ENABLE_HA_PROXY=1 and
-# RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING=1. The router runs prefill before it
-# answers HAProxy, so keep RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S
-# above your longest prefill.
+# RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING=1.
 applications:
-  # The router application routes to the application with this name.
+  # The router application routes to the application named by its
+  # backend_app_name argument, pd-backend by default.
   - name: pd-backend
     route_prefix: /pd-backend
     import_path: ray.serve.llm:build_pd_openai_app

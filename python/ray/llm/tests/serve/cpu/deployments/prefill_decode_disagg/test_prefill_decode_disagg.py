@@ -28,6 +28,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
 from ray.llm._internal.serve.serving_patterns.prefill_decode.builder import (
     PDServingArgs,
     build_pd_openai_app,
+    build_pd_router_app,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDDecodeServer,
@@ -1121,6 +1122,37 @@ class TestBuildPDOpenaiApp:
         assert ingress_deployment.ray_actor_options["num_cpus"] == 8
         assert ingress_deployment.ray_actor_options["memory"] == 4096
         assert ingress_deployment._deployment_config.max_ongoing_requests == 300
+
+
+@pytest.mark.parametrize(
+    "router_args,backend_app_name,route_timeout_s",
+    [
+        ({}, "pd-backend", 600),
+        ({"backend_app_name": "pd-qwen", "route_timeout_s": 900}, "pd-qwen", 900),
+    ],
+)
+def test_pd_router_app_backend_and_route_timeout(
+    router_args, backend_app_name, route_timeout_s
+):
+    """The P/D router routes to the named backend application. HAProxy waits
+    route_timeout_s for its decision, and its replicas drain for as long."""
+    llm_config = {
+        "model_loading_config": {"model_id": "test-model"},
+        "engine_kwargs": {
+            "kv_transfer_config": {
+                "kv_connector": "NixlConnector",
+                "kv_role": "kv_both",
+            }
+        },
+    }
+    app = build_pd_router_app(
+        {"prefill_config": llm_config, "decode_config": llm_config, **router_args}
+    )
+
+    router = app._bound_deployment
+    assert router.init_kwargs["backend_app_name"] == backend_app_name
+    assert app._router_route_timeout_s == route_timeout_s
+    assert router._deployment_config.graceful_shutdown_timeout_s == route_timeout_s
 
 
 if __name__ == "__main__":

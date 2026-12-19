@@ -283,6 +283,23 @@ def build_pd_openai_app(pd_serving_args: dict) -> Application:
     )
 
 
+class PDRouterServingArgs(PDServingArgs):
+    """Schema for the KV-aware P/D router application's args: the P/D serving
+    args of its backend, plus the router's own options."""
+
+    backend_app_name: str = Field(
+        "pd-backend",
+        description="Name of the application that build_pd_openai_app deploys "
+        "from the same args. The router routes to it.",
+    )
+    route_timeout_s: float = Field(
+        600,
+        description="How long HAProxy waits for the router's decision, which "
+        "includes the request's prefill. It's also the router replicas' default "
+        "graceful_shutdown_timeout_s, so a router drain doesn't cut prefills.",
+    )
+
+
 def _get_pd_deployment_name(prefix: str, llm_config: LLMConfig) -> str:
     name = llm_config.deployment_config.get("name", _get_deployment_name(llm_config))
     return prefix + name
@@ -292,18 +309,20 @@ def build_pd_router_app(pd_serving_args: dict) -> Application:
     """Build the router application for a KV-aware P/D backend.
 
     Deploy the backend built by ``build_pd_openai_app`` from the same args as
-    the ``pd-backend`` application, which this router routes to.
+    the application named ``backend_app_name``, which this router routes to.
     """
     from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_router import (
         LLMPDRouter,
     )
 
-    config = PDServingArgs.model_validate(pd_serving_args)
+    config = PDRouterServingArgs.model_validate(pd_serving_args)
     options = maybe_apply_llm_deployment_config_defaults(
         {
             # A route call stays open while prefill runs, so leave the number
             # of concurrent calls effectively uncapped.
             "max_ongoing_requests": DEFAULT_MAX_ONGOING_REQUESTS,
+            # A draining router replica waits for its route calls to finish.
+            "graceful_shutdown_timeout_s": config.route_timeout_s,
             "ray_actor_options": {
                 "num_cpus": 0,
                 # The router tokenizes like the engines do, so it gets their
@@ -318,9 +337,16 @@ def build_pd_router_app(pd_serving_args: dict) -> Application:
         config.ingress_deployment_config,
     )
     options.setdefault("name", "LLMRouter")
-    return serve.deployment(LLMPDRouter, **options).bind(
-        prefill_deployment=_get_pd_deployment_name("Prefill:", config.prefill_config),
-        decode_deployment=_get_pd_deployment_name("Decode:", config.decode_config),
-        prefill_config=config.prefill_config,
-        decode_config=config.decode_config,
+    return (
+        serve.deployment(LLMPDRouter, **options)
+        .bind(
+            backend_app_name=config.backend_app_name,
+            prefill_deployment=_get_pd_deployment_name(
+                "Prefill:", config.prefill_config
+            ),
+            decode_deployment=_get_pd_deployment_name("Decode:", config.decode_config),
+            prefill_config=config.prefill_config,
+            decode_config=config.decode_config,
+        )
+        ._with_router_route_timeout(config.route_timeout_s)
     )

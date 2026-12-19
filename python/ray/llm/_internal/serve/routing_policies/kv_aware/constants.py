@@ -20,8 +20,6 @@ KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 # It carries prefill's KV transfer params (base64 JSON), or is empty when the
 # router didn't run prefill and decode should serve the whole request.
 KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
-# P/D: name of the backend application the P/D router application routes to.
-PD_BACKEND_APP_NAME = "pd-backend"
 
 # How each P/D stage's selection service costs a replica. The lowest cost wins.
 # - Prefill: queued prefill tokens plus the request's uncached tokens. The scale

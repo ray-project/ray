@@ -22,7 +22,6 @@ from ray.llm._internal.serve.core.ingress.router import (
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DECODE_SELECTION_SVC_ENV,
     KV_TRANSFER_PARAMS_HEADER,
-    PD_BACKEND_APP_NAME,
     PREFILL_SELECTION_SVC_ENV,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
@@ -56,19 +55,19 @@ class LLMPDRouter(LLMRouter):
 
     async def __init__(
         self,
+        backend_app_name: str,
         prefill_deployment: str,
         decode_deployment: str,
         prefill_config: LLMConfig,
         decode_config: LLMConfig,
     ):
+        self._backend_app_name = backend_app_name
         self._prefill = serve.get_deployment_handle(
-            prefill_deployment, app_name=PD_BACKEND_APP_NAME
+            prefill_deployment, app_name=backend_app_name
         )
         # LLMRouter's own tracker (self._kv_token_tracker) tracks decode.
         await super().__init__(
-            serve.get_deployment_handle(
-                decode_deployment, app_name=PD_BACKEND_APP_NAME
-            ),
+            serve.get_deployment_handle(decode_deployment, app_name=backend_app_name),
             decode_config,
             selection_svc_env=DECODE_SELECTION_SVC_ENV,
         )
@@ -129,7 +128,7 @@ class LLMPDRouter(LLMRouter):
             else ""
         )
         return {
-            "application": PD_BACKEND_APP_NAME,
+            "application": self._backend_app_name,
             "replica_id": replica_id,
             RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD: headers,
         }
