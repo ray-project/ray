@@ -121,13 +121,13 @@ class _LocalKVTokenTracker(_TestKVTokenTracker):
     no Serve controller in these tests; tests drive _on_deployment_targets
     directly with synthetic replica snapshots."""
 
-    def __init__(self):
+    def __init__(self, selection_svc_env: Optional[Dict[str, str]] = None):
         with patch.object(serve, "get_replica_context") as get_context:
             get_context.return_value.replica_id = ReplicaID(
                 unique_id="local-router",
                 deployment_id=DeploymentID(name="LLMRouter", app_name="app"),
             )
-            super().__init__()
+            super().__init__(selection_svc_env=selection_svc_env)
 
     def _start_replica_tracking(self) -> None:
         pass
@@ -655,6 +655,50 @@ class TestKvEventIngestion:
                 "probe-2", token_ids, [worker_a, worker_b]
             )
             assert selection["worker_id"] == worker_a
+        finally:
+            a.close()
+            b.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "selection_svc_env,cached_replica_wins",
+        [({}, True), ({"DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0"}, False)],
+    )
+    async def test_selection_svc_env_reaches_selection_service(
+        self, selection_svc_env, cached_replica_wins
+    ):
+        """The tracker's selection_svc_env sets its selection service's router
+        config. A caches the prompt but already has a request booked. With the
+        default overlap credit, A's cache outweighs that load. With no credit,
+        the idle replica B wins."""
+        tracker = _LocalKVTokenTracker(selection_svc_env)
+        a = FakeReplica(23927)
+        b = FakeReplica(23928)
+        worker_a = get_worker_id("replica-A")
+        worker_b = get_worker_id("replica-B")
+        try:
+            tracker._on_deployment_targets(
+                targets(
+                    running_replica("replica-A", a.endpoint(), a.replay_endpoint()),
+                    running_replica("replica-B", b.endpoint(), b.replay_endpoint()),
+                )
+            )
+            await wait_registered(tracker, [worker_a, worker_b])
+
+            token_ids = list(range(16 * BLOCK_SIZE))
+            await wait_for_overlap(
+                tracker,
+                token_ids,
+                lambda overlap: overlap.get(worker_a) == 16,
+                publish=lambda: a.publish_stored(range(801, 817), token_ids),
+            )
+            await book_uncached_load(tracker, worker_a, count=1, base=900_000)
+
+            selection = await tracker.select_worker(
+                "probe", token_ids, [worker_a, worker_b]
+            )
+            expected = worker_a if cached_replica_wins else worker_b
+            assert selection["worker_id"] == expected
         finally:
             a.close()
             b.close()
