@@ -106,6 +106,54 @@
     timeout: 5400
     script: python read_from_uris_benchmark.py --sf 10
 
+# Video decoding on CPUs, and on the GPUs' hardware decoders (NVDEC) with
+# decode_device="cuda", on 1 and 4 nodes, to compare the two and see how each
+# scales. The ray-llm image is the release image whose torch and torchcodec
+# are new enough to decode on CUDA.
+- name: "read_videos_{{device}}_decode_{{nodes}}"
+  group: data-reads
+  frequency: manual
+  python: "3.12"
+  matrix:
+    setup:
+      device: [cpu, cuda]
+      nodes: [1_node, 4_nodes]
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      type: llm-cu130
+      post_build_script: byod_data_gpu_video_decode.sh
+      python_depset: data_gpu_video_decode_py312_cu130.lock
+    cluster_compute: gpu_video_decode_{{nodes}}_compute.yaml
+  run:
+    timeout: 3600
+    script: >
+      python read_and_consume_benchmark.py
+      s3://anonymous@ray-example-data/basketball.mp4 --format videos
+      --decode-device {{device}} --iter-bundles --sf 1000
+
+- name: "read_lerobot_{{device}}_decode_{{nodes}}"
+  group: data-reads
+  frequency: manual
+  python: "3.12"
+  matrix:
+    setup:
+      device: [cpu, cuda]
+      nodes: [1_node, 4_nodes]
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      type: llm-cu130
+      post_build_script: byod_data_gpu_video_decode.sh
+      python_depset: data_gpu_video_decode_py312_cu130.lock
+    cluster_compute: gpu_video_decode_{{nodes}}_compute.yaml
+  run:
+    timeout: 3600
+    script: >
+      python read_and_consume_benchmark.py
+      s3://anonymous@ray-example-data/lerobot/libero-mini --format lerobot
+      --decode-device {{device}} --iter-bundles --sf 500
+
 ###############
 # Writing tests
 ###############
