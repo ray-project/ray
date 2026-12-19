@@ -42,6 +42,30 @@ def maybe_convert_ndarray_to_list(
     return params
 
 
+def drop_none_values(params: Any) -> Any:
+    """Recursively drop dict entries whose value is None.
+
+    When rows in one block carry different nested dicts (for example different
+    JSON schemas in ``structured_outputs``), Arrow unifies them into one struct
+    type, and each row comes back with the other rows' keys set to None. A schema
+    such as ``{"properties": {"name": {...}, "status": None}}`` is invalid, so the
+    structured output backend rejects it. Arrow can't tell these keys from a key
+    the user set to None on purpose, so both are dropped. None items inside lists
+    are kept, so ``"enum": ["a", None]`` is unchanged.
+
+    Args:
+        params: The parameters to clean.
+
+    Returns:
+        The parameters without None-valued dict entries.
+    """
+    if isinstance(params, dict):
+        return {k: drop_none_values(v) for k, v in params.items() if v is not None}
+    if isinstance(params, list):
+        return [drop_none_values(v) for v in params]
+    return params
+
+
 def to_token_id_list(value: Any, name: str) -> List[int]:
     """Validate that `value` is a list of integer token IDs and return it as one.
 
