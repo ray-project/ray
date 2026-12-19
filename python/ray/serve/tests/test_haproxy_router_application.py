@@ -958,6 +958,47 @@ async def test_truncated_body_is_marked_and_forwarded_whole(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body_fills_buffer", [False, True])
+async def test_large_request_header(monkeypatch, body_fills_buffer):
+    """A large header from the router reaches the replica. When the body leaves
+    no room in the routing buffer for it, the request fails instead of reaching
+    the replica without the header."""
+    bufsize = 256 * 1024
+    monkeypatch.setattr(
+        "ray.serve._private.haproxy.RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE",
+        bufsize,
+    )
+    header = "x-serve-router-kv-transfer-params"
+    value = "A" * (64 * 1024)
+    raw = json.dumps({"pad": "x" * (bufsize - 4096 if body_fills_buffer else 0)})
+    async with _router_cluster() as (url, router, _):
+        router.response = (
+            200,
+            json.dumps(
+                {
+                    "application": "model-a",
+                    "replica_id": _replica_id("model-a", "a1"),
+                    "request_headers": {header: value},
+                }
+            ),
+        )
+        resp = requests.post(
+            f"{url}/v1/chat/completions",
+            data=raw,
+            headers={"content-type": "application/json"},
+            timeout=15,
+        )
+
+        if body_fills_buffer:
+            assert resp.status_code == 503
+            assert resp.headers["x-serve-reason"] == "request_headers_too_large"
+        else:
+            assert resp.status_code == 200, resp.text[:500]
+            assert resp.json()["body"] == raw
+            assert resp.json()["serve_headers"] == {header: value}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_fallback", [True, False])
 async def test_scaled_to_zero_router(with_fallback):
     """With no router replicas HAProxy asks the fallback proxy, else 503s."""

@@ -213,7 +213,9 @@ local function route(txn, router)
     end
     txn:set_var("txn.serve_deployment", target.d)
 
-    set_router_response_headers(txn, response_body)
+    if not set_router_response_headers(txn, response_body) then
+        return fail(txn, "request_headers_too_large")
+    end
     txn.http:req_set_path(moved_path(txn.sf:path(), router.p, target.p))
     txn:set_var("txn.router_backend", target.b)
     -- A replica this proxy doesn't know yet, or one that is down, falls back to

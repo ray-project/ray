@@ -114,7 +114,10 @@ local function route(txn, app, pool, replica_map)
         return
     end
 
-    set_router_response_headers(txn, response_body)
+    if not set_router_response_headers(txn, response_body) then
+        txn:set_var("txn.ingress_request_router_failed", "request_headers_too_large")
+        return
+    end
     txn:set_var("txn.ingress_request_router_target", server_name)
     txn:set_var("txn.via_ingress_request_router", true)
 end
