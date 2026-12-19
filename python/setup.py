@@ -30,6 +30,7 @@ BUILD_CORE = os.getenv("RAY_BUILD_CORE", "1") == "1"
 BUILD_JAVA = os.getenv("RAY_INSTALL_JAVA", "0") == "1"
 BUILD_CPP = os.getenv("RAY_DISABLE_EXTRA_CPP") != "1"
 BUILD_REDIS = os.getenv("RAY_BUILD_REDIS", "1") == "1"
+BUILD_AZURE_REDIS_AUTH = os.getenv("RAY_BUILD_AZURE_REDIS_AUTH", "0") == "1"
 SKIP_BAZEL_BUILD = os.getenv("SKIP_BAZEL_BUILD") == "1"
 BAZEL_ARGS = os.getenv("BAZEL_ARGS")
 BAZEL_LIMIT_CPUS = os.getenv("BAZEL_LIMIT_CPUS")
@@ -153,6 +154,16 @@ ray_files = [
 
 if sys.platform == "linux":
     ray_files.append("ray/core/libjemalloc.so")
+
+if BUILD_AZURE_REDIS_AUTH:
+    if sys.platform != "linux":
+        raise RuntimeError("The Azure Redis authentication helper is Linux-only")
+    ray_files.append("ray/core/src/ray/gcs/azure_redis_auth")
+    ray_files += [
+        "ray/core/src/ray/gcs/azure_redis_auth_licenses/azure/LICENSE.txt",
+        "ray/core/src/ray/gcs/azure_redis_auth_licenses/curl/COPYING",
+        "ray/core/src/ray/gcs/azure_redis_auth_licenses/openssl/LICENSE.txt",
+    ]
 
 if BUILD_JAVA or os.path.exists(os.path.join(ROOT_DIR, "ray/jars/ray_dist.jar")):
     ray_files.append("ray/jars/ray_dist.jar")
@@ -525,6 +536,8 @@ def build(build_python, build_java, build_cpp, build_redis):
         bazel_targets.append("//java:gen_ray_java_pkg")
     if build_redis:
         bazel_targets.append("//:gen_redis_pkg")
+    if BUILD_AZURE_REDIS_AUTH and not SKIP_BAZEL_BUILD:
+        bazel_targets.append("//:gen_azure_redis_auth_pkg")
 
     if not bazel_targets:
         return

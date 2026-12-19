@@ -1,0 +1,18 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+cc_binary(
+    name = "azure_redis_auth",
+    srcs = ["main.cc"],
+    linkopts = [
+        "-pthread",
+        "-ldl",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//:__pkg__"],
+    deps = [
+        "//src/ray/util:clock",
+        "@com_github_azure_azure_sdk_for_cpp//:azure_identity",
+        "@com_github_curl_curl//:curl",
+        "@entra_openssl//:openssl",
+    ],
+)
