@@ -184,7 +184,12 @@ void OpenTelemetryMetricRecorder::Start(const std::string &endpoint,
   // process, the recorder may be initialized and shut down multiple times (e.g., repeated
   // calls to ray.init() and ray.shutdown()). In such cases, is_shutdown_ may already be
   // true when we reach this point (leaking from the previous ray cluster). Resetting it
-  // to false ensures that the newly added metric reader will be shut down correctly.
+  // to false and tracking the reader explicitly ensures that Shutdown() stops the new
+  // reader even after MeterProvider::Shutdown() has already been called once.
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    metric_readers_.push_back(reader.get());
+  }
   is_shutdown_ = false;
   meter_provider_->AddMetricReader(std::move(reader));
 }
@@ -204,7 +209,18 @@ bool OpenTelemetryMetricRecorder::ForceFlush(std::chrono::microseconds timeout) 
   if (is_shutdown_.load()) {
     return false;
   }
-  return meter_provider_->ForceFlush(timeout);
+  bool ok = meter_provider_->ForceFlush(timeout);
+  std::vector<opentelemetry::sdk::metrics::MetricReader *> readers;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    readers = metric_readers_;
+  }
+  for (auto *reader : readers) {
+    if (reader && !reader->ForceFlush(timeout)) {
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 void OpenTelemetryMetricRecorder::Shutdown() {
@@ -213,8 +229,24 @@ void OpenTelemetryMetricRecorder::Shutdown() {
     // Already shut down, skip
     return;
   }
+  std::vector<opentelemetry::sdk::metrics::MetricReader *> readers;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    readers.swap(metric_readers_);
+  }
   meter_provider_->ForceFlush();
   meter_provider_->Shutdown();
+  // MeterProvider::Shutdown() is a one-shot operation in opentelemetry-cpp: once it
+  // has been called on the first ray.shutdown(), subsequent MeterProvider::Shutdown()
+  // calls become no-ops and leave readers added in later Start() calls running.
+  // Explicitly flush and shut down every tracked reader so its background thread
+  // always stops before Shutdown() returns.
+  for (auto *reader : readers) {
+    if (reader) {
+      reader->ForceFlush();
+      reader->Shutdown();
+    }
+  }
 }
 
 void OpenTelemetryMetricRecorder::CollectGaugeMetricValues(
