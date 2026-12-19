@@ -26,11 +26,11 @@ class PlacementGroupSchedulingStrategy:
         """Initialize a ``PlacementGroupSchedulingStrategy``.
 
         Args:
-            placement_group: the placement group this actor belongs to,
-                or None if it doesn't belong to any group.
-            placement_group_bundle_index: the index of the bundle
-                if the actor belongs to a placement group, which may be -1 to
-                specify any available bundle.
+            placement_group: The placement group for the task or actor,
+                or None for no placement group.
+            placement_group_bundle_index: The index of the bundle, or -1 for
+                any eligible bundle. Ray raises ``ValueError`` at submission
+                if the requested resources exceed the selected bundle's capacity.
             placement_group_capture_child_tasks: Whether or not children tasks
                 of this actor should implicitly use the same placement group
                 as its parent. It is False by default.
