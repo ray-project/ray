@@ -188,6 +188,23 @@ def parse_image_ref(image_ref: str) -> Tuple[str, str, str]:
 _CACHE_NAME_READABLE_CHARS = 128
 
 
+def is_local_image(image: str) -> bool:
+    """Whether ``image`` names a tar archive on the node rather than a
+    registry image.
+
+    By its spelling only, as ``image_cache_name`` decides: a path, or a name
+    ending in ``.tar``. A file in the working directory named like an image,
+    such as ``python``, doesn't make ``python`` a local archive.
+
+    Args:
+        image: Container image reference or path to a local tar archive.
+
+    Returns:
+        True for a local tar archive.
+    """
+    return image.endswith(".tar") or image.startswith(("/", "./", "../"))
+
+
 def image_cache_name(image: str) -> str:
     """Name of an image's entry in the image cache.
 
@@ -202,19 +219,26 @@ def image_cache_name(image: str) -> str:
     The name depends on the string alone, not on which files exist, so the
     pin a pull takes and its later release always agree on it.
 
+    A local archive's name ends in a hash of its absolute path and
+    ``-local``, which a registry reference's name, ending in its own hash,
+    never does. So an archive can't take over a registry image's entry
+    whatever its file is named, and two archives with the same file name
+    keep separate entries.
+
     Args:
         image: Container image reference or path to a local tar archive.
 
     Returns:
         A name that is safe as a directory and file name.
     """
-    if (
-        not isinstance(image, str)
-        or not image.strip()
-        or image.endswith(".tar")
-        or image.startswith(("/", "./", "../"))
-    ):
+    if not isinstance(image, str) or not image.strip():
         return sanitize_image_name(image)
+    if is_local_image(image):
+        path_hash = hashlib.sha256(os.path.abspath(image).encode("utf-8")).hexdigest()[
+            :16
+        ]
+        name = sanitize_image_name(image)[:_CACHE_NAME_READABLE_CHARS]
+        return f"{name}-{path_hash}-local"
     registry, repo, reference = parse_image_ref(image)
     if registry == "registry-1.docker.io":
         registry = "docker.io"
@@ -1793,12 +1817,7 @@ def _extract_image_layers(
                 f"Failed to extract local image archive '{image}': {err}"
             ) from err
         return ownership
-    if (
-        image.endswith(".tar")
-        or image.startswith("/")
-        or image.startswith("./")
-        or image.startswith("../")
-    ):
+    if is_local_image(image):
         raise SandboxCreationError(f"Local image archive '{image}' not found.")
     try:
         registry, repo, reference = parse_image_ref(image)

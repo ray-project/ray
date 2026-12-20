@@ -103,10 +103,28 @@ def test_image_cache_name_normalizes_registry_spellings():
     assert image_cache_name("localhost:5000/app").startswith(
         "localhost_5000_app_latest-"
     )
-    # Local archives keep their file name.
-    assert (
-        image_cache_name("/tmp/ray/sandbox/images/ubuntu_22.04.tar") == "ubuntu_22.04"
+    # Local archives keep their file name, with their path's hash.
+    local = image_cache_name("/tmp/ray/sandbox/images/ubuntu_22.04.tar")
+    assert re.fullmatch(r"ubuntu_22\.04-[0-9a-f]{16}-local", local)
+
+
+def test_local_archive_cannot_take_a_registry_images_cache_entry(tmp_path):
+    """An archive named after a registry image's cache entry, or after another
+    archive, gets an entry of its own."""
+    registry_name = image_cache_name("busybox:latest")
+    images_dir = tmp_path / "images"
+    for directory in ("a", "b"):
+        archive = tmp_path / directory / f"{registry_name}.tar"
+        archive.parent.mkdir()
+        _write_sample_tar(archive)
+    first = pull_and_extract_container_image(
+        str(tmp_path / "a" / f"{registry_name}.tar"), images_dir=str(images_dir)
     )
+    second = pull_and_extract_container_image(
+        str(tmp_path / "b" / f"{registry_name}.tar"), images_dir=str(images_dir)
+    )
+    assert len({os.path.basename(first), os.path.basename(second), registry_name}) == 3
+    assert not (images_dir / registry_name).exists()
 
 
 def test_image_cache_name_keeps_references_apart():
@@ -464,7 +482,7 @@ def test_eviction_takes_an_image_with_a_long_name(tmp_path):
 
 
 def test_eviction_takes_an_image_whose_name_ends_in_tar(tmp_path):
-    """An archive named foo.tar.tar caches as foo.tar, which eviction still
+    """An archive named foo.tar.tar caches under foo.tar, which eviction still
     takes for a cached image."""
     local_tar = tmp_path / "sample.tar.tar"
     _write_sample_tar(local_tar)
@@ -472,7 +490,7 @@ def test_eviction_takes_an_image_whose_name_ends_in_tar(tmp_path):
     image_dir = pull_and_extract_container_image(
         str(local_tar), images_dir=str(images_dir)
     )
-    assert os.path.basename(image_dir) == "sample.tar"
+    assert os.path.basename(image_dir).startswith("sample.tar-")
 
     image_utils.evict_least_recently_used_images(str(images_dir), 0)
     assert not os.path.exists(image_dir)

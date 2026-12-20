@@ -40,6 +40,7 @@ from ray.experimental.sandbox._internal.cgroup import (
 from ray.experimental.sandbox._internal.image_utils import (
     ROOTFS_IMAGE,
     erofs_superblock_fingerprint,
+    is_local_image,
 )
 from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
@@ -47,13 +48,16 @@ from ray.experimental.sandbox.backend.base import (
     SandboxStatus,
 )
 from ray.experimental.sandbox.backend.checkpoint_utils import (
+    MAX_HOSTS_BYTES,
     CheckpointPath,
     StagedCheckpoint,
     build_restored_config,
+    checkpoint_subdir,
     copy_fs_tree,
     create_manifest,
     get_current_node_id,
     load_checkpoint_manifest,
+    read_checkpoint_file,
 )
 from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
@@ -629,6 +633,43 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
         )
         return False
     return True
+
+
+def _refuse_unconfirmed_host_access(
+    checkpoint_path: str, config: SandboxConfig, overrides: Dict[str, Any]
+) -> None:
+    """Refuse a checkpoint that hands its sandbox the node's own files or
+    network, unless the caller asks for them too.
+
+    A local image archive and ``mounts`` name files on the node, and
+    ``network="host"`` is the node's network. A checkpoint is only files,
+    which may have come from elsewhere, so restore takes those values from
+    it only when the caller passes the same ones, as a create would need.
+
+    Args:
+        checkpoint_path: The checkpoint directory, for the error message.
+        config: The config restore built from the checkpoint's manifest.
+        overrides: The options the caller passed to restore.
+
+    Raises:
+        SandboxError: If the checkpoint's config holds one the caller didn't
+            pass.
+    """
+    unconfirmed = []
+    # Whatever a pull would take for a local archive.
+    local_image = is_local_image(config.image) or os.path.isfile(config.image)
+    if local_image and overrides.get("image") is None:
+        unconfirmed.append(f"image={config.image!r}")
+    if config.mounts and overrides.get("mounts") is None:
+        unconfirmed.append(f"mounts={config.mounts!r}")
+    if config.network == "host" and overrides.get("network") is None:
+        unconfirmed.append("network='host'")
+    if unconfirmed:
+        raise SandboxError(
+            f"The checkpoint at '{checkpoint_path}' gives its sandbox access "
+            f"to this node through {', '.join(unconfirmed)}. To restore it, "
+            "pass the same value to confirm."
+        )
 
 
 class GVisorSandboxBackend(BaseSandboxBackend):
@@ -2156,7 +2197,11 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         if not os.path.exists(checkpoint_path):
             raise SandboxError(f"Checkpoint path does not exist: '{checkpoint_path}'")
 
-        manifest, state_dir = load_checkpoint_manifest(checkpoint_path)
+        # Restore runs as root and acts on what the checkpoint says, so it
+        # takes only a checkpoint that no one else could have written.
+        manifest, state_dir = load_checkpoint_manifest(
+            checkpoint_path, require_owned=True
+        )
         config = build_restored_config(
             manifest,
             cpu=cpu,
@@ -2164,6 +2209,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
+        _refuse_unconfirmed_host_access(checkpoint_path, config, kwargs)
 
         is_remote = (
             remote if remote is not None else bool(manifest.get("remote", False))
@@ -2289,8 +2335,12 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             rootfs_dir = os.path.join(root_dir, "rootfs")
             os.makedirs(rootfs_dir, exist_ok=True)
             for cand in ("rootfs", "upper"):
-                saved_rootfs = os.path.join(checkpoint_path, "fs", cand)
-                if os.path.isdir(saved_rootfs):
+                # Copied without following a link at fs/ or fs/<cand>, which
+                # would copy whatever node directory it names.
+                saved_rootfs = checkpoint_subdir(
+                    checkpoint_path, "fs", cand, require_owned=True
+                )
+                if saved_rootfs is not None:
                     copy_fs_tree(
                         saved_rootfs,
                         rootfs_dir,
@@ -2305,10 +2355,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         # Step 5: Generate the OCI bundle from the restored configuration.
         rootfs_overlay = self._prepare_bundle(config, root_dir, container_cwd)
         # /etc/hosts is writable inside the sandbox; keep its checkpointed
-        # contents over the freshly generated file.
-        saved_hosts = os.path.join(checkpoint_path, "hosts")
-        if os.path.isfile(saved_hosts):
-            shutil.copy2(saved_hosts, os.path.join(root_dir, "hosts"))
+        # contents over the freshly generated file. Only its contents: a
+        # link would copy the node file it names into the sandbox, and the
+        # checkpointed file's mode bits stay behind.
+        saved_hosts = read_checkpoint_file(
+            checkpoint_path, "hosts", MAX_HOSTS_BYTES, require_owned=True
+        )
+        if saved_hosts is not None:
+            with open(os.path.join(root_dir, "hosts"), "wb") as f:
+                f.write(saved_hosts)
         return image_dir, container_cwd, rootfs_overlay
 
     def _runsc_base_args(self, config: SandboxConfig) -> List[str]:
