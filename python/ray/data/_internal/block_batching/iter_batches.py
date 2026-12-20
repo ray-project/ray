@@ -126,6 +126,7 @@ class BatchIterator:
             formatting to be overlapped with the UDF. Defaults to 1.
         prefetch_bytes_callback: A callback to report prefetched bytes to the executor's
             resource manager.
+        verify_input_block_rows: Check fetched rows against dataset metadata.
         preserve_order: Whether to maintain the original order that the batches
             were formed from the blocks (e.g., the input block order).
             This only takes effect in the case that the format/collate threadpool
@@ -152,6 +153,7 @@ class BatchIterator:
         prefetch_batches: int = 1,
         prefetch_bytes_callback: Optional[Callable[[int], None]] = None,
         preserve_order: bool = False,
+        verify_input_block_rows: bool = False,
     ):
         self._ref_bundles = ref_bundles
         self._stats = stats
@@ -165,9 +167,7 @@ class BatchIterator:
         self._shuffle_seed = shuffle_seed
         self._ensure_copy = ensure_copy
         self._prefetch_batches = prefetch_batches
-        self._verify_input_block_rows = DataContext.get_current().get_config(
-            "execution.verify_input_block_rows", False
-        )
+        self._verify_input_block_rows = verify_input_block_rows
         self._prefetch_bytes_callback = prefetch_bytes_callback
         self._preserve_order = preserve_order
 

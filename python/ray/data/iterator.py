@@ -337,6 +337,7 @@ class DataIterator(abc.ABC):
             # _iterator_gen is called.
             # This allows multiple iterations of the dataset without
             # needing to explicitly call `iter_batches()` multiple times.
+            context = self.get_context()
             batch_iterator, stats, executor, dataset_tags = self._create_batch_source(
                 batch_size=batch_size,
                 batch_format=batch_format,
@@ -346,7 +347,10 @@ class DataIterator(abc.ABC):
                 shuffle_buffer_min_size=local_shuffle_buffer_size,
                 shuffle_seed=local_shuffle_seed,
                 prefetch_batches=prefetch_batches,
-                preserve_order=self.get_context().execution_options.preserve_order,
+                preserve_order=context.execution_options.preserve_order,
+                verify_input_block_rows=context.get_config(
+                    "execution.verify_input_block_rows", False
+                ),
             )
 
             if stats:

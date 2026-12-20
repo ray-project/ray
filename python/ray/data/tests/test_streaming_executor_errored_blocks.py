@@ -177,6 +177,32 @@ def test_input_row_mismatch_is_not_a_skippable_error(
         ds.take_all()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("prefetch_batches", [0, 1])
+def test_iterator_row_check_uses_dataset_context(
+    restore_data_context, enabled, prefetch_batches
+):
+    import pyarrow as pa
+
+    from ray.data.exceptions import InputBlockRowCountMismatch
+
+    ctx = ray.data.DataContext.get_current()
+    key = "execution.verify_input_block_rows"
+    ctx.set_config(key, enabled)
+    ds = ray.data.from_arrow(pa.table({"x": [1, 2, 3]}))
+    # Simulate metadata recorded before a replay produced one fewer row.
+    entry = ds._logical_plan.dag.input_data[0].blocks[0]
+    object.__setattr__(entry.metadata, "num_rows", 4)
+    ctx.set_config(key, not enabled)
+
+    batches = ds.iter_batches(batch_format="numpy", prefetch_batches=prefetch_batches)
+    if enabled:
+        with pytest.raises(InputBlockRowCountMismatch, match="3 rows, expected 4"):
+            next(iter(batches))
+    else:
+        assert [x for batch in batches for x in batch["x"]] == [1, 2, 3]
+
+
 if __name__ == "__main__":
     import sys
 
