@@ -556,12 +556,14 @@ def pd_broadcast(method, *args):
     return router.broadcast(method, *args).results()
 
 
-def pd_prefill_broadcast(method, **kwargs):
+def pd_prefill_broadcast(method, *, return_exceptions=False, **kwargs):
     """Call a ``PDPrefill`` method on every prefill replica."""
     deployments = serve.status().applications[PD_BACKEND_APP_NAME].deployments
     (prefill,) = [name for name in deployments if name.startswith("Prefill:")]
     handle = serve.get_deployment_handle(prefill, app_name=PD_BACKEND_APP_NAME)
-    return handle.broadcast(method, **kwargs).results()
+    return handle.broadcast(method, **kwargs).results(
+        return_exceptions=return_exceptions
+    )
 
 
 @contextmanager
@@ -572,7 +574,10 @@ def pd_prefill_paused():
     try:
         yield
     finally:
-        pd_prefill_broadcast("resume")
+        # A replica the test killed can't resume.
+        for result in pd_prefill_broadcast("resume", return_exceptions=True):
+            if isinstance(result, Exception) and not isinstance(result, RayActorError):
+                raise result
 
 
 def pd_prefill_unfinished():
@@ -614,33 +619,32 @@ def kill_serve_replica(replica_id):
     ray.kill(ray.get_actor(replica_id, namespace=SERVE_NAMESPACE))
 
 
-@contextmanager
-def haproxy_reloaded():
+PING_APP_NAME = "ping"
+
+
+def reload_haproxy():
     """Deploy ``Ping``, which makes HAProxy reload, and wait until the new
-    HAProxy process serves it. Delete it on exit."""
+    HAProxy process serves it. The caller deletes ``PING_APP_NAME``."""
     module = sys.modules[__name__]
     ray.cloudpickle.register_pickle_by_value(module)
     try:
-        serve.run(Ping.bind(), name="ping", route_prefix="/ping")
+        serve.run(Ping.bind(), name=PING_APP_NAME, route_prefix="/ping")
     finally:
         ray.cloudpickle.unregister_pickle_by_value(module)
-    try:
-        wait_for_condition(
-            lambda: requests.get(f"{PD_URL}/ping", timeout=5).status_code == 200,
-            timeout=60,
-        )
-        yield
-    finally:
-        serve.delete("ping")
+    wait_for_condition(
+        lambda: requests.get(f"{PD_URL}/ping", timeout=5).status_code == 200,
+        timeout=60,
+    )
 
 
-def wait_until_pd_recovered(model, num_routers, num_replicas):
-    """Wait until Serve has replaced a killed replica: every router tracks
-    ``num_replicas`` replicas of each stage, and HAProxy reaches them all."""
+def wait_until_pd_recovered(model, num_routers, num_replicas, killed=()):
+    """Wait until Serve has replaced killed replicas: every router tracks
+    ``num_replicas`` replicas of each stage, none of them in ``killed``, and
+    HAProxy reaches them all."""
     wait_for_condition(
         lambda: len(pd_broadcast("get_picks")) == num_routers
         and all(
-            len(loads) == num_replicas
+            len(loads) == num_replicas and not set(killed) & set(loads)
             for stage in ("prefill", "decode")
             for loads in pd_loads(stage)
         ),

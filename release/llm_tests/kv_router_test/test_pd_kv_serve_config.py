@@ -50,7 +50,7 @@ class TestPDKVServeConfig:
         )
         wait_for_pd_ready(model)
         yield model
-        serve.shutdown()
+        shutdown_serve_and_wait_for_controller()
 
     def test_streamed_completion(self, model):
         with requests.post(
