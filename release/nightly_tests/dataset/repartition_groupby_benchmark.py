@@ -49,8 +49,8 @@ def _verify(ds, rows: int, seed: int) -> None:
     present = np.flatnonzero(counts)
     expected = (present + 1) * counts[present]
     table = ds.to_pandas().sort_values("k")
-    assert table["k"].to_numpy().tolist() == present.tolist()
-    assert table["sum(v)"].to_numpy().tolist() == expected.tolist()
+    np.testing.assert_array_equal(table["k"].to_numpy(), present)
+    np.testing.assert_array_equal(table["sum(v)"].to_numpy(), expected)
 
 
 def parse_args() -> argparse.Namespace:
