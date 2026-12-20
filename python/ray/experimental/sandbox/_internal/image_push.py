@@ -37,6 +37,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     parse_image_ref,
     registry_base_url,
 )
+from ray.experimental.sandbox._internal.registry_guard import RegistryGuard
 from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
 
 logger = logging.getLogger(__name__)
@@ -278,8 +279,13 @@ def push_image(
         )
         missing = [d for d, ok in zip(base_digests, present) if not ok]
         if missing:
+            src_guard = RegistryGuard(registry_base_url(src_registry))
             src_auth = get_registry_auth_headers(
-                src_registry, src_repo, reference=reference, timeout=timeout_seconds
+                src_registry,
+                src_repo,
+                reference=reference,
+                timeout=timeout_seconds,
+                guard=src_guard,
             ).get("Authorization")
             src_url = f"{registry_base_url(src_registry)}/v2/{src_repo}/blobs/"
             with contextlib.closing(
@@ -290,6 +296,7 @@ def push_image(
                     src_auth,
                     timeout_seconds,
                     images_dir,
+                    src_guard,
                 )
             ) as blobs:
                 uploads += [
@@ -512,6 +519,10 @@ class _Repository:
         realm = parameters.get("realm")
         if scheme.lower() != "bearer" or not realm:
             raise SandboxError(f"Cannot authenticate push to '{self._registry}'")
+        try:
+            RegistryGuard(registry_base_url(self._registry)).check_realm(realm)
+        except SandboxCreationError as err:
+            raise SandboxError(str(err)) from err
         params: Dict[str, Union[str, List[str]]] = {"scope": self._scopes}
         if parameters.get("service"):
             params["service"] = parameters["service"]

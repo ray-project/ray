@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,7 @@ from ray.experimental.sandbox._internal.image_utils import (
     pull_and_extract_container_image,
     sanitize_image_name,
 )
+from ray.experimental.sandbox._internal.registry_guard import RegistryGuard
 from ray.experimental.sandbox.exceptions import SandboxCreationError
 
 
@@ -783,7 +785,7 @@ def test_get_registry_auth_headers_success():
             return resp
         raise ValueError(f"Unexpected URL: {url}")
 
-    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+    with patch.object(RegistryGuard, "open", side_effect=mock_urlopen):
         headers = get_registry_auth_headers(
             "registry-1.docker.io", "library/busybox", reference="1.36.0"
         )
@@ -813,7 +815,7 @@ def test_get_registry_auth_headers_case_insensitive_and_query_param_handling():
             return resp
         raise ValueError(f"Unexpected URL: {url}")
 
-    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+    with patch.object(RegistryGuard, "open", side_effect=mock_urlopen):
         headers = get_registry_auth_headers(
             "registry.example.com", "my/repo", reference="v1.0"
         )
@@ -825,7 +827,7 @@ def test_get_registry_auth_headers_case_insensitive_and_query_param_handling():
 
 
 def test_get_registry_auth_headers_no_auth_needed():
-    with patch("urllib.request.urlopen", return_value=MagicMock()):
+    with patch.object(RegistryGuard, "open", return_value=MagicMock()):
         headers = get_registry_auth_headers(
             "localhost:5000", "my/repo", reference="latest"
         )
@@ -1984,24 +1986,25 @@ def test_layer_cache_reuses_blob_when_timestamp_update_fails(tmp_path, error_typ
             urllib.request.Request("http://unused.invalid"),
             30,
             threading.Event(),
+            urllib.request.urlopen,
         ) as blob:
             assert blob.read() == payload
 
 
 def test_layer_cache_cleanup_preserves_download_error(tmp_path):
     error = OSError("download failed")
-    with patch.object(layer_cache.urllib.request, "urlopen", side_effect=error):
-        with patch.object(
-            layer_cache.os, "unlink", side_effect=PermissionError("cleanup denied")
-        ):
-            with pytest.raises(OSError, match="download failed") as raised:
-                layer_cache.fetch_blob(
-                    str(tmp_path),
-                    f"sha256:{'0' * 64}",
-                    urllib.request.Request("http://unused.invalid"),
-                    30,
-                    threading.Event(),
-                )
+    with patch.object(
+        layer_cache.os, "unlink", side_effect=PermissionError("cleanup denied")
+    ):
+        with pytest.raises(OSError, match="download failed") as raised:
+            layer_cache.fetch_blob(
+                str(tmp_path),
+                f"sha256:{'0' * 64}",
+                urllib.request.Request("http://unused.invalid"),
+                30,
+                threading.Event(),
+                MagicMock(side_effect=error),
+            )
     assert raised.value is error
 
 
