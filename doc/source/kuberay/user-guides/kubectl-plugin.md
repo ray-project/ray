@@ -191,7 +191,7 @@ When you set `--worker-tpu` to a value greater than 0, set these flags:
 - `--worker-node-selectors` with `cloud.google.com/gke-tpu-accelerator` and `cloud.google.com/gke-tpu-topology`
 - `--num-of-hosts` equal to the topology chip count divided by `--worker-tpu`
 
-The default `--num-of-hosts` is 1, which matches single-host topologies. The plugin validates these values against the [GKE TPU availability table](https://cloud.google.com/kubernetes-engine/docs/concepts/plan-tpus#availability) and rejects invalid combinations.
+The default `--num-of-hosts` is 1, which matches single-host topologies. The plugin validates these values against the [GKE TPU availability table](https://cloud.google.com/kubernetes-engine/docs/concepts/plan-tpus#availability) and rejects invalid combinations. TPU validation and the `--skip-tpu-validation` flag require kubectl plugin v1.9.0 or later.
 
 #### Create a 2D TPU slice
 
