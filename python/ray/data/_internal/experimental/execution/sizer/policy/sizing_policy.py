@@ -56,7 +56,9 @@ tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So
 pipeline gets free capacity before any other op, including the room a
 downscale frees. A bottleneck or busy upscale takes at most half of the free
 room left when its turn comes (``_STEP_UPSCALE_FREE_SHARE``), so the ops
-after it in the order still find room that tick.
+after it in the order still find room that tick, but at least a tenth of
+its size (``_STEP_UPSCALE_MIN_SIZE_SHARE``), so a large op does not crawl
+up one actor at a time as the free room shrinks.
 """
 
 from __future__ import annotations
@@ -159,6 +161,10 @@ _RULE_RANK = {
 # tick. A step can double an op, so without this cap the first op in priority
 # order could take all the free room and leave none for the next.
 _STEP_UPSCALE_FREE_SHARE = 0.5
+# The free-share cap never cuts a step upscale below this fraction of the op's
+# committed size. Halving the free room each tick shrinks a large op's steps
+# toward one actor long before the room runs out.
+_STEP_UPSCALE_MIN_SIZE_SHARE = 0.1
 # ``_STEP_UPSCALE_FREE_SHARE`` caps every step upscale. It does not cap a min
 # size, a released hold or a warmup share: those rules take no step, and the
 # op is owed each of them in full.
@@ -644,16 +650,23 @@ def _grant_upscale(
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
     actors on, and the part that did not fit kept as ``unmet``. An upscale
     with no room left keeps its rule but drops its request. A step upscale
-    takes at most ``_STEP_UPSCALE_FREE_SHARE`` of the free room left."""
+    takes at most ``_STEP_UPSCALE_FREE_SHARE`` of the free room left, or
+    ``_STEP_UPSCALE_MIN_SIZE_SHARE`` of the op's committed size if that is
+    more."""
     want = decision.request
     if want is None:
         return decision
     assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
-    free_share_fraction = (
-        _STEP_UPSCALE_FREE_SHARE if decision.rule in _FREE_SHARE_CAPPED_RULES else None
-    )
+    capped = decision.rule in _FREE_SHARE_CAPPED_RULES
     granted = ctx.capacity.grant_op_up_to(
-        op, want, free_share_fraction=free_share_fraction
+        op,
+        want,
+        free_share_fraction=_STEP_UPSCALE_FREE_SHARE if capped else None,
+        min_free_share_actors=(
+            math.ceil(_STEP_UPSCALE_MIN_SIZE_SHARE * op.actor_pool.committed_size())
+            if capped
+            else 0
+        ),
     )
     if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)

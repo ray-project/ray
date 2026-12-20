@@ -152,12 +152,15 @@ class ConstraintAwareCapacityLedger:
         return [node for node in self.free if node in schedulable]
 
     def _num_actors_in_free_share(
-        self, op: ExperimentalActorPoolMapOperator, share_fraction: float
+        self,
+        op: ExperimentalActorPoolMapOperator,
+        share_fraction: float,
+        min_actors: int,
     ) -> Optional[int]:
         """Count how many of ``op``'s actors fit on its nodes' free room, and
-        return ``share_fraction`` of that count, at least one. Return None
-        when ``op``'s actors request no resources: free room does not limit
-        them."""
+        return ``share_fraction`` of that count, at least ``min_actors`` and
+        at least one. Return None when ``op``'s actors request no resources:
+        free room does not limit them."""
         per_actor = op.actor_pool.per_actor_resource_usage()
         fits = sum(
             max_placeable_actors(self.free[node_id], per_actor)
@@ -165,7 +168,7 @@ class ConstraintAwareCapacityLedger:
         )
         if math.isinf(fits):
             return None
-        return max(1, math.floor(fits * share_fraction + FIT_EPS))
+        return max(1, min_actors, math.floor(fits * share_fraction + FIT_EPS))
 
     def _schedulable_slots(
         self, op: ExperimentalActorPoolMapOperator
@@ -190,6 +193,7 @@ class ConstraintAwareCapacityLedger:
         request: ActorPoolScalingRequest,
         *,
         free_share_fraction: Optional[float] = None,
+        min_free_share_actors: int = 0,
     ) -> Optional[ScaleUpRequest]:
         """Grant as many of the upscale ``request``'s actors as fit, as a
         request that says where they go, or None if none fit. Debits the grant
@@ -205,7 +209,9 @@ class ConstraintAwareCapacityLedger:
         ``free_share_fraction`` caps the new actors a non-PG op places on
         nodes at that fraction of the free room left on its nodes
         (``_num_actors_in_free_share``), so one upscale does not take all of
-        it. The actors it cuts count in the shortfall. ``make_room`` fits them in free room first, so it
+        it, but never below ``min_free_share_actors``. Placement still cuts
+        the grant to the actors that fit. The actors it cuts count in the
+        shortfall. ``make_room`` fits them in free room first, so it
         removes no actors for them while free room is left.
         """
         assert not self._upscales_done, "upscale granted after room making began"
@@ -242,7 +248,9 @@ class ConstraintAwareCapacityLedger:
             )
         else:
             num_actors_in_free_share = (
-                self._num_actors_in_free_share(op, free_share_fraction)
+                self._num_actors_in_free_share(
+                    op, free_share_fraction, min_free_share_actors
+                )
                 if free_share_fraction is not None
                 else None
             )
