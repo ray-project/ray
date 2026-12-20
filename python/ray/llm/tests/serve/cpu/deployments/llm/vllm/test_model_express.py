@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import socket
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -10,9 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from vllm.ray.ray_env import get_env_vars_to_copy
 
 from ray.llm._internal.serve.engines.vllm import model_express
-from ray.llm._internal.serve.engines.vllm.patches.compile_cache_compat import _rewrite
 from ray.llm._internal.serve.serving_patterns.model_express import envs as mx_envs
 from ray.llm._internal.serve.serving_patterns.model_express.mx_server import (
     ModelExpressServer,
@@ -108,8 +109,8 @@ def test_setup_sets_client_env():
     assert looked_up == [("ModelExpressServer", "mx")]
     assert env["MX_SERVER_ADDRESS"] == MX_ADDRESS
     # MX adds each worker's GPU index to the bases.
-    assert env["MX_METADATA_PORT"] == "15555"
-    assert env["MX_WORKER_GRPC_PORT"] == "16555"
+    assert env["MX_METADATA_PORT"] == "21555"
+    assert env["MX_WORKER_GRPC_PORT"] == "22555"
     # Copied to every vLLM worker, which can be on other nodes; MX detects it.
     assert "MX_WORKER_HOST" not in env
     assert env["MX_MODEL_NAME_OVERRIDE"] == "Qwen/Qwen3-0.6B"
@@ -120,6 +121,10 @@ def test_setup_sets_client_env():
     # vLLM only copies listed env prefixes into its Ray workers.
     prefixes = env["VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY"].split(",")
     assert {"MX_", "MODEL_EXPRESS_"} <= set(prefixes)
+    # Peers load the transferred compile cache on other GPU indices.
+    assert env["VLLM_COMPILE_ON_ONE_RANK"] == "1"
+    # vLLM copies its own env vars into its Ray workers.
+    assert "VLLM_COMPILE_ON_ONE_RANK" in get_env_vars_to_copy()
 
 
 def test_setup_uses_configured_env():
@@ -154,11 +159,13 @@ def test_setup_keeps_user_env():
             "MX_SERVER_ADDRESS": "mx:9000",
             "MX_METADATA_PORT": "40000",
             "VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY": "FOO_",
+            "VLLM_COMPILE_ON_ONE_RANK": "0",
         },
     )
     assert looked_up == []
     assert env["MX_SERVER_ADDRESS"] == "mx:9000"
     assert env["MX_METADATA_PORT"] == "40000"
+    assert env["VLLM_COMPILE_ON_ONE_RANK"] == "0"
     assert env["VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY"].split(",") == [
         "FOO_",
         "MX_",
@@ -182,8 +189,8 @@ def test_mx_server_envs():
     with patch.dict("os.environ", {}, clear=True):
         assert mx_envs.get_mx_server_binary() == "/usr/local/bin/modelexpress-server"
         assert mx_envs.get_mx_app_name() == "mx"
-        assert mx_envs.get_mx_metadata_port_base() == 15555
-        assert mx_envs.get_mx_worker_grpc_port_base() == 16555
+        assert mx_envs.get_mx_metadata_port_base() == 21555
+        assert mx_envs.get_mx_worker_grpc_port_base() == 22555
         assert mx_envs.get_mx_server_port() == 8931
         assert importlib.reload(mx_envs).MX_SERVER_HEALTH_CHECK_PERIOD_S == 10
     with patch.dict(
@@ -272,60 +279,53 @@ def test_mx_server_port_never_released():
         popen.assert_not_called()
 
 
-def test_compile_cache_compat_rewrites_device_literals():
-    code = (
-        "with torch.cuda._DeviceGuard(1):\n"
-        "    torch.cuda.set_device(1)\n"
-        "    stream1 = get_raw_stream(1)\n"
-        "    x = tl.program_id(0)\n"
-        "    y = other.get_raw_stream(0)\n"
+def _run_python(code: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
     )
-    current = "__import__('torch').cuda.current_device()"
-    assert _rewrite(code) == (
-        f"with torch.cuda._DeviceGuard({current}):\n"
-        f"    torch.cuda.set_device({current})\n"
-        f"    stream1 = get_raw_stream({current})\n"
-        "    x = tl.program_id(0)\n"
-        "    y = other.get_raw_stream(0)\n"
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_worker_process_setup_hook_imports_neither_torch_nor_vllm():
+    # The hook runs before Ray sets OMP_NUM_THREADS for the actor; torch sizes its
+    # thread pool when it is first imported.
+    _run_python(
+        "import sys\n"
+        "from ray.llm._internal.serve import _worker_process_setup_hook\n"
+        "_worker_process_setup_hook()\n"
+        "assert 'torch' not in sys.modules, 'hook imported torch'\n"
+        "assert 'vllm' not in sys.modules, 'hook imported vllm'\n"
     )
 
 
-@pytest.mark.parametrize(
-    "vllm_has_flag,user_env,expected_env,expected_torch_flag",
-    [
-        # vLLM supports the mode but leaves it off: turn it on through vLLM.
-        (True, None, "1", False),
-        # A user's choice wins.
-        (True, "0", "0", False),
-        # Older vLLM on torch >= 2.14: set torch's mode directly.
-        (False, None, None, True),
-    ],
-)
-def test_compile_cache_compat_on_torch_with_compile_on_one_rank(
-    vllm_has_flag, user_env, expected_env, expected_torch_flag
-):
-    import torch.compiler
-    import vllm.envs
+def test_worker_process_setup_hook_keeps_ray_thread_limit():
+    """A worker running Serve LLM's setup hook gets torch threads = num_cpus."""
+    import ray
 
-    from ray.llm._internal.serve.engines.vllm.patches import compile_cache_compat
+    @ray.remote(num_cpus=2)
+    class Worker:
+        def num_threads(self):
+            try:
+                import vllm  # noqa: F401
+            except ImportError:
+                pass
+            import torch
 
-    if not vllm_has_flag and hasattr(vllm.envs, "VLLM_COMPILE_ON_ONE_RANK"):
-        pytest.skip("installed vLLM already has VLLM_COMPILE_ON_ONE_RANK")
-    env = {"VLLM_COMPILE_ON_ONE_RANK": user_env} if user_env else {}
-    # Stands in for torch >= 2.14's compiler config.
-    compiler_config = SimpleNamespace(compile_on_one_rank=False)
-    with patch.dict("os.environ", env, clear=True), patch.object(
-        torch.compiler, "config", compiler_config
-    ), patch.object(compile_cache_compat, "_add_compile_cache_factor"):
-        if vllm_has_flag:
-            with patch.object(
-                vllm.envs, "VLLM_COMPILE_ON_ONE_RANK", False, create=True
-            ):
-                compile_cache_compat.apply()
-        else:
-            compile_cache_compat.apply()
-        assert os.environ.get("VLLM_COMPILE_ON_ONE_RANK") == expected_env
-        assert compiler_config.compile_on_one_rank is expected_torch_flag
+            return torch.get_num_threads()
+
+    # Ray runs worker_process_setup_hook only from the job's runtime_env.
+    ray.init(
+        num_cpus=4,
+        runtime_env={
+            "worker_process_setup_hook": (
+                "ray.llm._internal.serve._worker_process_setup_hook"
+            )
+        },
+    )
+    try:
+        assert ray.get(Worker.remote().num_threads.remote()) == 2
+    finally:
+        ray.shutdown()
 
 
 if __name__ == "__main__":

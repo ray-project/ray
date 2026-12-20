@@ -47,7 +47,7 @@ class JaxTrainer(DataParallelTrainer):
         >>> from typing import Sequence
         >>> import ray
         >>> from ray.train import ScalingConfig, RunConfig
-        >>> from ray.train.v2.jax import JaxTrainer
+        >>> from ray.train.jax import JaxTrainer
         >>> from MaxText.train import main as maxtext_main
         >>> def train_loop_per_worker(config):
         ...     argv = config["argv"]
@@ -75,7 +75,7 @@ class JaxTrainer(DataParallelTrainer):
         ...
         ...     trainer = JaxTrainer(
         ...         train_loop_per_worker=train_loop_per_worker,
-        ...         train_loop_config={"argv": absolute_argv},
+        ...         train_loop_config={"argv": argv},
         ...         scaling_config=tpu_scaling_config,
         ...         run_config=RunConfig(
         ...             name="maxtext_jaxtrainer",
@@ -137,6 +137,7 @@ class JaxTrainer(DataParallelTrainer):
         datasets: Optional[Dict[str, GenDataset]] = None,
         validation_config: Optional[ValidationConfig] = None,
     ):
+        scaling_config = scaling_config or ScalingConfig()
         if not jax_config:
             jax_config = JaxConfig(
                 use_tpu=scaling_config.use_tpu,

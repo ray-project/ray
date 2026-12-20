@@ -43,6 +43,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
     TypedDict,
     Union,
@@ -52,7 +53,11 @@ from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     normalize_cidr_allowlist,
 )
-from ray.experimental.sandbox.exceptions import SandboxError, SandboxTimeoutError
+from ray.experimental.sandbox.exceptions import (
+    SandboxError,
+    SandboxFileTooLargeError,
+    SandboxTimeoutError,
+)
 from ray.experimental.sandbox.http.schemas import DOCKER_DEFAULT_CAPABILITIES
 from ray.util.annotations import DeveloperAPI
 
@@ -86,7 +91,6 @@ class SandboxSpec(_SandboxSpecBase, total=False):
     cidr_allowlist: Optional[List[str]]
     shell: Optional[str]
     rootless: bool
-    readonly: bool
     capabilities: Optional[List[str]]
     cpu_limit: Optional[float]
     memory_limit_mb: Optional[int]
@@ -102,6 +106,7 @@ class HostSettings(TypedDict, total=False):
 
     max_output_bytes: int
     max_exec_history: int
+    max_exec_history_bytes: int
     max_file_bytes: int
 
 
@@ -147,6 +152,9 @@ class _ExecJob:
         self.error: Optional[str] = None
         self.error_code: Optional[str] = None
         self.done = asyncio.Event()
+        # Set once the job finishes: the bytes its output, or a read file's
+        # content, take, counted against max_exec_history_bytes.
+        self.result_bytes = 0
         # fs_read: the file's content.
         self.content: Optional[bytes] = None
         # fs_write: the target and the stdin buffered so far.
@@ -210,7 +218,8 @@ class SandboxHost:
     Args:
         sandbox_id: The API-level sandbox id; also the detached actor's name.
         spec: Sandbox creation spec (validated request data).
-        settings: Server limits (``max_output_bytes``, ``max_exec_history``).
+        settings: Server limits (``max_output_bytes``, ``max_exec_history``,
+            ``max_exec_history_bytes``, ``max_file_bytes``).
         runtime_factory: Test seam; defaults to ``SandboxRuntime``.
     """
 
@@ -226,6 +235,10 @@ class SandboxHost:
         self._max_output_bytes = int(settings.get("max_output_bytes", 10 * 1024**2))
         self._max_exec_history = int(settings.get("max_exec_history", 256))
         self._max_file_bytes = int(settings.get("max_file_bytes", 256 * 1024**2))
+        budget = settings.get("max_exec_history_bytes")
+        if budget is None:
+            budget = 4 * max(self._max_file_bytes, 2 * self._max_output_bytes)
+        self._max_exec_history_bytes = int(budget)
         self._runtime_factory = runtime_factory
         self._runtime: Optional["SandboxRuntime"] = None
         self._instance_id: Optional[str] = None
@@ -233,6 +246,8 @@ class SandboxHost:
         self._error: Optional[str] = None
         self._created_at = datetime.now(timezone.utc)
         self._status_changed = asyncio.Event()
+        # Set once the sandbox runs, has failed or is terminated.
+        self._boot_over = asyncio.Event()
         self._execs: "OrderedDict[str, _ExecJob]" = OrderedDict()
         # A client's own exec id -> the exec id here: a start retried with the
         # same key (by any API replica) joins the first one.
@@ -339,10 +354,6 @@ class SandboxHost:
                     disk=f"{disk_limit_mb}Mi" if disk_limit_mb is not None else 0,
                     env=dict(self._spec.get("env") or {}),
                     workdir=self._spec.get("workdir"),
-                    # Writability is the runtime's explicit contract: a scratch
-                    # dir exists only for an explicitly passed workdir on a
-                    # readonly rootfs; readonly=False sandboxes are fully
-                    # writable with image WORKDIR content visible.
                     # The API owns the TTL (see _ttl_watchdog); the upstream
                     # runtime stores but never enforces this, and the upstream
                     # actor's timer would reclaim only the sandbox, not the actor.
@@ -355,7 +366,6 @@ class SandboxHost:
                     dns=self._spec.get("dns"),
                     cidr_allowlist=self._spec.get("cidr_allowlist"),
                     capabilities=capabilities,
-                    readonly=bool(self._spec.get("readonly", True)),
                     **create_kwargs,
                 )
             finally:
@@ -491,6 +501,8 @@ class SandboxHost:
 
     def _set_status(self, status: str) -> None:
         self._status = status
+        if status not in _BOOTING_STATUSES:
+            self._boot_over.set()
         # Replace-then-set so current waiters wake once and later waiters
         # block on a fresh event.
         event, self._status_changed = self._status_changed, asyncio.Event()
@@ -516,8 +528,20 @@ class SandboxHost:
             "error": self._error,
         }
 
-    async def describe(self, wait_seconds: float = 0.0) -> Dict[str, Any]:
-        """Report sandbox state, optionally long-polling while it boots."""
+    async def describe(
+        self, wait_seconds: float = 0.0, until_booted: bool = False
+    ) -> Dict[str, Any]:
+        """Report sandbox state, optionally long-polling while it boots.
+
+        Args:
+            wait_seconds: How long to wait while the sandbox boots.
+            until_booted: Wait until the sandbox runs, fails or is terminated
+                rather than for its next status change, such as pulling to
+                starting.
+
+        Returns:
+            The sandbox's state.
+        """
         if self._status == "running" and not self._terminating:
             reason = await asyncio.to_thread(
                 self._runtime.get_termination_reason, self._instance_id
@@ -526,7 +550,7 @@ class SandboxHost:
                 self._error = reason
                 self._set_status("error")
         if wait_seconds > 0 and self._status in _BOOTING_STATUSES:
-            event = self._status_changed
+            event = self._boot_over if until_booted else self._status_changed
             try:
                 await asyncio.wait_for(event.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:
@@ -588,14 +612,48 @@ class SandboxHost:
             if job.status in _TERMINAL_EXEC_STATUSES
         ]
         excess = len(self._execs) - self._max_exec_history
-        evicted = set(finished[: max(0, excess)])
-        for exec_id in evicted:
+        self._evict(set(finished[: max(0, excess)]))
+
+    def _retain(self, job: _ExecJob) -> None:
+        """Count a job that just finished against ``max_exec_history_bytes``.
+
+        Evicts the oldest finished results until the sandbox's total fits.
+        Running jobs stay, and so does ``job``, whose client has yet to read
+        it: a single result over the budget is kept, alone.
+        """
+        if job.kind == "command":
+            job.result_bytes = sum(
+                len(text.encode("utf-8", errors="replace"))
+                for text in (job.stdout, job.stderr)
+                if text
+            )
+        else:
+            job.result_bytes = len(job.content or b"")
+        total = sum(other.result_bytes for other in self._execs.values())
+        evicted = set()
+        for exec_id, other in self._execs.items():
+            if total <= self._max_exec_history_bytes:
+                break
+            # Never a running job. A finished one that holds nothing frees
+            # nothing, so it's left for the count cap to age out.
+            if (
+                other is job
+                or other.status not in _TERMINAL_EXEC_STATUSES
+                or not other.result_bytes
+            ):
+                continue
+            evicted.add(exec_id)
+            total -= other.result_bytes
+        self._evict(evicted)
+
+    def _evict(self, exec_ids: Set[str]) -> None:
+        for exec_id in exec_ids:
             del self._execs[exec_id]
-        if evicted and self._exec_keys:
+        if exec_ids and self._exec_keys:
             self._exec_keys = {
                 key: exec_id
                 for key, exec_id in self._exec_keys.items()
-                if exec_id not in evicted
+                if exec_id not in exec_ids
             }
 
     async def _run_exec(
@@ -617,6 +675,7 @@ class SandboxHost:
                 env=env or None,
                 shell=shell,
                 user=user,
+                max_output_bytes=self._max_output_bytes,
             )
         except asyncio.CancelledError:
             # _shutdown already marked the job; just stop.
@@ -646,6 +705,7 @@ class SandboxHost:
                 result.stderr, self._max_output_bytes
             )
             job.duration_seconds = result.duration_seconds
+            self._retain(job)
         finally:
             if not job.done.is_set():
                 job.done.set()
@@ -704,6 +764,7 @@ class SandboxHost:
         elif not job.done.is_set():
             job.content = result["content"]
             job.finish("completed", 0)
+            self._retain(job)
         return {"exec_id": job.exec_id, "status": job.status}
 
     async def fs_write_open(self, exec_key: str, path: str) -> Dict[str, Any]:
@@ -839,8 +900,7 @@ class SandboxHost:
             )
         except SandboxError as exc:
             # A path the sandbox cannot write (a directory, a read-only
-            # rootfs outside the workdir) is the caller's error, not a
-            # server fault.
+            # mount) is the caller's error, not a server fault.
             return {"error_code": "write_failed", "message": str(exc)}
         return {"ok": True}
 
@@ -850,8 +910,17 @@ class SandboxHost:
             return error
         try:
             content = await asyncio.to_thread(
-                self._runtime.read_file, self._instance_id, path
+                self._runtime.read_file,
+                self._instance_id,
+                path,
+                max_bytes=self._max_file_bytes,
             )
+        except SandboxFileTooLargeError:
+            limit = self._max_file_bytes
+            return {
+                "error_code": "too_large",
+                "message": f"file exceeds the {limit}-byte max_file_bytes",
+            }
         except SandboxError as exc:
             # Upstream read_file shells out to `cat`; a missing file is the
             # overwhelmingly common failure, so report it as such.

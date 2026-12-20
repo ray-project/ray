@@ -24,7 +24,7 @@ ENV LANG=C.UTF-8
 ENV PATH "/home/ray/anaconda3/bin:$PATH:/usr/local/nvidia/bin"
 ENV LD_LIBRARY_PATH "$LD_LIBRARY_PATH:/usr/local/nvidia/lib64"
 ARG DEBIAN_FRONTEND=noninteractive
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.11
 ARG CONSTRAINTS_FILE="python/requirements_compiled_py${PYTHON_VERSION}.txt"
 ARG PYTHON_DEPSET="python/deplocks/base_deps/ray_base_deps_py${PYTHON_VERSION}.lock"
 
@@ -108,17 +108,8 @@ rm /tmp/miniforge.sh
 #
 # Pin certifi and pip to their eMudhra CA fix releases. certifi matches the pin
 # in the lock files, so the lock install below leaves conda's copy in place.
-# conda-forge certifi 2026.10.19 allows python 3.10 only through a repodata
-# patch (conda-forge/conda-forge-repodata-patches-feedstock@d7dcb640); its other
-# 2026 builds require python>=3.11, and without a 3.10 build the solver drops
-# certifi, requests and conda itself and fails with RemoveError.
-# TODO(elliot-barn): remove this conditional once Python 3.10 is deprecated.
-CONDA_PIP_SPEC=("pip=26.2.2")
-if [[ "${PYTHON_VERSION}" == "3.10" ]]; then
-    # conda-forge pip 26.2.2 requires python>=3.11; 3.10 installs it from PyPI below.
-    CONDA_PIP_SPEC=()
-fi
-$HOME/anaconda3/bin/conda install -y libgcc-ng python=$PYTHON_VERSION "libffi>=3.4.6" "certifi=2026.10.19" "${CONDA_PIP_SPEC[@]}"
+# CVE-2026-111497: brotli-python < 1.2.1 is vulnerable.
+$HOME/anaconda3/bin/conda install -y libgcc-ng python=$PYTHON_VERSION "libffi>=3.4.6" "certifi=2026.10.19" "pip=26.2.2" "brotli-python>=1.2.1"
 $HOME/anaconda3/bin/conda clean -y --all
 
 # Install uv
@@ -126,11 +117,6 @@ wget -qO- https://astral.sh/uv/0.13.4/install.sh | sudo -E env UV_UNMANAGED_INST
 
 # Set up Conda as system Python
 export PATH=$HOME/anaconda3/bin:$PATH
-
-# conda-forge pip 26.2.2 requires python>=3.11; PyPI's supports 3.10.
-if [[ "${PYTHON_VERSION}" == "3.10" ]]; then
-    uv pip install --system --no-cache-dir pip==26.2.2
-fi
 
 # Some packages are on PyPI as well as other indices, but the latter
 # (unhelpfully) take precedence. We use `--index-strategy unsafe-best-match`
@@ -140,6 +126,11 @@ uv pip install --system --no-cache-dir --no-deps --index-strategy unsafe-best-ma
 
 # We install cmake temporarily to get psutil
 sudo apt-get autoremove -y cmake zlib1g-dev
+
+if [[ "${PYTHON_DEPSET}" == *tpu-torch* ]]; then
+    sudo apt-get update -y
+    sudo apt-get install -y --no-install-recommends libtcmalloc-minimal4
+fi
 
 # We keep g++ on GPU images, because uninstalling removes CUDA Devel tooling
 if [[ ! -d /usr/local/cuda ]]; then

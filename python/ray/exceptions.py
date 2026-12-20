@@ -974,6 +974,11 @@ class ObjectReconstructionFailedError(ObjectLostError):
             "The object cannot be reconstructed because lineage reconstruction "
             "is disabled system-wide (object_reconstruction_enabled=False)."
         ),
+        ErrorType.OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY: (
+            "The object cannot be reconstructed because an argument or return "
+            "value of the task that created it uses Ray Direct Transport (RDT), "
+            "and RDT doesn't support lineage reconstruction yet."
+        ),
     }
 
     def __init__(

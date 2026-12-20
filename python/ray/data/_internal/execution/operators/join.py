@@ -4,10 +4,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple, Type
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
-from ray.data._internal.arrow_ops.transform_pyarrow import (
-    MIN_PYARROW_VERSION_RUN_END_ENCODED_TYPES,
-    MIN_PYARROW_VERSION_VIEW_TYPES,
-)
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.hash_shuffle import (
     HashShufflingOperatorBase,
@@ -19,8 +15,10 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
 )
 from ray.data._internal.logical.operators import JoinType
 from ray.data._internal.util import GiB, MiB
-from ray.data._internal.utils.arrow_utils import get_pyarrow_version
-from ray.data._internal.utils.transform_pyarrow import _is_pa_extension_type
+from ray.data._internal.utils.transform_pyarrow import (
+    _create_empty_table,
+    _is_pa_extension_type,
+)
 from ray.data.block import Block, Schema
 from ray.data.context import DataContext
 
@@ -73,6 +71,8 @@ class JoiningAggregation(ShuffleAggregation):
         right_key_col_names: Tuple[str, ...],
         left_columns_suffix: Optional[str] = None,
         right_columns_suffix: Optional[str] = None,
+        left_condition_key_col_names: Tuple[str, ...] = (),
+        right_condition_key_col_names: Tuple[str, ...] = (),
         data_context: DataContext,
     ):
         assert (
@@ -93,6 +93,8 @@ class JoiningAggregation(ShuffleAggregation):
 
         self._left_columns_suffix: Optional[str] = left_columns_suffix
         self._right_columns_suffix: Optional[str] = right_columns_suffix
+        self._left_condition_key_col_names = left_condition_key_col_names
+        self._right_condition_key_col_names = right_condition_key_col_names
 
     def finalize(self, partition_shards_map: Dict[int, List[Block]]) -> Iterator[Block]:
         """Performs join on blocks from left (seq 0) and right (seq 1) sequences."""
@@ -115,6 +117,8 @@ class JoiningAggregation(ShuffleAggregation):
             right_key_col_names=self._right_key_col_names,
             left_columns_suffix=self._left_columns_suffix,
             right_columns_suffix=self._right_columns_suffix,
+            left_condition_key_col_names=self._left_condition_key_col_names,
+            right_condition_key_col_names=self._right_condition_key_col_names,
         )
 
 
@@ -125,11 +129,16 @@ def _make_join_reduce_fn(
     right_key_col_names: Tuple[str, ...],
     left_columns_suffix: Optional[str] = None,
     right_columns_suffix: Optional[str] = None,
+    left_condition_key_col_names: Tuple[str, ...] = (),
+    right_condition_key_col_names: Tuple[str, ...] = (),
     left_schema: Optional[Schema] = None,
     right_schema: Optional[Schema] = None,
 ) -> ReduceFn:
     """Build a V2-shuffle reduce fn that joins two co-partitioned inputs."""
     import pyarrow as pa
+
+    left_match_col_names = left_key_col_names + left_condition_key_col_names
+    right_match_col_names = right_key_col_names + right_condition_key_col_names
 
     def _side_table(
         tables: List[Block], schema: Optional[Schema]
@@ -137,7 +146,7 @@ def _make_join_reduce_fn(
         if tables:
             return _combine(tables)
         if isinstance(schema, pa.Schema):
-            return schema.empty_table()
+            return _create_empty_table(schema)
         return None
 
     def _empty_table_with_key_schema(
@@ -145,11 +154,9 @@ def _make_join_reduce_fn(
         source_key_col_names: Tuple[str, ...],
         target_key_col_names: Tuple[str, ...],
     ) -> "pa.Table":
-        return (
-            table.select(list(source_key_col_names))
-            .schema.empty_table()
-            .rename_columns(list(target_key_col_names))
-        )
+        return _create_empty_table(
+            table.select(list(source_key_col_names)).schema
+        ).rename_columns(list(target_key_col_names))
 
     def _reduce(
         partition_id: int, tables_by_input: List[List[Block]]
@@ -167,14 +174,14 @@ def _make_join_reduce_fn(
         if left_table is None:
             left_table = _empty_table_with_key_schema(
                 right_table,
-                right_key_col_names,
-                left_key_col_names,
+                right_match_col_names,
+                left_match_col_names,
             )
         elif right_table is None:
             right_table = _empty_table_with_key_schema(
                 left_table,
-                left_key_col_names,
-                right_key_col_names,
+                left_match_col_names,
+                right_match_col_names,
             )
         yield from _join_tables_iter(
             left_table,
@@ -184,6 +191,8 @@ def _make_join_reduce_fn(
             right_key_col_names=right_key_col_names,
             left_columns_suffix=left_columns_suffix,
             right_columns_suffix=right_columns_suffix,
+            left_condition_key_col_names=left_condition_key_col_names,
+            right_condition_key_col_names=right_condition_key_col_names,
         )
 
     return _reduce
@@ -198,6 +207,8 @@ def join_tables(
     right_key_col_names: Tuple[str, ...],
     left_columns_suffix: Optional[str] = None,
     right_columns_suffix: Optional[str] = None,
+    left_condition_key_col_names: Tuple[str, ...] = (),
+    right_condition_key_col_names: Tuple[str, ...] = (),
 ) -> "pa.Table":
     """Join two tables and return a single Arrow table.
 
@@ -217,6 +228,8 @@ def join_tables(
             right_key_col_names=right_key_col_names,
             left_columns_suffix=left_columns_suffix,
             right_columns_suffix=right_columns_suffix,
+            left_condition_key_col_names=left_condition_key_col_names,
+            right_condition_key_col_names=right_condition_key_col_names,
         )
     )
     if len(blocks) == 1:
@@ -233,8 +246,16 @@ def _join_tables_iter(
     right_key_col_names: Tuple[str, ...],
     left_columns_suffix: Optional[str] = None,
     right_columns_suffix: Optional[str] = None,
+    left_condition_key_col_names: Tuple[str, ...] = (),
+    right_condition_key_col_names: Tuple[str, ...] = (),
 ) -> Iterator[Block]:
-    """Preprocess -> Polars streaming join -> postprocess, yielding Arrow batches."""
+    """Preprocess -> Polars streaming join -> postprocess, yielding Arrow batches.
+
+    ``left_key_col_names`` / ``right_key_col_names`` are matched and coalesced
+    into one output column per pair. The condition key pairs are only matched:
+    both columns stay in the output with their own values, as with a SQL
+    ``ON left.a = right.b``.
+    """
     pl = _require_polars()
 
     left_on = list(left_key_col_names)
@@ -263,20 +284,30 @@ def _join_tables_iter(
                 f"(overlapping columns: {sorted(collisions)})"
             )
 
-        # The renamed sets mirror the renames below, including the left side's
-        # exclusion of its own key columns.
-        _validate_suffix_collision(
-            "left", left_columns_suffix, left_cols, collisions - set(left_on)
+        # Apply explicit suffixes to the whole input, including payload that
+        # will be set aside during preprocessing. Ordinary join keys keep
+        # their names; condition keys are payload as well as match inputs.
+        left_table, left_condition_key_col_names = _suffix_join_columns(
+            "left",
+            left_table,
+            left_columns_suffix,
+            collisions - set(left_on),
+            left_condition_key_col_names,
         )
-        _validate_suffix_collision(
+        right_table, right_condition_key_col_names = _suffix_join_columns(
             "right",
+            right_table,
             right_columns_suffix,
-            set(right_table.schema.names),
             collisions,
+            right_condition_key_col_names,
         )
 
     preprocess_result_l, preprocess_result_r = _preprocess(
-        left_table, right_table, left_on, right_on, join_type
+        left_table,
+        right_table,
+        left_on + list(left_condition_key_col_names),
+        right_on + list(right_condition_key_col_names),
+        join_type,
     )
 
     left_df = pl.from_arrow(
@@ -286,45 +317,55 @@ def _join_tables_iter(
         preprocess_result_r.supported_projection, rechunk=False
     ).lazy()
 
-    target_join_type = join_type
-    left_cols_suffix = left_columns_suffix
-    right_cols_suffix = right_columns_suffix
+    right_suffix = right_columns_suffix or "_right"
+    condition_match_cols = []
+    if left_condition_key_col_names:
+        # A temporary key must be free both before the join and after Polars
+        # applies its suffix to any remaining overlap.
+        left_names = set(left_table.column_names)
+        right_names = set(right_table.column_names)
+        occupied = (
+            left_names
+            | right_names
+            | {name + right_suffix for name in left_names & right_names}
+        )
+        for i in range(len(left_condition_key_col_names)):
+            name = f"__ray_join_condition_key_{i}__"
+            while name in occupied:
+                name += "_"
+            condition_match_cols.append(name)
 
+        left_df = left_df.with_columns(
+            [
+                pl.col(key).alias(match_col)
+                for key, match_col in zip(
+                    left_condition_key_col_names, condition_match_cols
+                )
+            ]
+        )
+        right_df = right_df.with_columns(
+            [
+                pl.col(key).alias(match_col)
+                for key, match_col in zip(
+                    right_condition_key_col_names, condition_match_cols
+                )
+            ]
+        )
+        left_on = left_on + condition_match_cols
+        right_on = right_on + condition_match_cols
+
+    target_join_type = join_type
     # Polars has no right-semi / right-anti; swap sides and run the left form.
     if target_join_type in (JoinType.RIGHT_SEMI, JoinType.RIGHT_ANTI):
         left_df, right_df = right_df, left_df
         left_on, right_on = right_on, left_on
-        left_cols_suffix, right_cols_suffix = right_cols_suffix, left_cols_suffix
+        right_suffix = left_columns_suffix or "_right"
         target_join_type = (
             JoinType.LEFT_SEMI
             if target_join_type is JoinType.RIGHT_SEMI
             else JoinType.LEFT_ANTI
         )
 
-    # Polars only suffixes the right side of name collisions
-    # (https://github.com/pola-rs/polars/issues/12418). Pre-rename colliding
-    # columns so left_suffix / right_suffix match Arrow join behavior.
-    # Skip for semi/anti: only one side appears in the result, so suffixes
-    # must not rewrite the kept side's names (Arrow left them unchanged).
-    if not is_semi_or_anti:
-        left_cols = set(left_df.collect_schema().names())
-        right_output_cols = set(right_df.collect_schema().names()) - set(right_on)
-        collisions = left_cols & right_output_cols
-
-        if left_cols_suffix:
-            # Exclude left keys: left_on still references their original names.
-            renameable_on_left = collisions - set(left_on)
-            if renameable_on_left:
-                left_df = left_df.rename(
-                    {c: f"{c}{left_cols_suffix}" for c in renameable_on_left}
-                )
-
-        if right_cols_suffix and collisions:
-            right_df = right_df.rename(
-                {c: f"{c}{right_cols_suffix}" for c in collisions}
-            )
-
-    right_suffix = right_cols_suffix or "_right"
     # Names present on either input before the join. Used so we do not
     # drop a user payload column that happens to be named like a suffixed
     # right key (e.g. ``id_right`` on an ``id`` join).
@@ -357,66 +398,107 @@ def _join_tables_iter(
         if duplicate_columns:
             joined = joined.drop(duplicate_columns)
 
+    if condition_match_cols:
+        joined = joined.drop(condition_match_cols)
+
+    deferred_l = preprocess_result_l.unsupported_projection
+    deferred_r = preprocess_result_r.unsupported_projection
+    if not is_semi_or_anti and (deferred_l.num_columns or deferred_r.num_columns):
+        # Polars suffixes remaining collisions on the right. Account for
+        # fields it couldn't see, including the retained key of a right join.
+        left_output = set(left_table.column_names)
+        right_output = set(right_table.column_names)
+        if join_type is JoinType.RIGHT_OUTER:
+            left_output.difference_update(left_on)
+        else:
+            right_output.difference_update(right_on)
+        polars_renames, arrow_renames = _resolve_deferred_column_collisions(
+            left_output,
+            right_output,
+            set(deferred_l.column_names),
+            set(deferred_r.column_names),
+            right_suffix,
+        )
+        if polars_renames:
+            joined = joined.rename(polars_renames)
+        if arrow_renames:
+            deferred_r = deferred_r.rename_columns(arrow_renames)
+
     has_output = False
     for batch in joined.collect_batches(engine="streaming"):
         has_output = True
-        yield _postprocess(
-            batch.to_arrow(),
-            preprocess_result_l.unsupported_projection,
-            preprocess_result_r.unsupported_projection,
-        )
+        yield _postprocess(batch.to_arrow(), deferred_l, deferred_r)
 
     # Streaming collect can return no batches for a 0-row join. Yield a
     # schema-carrying empty table so downstream joins don't see a 0-column
     # sentinel.
     if not has_output:
         empty = pl.DataFrame(schema=joined.collect_schema()).to_arrow()
-        yield _postprocess(
-            empty,
-            preprocess_result_l.unsupported_projection,
-            preprocess_result_r.unsupported_projection,
-        )
+        yield _postprocess(empty, deferred_l, deferred_r)
 
 
-def _validate_suffix_collision(
-    side: str,
-    suffix: Optional[str],
-    side_col_names: Set[str],
-    renamed_col_names: Set[str],
-) -> None:
-    """Reject a suffix that renames a column onto a name already in use.
-
-    A suffix can create a duplicate instead of resolving one: renaming ``c``
-    to ``f"{c}{suffix}"`` collides when a column of that name already exists
-    on the same side. Polars reports this from deep inside the lazy plan as a
-    DuplicateError naming only the result, so name the inputs here.
-
-    Only a column that keeps its name can be collided with. Polars applies a
-    rename mapping in one step, so ``value`` -> ``value{suffix}`` is fine when
-    ``value{suffix}`` -> ``value{suffix}{suffix}`` moves the occupant aside in
-    the same mapping -- the shape a self-join or a chained join produces once
-    an earlier join has already left suffixed columns behind. Two renamed
-    columns can never collide with each other either, since appending one
-    suffix to distinct names keeps them distinct.
+def _resolve_deferred_column_collisions(
+    left_output: Set[str],
+    right_output: Set[str],
+    deferred_left: Set[str],
+    deferred_right: Set[str],
+    right_suffix: str,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Resolve output overlaps hidden from Polars by deferred payload columns.
 
     Args:
-        side: ``"left"`` or ``"right"``, used in the error message.
-        suffix: The suffix to apply, or None to skip the check.
-        side_col_names: Every column name on that side.
-        renamed_col_names: The subset that the suffix will be applied to.
-    """
-    if not suffix:
-        return
+        left_output: Left output names after suffixing and key coalescing.
+        right_output: Right output names after suffixing and key coalescing.
+        deferred_left: Left names set aside during preprocessing.
+        deferred_right: Right names set aside during preprocessing.
+        right_suffix: Suffix Polars applies to remaining right-side overlaps.
 
-    unmoved_col_names = side_col_names - renamed_col_names
-    conflicting = sorted(
-        f"{c}{suffix}" for c in renamed_col_names if f"{c}{suffix}" in unmoved_col_names
-    )
+    Returns:
+        Rename mappings for the Polars output and deferred right Arrow table,
+        respectively. Deferred left columns retain their names.
+    """
+    collisions = left_output & right_output
+    occupied = left_output | (right_output - collisions)
+    polars_renames = {}
+    arrow_renames = {}
+    for name in sorted(collisions):
+        target = name + right_suffix
+        if target in occupied:
+            pl = _require_polars()
+            raise pl.exceptions.DuplicateError(
+                f"duplicate join output column: {target}"
+            )
+        if name in deferred_right:
+            arrow_renames[name] = target
+        elif name in deferred_left:
+            polars_renames[name] = target
+    return polars_renames, arrow_renames
+
+
+def _suffix_join_columns(
+    side: str,
+    table: "pa.Table",
+    suffix: Optional[str],
+    renamed_col_names: Set[str],
+    condition_keys: Tuple[str, ...],
+) -> Tuple["pa.Table", Tuple[str, ...]]:
+    """Rename payload fields and keep condition-key references bound to them."""
+    if not suffix or not renamed_col_names:
+        return table, condition_keys
+
+    # A chained rename (v -> v_l, v_l -> v_l_l) vacates its targets.
+    # Only an unrenamed column can already occupy a destination.
+    renames = {c: f"{c}{suffix}" for c in renamed_col_names}
+    unmoved_col_names = set(table.column_names) - renamed_col_names
+    conflicting = sorted(unmoved_col_names.intersection(renames.values()))
     if conflicting:
         raise ValueError(
             f"{side.capitalize()} columns suffix {suffix!r} collides with existing "
             f"{side} columns: {conflicting}"
         )
+    return table.rename_columns(renames), tuple(
+        renames.get(c, c) for c in condition_keys
+    )
 
 
 def _require_polars():
@@ -606,6 +688,7 @@ def _append_index_column(table: "pa.Table", col_name: str) -> "pa.Table":
     return table.append_column(col_name, index_col)
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class JoinOperator(HashShufflingOperatorBase):
     def __init__(
         self,
@@ -622,6 +705,8 @@ class JoinOperator(HashShufflingOperatorBase):
         partition_size_hint: Optional[int] = None,
         aggregator_ray_remote_args_override: Optional[Dict[str, Any]] = None,
         shuffle_aggregation_type: Optional[Type[ShuffleAggregation]] = None,
+        left_condition_key_columns: Tuple[str, ...] = (),
+        right_condition_key_columns: Tuple[str, ...] = (),
     ):
         # Use new stateless JoiningAggregation factory
         def _create_joining_aggregation() -> JoiningAggregation:
@@ -640,6 +725,8 @@ class JoinOperator(HashShufflingOperatorBase):
                 right_key_col_names=right_key_columns,
                 left_columns_suffix=left_columns_suffix,
                 right_columns_suffix=right_columns_suffix,
+                left_condition_key_col_names=tuple(left_condition_key_columns),
+                right_condition_key_col_names=tuple(right_condition_key_columns),
                 data_context=data_context,
             )
 
@@ -649,7 +736,10 @@ class JoinOperator(HashShufflingOperatorBase):
             ),
             input_ops=[left_input_op, right_input_op],
             data_context=data_context,
-            key_columns=[left_key_columns, right_key_columns],
+            key_columns=[
+                tuple(left_key_columns) + tuple(left_condition_key_columns),
+                tuple(right_key_columns) + tuple(right_condition_key_columns),
+            ],
             num_input_seqs=2,
             num_partitions=num_partitions,
             partition_size_hint=partition_size_hint,
@@ -674,10 +764,6 @@ class JoinOperator(HashShufflingOperatorBase):
         """
         import pyarrow as pa
 
-        pyarrow_version = get_pyarrow_version()
-        is_v12 = pyarrow_version >= MIN_PYARROW_VERSION_RUN_END_ENCODED_TYPES
-        is_v16 = pyarrow_version >= MIN_PYARROW_VERSION_VIEW_TYPES
-
         return (
             pa.types.is_map(dtype)
             or pa.types.is_union(dtype)
@@ -686,15 +772,10 @@ class JoinOperator(HashShufflingOperatorBase):
             or pa.types.is_null(dtype)
             or pa.types.is_large_list(dtype)
             or pa.types.is_fixed_size_list(dtype)
-            or (is_v12 and pa.types.is_run_end_encoded(dtype))
-            or (
-                is_v16
-                and (
-                    pa.types.is_binary_view(dtype)
-                    or pa.types.is_string_view(dtype)
-                    or pa.types.is_list_view(dtype)
-                )
-            )
+            or pa.types.is_run_end_encoded(dtype)
+            or pa.types.is_binary_view(dtype)
+            or pa.types.is_string_view(dtype)
+            or pa.types.is_list_view(dtype)
         )
 
     def _get_operator_num_cpus_override(self) -> float:

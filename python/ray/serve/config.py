@@ -384,7 +384,7 @@ class RequestRouterConfig(BaseModel):
             )
         )
 
-    def __init__(self, **kwargs: dict[str, Any]):
+    def __init__(self, **kwargs: Any):
         """Initialize RequestRouterConfig with the given parameters.
 
         Needed to serialize the request router class since validators are not called
@@ -774,7 +774,7 @@ class AutoscalingConfig(BaseModel):
         ),
     )
 
-    target_ongoing_requests: Optional[PositiveFloat] = Field(
+    target_ongoing_requests: PositiveFloat = Field(
         default=DEFAULT_TARGET_ONGOING_REQUESTS,
         description=(
             "The target number of requests being processed and queued per replica. "
