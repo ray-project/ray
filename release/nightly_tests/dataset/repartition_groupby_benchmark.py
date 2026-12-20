@@ -4,7 +4,7 @@ import argparse
 import json
 import statistics
 import time
-from typing import Dict, List
+from typing import Dict
 
 import numpy as np
 
@@ -14,8 +14,6 @@ from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.expressions import col
 
 KEY_MODULUS = 1_000_003
-# Values map to DataContext.use_disk_based_hash_shuffle.
-BACKENDS = {"disk": True, "object-store": False}
 
 
 def _build(rows: int, blocks: int, partitions: int, seed: int):
@@ -64,17 +62,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--backends", default=",".join(BACKENDS))
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    backends: List[str] = args.backends.split(",")
-    unknown = set(backends) - set(BACKENDS)
-    if unknown:
-        raise ValueError(f"Unknown backends {sorted(unknown)}; use {list(BACKENDS)}")
-
     ray.init(
         object_store_memory=2 * 1024**3,
         include_dashboard=False,
@@ -85,38 +77,32 @@ def main() -> None:
     # Keep progress-bar output out of the benchmark runs.
     ctx.enable_progress_bars = False
 
-    medians: Dict[str, float] = {}
-    for backend in backends:
-        ctx.use_disk_based_hash_shuffle = BACKENDS[backend]
+    chain = _build(args.rows, args.blocks, args.partitions, args.seed)
+    for _ in range(args.warmups):
+        chain().materialize()
+    reducers = _num_reducers(chain())
+    timings = []
 
-        chain = _build(args.rows, args.blocks, args.partitions, args.seed)
-        for _ in range(args.warmups):
-            chain().materialize()
-        reducers = _num_reducers(chain())
-        timings = []
+    for _ in range(args.repeats):
+        ds = chain()
+        start = time.perf_counter()
+        ds = ds.materialize()
+        timings.append(time.perf_counter() - start)
 
-        for _ in range(args.repeats):
-            ds = chain()
-            start = time.perf_counter()
-            ds = ds.materialize()
-            timings.append(time.perf_counter() - start)
-
-        _verify(ds, args.rows, args.seed)
-        medians[backend] = statistics.median(timings)
-        print(
-            f"{backend}: median={medians[backend]:.3f}s "
-            f"timings={[round(t, 3) for t in timings]} reducers={reducers}"
+    _verify(ds, args.rows, args.seed)
+    median = statistics.median(timings)
+    print(
+        f"disk: median={median:.3f}s "
+        f"timings={[round(t, 3) for t in timings]} reducers={reducers}"
+    )
+    print(
+        json.dumps(
+            {
+                "metric": "disk_median_materialize_seconds",
+                "value": median,
+            }
         )
-
-    if "disk" in medians:
-        print(
-            json.dumps(
-                {
-                    "metric": "disk_median_materialize_seconds",
-                    "value": medians["disk"],
-                }
-            )
-        )
+    )
 
 
 if __name__ == "__main__":
