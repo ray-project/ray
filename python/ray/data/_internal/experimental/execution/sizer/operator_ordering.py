@@ -45,11 +45,8 @@ class OpOrderingSignals:
     is_fixed_concurrency: bool
     # Memory request large relative to the actor's CPUs (memory-bound).
     is_large_memory: bool = False
-    # Serving fewer actors than its min_size: the pipeline cannot run until it
-    # gets them, so it outranks every other tier.
-    below_min_size: bool = False
-    # How many nodes the op can be scheduled on this tick. 0 before the first
-    # tick snapshot (initial sizing), where every op ties.
+    # How many nodes the op can be scheduled on this tick. 0 when no snapshot
+    # is given, where every op ties.
     num_schedulable_nodes: int = 0
 
     @classmethod
@@ -72,7 +69,6 @@ class OpOrderingSignals:
             is_gpu=per_actor.gpu > 0,
             is_fixed_concurrency=pool.min_size() == pool.max_size(),
             is_large_memory=per_actor.memory > per_actor.cpu * MEMORY_PER_CPU_BYTES,
-            below_min_size=pool.serving_size() < pool.min_size(),
             num_schedulable_nodes=num_schedulable_nodes,
         )
 
@@ -85,10 +81,9 @@ class ScarcityFirstOrdering:
     label selector, GPU, fixed concurrency, large memory, everything else. An
     op takes its lowest tier.
 
-    Ops below min_size go ahead of all others, since until every op has its
-    minimum the pipeline cannot run end to end. Within that group the tiers
-    still apply: at initial sizing every op is below min, and an unconstrained
-    op placed first would camp on a constrained op's nodes.
+    This orders ops only within a group. Each caller picks the groups first:
+    the policy by rule rank (min sizes rank first), and
+    ``OperatorSizer._reserve_for_held_ops`` by step (min sizes, then holds).
     """
 
     @staticmethod
@@ -108,13 +103,12 @@ class ScarcityFirstOrdering:
     def order(self, signals: Dict[OpKey, OpOrderingSignals]) -> List[OpKey]:
         """Return the operator keys in processing order (first processed first)."""
 
-        def key(op: OpKey) -> Tuple[bool, int, int, int]:
+        def key(op: OpKey) -> Tuple[int, int, int]:
             op_signals = signals[op]
             # Within a tier, fewer schedulable nodes goes first: an op that
             # fits on 1 node must be placed before one that fits on 5, or the
             # wider op can take the narrow op's only node.
             return (
-                not op_signals.below_min_size,
                 self._tier(op_signals),
                 op_signals.num_schedulable_nodes,
                 -op_signals.topo_index,
