@@ -738,7 +738,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         owner_file = None
         cgroup = None
         try:
-            os.makedirs(root_dir, mode=0o777, exist_ok=True)
+            # Only this user reaches the bundle: it holds files that runsc
+            # serves to the sandbox.
+            os.makedirs(root_dir, mode=0o700, exist_ok=True)
+            os.chmod(root_dir, 0o700)
             if cgroups is None:
                 owner_file = self._own_bundle(config, root_dir)
             else:
@@ -2157,6 +2160,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             raise SandboxError(f"Checkpoint path does not exist: '{checkpoint_path}'")
 
         manifest, state_dir = load_checkpoint_manifest(checkpoint_path)
+        # Earlier versions mounted /etc/hosts straight from the node and saved
+        # the file with the checkpoint. gVisor won't restore that mount as the
+        # sandbox-local one a sandbox gets now.
+        if os.path.lexists(os.path.join(checkpoint_path, "hosts")):
+            raise SandboxError(
+                f"The checkpoint at '{checkpoint_path}' was taken by an earlier "
+                "Ray version, which mounted /etc/hosts differently, and can't "
+                "be restored. Take a new checkpoint."
+            )
         config = build_restored_config(
             manifest,
             cpu=cpu,
@@ -2303,12 +2315,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             ) from err
 
         # Step 5: Generate the OCI bundle from the restored configuration.
+        # The sandbox's writes to /etc/hosts live in its memory, which the
+        # checkpoint image restores, so the bundle's hosts is generated anew.
         rootfs_overlay = self._prepare_bundle(config, root_dir, container_cwd)
-        # /etc/hosts is writable inside the sandbox; keep its checkpointed
-        # contents over the freshly generated file.
-        saved_hosts = os.path.join(checkpoint_path, "hosts")
-        if os.path.isfile(saved_hosts):
-            shutil.copy2(saved_hosts, os.path.join(root_dir, "hosts"))
         return image_dir, container_cwd, rootfs_overlay
 
     def _runsc_base_args(self, config: SandboxConfig) -> List[str]:

@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -578,6 +579,78 @@ def test_disk_caps_the_workdir_too():
         assert "No space left on device" in result.stderr
     finally:
         runtime.delete(instance_id)
+
+
+# Appends to /etc/hosts, makes it set-uid, then fills it past a 16Mi disk cap,
+# printing what the sandbox sees after each step.
+_WRITE_ETC_HOSTS = (
+    "echo '10.0.0.9 added' >> /etc/hosts && grep -c added /etc/hosts && "
+    "chmod 4755 /etc/hosts && stat -c %a /etc/hosts && "
+    "dd if=/dev/zero of=/etc/hosts bs=1M count=64 2>/dev/null && "
+    "wc -c < /etc/hosts"
+)
+
+
+def _assert_etc_hosts_writes_stay_inside(backend, sandbox_id):
+    """The sandbox can write to /etc/hosts, but none of its writes reach the
+    bundle's hosts file on the node, and only this user reaches the bundle."""
+    root_dir = backend._sandbox_metadata[sandbox_id]["root_dir"]
+    hosts = os.path.join(root_dir, "hosts")
+    with open(hosts) as f:
+        before = f.read()
+    res = backend.exec_command(sandbox_id, _WRITE_ETC_HOSTS, timeout=60)
+    assert res.exit_code == 0, res.stderr
+    assert res.stdout.split() == ["1", "4755", str(64 * 1024 * 1024)]
+    with open(hosts) as f:
+        assert f.read() == before
+    assert not os.stat(hosts).st_mode & (stat.S_ISUID | stat.S_ISGID)
+    assert stat.S_IMODE(os.stat(root_dir).st_mode) == 0o700
+
+
+def test_etc_hosts_writes_stay_in_the_sandbox():
+    """Writes to /etc/hosts stay in the sandbox's memory, so they can't grow
+    a file on the node's disk past `disk` or leave a set-uid file there."""
+    backend = GVisorSandboxBackend()
+    sb = backend.create_sandbox(
+        GVisorSandboxConfig(image="busybox:latest", shell="/bin/sh", disk="16Mi")
+    )
+    try:
+        _assert_etc_hosts_writes_stay_inside(backend, sb)
+    finally:
+        backend.delete_sandbox(sb)
+
+
+@pytest.mark.skipif(
+    os.geteuid() != 0, reason="checkpoints need rootless=False, which needs root"
+)
+def test_checkpoint_restore_keeps_etc_hosts_writes(tmp_path):
+    """A sandbox's writes to /etc/hosts come back from its checkpoint image,
+    in place and in a new sandbox, and still don't reach the node."""
+    backend = GVisorSandboxBackend()
+    config = GVisorSandboxConfig(
+        image="busybox:latest", shell="/bin/sh", rootless=False
+    )
+    sandbox_ids = [backend.create_sandbox(config)]
+    try:
+        res = backend.exec_command(
+            sandbox_ids[0], "echo '10.0.0.8 saved' >> /etc/hosts"
+        )
+        assert res.exit_code == 0, res.stderr
+        checkpoint_path = str(tmp_path / "checkpoint")
+        backend.checkpoint_sandbox(sandbox_ids[0], checkpoint_path=checkpoint_path)
+        assert not os.path.exists(os.path.join(checkpoint_path, "hosts"))
+        sandbox_ids.append(backend.restore_sandbox(checkpoint_path))
+        for sandbox_id in sandbox_ids:
+            res = backend.exec_command(sandbox_id, "cat /etc/hosts")
+            assert res.exit_code == 0, res.stderr
+            assert "localhost" in res.stdout and "saved" in res.stdout
+            root_dir = backend._sandbox_metadata[sandbox_id]["root_dir"]
+            with open(os.path.join(root_dir, "hosts")) as f:
+                assert "saved" not in f.read()
+        _assert_etc_hosts_writes_stay_inside(backend, sandbox_ids[1])
+    finally:
+        for sandbox_id in sandbox_ids:
+            backend.delete_sandbox(sandbox_id)
 
 
 # A createContainer hook that writes a file into the sandbox's rootfs, read
@@ -1665,6 +1738,19 @@ def test_overlayfs_sandbox_disk_caps_its_writes(monkeypatch, overlay_mount):
             sb, "rm /fill && dd if=/dev/zero of=/again bs=1M count=32 && echo ok"
         )
         assert res.stdout.endswith("ok\n"), res.stderr
+    finally:
+        backend.delete_sandbox(sb)
+
+
+def test_overlayfs_sandbox_keeps_etc_hosts_writes_inside(monkeypatch, overlay_mount):
+    """An overlayfs sandbox's writes to /etc/hosts stay in its memory too."""
+    _boot_from_overlays(monkeypatch)
+    backend = GVisorSandboxBackend()
+    sb = backend.create_sandbox(
+        GVisorSandboxConfig(image="busybox:latest", shell="/bin/sh", disk="16Mi")
+    )
+    try:
+        _assert_etc_hosts_writes_stay_inside(backend, sb)
     finally:
         backend.delete_sandbox(sb)
 

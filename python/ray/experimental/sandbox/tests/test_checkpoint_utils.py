@@ -357,6 +357,19 @@ class TestCheckpointUtils(unittest.TestCase):
         target_mode = os.stat(target_dir).st_mode & 0o777
         assert target_mode == 0o700
 
+    def test_checkpoint_saves_resolv_conf_but_not_hosts(self):
+        """The sandbox's writes to /etc/hosts live in its memory, never in the
+        bundle's hosts, so a checkpoint has no reason to copy that file."""
+        root_dir = os.path.join(self.temp_dir, "bundle")
+        os.makedirs(root_dir)
+        for name in ("resolv.conf", "hosts"):
+            with open(os.path.join(root_dir, name), "w") as f:
+                f.write(f"{name}\n")
+        target_dir = os.path.join(self.temp_dir, "ckpt")
+        with StagedCheckpoint(target_dir) as stage:
+            stage.copy_bundle_filesystems(root_dir=root_dir, sandbox_id="sb")
+        assert sorted(os.listdir(target_dir)) == ["fs", "resolv.conf", "state"]
+
     def test_checkpoint_path_str_subclass_and_pickle(self):
         import pickle
 
