@@ -340,7 +340,11 @@ backend {{ backend.name }}-router-application
     hash-balance-factor 0
     http-request set-path {{ '' if (backend.path_prefix or '/') == '/' else backend.path_prefix }}/internal/route
     http-reuse always
+    {%- if backend.router_route_timeout_s is not none %}
+    timeout server {{ (backend.router_route_timeout_s * 1000) | int }}ms
+    {%- else %}
     timeout server {{ ingress_request_router_timeout_s }}s
+    {%- endif %}
     # Prefill runs inside the routing request, so a repeat would run it again.
     # Retry only when the connection fails, even if RAY_SERVE_HAPROXY_RETRY_ON
     # adds more.

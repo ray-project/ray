@@ -899,8 +899,10 @@ async def test_router_connection_closes_when_request_is_abandoned(router_times_o
 
 
 @pytest.mark.asyncio
-async def test_router_route_timeout_overrides_default(monkeypatch):
-    """A router application's own route timeout replaces the default one."""
+@pytest.mark.parametrize("headers", [{}, {SERVE_SESSION_ID: "session-1"}])
+async def test_router_route_timeout_overrides_default(monkeypatch, headers):
+    """A router application's own route timeout replaces the default one, also
+    for a session, which HAProxy hashes to a router replica."""
     monkeypatch.setattr(
         "ray.serve._private.haproxy.RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S",
         1,
@@ -910,7 +912,7 @@ async def test_router_route_timeout_overrides_default(monkeypatch):
         # Longer than HAProxy's 4 s Lua session timeout too.
         router.delay_s = 6
 
-        resp = _chat(url, {})
+        resp = _chat(url, {}, headers)
 
         assert resp.status_code == 200, resp.text
         assert resp.json()["replica"] == "a1"
