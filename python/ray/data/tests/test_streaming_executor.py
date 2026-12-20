@@ -1988,11 +1988,13 @@ class TestDataOpTask:
         # retrieving the task's actual error reference through Ray Core.
         fetcher = ThreadedMetadataFetcher(get_object_locations=lambda refs: {})
         with pytest.raises(ray.exceptions.RayTaskError, match="failed before metadata"):
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
 
-        task.on_data_ready(None, fetcher)
+        task.on_data_ready(max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher)
         fetcher.submit("op", [task])
-        fetcher.emit_ready_and_fire_done_callbacks()
+        emit_and_fire_done_callbacks(fetcher)
         assert len(done) == 1
         assert task.has_finished
 
