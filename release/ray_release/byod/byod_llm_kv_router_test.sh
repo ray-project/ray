@@ -4,7 +4,7 @@
 
 set -exo pipefail
 
-pip3 install --no-cache-dir fastokens==0.2.0
+pip3 install --no-cache-dir fastokens==0.3.5
 
 # --no-deps: ai-dynamo-runtime constrains pydantic and uvloop, both already
 # pinned by the base llm image's vLLM install.
