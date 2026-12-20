@@ -399,6 +399,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return False
         return state.num_tasks_in_flight < self._max_tasks_in_flight_limit
 
+    def tasks_in_flight_limit(self) -> int:
+        """The most tasks each actor may have in flight now: the configured
+        ``max_tasks_in_flight_per_actor``, or the sizer's lower cap."""
+        return self._max_tasks_in_flight_limit
+
     def cap_tasks_in_flight_per_actor(self, cap: int) -> None:
         """Cap how many tasks each actor may have in flight. Re-syncs the
         scheduling heaps when the limit changes, so the next selection honors it.

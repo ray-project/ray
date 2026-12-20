@@ -660,11 +660,14 @@ class BottleneckObserver:
             for op, usage in usages.items()
         }
         # 3. Joint per-edge shares: at this moment, is the consumer saturated
-        # (no idle slot, or input queued with no actor)? The producer's
+        # (no free task slot, or input queued with no actor)? The producer's
         # output-backpressured slots count as blocked by it if so, otherwise
-        # the producer is held back by the their own budget.
+        # the producer is held back by its own budget. Free task slots include
+        # free queue positions, not just idle seats: an actor with every seat
+        # busy still takes a task queued behind its running one, and that
+        # task's input fetch overlaps the running task.
         saturated = {
-            op: usage.idle_slots <= 0 if usage.slots > 0 else queued[op] > 0
+            op: usage.free_task_slots <= 0 if usage.slots > 0 else queued[op] > 0
             for op, usage in usages.items()
         }
         for producer, usage in usages.items():

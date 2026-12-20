@@ -118,9 +118,17 @@ completed), `observe` splits the producer's output-backpressured time by what
 the consumer was doing at `t1`:
 
 ```
-saturated(consumer) = idle_slots <= 0     if the consumer has slots
-                    = queued > 0          otherwise (unstaffed)
+saturated(consumer) = idle_slots + free_queue_slots <= 0   if the consumer has slots
+                    = queued > 0                           otherwise (unstaffed)
 ```
+
+`free_queue_slots` counts, on actors not output-backpressured, the tasks each
+could still take queued behind busy seats before reaching the tasks-in-flight
+limit. An actor with every seat busy still takes such a task, and its input
+fetch overlaps the running task. A busy seat also counts the running task's
+own input fetch, so all seats busy doesn't mean all seats working; a consumer
+with a free queue position has room, and its producer's output backpressure
+is self-limited.
 
 | `_EdgeSample` field | Math |
 |---|---|
