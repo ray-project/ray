@@ -26,6 +26,8 @@ from ray.data._internal.arrow_block import (
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
+    float_column_names,
+    is_statistics_safe,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     PARQUET_FILE_EXTENSIONS,
@@ -36,12 +38,12 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     check_for_legacy_tensor_type,
 )
 from ray.data._internal.execution.util import merge_label_selector
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data._internal.progress.progress_bar import ProgressBar
 from ray.data._internal.remote_fn import cached_remote_fn
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     MiB,
     RetryingPyFileSystem,
@@ -49,6 +51,7 @@ from ray.data._internal.util import (
     _is_local_scheme,
     iterate_with_retry,
 )
+from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import Block, BlockAccessor, BlockMetadata
 from ray.data.context import DataContext
 from ray.data.datasource import Datasource
@@ -557,7 +560,9 @@ class ParquetDatasource(Datasource):
 
     @property
     def _source_paths(self) -> List[str]:
-        return ray.get(self._source_paths_ref)
+        # Ray's own object, so it may be unpickled inside the guard.
+        with allow_unsafe_unpickling():
+            return ray.get(self._source_paths_ref)
 
     def estimate_inmemory_data_size(self) -> int:
         # In case of empty projections no data will be read
@@ -812,6 +817,14 @@ class ParquetDatasource(Datasource):
         2. Partition predicates → used for partition pruning (file-level filtering)
         3. Mixed predicates → both optimizations applied together
         """
+        # Filters PyArrow would evaluate differently from Ray must stay in the
+        # ``Filter`` above the read; returning ``self`` keeps it there.
+        if not is_statistics_safe(
+            predicate=predicate_expr,
+            float_columns=float_column_names(self._file_schema),
+        ):
+            return self
+
         partition_cols = set(self._partition_columns)
 
         if not partition_cols:
@@ -936,7 +949,7 @@ class ParquetDatasource(Datasource):
             # Try to infer dataset schema by passing dummy table through UDF.
             try:
                 # An empty table with extensions will fail for pyarrow==9.0.0
-                dummy_table = target_schema.empty_table()
+                dummy_table = _create_empty_table(target_schema)
                 target_schema = _block_udf(dummy_table).schema.with_metadata(
                     target_schema.metadata
                 )
@@ -992,13 +1005,10 @@ def read_fragments(
             ),
             "reading batches",
             match=ctx.retried_io_errors,
+            max_attempts=ctx.io_retry_max_attempts,
         ):
             # If the table is empty, drop it.
             if table.num_rows > 0:
-                # When you unpickle untrusted data, attackers can execute arbitrary
-                # code. To avoid exposing our users, raise unless the user has
-                # explicitly opted in.
-                raise_on_pickle_object_columns(table)
                 if block_udf is not None:
                     yield block_udf(table)
                 else:
