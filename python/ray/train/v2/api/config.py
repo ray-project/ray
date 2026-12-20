@@ -1,4 +1,5 @@
 import logging
+import math
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -6,6 +7,12 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union
 
 import pyarrow.fs
 
+from ray._private.accelerators.tpu import (
+    TPUAcceleratorManager,
+    get_chips_per_host,
+    get_num_chips_from_topology,
+    get_tpu_resource_per_chip,
+)
 from ray.air.config import (
     FailureConfig as FailureConfigV1,
     ScalingConfig as ScalingConfigV1,
@@ -19,7 +26,7 @@ from ray.train.v2._internal.migration_utils import (
 )
 from ray.train.v2._internal.util import date_str
 from ray.util.annotations import PublicAPI
-from ray.util.tpu import get_tpu_worker_resources
+from ray.util.tpu import get_tpu_version_from_type, get_tpu_worker_resources
 
 if TYPE_CHECKING:
     from ray.train import UserCallback
@@ -88,6 +95,10 @@ class ScalingConfig(ScalingConfigV1):
             auto-detected for TPUs and added as Ray node labels. This arg enables
             SPMD execution of the training workload. This field is required
             when `use_tpu` is True and `num_workers` is greater than 1.
+        chips_per_vm: [Experimental] Optional override for the number of physical TPU
+            chips per VM when ``use_tpu=True`` (for example, ``chips_per_vm=4`` for a
+            two-VM ``2x4`` TPU v6e slice). Requires ``topology`` and
+            ``accelerator_type`` to also be specified.
     """
 
     num_workers: Union[int, Tuple[int, int]] = 1
@@ -100,6 +111,8 @@ class ScalingConfig(ScalingConfigV1):
 
     # Elasticity specific fields.
     elastic_resize_monitor_interval_s: float = 60.0
+
+    chips_per_vm: Optional[int] = None
 
     def __post_init__(self):
         if self.trainer_resources is not None:
@@ -213,6 +226,10 @@ class ScalingConfig(ScalingConfigV1):
             raise ValueError("Cannot specify both `use_gpu=True` and `use_tpu=True`.")
 
         if not self.use_tpu:
+            if self.chips_per_vm is not None:
+                raise ValueError(
+                    "`chips_per_vm` can only be specified when `use_tpu=True`."
+                )
             if self.num_tpus_per_worker > 0:
                 raise ValueError(
                     "`use_tpu` is False but `TPU` was found in "
@@ -222,13 +239,35 @@ class ScalingConfig(ScalingConfigV1):
             # If not using TPU, we are done validating TPU-specific logic.
             return
 
-        if self.num_tpus_per_worker == 0:
-            raise ValueError(
-                "`use_tpu` is True but `TPU` is set to 0 in "
-                "`resources_per_worker`. Either set `use_tpu` to False or "
-                "request a positive number of `TPU` in "
-                "`resources_per_worker."
-            )
+        if self.chips_per_vm is not None:
+            if (
+                isinstance(self.chips_per_vm, bool)
+                or not isinstance(self.chips_per_vm, int)
+                or self.chips_per_vm <= 0
+            ):
+                raise ValueError("`chips_per_vm` must be a positive integer.")
+            if not self.topology or not self.accelerator_type:
+                raise ValueError(
+                    "`topology` and `accelerator_type` must be specified when "
+                    "`chips_per_vm` is set."
+                )
+
+        if (
+            isinstance(self.resources_per_worker, dict)
+            and "TPU" in self.resources_per_worker
+        ):
+            tpu_val = self.resources_per_worker["TPU"]
+            if not (
+                isinstance(tpu_val, (int, float))
+                and not isinstance(tpu_val, bool)
+                and math.isfinite(tpu_val)
+                and tpu_val > 0
+                and float(tpu_val).is_integer()
+            ):
+                raise ValueError(
+                    "`use_tpu` is True but `TPU` in `resources_per_worker` must be a "
+                    f"positive integer, got {tpu_val!r}."
+                )
 
         if max_workers > 1:
             if not self.topology:
@@ -249,18 +288,54 @@ class ScalingConfig(ScalingConfigV1):
 
         # Validate TPU resources when both topology and accelerator type are specified.
         if self.topology and self.accelerator_type:
+            tpu_version = get_tpu_version_from_type(self.accelerator_type.strip())
+            norm_topology = self.topology.strip().lower()
+            if not TPUAcceleratorManager.is_valid_tpu_accelerator_topology(
+                tpu_accelerator_version=tpu_version,
+                tpu_topology=norm_topology,
+            ):
+                raise ValueError(
+                    f"Invalid accelerator topology: '{norm_topology}' for "
+                    f"accelerator version: '{tpu_version}'"
+                )
+            total_chips = get_num_chips_from_topology(norm_topology)
+            resolved_chips_per_vm = (
+                self.chips_per_vm
+                if self.chips_per_vm is not None
+                else get_chips_per_host(norm_topology, tpu_version)
+            )
+            if total_chips % resolved_chips_per_vm != 0:
+                raise ValueError(
+                    f"`chips_per_vm` ({resolved_chips_per_vm}) must evenly divide "
+                    f"the total physical chips ({total_chips}) in topology "
+                    f"'{norm_topology}'."
+                )
+
+            tpu_resource_per_chip = get_tpu_resource_per_chip()
             try:
                 workers_per_slice, tpu_resources = get_tpu_worker_resources(
                     topology=self.topology,
                     accelerator_type=self.accelerator_type,
                     resources_per_worker=self.resources_per_worker,
                     num_slices=1,
+                    chips_per_vm=self.chips_per_vm,
+                    tpu_resource_per_chip=tpu_resource_per_chip,
                 )
             except Exception as e:
                 raise ValueError(
                     f"Could not parse TPU topology details for "
                     f"type={self.accelerator_type}, "
                     f"topology={self.topology}. Error: {e}"
+                )
+
+            logical_devices_per_host = resolved_chips_per_vm * tpu_resource_per_chip
+            tpus_per_worker = int(tpu_resources["TPU"])
+            if logical_devices_per_host % tpus_per_worker != 0:
+                raise ValueError(
+                    f"TPU resources per worker ({tpus_per_worker}) must evenly "
+                    f"divide the logical TPU devices per host "
+                    f"({logical_devices_per_host}) for topology '{norm_topology}' "
+                    f"with chips_per_vm={resolved_chips_per_vm}."
                 )
 
             if workers_per_slice > 0 and max_workers % workers_per_slice != 0:
@@ -280,6 +355,14 @@ class ScalingConfig(ScalingConfigV1):
 
             if self.resources_per_worker is None:
                 self.resources_per_worker = tpu_resources
+            elif (
+                isinstance(self.resources_per_worker, dict)
+                and "TPU" not in self.resources_per_worker
+            ):
+                self.resources_per_worker = {
+                    **self.resources_per_worker,
+                    "TPU": tpu_resources["TPU"],
+                }
 
     @property
     def _resources_per_worker_not_none(self):
@@ -287,7 +370,10 @@ class ScalingConfig(ScalingConfigV1):
             if self.use_tpu:
                 return {"TPU": 1}
 
-        return super()._resources_per_worker_not_none
+        resources_per_worker = super()._resources_per_worker_not_none
+        if self.use_tpu:
+            resources_per_worker.setdefault("TPU", 1)
+        return resources_per_worker
 
     @property
     def _trainer_resources_not_none(self):

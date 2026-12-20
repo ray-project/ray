@@ -2,6 +2,7 @@ import os
 from typing import Dict, Optional
 
 from ray._common.constants import RAY_WARN_BLOCKING_GET_INSIDE_ASYNC_ENV_VAR
+from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray._private.ray_constants import env_bool, env_set_by_user
 
 # Unsupported configs can use this value to detect if the user has set it.
@@ -164,6 +165,7 @@ ENV_VARS_TO_PROPAGATE = {
     NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR,
     NCCL_RAS_CONFIRM_DURATION_S_ENV_VAR,
     NCCL_RAS_ACTION_ENV_VAR,
+    RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
 }
 
 

@@ -181,6 +181,7 @@ class _JaxBackend(Backend):
                 accelerator_type=scaling_config.accelerator_type,
                 resources_per_worker=scaling_config.resources_per_worker,
                 num_slices=1,
+                chips_per_vm=scaling_config.chips_per_vm,
             )
         else:
             # Assume even distribution based on the requested number of workers.

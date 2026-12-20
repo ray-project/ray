@@ -126,6 +126,7 @@ class ElasticScalingPolicy(ScalingPolicy):
                 accelerator_type=self.scaling_config.accelerator_type,
                 resources_per_worker=single_worker_resources,
                 num_slices=1,
+                chips_per_vm=self.scaling_config.chips_per_vm,
             )
 
             if workers_per_slice == 0:
@@ -140,6 +141,7 @@ class ElasticScalingPolicy(ScalingPolicy):
                     num_intact_slices = get_num_tpu_slices(
                         topology=self.scaling_config.topology,
                         accelerator_type=self.scaling_config.accelerator_type,
+                        chips_per_vm=self.scaling_config.chips_per_vm,
                     )
                     num_slices_from_resources = min(
                         num_slices_from_resources, num_intact_slices

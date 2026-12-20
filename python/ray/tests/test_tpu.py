@@ -14,6 +14,8 @@ from ray.util.tpu import (
     SlicePlacementGroup,
     SubslicePlacementGroup,
     _find_valid_parent_topologies,
+    get_num_ready_tpu_slices,
+    get_num_tpu_slices,
     get_tpu_num_slices_for_workers,
     get_tpu_worker_resources,
 )
@@ -577,6 +579,29 @@ def test_get_tpu_num_slices_for_workers(
     assert num_slices == expected_slices
 
 
+@pytest.mark.parametrize(
+    "num_workers, chips_per_vm, expected_slices",
+    [
+        (2, 4, 1),
+        (4, 4, 2),
+        (1, 8, 1),
+        (2, 8, 2),
+    ],
+)
+def test_get_tpu_num_slices_for_workers_chips_per_vm(
+    num_workers, chips_per_vm, expected_slices
+):
+    assert (
+        get_tpu_num_slices_for_workers(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            num_workers=num_workers,
+            chips_per_vm=chips_per_vm,
+        )
+        == expected_slices
+    )
+
+
 def _make_mock_tpu_node(
     alive, pod_type, slice_name, worker_id, tpu_chips=4, node_id=None
 ):
@@ -1037,6 +1062,96 @@ def test_tpu_slices_ray_tpu_resource_per_chip(
     assert result == 1
 
 
+@pytest.mark.parametrize("invalid_chips", [0, -4, True, False, 4.0, "4"])
+def test_tpu_slice_counters_reject_invalid_chips_per_vm(invalid_chips):
+    with pytest.raises(ValueError, match="`chips_per_vm` must be a positive integer"):
+        get_num_tpu_slices(
+            topology="2x4", accelerator_type="TPU-V6E", chips_per_vm=invalid_chips
+        )
+    with pytest.raises(ValueError, match="`chips_per_vm` must be a positive integer"):
+        get_num_ready_tpu_slices(
+            topology="2x4", accelerator_type="TPU-V6E", chips_per_vm=invalid_chips
+        )
+
+
+@patch("ray.is_initialized", return_value=True)
+@patch("ray._private.state.available_resources_per_node")
+@patch("ray.nodes")
+def test_tpu_slice_counters_filter_by_chips_per_vm(
+    mock_nodes_call,
+    mock_avail_resources_call,
+    mock_is_initialized,
+):
+    """Slice counters distinguish single-host 1x8 and multi-host 2x4 v6e-8 pools."""
+    single_host_8 = _make_mock_tpu_node(
+        True, "v6e-8", "slice-single", 0, tpu_chips=8, node_id="single-8"
+    )
+    two_host_4_a0 = _make_mock_tpu_node(
+        True, "v6e-8", "slice-2vm", 0, tpu_chips=4, node_id="two-0"
+    )
+    two_host_4_a1 = _make_mock_tpu_node(
+        True, "v6e-8", "slice-2vm", 1, tpu_chips=4, node_id="two-1"
+    )
+    mixed_nodes = [single_host_8, two_host_4_a0, two_host_4_a1]
+    mock_nodes_call.return_value = mixed_nodes
+
+    # All slices idle.
+    mock_avail_resources_call.return_value = {
+        "single-8": {"TPU": 8},
+        "two-0": {"TPU": 4},
+        "two-1": {"TPU": 4},
+    }
+    # chips_per_vm=None preserves existing behavior (counts both shapes).
+    assert get_num_tpu_slices("2x4", "TPU-V6E") == 2
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E") == 2
+    # chips_per_vm=4 counts only the 2-VM x 4-chip slice.
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 1
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 1
+    # chips_per_vm=8 counts only the 1-VM x 8-chip slice.
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=8) == 1
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E", chips_per_vm=8) == 1
+    # Non-divisible chips_per_vm returns 0 intact slices.
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=3) == 0
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=12) == 0
+
+    # Mark the 2-VM slice busy while the 1-VM 8-chip node remains idle.
+    mock_avail_resources_call.return_value = {
+        "single-8": {"TPU": 8},
+        "two-0": {},
+        "two-1": {"TPU": 4},
+    }
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 1
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 0
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E", chips_per_vm=8) == 1
+
+    # Single-host 8-chip VM alone yields 0 slices for chips_per_vm=4.
+    mock_nodes_call.return_value = [single_host_8]
+    assert get_num_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 0
+    assert get_num_ready_tpu_slices("2x4", "TPU-V6E", chips_per_vm=4) == 0
+
+    # Multi-host tpu7x 2x2x2 with tpu_resource_per_chip=2 (2 VMs x 8 logical TPUs).
+    v7x_nodes = [
+        _make_mock_tpu_node(True, "v7x-16", "s7", 0, tpu_chips=8, node_id="v7-0"),
+        _make_mock_tpu_node(True, "v7x-16", "s7", 1, tpu_chips=8, node_id="v7-1"),
+    ]
+    mock_nodes_call.return_value = v7x_nodes
+    mock_avail_resources_call.return_value = {"v7-0": {"TPU": 8}, "v7-1": {"TPU": 8}}
+    assert (
+        get_num_tpu_slices("2x2x2", "TPU-V7X", tpu_resource_per_chip=2, chips_per_vm=4)
+        == 1
+    )
+    assert (
+        get_num_ready_tpu_slices(
+            "2x2x2", "TPU-V7X", tpu_resource_per_chip=2, chips_per_vm=4
+        )
+        == 1
+    )
+    assert (
+        get_num_tpu_slices("2x2x2", "TPU-V7X", tpu_resource_per_chip=2, chips_per_vm=8)
+        == 0
+    )
+
+
 def test_slice_placement_group_chips_per_vm_override(ray_v6e_tpu_cluster):
     """Test that SlicePlacementGroup respects chips_per_vm for host calculation."""
 
@@ -1415,6 +1530,20 @@ def test_slice_placement_group_rejects_bundles_that_do_not_fit_hosts(
             topology=topology,
             accelerator_version=accelerator_version,
             resources_per_bundle={"TPU": tpus_per_bundle},
+        )
+
+
+@pytest.mark.parametrize("bad_chips_per_vm, tpus", [(3, 2), (12, 4)])
+def test_slice_placement_group_rejects_non_divisible_chips_per_vm(
+    bad_chips_per_vm, tpus
+):
+    """SlicePlacementGroup rejects chips_per_vm that does not evenly divide total chips."""
+    with pytest.raises(ValueError, match="must evenly divide the total physical chips"):
+        SlicePlacementGroup(
+            topology="2x4",
+            accelerator_version="v6e",
+            chips_per_vm=bad_chips_per_vm,
+            resources_per_bundle={"TPU": tpus},
         )
 
 

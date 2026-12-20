@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from freezegun import freeze_time
 
+import ray
+from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     ReservedResources,
     ReservedResourcesBreakdown,
@@ -608,10 +610,150 @@ def test_count_possible_workers_tpu_slice_rounding(
     )
     policy = ElasticScalingPolicy(scaling_config)
 
-    tpu_node = {"TPU": 4, "CPU": 1, "accelerator_type:TPU-V6E": 1}
+    tpu_node = {"TPU": 4.0, "CPU": 1.0, "accelerator_type:TPU-V6E": 1.0}
     reserved_resources = _make_reserved(tpu_node, num_autoscaler_nodes)
 
     assert policy._count_possible_workers(reserved_resources) == expected_workers
+
+
+def _make_tpu_gcs_node(
+    node_id: str,
+    pod_type: str,
+    slice_name: str,
+    worker_id: int,
+    tpu_count: float,
+    accelerator_type: str,
+) -> dict:
+    return {
+        "Alive": True,
+        "NodeID": node_id,
+        "Labels": {
+            "ray.io/tpu-pod-type": pod_type,
+            "ray.io/tpu-slice-name": slice_name,
+            "ray.io/tpu-worker-id": str(worker_id),
+        },
+        "Resources": {
+            "CPU": 20.0,
+            "TPU": tpu_count,
+            f"accelerator_type:{accelerator_type}": 1.0,
+        },
+    }
+
+
+def test_count_possible_workers_tpu_v6e_2x4_chips_per_vm_node_table():
+    """Unmocked node-table test: elastic policy filters v6e 2x4 slices by host shape."""
+    scaling_config = ScalingConfig(
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        topology="2x4",
+        chips_per_vm=4,
+        num_workers=(2, 4),
+    )
+    policy = ElasticScalingPolicy(scaling_config)
+
+    single_host_8chip = _make_tpu_gcs_node(
+        node_id="single-host-8",
+        pod_type="v6e-8",
+        slice_name="single-host-slice",
+        worker_id=0,
+        tpu_count=8.0,
+        accelerator_type="TPU-V6E",
+    )
+    two_host_slice_a = [
+        _make_tpu_gcs_node(
+            node_id="slice-a-0",
+            pod_type="v6e-8",
+            slice_name="slice-a",
+            worker_id=0,
+            tpu_count=4.0,
+            accelerator_type="TPU-V6E",
+        ),
+        _make_tpu_gcs_node(
+            node_id="slice-a-1",
+            pod_type="v6e-8",
+            slice_name="slice-a",
+            worker_id=1,
+            tpu_count=4.0,
+            accelerator_type="TPU-V6E",
+        ),
+    ]
+    two_host_slice_b = [
+        _make_tpu_gcs_node(
+            node_id="slice-b-0",
+            pod_type="v6e-8",
+            slice_name="slice-b",
+            worker_id=0,
+            tpu_count=4.0,
+            accelerator_type="TPU-V6E",
+        ),
+        _make_tpu_gcs_node(
+            node_id="slice-b-1",
+            pod_type="v6e-8",
+            slice_name="slice-b",
+            worker_id=1,
+            tpu_count=4.0,
+            accelerator_type="TPU-V6E",
+        ),
+    ]
+
+    with patch.object(ray, "is_initialized", return_value=True):
+        # (a) Only a single 8-chip v6e-8 VM exists -> 0 matching 2-VM slices -> 0 workers.
+        with patch.object(ray, "nodes", return_value=[single_host_8chip]):
+            reserved = {single_host_8chip["NodeID"]: single_host_8chip["Resources"]}
+            assert policy._count_possible_workers(reserved) == 0
+
+        # (b) Adding one 2-VM x 4-chip v6e-8 slice -> 1 matching slice -> 2 workers.
+        mixed_nodes = [single_host_8chip, *two_host_slice_a]
+        with patch.object(ray, "nodes", return_value=mixed_nodes):
+            reserved = {n["NodeID"]: n["Resources"] for n in mixed_nodes}
+            assert policy._count_possible_workers(reserved) == 2
+
+        # (c) Adding a second 2-VM x 4-chip slice -> 2 matching slices -> 4 workers.
+        two_matching_nodes = [single_host_8chip, *two_host_slice_a, *two_host_slice_b]
+        with patch.object(ray, "nodes", return_value=two_matching_nodes):
+            reserved = {n["NodeID"]: n["Resources"] for n in two_matching_nodes}
+            assert policy._count_possible_workers(reserved) == 4
+
+
+def test_count_possible_workers_tpu_resource_per_chip_controller_env(monkeypatch):
+    """Elastic policy resolves RAY_TPU_RESOURCE_PER_CHIP in the controller process."""
+    # Driver leaves env var unset when creating ScalingConfig.
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    scaling_config = ScalingConfig(
+        use_tpu=True,
+        accelerator_type="TPU-V7X",
+        topology="2x2x2",
+        num_workers=(16, 32),
+        resources_per_worker={"TPU": 1},
+    )
+
+    # Controller runs with RAY_TPU_RESOURCE_PER_CHIP=2 (8 logical TPUs/host, 16/slice).
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    policy = ElasticScalingPolicy(scaling_config)
+    v7x_slice_nodes = [
+        _make_tpu_gcs_node(
+            node_id="v7x-0",
+            pod_type="v7x-16",
+            slice_name="v7x-slice-a",
+            worker_id=0,
+            tpu_count=8.0,
+            accelerator_type="TPU-V7X",
+        ),
+        _make_tpu_gcs_node(
+            node_id="v7x-1",
+            pod_type="v7x-16",
+            slice_name="v7x-slice-a",
+            worker_id=1,
+            tpu_count=8.0,
+            accelerator_type="TPU-V7X",
+        ),
+    ]
+    with (
+        patch.object(ray, "is_initialized", return_value=True),
+        patch.object(ray, "nodes", return_value=v7x_slice_nodes),
+    ):
+        reserved = {n["NodeID"]: n["Resources"] for n in v7x_slice_nodes}
+        assert policy._count_possible_workers(reserved) == 16
 
 
 if __name__ == "__main__":
