@@ -85,11 +85,11 @@ def main() -> None:
     # Keep progress-bar output out of the benchmark runs.
     ctx.enable_progress_bars = False
 
-    chain = _build(args.rows, args.blocks, args.partitions, args.seed)
     medians: Dict[str, float] = {}
     for backend in backends:
         ctx.use_disk_based_hash_shuffle = BACKENDS[backend]
 
+        chain = _build(args.rows, args.blocks, args.partitions, args.seed)
         for _ in range(args.warmups):
             chain().materialize()
         reducers = _num_reducers(chain())
