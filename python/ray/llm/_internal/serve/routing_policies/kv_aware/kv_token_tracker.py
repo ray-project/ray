@@ -684,7 +684,7 @@ class KVTokenTracker:
         except Exception as e:
             if getattr(e, "status_code", None) != _ALREADY_BOOKED_STATUS_CODE:
                 raise
-        await self._svc.free_reservation(request["selection_id"])
+        await self._free_reservation(request["selection_id"])
         return await self._svc.select_and_reserve(request)
 
     async def _free_abandoned_reservation(
@@ -708,7 +708,8 @@ class KVTokenTracker:
         try:
             await self._svc.free_reservation(request_id)
         except Exception as e:
-            # The engine reported the request, or the other path freed it first.
+            # The engine reported the request, another path freed it first, or
+            # the booking expired.
             if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
                 return
             logger.warning(

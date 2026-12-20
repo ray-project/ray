@@ -1068,6 +1068,35 @@ async def test_release_request_logs_unexpected_errors(error, warned):
     assert logger.warning.called is warned
 
 
+class _AlreadyBookedError(Exception):
+    status_code = 409
+
+
+@pytest.mark.asyncio
+async def test_new_pick_books_when_first_booking_is_gone():
+    """When Serve picks a request's replica again, its first booking may
+    already be gone, e.g. expired. The request is still booked on the new pick."""
+    tracker = _NoServiceTracker()
+    picks = 0
+
+    async def select_and_reserve(request):
+        nonlocal picks
+        picks += 1
+        if picks == 1:
+            raise _AlreadyBookedError()
+        return {"worker_id": 1}
+
+    async def free_reservation(request_id):
+        raise _NotBookedError()
+
+    tracker._svc = SimpleNamespace(
+        select_and_reserve=select_and_reserve, free_reservation=free_reservation
+    )
+    assert await tracker._select_and_reserve({"selection_id": "req"}) == {
+        "worker_id": 1
+    }
+
+
 # ---- LongPoll replica-membership tracking -----------------------------------
 
 
