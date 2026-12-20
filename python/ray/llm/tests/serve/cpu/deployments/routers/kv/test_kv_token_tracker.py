@@ -1013,6 +1013,29 @@ async def test_cancelled_selection_frees_its_booking(released_by_caller):
             await tracker.shutdown()
 
 
+class _NotBookedError(Exception):
+    status_code = 404
+
+
+@pytest.mark.parametrize(
+    "error, warned", [(_NotBookedError(), False), (RuntimeError("down"), True)]
+)
+@pytest.mark.asyncio
+async def test_release_request_logs_unexpected_errors(error, warned):
+    """Releasing a request the engine already reported is expected. Any other
+    failure to free its booking is logged."""
+    tracker = _NoServiceTracker()
+
+    async def free_reservation(request_id):
+        raise error
+
+    tracker._svc = SimpleNamespace(free_reservation=free_reservation)
+    with patch.object(kv_token_tracker, "logger") as logger:
+        tracker.release_request("req")
+        await async_wait_for_condition(lambda: not tracker._pending_tasks)
+    assert logger.warning.called is warned
+
+
 # ---- LongPoll replica-membership tracking -----------------------------------
 
 

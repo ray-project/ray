@@ -696,27 +696,25 @@ class KVTokenTracker:
             return  # The selection failed, so nothing was booked.
         # Assumes request ids are unique among in-flight requests, so freeing by
         # id can't release a later request's booking that reused this id.
-        try:
-            await self._svc.free_reservation(request_id)
-        except Exception as e:
-            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
-                return  # release_request freed it first.
-            logger.warning(
-                "Failed to free the reservation of abandoned request %s.",
-                request_id,
-                exc_info=True,
-            )
+        await self._free_reservation(request_id)
 
     def release_request(self, request_id: str) -> None:
         """Free ``request_id``'s booking without waiting. For a request the
         engine may never report, e.g. one that failed before reaching it."""
+        self._schedule(self._free_reservation(request_id))
 
-        async def free() -> None:
-            # Fails if the engine did report the request, which already freed it.
-            with contextlib.suppress(Exception):
-                await self._svc.free_reservation(request_id)
-
-        self._schedule(free())
+    async def _free_reservation(self, request_id: str) -> None:
+        try:
+            await self._svc.free_reservation(request_id)
+        except Exception as e:
+            # The engine reported the request, or the other path freed it first.
+            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
+                return
+            logger.warning(
+                "Failed to free the reservation of request %s.",
+                request_id,
+                exc_info=True,
+            )
 
 
 # Keyed by the tracked deployment, so a P/D router can track prefill and decode.
