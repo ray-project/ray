@@ -14,6 +14,7 @@ from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
     OnDiskSizeEstimator,
+    SamplingInMemorySizeEstimator,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
@@ -105,7 +106,13 @@ def test_round_robin_partitioner_produces_correct_partitions(
         assert partitions == expected_partitions
 
 
-def test_unknown_file_sizes_emit_during_listing():
+@pytest.mark.parametrize("sampling", [False, True], ids=["on_disk", "sampling"])
+def test_unknown_file_sizes_emit_during_listing(sampling):
+    reader = MagicMock()
+    estimator = (
+        SamplingInMemorySizeEstimator(reader) if sampling else OnDiskSizeEstimator()
+    )
+
     # With 200 buckets, the 201st 64 MiB estimate fills the first 128 MiB bucket.
     def listing():
         yield FileManifest.construct_manifest(
@@ -116,7 +123,7 @@ def test_unknown_file_sizes_emit_during_listing():
         raise AssertionError("Expected a partition before listing continued")
 
     partitioner = RoundRobinPartitioner(
-        OnDiskSizeEstimator(),
+        estimator,
         hints=PartitionHints(
             min_bucket_size=MiB, max_bucket_size=128 * MiB, num_buckets=200
         ),
@@ -124,6 +131,7 @@ def test_unknown_file_sizes_emit_during_listing():
     outputs = iter(partition_files(listing(), MagicMock(), partitioner))
     first = FileManifest(next(outputs))
     assert first.paths.tolist() == ["0", "200"]
+    reader.read.assert_not_called()
 
 
 @pytest.mark.parametrize(

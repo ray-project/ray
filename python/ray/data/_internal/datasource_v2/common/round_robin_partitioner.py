@@ -95,12 +95,10 @@ class RoundRobinPartitioner(FilePartitioner):
             input_manifest.paths,
             input_manifest.file_sizes,
             input_manifest.file_chunk_metadatas,
-            # Native ints and floats, so a fixed-width dtype can't narrow the
-            # bucket total. ``None`` and NaN pass through unchanged.
+            # Plain Python numbers. A missing estimate is None or NaN (x != x)
+            # and weighs the fallback; the file keeps its listed size.
             in_memory_size_estimates.tolist(),
         ):
-            # A missing estimate is None or NaN (x != x). Use the fallback
-            # weight so these files fill buckets while keeping their listed sizes.
             self._partitioner.add_item(
                 (file_path, file_size, file_chunk_metadata),
                 self._unknown_file_size_estimate_bytes

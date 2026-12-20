@@ -169,7 +169,6 @@ def test_read_captures_unknown_file_size_override(restore_data_context, mocker):
     source = _FileSource()
     get_partitioner = mocker.spy(source, "get_file_partitioner")
     _plan_read(source)
-    restore_data_context.unknown_file_size_estimate_bytes = None
 
     hints = get_partitioner.call_args.kwargs["hints"]
     assert hints.unknown_file_size_estimate_bytes == 8 * 1024**2
