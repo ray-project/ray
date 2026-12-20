@@ -444,7 +444,9 @@ class PDRouter(LLMPDRouter):
         tracker.select_worker = select_and_record
 
     def _tracker(self, stage):
-        return self._prefill_tracker if stage == "prefill" else self._kv_token_tracker
+        if stage == "prefill":
+            return self._prefill_tracker
+        return get_kv_token_tracker(self._handle.deployment_id)
 
     def _replica_of(self, stage, worker_id):
         return self._tracker(stage)._replica_id_by_worker[worker_id]

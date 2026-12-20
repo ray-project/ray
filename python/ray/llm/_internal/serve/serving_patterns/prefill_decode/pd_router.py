@@ -65,7 +65,7 @@ class LLMPDRouter(LLMRouter):
         self._prefill = serve.get_deployment_handle(
             prefill_deployment, app_name=backend_app_name
         )
-        # LLMRouter's own tracker (self._kv_token_tracker) tracks decode.
+        # LLMRouter builds the tracker of decode, the deployment it routes to.
         await super().__init__(
             serve.get_deployment_handle(decode_deployment, app_name=backend_app_name),
             decode_config,
