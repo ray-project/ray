@@ -259,7 +259,7 @@ applications:
         num_replicas: 2
 ```
 
-For each chat or completions request, a router replica:
+For each chat, completions or messages request, a router replica:
 
 1. Tokenizes the prompt once, for both stages.
 1. Selects a prefill replica by its queued prefill tokens plus the request's uncached tokens, then runs prefill on it. Decode load doesn't affect this choice.
@@ -269,7 +269,7 @@ For each chat or completions request, a router replica:
 ### Behavior and limits
 
 1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
-1. **Requests the router doesn't split**: The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
+1. **Requests the router doesn't split**: The router splits chat, completions and Anthropic messages (`/v1/messages`) requests that carry a single prompt. A decode replica serves any other request by itself, such as a batch of prompts or a `/v1/responses` request. The router picks that replica at random and doesn't count the request's load on it.
 1. **Connectors**: The router supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
 1. **Long prefills**: Prefill runs before the router returns its decision, so HAProxy waits for it, up to 10 minutes by default. Router replicas that shut down also wait that long for their in-flight requests. To change both, set `route_timeout_s` in the router application's arguments:
 
