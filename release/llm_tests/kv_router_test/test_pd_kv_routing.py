@@ -197,6 +197,28 @@ class TestPDKVRouting:
         wait_until_pd_idle(except_replica=home, num_requests=1 + len(booked))
         pd_free(stage, booked_home, *(request_id for request_id, _ in booked))
 
+    def test_messages_request_is_split(self, model):
+        """The router runs an Anthropic messages request's prefill on a prefill
+        replica, and the decode replica pulls its KV cache from there."""
+        request_id = uuid.uuid4().hex
+        response = requests.post(
+            f"{PD_URL}/v1/messages",
+            json={
+                "model": model,
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": _new_prompt()}],
+            },
+            headers={"x-request-id": request_id},
+            timeout=120,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["type"] == "message"
+        assert set(pd_picks(request_id)) == {"prefill", "decode"}
+        # No replica has the new prompt cached, so decode's cached tokens came
+        # from the prefill replica.
+        assert body["usage"]["cache_read_input_tokens"] > 0
+
     @pytest.mark.parametrize(
         "fault", ["client_disconnect", "route_timeout", "prefill_replica_dies"]
     )

@@ -105,7 +105,8 @@ class TestPDKVServeConfig:
         assert "801" in response["choices"][0]["text"]
 
     def test_decode_only_requests(self, model):
-        """The router only splits single-prompt chat and completions requests."""
+        """A decode replica serves the requests the router doesn't split by
+        itself."""
         response = requests.get(f"{PD_URL}/v1/models", timeout=30)
         assert response.status_code == 200
         assert model in [m["id"] for m in response.json()["data"]]

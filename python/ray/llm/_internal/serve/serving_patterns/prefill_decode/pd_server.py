@@ -7,6 +7,7 @@ decode deployment owns a real engine and orchestrates remote prefill.
 import asyncio
 import base64
 import contextlib
+import functools
 import json
 import logging
 import uuid
@@ -48,12 +49,16 @@ logger = logging.getLogger(__name__)
 
 RequestType = Union[ChatCompletionRequest, CompletionRequest]
 
-# The routes the KV-aware P/D router runs prefill for, and their request types.
-# A decode replica serves every other route by itself.
+# The OpenAI routes the KV-aware P/D router runs prefill for, and their request
+# types.
 PD_REQUEST_TYPES = {
     "/v1/chat/completions": ChatCompletionRequest,
     "/v1/completions": CompletionRequest,
 }
+MESSAGES_PATH = "/v1/messages"
+# Every route the KV-aware P/D router runs prefill for. A decode replica serves
+# every other route by itself.
+PD_SPLIT_PATHS = {*PD_REQUEST_TYPES, MESSAGES_PATH}
 # KV transfer params for the decode replica, or the engine's error for the client.
 PrefillResult = Union[Dict[str, Any], ErrorResponse]
 
@@ -75,6 +80,33 @@ _PREWARM_MAX_RETRIES = 60
 # those two routes at its own ``chat`` / ``completions`` (which orchestrate
 # prefill then decode). Every other route stays engine-native, identical to
 # non-P/D direct streaming.
+
+
+def _set_kv_transfer_params_from_header(serving: Any) -> None:
+    """Make vLLM's ``/v1/messages`` handler decode with the KV transfer params
+    the KV-aware P/D router sends in a header.
+
+    The handler converts the request to chat, then calls
+    ``create_chat_completion``, so the params go on the chat request there.
+    """
+    create_chat_completion = serving.create_chat_completion
+
+    @functools.wraps(create_chat_completion)
+    async def wrapped(request: Any, raw_request: Optional[Request] = None, *args, **kw):
+        transfer_params = (
+            raw_request.headers.get(KV_TRANSFER_PARAMS_HEADER)
+            if raw_request is not None
+            else None
+        )
+        if transfer_params:
+            # Keep the prompt token IDs another wrapper may have put there.
+            request.kv_transfer_params = {
+                **(request.kv_transfer_params or {}),
+                **json.loads(base64.b64decode(transfer_params)),
+            }
+        return await create_chat_completion(request, raw_request, *args, **kw)
+
+    serving.create_chat_completion = wrapped
 
 
 def _strip_routes(app, path: str) -> None:
@@ -531,6 +563,11 @@ class PDOrchestratorMixin:
         app = await super().__serve_build_asgi_app__()
         _strip_routes(app, "/v1/chat/completions")
         _strip_routes(app, "/v1/completions")
+        serving_messages = getattr(app.state, "anthropic_serving_messages", None)
+        if serving_messages is not None and self._pd_router_target:
+            # /v1/messages stays engine-native. When the KV-aware P/D router
+            # ran its prefill, it decodes with the prefill's KV here.
+            _set_kv_transfer_params_from_header(serving_messages)
 
         @app.post("/v1/chat/completions")
         async def _pd_chat(body: ChatCompletionRequest, request: Request):
@@ -714,17 +751,18 @@ class PDPrefillServer(LLMServer):
         engine's ``ErrorResponse`` for the router to send back to the client.
         """
         # The router already validated the body when it tokenized the prompt.
-        request = PD_REQUEST_TYPES[path].model_validate(vars(payload))
-        if isinstance(request, ChatCompletionRequest):
+        if path == MESSAGES_PATH:
+            # The chat request the decode replica's engine converts it to.
+            request = await self.engine.messages_to_chat_request(vars(payload))
+        else:
+            request = PD_REQUEST_TYPES[path].model_validate(vars(payload))
+        is_chat = path != "/v1/completions"
+        if is_chat:
             request = _sanitize_chat_completion_request(request)
         backend = self._llm_config.kv_connector_backend
         prefill_request = backend.prepare_prefill_request(request=request, peer=None)
         _forward_prompt_token_ids(prefill_request, request_token_ids)
-        method = (
-            self.chat
-            if isinstance(request, ChatCompletionRequest)
-            else self.completions
-        )
+        method = self.chat if is_chat else self.completions
         transfer_params = None
         async for chunk in await method(prefill_request):
             if isinstance(chunk, ErrorResponse):

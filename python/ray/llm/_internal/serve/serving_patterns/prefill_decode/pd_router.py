@@ -25,7 +25,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     PREFILL_SELECTION_SVC_ENV,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
-    PD_REQUEST_TYPES,
+    PD_SPLIT_PATHS,
     PrefillResult,
 )
 from ray.serve._private.constants import (
@@ -49,8 +49,8 @@ class LLMPDRouter(LLMRouter):
 
     The router runs prefill through the prefill deployment's handle, whose
     request router picks the P replica. Truncated bodies are rejected. Anything
-    that isn't a single-prompt chat or completions request goes to a D replica,
-    which serves it by itself.
+    that isn't a single-prompt chat, completions or messages request goes to a
+    D replica, which serves it by itself.
     """
 
     async def __init__(
@@ -95,7 +95,7 @@ class LLMPDRouter(LLMRouter):
 
         routing_payload = _get_routing_payload_from_body(body)
         token_ids = None
-        if routing_payload is not None and path in PD_REQUEST_TYPES:
+        if routing_payload is not None and path in PD_SPLIT_PATHS:
             token_ids = await self._tokenize(vars(routing_payload), path)
         # Without token IDs it's not a request P/D splits: another route, a
         # batch of prompts, or a body the engine will reject. D serves it alone.
