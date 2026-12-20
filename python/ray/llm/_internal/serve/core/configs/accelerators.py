@@ -1,16 +1,24 @@
+import math
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing_extensions import Annotated
 
 import ray.util.accelerators.accelerators as accelerators
-from ray._private.accelerators.tpu import get_chips_per_host
+from ray._private.accelerators.tpu import (
+    TPUAcceleratorManager,
+    get_chips_per_host,
+    get_num_chips_from_topology,
+    get_tpu_cores_per_chip,
+    get_tpu_resource_per_chip,
+)
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.tpu import (
     get_tpu_version_from_type,
+    get_tpu_worker_resources,
     slice_placement_group,
 )
 
@@ -29,6 +37,19 @@ TPU_ACCELERATOR_VALUES = {
 def format_ray_accelerator_resource(accelerator_type_str: str) -> str:
     """Formats the accelerator type into a Ray custom resource string."""
     return f"accelerator_type:{accelerator_type_str}"
+
+
+def _normalize_bundle_label_selector(
+    bundle_label_selector: Optional[Sequence[Dict[str, str]]],
+    num_bundles: int,
+) -> Optional[List[Dict[str, str]]]:
+    """Normalize and broadcast a single-element bundle label selector to num_bundles."""
+    if not bundle_label_selector:
+        return None
+    if len(bundle_label_selector) == 1 and num_bundles > 1:
+        single_selector = bundle_label_selector[0]
+        return [dict(single_selector) for _ in range(num_bundles)]
+    return [dict(selector) for selector in bundle_label_selector]
 
 
 def infer_hardware_kind_from_bundles(
@@ -66,6 +87,40 @@ class GPUConfig(AcceleratorConfig):
 class TPUConfig(AcceleratorConfig):
     kind: Literal["tpu"] = "tpu"
     topology: Optional[str] = None
+    chips_per_vm: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Optional override for the number of physical TPU chips per VM. "
+            "Useful for topologies that can be provisioned with different host "
+            "shapes (for example, v6e 2x4 as 1 VM of 8 chips or 2 VMs of 4 chips)."
+        ),
+    )
+    tpu_resource_per_chip: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Optional override for the number of logical Ray TPU resources per "
+            "physical chip (for example, 2 on dual-chiplet TPU7x). Defaults to "
+            "RAY_TPU_RESOURCE_PER_CHIP (1 when unset). Set this explicitly on "
+            "TPUConfig for remote deploys, data-parallel deployments, or "
+            "heterogeneous clusters."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_topology_dependent_fields(self) -> "TPUConfig":
+        if not self.topology:
+            if self.chips_per_vm is not None:
+                raise ValueError(
+                    "`chips_per_vm` requires `topology` to be specified on TPUConfig."
+                )
+            if self.tpu_resource_per_chip is not None:
+                raise ValueError(
+                    "`tpu_resource_per_chip` requires `topology` to be specified on "
+                    "TPUConfig."
+                )
+        return self
 
 
 AnyAcceleratorConfig = Annotated[
@@ -84,7 +139,6 @@ class AcceleratorBackend(ABC):
     ) -> List[Dict[str, float]]:
         pass
 
-    @abstractmethod
     def create_placement_group(
         self,
         *,
@@ -92,8 +146,30 @@ class AcceleratorBackend(ABC):
         strategy: str,
         name: str,
         accelerator_type_str: Optional[str] = None,
+        bundle_label_selector: Optional[Sequence[Dict[str, str]]] = None,
     ) -> PlacementGroup:
-        pass
+        """Create a placement group for this accelerator backend.
+
+        Args:
+            bundles: Resource bundles to request.
+            strategy: Placement group strategy (for example, ``"PACK"``).
+            name: Placement group name.
+            accelerator_type_str: Optional accelerator type identifier.
+            bundle_label_selector: Optional per-bundle label selectors. A
+                single-element sequence is broadcast across all bundles.
+
+        Returns:
+            The created placement group.
+        """
+        resolved_selector = _normalize_bundle_label_selector(
+            bundle_label_selector, len(bundles)
+        )
+        return placement_group(
+            bundles=bundles,
+            strategy=strategy,
+            name=name,
+            bundle_label_selector=resolved_selector,
+        )
 
     @property
     def requires_deferred_placement_group(self) -> bool:
@@ -126,16 +202,6 @@ class CPUAccelerator(AcceleratorBackend):
     ):
         return [{"CPU": 1} for _ in range(num_devices)]
 
-    def create_placement_group(
-        self,
-        *,
-        bundles: List[Dict[str, float]],
-        strategy: str,
-        name: str,
-        accelerator_type_str: Optional[str] = None,
-    ):
-        return placement_group(bundles=bundles, strategy=strategy, name=name)
-
     @property
     def requires_remote_initialization(self) -> bool:
         return False
@@ -154,16 +220,6 @@ class GPUAccelerator(AcceleratorBackend):
             bundle[format_ray_accelerator_resource(accelerator_type_str)] = 0.001
         return [bundle.copy() for _ in range(num_devices)]
 
-    def create_placement_group(
-        self,
-        *,
-        bundles: List[Dict[str, float]],
-        strategy: str,
-        name: str,
-        accelerator_type_str: Optional[str] = None,
-    ):
-        return placement_group(bundles=bundles, strategy=strategy, name=name)
-
     @property
     def requires_remote_initialization(self) -> bool:
         return True
@@ -179,6 +235,46 @@ class TPUAccelerator(AcceleratorBackend):
     def __init__(self, config: TPUConfig):
         self._config = config
         self._slice_pg_wrapper = None
+
+    def _resolve_tpu_resources_per_host(self, version: str) -> int:
+        assert self._config.topology is not None
+        total_chips = get_num_chips_from_topology(self._config.topology)
+        if self._config.chips_per_vm is not None:
+            chips_per_host = self._config.chips_per_vm
+            if total_chips % chips_per_host != 0:
+                raise ValueError(
+                    f"chips_per_vm ({chips_per_host}) must evenly divide total "
+                    f"chips ({total_chips}) for topology '{self._config.topology}'."
+                )
+        else:
+            chips_per_host = get_chips_per_host(self._config.topology, version)
+
+        tpu_resource_per_chip = (
+            self._config.tpu_resource_per_chip
+            if self._config.tpu_resource_per_chip is not None
+            else get_tpu_resource_per_chip()
+        )
+        max_cores_per_chip = get_tpu_cores_per_chip(version)
+        if tpu_resource_per_chip > max_cores_per_chip:
+            raise ValueError(
+                f"tpu_resource_per_chip ({tpu_resource_per_chip}) exceeds the "
+                f"{max_cores_per_chip} core(s) per chip for TPU version '{version}'."
+            )
+
+        tpu_resources_per_host = chips_per_host * tpu_resource_per_chip
+        (
+            valid_host_qty,
+            host_err,
+        ) = TPUAcceleratorManager.validate_resource_request_quantity(
+            tpu_resources_per_host
+        )
+        if not valid_host_qty:
+            raise ValueError(
+                f"Resolved tpu_resources_per_host ({tpu_resources_per_host}) is "
+                f"invalid for topology '{self._config.topology}' on '{version}': "
+                f"{host_err}"
+            )
+        return tpu_resources_per_host
 
     def default_bundles(
         self, *, num_devices: int, accelerator_type_str: Optional[str] = None
@@ -197,17 +293,25 @@ class TPUAccelerator(AcceleratorBackend):
                 "in order to compute TPU resource requirements."
             )
         version = get_tpu_version_from_type(accelerator_type_str)
-        chips_per_host = get_chips_per_host(self._config.topology, version)
+        tpu_resources_per_host = self._resolve_tpu_resources_per_host(version)
 
-        if num_devices > chips_per_host and num_devices % chips_per_host != 0:
+        if (
+            num_devices > tpu_resources_per_host
+            and num_devices % tpu_resources_per_host != 0
+        ):
             raise ValueError(
                 f"num_devices ({num_devices}) must be a multiple of "
-                f"chips_per_host ({chips_per_host}) for TPU topologies."
+                f"tpu_resources_per_host ({tpu_resources_per_host}) for TPU topologies."
             )
 
-        num_hosts = max(1, num_devices // chips_per_host)
+        num_hosts = max(1, num_devices // tpu_resources_per_host)
 
-        tpu_resources = min(num_devices, chips_per_host)
+        tpu_resources = min(num_devices, tpu_resources_per_host)
+        valid_qty, qty_err = TPUAcceleratorManager.validate_resource_request_quantity(
+            tpu_resources
+        )
+        if not valid_qty:
+            raise ValueError(qty_err)
         bundle = {"TPU": tpu_resources}
         bundle[format_ray_accelerator_resource(accelerator_type_str)] = 0.001
 
@@ -220,10 +324,17 @@ class TPUAccelerator(AcceleratorBackend):
         strategy: str,
         name: str,
         accelerator_type_str: Optional[str] = None,
+        bundle_label_selector: Optional[Sequence[Dict[str, str]]] = None,
     ) -> PlacementGroup:
 
         if not self._config.topology:
-            return placement_group(bundles=bundles, strategy=strategy, name=name)
+            return super().create_placement_group(
+                bundles=bundles,
+                strategy=strategy,
+                name=name,
+                accelerator_type_str=accelerator_type_str,
+                bundle_label_selector=bundle_label_selector,
+            )
 
         if not accelerator_type_str:
             raise ValueError(
@@ -231,8 +342,22 @@ class TPUAccelerator(AcceleratorBackend):
             )
 
         version = get_tpu_version_from_type(accelerator_type_str)
+        self._resolve_tpu_resources_per_host(version)
 
+        worker_bundle: Dict[str, float]
         if bundles:
+            for b in bundles:
+                if "TPU" in b:
+                    tpu_val = b["TPU"]
+                    # BundleConfig.validate_extra_resources already rejects
+                    # non-numeric and negative values, but still permits bool
+                    # (int subclass) and non-finite floats (NaN/Inf).
+                    if isinstance(tpu_val, bool) or not math.isfinite(tpu_val):
+                        raise ValueError(
+                            "TPU resource count must be a finite numeric value "
+                            f"(not bool), got {tpu_val!r}."
+                        )
+
             # Filter for bundles that actually specify TPU resources
             tpu_bundles = [b for b in bundles if b.get("TPU", 0) > 0]
 
@@ -258,21 +383,39 @@ class TPUAccelerator(AcceleratorBackend):
             )
             self.shutdown()
 
+        resolved_selector: Optional[List[Dict[str, str]]] = None
+        if bundle_label_selector:
+            num_slice_bundles, _ = get_tpu_worker_resources(
+                topology=self._config.topology,
+                accelerator_type=version,
+                resources_per_worker=worker_bundle,
+                chips_per_vm=self._config.chips_per_vm,
+                tpu_resource_per_chip=self._config.tpu_resource_per_chip,
+            )
+            resolved_selector = _normalize_bundle_label_selector(
+                bundle_label_selector, num_slice_bundles
+            )
+
         self._slice_pg_wrapper = slice_placement_group(
             topology=self._config.topology,
             accelerator_version=version,
             resources_per_bundle=worker_bundle,
             strategy=strategy,
             name=name,
+            chips_per_vm=self._config.chips_per_vm,
+            tpu_resource_per_chip=self._config.tpu_resource_per_chip,
+            bundle_label_selector=resolved_selector,
         )
         return self._slice_pg_wrapper.placement_group
 
     @property
     def requires_deferred_placement_group(self) -> bool:
-        """If a TPU topology is specified, we defer PG creation so the replica can
-        provision a `SlicePlacementGroup` at runtime. This ensures multi-host
-        TPU slices are gang-scheduled atomically according to their physical
-        topology rather than fragmented across the cluster.
+        """If a TPU topology is specified, non-DP deployments defer PG creation so
+        the replica can provision a `SlicePlacementGroup` at runtime, scheduling
+        multi-host TPU slices atomically according to their physical topology.
+        Gang-scheduled DP deployments (`DPServer` with `data_parallel_size > 1`)
+        override deferral to use Serve's gang placement group for single-host
+        per-rank TPU topologies.
         """
         return bool(self._config.topology)
 

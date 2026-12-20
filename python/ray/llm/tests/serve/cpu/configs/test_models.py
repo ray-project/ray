@@ -626,10 +626,182 @@ class TestAcceleratorConfigLogic:
             tpu_accel.default_bundles(num_devices=16, accelerator_type_str=None)
 
     def test_default_bundles_topology_non_multiple_num_devices_raises(self):
-        """Test that ValueError is raised when num_devices is not a multiple of chips_per_host."""
+        """Test that ValueError is raised when num_devices is not a multiple of tpu_resources_per_host."""
         tpu_accel = TPUAccelerator(TPUConfig(kind="tpu", topology="4x4"))
-        with pytest.raises(ValueError, match="must be a multiple of chips_per_host"):
+        with pytest.raises(
+            ValueError, match="must be a multiple of tpu_resources_per_host"
+        ):
             tpu_accel.default_bundles(num_devices=6, accelerator_type_str="TPU-V6E")
+
+    def test_tpu_config_positive_field_validation(self):
+        """chips_per_vm and tpu_resource_per_chip reject non-positive values."""
+        with pytest.raises(pydantic.ValidationError):
+            TPUConfig(kind="tpu", topology="2x4", chips_per_vm=0)
+        with pytest.raises(pydantic.ValidationError):
+            TPUConfig(kind="tpu", topology="2x4", chips_per_vm=-4)
+        with pytest.raises(pydantic.ValidationError):
+            TPUConfig(kind="tpu", topology="2x2x1", tpu_resource_per_chip=0)
+        with pytest.raises(pydantic.ValidationError):
+            TPUConfig(kind="tpu", topology="2x2x1", tpu_resource_per_chip=-2)
+
+    def test_tpu_config_rejects_topology_dependent_fields_without_topology(self):
+        """chips_per_vm and tpu_resource_per_chip require topology to be set."""
+        with pytest.raises(
+            pydantic.ValidationError, match="chips_per_vm.*requires.*topology"
+        ):
+            TPUConfig(kind="tpu", chips_per_vm=4)
+        with pytest.raises(
+            pydantic.ValidationError, match="tpu_resource_per_chip.*requires.*topology"
+        ):
+            TPUConfig(kind="tpu", tpu_resource_per_chip=2)
+
+    def test_default_bundles_respects_tpu_resource_per_chip_and_env(self, monkeypatch):
+        """default_bundles honors RAY_TPU_RESOURCE_PER_CHIP and explicit TPUConfig overrides."""
+        # Unset env var defaults to rpc=1 (never assumes 8 for v7x).
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        v7x_default = TPUAccelerator(TPUConfig(kind="tpu", topology="2x2x1"))
+        bundles = v7x_default.default_bundles(
+            num_devices=4, accelerator_type_str="TPU-V7X"
+        )
+        assert bundles == [{"TPU": 4, "accelerator_type:TPU-V7X": 0.001}]
+
+        # Env var rpc=2 scales logical TPU resources per host to 8 (4 chips * 2).
+        monkeypatch.setenv("RAY_TPU_RESOURCE_PER_CHIP", "2")
+        v7x_env = TPUAccelerator(TPUConfig(kind="tpu", topology="2x2x2"))
+        bundles = v7x_env.default_bundles(
+            num_devices=16, accelerator_type_str="TPU-V7X"
+        )
+        assert bundles == [
+            {"TPU": 8, "accelerator_type:TPU-V7X": 0.001},
+            {"TPU": 8, "accelerator_type:TPU-V7X": 0.001},
+        ]
+        with pytest.raises(
+            ValueError, match="must be a multiple of tpu_resources_per_host \\(8\\)"
+        ):
+            v7x_env.default_bundles(num_devices=12, accelerator_type_str="TPU-V7X")
+
+        # Explicit tpu_resource_per_chip=1 overrides RAY_TPU_RESOURCE_PER_CHIP=2.
+        v7x_explicit_one = TPUAccelerator(
+            TPUConfig(kind="tpu", topology="2x2x2", tpu_resource_per_chip=1)
+        )
+        bundles = v7x_explicit_one.default_bundles(
+            num_devices=8, accelerator_type_str="TPU-V7X"
+        )
+        assert bundles == [
+            {"TPU": 4, "accelerator_type:TPU-V7X": 0.001},
+            {"TPU": 4, "accelerator_type:TPU-V7X": 0.001},
+        ]
+
+        # Explicit tpu_resource_per_chip=2 overrides unset env var.
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        v7x_explicit_two = TPUAccelerator(
+            TPUConfig(kind="tpu", topology="2x2x1", tpu_resource_per_chip=2)
+        )
+        bundles = v7x_explicit_two.default_bundles(
+            num_devices=8, accelerator_type_str="TPU-V7X"
+        )
+        assert bundles == [{"TPU": 8, "accelerator_type:TPU-V7X": 0.001}]
+
+    def test_default_bundles_respects_chips_per_vm(self, monkeypatch):
+        """chips_per_vm overrides inferred host chip count for ambiguous topologies."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        # v6e 2x4 defaults to 1 VM x 8 chips; chips_per_vm=4 splits into 2 VMs x 4 chips.
+        accel = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4))
+        bundles = accel.default_bundles(num_devices=8, accelerator_type_str="TPU-V6E")
+        assert bundles == [
+            {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+            {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+        ]
+
+    @pytest.mark.parametrize(
+        "accelerator_type_str,topology,rpc",
+        [
+            ("TPU-V6E", "2x4", 2),
+            ("TPU-V6E", "4x4", 2),
+            ("TPU-V5LITEPOD", "2x4", 2),
+            ("TPU-V5LITEPOD", "4x4", 2),
+            ("TPU-V7X", "2x2x1", 3),
+        ],
+    )
+    def test_default_bundles_rejects_rpc_exceeding_cores_per_chip(
+        self, monkeypatch, accelerator_type_str, topology, rpc
+    ):
+        """tpu_resource_per_chip values exceeding cores per chip for the TPU generation raise ValueError."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        accel = TPUAccelerator(
+            TPUConfig(kind="tpu", topology=topology, tpu_resource_per_chip=rpc)
+        )
+        with pytest.raises(ValueError, match="exceeds the .* core\\(s\\) per chip"):
+            accel.default_bundles(
+                num_devices=4, accelerator_type_str=accelerator_type_str
+            )
+
+    def test_default_bundles_rejects_env_rpc_exceeding_cores_per_chip(
+        self, monkeypatch
+    ):
+        """RAY_TPU_RESOURCE_PER_CHIP=2 is rejected for single-core generations like v6e."""
+        monkeypatch.setenv("RAY_TPU_RESOURCE_PER_CHIP", "2")
+        accel = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4"))
+        with pytest.raises(ValueError, match="exceeds the 1 core\\(s\\) per chip"):
+            accel.default_bundles(num_devices=8, accelerator_type_str="TPU-V6E")
+
+    @pytest.mark.parametrize(
+        "accelerator_type_str,topology,chips_per_vm,num_devices",
+        [
+            # Non-divisor of 8 chips in 2x4
+            ("TPU-V6E", "2x4", 3, 4),
+            ("TPU-V6E", "2x4", 5, 4),
+            # chips_per_vm larger than total chips in 1x1
+            ("TPU-V6E", "1x1", 8, 4),
+        ],
+    )
+    def test_default_bundles_rejects_non_divisible_chips_per_vm(
+        self, monkeypatch, accelerator_type_str, topology, chips_per_vm, num_devices
+    ):
+        """chips_per_vm values that do not evenly divide topology chips raise ValueError."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        accel = TPUAccelerator(
+            TPUConfig(kind="tpu", topology=topology, chips_per_vm=chips_per_vm)
+        )
+        with pytest.raises(ValueError, match="must evenly divide total chips"):
+            accel.default_bundles(
+                num_devices=num_devices, accelerator_type_str=accelerator_type_str
+            )
+
+    @pytest.mark.parametrize(
+        "accelerator_type_str,topology,chips_per_vm,rpc,num_devices",
+        [
+            # 8 chips/vm * 2 rpc = 16 logical TPUs per host (not in TPU_VALID_CHIP_OPTIONS)
+            ("TPU-V7X", "2x2x2", 8, 2, 16),
+            # 16 chips/vm on 4x4 = 16 TPUs per host (not in TPU_VALID_CHIP_OPTIONS)
+            ("TPU-V6E", "4x4", 16, 1, 16),
+            # Sub-host odd logical request (3) is not in TPU_VALID_CHIP_OPTIONS
+            ("TPU-V7X", "2x2x1", None, 2, 3),
+        ],
+    )
+    def test_default_bundles_rejects_invalid_tpu_request_quantities(
+        self,
+        monkeypatch,
+        accelerator_type_str,
+        topology,
+        chips_per_vm,
+        rpc,
+        num_devices,
+    ):
+        """Invalid host or per-bundle TPU quantities raise ValueError."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        accel = TPUAccelerator(
+            TPUConfig(
+                kind="tpu",
+                topology=topology,
+                chips_per_vm=chips_per_vm,
+                tpu_resource_per_chip=rpc,
+            )
+        )
+        with pytest.raises(ValueError, match="not a supported chip configuration"):
+            accel.default_bundles(
+                num_devices=num_devices, accelerator_type_str=accelerator_type_str
+            )
 
 
 class TestCheckpointInfo:

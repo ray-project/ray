@@ -856,6 +856,13 @@ class LLMServer(LLMServerProtocol):
         }
 
     @classmethod
+    def _should_defer_placement_group(
+        cls, llm_config: "LLMConfig", engine_config
+    ) -> bool:
+        """Whether Serve should defer placement group creation to the replica."""
+        return engine_config.accelerator.requires_deferred_placement_group
+
+    @classmethod
     def get_deployment_options(cls, llm_config: "LLMConfig"):
         engine_config = llm_config.get_engine_config()
         deployment_options = copy.deepcopy(llm_config.deployment_config)
@@ -872,7 +879,7 @@ class LLMServer(LLMServerProtocol):
         # deployment_options
         ray_actor_options = deployment_options.get("ray_actor_options", {})
 
-        if not engine_config.accelerator.requires_deferred_placement_group:
+        if not cls._should_defer_placement_group(llm_config, engine_config):
             replica_actor_resources = {
                 "CPU": ray_actor_options.get("num_cpus", 1),
                 "GPU": ray_actor_options.get("num_gpus", 0),
@@ -893,6 +900,13 @@ class LLMServer(LLMServerProtocol):
                     "placement_group_strategy": engine_config.placement_strategy,
                 }
             )
+        else:
+            # Deferred PG creation (for example, multi-host TPU SlicePlacementGroup)
+            # omits placement_group_bundles from Serve deployment options. Strip
+            # placement_group_bundle_label_selector so DeploymentSchema and
+            # ReplicaConfig do not reject an orphaned selector; VLLMEngineConfig
+            # forwards the selector from llm_config.deployment_config at runtime.
+            deployment_options.pop("placement_group_bundle_label_selector", None)
 
         # Handle env vars from runtime_env
         default_runtime_env = ray.get_runtime_context().runtime_env

@@ -1,4 +1,7 @@
+import asyncio
+import math
 import sys
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -13,6 +16,9 @@ from ray.llm._internal.serve.core.configs.accelerators import (
     TPUConfig,
 )
 from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.engines.vllm.vllm_engine import VLLMEngine
+from ray.llm._internal.serve.engines.vllm.vllm_models import VLLMEngineConfig
+from ray.llm._internal.serve.utils.node_initialization_utils import initialize_node
 from ray.llm.tests.serve.mocks.mock_vllm_engine import PGCreationMockEngine
 from ray.serve.llm import LLMConfig, ModelLoadingConfig
 from ray.util.placement_group import PlacementGroup, placement_group_table
@@ -362,6 +368,477 @@ def test_tpu_serve_deployment_explicit_per_chip_bundles(ray_tpu_cluster):
         assert bundle.get("TPU", 0) == 1.0
 
     serve.shutdown()
+
+
+def test_tpu_create_placement_group_forwards_chips_per_vm_and_broadcasts_selector(
+    monkeypatch,
+):
+    """TPUAccelerator.create_placement_group computes slice bundle count via
+    get_tpu_worker_resources, forwards chips_per_vm, broadcasts a single-element
+    selector into independent dict copies, and clears _slice_pg_wrapper on shutdown.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4))
+    mock_pg = MagicMock(spec=PlacementGroup)
+    mock_wrapper = MagicMock()
+    mock_wrapper.placement_group = mock_pg
+    caller_selector = [{"ray.io/tpu-slice-name": "slice-a"}]
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group",
+        return_value=mock_wrapper,
+    ) as mock_slice_pg:
+        pg = accelerator.create_placement_group(
+            bundles=[{"TPU": 4}, {"TPU": 4}],
+            strategy="PACK",
+            name="test-tpu-pg",
+            accelerator_type_str="TPU-V6E",
+            bundle_label_selector=caller_selector,
+        )
+
+    assert pg is mock_pg
+    assert accelerator._slice_pg_wrapper is mock_wrapper
+    call_kwargs = mock_slice_pg.call_args.kwargs
+    assert call_kwargs["topology"] == "2x4"
+    assert call_kwargs["accelerator_version"] == "v6e"
+    assert call_kwargs["resources_per_bundle"] == {"TPU": 4}
+    assert call_kwargs["chips_per_vm"] == 4
+    assert call_kwargs["tpu_resource_per_chip"] is None
+    broadcast = call_kwargs["bundle_label_selector"]
+    assert broadcast == [
+        {"ray.io/tpu-slice-name": "slice-a"},
+        {"ray.io/tpu-slice-name": "slice-a"},
+    ]
+    # Broadcast copies must be independent dicts so per-bundle label merges do not alias.
+    broadcast[0]["extra"] = "only-first"
+    assert "extra" not in broadcast[1]
+    assert "extra" not in caller_selector[0]
+
+    accelerator.shutdown()
+    mock_wrapper.shutdown.assert_called_once()
+    assert accelerator._slice_pg_wrapper is None
+
+
+def test_tpu_create_placement_group_forwards_tpu_resource_per_chip_and_replaces_prior(
+    monkeypatch,
+):
+    """TPUAccelerator.create_placement_group forwards tpu_resource_per_chip=2 on TPU-V7X
+    and shuts down any prior slice wrapper before creating a replacement.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(
+        TPUConfig(kind="tpu", topology="2x2x2", tpu_resource_per_chip=2)
+    )
+    first_wrapper = MagicMock(placement_group=MagicMock(spec=PlacementGroup))
+    second_wrapper = MagicMock(placement_group=MagicMock(spec=PlacementGroup))
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group",
+        side_effect=[first_wrapper, second_wrapper],
+    ) as mock_slice_pg:
+        pg1 = accelerator.create_placement_group(
+            bundles=[{"TPU": 8}, {"TPU": 8}],
+            strategy="PACK",
+            name="test-v7x-pg",
+            accelerator_type_str="TPU-V7X",
+            bundle_label_selector=[{"ray.io/tpu-slice-name": "slice-v7x"}],
+        )
+        pg2 = accelerator.create_placement_group(
+            bundles=[{"TPU": 8}, {"TPU": 8}],
+            strategy="PACK",
+            name="test-v7x-pg-2",
+            accelerator_type_str="TPU-V7X",
+        )
+
+    assert pg1 is first_wrapper.placement_group
+    assert pg2 is second_wrapper.placement_group
+    assert accelerator._slice_pg_wrapper is second_wrapper
+    first_wrapper.shutdown.assert_called_once()
+    second_wrapper.shutdown.assert_not_called()
+    first_kwargs = mock_slice_pg.call_args_list[0].kwargs
+    assert first_kwargs["accelerator_version"] == "v7x"
+    assert first_kwargs["tpu_resource_per_chip"] == 2
+    assert first_kwargs["bundle_label_selector"] == [
+        {"ray.io/tpu-slice-name": "slice-v7x"},
+        {"ray.io/tpu-slice-name": "slice-v7x"},
+    ]
+
+
+def test_tpu_create_placement_group_rejects_rpc_exceeding_cores_per_chip(monkeypatch):
+    """Negative counter-case: tpu_resource_per_chip=2 is rejected for single-core v6e."""
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(
+        TPUConfig(kind="tpu", topology="2x4", tpu_resource_per_chip=2)
+    )
+    with pytest.raises(ValueError, match="exceeds the 1 core\\(s\\) per chip"):
+        accelerator.create_placement_group(
+            bundles=[{"TPU": 1}],
+            strategy="PACK",
+            name="test-invalid-rpc",
+            accelerator_type_str="TPU-V6E",
+        )
+
+
+@pytest.mark.parametrize(
+    "topology,chips_per_vm",
+    [
+        ("2x4", 3),
+        ("1x1", 8),
+    ],
+)
+def test_tpu_create_placement_group_rejects_non_divisible_chips_per_vm(
+    monkeypatch, topology, chips_per_vm
+):
+    """Explicit placement_group_config cannot bypass chips_per_vm divisibility
+    validation on create_placement_group.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(
+            kind="tpu", topology=topology, chips_per_vm=chips_per_vm
+        ),
+        placement_group_config={"bundle_per_worker": {"TPU": 1}},
+    )
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group"
+    ) as mock_slice_pg:
+        with pytest.raises(ValueError, match="must evenly divide total chips"):
+            engine_config.accelerator.create_placement_group(
+                bundles=engine_config.placement_bundles,
+                strategy="PACK",
+                name="test-invalid-cpv",
+                accelerator_type_str="TPU-V6E",
+            )
+    mock_slice_pg.assert_not_called()
+
+
+def test_base_accelerator_create_placement_group_broadcasts_single_selector():
+    """AcceleratorBackend.create_placement_group broadcasts a 1-element selector
+    across all bundles as independent dict copies for non-deferred backends.
+    """
+    caller_selector = [{"zone": "us-a"}]
+    mock_pg = MagicMock(spec=PlacementGroup)
+
+    for backend, bundles in [
+        (GPUAccelerator(), [{"GPU": 1.0}, {"GPU": 1.0}]),
+        (TPUAccelerator(TPUConfig(kind="tpu")), [{"TPU": 1.0}, {"TPU": 1.0}]),
+    ]:
+        with patch(
+            "ray.llm._internal.serve.core.configs.accelerators.placement_group",
+            return_value=mock_pg,
+        ) as mock_create_pg:
+            pg = backend.create_placement_group(
+                bundles=bundles,
+                strategy="PACK",
+                name="test-base-pg",
+                bundle_label_selector=caller_selector,
+            )
+
+        assert pg is mock_pg
+        resolved = mock_create_pg.call_args.kwargs["bundle_label_selector"]
+        assert resolved == [{"zone": "us-a"}, {"zone": "us-a"}]
+        resolved[0]["extra"] = "mutated"
+        assert "extra" not in resolved[1]
+        assert "extra" not in caller_selector[0]
+
+
+@pytest.mark.parametrize("bad_tpu", [True, False, math.nan, math.inf])
+def test_tpu_create_placement_group_rejects_invalid_tpu_values(bad_tpu):
+    """Negative counter-case: bool and non-finite TPU counts survive BundleConfig
+    validation and are rejected by TPUAccelerator.create_placement_group.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+        placement_group_config={"bundles": [{"TPU": bad_tpu}]},
+    )
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    with pytest.raises(ValueError, match="finite numeric value"):
+        engine_config.accelerator.create_placement_group(
+            bundles=engine_config.placement_bundles,
+            strategy="PACK",
+            name="test-invalid",
+            accelerator_type_str="TPU-V6E",
+        )
+
+
+def test_deferred_tpu_pg_strips_selector_from_serve_options_and_forwards_to_engine():
+    """Deferred TPU PG strips placement_group_bundle_label_selector from Serve
+    deployment options while VLLMEngineConfig retains it for runtime PG creation.
+    """
+    selector = [{"ray.io/tpu-slice-name": "slice-0"}]
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+        deployment_config={"placement_group_bundle_label_selector": selector},
+    )
+
+    opts = LLMServer.get_deployment_options(llm_config)
+    assert "placement_group_bundles" not in opts
+    assert "placement_group_bundle_label_selector" not in opts
+
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    assert engine_config.placement_group_bundle_label_selector == selector
+
+
+@pytest.mark.parametrize(
+    "receiver_exc",
+    [RuntimeError("zmq close err"), asyncio.CancelledError()],
+)
+def test_vllm_engine_shutdown_cleans_up_all_resources_on_receiver_error(receiver_exc):
+    """VLLMEngine.shutdown still closes the lifecycle publisher, releases the
+    TPU slice wrapper, and clears the callback cache when closing the token
+    receiver raises an Exception or CancelledError.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    fake_wrapper = MagicMock()
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+    llm_config._callback_instance = MagicMock()
+
+    engine._token_receiver = MagicMock()
+    engine._token_receiver.close = AsyncMock(side_effect=receiver_exc)
+    engine._lifecycle_publisher = MagicMock()
+
+    with pytest.raises(type(receiver_exc)):
+        asyncio.run(engine.shutdown())
+
+    engine._lifecycle_publisher.close.assert_called_once()
+    fake_wrapper.shutdown.assert_called_once()
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+
+def test_vllm_engine_shutdown_cleans_up_accelerator_on_lifecycle_publisher_error():
+    """VLLMEngine.shutdown releases accelerator resources even when
+    _lifecycle_publisher.close() raises.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    fake_wrapper = MagicMock()
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+    llm_config._callback_instance = MagicMock()
+
+    engine._token_receiver = None
+    engine._lifecycle_publisher = MagicMock()
+    engine._lifecycle_publisher.close.side_effect = RuntimeError("publisher close err")
+
+    with pytest.raises(RuntimeError, match="publisher close err"):
+        asyncio.run(engine.shutdown())
+
+    fake_wrapper.shutdown.assert_called_once()
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+
+@pytest.mark.parametrize(
+    "start_exc",
+    [RuntimeError("init boom"), asyncio.CancelledError()],
+)
+def test_vllm_engine_start_failure_cleans_up_and_reraises(start_exc):
+    """When VLLMEngine.start fails or is cancelled, it closes ZMQ resources,
+    releases the TPU slice wrapper, clears the callback cache, and re-raises
+    the original error even if token receiver cleanup raises.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    fake_wrapper = MagicMock()
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+
+    fake_callback = MagicMock()
+    fake_callback.run_callback = AsyncMock(side_effect=start_exc)
+    llm_config._callback_instance = fake_callback
+
+    engine._token_receiver = MagicMock()
+    engine._token_receiver.close = AsyncMock(side_effect=RuntimeError("close boom"))
+    engine._lifecycle_publisher = MagicMock()
+
+    with patch.dict(
+        sys.modules,
+        {"vllm.entrypoints.openai.api_server": MagicMock(init_app_state=MagicMock())},
+    ):
+        with pytest.raises(type(start_exc)):
+            asyncio.run(engine.start())
+
+    assert engine._running is False
+    engine._lifecycle_publisher.close.assert_called_once()
+    fake_wrapper.shutdown.assert_called_once()
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+
+def test_vllm_engine_start_failure_invalid_engine_kwargs_does_not_crash_shutdown():
+    """When VLLMEngine.start fails inside from_llm_config before _engine_config
+    is populated, teardown does not re-run from_llm_config, leaves _engine_config
+    as None, and a subsequent shutdown() succeeds cleanly.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+        engine_kwargs={"totally_unknown_vllm_arg": 123},
+    )
+    engine = VLLMEngine(llm_config)
+    assert llm_config._engine_config is None
+
+    with (
+        patch.object(
+            VLLMEngineConfig,
+            "from_llm_config",
+            wraps=VLLMEngineConfig.from_llm_config,
+        ) as spy_from_llm_config,
+        patch(
+            "ray.llm._internal.serve.engines.vllm.vllm_engine.logger.warning"
+        ) as mock_warn,
+        patch.dict(
+            sys.modules,
+            {
+                "vllm.entrypoints.openai.api_server": MagicMock(
+                    init_app_state=MagicMock()
+                )
+            },
+        ),
+    ):
+        with pytest.raises(
+            ValueError, match="Unknown engine argument: totally_unknown_vllm_arg"
+        ):
+            asyncio.run(engine.start())
+
+        # Teardown must not re-invoke from_llm_config or log a secondary failure.
+        assert spy_from_llm_config.call_count == 1
+        assert llm_config._engine_config is None
+        mock_warn.assert_not_called()
+
+        # Subsequent shutdown (as called from LLMServer.__del__) must succeed cleanly.
+        asyncio.run(engine.shutdown())
+        assert spy_from_llm_config.call_count == 1
+        assert llm_config._engine_config is None
+
+
+def test_vllm_engine_early_start_failure_does_not_build_engine_config():
+    """When VLLMEngine.start fails before get_engine_config is ever called
+    (for example in setup_model_express), teardown leaves _engine_config as None
+    and does not construct a fresh VLLMEngineConfig during shutdown.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    assert llm_config._engine_config is None
+
+    vllm_mod = "ray.llm._internal.serve.engines.vllm.vllm_engine"
+    with (
+        patch(f"{vllm_mod}.is_model_express", return_value=True),
+        patch(
+            f"{vllm_mod}.setup_model_express",
+            new=AsyncMock(side_effect=RuntimeError("model express boom")),
+        ),
+        patch.object(
+            VLLMEngineConfig,
+            "from_llm_config",
+            wraps=VLLMEngineConfig.from_llm_config,
+        ) as spy_from_llm_config,
+        patch.dict(
+            sys.modules,
+            {
+                "vllm.entrypoints.openai.api_server": MagicMock(
+                    init_app_state=MagicMock()
+                )
+            },
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="model express boom"):
+            asyncio.run(engine.start())
+
+        assert spy_from_llm_config.call_count == 0
+        assert llm_config._engine_config is None
+
+        asyncio.run(engine.shutdown())
+        assert spy_from_llm_config.call_count == 0
+        assert llm_config._engine_config is None
+
+
+def test_initialize_node_awaits_placement_group_ready():
+    """initialize_node awaits ctx.placement_group.ready() before reading placement_group_table."""
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    ready_called = False
+
+    async def _fake_ready():
+        nonlocal ready_called
+        ready_called = True
+        return True
+
+    mock_pg = MagicMock()
+    mock_pg.ready.side_effect = _fake_ready
+
+    fake_callback = MagicMock()
+    fake_callback.ctx.placement_group = mock_pg
+    fake_callback.ctx.runtime_env = {}
+    llm_config._callback_instance = fake_callback
+
+    node_0 = "a" * 56
+    node_1 = "b" * 56
+
+    def _fake_pg_table(pg):
+        assert (
+            ready_called
+        ), "placement_group.ready() must be awaited before table lookup"
+        return {"bundles_to_node_id": {0: node_0, 1: node_1}}
+
+    async def _fake_remote_call(_cfg):
+        return "/tmp/model"
+
+    mock_remote_fn = MagicMock()
+    mock_remote_fn.options.return_value.remote.side_effect = _fake_remote_call
+
+    with (
+        patch(
+            "ray.llm._internal.serve.utils.node_initialization_utils.ray.util.placement_group_table",
+            side_effect=_fake_pg_table,
+        ),
+        patch(
+            "ray.llm._internal.serve.utils.node_initialization_utils.ray.remote",
+            return_value=mock_remote_fn,
+        ),
+    ):
+        asyncio.run(initialize_node(llm_config))
+
+    assert ready_called is True
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+    assert engine_config.hf_model_id == "/tmp/model"
 
 
 if __name__ == "__main__":

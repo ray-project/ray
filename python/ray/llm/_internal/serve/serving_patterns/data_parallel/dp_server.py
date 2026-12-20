@@ -167,8 +167,6 @@ class DPServer(LLMServer):
             data_parallel_rpc_port=self.dp_rpc_port,
         )
 
-        engine_config = llm_config.get_engine_config()
-
         # Direct vLLM to use this replica's bundles within the gang placement group.
         # Gang placement group concatenates per-replica bundles for all ranks, so
         # rank i owns bundles [i*B, i*B+1, ..., i*B+B-1] where B is the number of
@@ -197,14 +195,21 @@ class DPServer(LLMServer):
         #   Physical rank location: ^^N0R0^^  ^^N1R1^^  ^^N0R1^^  ^^N1R0^^
         #   DP placement:           ^^DP0^^^  ^^DP1^^^  ^^DP0^^^  ^^DP1^^^
         #
-        # placement_bundles below is the gang placement group, and therefore
-        # get_current_placement_group from the actor yields the gang placement group,
-        # not the per-replica placement group.
-        bundles_per_replica = len(engine_config.placement_bundles)
+        # Derive bundles_per_replica from the actual deployed gang placement group
+        # rather than recomputing engine_config.placement_bundles in the replica,
+        # so env differences between deploy time and replica time (such as
+        # RAY_TPU_RESOURCE_PER_CHIP) cannot skew VLLM_RAY_BUNDLE_INDICES.
         pg = get_placement_group(gang_context.pg_name)
         sorted_indices = get_bundle_indices_sorted_by_node(
             pg, driver_node_id=self.dp_node_id
         )
+        if not sorted_indices or len(sorted_indices) % self.dp_size != 0:
+            raise ValueError(
+                f"Gang placement group {gang_context.pg_name!r} has "
+                f"{len(sorted_indices)} bundles, which is not a positive multiple "
+                f"of dp_size={self.dp_size}."
+            )
+        bundles_per_replica = len(sorted_indices) // self.dp_size
         os.environ["VLLM_RAY_BUNDLE_INDICES"] = self._compute_bundle_indices(
             self.dp_rank, bundles_per_replica, sorted_indices
         )
@@ -240,14 +245,42 @@ class DPServer(LLMServer):
         )
 
     @classmethod
-    def get_deployment_options(cls, llm_config: "LLMConfig"):
-        deployment_options = super().get_deployment_options(llm_config)
+    def _should_defer_placement_group(
+        cls, llm_config: "LLMConfig", engine_config
+    ) -> bool:
+        """Gang-scheduled DP deployments must supply placement_group_bundles to Serve
+        so the gang placement group reserves accelerator bundles rather than CPU-only
+        per-replica bundles.
+        """
+        dp_size = llm_config.engine_kwargs.get("data_parallel_size", 1)
+        if isinstance(dp_size, int) and dp_size > 1:
+            return False
+        return super()._should_defer_placement_group(llm_config, engine_config)
 
+    @classmethod
+    def get_deployment_options(cls, llm_config: "LLMConfig"):
         dp_size = llm_config.engine_kwargs.get("data_parallel_size", 1)
         if not (isinstance(dp_size, int) and dp_size > 0):
             raise ValueError(
                 f"Invalid data_parallel_size: {dp_size}, expecting positive integer."
             )
+        if dp_size > 1:
+            engine_config = llm_config.get_engine_config()
+            if engine_config is not None and super()._should_defer_placement_group(
+                llm_config, engine_config
+            ):
+                num_bundles = len(engine_config.placement_bundles)
+                if num_bundles > 1:
+                    raise ValueError(
+                        "Data parallel serving (data_parallel_size > 1) with a TPU "
+                        "topology supports only single-host per-rank configurations "
+                        f"(1 bundle per rank), got {num_bundles} bundles per rank. "
+                        "Reduce tensor_parallel_size * pipeline_parallel_size to fit "
+                        "on one host, or set data_parallel_size=1 for multi-host "
+                        "topology-aware replicas."
+                    )
+
+        deployment_options = super().get_deployment_options(llm_config)
         if dp_size != 1:
             num_replicas = deployment_options.get("num_replicas")
             has_autoscaling = num_replicas == "auto" or (
