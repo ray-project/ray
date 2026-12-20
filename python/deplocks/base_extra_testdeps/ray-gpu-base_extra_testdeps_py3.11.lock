@@ -276,9 +276,9 @@ anyio==4.16.0 \
     #   starlette
     #   taskiq
     #   watchfiles
-anyscale==0.26.120 \
-    --hash=sha256:0134111b388baa8c4761c8e020d8caee4303aee3dbca729ddfaa28d98d6f7518 \
-    --hash=sha256:bf8daa6346952f623510f28aa59366cf3923017bbdc3a37942bd95882abe0e40
+anyscale==0.26.125 \
+    --hash=sha256:2613b5dfe36cc4b3f021817553127167de2fd009b1bfccf7b6f3faa725d7f520 \
+    --hash=sha256:d3b4558c18f3f46e7dacac4662274ea5be38e785444f518e63d56657ada569f6
     # via -r docker/base-extra/requirements.in
 argcomplete==3.5.3 \
     --hash=sha256:2ab2c4a215c59fd6caaff41a869480a23e8f6a5f910b266c1808037f4e375b61 \

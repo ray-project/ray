@@ -120,6 +120,7 @@ class EliminateAggregateShuffle(Rule):
         if shuffle_ops is None:
             return None
         map_op = shuffle_ops[-1]
+
         # The op before the group-by was merged in: a restored shuffle. E.g. in
         # join(on="id").with_column("a", ...).groupby("id").sum("a"), if the
         # with_column can't fuse into the join's reduce (different remote args),
