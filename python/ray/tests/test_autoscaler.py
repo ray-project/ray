@@ -163,18 +163,19 @@ class MockAutoscaler(StandardAutoscaler):
         super().__init__(*args, **kwargs)
         self.fail_to_find_ip_during_drain = False
 
-    def _update(self):
+    def _update(self) -> bool:
         # Only works with MockProvider or MockBatchingNodeProvider.
         assert isinstance(self.provider, MockProvider) or isinstance(
             self.provider, MockBatchingNodeProvider
         )
         start_calls = self.provider.num_non_terminated_nodes_calls
-        super()._update()
+        completed = super()._update()
         end_calls = self.provider.num_non_terminated_nodes_calls
 
         # Strict inequality if update is called twice within the throttling
         # interval `self.update_interval_s`
         assert end_calls <= start_calls + 1
+        return completed
 
     def drain_nodes_via_gcs(self, provider_node_ids_to_drain):
         if self.fail_to_find_ip_during_drain:
@@ -492,6 +493,29 @@ class AutoscalingTest(unittest.TestCase):
         with pytest.raises(ValidationError):
             validate_config(config)
 
+    def testValidateSshProxyUseNodeId(self):
+        config = copy.deepcopy(SMALL_CLUSTER)
+        config["auth"]["ssh_proxy_command"] = "aws ssm start-session --target %h"
+        config["auth"]["ssh_proxy_use_node_id"] = True
+
+        # Boolean values should be accepted.
+        validate_config(config)
+
+        # Strings that merely look like booleans must be rejected.
+        config["auth"]["ssh_proxy_use_node_id"] = "true"
+        with pytest.raises(ValidationError):
+            validate_config(config)
+
+        # Enabling node-ID proxy targets requires a proxy command.
+        config = copy.deepcopy(SMALL_CLUSTER)
+        config["auth"]["ssh_proxy_use_node_id"] = True
+        with pytest.raises(ValidationError):
+            validate_config(config)
+
+        # Disabling node-ID proxy targets does not require a proxy command.
+        config["auth"]["ssh_proxy_use_node_id"] = False
+        validate_config(config)
+
     def testValidateDefaultConfig(self):
         config = {}
         config["provider"] = {
@@ -504,6 +528,30 @@ class AutoscalingTest(unittest.TestCase):
             validate_config(config)
         except ValidationError:
             self.fail("Default config did not pass validation test!")
+
+    def testHeadNodeConfigDropsSshProxyOptions(self):
+        config = copy.deepcopy(SMALL_CLUSTER)
+        config["auth"]["ssh_proxy_command"] = "aws ssm start-session --target %h"
+        config["auth"]["ssh_proxy_use_node_id"] = True
+
+        updated_config, remote_config_file = commands._set_up_config_for_head_node(
+            config,
+            MockProvider(),
+            no_restart=False,
+            map_head_auth_token=False,
+        )
+
+        try:
+            remote_config_path = updated_config["file_mounts"][
+                "~/ray_bootstrap_config.yaml"
+            ]
+            with open(remote_config_path, encoding="utf-8") as file:
+                remote_config = json.load(file)
+        finally:
+            remote_config_file.close()
+
+        assert "ssh_proxy_command" not in remote_config["auth"]
+        assert "ssh_proxy_use_node_id" not in remote_config["auth"]
 
     def testGetOrCreateHeadNode(self):
         config = copy.deepcopy(SMALL_CLUSTER)
@@ -895,8 +943,11 @@ class AutoscalingTest(unittest.TestCase):
             }
         ]
         runner.respond_to_call("json .Mounts", [json.dumps(mounts)])
-        # Two initial calls to rsync, +1 more call during run_init
-        runner.respond_to_call(".State.Running", ["false", "false", "true", "true"])
+        # Three initial calls to rsync, one of them for the auth token, +1 more
+        # call during run_init
+        runner.respond_to_call(
+            ".State.Running", ["false", "false", "false", "true", "true"]
+        )
         runner.respond_to_call("json .Config.Env", ["[]"])
         commands.get_or_create_head_node(
             config,
@@ -944,11 +995,14 @@ class AutoscalingTest(unittest.TestCase):
                 "Mode": "ro",
                 "RW": False,
                 "Propagation": "rprivate",
-            }
+            },
         ]
         runner.respond_to_call("json .Mounts", [json.dumps(mounts)])
-        # Two initial calls to rsync, +1 more call during run_init
-        runner.respond_to_call(".State.Running", ["false", "false", "true", "true"])
+        # Three initial calls to rsync, one of them for the auth token, +1 more
+        # call during run_init
+        runner.respond_to_call(
+            ".State.Running", ["false", "false", "false", "true", "true"]
+        )
         runner.respond_to_call("json .Config.Env", ["[]"])
         commands.get_or_create_head_node(
             config,
@@ -981,6 +1035,11 @@ class AutoscalingTest(unittest.TestCase):
         )
         runner.assert_has_call(
             "1.2.3.4", pattern=common_container_copy + "ray_bootstrap_config.yaml"
+        )
+        # The auth token is copied in like the bootstrap files, not bind mounted.
+        runner.assert_not_has_call("1.2.3.4", pattern=r"-v \S*/\.ray/auth_token")
+        runner.assert_has_call(
+            "1.2.3.4", pattern=common_container_copy + r"\.ray/auth_token"
         )
 
     def testRsyncCommandWithDocker(self):
@@ -2173,6 +2232,32 @@ class AutoscalingTest(unittest.TestCase):
         with pytest.raises(Exception):
             autoscaler.update()
         assert mock_metrics.drain_node_exceptions.inc.call_count == 0
+
+    def testMaxFailuresResetAfterSuccessfulUpdate(self):
+        config_path = self.write_config(SMALL_CLUSTER)
+        self.provider = MockProvider()
+        self.provider.throw = True
+        autoscaler = MockAutoscaler(
+            config_path,
+            LoadMetrics(),
+            MockGcsClient(),
+            max_failures=2,
+            process_runner=MockProcessRunner(),
+            update_interval_s=0,
+        )
+
+        autoscaler.update()
+        autoscaler.update()
+        assert autoscaler.num_failures == 2
+
+        self.provider.throw = False
+        autoscaler.update()
+        assert autoscaler.num_failures == 0
+
+        self.provider.throw = True
+        autoscaler.update()
+        autoscaler.update()
+        assert autoscaler.num_failures == 2
 
     def testLaunchNewNodeOnOutOfBandTerminate(self):
         config = copy.deepcopy(SMALL_CLUSTER)

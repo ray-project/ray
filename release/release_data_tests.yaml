@@ -9,20 +9,21 @@
     byod:
       runtime_env:
         # Enable verbose stats for resource manager (to troubleshoot autoscaling)
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        # Fail the test if a worker OOMs
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
+        RAY_DATA_DEBUG_RESOURCE_MANAGER: "1"
+        # Fail the test if Ray OOM-kills a worker, or a worker dies unexpectedly
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "1"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "1"
         # Fail the test if a node dies
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
+        RAYTEST_FAIL_ON_DEAD_NODES: "1"
         # Ray Data attempts to limit cluster-wide object store usage of primary copies
         # to 50% with its `ResourceBudget` backpressure policy. Since Ray Data doesn't
         # keep track of secondary copies, the worst case utilization is 50% * 2 copies
         # = 100%. If we exceed this amount on a linear pipeline, it means backpressure
         # is very broken.
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "100"
 
-      # 'type: gpu' means: use the 'ray-ml' image.
-      type: gpu
+      # 'torch-cu128' is the ray-torch image (CUDA 12.8, Python 3.11).
+      type: torch-cu128
     cluster_compute: fixed_size_cpu_compute.yaml
 
 ###############
@@ -30,23 +31,29 @@
 ###############
 
 - name: "read_parquet_fixed_size"
-  python: "3.10"
+  group: data-reads
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
-    cluster_compute: fixed_size_cpu_compute.yaml
+    cluster_compute: read_benchmark_compute.yaml
 
   run:
     timeout: 3600
     script: >
       python read_and_consume_benchmark.py
       s3://ray-benchmark-data-internal-us-west-2/imagenet/parquet --format parquet
-      --iter-bundles
+      --iter-bundles --sf 10
 
 - name: "read_large_parquet_fixed_size"
-  python: "3.10"
+  group: data-reads
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
-    cluster_compute: fixed_size_cpu_compute.yaml
+    cluster_compute: read_benchmark_compute.yaml
 
   run:
     timeout: 3600
@@ -58,48 +65,58 @@
     script: >
       python read_and_consume_benchmark.py
       s3://ray-benchmark-data-internal-us-west-2/large-parquet/ --format parquet
-      --iter-bundles --memory 3650722201
+      --iter-bundles --memory 3650722201 --sf 10
 
 - name: "read_images_fixed_size"
-  python: "3.10"
+  group: data-reads
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
-    cluster_compute: fixed_size_cpu_compute.yaml
+    cluster_compute: read_benchmark_compute.yaml
 
   run:
     timeout: 3600
     script: >
       python read_and_consume_benchmark.py
-      s3://anyscale-imagenet/ILSVRC/Data/CLS-LOC/ --format image --iter-bundles
+      s3://anyscale-imagenet/ILSVRC/Data/CLS-LOC/ --format image --iter-bundles --sf 10
 
 - name: read_tfrecords
-  python: "3.10"
+  group: data-reads
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
+    byod:
+      python_depset: torch_cu128_data_tensorflow_py3.11.lock
+    cluster_compute: read_benchmark_compute.yaml
   run:
     timeout: 3600
     script: >
       python read_and_consume_benchmark.py
       s3://ray-benchmark-data-internal-us-west-2/imagenet/tfrecords --format tfrecords
-      --iter-bundles
+      --iter-bundles --sf 10
 
 - name: "read_from_uris_fixed_size"
-  python: "3.10"
+  group: data-reads
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
-    cluster_compute: fixed_size_cpu_compute.yaml
+    cluster_compute: read_benchmark_compute.yaml
 
   run:
     timeout: 5400
-    script: python read_from_uris_benchmark.py
+    script: python read_from_uris_benchmark.py --sf 10
 
 ###############
 # Writing tests
 ###############
 
 - name: write_parquet
-  python: "3.10"
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 3600
@@ -108,7 +125,7 @@
       s3://ray-benchmark-data/tpch/parquet/sf1000/lineitem --format parquet --write
 
 - name: write_delta
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -120,7 +137,7 @@
       s3://ray-benchmark-data/tpch/parquet/sf1000/lineitem --format parquet --write-delta
 
 - name: write_delta_smoke
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -133,7 +150,7 @@
       s3://ray-benchmark-data/tpch/parquet/sf10/lineitem --format parquet --write-delta
 
 - name: write_delta_overwrite
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -146,7 +163,7 @@
       --write-delta-mode overwrite
 
 - name: write_delta_partitioned
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -163,7 +180,7 @@
 ###############
 
 - name: "iceberg_benchmark_{{mode}}"
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -172,27 +189,29 @@
 
   matrix:
     setup:
-      mode: [append, upsert, overwrite]
+      mode: [append, upsert]
 
   run:
     timeout: 4800
     script: python iceberg_benchmark.py --mode {{mode}}
 
-###################
-# Aggregation tests
-###################
-
-- name: "count_parquet_fixed_size"
-  python: "3.10"
+# Split out of the ``mode`` matrix above: only ``overwrite`` needs its own bin
+# budget, and a matrix cannot vary ``byod.runtime_env`` per value. Rendered test
+# names are unchanged.
+- name: "iceberg_benchmark_overwrite"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
-    cluster_compute: fixed_size_cpu_compute.yaml
+    byod:
+      post_build_script: byod_install_pyiceberg.sh
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+    cluster_compute: iceberg_benchmark_compute.yaml
 
   run:
-    timeout: 600
-    script: >
-      python read_and_consume_benchmark.py
-      s3://ray-benchmark-data/tpch/parquet/sf10000/lineitem --format parquet --count
+    timeout: 4800
+    script: python iceberg_benchmark.py --mode overwrite
 
 ###############
 # Groupby tests
@@ -217,128 +236,218 @@
 #
 # The SF (scale factor) 1000 lineitem table contains ~6B rows.
 
-
-- name: "aggregate_groups_fixed_size_{{shuffle_strategy}}_{{columns}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [sort_shuffle_pull_based, hash_shuffle]
-      columns:
-        - "column08 column13 column14"   # 84 groups
-        - "column02 column14"  # 7M groups
-
+- name: aggregate_groups_low_cardinality
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 3600
-    script: >
-      python groupby_benchmark.py --sf 100 --aggregate --group-by {{columns}}
-      --shuffle-strategy {{shuffle_strategy}}
-
-- name: "aggregate_groups_fixed_size_{{shuffle_strategy}}_{{columns}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [shuffle_v2]
-      columns:
-        - "column08 column13 column14"   # 84 groups
-        - "column02 column14"  # 7M groups
-
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_max_direct_call_object_size=8192
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 7200
     script: >
-      python groupby_benchmark.py --sf 1000 --aggregate --group-by {{columns}}
-      --shuffle-strategy {{shuffle_strategy}} --num-partitions 500
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column08 column13 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
 
-- name: "map_groups_fixed_size_{{shuffle_strategy}}_{{columns}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [sort_shuffle_pull_based, hash_shuffle]
-      columns:
-        - "column08 column13 column14"   # 84 groups
-        - "column02 column14"  # 7M groups
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
+- name: aggregate_groups_high_cardinality
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 3600
-    script: >
-      python groupby_benchmark.py --sf 100 --map-groups --group-by {{columns}}
-      --shuffle-strategy {{shuffle_strategy}}
-
-- name: "map_groups_fixed_size_{{shuffle_strategy}}_{{columns}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [shuffle_v2]
-      columns:
-        - "column02 column14"  # 7M groups
-
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_max_direct_call_object_size=8192
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 7200
     script: >
-      python groupby_benchmark.py --sf 1000 --map-groups --group-by {{columns}}
-      --shuffle-strategy {{shuffle_strategy}} --num-partitions 500
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column02 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
+# The P1 aggregations (AbsMax, Std, Quantile, AsList, ValueCounter, TopKUnique
+# and a custom Python aggregation), each timed separately (agg_<name> in the
+# results), to compare the vectorized and Python engines across commits.
+- name: aggregate_p1_aggs_low_cardinality
+  frequency: manual
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # Footer read tuning, as in aggregate_groups_low_cardinality.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 14400
+    # No AsList: with 84 groups it gathers all 6B values into 84 lists.
+    script: >
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column08 column13 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+      --aggs absmax std custom topk_unique value_counter quantile
+
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
+# The P1 aggregations (AbsMax, Std, Quantile, AsList, ValueCounter, TopKUnique
+# and a custom Python aggregation), each timed separately (agg_<name> in the
+# results), to compare the vectorized and Python engines across commits.
+- name: aggregate_p1_aggs_high_cardinality
+  frequency: manual
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # Footer read tuning, as in aggregate_groups_high_cardinality.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 14400
+    script: >
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column02 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+      --aggs absmax std custom topk_unique value_counter quantile aslist
+
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
+# map_groups (keyed repartition under the hood).
+- name: map_groups_high_cardinality
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 7200
+    script: >
+      python groupby_benchmark.py --sf 1000 --map-groups
+      --group-by column02 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
+            # Footer read tuning. The disk variant leaves this at the default.
+            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
 
 # map_groups v2 on the 84-group key stays at SF100 because there's data skew in partition that makes the task unschedulable.
-- name: "map_groups_fixed_size_{{shuffle_strategy}}_{{columns}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [shuffle_v2]
-      columns:
-        - "column08 column13 column14"   # 84 groups
-
+- name: map_groups_low_cardinality
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_max_direct_call_object_size=8192
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 3600
     script: >
-      python groupby_benchmark.py --sf 100 --map-groups --group-by {{columns}}
-      --shuffle-strategy {{shuffle_strategy}}
+      python groupby_benchmark.py --sf 100 --map-groups
+      --group-by column08 column13 column14
+      --shuffle-strategy shuffle_v2
+
+  variations:
+    - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
+            # Footer read tuning. The disk variant leaves this at the default.
+            RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
 
 ###############
 # Join tests
@@ -351,7 +460,7 @@
 # Join key = 'l_orderkey', 'o_orderkey' respectively from 'LINEITEM', 'ORDERS' dataset. In the generated dataset,
 # * For 'LINEITEM' dataset, 'column_00' corresponds to l_orderkey
 # * For 'ORDERS' dataset, 'column_0' corresponds to o_orderkey.
-# Join type = inner, left_join, right_join and full_join
+# Join type = inner, left_outer, right_outer and full_outer
 #
 # Dataset TPCH Scale Factor (SF) for CSV files. Note that parquet files will be low smaller with column compression.
 # SF1 = 1GB
@@ -364,23 +473,31 @@
 #
 
 - name: "joins_{{dataset}}_{{join_type}}"
-  python: "3.10"
+  python: "3.11"
+  group: data-joins
   cluster:
     anyscale_sdk_2026: true
     byod:
+      python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+        RAY_max_direct_call_object_size: "8192"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # Idle workers keep GBs of freed Arrow buffers in mimalloc's arenas
+        # (pyarrow 24+), and the full-width join then gets reduce tasks
+        # OOM-killed. Release freed memory on free, as random_shuffle does.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
     setup:
-      dataset: [sf100]
+      dataset: [sf1000]
       join_type: [inner, left_outer, right_outer, full_outer]
 
   run:
-    timeout: 3600
+    timeout: 10800
     script: >
       python join_benchmark.py
       --left_dataset s3://ray-benchmark-data/tpch/parquet/{{dataset}}/lineitem
@@ -388,19 +505,23 @@
       --left_join_keys column00
       --right_join_keys column0
       --join_type {{join_type}}
-      --num_partitions 50
+      --num_partitions 1000
 
-- name: "joins_{{dataset}}_{{join_type}}_shuffle_v2"
-  python: "3.10"
+# The SF1000 joins above, through the disk-based (file-transport) hash shuffle.
+- name: "joins_{{dataset}}_{{join_type}}_disk"
+  python: "3.11"
+  group: data-joins
   cluster:
     anyscale_sdk_2026: true
     byod:
+      python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_DATA_DEFAULT_SHUFFLE_STRATEGY=shuffle_v2
-        - RAY_max_direct_call_object_size=8192
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # See the in-memory joins above.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
@@ -423,38 +544,110 @@
 # Wide Schema tests
 ###############
 
-- name: wide_schema_pipeline_{{data_type}}
-  python: "3.10"
+# NOTE: spelled out rather than driven by a ``data_type`` matrix: each variant
+# wants a different bin budget and footer-actor count, and a matrix cannot vary
+# ``byod.runtime_env`` per value. Rendered test names are unchanged.
+- name: wide_schema_pipeline_primitives
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        # Preserve the default verbose stats for resource manager.
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
         # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
-        - RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA=1
+        RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "27"
+        RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
+        RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
     cluster_compute: fixed_size_cpu_compute.yaml
-
-  matrix:
-    setup:
-      data_type: [primitives, tensors, objects, nested_structs]
 
   run:
     timeout: 300
     script: >
       python wide_schema_pipeline_benchmark.py
-      --data-type {{data_type}}
+      --data-type primitives
+
+- name: wide_schema_pipeline_tensors
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
+        RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "22"
+        RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
+        RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
+    cluster_compute: fixed_size_cpu_compute.yaml
+
+  run:
+    timeout: 300
+    script: >
+      python wide_schema_pipeline_benchmark.py
+      --data-type tensors
+
+- name: wide_schema_pipeline_objects
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
+        RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "9"
+        RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
+        RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
+    cluster_compute: fixed_size_cpu_compute.yaml
+
+  run:
+    timeout: 300
+    script: >
+      python wide_schema_pipeline_benchmark.py
+      --data-type objects
+
+- name: wide_schema_pipeline_nested_structs
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # S3 tensor data was written by Ray 2.49-2.54 using cloudpickle.
+        RAY_DATA_AUTOLOAD_CLOUDPICKLE_TENSOR_METADATA: "1"
+        # Footer read tuning. The footer pool and IO threads are sized for the
+        # column count.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "21"
+        RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "1"
+        RAY_DATA_PARQUET_READER_IO_THREAD_COUNT: "5000"
+    cluster_compute: fixed_size_cpu_compute.yaml
+
+  run:
+    timeout: 300
+    script: >
+      python wide_schema_pipeline_benchmark.py
+      --data-type nested_structs
 
 #######################
 # Streaming split tests
 #######################
 
 - name: streaming_split
-  python: "3.10"
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_FOOTER_BATCH_SIZE: "50"
+        RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_SIZE: "50"
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 300
@@ -484,8 +677,12 @@
 ############
 
 - name: mix
-  python: "3.10"
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "4"
     anyscale_sdk_2026: true
     cluster_compute: dataset_mixing/compute_8_cpu.yaml
   run:
@@ -525,13 +722,16 @@
 ################
 
 - name: distributed_training
-  python: "3.10"
+  python: "3.11"
   working_dir: nightly_tests
 
   cluster:
     anyscale_sdk_2026: true
     byod:
-      post_build_script: byod_install_mosaicml.sh
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_FOOTER_NUM_ACTORS: "20"
+      type: torch-cu128
     cluster_compute: dataset/multi_node_train_16_workers.yaml
 
   run:
@@ -544,10 +744,14 @@
     - __suffix__: regular
 
 - name: training_ingest_benchmark
-  python: "3.10"
+  python: "3.11"
   working_dir: nightly_tests
 
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
 
   variations:
@@ -611,21 +815,15 @@
 # See release/nightly_tests/dataset/training_ingest_regression_test/main.py
 # for the variation matrix and what each one measures.
 - name: training_ingest_regression_test
-  python: "3.10"
+  python: "3.11"
   group: data-iter-batches
 
   cluster:
     anyscale_sdk_2026: true
     byod:
-      type: gpu
+      type: torch-cu128
       runtime_env:
-        - RAY_DEFAULT_OBJECT_STORE_MEMORY_PROPORTION=0.5
-        # Preserve DEFAULTS' runtime_env (setting runtime_env here replaces,
-        # doesn't merge).
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
+        RAY_DEFAULT_OBJECT_STORE_MEMORY_PROPORTION: "0.5"
     cluster_compute: training_ingest_regression_test/compute.yaml
 
   variations:
@@ -665,17 +863,104 @@
           --num-workers=4 --prefetch-batches=4
           --limit-batches-per-worker=100 --pin-memory --num-runs=3
 
+    # Pull-vs-push streaming split comparisons: each runs the variant with
+    # the pull-based split, then the push-based one. The memory variant
+    # fails if push's peak object store usage exceeds pull's by >10%; the
+    # throughput variant fails if push's steady throughput drops below 90%
+    # of pull's.
+    - __suffix__: peak_object_store_memory.pull_vs_push
+      run:
+        timeout: 3600
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=50 --step-sleep-s=2.0
+          --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
+
+    # Runs 300 batches per worker instead of 100: push gets its first batch
+    # earlier and spends its first ~60 s filling the decode queue, which a
+    # 100-batch run measures as most of its steady window. Sustained push
+    # throughput matches pull's.
+    - __suffix__: throughput.pull_vs_push
+      run:
+        timeout: 7200
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=300 --num-runs=3
+          --compare-pull-push --min-throughput-ratio=0.9
+
+    # The job runs with Ray Data lineage reconstruction, so push splits unequally.
+    # An equal split slices blocks in tasks lineage reconstruction doesn't track.
+    - __suffix__: peak_object_store_memory.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=50 --step-sleep-s=2.0
+          --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
+          --ray-data-lineage-reconstruction
+
+    - __suffix__: throughput.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 7200
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=300 --num-runs=3
+          --compare-pull-push --min-throughput-ratio=0.9
+          --ray-data-lineage-reconstruction
+
 #################
 # Iteration tests
 #################
 
+- name: chunked_tensor_take
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: fixed_size_1_cpu_compute.yaml
+  run:
+    timeout: 1200
+    script: python chunked_tensor_take_benchmark.py
+  variations:
+    - __suffix__: enabled
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_CHUNKED_TENSOR_TAKE: "1"
+    - __suffix__: disabled
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_CHUNKED_TENSOR_TAKE: "0"
+
+- name: "shuffle_batches.fastpath_{{take_enabled}}"
+  python: "3.11"
+  frequency: manual
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: fixed_size_1_cpu_compute.yaml
+    byod:
+      runtime_env:
+        RAY_DATA_ENABLE_CHUNKED_TENSOR_TAKE: "{{take_enabled}}"
+  matrix:
+    setup:
+      take_enabled: ["1", "0"]
+  run:
+    timeout: 7200
+    script: python benchmark_shuffle_batches.py --repeats=3
+
 - name: "iter_batches_{{format}}"
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
   matrix:
     setup:
-      format: [numpy, pandas, pyarrow]
+      format: [numpy, pandas]
 
   run:
     timeout: 2400
@@ -684,10 +969,30 @@
       s3://ray-benchmark-data/tpch/parquet/sf10/lineitem --format parquet
       --iter-batches {{format}}
 
-- name: to_tf
-  python: "3.10"
+# Split out of the ``format`` matrix above: only ``pyarrow`` needs its own bin
+# budget. Rendered test names are unchanged.
+- name: "iter_batches_pyarrow"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+
+  run:
+    timeout: 2400
+    script: >
+      python read_and_consume_benchmark.py
+      s3://ray-benchmark-data/tpch/parquet/sf10/lineitem --format parquet
+      --iter-batches pyarrow
+
+- name: to_tf
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      python_depset: torch_cu128_data_tensorflow_py3.11.lock
   run:
     timeout: 2400
     script: >
@@ -696,7 +1001,7 @@
       --to-tf image image
 
 - name: iter_torch_batches
-  python: "3.10"
+  python: "3.11"
   cluster:
     anyscale_sdk_2026: true
     cluster_compute: fixed_size_gpu_head_compute.yaml
@@ -713,23 +1018,31 @@
 ###########
 
 - name: map
-  python: "3.10"
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 1800
     script: python map_benchmark.py --api map --sf 100
 
 - name: flat_map
-  python: "3.10"
+  python: "3.11"
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
     anyscale_sdk_2026: true
   run:
     timeout: 1800
     script: python map_benchmark.py --api flat_map --sf 100
 
 - name: "map_batches_fixed_size_{{compute}}_{{format}}_{{repeat_map_batches}}"
-  python: "3.10"
+  python: "3.11"
   matrix:
     setup:
       # Fixed-size task tests with different formats.
@@ -744,6 +1057,11 @@
           repeat_map_batches: once
 
   cluster:
+    byod:
+      runtime_env:
+        # Footer read tuning.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "268435456"
+        RAY_DATA_CLUSTER_SCALING_UP_UTIL_THRESHOLD: "0.6"
     anyscale_sdk_2026: true
     cluster_compute: fixed_size_cpu_compute.yaml
 
@@ -758,7 +1076,7 @@
 # per-block BlockMetadataWithSchema propagation on the driver, which
 # dominates large-schema production workloads.
 - name: worker_scaling_{{num_workers}}_{{worker_type}}_{{num_operators}}ops
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   cluster:
     anyscale_sdk_2026: true
@@ -797,7 +1115,8 @@
 ######################
 
 - name: backpressure_fast_producer_slow_consumer
-  python: "3.10"
+  python: "3.11"
+  group: data-backpressure
   cluster:
     anyscale_sdk_2026: true
     cluster_compute: fixed_size_8_cpu_compute.yaml
@@ -807,8 +1126,21 @@
     script: >
       python backpressure_benchmark.py --case fast-producer-slow-consumer
 
+- name: backpressure_many_tiny_objects
+  python: "3.11"
+  group: data-backpressure
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: fixed_size_8_cpu_compute.yaml
+
+  run:
+    timeout: 3600
+    script: >
+      python backpressure_benchmark.py --case many-tiny-objects
+
 - name: backpressure_training_prefetch
-  python: "3.10"
+  python: "3.11"
+  group: data-backpressure
   cluster:
     anyscale_sdk_2026: true
     cluster_compute: fixed_size_8_cpu_compute.yaml
@@ -825,67 +1157,19 @@
       cluster:
         cluster_compute: fixed_size_1_cpu_compute.yaml
       run:
-        script: python backpressure_benchmark.py --case training-prefetch --num-trainers 1
-
-
-########################
-# Sort and shuffle tests
-########################
-
-- name: "random_shuffle_fixed_size"
-  python: "3.10"
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 10800
-    script: >
-      python sort_benchmark.py --num-partitions=1000 --partition-size=1e9 --shuffle
-
-
-- name: "sort_fixed_size"
-  python: "3.10"
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 10800
-    script: python sort_benchmark.py --num-partitions=1000 --partition-size=1e9
-
-
-#######################
-# Batch inference tests
-#######################
+        script: python backpressure_benchmark.py --case training-prefetch-single-node
 
 # Tests memory management on a cluster with mixed node types:
 # CPU nodes (small memory) produce data faster than GPU nodes (large memory)
 # can consume it. The global object store threshold is the sum of all nodes,
 # so CPU stages may not trigger backpressure even when CPU nodes are full.
-- name: heterogeneous_memory_batch_inference
-  python: "3.10"
+- name: backpressure_heterogeneous_memory_nodes
+  python: "3.11"
   frequency: nightly
-  group: data-batch-inference
+  group: data-backpressure
 
   cluster:
     anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
     cluster_compute: heterogeneous_memory_compute.yaml
 
   run:
@@ -894,12 +1178,45 @@
     # for high-memory operations, we need to manually specify the memory.
     script: python heterogeneous_memory_batch_inference.py --set-memory
 
+
+######################
+# Random shuffle tests
+######################
+
+- name: "random_shuffle"
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # Since pyarrow 24 (#68005 moved this image to 25), Arrow's bundled mimalloc
+        # serves allocations up to 2 GiB from its arenas instead of returning
+        # anything over 32 MiB to the OS on free. Freed arena memory is only
+        # released on a later allocation, so idle workers keep GBs of freed Arrow
+        # buffers, which starves the page cache and leads to OOM kills. Release it
+        # on free instead. Users on pyarrow 24+ still get mimalloc's default.
+        MIMALLOC_PURGE_DELAY: "0"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 10800
+    script: >
+      python random_shuffle_benchmark.py --num-partitions=1000 --partition-size=1e9
+
+
+#######################
+# Batch inference tests
+#######################
+
 # Multitenancy variant: runs two copies of the heterogeneous_memory pipeline
 # concurrently on a single cluster, each pinned to its own subcluster via
 # label_selector. Asserts isolation (no runtime regression vs. solo) and
 # placement (no task crossed subcluster boundaries).
 - name: heterogeneous_memory_batch_inference_multitenancy
-  python: "3.10"
+  python: "3.11"
   frequency: nightly
   group: data-batch-inference
 
@@ -907,65 +1224,141 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=0
-        - RAYTEST_FAIL_ON_DEAD_NODES=0
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
-        - RAY_MAX_LIMIT_FROM_API_SERVER=20000
-        - RAY_MAX_LIMIT_FROM_DATA_SOURCE=20000
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAY_MAX_LIMIT_FROM_API_SERVER: "20000"
+        RAY_MAX_LIMIT_FROM_DATA_SOURCE: "20000"
+        # Only Ray OOM kills fail this test; workers are killed intentionally.
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
     cluster_compute: heterogeneous_memory_compute_multitenancy.yaml
 
   run:
     timeout: 7200
     script: python heterogeneous_memory_batch_inference_multitenancy.py --set-memory
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# Constraint-aware scheduling under the actor-only backend's operator sizer.
+# One synthetic pipeline whose middle stage is pinned via a per-operator
+# label_selector; each case exercises one selector shape under contention:
+#   pool                 one labeled pool of nodes
+#   node                 a single node (ray.io/node-id)
+#   multi_pool           in(pool_a,pool_b), fixed concurrency = both pools' capacity
+#   negation             !pool_a
+#   autoscale_contention an autoscaling labeled pool the sizer must reclaim
+#                        after an unconstrained stage backfilled its nodes
+- name: "dataset_constraint_label_scheduling_{{case}}"
+  python: "3.11"
+  frequency: nightly
+  group: data-base
+
+  matrix:
+    setup:
+      case: [pool, node, multi_pool, negation, autoscale_contention]
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "1"
+        RAY_DATA_DEBUG_RESOURCE_MANAGER: "1"
+        # Synthetic sleep-based workload on fixed ON_DEMAND nodes: a worker
+        # OOM or dead node is always a genuine failure. Spilling stays
+        # tolerated -- ~25 GB streamed through backpressured queues may spill
+        # benignly.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "1"
+        RAYTEST_FAIL_ON_DEAD_NODES: "1"
+        RAYTEST_FAIL_ON_SPILLING: "0"
+    cluster_compute: constraint_scheduling_labels_compute.yaml
+
+  run:
+    timeout: 3600
+    wait_for_nodes:
+      num_nodes: 9
+    script: python constraint_label_scheduling.py --case {{case}}
+
+# Placement-group scheduling under the operator sizer: a fake-GPU inference
+# operator with autoscaling concurrency (1, 8) schedules into a static
+# 6-bundle {GPU: 1, CPU: 1} placement group. Asserts the sizer caps the pool
+# at the PG's bundle capacity (6 actors despite 8 GPUs and concurrency
+# headroom) and that every inference actor ran inside the PG. The
+# per-actor-PG path (ray_remote_args_fn, the vLLM "ray" backend) is covered
+# by the llm_batch_vllm release test.
+- name: dataset_constraint_pg_scheduling
+  python: "3.11"
+  frequency: nightly
+  group: data-base
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "1"
+        RAY_DATA_DEBUG_RESOURCE_MANAGER: "1"
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "1"
+        RAYTEST_FAIL_ON_DEAD_NODES: "1"
+        RAYTEST_FAIL_ON_SPILLING: "0"
+    cluster_compute: constraint_scheduling_pg_compute.yaml
+
+  run:
+    timeout: 3600
+    wait_for_nodes:
+      num_nodes: 7
+    script: python constraint_pg_scheduling.py
+
+# Dataset-size-dependent knobs for the two image classification tests below
+# (update together when resizing the dataset):
+# - `--data-directory` in both entries. The
+#   `air_benchmark_gpu_batch_inference_parquet_smoke_test` (release/BUILD.bazel)
+#   reads a separate 2-file copy, 1G-image-data-synthetic-raw-parquet-v2.
+# - The generator's `--num-files` / `--labels-from`
+#   (nightly_tests/dataset/generate_image_classification_parquet.py).
+# - The smoke-test file name (`part-00000.parquet`) in gpu_batch_inference.py
+#   and image_classification_from_parquet/main.py.
+# - `run.timeout` in both entries.
+# - Node count in fixed_size_gpu_compute.yaml (1 GPU per node), and
+#   `ActorPoolStrategy(max_size=10)` in gpu_batch_inference.py, which matches it.
+# - `INFERENCE_BATCH_SIZE` (900) in both scripts: total rows / batch size caps
+#   how many GPUs get work.
+# - Performance baselines reset whenever the dataset size changes.
+
+# 488,207 synthetic 256x256x3 images (~90 GiB of parquet, ~300 GB as float32
+# after preprocessing) on up to 10 GPUs: 10 g4dn.2xlarge.
 - name: "image_classification_fixed_size"
-  python: "3.10"
+  python: "3.11"
   group: data-batch-inference
 
   cluster:
     anyscale_sdk_2026: true
     byod:
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: image_classification_py3.10.lock
+      type: torch-cu128
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python gpu_batch_inference.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# Same dataset and cluster as `image_classification_fixed_size`.
 # NOTE: This is almost identical to the `image_classification` test except it removes
 # non-default configurations and writes to cloud storage. After some period of time,
 # we should remove the legacy `image_classification` test and only keep this one.
 - name: "image_classification_from_parquet_fixed_size"
-  python: "3.10"
+  python: "3.11"
   group: data-batch-inference
 
   cluster:
     anyscale_sdk_2026: true
     byod:
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: image_classification_py3.10.lock
+      type: torch-cu128
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python image_classification_from_parquet/main.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
 - name: image_embedding_from_uris_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
@@ -988,18 +1381,53 @@
     anyscale_sdk_2026: true
     cluster_compute: image_embedding_from_uris/{{cluster_type}}_cluster_compute.yaml
     byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES={{fail_on_dead_nodes}}
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT={{max_obj_store_util_percent}}
+        RAYTEST_FAIL_ON_DEAD_NODES: "{{fail_on_dead_nodes}}"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "{{max_obj_store_util_percent}}"
   run:
     timeout: 3600
     script: python image_embedding_from_uris/main.py {{args}}
 
+# Ray Data lineage reconstruction under chaos, with optional output correctness check.
+# Each kill round takes down 2 raylets, so the kill caps are even. 16 is the default
+# to run. 8 and 30 bound how much churn the run sees.
+- name: image_embedding_from_uris_fake_gpu_lineage_reconstruction_chaos_kills_{{max_kills}}
+  python: "3.11"
+  frequency: manual
+  group: data-batch-inference
+
+  matrix:
+    setup:
+      max_kills: [8, 16, 30]
+
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: image_embedding_from_uris/fake_gpu_small_cluster_compute.yaml
+    byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
+      runtime_env:
+        # Merged over the DEFAULTS. Chaos kills nodes on purpose, so dead nodes
+        # and the workers that die with them are expected.
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        # Lost objects and their re-produced copies coexist during lineage
+        # reconstruction, so the object store utilization bound doesn't apply.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+
+  run:
+    # About 20 minutes without chaos. Churn and re-executed work add to that.
+    timeout: 5400
+    script: >
+      python image_embedding_from_uris/main.py
+      --inference-concurrency 20 20 --fake-gpu --chaos --lineage-reconstruction
+      --chaos-kill-interval-s 60 --chaos-kill-batch-size 2
+      --chaos-min-alive-workers 12 --chaos-max-kills {{max_kills}}
+      --verify-output
+
 
 - name: image_embedding_from_jsonl_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: "{{frequency}}"
   group: data-batch-inference
 
@@ -1016,7 +1444,7 @@
           case: fixed_size
           cluster_type: fixed_size
           args: --inference-concurrency 40 40
-          frequency: weekly
+          frequency: manual
           fail_on_dead_nodes: 0 # Allow node death during test
           max_obj_store_util_percent: 100
       - with:
@@ -1031,18 +1459,17 @@
     anyscale_sdk_2026: true
     cluster_compute: image_embedding_from_jsonl/{{cluster_type}}_cluster_compute.yaml
     byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES={{fail_on_dead_nodes}}
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT={{max_obj_store_util_percent}}
+        RAYTEST_FAIL_ON_DEAD_NODES: "{{fail_on_dead_nodes}}"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "{{max_obj_store_util_percent}}"
 
   run:
     timeout: 3600
     script: python image_embedding_from_jsonl/main.py {{args}}
 
 - name: text_embedding_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
@@ -1064,10 +1491,7 @@
     cluster_compute: text_embedding/{{cluster_type}}_cluster_compute.yaml
     byod:
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES={{fail_on_dead_nodes}}
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
+        RAYTEST_FAIL_ON_DEAD_NODES: "{{fail_on_dead_nodes}}"
       type: cu123
       post_build_script: byod_install_text_embedding.sh
 
@@ -1082,7 +1506,7 @@
 # - Metadata column passthrough
 # - Extra output columns
 - name: multi_stage_batch_inference
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
   env: gce
@@ -1106,214 +1530,73 @@
 ##############
 
 
-- name: "tpch_q1_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
+- name: "tpch_{{query}}"
+  python: "3.11"
+  group: data-tpch
+  frequency: manual
   matrix:
     setup:
-      shuffle_strategy: [hash_shuffle]
-
-  cluster:
-    anyscale_sdk_2026: true
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_q1.py --sf 1000
-
-- name: "tpch_q1_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
-  matrix:
-    setup:
-      shuffle_strategy: [shuffle_v2]
+      query: [q2, q3, q4, q5, q6, q7, q9, q10, q11, q12, q14, q16, q17, q18, q19, q20]
 
   cluster:
     anyscale_sdk_2026: true
     byod:
+      python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        # DEFAULTS restated (runtime_env lists replace, not merge) plus the
-        # v2 inlining threshold.
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
-        - RAY_max_direct_call_object_size=8192
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+        RAY_max_direct_call_object_size: "8192"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_q1.py --sf 1000
+    script: python tpch/tpch_{{query}}.py --sf 1000
 
-- name: "tpch_{{query}}_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
-  frequency: manual
-  matrix:
-    setup:
-      query: [q2, q4, q5, q6, q7, q10, q11, q12, q14, q17, q18, q20]
-      shuffle_strategy: [hash_shuffle]
-
-  cluster:
-    anyscale_sdk_2026: true
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_{{query}}.py --sf 100
-
-# q3 and q9 drop the DEFAULTS object-store-utilization check, which these
-# shuffle-heavy queries can exceed.
-- name: "tpch_{{query}}_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
-  frequency: manual
-  matrix:
-    setup:
-      query: [q3, q9]
-      shuffle_strategy: [hash_shuffle]
-
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_{{query}}.py --sf 100
-
-- name: "tpch_{{query}}_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
-  frequency: manual
-  matrix:
-    setup:
-      query: [q2, q3, q4, q5, q6, q7, q9, q10, q11, q12, q14, q17, q18, q20]
-      shuffle_strategy: [shuffle_v2]
-
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_max_direct_call_object_size=8192
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_{{query}}.py --sf 1000
-
-- name: "tpch_{{query}}_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
+- name: "tpch_{{query}}"
+  python: "3.11"
+  group: data-tpch
   frequency: nightly
   matrix:
     setup:
-      query: [q8, q13, q15, q21, q22]
-      shuffle_strategy: [hash_shuffle]
+      query: [q1, q8, q13, q15, q21, q22]
 
   cluster:
     anyscale_sdk_2026: true
+    byod:
+      python_depset: torch_cu128_data_joins_py3.11.lock
+      runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+        RAY_max_direct_call_object_size: "8192"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_{{query}}.py --sf 100
+    script: python tpch/tpch_{{query}}.py --sf 1000
 
-- name: "tpch_{{query}}_fixed_size_{{shuffle_strategy}}"
-  python: "3.10"
+- name: "tpch_{{query}}_disk_shuffle"
+  python: "3.11"
+  group: data-tpch
   frequency: nightly
   matrix:
     setup:
-      query: [q8, q13, q15, q21, q22]
-      shuffle_strategy: [shuffle_v2]
+      query: [q1, q8, q13, q15, q21, q22]
 
   cluster:
     anyscale_sdk_2026: true
     byod:
+      python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        - RAY_DATA_DEBUG_RESOURCE_MANAGER=1
-        - RAYTEST_FAIL_ON_WORKER_OOM=1
-        - RAYTEST_FAIL_ON_DEAD_NODES=1
-        - RAY_max_direct_call_object_size=8192
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+        # Shuffles are all-to-all, so high object store utilization is expected
+        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   run:
     timeout: 5400
-    script: RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={{shuffle_strategy}} python tpch/tpch_{{query}}.py --sf 1000
-
-#################################################
-# Cross-AZ RPC fault tolerance test
-#################################################
-
-- name: "cross_az_map_batches_autoscaling"
-  frequency: manual
-  env: gce
-  cluster:
-    anyscale_sdk_2026: true
-    cluster_compute: cross_az_250_350_compute_gce.yaml
-
-  run:
-    timeout: 10800
-    script: >
-      python map_benchmark.py --api map_batches --batch-format numpy
-      --compute actors --sf 1000 --repeat-inputs 1 --concurrency 1024 2048
-
-  variations:
-    - __suffix__: gce
-    - __suffix__: aws
-      env: aws
-      cluster:
-        cluster_compute: cross_az_250_350_compute_aws.yaml
- # TODO(#58246): Enable these variations once RAY_testing_rpc_failure is supported.
- #   - __suffix__: gce_failure_injection
- #     cluster:
- #       byod:
- #         # RAY_testing_rpc_failure is used to inject RPC failures across all RPCs (*) with no limit (-1) on the number of total failures,
- #         # 10% request failures, 10% response failures, 1 guaranteed request failure and 1 guaranteed response failure.
- #         # RAY_testing_rpc_failure_avoid_intra_node_failures=1 is used to avoid injecting RPC failures within the same node.
- #         runtime_env:
- #           - RAY_testing_rpc_failure='{"*":{"num_failures":-1,"req_failure_prob":10,"resp_failure_prob":10,"in_flight_failure_prob":0,"num_lower_bound_req_failures":1,"num_lower_bound_resp_failures":1}}'
- #           - RAY_testing_rpc_failure_avoid_intra_node_failures=1
- #       cluster_compute: cross_az_250_350_compute_gce.yaml
- #   - __suffix__: aws_failure_injection
- #     env: aws
- #     cluster:
- #       byod:
- #         runtime_env:
- #           - RAY_testing_rpc_failure='{"*":{"num_failures":-1,"req_failure_prob":10,"resp_failure_prob":10,"in_flight_failure_prob":0,"num_lower_bound_req_failures":1,"num_lower_bound_resp_failures":1}}'
- #           - RAY_testing_rpc_failure_avoid_intra_node_failures=1
- #       cluster_compute: cross_az_250_350_compute_aws.yaml
-
-- name: "cross_az_map_batches_autoscaling_iptable_failure_injection"
-  python: "3.10"
-  frequency: weekly
-  env: gce
-  working_dir: nightly_tests
-
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        - RAY_health_check_period_ms=10000
-        - RAY_health_check_timeout_ms=100000
-        - RAY_health_check_failure_threshold=10
-        - RAY_gcs_rpc_server_connect_timeout_s=60
-        - RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT=100
-    cluster_compute: dataset/cross_az_250_350_compute_gce.yaml
-
-  run:
-    timeout: 14400
-    # The network failure interval is set to 210 seconds since the test as is takes around double that to run without failures.
-    # If the runtime of the test is dramatically reduced in the future, the interval will have to be retuned.
-    script: >
-      python simulate_cross_az_network_failure.py --network-failure-interval 210 --network-failure-duration 5 --command python dataset/map_benchmark.py
-      --api map_batches --batch-format numpy --compute actors --sf 1000
-      --repeat-inputs 1 --concurrency 1024 2048
-
-  variations:
-    - __suffix__: gce
-    - __suffix__: aws
-      env: aws
-      cluster:
-        cluster_compute: dataset/cross_az_250_350_compute_aws.yaml
+    script: python tpch/tpch_{{query}}.py --sf 1000

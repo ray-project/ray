@@ -28,11 +28,11 @@ chmod +x /usr/local/bin/bazelisk
 ln -s /usr/local/bin/bazelisk /usr/local/bin/bazel
 
 # Install uv
-curl -fsSL https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
+curl -fsSL https://astral.sh/uv/0.11.33/install.sh | env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
 
 mkdir -p /usr/local/python
 # Install Python using uv
-UV_PYTHON_VERSION=3.10
+UV_PYTHON_VERSION=3.11
 uv python install --install-dir /usr/local/python "$UV_PYTHON_VERSION"
 
 export UV_PYTHON_INSTALL_DIR=/usr/local/python

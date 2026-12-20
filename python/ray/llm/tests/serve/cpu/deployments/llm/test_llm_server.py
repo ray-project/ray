@@ -4,14 +4,17 @@ import sys
 import time
 from types import SimpleNamespace
 from typing import AsyncGenerator, Optional
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from vllm.entrypoints.openai.cli_args import make_arg_parser
+from starlette.datastructures import State
+from vllm.entrypoints.common.cli_args import make_arg_parser
+from vllm.entrypoints.serve.utils.api_utils import with_cancellation
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from ray import serve
 from ray.llm._internal.serve.core.configs.llm_config import (
@@ -21,7 +24,10 @@ from ray.llm._internal.serve.core.configs.llm_config import (
 )
 from ray.llm._internal.serve.core.configs.openai_api_models import CompletionRequest
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
-from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.core.server.llm_server import (
+    LLMServer,
+    _DisconnectOnCancelMiddleware,
+)
 from ray.llm._internal.serve.engines.vllm.vllm_engine import (
     VLLMEngine,
     _canonicalize_request_id_header,
@@ -654,6 +660,9 @@ class TestGetDeploymentOptions:
             serve_options["ray_actor_options"]["runtime_env"]["env_vars"]["FOO"]
             == "bar"
         )
+        env_vars = serve_options["ray_actor_options"]["runtime_env"]["env_vars"]
+        assert env_vars["RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD"] == "0"
+        assert env_vars["RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP"] == "0"
         assert (
             "worker_process_setup_hook"
             in serve_options["ray_actor_options"]["runtime_env"]
@@ -689,10 +698,30 @@ class TestGetDeploymentOptions:
             serve_options["ray_actor_options"]["runtime_env"]["env_vars"]["FOO"]
             == "bar"
         )
+        env_vars = serve_options["ray_actor_options"]["runtime_env"]["env_vars"]
+        assert env_vars["RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD"] == "0"
+        assert env_vars["RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP"] == "0"
         assert (
             "worker_process_setup_hook"
             in serve_options["ray_actor_options"]["runtime_env"]
         )
+
+    def test_serve_llm_replica_loop_env_overrides_are_respected(self):
+        llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test_model"),
+            runtime_env={
+                "env_vars": {
+                    "RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD": "1",
+                    "RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP": "1",
+                }
+            },
+        )
+
+        env_vars = LLMServer.get_deployment_options(llm_config)["ray_actor_options"][
+            "runtime_env"
+        ]["env_vars"]
+        assert env_vars["RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD"] == "1"
+        assert env_vars["RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP"] == "1"
 
     def test_deferred_placement_group_for_tpu_topology(self):
         """Test that Serve skips PG creation when deferred placement group is required."""
@@ -818,15 +847,13 @@ class TestBuildAsgiApp:
         engine._vllm_args = vllm_args
         engine._engine_client = SimpleNamespace(model_config=None)
         engine._token_receiver = None
+        engine._app_state = State()
 
-        # init_app_state needs a live engine; supply only what the handler reads.
-        with patch(
-            "vllm.entrypoints.openai.api_server.init_app_state",
-            new_callable=AsyncMock,
-        ):
-            app = await engine.build_asgi_app()
+        app = await engine.build_asgi_app()
         app.state.args = vllm_args
-        app.state.engine_client = SimpleNamespace(errored=True, is_running=False)
+        app.state.engine_client = SimpleNamespace(
+            errored=True, is_running=False, should_keep_api_server_alive=False
+        )
 
         @app.get("/engine_dead")
         async def engine_dead():
@@ -835,39 +862,67 @@ class TestBuildAsgiApp:
         response = TestClient(app, raise_server_exceptions=False).get("/engine_dead")
 
         assert response.status_code == 500
-        assert "EngineCore encountered an issue" in response.json()["error"]["message"]
+        assert response.json()["error"]["message"] == EngineDeadError.CLIENT_MESSAGE
 
-    # TODO(jeffreywang): Remove this when we upgrade vLLM to 0.28.0 (https://github.com/vllm-project/vllm/pull/52394).
+
+class TestDisconnectOnCancelMiddleware:
     @pytest.mark.asyncio
-    async def test_wrapped_bad_request_is_400(self):
-        from vllm.platforms import current_platform
+    async def test_cancel_aborts_with_cancellation_handler(self):
+        """Cancelling the request task cancels the handler inside vLLM's `with_cancellation`."""
+        handler_started = asyncio.Event()
+        handler_cancelled = asyncio.Event()
 
-        if not current_platform.device_type:
-            current_platform.device_type = "cpu"
+        app = FastAPI()
+        app.add_middleware(_DisconnectOnCancelMiddleware)
 
-        vllm_args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
-        engine = VLLMEngine.__new__(VLLMEngine)
-        engine._vllm_args = vllm_args
-        engine._engine_client = SimpleNamespace(model_config=None)
-        engine._token_receiver = None
+        @app.post("/generate")
+        @with_cancellation
+        async def generate(raw_request: Request):
+            handler_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handler_cancelled.set()
+                raise
 
-        with patch(
-            "vllm.entrypoints.openai.api_server.init_app_state",
-            new_callable=AsyncMock,
-        ):
-            app = await engine.build_asgi_app()
-        app.state.args = vllm_args
-        app.state.engine_client = SimpleNamespace(errored=False, is_running=True)
+        body_sent = False
 
-        @app.get("/bad_request")
-        async def bad_request():
-            exc = EngineGenerateError()
-            exc.__cause__ = ValueError('Grammar error: unsupported type "str"')
-            raise exc
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            # Serve consumes the client's disconnect message itself.
+            await asyncio.Event().wait()
 
-        response = TestClient(app, raise_server_exceptions=False).get("/bad_request")
+        sent = []
 
-        assert response.status_code == 400
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/generate",
+            "raw_path": b"/generate",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [],
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 12345),
+        }
+        request_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(handler_started.wait(), timeout=5)
+
+        request_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request_task
+
+        assert handler_cancelled.is_set()
+        assert sent == []
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/time/time.h"
+#include "boost/asio/ip/host_name.hpp"
 #include "ray/asio/asio_util.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/ray_config.h"
@@ -32,6 +33,7 @@
 #include "ray/gcs/gcs_resource_manager.h"
 #include "ray/gcs/gcs_worker_manager.h"
 #include "ray/gcs/grpc_services.h"
+#include "ray/gcs/leader_election/leader_election_client_factory.h"
 #include "ray/gcs/store_client/in_memory_store_client.h"
 #include "ray/gcs/store_client/observable_store_client.h"
 #include "ray/gcs/store_client/redis_store_client.h"
@@ -49,6 +51,47 @@
 
 namespace ray {
 namespace gcs {
+
+namespace {
+
+// The subset of GcsServerMetrics the Redis store client records into. Returned
+// by value: RedisMetrics holds references, and the referents are owned by the
+// GcsServerMetrics the server was constructed with, which outlives it.
+RedisMetrics MakeRedisMetrics(const GcsServerMetrics &metrics) {
+  return RedisMetrics{metrics.redis_request_payload_bytes_sum,
+                      metrics.redis_response_payload_bytes_sum,
+                      metrics.redis_command_count_counter};
+}
+
+LeaderElectionConfig MakeLeaderElectionConfig(
+    const GcsServerConfig &config,
+    std::function<void(int64_t)> on_started_leading,
+    std::function<void()> on_stopped_leading) {
+  RAY_CHECK(!config.node_id.empty()) << "GCS leader election requires a node ID.";
+  auto &ray_config = RayConfig::instance();
+  LeaderElectionConfig election_config;
+  election_config.lease_client =
+      config.lease_client != nullptr
+          ? config.lease_client
+          : LeaderLeaseClientFactory::Create(
+                ray_config.gcs_leader_election_lease_namespace(),
+                ray_config.gcs_leader_election_lease_name());
+  // Unique per GCS process, so a restarted pod never mistakes the old lease for its own.
+  election_config.holder_id = boost::asio::ip::host_name() + "_" + config.node_id;
+  election_config.lease_duration_seconds =
+      ray_config.gcs_leader_election_lease_duration_s();
+  election_config.renew_deadline_seconds =
+      ray_config.gcs_leader_election_renew_deadline_s();
+  election_config.retry_period_seconds = ray_config.gcs_leader_election_retry_period_s();
+  election_config.on_started_leading = std::move(on_started_leading);
+  election_config.on_stopped_leading = std::move(on_stopped_leading);
+  election_config.on_new_leader = [](const std::string &leader) {
+    RAY_LOG(INFO) << "Observed GCS leader: " << leader;
+  };
+  return election_config;
+}
+
+}  // namespace
 
 inline std::ostream &operator<<(std::ostream &str, GcsServer::StorageType val) {
   switch (val) {
@@ -173,7 +216,10 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
       periodical_runner_(
           PeriodicalRunner::Create(io_context_provider_.GetDefaultIOContext())),
       is_started_(false),
-      is_stopped_(false) {
+      is_stopped_(false),
+      // Leader election disabled => always the leader (legacy single-GCS behavior).
+      // Enabled => start passive until the leader elector promotes this GCS.
+      is_leader_(!config.enable_gcs_leader_election) {
   // Init GCS table storage. Note this is on the default io context, not the one with
   // GcsInternalKVManager, to avoid congestion on the latter.
   RAY_LOG(INFO) << "GCS storage type is " << storage_type_;
@@ -190,8 +236,9 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
         clock_);
     break;
   case StorageType::REDIS_PERSIST: {
-    auto redis_store_client =
-        std::make_shared<RedisStoreClient>(io_context, GetRedisClientOptions(), clock_);
+    auto redis_store_client = std::make_shared<RedisStoreClient>(
+        io_context, GetRedisClientOptions(), clock_, MakeRedisMetrics(metrics_));
+    redis_tables_client_ = redis_store_client.get();
     // Health check Redis periodically and crash if it becomes unavailable.
     // NOTE: periodical_runner_ must run on the same IO context as the Redis client.
     periodical_runner_->RunFnPeriodically(
@@ -205,7 +252,13 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
         RayConfig::instance().gcs_redis_heartbeat_interval_milliseconds(),
         "GCSServer.redis_health_check");
 
-    store_client = redis_store_client;
+    // The health check above keeps its own pointer, so its PINGs are not
+    // counted as storage operations.
+    store_client = MaybeObserve(std::move(redis_store_client),
+                                RayConfig::instance().gcs_redis_storage_metrics_enabled(),
+                                metrics_.storage_operation_latency_in_ms_histogram,
+                                metrics_.storage_operation_count_counter,
+                                clock_);
     break;
   }
 #if defined(__linux__)
@@ -269,29 +322,105 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
 
   observability_publisher_ = std::make_unique<pubsub::ObservabilityPublisher>(
       std::move(observability_inner_publisher));
+
+  if (config_.enable_gcs_leader_election) {
+    RAY_CHECK(storage_type_ == StorageType::REDIS_PERSIST)
+        << "GCS leader election requires Redis storage "
+           "(StorageType::REDIS_PERSIST).";
+    // RedisStoreClient::EnableFencing() checks this too, but only on promotion.
+    // Checking here makes a misconfigured standby fail when it starts, not in the
+    // middle of a failover.
+    RAY_CHECK_LE(RayConfig::instance().maximum_gcs_storage_operation_batch_size(),
+                 static_cast<uint32_t>(RedisAsyncContext::kMaxFencedWriteArguments))
+        << "With GCS leader election enabled, "
+           "maximum_gcs_storage_operation_batch_size must not exceed "
+        << RedisAsyncContext::kMaxFencedWriteArguments << ".";
+    // Runs on the elector's thread, but promotion must run on the default io context.
+    auto on_started_leading = [this](int64_t epoch) {
+      io_context_provider_.GetDefaultIOContext().post(
+          [this, epoch]() { PromoteToLeader(epoch); }, "GcsServer.PromoteToLeader");
+    };
+    // Another head may already be writing as the leader, so serving even one more request
+    // risks split-brain writes to storage. Close the leader gate before the exit, which
+    // takes time to flush the log.
+    auto on_stopped_leading = [this]() {
+      lease_lost_ = true;
+      is_leader_ = false;
+      RAY_LOG(FATAL) << "GCS lost the leader lease. Exiting to avoid split-brain.";
+    };
+    leader_elector_ = std::make_unique<LeaderElector>(MakeLeaderElectionConfig(
+        config_, std::move(on_started_leading), std::move(on_stopped_leading)));
+  }
 }
 
 GcsServer::~GcsServer() { Stop(); }
 
 void GcsServer::Start() {
-  // Load gcs tables data asynchronously.
-  auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
   // Init KV Manager. This needs to be initialized first here so that
   // it can be used to retrieve the cluster ID.
   InitKVManager();
-  gcs_init_data->AsyncLoad({[this, gcs_init_data] {
-                              GetOrGenerateClusterId(
-                                  {[this, gcs_init_data](ClusterID cluster_id) {
-                                     rpc_server_.SetClusterId(cluster_id);
+
+  if (!config_.enable_gcs_leader_election) {
+    EnableRedisWriteWatermarks();
+    // Load gcs tables data asynchronously.
+    auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
+    gcs_init_data->AsyncLoad({[this, gcs_init_data] {
+                                GetOrGenerateClusterId(
+                                    {[this, gcs_init_data](ClusterID cluster_id) {
+                                       rpc_server_.SetClusterId(cluster_id);
+                                       DoStart(*gcs_init_data);
+                                     },
+                                     io_context_provider_.GetDefaultIOContext()});
+                              },
+                              io_context_provider_.GetDefaultIOContext()});
+    return;
+  }
+
+  // Passive boot: do not load GCS tables and do not write to shared storage. Only
+  // resolve the cluster ID (waiting for the active leader to write it) and start the
+  // RPC server, so gated/allowed RPCs and health checks work. Table loading is
+  // deferred to promotion.
+  RAY_LOG(INFO) << "GCS leader election is enabled. Starting in passive mode.";
+  GetOrGenerateClusterId(
+      {[this](ClusterID cluster_id) {
+         if (is_stopped_ || lease_lost_) {
+           return;
+         }
+         rpc_server_.SetClusterId(cluster_id);
+         if (!IsLeader()) {
+           GcsInitData empty_init_data(*gcs_table_storage_);
+           DoStart(empty_init_data);
+           return;
+         }
+         // Won the election while resolving the cluster ID, so there is no passive
+         // state to promote out of: boot active with the tables loaded, exactly like
+         // the leader-election-disabled path above.
+         RAY_LOG(INFO) << "GCS was promoted during startup. Starting as the leader.";
+         auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
+         gcs_init_data->AsyncLoad({[this, gcs_init_data] {
+                                     // The lease may have been lost during the load.
+                                     if (lease_lost_ || is_stopped_) {
+                                       return;
+                                     }
+                                     // Init skips these while passive. Written before
+                                     // DoStart() opens the port the head waits on.
+                                     WriteActiveOnlyKeys();
                                      DoStart(*gcs_init_data);
                                    },
                                    io_context_provider_.GetDefaultIOContext()});
-                            },
-                            io_context_provider_.GetDefaultIOContext()});
+       },
+       io_context_provider_.GetDefaultIOContext()});
+  RAY_CHECK(leader_elector_ != nullptr)
+      << "Leader election is enabled but no leader elector was created.";
+  leader_elector_->Run();
 }
 
 void GcsServer::GetOrGenerateClusterId(
     Postable<void(ClusterID cluster_id)> continuation) {
+  // Also covers the retry timer and the compare-and-set retry, which re-enter here.
+  if (is_stopped_ || lease_lost_) {
+    return;
+  }
   instrumented_io_context &io_context = continuation.io_context();
   static std::string const kClusterIdNamespace = "cluster";
   kv_manager_->GetInstance().Get(
@@ -299,30 +428,72 @@ void GcsServer::GetOrGenerateClusterId(
       kClusterIdKey,
       {[this, continuation = std::move(continuation)](
            std::optional<std::string> provided_cluster_id) mutable {
-         if (!provided_cluster_id.has_value()) {
-           instrumented_io_context &io_ctx = continuation.io_context();
-           ClusterID cluster_id = ClusterID::FromRandom();
-           RAY_LOG(INFO).WithField(cluster_id) << "Generated new cluster ID.";
-           kv_manager_->GetInstance().Put(
-               kClusterIdNamespace,
-               kClusterIdKey,
-               cluster_id.Binary(),
-               false,
-               {[cluster_id,
-                 continuation = std::move(continuation)](bool added_entry) mutable {
-                  RAY_CHECK(added_entry) << "Failed to persist new cluster ID.";
-                  std::move(continuation)
-                      .Dispatch("GcsServer.GetOrGenerateClusterId.continuation",
-                                cluster_id);
-                },
-                io_ctx});
-         } else {
+         if (is_stopped_ || lease_lost_) {
+           return;
+         }
+         // 1. Existing cluster ID found in storage: use it.
+         if (provided_cluster_id.has_value()) {
            ClusterID cluster_id = ClusterID::FromBinary(provided_cluster_id.value());
            RAY_LOG(INFO).WithField(cluster_id)
                << "Using existing cluster ID from external storage.";
            std::move(continuation)
                .Dispatch("GcsServer.GetOrGenerateClusterId.continuation", cluster_id);
+           return;
          }
+
+         // 2. No Cluster ID yet and this GCS is passive: wait
+         // for the active leader to write it. Retry every second.
+         if (config_.enable_gcs_leader_election && !IsLeader()) {
+           // A passive GCS must not write the cluster ID; wait for the active leader
+           // to write it. Rate-limit the log since this retries every second.
+           RAY_LOG_EVERY_MS(INFO, 30000)
+               << "Cluster ID not found in storage. Waiting for the active GCS leader "
+                  "to write it...";
+           instrumented_io_context &io_ctx = continuation.io_context();
+           execute_after(
+               io_ctx,
+               [this, continuation = std::move(continuation)]() mutable {
+                 GetOrGenerateClusterId(std::move(continuation));
+               },
+               std::chrono::seconds(1));
+           return;
+         }
+
+         // 3. No Cluster ID yet and this GCS is active: generate and persist it.
+         instrumented_io_context &io_ctx = continuation.io_context();
+         ClusterID cluster_id = ClusterID::FromRandom();
+         RAY_LOG(INFO).WithField(cluster_id) << "Generated new cluster ID.";
+         // A standby's head reads the v2 flag once it sees the cluster ID. Internal KV
+         // writes share one connection, so writing the flag first keeps that order.
+         if (config_.enable_gcs_leader_election) {
+           WriteActiveOnlyKeys();
+         }
+         kv_manager_->GetInstance().Put(
+             kClusterIdNamespace,
+             kClusterIdKey,
+             cluster_id.Binary(),
+             false,
+             {[this, cluster_id, continuation = std::move(continuation)](
+                  bool added_entry) mutable {
+                if (is_stopped_ || lease_lost_) {
+                  return;
+                }
+                // overwrite=false makes this a compare-and-set, so losing it means
+                // another head persisted an ID between our Get and this Put. Any ID
+                // will do as long as the cluster agrees on one, so adopt the winner's
+                // rather than treating the race as fatal.
+                if (!added_entry) {
+                  RAY_LOG(INFO).WithField(cluster_id)
+                      << "Another GCS persisted a cluster ID first. Discarding the one "
+                         "generated here and adopting theirs.";
+                  GetOrGenerateClusterId(std::move(continuation));
+                  return;
+                }
+                std::move(continuation)
+                    .Dispatch("GcsServer.GetOrGenerateClusterId.continuation",
+                              cluster_id);
+              },
+              io_ctx});
        },
        io_context});
 }
@@ -358,6 +529,9 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
   InitGcsResourceLoadPuller();
   InitUsageStatsClient();
 
+  // Register all gRPC services centrally, after every manager/handler is built.
+  RegisterRpcServices();
+
   // Start RPC server when all tables have finished loading initial
   // data.
   rpc_server_.Run();
@@ -371,14 +545,36 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
   InitIOContextMonitor();
 
   periodical_runner_->RunFnPeriodically(
-      [this] { RecordMetrics(); },
-      /*ms*/ RayConfig::instance().metrics_report_interval_ms() / 2,
-      "GCSServer.deadline_timer.metrics_report");
-
-  periodical_runner_->RunFnPeriodically(
       [this] { PrintDebugState(); },
       /*ms*/ RayConfig::instance().event_stats_print_interval_ms(),
       "GCSServer.deadline_timer.debug_state_event_stats_print");
+
+  // With leader election disabled IsLeader() is always true.
+  if (IsLeader()) {
+    StartMetricsReporting();
+  }
+
+  is_started_ = true;
+}
+
+void GcsServer::WriteActiveOnlyKeys() {
+  if (active_only_keys_written_) {
+    return;
+  }
+  active_only_keys_written_ = true;
+  WriteAutoscalerV2Flag();
+  WriteGcsPid();
+}
+
+void GcsServer::StartMetricsReporting() {
+  // Active only because RecordMetrics() writes the actor and placement group usage
+  // counters to shared storage. A passive GCS has empty tables, so it would overwrite
+  // the active leader's counts with zeroes, and being GCS-initiated the write is not
+  // something the RPC gating can catch.
+  periodical_runner_->RunFnPeriodically(
+      [this] { RecordMetrics(); },
+      /*ms*/ RayConfig::instance().metrics_report_interval_ms() / 2,
+      "GCSServer.deadline_timer.metrics_report");
 
   // If the metrics agent port is already known (not dynamically assigned),
   // initialize the metrics exporter now. Otherwise, it will be initialized
@@ -386,13 +582,199 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
   if (config_.metrics_agent_port > 0) {
     InitMetricsExporter(config_.metrics_agent_port);
   }
+}
 
-  is_started_ = true;
+void GcsServer::HydrateManagers(const GcsInitData &gcs_init_data) {
+  // Same order as DoStart: the placement group and actor managers schedule as part of
+  // Initialize() and need the resource view already populated. GcsNodeManager does not
+  // fan out to the node-added listeners, which here -- unlike in DoStart -- are already
+  // installed, so every manager below is hydrated exactly once.
+  gcs_node_manager_->Initialize(gcs_init_data);
+  gcs_resource_manager_->Initialize(gcs_init_data);
+  HydrateHealthCheckManager(gcs_init_data);
+  gcs_job_manager_->Initialize(gcs_init_data);
+  gcs_placement_group_manager_->Initialize(gcs_init_data);
+  gcs_actor_manager_->Initialize(gcs_init_data);
+  gcs_worker_manager_->RestoreDeadWorkerIdsQueue(gcs_init_data);
+  gcs_autoscaler_state_manager_->Initialize(gcs_init_data);
+}
+
+void GcsServer::PromoteToLeader(int64_t epoch) {
+  // The leader election callbacks fire on the elector's own threads, so the caller must
+  // post to default io context.
+  RAY_CHECK(
+      io_context_provider_.GetDefaultIOContext().get_executor().running_in_this_thread())
+      << "PromoteToLeader() must run on the default io context.";
+
+  // The lease is released in Stop(), so promoting afterwards could overlap the next
+  // leader.
+  if (is_stopped_ || lease_lost_) {
+    RAY_LOG(INFO) << "Ignoring GCS promotion because the server is stopped or has lost "
+                     "the leader lease.";
+    return;
+  }
+
+  // Both conditions are needed. IsLeader() alone leaves a window: it only becomes true
+  // once the epoch claim and the table load below complete, so a second call arriving
+  // in that window would start a second load. promotion_started_ alone misses the GCS
+  // that is already active without having run this path -- leader election disabled.
+  // Either way a second load hydrates twice, and hydration is not idempotent
+  // everywhere: GcsJobManager bumps a per-job function reference count that would then
+  // never drop back to zero.
+  if (IsLeader() || promotion_started_) {
+    return;
+  }
+  promotion_started_ = true;
+
+  // Fence the previous leader out before reading or writing anything. It may still
+  // believe it holds the lease (a long pause, a partition from the lease store) and
+  // keep writing; were it to write while the tables load below, this GCS would start
+  // from state that Redis no longer has. Once Redis has recorded this epoch it rejects
+  // every write of another GCS with the same or a lower one, and should it already
+  // hold a higher one, or the same one for another GCS, this GCS is the stale one and
+  // exits instead of becoming the leader.
+  RAY_LOG(INFO) << "GCS promoting to leader with epoch " << epoch
+                << ". Claiming the epoch in Redis.";
+  EnableRedisFencing(epoch);
+  redis_tables_client_->AsyncClaimFencingEpoch(
+      {[this] { ContinuePromotion(); }, io_context_provider_.GetDefaultIOContext()});
+}
+
+void GcsServer::ContinuePromotion() {
+  // The lease may have been lost while claiming the epoch.
+  if (is_stopped_ || lease_lost_) {
+    RAY_LOG(WARNING) << "GCS was stopped or lost the leader lease while claiming the "
+                        "leader epoch. Not promoting.";
+    return;
+  }
+  if (!is_started_) {
+    // A passive GCS writes nothing to Redis, the watermark included, and it shares
+    // the watermark's fields with the leader; it takes them over from here.
+    EnableRedisWriteWatermarks();
+    // Start() is still resolving the cluster ID. Becoming the leader here also
+    // releases that wait (a leader generates the cluster ID instead of waiting for
+    // one), and its continuation then boots active with the tables loaded.
+    RAY_LOG(INFO) << "GCS promoted to leader before startup finished.";
+    is_leader_ = true;
+    return;
+  }
+
+  RAY_LOG(INFO) << "GCS promoting to leader. Loading GCS tables.";
+  auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
+  gcs_init_data->AsyncLoad({[this, gcs_init_data] {
+                              // The lease may have been lost during the table load.
+                              if (lease_lost_ || is_stopped_) {
+                                RAY_LOG(WARNING) << "GCS lost the leader lease while "
+                                                    "loading tables. Not promoting.";
+                                return;
+                              }
+                              EnableRedisWriteWatermarks();
+                              // Hydrate before opening the gate, so no mutating RPC is
+                              // served against half-loaded state, and before promoting
+                              // the node manager, so the head node registration retires
+                              // the stale head that hydration just loaded.
+                              HydrateManagers(*gcs_init_data);
+                              // Set is_leader_ before promoting the node manager.
+                              is_leader_ = true;
+                              gcs_node_manager_->PromoteNodeManager();
+                              WriteActiveOnlyKeys();
+                              StartMetricsReporting();
+                              RAY_LOG(INFO) << "GCS is now the active leader.";
+                            },
+                            io_context_provider_.GetDefaultIOContext()});
+}
+
+void GcsServer::RegisterRpcServices() {
+  const int64_t max_rpcs = RayConfig::instance().gcs_max_active_rpcs_per_handler();
+
+  // Leader-gated services: MaybeGate() wraps each handler when leader election is
+  // enabled, so a passive GCS rejects mutating RPCs with Status::GcsPassive()
+  // while forwarding bootstrap/read RPCs. When leader election is off, MaybeGate()
+  // returns the real handler directly with zero overhead. Per-RPC gated/allowed
+  // status lives in gcs_leader_gated_handlers.h.
+  rpc_server_.RegisterService(std::make_unique<rpc::NodeInfoGrpcService>(
+      io_context_provider_.GetIOContext<GcsNodeManager>(),
+      MaybeGate(gated_node_info_handler_,
+                *gcs_node_manager_,
+                std::function<bool(const rpc::GcsNodeInfo &)>(
+                    [this](const rpc::GcsNodeInfo &node_info) {
+                      return gcs_node_manager_->TryHandlePassiveHeadRegistration(
+                          node_info);
+                    })),
+      max_rpcs));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::NodeResourceInfoGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_node_resource_info_handler_, *gcs_resource_manager_),
+      max_rpcs));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::JobInfoGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_job_info_handler_, *gcs_job_manager_),
+      max_rpcs));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::ActorInfoGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_actor_info_handler_, *gcs_actor_manager_),
+      max_rpcs));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::PlacementGroupInfoGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_placement_group_info_handler_, *gcs_placement_group_manager_),
+      max_rpcs));
+
+  rpc_server_.RegisterService(
+      std::make_unique<rpc::InternalKVGrpcService>(
+          io_context_provider_.GetIOContext<GcsInternalKVManager>(),
+          MaybeGate(gated_internal_kv_handler_, *kv_manager_),
+          /*max_active_rpcs_per_handler_=*/-1),
+      false /* token_auth */);
+
+  // Long-poll pubsub services: no active-RPC limit.
+  rpc_server_.RegisterService(std::make_unique<rpc::ControlPlanePubSubGrpcService>(
+      io_context_provider_.GetIOContext<pubsub::GcsPublisher>(),
+      MaybeGate(gated_control_plane_pubsub_handler_, *pubsub_handler_),
+      /*max_active_rpcs_per_handler_=*/-1));
+  rpc_server_.RegisterService(std::make_unique<rpc::ObservabilityPubSubGrpcService>(
+      io_context_provider_.GetIOContext<pubsub::ObservabilityPublisher>(),
+      MaybeGate(gated_observability_pubsub_handler_, *observability_pubsub_handler_),
+      /*max_active_rpcs_per_handler_=*/-1));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::RuntimeEnvGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_runtime_env_handler_, *runtime_env_handler_),
+      /*max_active_rpcs_per_handler=*/-1));
+
+  rpc_server_.RegisterService(std::make_unique<rpc::WorkerInfoGrpcService>(
+      io_context_provider_.GetDefaultIOContext(),
+      MaybeGate(gated_worker_info_handler_, *gcs_worker_manager_),
+      max_rpcs));
+
+  rpc_server_.RegisterService(
+      std::make_unique<rpc::autoscaler::AutoscalerStateGrpcService>(
+          io_context_provider_.GetDefaultIOContext(),
+          MaybeGate(gated_autoscaler_state_handler_, *gcs_autoscaler_state_manager_),
+          max_rpcs));
+
+  {
+    auto &task_io = io_context_provider_.GetIOContext<GcsTaskManager>();
+    rpc_server_.RegisterService(std::make_unique<rpc::TaskInfoGrpcService>(
+        task_io, MaybeGate(gated_task_info_handler_, *gcs_task_manager_), max_rpcs));
+    rpc_server_.RegisterService(std::make_unique<rpc::events::RayEventExportGrpcService>(
+        task_io,
+        MaybeGate(gated_ray_event_export_handler_, *gcs_task_manager_),
+        max_rpcs));
+  }
+
+  rpc_server_.RegisterService(std::make_unique<syncer::RaySyncerGrpcService>(
+      MaybeGate(gated_ray_syncer_handler_, *ray_syncer_service_)));
 }
 
 void GcsServer::Stop() {
   if (!is_stopped_) {
     RAY_LOG(INFO) << "Stopping GCS server.";
+    is_stopped_ = true;
+    is_leader_ = false;
 
     // Stop the io_context monitor before tearing down the io_contexts it probes.
     if (io_context_monitor_thread_) {
@@ -414,14 +796,28 @@ void GcsServer::Stop() {
       ray_event_recorder_->StopExportingEvents();
     }
 
+    // Shutdown() destroys the gRPC server, so handlers on the other dedicated contexts
+    // must stop first. The RaySyncer one keeps running so open streams can finish.
+    constexpr int syncer_idx =
+        GcsServerIOContextPolicy::GetDedicatedIOContextIndex<syncer::RaySyncer>();
+    const auto &dedicated_contexts = io_context_provider_.GetAllDedicatedIOContexts();
+    for (size_t i = 0; i < dedicated_contexts.size(); ++i) {
+      if (static_cast<int>(i) != syncer_idx) {
+        dedicated_contexts[i]->Stop();
+      }
+    }
+    rpc_server_.Shutdown();
     io_context_provider_.StopAllDedicatedIOContexts();
     ray_syncer_.reset();
     observability_pubsub_handler_.reset();
     pubsub_handler_.reset();
-    rpc_server_.Shutdown();
     kv_manager_.reset();
 
-    is_stopped_ = true;
+    // Released only after this GCS stops serving, so the next leader never overlaps it.
+    if (leader_elector_) {
+      leader_elector_->Stop();
+    }
+
     RAY_LOG(INFO) << "GCS server stopped.";
   }
 }
@@ -437,13 +833,11 @@ void GcsServer::InitGcsNodeManager(const GcsInitData &gcs_init_data) {
       *ray_event_recorder_,
       config_.session_name,
       observability_publisher_.get(),
-      clock_);
+      clock_,
+      [this]() { return IsLeader(); });
   // Initialize by gcs tables data.
   gcs_node_manager_->Initialize(gcs_init_data);
-  rpc_server_.RegisterService(std::make_unique<rpc::NodeInfoGrpcService>(
-      io_context_provider_.GetIOContext<GcsNodeManager>(),
-      *gcs_node_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsHealthCheckManager(const GcsInitData &gcs_init_data) {
@@ -459,6 +853,10 @@ void GcsServer::InitGcsHealthCheckManager(const GcsInitData &gcs_init_data) {
                                     node_death_callback,
                                     metrics_.health_check_rpc_latency_ms_histogram,
                                     clock_);
+  HydrateHealthCheckManager(gcs_init_data);
+}
+
+void GcsServer::HydrateHealthCheckManager(const GcsInitData &gcs_init_data) {
   for (const auto &item : gcs_init_data.Nodes()) {
     if (item.second.state() == rpc::GcsNodeInfo::ALIVE) {
       auto remote_address =
@@ -512,10 +910,7 @@ void GcsServer::InitGcsResourceManager(const GcsInitData &gcs_init_data) {
 
   // Initialize by gcs tables data.
   gcs_resource_manager_->Initialize(gcs_init_data);
-  rpc_server_.RegisterService(std::make_unique<rpc::NodeResourceInfoGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *gcs_resource_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsResourceLoadPuller() {
@@ -589,11 +984,7 @@ void GcsServer::InitGcsJobManager(
                                       job_duration_in_seconds_gauge,
                                       clock_);
   gcs_job_manager_->Initialize(gcs_init_data);
-
-  rpc_server_.RegisterService(std::make_unique<rpc::JobInfoGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *gcs_job_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsActorManager(
@@ -639,6 +1030,10 @@ void GcsServer::InitGcsActorManager(
       [this](const ActorID &actor_id) {
         gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenActorDead(actor_id);
       },
+      [this](const PlacementGroupID &placement_group_id) {
+        return gcs_placement_group_manager_->IsPlacementGroupRegistered(
+            placement_group_id);
+      },
       raylet_client_pool_,
       worker_client_pool_,
       *ray_event_recorder_,
@@ -649,10 +1044,7 @@ void GcsServer::InitGcsActorManager(
       clock_);
 
   gcs_actor_manager_->Initialize(gcs_init_data);
-  rpc_server_.RegisterService(std::make_unique<rpc::ActorInfoGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *gcs_actor_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsPlacementGroupManager(
@@ -685,10 +1077,7 @@ void GcsServer::InitGcsPlacementGroupManager(
       clock_);
 
   gcs_placement_group_manager_->Initialize(gcs_init_data);
-  rpc_server_.RegisterService(std::make_unique<rpc::PlacementGroupInfoGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *gcs_placement_group_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 GcsServer::StorageType GcsServer::GetStorageType() const {
@@ -746,8 +1135,10 @@ void GcsServer::InitRaySyncer(const GcsInitData &gcs_init_data) {
       syncer::MessageType::RESOURCE_VIEW, nullptr, gcs_resource_manager_.get());
   ray_syncer_->Register(
       syncer::MessageType::COMMANDS, nullptr, gcs_resource_manager_.get());
-  rpc_server_.RegisterService(std::make_unique<syncer::RaySyncerService>(
-      *ray_syncer_, ray::rpc::AuthenticationTokenLoader::instance().GetToken()));
+  // Create the stream handler here alongside the syncer; RegisterRpcServices()
+  // only wraps it in the leader-gating proxy and registers it.
+  ray_syncer_service_ = std::make_unique<syncer::RaySyncerService>(
+      *ray_syncer_, ray::rpc::AuthenticationTokenLoader::instance().GetToken());
 }
 
 void GcsServer::InitFunctionManager() {
@@ -769,10 +1160,21 @@ void GcsServer::InitKVManager() {
   auto &io_context = io_context_provider_.GetIOContext<GcsInternalKVManager>();
   std::unique_ptr<StoreClient> store_client;
   switch (storage_type_) {
-  case (StorageType::REDIS_PERSIST):
-    store_client =
-        std::make_unique<RedisStoreClient>(io_context, GetRedisClientOptions(), clock_);
+  case (StorageType::REDIS_PERSIST): {
+    auto redis_store_client = std::make_unique<RedisStoreClient>(
+        io_context, GetRedisClientOptions(), clock_, MakeRedisMetrics(metrics_));
+    redis_kv_client_ = redis_store_client.get();
+    if (RayConfig::instance().gcs_redis_storage_metrics_enabled()) {
+      store_client = std::make_unique<ObservableStoreClient>(
+          std::move(redis_store_client),
+          metrics_.storage_operation_latency_in_ms_histogram,
+          metrics_.storage_operation_count_counter,
+          clock_);
+    } else {
+      store_client = std::move(redis_store_client);
+    }
     break;
+  }
   case (StorageType::IN_MEMORY):
     store_client = std::make_unique<ObservableStoreClient>(
         std::make_unique<InMemoryStoreClient>(),
@@ -807,6 +1209,13 @@ void GcsServer::InitKVManager() {
       config_.raylet_config_list,
       io_context);
 
+  // A passive GCS must not write to shared storage; it defers this to promotion.
+  if (!config_.enable_gcs_leader_election) {
+    WriteGcsPid();
+  }
+}
+
+void GcsServer::WriteGcsPid() {
   kv_manager_->GetInstance().Put(
       "",
       kGcsPidKey,
@@ -824,12 +1233,7 @@ void GcsServer::InitKVManager() {
 
 void GcsServer::InitKVService() {
   RAY_CHECK(kv_manager_);
-  rpc_server_.RegisterService(
-      std::make_unique<rpc::InternalKVGrpcService>(
-          io_context_provider_.GetIOContext<GcsInternalKVManager>(),
-          *kv_manager_,
-          /*max_active_rpcs_per_handler_=*/-1),
-      false /* token_auth */);
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitPubSubHandler() {
@@ -837,15 +1241,10 @@ void GcsServer::InitPubSubHandler() {
   pubsub_handler_ =
       std::make_unique<ControlPlanePubSubHandler>(io_context, *gcs_publisher_);
 
-  // This service is used to handle long poll requests, so we don't limit active RPCs.
-  rpc_server_.RegisterService(std::make_unique<rpc::ControlPlanePubSubGrpcService>(
-      io_context, *pubsub_handler_, /*max_active_rpcs_per_handler_=*/-1));
-
   auto &obs_io = io_context_provider_.GetIOContext<pubsub::ObservabilityPublisher>();
   observability_pubsub_handler_ =
       std::make_unique<ObservabilityPubSubHandler>(obs_io, *observability_publisher_);
-  rpc_server_.RegisterService(std::make_unique<rpc::ObservabilityPubSubGrpcService>(
-      obs_io, *observability_pubsub_handler_, /*max_active_rpcs_per_handler_=*/-1));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitRuntimeEnvManager() {
@@ -886,10 +1285,7 @@ void GcsServer::InitRuntimeEnvManager() {
                              std::move(task),
                              std::chrono::milliseconds(delay_ms));
       });
-  rpc_server_.RegisterService(std::make_unique<rpc::RuntimeEnvGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *runtime_env_handler_,
-      /*max_active_rpcs_per_handler=*/-1));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsWorkerManager(const GcsInitData &gcs_init_data) {
@@ -899,15 +1295,12 @@ void GcsServer::InitGcsWorkerManager(const GcsInitData &gcs_init_data) {
                                          *gcs_publisher_,
                                          *ray_event_recorder_,
                                          config_.session_name);
-  rpc_server_.RegisterService(std::make_unique<rpc::WorkerInfoGrpcService>(
-      io_context_provider_.GetDefaultIOContext(),
-      *gcs_worker_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
   // No-op unless dead worker entries survived a GCS restart (Redis FT).
   gcs_worker_manager_->RestoreDeadWorkerIdsQueue(gcs_init_data);
 }
 
-void GcsServer::InitGcsAutoscalerStateManager(const GcsInitData &gcs_init_data) {
+void GcsServer::WriteAutoscalerV2Flag() {
   RAY_CHECK(kv_manager_) << "kv_manager_ is not initialized.";
   auto v2_enabled =
       std::to_string(static_cast<int>(RayConfig::instance().enable_autoscaler_v2()));
@@ -939,6 +1332,15 @@ void GcsServer::InitGcsAutoscalerStateManager(const GcsInitData &gcs_init_data) 
          }
        },
        io_context_provider_.GetDefaultIOContext()});
+}
+
+void GcsServer::InitGcsAutoscalerStateManager(const GcsInitData &gcs_init_data) {
+  RAY_CHECK(kv_manager_) << "kv_manager_ is not initialized.";
+
+  // A passive GCS must not write to shared storage; it defers this to promotion.
+  if (!config_.enable_gcs_leader_election) {
+    WriteAutoscalerV2Flag();
+  }
 
   gcs_autoscaler_state_manager_ = std::make_unique<GcsAutoscalerStateManager>(
       config_.session_name,
@@ -952,11 +1354,7 @@ void GcsServer::InitGcsAutoscalerStateManager(const GcsInitData &gcs_init_data) 
       observability_publisher_.get(),
       clock_);
   gcs_autoscaler_state_manager_->Initialize(gcs_init_data);
-  rpc_server_.RegisterService(
-      std::make_unique<rpc::autoscaler::AutoscalerStateGrpcService>(
-          io_context_provider_.GetDefaultIOContext(),
-          *gcs_autoscaler_state_manager_,
-          RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InitGcsTaskManager(
@@ -970,15 +1368,7 @@ void GcsServer::InitGcsTaskManager(
                                        task_events_reported_gauge,
                                        task_events_dropped_gauge,
                                        task_events_stored_gauge);
-  // Register service.
-  rpc_server_.RegisterService(std::make_unique<rpc::TaskInfoGrpcService>(
-      io_context,
-      *gcs_task_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
-  rpc_server_.RegisterService(std::make_unique<rpc::events::RayEventExportGrpcService>(
-      io_context,
-      *gcs_task_manager_,
-      RayConfig::instance().gcs_max_active_rpcs_per_handler()));
+  // Service registration is centralized in RegisterRpcServices().
 }
 
 void GcsServer::InstallEventListeners() {
@@ -1071,6 +1461,12 @@ void GcsServer::InstallEventListeners() {
     gcs_task_manager_->OnJobFinished(job_id, job_data.end_time());
     gcs_placement_group_manager_->CleanPlacementGroupIfNeededWhenJobDead(job_id);
   });
+
+  // Install placement group event listeners.
+  gcs_placement_group_manager_->AddPlacementGroupRemovedListener(
+      [this](const PlacementGroupID &placement_group_id) {
+        gcs_actor_manager_->OnPlacementGroupRemoved(placement_group_id);
+      });
 }
 
 void GcsServer::RecordMetrics() const {
@@ -1112,6 +1508,46 @@ RedisClientOptions GcsServer::GetRedisClientOptions() {
                             config_.redis_username,
                             config_.redis_password,
                             config_.enable_redis_ssl};
+}
+
+void GcsServer::EnableRedisWriteWatermarks() {
+  // Field names are fixed per client, so the watermark hash stays at two fields
+  // across restarts.
+  if (redis_tables_client_ != nullptr) {
+    redis_tables_client_->EnableWriteWatermark("gcs_tables");
+  }
+  if (redis_kv_client_ != nullptr) {
+    redis_kv_client_->EnableWriteWatermark("gcs_internal_kv");
+  }
+}
+
+void GcsServer::EnableRedisFencing(int64_t epoch) {
+  // Leader election requires Redis storage; see the constructor.
+  RAY_CHECK(redis_tables_client_ != nullptr && redis_kv_client_ != nullptr);
+  RAY_CHECK(leader_elector_ != nullptr);
+  // The epoch belongs to whoever holds the lease, so the lease holder ID is the owner
+  // Redis records with it: the same for both clients, and different for every other
+  // GCS, whose epoch can be the same after the lease was deleted and created again.
+  const std::string &owner = leader_elector_->HolderId();
+  // Runs on the io context of the client whose write was rejected. As with a lost
+  // lease, close the leader gate before the exit, which takes time to flush the log.
+  auto on_fenced = [this, epoch, owner](const std::string &error) {
+    lease_lost_ = true;
+    is_leader_ = false;
+    RAY_LOG(FATAL)
+        << "GCS Redis write fenced: this GCS writes with leader epoch " << epoch
+        << " as lease holder " << owner
+        << ", and Redis records a leader with a higher epoch, or with the same epoch "
+           "and another lease holder, so this GCS is not the leader. Exiting to "
+           "avoid split-brain. A new leader lease takes the current time as its "
+           "epoch, so if the lease was deleted and created again and this keeps "
+           "happening, check that the clocks of the head nodes agree. To recover by "
+           "hand once the last leader has stopped, delete the epoch key named below, "
+           "or clean up the storage namespace. Redis replied: "
+        << error;
+  };
+  redis_tables_client_->EnableFencing(epoch, owner, on_fenced);
+  redis_kv_client_->EnableFencing(epoch, owner, on_fenced);
 }
 
 void GcsServer::InitMetricsExporter(int metrics_agent_port) {

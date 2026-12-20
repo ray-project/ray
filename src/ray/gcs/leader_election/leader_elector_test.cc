@@ -23,9 +23,9 @@
 namespace ray {
 namespace gcs {
 
-class MockLeaseClient : public LeaderLeaseClientInterface {
+class FakeLeaseClient : public LeaderLeaseClientInterface {
  public:
-  MockLeaseClient(
+  FakeLeaseClient(
       std::function<Status(const std::string &, int, std::string &)> try_acquire,
       std::function<Status(const std::string &, int, std::string &)> renew,
       std::function<void(const std::string &)> release)
@@ -35,17 +35,24 @@ class MockLeaseClient : public LeaderLeaseClientInterface {
 
   Status TryAcquire(const std::string &holder_id,
                     int ttl_ms,
-                    std::string &current_leader) override {
+                    std::string &current_leader,
+                    int64_t &lease_transitions) override {
+    lease_transitions = lease_transitions_;
     return try_acquire_(holder_id, ttl_ms, current_leader);
   }
 
   Status Renew(const std::string &holder_id,
                int ttl_ms,
-               std::string &current_leader) override {
+               std::string &current_leader,
+               int64_t &lease_transitions) override {
+    lease_transitions = lease_transitions_;
     return renew_(holder_id, ttl_ms, current_leader);
   }
 
   void Release(const std::string &holder_id) override { release_(holder_id); }
+
+  // The epoch reported by TryAcquire() and Renew().
+  std::atomic<int64_t> lease_transitions_{1};
 
  private:
   std::function<Status(const std::string &, int, std::string &)> try_acquire_;
@@ -53,7 +60,7 @@ class MockLeaseClient : public LeaderLeaseClientInterface {
   std::function<void(const std::string &)> release_;
 };
 
-class SharedMockLeaseClient : public LeaderLeaseClientInterface {
+class SharedFakeLeaseClient : public LeaderLeaseClientInterface {
  public:
   void Crash(const std::string &holder_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -62,7 +69,8 @@ class SharedMockLeaseClient : public LeaderLeaseClientInterface {
 
   Status TryAcquire(const std::string &holder_id,
                     int ttl_seconds,
-                    std::string &current_leader) override {
+                    std::string &current_leader,
+                    int64_t &lease_transitions) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (crashed_holders_.count(holder_id)) {
       return Status::IOError("Crashed node cannot communicate");
@@ -71,8 +79,17 @@ class SharedMockLeaseClient : public LeaderLeaseClientInterface {
     if (!lease_holder_.empty() &&
         now < lease_renew_time_ + absl::Seconds(lease_duration_seconds_)) {
       current_leader = lease_holder_;
+      if (lease_holder_ == holder_id) {
+        lease_transitions = lease_transitions_;
+      }
       return Status::OK();
     }
+    // Like K8sLeaseClient: every change of holder is a transition, also from no
+    // holder after a release, even if the last holder acquires it again.
+    if (lease_holder_ != holder_id) {
+      ++lease_transitions_;
+    }
+    lease_transitions = lease_transitions_;
     lease_holder_ = holder_id;
     lease_renew_time_ = now;
     lease_duration_seconds_ = ttl_seconds;
@@ -82,13 +99,15 @@ class SharedMockLeaseClient : public LeaderLeaseClientInterface {
 
   Status Renew(const std::string &holder_id,
                int ttl_seconds,
-               std::string &current_leader) override {
+               std::string &current_leader,
+               int64_t &lease_transitions) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (crashed_holders_.count(holder_id)) {
       return Status::IOError("Crashed node cannot communicate");
     }
     auto now = absl::Now();
     if (lease_holder_ == holder_id) {
+      lease_transitions = lease_transitions_;
       lease_renew_time_ = now;
       lease_duration_seconds_ = ttl_seconds;
       current_leader = holder_id;
@@ -111,6 +130,7 @@ class SharedMockLeaseClient : public LeaderLeaseClientInterface {
  private:
   std::mutex mutex_;
   std::string lease_holder_ = "";
+  int64_t lease_transitions_ = 0;
   absl::Time lease_renew_time_ = absl::UnixEpoch();
   int lease_duration_seconds_ = 0;
   std::unordered_set<std::string> crashed_holders_;
@@ -141,7 +161,7 @@ TEST_F(LeaderElectorTest, SuccessfulAcquisitionAndRenewal) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -149,7 +169,7 @@ TEST_F(LeaderElectorTest, SuccessfulAcquisitionAndRenewal) {
   config.lease_duration_seconds = 3;
   config.renew_deadline_seconds = 2;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
 
   LeaderElector elector(config);
   elector.Run();
@@ -186,7 +206,7 @@ TEST_F(LeaderElectorTest, AcquireFailureRetriesAndSucceeds) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -194,7 +214,7 @@ TEST_F(LeaderElectorTest, AcquireFailureRetriesAndSucceeds) {
   config.lease_duration_seconds = 5;
   config.renew_deadline_seconds = 3;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
 
   LeaderElector elector(config);
   elector.Run();
@@ -232,7 +252,7 @@ TEST_F(LeaderElectorTest, AcquireFailsOnErrorButRetries) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -240,7 +260,7 @@ TEST_F(LeaderElectorTest, AcquireFailsOnErrorButRetries) {
   config.lease_duration_seconds = 5;
   config.renew_deadline_seconds = 3;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
 
   LeaderElector elector(config);
   elector.Run();
@@ -273,7 +293,7 @@ TEST_F(LeaderElectorTest, DestructorCleanStopAndRelease) {
 
   auto release = [&](const std::string &) { release_called = true; };
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -318,7 +338,7 @@ TEST_F(LeaderElectorTest, StepDownOnRenewDeadlineExceeded) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -326,7 +346,7 @@ TEST_F(LeaderElectorTest, StepDownOnRenewDeadlineExceeded) {
   config.lease_duration_seconds = 3;
   config.renew_deadline_seconds = 2;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
   config.on_stopped_leading = [&]() { stopped_leading = true; };
 
   LeaderElector elector(config);
@@ -368,7 +388,7 @@ TEST_F(LeaderElectorTest, StepDownImmediatelyIfLeaseStolen) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -376,7 +396,7 @@ TEST_F(LeaderElectorTest, StepDownImmediatelyIfLeaseStolen) {
   config.lease_duration_seconds = 10;  // Large TTL
   config.renew_deadline_seconds = 8;   // Large deadline
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
   config.on_stopped_leading = [&]() { stopped_leading = true; };
 
   LeaderElector elector(config);
@@ -416,7 +436,7 @@ TEST_F(LeaderElectorTest, StepDownOnPersistentRenewalFailure) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -424,7 +444,7 @@ TEST_F(LeaderElectorTest, StepDownOnPersistentRenewalFailure) {
   config.lease_duration_seconds = 3;
   config.renew_deadline_seconds = 2;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
   config.on_stopped_leading = [&]() { stopped_leading = true; };
 
   LeaderElector elector(config);
@@ -467,7 +487,7 @@ TEST_F(LeaderElectorTest, RenewTransientFailureDoesNotStepDown) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -477,7 +497,7 @@ TEST_F(LeaderElectorTest, RenewTransientFailureDoesNotStepDown) {
   config.lease_duration_seconds = 4;
   config.renew_deadline_seconds = 3;
   config.retry_period_seconds = 1;
-  config.on_started_leading = [&]() { started_leading = true; };
+  config.on_started_leading = [&](int64_t) { started_leading = true; };
   config.on_stopped_leading = [&]() { stopped_leading = true; };
 
   LeaderElector elector(config);
@@ -512,7 +532,7 @@ TEST_F(LeaderElectorTest, LeadershipTransitionCallback) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -557,7 +577,7 @@ TEST_F(LeaderElectorTest, NewLeaderCallbackTriggersOnce) {
 
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -585,7 +605,7 @@ TEST_F(LeaderElectorTest, NewLeaderCallbackTriggersOnce) {
 // Group 4: Multi-Replica Election & Failover
 TEST_F(LeaderElectorTest, TwoReplicasElectionWithGracefulExit) {
   // 1. Setup a shared coordinate client
-  auto shared_client = std::make_shared<SharedMockLeaseClient>();
+  auto shared_client = std::make_shared<SharedFakeLeaseClient>();
 
   // 2. Setup Elector A
   LeaderElectionConfig config_a;
@@ -596,7 +616,7 @@ TEST_F(LeaderElectorTest, TwoReplicasElectionWithGracefulExit) {
   config_a.retry_period_seconds = 1;
   std::atomic<bool> leading_a{false};
   std::atomic<bool> stopped_leading_a{false};
-  config_a.on_started_leading = [&]() { leading_a = true; };
+  config_a.on_started_leading = [&](int64_t) { leading_a = true; };
   config_a.on_stopped_leading = [&]() { stopped_leading_a = true; };
   LeaderElector elector_a(config_a);
 
@@ -609,7 +629,7 @@ TEST_F(LeaderElectorTest, TwoReplicasElectionWithGracefulExit) {
   config_b.retry_period_seconds = 1;
   std::atomic<bool> leading_b{false};
   std::atomic<bool> stopped_leading_b{false};
-  config_b.on_started_leading = [&]() { leading_b = true; };
+  config_b.on_started_leading = [&](int64_t) { leading_b = true; };
   config_b.on_stopped_leading = [&]() { stopped_leading_b = true; };
   LeaderElector elector_b(config_b);
 
@@ -648,7 +668,7 @@ TEST_F(LeaderElectorTest, TwoReplicasElectionWithGracefulExit) {
 }
 
 TEST_F(LeaderElectorTest, TwoReplicasElectionWithNonGracefulExit) {
-  auto shared_client = std::make_shared<SharedMockLeaseClient>();
+  auto shared_client = std::make_shared<SharedFakeLeaseClient>();
 
   // 1. Setup elector A
   LeaderElectionConfig config_a;
@@ -659,7 +679,7 @@ TEST_F(LeaderElectorTest, TwoReplicasElectionWithNonGracefulExit) {
   config_a.retry_period_seconds = 1;    // Retry heartbeat every 1 second
   std::atomic<bool> leading_a{false};
   std::atomic<bool> stopped_leading_a{false};
-  config_a.on_started_leading = [&]() { leading_a = true; };
+  config_a.on_started_leading = [&](int64_t) { leading_a = true; };
   config_a.on_stopped_leading = [&]() { stopped_leading_a = true; };
   LeaderElector elector_a(config_a);
 
@@ -672,7 +692,7 @@ TEST_F(LeaderElectorTest, TwoReplicasElectionWithNonGracefulExit) {
   config_b.retry_period_seconds = 1;    // Retry heartbeat every 1 second
   std::atomic<bool> leading_b{false};
   std::atomic<bool> stopped_leading_b{false};
-  config_b.on_started_leading = [&]() { leading_b = true; };
+  config_b.on_started_leading = [&](int64_t) { leading_b = true; };
   config_b.on_stopped_leading = [&]() { stopped_leading_b = true; };
   LeaderElector elector_b(config_b);
 
@@ -721,7 +741,7 @@ TEST_F(LeaderElectorTest, RunMultipleTimesIsSafe) {
   };
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -753,7 +773,7 @@ TEST_F(LeaderElectorTest, RunCanBeRestartedAfterStop) {
   };
   auto release = [](const std::string &) {};
 
-  auto lease_client = std::make_shared<MockLeaseClient>(try_acquire, renew, release);
+  auto lease_client = std::make_shared<FakeLeaseClient>(try_acquire, renew, release);
 
   LeaderElectionConfig config;
   config.lease_client = lease_client;
@@ -774,6 +794,116 @@ TEST_F(LeaderElectorTest, RunCanBeRestartedAfterStop) {
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   EXPECT_TRUE(elector.IsLeader());
   elector.Stop();
+}
+
+// Group 5: Lease epoch
+TEST_F(LeaderElectorTest, StartedLeadingReceivesTheLeaseEpoch) {
+  auto hold = [](const std::string &holder, int, std::string &current) {
+    current = holder;
+    return Status::OK();
+  };
+  auto lease_client =
+      std::make_shared<FakeLeaseClient>(hold, hold, [](const std::string &) {});
+  lease_client->lease_transitions_ = 7;
+
+  std::atomic<int64_t> epoch{0};
+  std::atomic<bool> stopped_leading{false};
+  LeaderElectionConfig config;
+  config.lease_client = lease_client;
+  config.holder_id = holder_id_;
+  config.lease_duration_seconds = 10;
+  config.renew_deadline_seconds = 8;
+  config.retry_period_seconds = 1;
+  config.on_started_leading = [&](int64_t lease_epoch) { epoch = lease_epoch; };
+  config.on_stopped_leading = [&]() { stopped_leading = true; };
+
+  LeaderElector elector(config);
+  elector.Run();
+  // Long enough for the acquisition and a renewal with the same epoch.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_EQ(epoch.load(), 7);
+  EXPECT_TRUE(elector.IsLeader());
+  EXPECT_FALSE(stopped_leading.load());
+  elector.Stop();
+}
+
+TEST_F(LeaderElectorTest, StepDownIfLeaseEpochChangesWhileLeading) {
+  // A renewal that succeeds with another epoch means the lease changed hands and came
+  // back: another leader was active in between, so the epoch handed to
+  // on_started_leading is stale and the elector must report the lease as lost.
+  auto hold = [](const std::string &holder, int, std::string &current) {
+    current = holder;
+    return Status::OK();
+  };
+  auto lease_client =
+      std::make_shared<FakeLeaseClient>(hold, hold, [](const std::string &) {});
+  lease_client->lease_transitions_ = 3;
+
+  std::atomic<int64_t> epoch{0};
+  std::atomic<bool> stopped_leading{false};
+  LeaderElectionConfig config;
+  config.lease_client = lease_client;
+  config.holder_id = holder_id_;
+  config.lease_duration_seconds = 10;
+  config.renew_deadline_seconds = 8;
+  config.retry_period_seconds = 1;
+  config.on_started_leading = [&](int64_t lease_epoch) {
+    if (epoch == 0) {
+      epoch = lease_epoch;
+      // Every renewal from here on reports the next epoch.
+      lease_client->lease_transitions_ = lease_epoch + 2;
+    }
+  };
+  config.on_stopped_leading = [&]() { stopped_leading = true; };
+
+  LeaderElector elector(config);
+  elector.Run();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  elector.Stop();
+  EXPECT_EQ(epoch.load(), 3);
+  EXPECT_TRUE(stopped_leading.load());
+}
+
+TEST_F(LeaderElectorTest, EachLeaderGetsALargerEpoch) {
+  auto shared_client = std::make_shared<SharedFakeLeaseClient>();
+  auto make_config = [&](const std::string &holder_id, std::atomic<int64_t> &epoch) {
+    LeaderElectionConfig config;
+    config.lease_client = shared_client;
+    config.holder_id = holder_id;
+    config.lease_duration_seconds = 4;
+    config.renew_deadline_seconds = 3;
+    config.retry_period_seconds = 1;
+    config.on_started_leading = [&epoch](int64_t lease_epoch) { epoch = lease_epoch; };
+    return config;
+  };
+  std::atomic<int64_t> epoch_a{0};
+  std::atomic<int64_t> epoch_b{0};
+  std::atomic<int64_t> epoch_c{0};
+
+  LeaderElector elector_a(make_config("node-a", epoch_a));
+  elector_a.Run();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ASSERT_TRUE(elector_a.IsLeader());
+  EXPECT_EQ(epoch_a.load(), 1);
+
+  // A graceful handover: the lease is released, then acquired by the next head.
+  LeaderElector elector_b(make_config("node-b", epoch_b));
+  elector_b.Run();
+  elector_a.Stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  ASSERT_TRUE(elector_b.IsLeader());
+  EXPECT_EQ(epoch_b.load(), 2);
+
+  // A takeover from a leader that stopped renewing without releasing.
+  LeaderElector elector_c(make_config("node-c", epoch_c));
+  shared_client->Crash("node-b");
+  elector_c.Run();
+  std::this_thread::sleep_for(std::chrono::milliseconds(6000));
+  ASSERT_TRUE(elector_c.IsLeader());
+  EXPECT_EQ(epoch_c.load(), 3);
+
+  elector_c.Stop();
+  elector_b.Stop();
 }
 
 }  // namespace gcs

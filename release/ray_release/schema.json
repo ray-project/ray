@@ -27,7 +27,6 @@
 				"python": {
 					"type": "string",
 					"enum": [
-						"3.10",
 						"3.11",
 						"3.12",
 						"3.13",
@@ -119,7 +118,7 @@
 					"type": "string"
 				},
 				"runtime_env": {
-					"type": "array"
+					"type": "object"
 				}
 			},
 			"required": [],

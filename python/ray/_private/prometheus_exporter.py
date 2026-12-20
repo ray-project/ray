@@ -18,7 +18,10 @@ from prometheus_client.core import (
     CounterMetricFamily,
     GaugeMetricFamily,
     HistogramMetricFamily,
-    UnknownMetricFamily,
+)
+
+from ray._private.authentication.http_token_authentication import (
+    get_token_auth_wsgi_app,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,9 +199,11 @@ class Collector(object):
             return
 
         elif isinstance(agg_data, aggregation_data_module.SumAggregationData):
+            # Sum aggregation means a `Counter`. CounterMetricFamily handles the
+            # `_total` suffix; passing a unit would add it to the name.
             metric = metrics_map.get(metric_name)
             if not metric:
-                metric = UnknownMetricFamily(
+                metric = CounterMetricFamily(
                     name=metric_name,
                     documentation=metric_description,
                     labels=label_keys,
@@ -326,7 +331,9 @@ class PrometheusStatsExporter(base_exporter.StatsExporter):
     def serve_http(self):
         """serve_http serves the Prometheus endpoint."""
         address = self.options.address or ""
-        httpd = make_server(address, self.options.port, make_wsgi_app())
+        httpd = make_server(
+            address, self.options.port, get_token_auth_wsgi_app(make_wsgi_app())
+        )
         t = threading.Thread(target=httpd.serve_forever)
         t.daemon = True
         t.start()

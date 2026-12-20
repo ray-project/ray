@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import secrets
 import shutil
 import socket
 import subprocess
@@ -15,7 +16,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import gettempdir
-from typing import List, Optional
+from typing import Iterator, List, Optional
 from unittest import mock
 
 import pytest
@@ -50,7 +51,12 @@ from ray._private.test_utils import (
     start_redis_sentinel_instance,
     teardown_tls,
 )
-from ray.cluster_utils import AutoscalingCluster, Cluster, cluster_not_supported
+from ray.cluster_utils import (
+    AutoscalingCluster,
+    Cluster,
+    _TestClusterAuthMode,
+    cluster_not_supported,
+)
 
 import psutil
 
@@ -266,6 +272,35 @@ def redis_alive(port, enable_tls):
     return False
 
 
+def _port_is_free(port: int) -> bool:
+    """Whether a test Redis server could bind ``port`` on all local addresses."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name == "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("", port))
+    except OSError:
+        return False
+    if os.name != "nt":
+        return True
+    # The Redis server binds the IPv6 wildcard as well as the IPv4 one. On
+    # Windows a plain wildcard bind succeeds even when another process listens
+    # on a specific address such as [::1]:port (the Bazel server does), but the
+    # Redis server's bind then fails. An exclusive bind fails in that case.
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        # No IPv6 support, so Redis will not bind it either.
+        return True
+    with s:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("::", port))
+        except OSError:
+            return False
+    return True
+
+
 def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
     ports = []
     for _ in range(num):
@@ -273,20 +308,21 @@ def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
         with socket.socket() as s:
             s.bind(("", 0))
             random_port = s.getsockname()[1]
-        if random_port >= start and random_port <= end and random_port not in ports:
+        if (
+            random_port >= start
+            and random_port <= end
+            and random_port not in ports
+            and _port_is_free(random_port)
+        ):
             ports.append(random_port)
             continue
 
         for port in range(start, end + 1):
             if port in ports:
                 continue
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(("", port))
+            if _port_is_free(port):
                 ports.append(port)
                 break
-            except OSError:
-                pass
 
     if len(ports) != num:
         raise RuntimeError(f"Can't find {num} available port from {start} to {end}.")
@@ -856,40 +892,42 @@ def call_ray_start_context(request):
         parameter = parameter.get("cmd", default_cmd)
 
     command_args = parameter.split(" ")
-    try:
-        out = ray._common.utils.decode(
-            subprocess.check_output(command_args, stderr=subprocess.STDOUT, env=env)
-        )
-    # If the exit code is non-zero subprocess.check_output raises a CalledProcessError
-    except subprocess.CalledProcessError as e:
-        print("Ray start cmd failed!")
-        print(f"Command: {' '.join(e.cmd)}")
-        print(f"Exit code: {e.returncode}")
-        if e.output:
-            print(f"Output:\n{e.output.decode()}")
-        raise
-    except Exception as e:
-        print(type(e), e)
-        raise
+    head_auth_mode = (env or os.environ).get("RAY_AUTH_MODE", "token")
+    with hold_test_auth_mode(enable_token_auth=head_auth_mode.lower() != "disabled"):
+        try:
+            out = ray._common.utils.decode(
+                subprocess.check_output(command_args, stderr=subprocess.STDOUT, env=env)
+            )
+        # If the exit code is non-zero subprocess.check_output raises a CalledProcessError
+        except subprocess.CalledProcessError as e:
+            print("Ray start cmd failed!")
+            print(f"Command: {' '.join(e.cmd)}")
+            print(f"Exit code: {e.returncode}")
+            if e.output:
+                print(f"Output:\n{e.output.decode()}")
+            raise
+        except Exception as e:
+            print(type(e), e)
+            raise
 
-    # Get the redis address from the output.
-    redis_substring_prefix = "--address='"
-    idx = out.find(redis_substring_prefix)
-    if idx >= 0:
-        address_location = idx + len(redis_substring_prefix)
-        address = out[address_location:]
-        address = address.split("'")[0]
-    else:
-        address = None
+        # Get the redis address from the output.
+        redis_substring_prefix = "--address='"
+        idx = out.find(redis_substring_prefix)
+        if idx >= 0:
+            address_location = idx + len(redis_substring_prefix)
+            address = out[address_location:]
+            address = address.split("'")[0]
+        else:
+            address = None
 
-    yield address
+        yield address
 
-    # Disconnect from the Ray cluster.
-    ray.shutdown()
-    # Kill the Ray cluster.
-    subprocess.check_call(["ray", "stop"], env=env)
-    # Delete the cluster address just in case.
-    ray._common.utils.reset_ray_address()
+        # Disconnect from the Ray cluster.
+        ray.shutdown()
+        # Kill the Ray cluster.
+        subprocess.check_call(["ray", "stop"], env=env)
+        # Delete the cluster address just in case.
+        ray._common.utils.reset_ray_address()
 
 
 @pytest.fixture
@@ -1428,8 +1466,9 @@ def create_ray_logs_for_failed_test(rep):
     if platform.system() != "Linux" and platform.system() != "Windows":
         return
 
-    # Only archive failed tests after the "call" phase of the test
-    if rep.when != "call" or not rep.failed:
+    # Archive failed tests after the "setup" or "call" phase of the test. We want logs in
+    # both failure modes.
+    if rep.when not in ("setup", "call") or not rep.failed:
         return
 
     # Get dir to write zipped logs to
@@ -1615,11 +1654,98 @@ def clean_token_sources(cleanup_auth_token_env):
     reset_auth_token_state()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_token_auth_state(tmp_path_factory):
+    """Isolate token-auth state across bazel targets, which share HOME.
+
+    Point the home dir at a per-session temp dir so a default-on cluster's
+    ``~/.ray/auth_token`` is unique to this target. Both Python's ``Path.home()``
+    and the C++ token loader resolve home from ``HOME`` on POSIX and
+    ``USERPROFILE`` on Windows, so redirect both to keep them in sync
+    cross-platform. Bazel runs targets in parallel under a shared home, so
+    mutating the real ``~/.ray/auth_token`` would race across targets and could
+    delete a developer's own token; redirecting the home per session sidesteps
+    that entirely.
+    """
+    isolated_home = str(tmp_path_factory.mktemp("ray_auth_home"))
+    home_vars = ("HOME", "USERPROFILE")
+    original = {var: os.environ.get(var) for var in home_vars}
+    for var in home_vars:
+        os.environ[var] = isolated_home
+    reset_auth_token_state()
+    try:
+        yield
+    finally:
+        # Turn auth off before the home changes: a still-draining Ray thread
+        # reloads the token on its next RPC and CHECK-fails if it's gone.
+        os.environ["RAY_AUTH_MODE"] = "disabled"
+        reset_auth_token_state()
+        for var, value in original.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
+        reset_auth_token_state()
+
+
+_TOKEN_AUTH_ENV_VARS = ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH")
+
+
+@pytest.fixture(scope="session")
+def _token_auth_env_baseline():
+    """Snapshot the auth env vars once, so per-test restore has a clean target."""
+    return {k: os.environ.get(k) for k in _TOKEN_AUTH_ENV_VARS}
+
+
+@pytest.fixture(autouse=True)
+def _restore_token_auth_env(_token_auth_env_baseline):
+    """Restore the auth env vars to the session baseline after each test."""
+    yield
+    if ray.is_initialized() or _TestClusterAuthMode.active_count:
+        return
+    # Same ordering constraint as ``_isolate_token_auth_state``: auth has to be
+    # off in this process before the token file goes away.
+    os.environ["RAY_AUTH_MODE"] = "disabled"
+    reset_auth_token_state()
+
+    default_token = os.path.join(os.path.expanduser("~"), ".ray", "auth_token")
+    if os.path.exists(default_token):
+        os.remove(default_token)
+
+    for key, value in _token_auth_env_baseline.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    reset_auth_token_state()
+
+
+@contextmanager
+def hold_test_auth_mode(enable_token_auth: bool = True) -> Iterator[None]:
+    """Set the auth mode, and in token mode create the token, for tests where
+    nothing else creates it: a head the test starts with ``ray start --head``, or
+    Ray servers and clients it runs with no driver. Per-test env cleanup leaves
+    both alone meanwhile, so a module-scoped head keeps its token.
+    """
+    auth_mode = _TestClusterAuthMode(enable_token_auth)
+    auth_mode.apply(None)
+    try:
+        yield
+    finally:
+        auth_mode.restore()
+
+
+@pytest.fixture
+def create_auth_token() -> Iterator[None]:
+    with hold_test_auth_mode():
+        yield
+
+
 @pytest.fixture
 def setup_cluster_with_token_auth(cleanup_auth_token_env):
     """Spin up a Ray cluster with token authentication enabled."""
 
-    test_token = "test_token_12345678901234567890123456789012"
+    test_token = secrets.token_hex(32)
     set_auth_mode("token")
     set_env_auth_token(test_token)
     reset_auth_token_state()
@@ -1650,7 +1776,7 @@ def setup_cluster_without_token_auth(cleanup_auth_token_env):
     clear_auth_token_sources(remove_default=True)
     reset_auth_token_state()
 
-    cluster = Cluster()
+    cluster = Cluster(enable_token_auth=False)
     # Use dynamic port to avoid port conflicts on Windows where sockets
     # linger in TIME_WAIT state between tests
     cluster.add_node(dashboard_agent_listen_port=find_free_port())

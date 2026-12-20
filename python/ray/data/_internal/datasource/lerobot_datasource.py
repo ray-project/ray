@@ -31,6 +31,8 @@ import pyarrow.parquet as pq
 
 import ray
 from ray.data._internal.datasource._lerobot_compat import new_decoder_cache
+from ray.data._internal.datasource.image_utils import _ALLOWED_PIL_FORMATS
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     _check_import,
     _is_local_scheme,
@@ -47,6 +49,14 @@ if TYPE_CHECKING:
     from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 
 logger = logging.getLogger(__name__)
+
+# Episode-metadata columns locating each episode's data parquet file.
+_DATA_CHUNK_INDEX_COLUMN = "data/chunk_index"
+_DATA_FILE_INDEX_COLUMN = "data/file_index"
+
+# The files under ``meta/`` that lerobot's ``LeRobotDatasetMetadata`` reads
+# (``_load_metadata`` in lerobot 0.5), besides the episode parquet files.
+_LEROBOT_META_FILES = ("info.json", "stats.json", "tasks.parquet", "subtasks.parquet")
 
 
 class _LeRobotRoot(NamedTuple):
@@ -198,6 +208,16 @@ def _nested_list_column_to_numpy(column: pa.Array, name: str) -> np.ndarray:
     return values.to_numpy(zero_copy_only=False).reshape(shape)
 
 
+def _join_under_root(root: str, rel: str) -> str:
+    """Join a path from untrusted dataset metadata onto ``root``, refusing any
+    that could leave it (absolute, or with a ``..`` segment)."""
+    if rel.startswith(("/", "\\")) or ".." in rel.replace("\\", "/").split("/"):
+        raise ValueError(
+            f"LeRobot dataset path {rel!r} is outside the dataset root {root!r}."
+        )
+    return f"{root}/{rel}"
+
+
 # ---------------------------------------------------------------------------
 # Driver-side derived-state builders.
 # ---------------------------------------------------------------------------
@@ -228,9 +248,12 @@ def _build_schema(
 
     delta = delta_steps or {}
     ep = episodes_table.slice(0, 1).to_pylist()[0]
-    path = (
-        f"{fs_root}/"
-        f"{data_path.format(chunk_index=ep['data/chunk_index'], file_index=ep['data/file_index'])}"
+    path = _join_under_root(
+        fs_root,
+        data_path.format(
+            chunk_index=ep[_DATA_CHUNK_INDEX_COLUMN],
+            file_index=ep[_DATA_FILE_INDEX_COLUMN],
+        ),
     )
     with fs.open(path, "rb") as f:
         pq_schema = pq.read_schema(f)
@@ -464,6 +487,43 @@ def _resolve_filesystem(
     return fs, fs_root, video_root_uri, video_storage_options
 
 
+def _copy_lerobot_metadata(
+    fs: "fsspec.AbstractFileSystem", fs_root: str, local_meta: str
+) -> None:
+    """Copy the ``meta/`` files lerobot reads from a remote root to ``local_meta``.
+
+    Object names in a remote dataset are untrusted, and fsspec's recursive
+    ``get`` maps each listed name onto a local path without checking it, so a
+    name with ``..`` segments would be written outside ``local_meta``. Only the
+    files lerobot reads are copied instead: ``_LEROBOT_META_FILES`` plus
+    the ``meta/episodes/<chunk>/<file>.parquet`` files whose local path stays
+    exactly that deep inside ``local_meta/episodes``. Other names are ignored.
+    """
+    remote_meta = f"{fs_root}/meta"
+    listed = {
+        p.rstrip("/").rsplit("/", 1)[-1] for p in fs.ls(remote_meta, detail=False)
+    }
+    names = [name for name in _LEROBOT_META_FILES if name in listed]
+    sources = [f"{remote_meta}/{name}" for name in names]
+    destinations = [os.path.join(local_meta, name) for name in names]
+
+    # lerobot loads every ``meta/episodes/*/*.parquet``. ``*`` also matches
+    # ``..`` (and, on Windows, a drive like ``C:``), so skip any match whose
+    # local path would land outside ``meta/episodes``.
+    local_episodes = os.path.normpath(os.path.join(local_meta, "episodes"))
+    for path in fs.glob(f"{remote_meta}/episodes/*/*.parquet"):
+        chunk, name = path.rsplit("/", 2)[-2:]
+        destination = os.path.normpath(os.path.join(local_episodes, chunk, name))
+        if os.path.dirname(os.path.dirname(destination)) != local_episodes:
+            continue
+        sources.append(path)
+        destinations.append(destination)
+
+    for destination in destinations:
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+    fs.get(sources, destinations)
+
+
 def _load_lerobot_metadata(
     root: Union[str, Path],
     fs: "fsspec.AbstractFileSystem",
@@ -482,14 +542,23 @@ def _load_lerobot_metadata(
 
     # repo_id is decorative for read-only use (error messages / HF Hub fallback
     # target); we pass the root itself so any fallback fails clearly.
+    # lerobot parses ``meta/*.parquet`` itself with pandas and HF datasets. This
+    # runs inside the datasource constructor, where unpickling is blocked, so a
+    # pickled-object column in those files is refused before lerobot reads it.
     if "://" not in root_uri:
         # Local path: lerobot reads it directly.
         return LeRobotDatasetMetadata(repo_id=root_uri, root=root_uri)
 
     # Remote URI: copy meta/ locally and let lerobot parse the local copy.
     local_root = tempfile.mkdtemp(prefix="ray_data_lerobot_")
-    fs.get(f"{fs_root}/meta", os.path.join(local_root, "meta"), recursive=True)
-    meta = LeRobotDatasetMetadata(repo_id=root_uri, root=local_root)
+    try:
+        _copy_lerobot_metadata(fs, fs_root, os.path.join(local_root, "meta"))
+        meta = LeRobotDatasetMetadata(repo_id=root_uri, root=local_root)
+    except Exception:
+        # The finalizer below is attached to ``meta``, which doesn't exist yet, so
+        # drop the temp copy here instead of leaking it.
+        shutil.rmtree(local_root, ignore_errors=True)
+        raise
     # lerobot may read meta files lazily, and `meta` is exposed via
     # ``source.meta``; drop the temp copy when the object is garbage-collected.
     weakref.finalize(meta, shutil.rmtree, local_root, ignore_errors=True)
@@ -571,8 +640,8 @@ def _build_root(
         "episode_index",
         "_global_from_index",
         "_global_to_index",
-        "data/chunk_index",
-        "data/file_index",
+        _DATA_CHUNK_INDEX_COLUMN,
+        _DATA_FILE_INDEX_COLUMN,
     ]
     for vk in meta.video_keys:
         keep += [
@@ -587,6 +656,13 @@ def _build_root(
         zip(meta.tasks["task_index"].astype(int).tolist(), meta.tasks.index.tolist())
     )
     if delta_timestamps:
+        unknown_keys = sorted(set(delta_timestamps) - set(meta.features))
+        if unknown_keys:
+            raise ValueError(
+                f"{root_uri!r}: delta_timestamps keys {unknown_keys} are not "
+                "dataset features."
+            )
+
         # Validate offsets align to the frame grid and convert seconds -> integer
         # frame offsets; both delegated to lerobot so semantics match LeRobotDataset.
         from lerobot.datasets.feature_utils import (
@@ -676,7 +752,7 @@ def _resolve_root(
 def _build_lerobot_read_task(
     segments: List[tuple],
     roots: List[_LeRobotRoot],
-    roots_ref: "ray.ObjectRef",
+    root_refs: List["ray.ObjectRef"],
     episodes: List[pa.Table],
     max_block_bytes: int,
     per_task_row_limit: Optional[int] = None,
@@ -686,10 +762,13 @@ def _build_lerobot_read_task(
 
     Each ``segment`` is a ``(root_index, start, end)`` triple over a contiguous
     row range within one root. ``roots`` (slim per-root constants) is used here
-    to compute BlockMetadata; ``roots_ref`` carries it to workers, where the read
-    function fetches it once. ``episodes`` is the driver-side list of projected
-    episode tables, used here only to cut each segment's slice -- it is NOT
-    shipped; only the per-segment slice travels with the task.
+    to compute BlockMetadata; ``root_refs`` holds one object ref per root, of
+    which the task captures refs for only the roots its segments touch,
+    the read function fetches just those. Roots split
+    across several tasks still share one object. ``episodes`` is the
+    driver-side list of projected episode tables, used here only to cut each
+    segment's slice, it is NOT shipped; only the per-segment slice travels
+    with the task.
     """
     total_rows = 0
     size_bytes = 0
@@ -716,23 +795,30 @@ def _build_lerobot_read_task(
         input_files=all_input_files,
         exec_stats=None,
     )
+    needed_root_indices = sorted({root_idx for root_idx, _, _ in segments})
+    task_root_refs = [root_refs[root_idx] for root_idx in needed_root_indices]
     read_fn = functools.partial(
-        _read_lerobot_task, roots_ref, resolved, max_block_bytes
+        _read_lerobot_task,
+        task_root_refs,
+        needed_root_indices,
+        resolved,
+        max_block_bytes,
     )
     return ReadTask(read_fn, block_metadata, schema, per_task_row_limit)
 
 
 def _read_lerobot_task(
-    roots_ref: "ray.ObjectRef",
+    root_refs: List["ray.ObjectRef"],
+    root_indices: List[int],
     segments_resolved: List[tuple],
     max_block_bytes: int,
 ) -> Iterator[pa.Table]:
-    """Stream decoded rows as Arrow tables, iterating over all segments.
-
-    Runs on a worker: fetches the shared slim per-root state once, then reads
-    each pre-resolved segment.
-    """
-    roots: List[_LeRobotRoot] = ray.get(roots_ref)
+    """Stream decoded rows as Arrow tables, iterating over all segments."""
+    # Get only the roots this task needs.
+    # Ray's own objects, so they may be unpickled inside the guard.
+    with allow_unsafe_unpickling():
+        fetched_roots = ray.get(root_refs)
+    roots: Dict[int, _LeRobotRoot] = dict(zip(root_indices, fetched_roots))
     for root_idx, start, end, parquet_segs, ep_slice in segments_resolved:
         yield from _read_lerobot_segment(
             roots[root_idx],
@@ -755,20 +841,20 @@ class _DeltaSegment(NamedTuple):
     ``index - segment_start`` (valid because a segment is a contiguous run of
     whole episodes)."""
 
-    global_idx: List[int]
+    global_idx: np.ndarray
     """Per-row global frame index (the parquet ``index`` column), one entry per
     segment row, in row order."""
 
-    episode_index_col: List[int]
+    episode_index_col: np.ndarray
     """Per-row episode index (the ``episode_index`` column); maps a row to its
     episode when routing a video frame to its ``(file, timestamp)``."""
 
-    row_from: List[int]
+    row_from: np.ndarray
     """Per-row inclusive lower bound of the row's episode, as a global frame index.
     Windows are clamped to ``[row_from, row_to)`` so they never cross into a
     neighbouring episode."""
 
-    row_to: List[int]
+    row_to: np.ndarray
     """Per-row exclusive upper bound of the row's episode, as a global frame index
     (see ``row_from``)."""
 
@@ -811,21 +897,24 @@ def _read_lerobot_segment(
     pq_tables = []
     for path in parquet_segs:
         with fs.open(path, "rb") as f:
-            pq_tables.append(pq.read_table(f, filters=filters))
+            table = pq.read_table(f, filters=filters)
+        pq_tables.append(table)
     full = pa.concat_tables(pq_tables) if pq_tables else None
     if full is None or full.num_rows == 0:
         return
     n_rows = full.num_rows
     camera_keys = root.video_keys + root.image_keys
 
-    task_idx_pylist = full.column("task_index").to_pylist()
-    missing_tasks = {ti for ti in task_idx_pylist if ti not in root.tasks_dict}
+    task_idx_col = full.column("task_index")
+    unique_task_indices = pc.unique(task_idx_col).to_pylist()
+    missing_tasks = {ti for ti in unique_task_indices if ti not in root.tasks_dict}
     if missing_tasks:
         raise ValueError(
             f"task_index values {sorted(missing_tasks)} are absent from the "
             f"dataset's tasks metadata (meta/tasks.parquet); the data and "
             f"tasks metadata are inconsistent."
         )
+    task_idx_pylist = task_idx_col.to_pylist()
 
     if root.video_keys:
         video_meta = _video_episode_meta(ep_slice, root.video_keys)
@@ -902,28 +991,30 @@ def _prepare_delta_segment(
     position ``index - segment_start`` and guarantees every in-episode neighbour
     is loaded; a split episode would silently corrupt windows, so fail loudly.
     """
-    global_idx = full.column("index").to_pylist()
-    episode_index_col = full.column("episode_index").to_pylist()
-    from_by_episode = dict(
-        zip(
-            ep_slice.column("episode_index").to_pylist(),
-            ep_slice.column("_global_from_index").to_pylist(),
+    global_idx = full.column("index").to_numpy(zero_copy_only=False)
+    episode_index_arrow = full.column("episode_index")
+    episode_index_col = episode_index_arrow.to_numpy(zero_copy_only=False)
+    ep_slice_idx = ep_slice.column("episode_index")
+    if len(pc.unique(ep_slice_idx)) != len(ep_slice_idx):
+        raise ValueError(
+            "ep_slice contains duplicate episode_index values; "
+            "the dataset's episodes metadata (meta/episodes) is inconsistent."
         )
-    )
-    to_by_episode = dict(
-        zip(
-            ep_slice.column("episode_index").to_pylist(),
-            ep_slice.column("_global_to_index").to_pylist(),
-        )
-    )
-    row_from = [from_by_episode[episode] for episode in episode_index_col]
-    row_to = [to_by_episode[episode] for episode in episode_index_col]
+    ep_pos = pc.index_in(episode_index_arrow, value_set=ep_slice_idx)
+    if ep_pos.null_count > 0:
+        missing_mask = ep_pos.is_null().to_numpy(zero_copy_only=False)
+        raise KeyError(int(episode_index_col[missing_mask][0]))
+    ep_pos_np = ep_pos.to_numpy(zero_copy_only=False)
+    ep_from = ep_slice.column("_global_from_index").to_numpy(zero_copy_only=False)
+    ep_to = ep_slice.column("_global_to_index").to_numpy(zero_copy_only=False)
+    row_from = ep_from[ep_pos_np]
+    row_to = ep_to[ep_pos_np]
 
-    segment_start, segment_end = global_idx[0], global_idx[-1] + 1
+    segment_start, segment_end = int(global_idx[0]), int(global_idx[-1]) + 1
     if (
-        len(global_idx) != segment_end - segment_start
-        or min(row_from) < segment_start
-        or max(row_to) > segment_end
+        bool(np.any(np.diff(global_idx) != 1))
+        or int(row_from.min()) < segment_start
+        or int(row_to.max()) > segment_end
     ):
         raise RuntimeError(
             "delta_timestamps requires contiguous whole-episode read segments, "
@@ -1022,9 +1113,9 @@ def _build_delta_batch(
         if cached is None:
             batch_end = batch_start + batch.num_rows
             clamped, pad = _delta_targets(
-                np.asarray(delta_segment.global_idx[batch_start:batch_end]),
-                np.asarray(delta_segment.row_from[batch_start:batch_end]),
-                np.asarray(delta_segment.row_to[batch_start:batch_end]),
+                delta_segment.global_idx[batch_start:batch_end],
+                delta_segment.row_from[batch_start:batch_end],
+                delta_segment.row_to[batch_start:batch_end],
                 steps,
             )
             # (A, S) row positions + pad mask; a clamped global index is at row
@@ -1132,9 +1223,9 @@ def _decode_frames_by_file(
     frames_by_slot: dict = {}
     for (chunk, fi), requests in file_requests.items():
         # Full URI (with protocol) so torchcodec detects cloud vs local.
-        vpath = (
-            f"{root.root}/"
-            f"{root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi)}"
+        vpath = _join_under_root(
+            root.root,
+            root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi),
         )
         # lerobot returns a torch.Tensor (N, C, H, W) normalized to float32 in
         # [0, 1]; rescale to uint8. .cpu() first -- a CUDA tensor can't convert
@@ -1159,11 +1250,11 @@ def _decode_frames_by_file(
 
 def _decode_video_delta(
     root: _LeRobotRoot,
-    anchors: List[int],
-    global_idx: List[int],
-    row_from: List[int],
-    row_to: List[int],
-    episode_index_col: List[int],
+    anchors: Union[range, List[int], np.ndarray],
+    global_idx: Union[List[int], np.ndarray],
+    row_from: Union[List[int], np.ndarray],
+    row_to: Union[List[int], np.ndarray],
+    episode_index_col: Union[List[int], np.ndarray],
     video_meta: dict,
     vk: str,
     steps: List[int],
@@ -1177,19 +1268,30 @@ def _decode_video_delta(
     window per anchor. Returns ``([per-anchor (T, H, W, C) uint8], [per-anchor
     (T,) bool pad])``.
     """
+    n_anchors = len(anchors)
+    if n_anchors == 0:
+        return [], []
+
     fps = float(root.fps)
     ep_info = video_meta[vk]
     n_steps = len(steps)
 
-    pads: List[np.ndarray] = []
+    anchor_indices = np.asarray(anchors, dtype=np.intp)
+    anchor_global_idx = np.asarray(global_idx)[anchor_indices]
+    anchor_row_from = np.asarray(row_from)[anchor_indices]
+    anchor_row_to = np.asarray(row_to)[anchor_indices]
+    anchor_episodes = np.asarray(episode_index_col)[anchor_indices]
+    all_targets, all_pads = _delta_targets(
+        anchor_global_idx, anchor_row_from, anchor_row_to, steps
+    )
+    pads: List[np.ndarray] = list(np.asarray(all_pads, dtype=bool))
+
     # (chunk, fi) -> [((anchor, step), timestamp), ...]
     file_requests: Dict[tuple, list] = {}
-    for anchor_idx, position in enumerate(anchors):
-        episode_start = row_from[position]
-        chunk, fi, from_ts = ep_info[episode_index_col[position]]
-        targets, pad = _delta_targets(
-            global_idx[position], episode_start, row_to[position], steps
-        )
+    for anchor_idx in range(n_anchors):
+        episode_start = int(anchor_row_from[anchor_idx])
+        chunk, fi, from_ts = ep_info[int(anchor_episodes[anchor_idx])]
+        targets = all_targets[anchor_idx]
         for step_idx, target in enumerate(targets):
             # int(target) keeps the timestamp a Python float so lerobot's
             # torch.tensor(timestamps) is float32 and matches the decoder's
@@ -1200,14 +1302,13 @@ def _decode_video_delta(
                     from_ts + (int(target) - episode_start) / fps,
                 )
             )
-        pads.append(np.asarray(pad, dtype=bool))
 
     frames = _decode_frames_by_file(root, vk, file_requests, tolerance_s, cache)
     stacked = [
         np.stack(
             [frames[(anchor_idx, step_idx)] for step_idx in range(n_steps)], axis=0
         )
-        for anchor_idx in range(len(anchors))
+        for anchor_idx in range(n_anchors)
     ]
     return stacked, pads
 
@@ -1285,16 +1386,18 @@ def _decode_image_frames(
             if data is None and isinstance(cell, dict) and cell.get("path"):
                 # Derived from how lerobot stores images
                 # There are two ways: inline bytes or a path to the image file.
-                p = cell["path"]
-                p = p if p.startswith(root.fs_root) else f"{root.fs_root}/{p}"
-                with root.fs.open(p, "rb") as fh:
+                p = cell["path"].removeprefix(f"{root.fs_root}/")
+                with root.fs.open(_join_under_root(root.fs_root, p), "rb") as fh:
                     data = fh.read()
             if data is None:
                 raise ValueError(
                     f"image column {ik!r}: row has neither inline bytes nor a path"
                 )
             arr = np.asarray(
-                Image.open(io.BytesIO(data)).convert("RGB"), dtype=np.uint8
+                Image.open(io.BytesIO(data), formats=_ALLOWED_PIL_FORMATS).convert(
+                    "RGB"
+                ),
+                dtype=np.uint8,
             )
             frames.append(arr)
         decoded[ik] = frames
@@ -1319,8 +1422,12 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         )
 
     parquet_segs: List[str] = [
-        f"{root.fs_root}/{root.data_path.format(chunk_index=c, file_index=f)}"
-        for c, f in sorted(_unique_files("data/chunk_index", "data/file_index"))
+        _join_under_root(
+            root.fs_root, root.data_path.format(chunk_index=c, file_index=f)
+        )
+        for c, f in sorted(
+            _unique_files(_DATA_CHUNK_INDEX_COLUMN, _DATA_FILE_INDEX_COLUMN)
+        )
     ]
 
     video_segs: List[str] = []
@@ -1328,8 +1435,10 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         assert root.video_path is not None
         for k in root.video_keys:
             video_segs.extend(
-                f"{root.fs_root}/"
-                f"{root.video_path.format(video_key=k, chunk_index=c, file_index=f)}"
+                _join_under_root(
+                    root.fs_root,
+                    root.video_path.format(video_key=k, chunk_index=c, file_index=f),
+                )
                 for c, f in sorted(
                     _unique_files(f"videos/{k}/chunk_index", f"videos/{k}/file_index")
                 )
@@ -1668,8 +1777,8 @@ class LeRobotDatasource(Datasource):
                 key_columns.append(eps.column(f"videos/{vk}/file_index").to_pylist())
         else:
             # No video files (image dataset): group by the data parquet file.
-            key_columns.append(eps.column("data/chunk_index").to_pylist())
-            key_columns.append(eps.column("data/file_index").to_pylist())
+            key_columns.append(eps.column(_DATA_CHUNK_INDEX_COLUMN).to_pylist())
+            key_columns.append(eps.column(_DATA_FILE_INDEX_COLUMN).to_pylist())
 
         from_indices = eps.column("_global_from_index").to_pylist()
         to_indices = eps.column("_global_to_index").to_pylist()
@@ -1783,7 +1892,11 @@ class LeRobotDatasource(Datasource):
         extra split re-opens a file and re-inits a decoder, a cost a small
         dataset cannot amortize. This mirrors how file-based readers cap at the
         file count; an explicit ``override_num_blocks`` still splits or merges
-        from this base."""
+        from this base.
+
+        Returns:
+            The number of base read tasks.
+        """
         return len(self._slice())
 
     def get_read_tasks(
@@ -1825,19 +1938,272 @@ class LeRobotDatasource(Datasource):
 
         task_plan = [self._merge_segments(group) for group in groups]
 
-        roots_ref = ray.put(self.distilled_metas)
+        root_refs = [ray.put(root) for root in self.distilled_metas]
         max_block_bytes = self._max_block_bytes(data_context)
         return [
             _build_lerobot_read_task(
                 segments,
                 self.distilled_metas,
-                roots_ref,
+                root_refs,
                 self._episodes,
                 max_block_bytes,
                 per_task_row_limit,
             )
             for segments in task_plan
         ]
+
+    def get_name(self) -> str:
+        return "LeRobot"
+
+    @property
+    def supports_distributed_reads(self) -> bool:
+        return self._supports_distributed_reads
+
+
+def _read_lerobot_datasets(
+    chunk: List[Tuple[int, str]],
+    episodes: Optional[List[int]],
+    filesystem: Optional["pyarrow.fs.FileSystem | fsspec.AbstractFileSystem"],
+    storage_options: Dict[str, Any],
+    frame_tolerance_s: Optional[float],
+    max_block_bytes: int,
+    delta_timestamps: Optional[Dict[str, List[float]]] = None,
+    delta_tolerance_s: float = 1e-4,
+) -> Iterator[pa.Table]:
+    """Resolve and read this task's chunk of whole datasets on a worker.
+
+    Each element of ``chunk`` is a ``(dataset_index, root)`` pair, where
+    ``dataset_index`` is the root's position in the original ``root`` list --
+    emitted verbatim as the ``dataset_index`` output column so rows can be
+    attributed to their source dataset.
+
+    For each root this resolves the metadata on the worker
+    (:func:`_resolve_root`), coalesces episodes into file-group row ranges (the
+    same base partitioning the ``"file"`` granularity uses within a dataset),
+    and streams decoded Arrow batches by reusing :func:`_read_lerobot_segment`.
+    """
+    for dataset_index, root in chunk:
+        built_root, built_episodes, _meta = _resolve_root(
+            root,
+            filesystem,
+            storage_options,
+            frame_tolerance_s,
+            delta_timestamps=delta_timestamps,
+            delta_tolerance_s=delta_tolerance_s,
+        )
+
+        # ``episodes`` is a per-root read-time pushdown. Unlike the "file" and
+        # "episode" granularities we can't raise on an episode absent from
+        # *every* root (we never resolve every root on the driver), so a root
+        # with no matching episodes simply contributes nothing.
+        if episodes is not None:
+            idx_col = built_episodes.column("episode_index")
+            requested = pa.array(sorted({int(e) for e in episodes}), type=idx_col.type)
+            built_episodes = built_episodes.filter(
+                pc.is_in(idx_col, value_set=requested)
+            )
+            # Now built_episodes contains only the requested episodes.
+            if built_episodes.num_rows == 0:
+                continue
+
+        # Coalesce adjacent episodes sharing a physical file into one range so
+        # each file is opened once.
+        ranges = LeRobotDatasource._slices_by_file_group(
+            built_episodes, built_root.video_keys
+        )
+        for start, end in sorted(ranges):
+            pos0, pos1 = _episodes_for_row_range(built_episodes, start, end)
+            # combine_chunks() so only this slice travels, not a view over the
+            # whole table's buffers.
+            ep_slice = built_episodes.slice(pos0, pos1 - pos0).combine_chunks()
+            parquet_segs, _video_segs = _resolve_paths(built_root, ep_slice)
+            yield from _read_lerobot_segment(
+                built_root,
+                start,
+                end,
+                dataset_index,
+                parquet_segs,
+                ep_slice,
+                max_block_bytes,
+            )
+
+
+@PublicAPI(stability="alpha")
+class LeRobotPerDatasetDatasource(Datasource):
+    """Datasource backing ``ray.data.read_lerobot(..., read_granularity="dataset")``.
+
+    Scales to a very large number of LeRobot datasets by deferring all
+    per-dataset metadata resolution to the read tasks: only the first root is
+    resolved on the driver, purely for a representative output schema. Every
+    root must be homogeneous with the first (same ``video_keys`` /
+    ``image_keys`` / ``fps`` / non-camera features); unlike the ``"file"`` and
+    ``"episode"`` granularities this is *not* pre-checked on the driver -- a
+    divergent dataset surfaces as a schema-inconsistent block at read time.
+
+    Args:
+        root: Path or URI to the dataset root (local, ``gs://``, ``s3://``), or a
+            list of such paths to read multiple datasets as one. Every root must
+            have the same ``video_keys``, ``image_keys``, ``fps``, and non-camera
+            features as the first one.
+        episodes: If given, read only these ``episode_index`` values from each
+            root. ``None`` (the default) reads all episodes.
+        filesystem: Filesystem for reading metadata and parquet files. A pyarrow
+            ``FileSystem`` or an fsspec ``AbstractFileSystem``. When omitted, it's
+            selected from the URI scheme. Applied to every root.
+        storage_options: Extra options forwarded to ``fsspec``, such as
+            credentials or a custom ``endpoint_url``. Applied to every root.
+        frame_tolerance_s: Max seconds a decoded video frame's timestamp may
+            differ from a row's timestamp before it's rejected. ``None`` (the
+            default) uses half a frame interval, ``0.5 / fps``.
+        delta_timestamps: Optional ``{feature_key: [offsets_in_seconds]}``. For
+            each frame, the listed feature is returned stacked over the offsets,
+            plus a boolean ``{key}_is_pad`` column.
+        delta_tolerance_s: Frame-grid tolerance, in seconds, for
+            ``delta_timestamps`` offsets. An offset must be a multiple of
+            ``1 / fps`` within this tolerance. Defaults to ``1e-4``.
+    """
+
+    def __init__(
+        self,
+        root: Union[str, Path, List[Union[str, Path]]],
+        *,
+        episodes: Optional[List[int]] = None,
+        filesystem: Optional[
+            "pyarrow.fs.FileSystem | fsspec.AbstractFileSystem"
+        ] = None,
+        storage_options: Optional[Dict[str, Any]] = None,
+        frame_tolerance_s: Optional[float] = None,
+        delta_timestamps: Optional[Dict[str, List[float]]] = None,
+        delta_tolerance_s: float = 1e-4,
+    ):
+        super().__init__()
+
+        _check_import(self, module="fsspec", package="fsspec")
+        _check_import(
+            self, module="lerobot.datasets.dataset_metadata", package="lerobot[dataset]"
+        )
+
+        if frame_tolerance_s is not None and frame_tolerance_s <= 0:
+            raise ValueError(
+                f"frame_tolerance_s must be a positive number of seconds, "
+                f"got {frame_tolerance_s!r}."
+            )
+
+        # An empty list would otherwise filter every root down to no episodes
+        # and silently produce an empty dataset.
+        if episodes is not None and len(episodes) == 0:
+            raise ValueError(
+                "episodes must be a non-empty list of episode_index values, or "
+                "None to read every episode."
+            )
+
+        self._roots: List[str] = [
+            str(r) for r in ([root] if isinstance(root, (str, Path)) else list(root))
+        ]
+        if not self._roots:
+            raise ValueError("root must be a non-empty path/URI or list of paths/URIs.")
+
+        self._episodes = episodes
+        self._filesystem = filesystem
+        self._storage_options: Dict[str, Any] = dict(storage_options or {})
+        self._frame_tolerance_s = frame_tolerance_s
+        self._delta_timestamps = delta_timestamps
+        self._delta_tolerance_s = delta_tolerance_s
+        self._supports_distributed_reads = not _is_local_scheme(self._roots)
+
+        # Resolve ONLY the first root, purely for a representative output schema
+        # (all roots are contractually homogeneous). No per-root bundles, no
+        # O(N) homogeneity check, no ray.put fan-out -- that is the whole point.
+        first_root, _first_episodes, _meta = _resolve_root(
+            self._roots[0],
+            filesystem,
+            self._storage_options,
+            self._frame_tolerance_s,
+            delta_timestamps=self._delta_timestamps,
+            delta_tolerance_s=self._delta_tolerance_s,
+        )
+        self._schema: pa.Schema = first_root.schema
+
+        # Import checks driven by the first root's camera kinds. All roots are
+        # assumed to have the same requirements.
+        if first_root.video_keys:
+            _check_import(self, module="torchcodec", package="torchcodec")
+            _check_import(self, module="av", package="av")
+        if first_root.image_keys:
+            _check_import(self, module="PIL", package="pillow")
+
+    def estimate_inmemory_data_size(self) -> Optional[int]:
+        # Unknown without resolving every root -- and returning the true
+        # (petabyte-scale) size would blow up ``min_safe_parallelism`` in
+        # ``_autodetect_parallelism`` to one task per dataset. ``None`` pins
+        # parallelism to ``max(read_op_min_num_blocks, 2 * avail_cpus)``.
+        return None
+
+    @property
+    def num_datasets(self) -> int:
+        """Number of dataset roots -- the maximum number of read tasks this mode
+        can produce (one per dataset; a dataset is never split across tasks)."""
+        return len(self._roots)
+
+    def get_read_tasks(
+        self,
+        parallelism: int,
+        per_task_row_limit: Optional[int] = None,
+        data_context: Optional[DataContext] = None,
+    ) -> List[ReadTask]:
+        ctx = data_context or DataContext.get_current()
+        max_block_bytes = ctx.target_max_block_size
+
+        # ``parallelism`` here is normally Ray's autodetected floor
+        # (``read_op_min_num_blocks``, ~200), not a user request, so it routinely
+        # exceeds the dataset count -- cap it at one task per dataset. An
+        # *explicit* over-request (``override_num_blocks`` > ``num_datasets``) is
+        # rejected up front in ``read_lerobot`` rather than silently capped here.
+        num_roots = len(self._roots)
+        n_tasks = max(1, min(parallelism, num_roots))
+
+        tasks: List[ReadTask] = []
+        # n_tasks <= num_roots, so base >= 1 and every task gets >= 1 dataset.
+        base, remainder = divmod(num_roots, n_tasks)
+        start = 0
+        for g in range(n_tasks):
+            end = start + base + (1 if g < remainder else 0)
+            # The chunk rides in the closure: Ray Data ``ray.put``s each ReadTask
+            # regardless, so this ships the same bytes as an explicit per-chunk
+            # ``ray.put`` would, without the extra object per task or the
+            # O(n_tasks) synchronous puts at planning time. Crucially each task
+            # still carries only its own roots -- never the whole list, which
+            # would cost every worker hundreds of MB to GBs of heap.
+            chunk = [(i, self._roots[i]) for i in range(start, end)]
+            read_fn = functools.partial(
+                _read_lerobot_datasets,
+                chunk,
+                self._episodes,
+                self._filesystem,
+                self._storage_options,
+                self._frame_tolerance_s,
+                max_block_bytes,
+                self._delta_timestamps,
+                self._delta_tolerance_s,
+            )
+            start = end
+            # num_rows / size_bytes are unknown before the roots are resolved on
+            # the worker; leaving them None is safe for planning.
+            metadata = BlockMetadata(
+                num_rows=None,
+                size_bytes=None,
+                input_files=None,
+                exec_stats=None,
+            )
+            tasks.append(
+                ReadTask(
+                    read_fn,
+                    metadata,
+                    schema=self._schema,
+                    per_task_row_limit=per_task_row_limit,
+                )
+            )
+        return tasks
 
     def get_name(self) -> str:
         return "LeRobot"

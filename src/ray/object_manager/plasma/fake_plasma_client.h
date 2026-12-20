@@ -37,6 +37,7 @@ class FakePlasmaClient : public PlasmaClientInterface {
 
   Status CreateAndSpillIfNeeded(const ObjectID &object_id,
                                 const ray::rpc::Address &owner_address,
+                                const WorkerID &producer_worker_id,
                                 bool is_mutable,
                                 int64_t data_size,
                                 const uint8_t *metadata,
@@ -51,6 +52,7 @@ class FakePlasmaClient : public PlasmaClientInterface {
     if (!inserted) {
       return Status::ObjectExists("Object already exists in plasma");
     }
+    producer_worker_ids[object_id] = producer_worker_id;
     if (data != nullptr) {
       *data = std::make_shared<SharedMemoryBuffer>(it->second.first.data(), data_size);
     }
@@ -115,6 +117,7 @@ class FakePlasmaClient : public PlasmaClientInterface {
   }
 
   Status Release(const ObjectID &object_id) override {
+    released_objects.push_back(object_id);
     objects_in_plasma_.erase(object_id);
     return Status::OK();
   }
@@ -124,9 +127,15 @@ class FakePlasmaClient : public PlasmaClientInterface {
     return Status::OK();
   }
 
-  Status Abort(const ObjectID &object_id) override { return Status::OK(); }
+  Status Abort(const ObjectID &object_id) override {
+    aborted_objects.push_back(object_id);
+    return Status::OK();
+  }
 
-  Status Seal(const ObjectID &object_id) override { return Status::OK(); }
+  Status Seal(const ObjectID &object_id) override {
+    sealed_objects.push_back(object_id);
+    return Status::OK();
+  }
 
   Status Delete(const std::vector<ObjectID> &object_ids) override {
     num_free_objects_requests++;
@@ -145,6 +154,18 @@ class FakePlasmaClient : public PlasmaClientInterface {
   absl::flat_hash_map<ObjectID, std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>
       objects_in_plasma_;
   uint32_t num_free_objects_requests = 0;
+  // Records of calls, for tests to assert interactions on recorded state.
+  std::vector<ObjectID> sealed_objects;
+  std::vector<ObjectID> released_objects;
+  std::vector<ObjectID> aborted_objects;
+  // The producer worker each CreateAndSpillIfNeeded call carried, by object.
+  absl::flat_hash_map<ObjectID, WorkerID> producer_worker_ids;
+
+  void ClearCallRecords() {
+    sealed_objects.clear();
+    released_objects.clear();
+    aborted_objects.clear();
+  }
 };
 
 }  // namespace plasma

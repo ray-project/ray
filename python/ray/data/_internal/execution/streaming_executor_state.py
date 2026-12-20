@@ -9,7 +9,18 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    DefaultDict,
+    Dict,
+    FrozenSet,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
 import ray
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import ActorPoolInfo
@@ -28,12 +39,21 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
     OpTask,
+    TaskPullRequest,
     Waitable,
+    is_data_lineage_recoverable_error,
+)
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTaskId,
+    ReconstructionPlanId,
 )
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+)
 from ray.data._internal.execution.ranker import Ranker
 from ray.data._internal.execution.resource_manager import (
     ResourceManager,
@@ -43,13 +63,23 @@ from ray.data._internal.execution.util import memory_string
 from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
-from ray.exceptions import UserCodeException
+from ray.data.exceptions import LineageReconstructionError
+from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
 
 if TYPE_CHECKING:
+    from ray.data._internal.execution.external_consumer_tasks import (
+        ExternalConsumerTasks,
+    )
+    from ray.data._internal.execution.lineage_tracker import LineageTracker
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
+    from ray.data._internal.execution.operators.output_splitter import OutputSplitter
+    from ray.data._internal.execution.resource_bank import ResourceBankBase
     from ray.data.block import Schema
 
 logger = logging.getLogger(__name__)
+
+# Names the source of an errored block that an external consumer reported.
+_EXTERNAL_CONSUMER_NAME = "external consumer"
 
 
 # Holds the full execution state of the streaming topology. It's a dict mapping each
@@ -58,6 +88,15 @@ Topology = Dict[PhysicalOperator, "OpState"]
 
 # Maximum time `process_completed_tasks` will block in `ray.wait()` waiting for tasks to complete.
 WAIT_FOR_TASK_COMPLETION_TIMEOUT_S = 0.1
+
+
+class CompletedTasks(NamedTuple):
+    """What one ``process_completed_tasks`` call did."""
+
+    num_errored_blocks: int
+    # No task could be waited on and no task output was read, so the call
+    # couldn't have freed anything for the scheduler.
+    idle: bool
 
 
 class IdleDetector:
@@ -136,14 +175,59 @@ class OutputBackpressureGuard:
     scheduling-loop iterations.
     """
 
-    def __init__(self, topology: Topology, resource_manager: ResourceManager):
+    def __init__(
+        self,
+        topology: Topology,
+        resource_manager: ResourceManager,
+        release_interval_s: Optional[float] = None,
+    ):
         self._topology = topology
         self._resource_manager = resource_manager
         self._idle_detector = IdleDetector()
+        # Per-op minimum interval between releases. ``None`` or non-positive
+        # disables it and preserves the legacy behavior of releasing whenever
+        # the raw evaluation says so. Wall clock (``time.time()``) matches the
+        # idiom already used by ``IdleDetector``.
+        if release_interval_s is None or release_interval_s <= 0:
+            self._release_interval_s = 0.0
+        else:
+            self._release_interval_s = float(release_interval_s)
+        # Per-op timestamp of the last release that actually produced output.
+        # A missing entry reads as 0, which falls outside the interval so the
+        # first release for each op is not throttled.
+        self._last_release_time: Dict[PhysicalOperator, float] = {}
+
+    def notify_release_emitted(self, op: PhysicalOperator) -> None:
+        """Record that a release granted to ``op`` actually yielded output.
+
+        Callers must invoke this only once task output was really read, so the
+        interval throttles the rate at which upstream tasks are unblocked to
+        produce more output rather than the rate at which releases are merely
+        offered. A release that turns out to be a no-op leaves the interval
+        untouched and stays available for the next iteration."""
+        self._last_release_time[op] = time.time()
 
     def should_unblock(self, op: PhysicalOperator) -> bool:
         """Return True if output backpressure should be relaxed for ``op``
-        to preserve pipeline liveness."""
+        to preserve pipeline liveness.
+
+        With a positive ``release_interval_s``, releases that produced output
+        are rate-limited to at most one per interval per op. This is a pure
+        query: the caller is responsible for calling ``notify_release_emitted``
+        once the granted release actually yields output."""
+        # Evaluate first, unconditionally so the idle-detection state advances
+        # (and its idle warning keeps firing) regardless of the throttle. The
+        # unblock it may authorize is still gated by the interval below; only the
+        # idle bookkeeping itself is not.
+        if not self._evaluate_unblock_raw(op):
+            return False
+        if self._release_interval_s <= 0:
+            return True
+        last_release_time = self._last_release_time.get(op, 0)
+        return time.time() - last_release_time >= self._release_interval_s
+
+    def _evaluate_unblock_raw(self, op: PhysicalOperator) -> bool:
+        """Underlying liveness check without interval throttling."""
         downstream_eligible_ops = list(
             self._resource_manager.get_downstream_eligible_ops(op)
         )
@@ -322,7 +406,7 @@ class OpState:
     operator queues to be shared across threads.
     """
 
-    def __init__(self, op: PhysicalOperator, inqueues: List[OpBufferQueue]):
+    def __init__(self, op: PhysicalOperator, inqueues: List[OpBufferQueue], index: int):
         # Each input queue is connected to another operator's output queue.
         assert len(inqueues) == len(op.input_dependencies), (op, inqueues)
         self.input_queues: List[OpBufferQueue] = inqueues
@@ -339,6 +423,10 @@ class OpState:
         self.inputs_done_called = False
         # Tracks whether `input_done` is called for each input op.
         self.input_done_called = [False] * len(op.input_dependencies)
+        # Whether lineage reconstruction ever reopened this op after it finished. It
+        # records the reopen and stays set once the op finishes again, so whether the
+        # op is re-running now also depends on `op.has_execution_finished()`.
+        self.reopened_for_reconstruction = False
         # Used for StreamingExecutor to signal exception or end of execution
         self._finished: bool = False
         self._exception: Optional[Exception] = None
@@ -346,10 +434,13 @@ class OpState:
         self._schema: Optional["Schema"] = None
         self._warned_on_schema_divergence: bool = False
         # Tracks consumers blocked in get_output_blocking().
-        # Used to detect consumer starvation. Guarded by
-        # _waiting_consumers_lock since += is not atomic.
+        # Used to detect consumer starvation.
+        # _output_lock guards all fields mutated concurrently by consumer
+        # threads (num_waiting_consumers, outqueue metrics) since += / -=
+        # are not atomic.
         self._num_waiting_consumers: int = 0
-        self._waiting_consumers_lock = threading.Lock()
+        self._output_lock = threading.Lock()
+        self._index = index
 
     @property
     def num_waiting_consumers(self) -> int:
@@ -359,8 +450,11 @@ class OpState:
     def __repr__(self):
         return f"OpState({self.op.name})"
 
-    def has_pending_bundles(self) -> bool:
+    def has_pending_input_bundles(self) -> bool:
         return any(len(q) > 0 for q in self.input_queues)
+
+    def has_pending_output_bundles(self) -> bool:
+        return len(self.output_queue) > 0
 
     def total_enqueued_input_blocks(self) -> int:
         """Total number of blocks currently enqueued among:
@@ -446,8 +540,18 @@ class OpState:
         self.output_queue.append(ref)
         self.num_completed_tasks += 1
 
-        actor_info = self.op.get_actor_info()
+        self.refresh_actor_metrics()
+        # Near zero under the actor-only backend, which moves inputs into the
+        # operator as soon as they arrive.
+        for next_op in self.op.output_dependencies:
+            next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
+            next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
+        self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
+        self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
 
+    def refresh_actor_metrics(self) -> None:
+        """Copy the operator's actor-pool counts into its runtime metrics."""
+        actor_info = self.op.get_actor_info()
         self.op.metrics.num_alive_actors = actor_info.running
         self.op.metrics.num_restarting_actors = actor_info.restarting
         self.op.metrics.num_pending_actors = actor_info.pending
@@ -456,13 +560,8 @@ class OpState:
         self.op.metrics.num_idle_actors = actor_info.idle
         self.op.metrics.pool_utilization = actor_info.pool_utilization
         self.op.metrics.num_tasks_in_flight = actor_info.tasks_in_flight
-        for next_op in self.op.output_dependencies:
-            next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
-            next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
-        self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
-        self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
 
-    def dispatch_next_task(self) -> None:
+    def move_input_into_op(self) -> None:
         """Move a bundle from the operator inqueue to the operator itself."""
         for i, inqueue in enumerate(self.input_queues):
             ref = inqueue.pop()
@@ -479,7 +578,13 @@ class OpState:
 
         assert False, "Nothing to dispatch"
 
-    def get_output_blocking(self, output_split_idx: Optional[int]) -> RefBundle:
+    def dispatch_next_task(self) -> None:
+        """Move a bundle from the operator inqueue to the operator itself."""
+        self.move_input_into_op()
+
+    def get_output_blocking(
+        self, output_split_idx: Optional[int], scheduler_wakeup: threading.Event
+    ) -> RefBundle:
         """Get an item from this node's output queue, blocking as needed.
 
         This method must be thread-safe.
@@ -487,6 +592,9 @@ class OpState:
         Args:
             output_split_idx: Optional output split index for streaming-split
                 consumers; ``None`` reads from the default output queue.
+            scheduler_wakeup: Set when this consumer takes output or starts
+                waiting for it, either of which can free capacity for the
+                scheduling loop.
 
         Returns:
             The RefBundle from the output queue, or an error / end of stream indicator.
@@ -508,21 +616,31 @@ class OpState:
                     raise StopIteration()
                 ref = self.output_queue.pop(output_split_idx)
                 if ref is not None:
-                    # Update outqueue metrics when blocks are removed from
-                    # this operator's outqueue.
+                    # Update outqueue metrics and ResourceBank under the same
+                    # lock: multiple consumer threads call get_output_blocking()
+                    # concurrently so -= and ResourceBank dict mutations are
+                    # not atomic without it.
                     # TODO: Abstract queue-releated metrics to queue.
-                    self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
-                    self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
+                    with self._output_lock:
+                        self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
+                        self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
+                        if self.op._resource_bank is not None:
+                            for br in ref.block_refs:
+                                self.op._resource_bank.on_output_taken_from_sink_operator(
+                                    ref=br
+                                )
+                    scheduler_wakeup.set()
                     return ref
                 if not starving:
                     # Queue is empty — mark this consumer as starving.
-                    with self._waiting_consumers_lock:
+                    with self._output_lock:
                         self._num_waiting_consumers += 1
+                    scheduler_wakeup.set()
                     starving = True
                 time.sleep(0.01)
         finally:
             if starving:
-                with self._waiting_consumers_lock:
+                with self._output_lock:
                     self._num_waiting_consumers -= 1
 
     def input_queue_bytes(self) -> int:
@@ -545,11 +663,16 @@ class OpState:
         else:
             self._exception = exception
 
+    def op_tag(self) -> str:
+        return f"{self.op.name}_{self._index}"
+
 
 def build_streaming_topology(
     dag: PhysicalOperator,
     options: ExecutionOptions,
     block_ref_counter: BlockRefCounter,
+    lineage_tracker: Optional["LineageTracker"] = None,
+    resource_bank: Optional["ResourceBankBase"] = None,
 ) -> Topology:
     """Instantiate the streaming operator state topology for the given DAG.
 
@@ -562,6 +685,11 @@ def build_streaming_topology(
         options: The execution options to use to start operators.
         block_ref_counter: The executor-wide shared counter for tracking
             object-store memory.
+        lineage_tracker: Optional tracker for experimental lineage reconstruction.
+            Attached to every operator so they can record task lineage as they
+            execute. ``None`` disables tracking.
+        resource_bank: Optional per-executor ResourceBankBase for actor-only
+            accounting.
 
     Returns:
         The topology dict holding the streaming execution state.
@@ -581,13 +709,369 @@ def build_streaming_topology(
             inqueues.append(parent_state.output_queue)
 
         # Create state.
-        op_state = OpState(op, inqueues)
+        op_state = OpState(op, inqueues, index=len(topology))
         topology[op] = op_state
-        op.start(options, block_ref_counter)
+        op.start(
+            options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
+        )
         return op_state
 
     setup_state(dag)
     return topology
+
+
+def _clear_downstream_completion_state(
+    topology: Topology, start_op: PhysicalOperator
+) -> None:
+    """Clear the completion state of ``start_op`` and everything downstream so a
+    re-injected seed input can flow through again.
+
+    A finished op clears its external input queue every tick and is filtered out
+    of dispatch (see ``update_operator_states`` / ``get_eligible_operators``), and
+    ``_is_execution_marked_finished`` / ``inputs_done_called`` are one-way latches.
+    Walk the operator subgraph downstream of ``start_op`` and clear them; normal
+    completion re-fires once the reconstructed partition finishes draining.
+    """
+    stack = [start_op]
+    seen = set()
+    while stack:
+        op = stack.pop()
+        if op in seen:
+            continue
+        seen.add(op)
+        op_state = topology[op]
+        # An op downstream that hadn't finished yet just keeps running, so only a
+        # finished op counts as reopened.
+        if op.has_execution_finished():
+            op_state.reopened_for_reconstruction = True
+        op._is_execution_marked_finished = False
+        op._inputs_complete = False
+        op_state.inputs_done_called = False
+        op_state.input_done_called = [False] * len(op.input_dependencies)
+        stack.extend(op.output_dependencies)
+
+    logger.info(
+        "[lineage-reconstruction] Cleared completion state for operators: "
+        + ", ".join(f'"{op.name}"' for op in seen)
+    )
+
+
+def _reconstruct_lost_object(
+    topology: Topology,
+    lineage_tracker: "LineageTracker",
+    lineage_task_id: LineageTaskId,
+    failed_plan_ids: FrozenSet[ReconstructionPlanId],
+    lost_error: Exception,
+    abort_failed_task: Optional[Callable[[], None]] = None,
+) -> None:
+    """Plan and trigger a reconstruction for a task that hit a lost object.
+
+    Walks the failed task's dependencies to its seed tasks, gets their retained seed inputs,
+    and resubmits them to the source operator. Only the branches on the
+    path to the lost object are re-executed -- outputs the plan does not need are
+    dropped as ``OBJECT_PRUNED`` rather than re-emitted.
+
+    Args:
+        topology: The executor's operator topology, searched for the operator
+            that retained each seed task's input.
+        lineage_tracker: The tracker recording the dataset's task lineage.
+        lineage_task_id: The task that hit the lost object.
+        failed_plan_ids: The plans the task served, or empty for a fresh attempt.
+        lost_error: The error raised when reading the lost object.
+        abort_failed_task: Called once reconstruction can start, before any seed
+            input is re-injected. Not called if reconstruction can't start.
+            External consumer tasks run outside the executor and have no task to
+            abort, so they leave it unset.
+
+    Raises:
+        LineageReconstructionError: If reconstruction cannot start. It is the
+            only exception raised for a "cannot reconstruct" path: this runs on the
+            executor thread, so the caller catches it and falls back to the error
+            path rather than tearing down the whole dataset.
+    """
+    # A retry of a failed reconstruction attempt reuses the reconstruction plans it served; a fresh failure
+    # opens a new one. Plans keep separate buckets on shared ancestors, so concurrent
+    # plans do not interfere.
+    # A plan's trace can stop at a task with a queued reconstruction task and return
+    # no seeds, while another plan of the same task reaches a seed. So each seed is
+    # re-executed only for the plans whose trace returned it.
+    seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
+    reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
+    try:
+        if failed_plan_ids:
+            for failed_plan_id in sorted(failed_plan_ids):
+                seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
+                    lineage_task_id, failed_plan_id
+                )
+                for seed_id in seed_ids:
+                    seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
+                reconstruction_plan_ids.add(reconstruction_plan_id)
+        else:
+            seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
+                lineage_task_id
+            )
+            for seed_id in seed_ids:
+                seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
+            reconstruction_plan_ids.add(reconstruction_plan_id)
+    except ValueError as err:
+        raise LineageReconstructionError(
+            lost_error,
+            f"task {lineage_task_id} is not registered with the lineage graph ({err}).",
+        ) from lost_error
+
+    seed_task_ids = sorted(seed_to_plan_ids)
+    plans_str = ", ".join(sorted(reconstruction_plan_ids))
+
+    # Get each seed's retained input from the tracker, and the operator that ran the
+    # seed, which is where the input is re-injected.
+    resubmissions = []
+    for seed_id in seed_task_ids:
+        try:
+            seed_input = lineage_tracker.get_seed_input(seed_id)
+        except ValueError as err:
+            raise LineageReconstructionError(
+                lost_error, f"no retained input for seed task {seed_id} ({err})."
+            ) from lost_error
+        seed_op = next(
+            (
+                op
+                for op in topology
+                if isinstance(op, LineageReconstructionMixin)
+                and op.owns_data_task(seed_id)
+            ),
+            None,
+        )
+        if seed_op is None:
+            raise LineageReconstructionError(
+                lost_error, f"no operator owns seed task {seed_id}."
+            ) from lost_error
+        resubmissions.append((seed_id, seed_op, seed_input))
+
+    if abort_failed_task is not None:
+        abort_failed_task()
+
+    for seed_id, seed_op, seed_input in resubmissions:
+        # Clear the completion state of the seed op and everything downstream so a
+        # re-injected seed input can flow through again.
+        _clear_downstream_completion_state(topology, seed_op)
+        seed_plan_ids = seed_to_plan_ids[seed_id]
+        seed_plans_str = ", ".join(sorted(seed_plan_ids))
+        # If a reconstruction task for this seed is already queued, these plans join it.
+        if seed_op.join_queued_reconstruction_task(seed_id, seed_plan_ids):
+            logger.info(
+                "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction task "
+                "of seed task %s on operator %r.",
+                seed_plans_str,
+                seed_id,
+                seed_op.name,
+            )
+            continue
+        # `OpState.output_queue` of the source is the seed op's `input_queues[0]`
+        # (same object, wired in `build_streaming_topology`).
+        # Backpressure gates the resubmission like any other input.
+        # The seed's identity travels on the bundle as its `reconstruction_stamp`.
+        # Without it the resubmitted bundle is minted a fresh id and the plan never
+        # resolves.
+        seed_input = seed_op.stamp_seed_reconstruction_task(
+            seed_id, seed_plan_ids, seed_input
+        )
+        source_op = seed_op.input_dependencies[0]
+        topology[source_op].add_output(seed_input)
+        logger.info(
+            "[lineage-reconstruction] Re-injected seed task %s on operator %r "
+            "(~%s bytes) for plan(s) %s.",
+            seed_id,
+            seed_op.name,
+            seed_input.size_bytes(),
+            seed_plans_str,
+        )
+
+    if not seed_task_ids:
+        logger.warning(
+            "Reconstructing lost object for task %s via plan(s) %s from pending "
+            "reconstruction tasks. No seed task is resubmitted.",
+            lineage_task_id,
+            plans_str,
+        )
+        return
+    logger.warning(
+        "Reconstructing lost object for task %s via plan(s) %s from seed task(s) %s.",
+        lineage_task_id,
+        plans_str,
+        ", ".join(seed_task_ids),
+    )
+
+
+def _handle_data_op_task_exception(
+    exc: BaseException,
+    operator_name: str,
+    max_errored_blocks: int,
+    num_errored_blocks: int,
+) -> int:
+    """Apply ``max_errored_blocks`` accounting to a block-level error.
+
+    Increments the errored-block count, then either logs+ignores or re-raises
+    once the budget is exhausted. Returns the updated count so callers can
+    keep a running total without relying on ``nonlocal``.
+    """
+    num_errored_blocks += 1
+    should_ignore = max_errored_blocks < 0 or max_errored_blocks >= num_errored_blocks
+    error_message = (
+        f'An exception was raised from a task of operator "{operator_name}".'
+    )
+    if should_ignore:
+        remaining = (
+            max_errored_blocks - num_errored_blocks
+            if max_errored_blocks >= 0
+            else "unlimited"
+        )
+        error_message += (
+            " Ignoring this exception with remaining"
+            f" max_errored_blocks={remaining}."
+        )
+        logger.error(error_message, exc_info=exc)
+    else:
+        error_message += (
+            " Dataset execution will now abort."
+            " To ignore this exception and continue, set"
+            " DataContext.max_errored_blocks."
+        )
+        # For a user-code error the traceback is re-logged (cleaned) when the
+        # exception propagates to the top-level handler, so don't dump it here
+        # too. Genuine internal / system errors keep the full traceback in
+        # place for diagnostics.
+        if isinstance(exc, UserCodeException):
+            logger.error(error_message)
+        else:
+            logger.error(error_message, exc_info=exc)
+        raise exc from None
+    return num_errored_blocks
+
+
+def recover_or_count_lost_output(
+    *,
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    state: "OpState",
+    task: OpTask,
+    error: Exception,
+    max_errored_blocks: int,
+    num_errored_blocks: int,
+) -> Tuple[int, bool]:
+    """Start lineage reconstruction for a task whose output was lost (or whose
+    actor died), else count ``error`` against ``max_errored_blocks``.
+
+    Reconstruction applies only to a still-live, lineage-tracked task and a
+    recoverable error (see ``is_data_lineage_recoverable_error``). Returns the
+    updated errored-block count and whether a reconstruction started.
+    """
+    if (
+        lineage_tracker is None
+        or not isinstance(task, DataOpTask)
+        or not task.is_lineage_tracked
+        or task.has_finished
+        or not is_data_lineage_recoverable_error(error)
+    ):
+        num_errored_blocks = _handle_data_op_task_exception(
+            error, state.op.name, max_errored_blocks, num_errored_blocks
+        )
+        return num_errored_blocks, False
+    logger.info(
+        "[lineage-reconstruction] Detected %s on task %s of operator %r; "
+        "attempting lineage reconstruction.",
+        type(error).__name__,
+        task.task_index(),
+        state.op.name,
+    )
+    lineage_tracker.num_object_reconstruction_attempts += 1
+    try:
+        _reconstruct_lost_object(
+            topology,
+            lineage_tracker,
+            task.lineage_task_id,
+            task.reconstruction_plan_ids,
+            error,
+            # Abort the task so the operator releases every resource it reserved. It's
+            # not counted as failed since its lost output is being reconstructed.
+            abort_failed_task=lambda: task.mark_aborted(
+                error, aborted_for_reconstruction=True
+            ),
+        )
+    except LineageReconstructionError as recon_error:
+        # Reconstruction could not start: abort the task once and count it.
+        task.mark_aborted(recon_error)
+        num_errored_blocks = _handle_data_op_task_exception(
+            recon_error, state.op.name, max_errored_blocks, num_errored_blocks
+        )
+        return num_errored_blocks, False
+    return num_errored_blocks, True
+
+
+def recover_or_count_fetch_failures(
+    *,
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    failures: List[Tuple[DataOpTask, BaseException]],
+    max_errored_blocks: int,
+    num_errored_blocks: int,
+) -> int:
+    """Route deferred metadata-fetch failures like inline ``on_data_ready``
+    errors: a lost block of a tracked task is reconstructed, anything else is
+    counted against ``max_errored_blocks``.
+
+    A task can fail several fetches in one pass. Once one of them starts a
+    reconstruction, the plan re-produces all of that task's outputs, so its
+    remaining failures are dropped rather than counted."""
+    if not failures:
+        return num_errored_blocks
+    state_by_op_id = {op.id: op_state for op, op_state in topology.items()}
+    reconstructed: Set[DataOpTask] = set()
+    for task, error in failures:
+        if task in reconstructed:
+            continue
+        state = state_by_op_id.get(task.producer_id)
+        if state is None or not isinstance(error, Exception):
+            num_errored_blocks = _handle_data_op_task_exception(
+                error, task.operator_name, max_errored_blocks, num_errored_blocks
+            )
+            continue
+        num_errored_blocks, started = recover_or_count_lost_output(
+            topology=topology,
+            lineage_tracker=lineage_tracker,
+            state=state,
+            task=task,
+            error=error,
+            max_errored_blocks=max_errored_blocks,
+            num_errored_blocks=num_errored_blocks,
+        )
+        if started:
+            reconstructed.add(task)
+    return num_errored_blocks
+
+
+def route_metadata_fetch_failures(
+    *,
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    metadata_fetcher: "MetadataFetcher",
+    max_errored_blocks: int,
+    num_errored_blocks: int,
+) -> int:
+    """Emit the fetcher's ready pairs and fire its postponed done-callbacks,
+    routing each step's failures through ``recover_or_count_fetch_failures``.
+
+    Emit failures are routed before done-callbacks fire: a drained task whose
+    last fetch failed is still live then, so it can be reconstructed rather
+    than marked done and its loss counted."""
+    for step in (metadata_fetcher.emit_ready, metadata_fetcher.fire_done_callbacks):
+        num_errored_blocks = recover_or_count_fetch_failures(
+            topology=topology,
+            lineage_tracker=lineage_tracker,
+            failures=step(),
+            max_errored_blocks=max_errored_blocks,
+            num_errored_blocks=num_errored_blocks,
+        )
+    return num_errored_blocks
 
 
 def process_completed_tasks(
@@ -596,7 +1080,8 @@ def process_completed_tasks(
     max_errored_blocks: int,
     output_backpressure_guard: OutputBackpressureGuard,
     metadata_fetcher: "MetadataFetcher",
-) -> int:
+    lineage_tracker: Optional["LineageTracker"] = None,
+) -> CompletedTasks:
     """Process any newly completed tasks. To update operator
     states, call `update_operator_states()` afterwards.
 
@@ -612,8 +1097,12 @@ def process_completed_tasks(
             emitted RefBundles. The threaded fetcher defers metadata fetches to
             a background thread (emitting in per-op order as they become ready);
             the inline fetcher emits synchronously.
+        lineage_tracker: Optional tracker for experimental lineage reconstruction.
+            When set, a lost task output is reconstructed from its lineage instead
+            of counting as an errored block. ``None`` disables reconstruction.
+
     Returns:
-        The number of errored blocks.
+        The number of errored blocks, and whether the call was idle.
     """
     # All active tasks, keyed by their waitables.
     active_tasks: Dict[Waitable, Tuple[OpState, OpTask]] = {}
@@ -622,6 +1111,10 @@ def process_completed_tasks(
             active_tasks[task.get_waitable()] = (state, task)
 
     remaining_output_budget: Dict[OpState, int] = {}
+    # Ops the guard unblocked this iteration. The release only counts against
+    # the guard's interval once output is actually read below, so a release that
+    # finds nothing to read doesn't consume the op's window.
+    guard_released_ops: Set[PhysicalOperator] = set()
     for op, state in topology.items():
         # Check all backpressure policies for max_task_output_bytes_to_read
         # Use the minimum limit from all policies (most restrictive)
@@ -646,6 +1139,8 @@ def process_completed_tasks(
         # fires regardless of which policy drove the limit to 0.
         if max_bytes_to_read == 0 and output_backpressure_guard.should_unblock(op):
             max_bytes_to_read = 1
+            # Confirmed further down, once this op's output is really read.
+            guard_released_ops.add(op)
 
         # When the guard bumped the limit above 0, clear the policy attribution too
         in_backpressure = max_bytes_to_read == 0
@@ -658,58 +1153,41 @@ def process_completed_tasks(
 
     # Process completed Ray tasks and notify operators.
     num_errored_blocks = 0
-
-    def _record_errored_block(e: BaseException, op_name: str) -> None:
-        """Apply ``max_errored_blocks`` accounting to a block-level error from
-        either ``on_data_ready`` or a deferred metadata fetch. Raises to abort
-        once the budget is exhausted."""
-        nonlocal num_errored_blocks
-        num_errored_blocks += 1
-        should_ignore = (
-            max_errored_blocks < 0 or max_errored_blocks >= num_errored_blocks
-        )
-        error_message = f'An exception was raised from a task of operator "{op_name}".'
-        if should_ignore:
-            remaining = (
-                max_errored_blocks - num_errored_blocks
-                if max_errored_blocks >= 0
-                else "unlimited"
-            )
-            error_message += (
-                f" Ignoring this exception with remaining"
-                f" max_errored_blocks={remaining}."
-            )
-            logger.error(error_message, exc_info=e)
-        else:
-            error_message += (
-                " Dataset execution will now abort."
-                " To ignore this exception and continue, set"
-                " DataContext.max_errored_blocks."
-            )
-            # For a user-code error the traceback is re-logged (cleaned) when the
-            # exception propagates to the top-level handler, so don't dump it here
-            # too. Genuine internal / system errors keep the full traceback in
-            # place for diagnostics.
-            if isinstance(e, UserCodeException):
-                logger.error(error_message)
-            else:
-                logger.error(error_message, exc_info=e)
-            raise e from None
+    waitables: List[Waitable] = []
+    num_bytes_read = 0
 
     if active_tasks:
-        ready, _ = ray.wait(
-            list(active_tasks.keys()),
-            num_returns=len(active_tasks),
-            fetch_local=False,
-            timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
-        )
+        # A task whose operator may read 0 bytes this iteration can't make
+        # progress, yet its streaming generator usually has its next output
+        # ready, so waiting on it would return immediately and busy-spin the
+        # scheduling loop. Wait only on the other tasks. If there are none, the
+        # scheduling loop waits at the end of its step instead. Still process
+        # the output-backpressured tasks below so `on_data_ready(0)` keeps
+        # tracking their backpressure time and drained tasks still reach the
+        # fetcher.
+        output_backpressured: List[Waitable] = []
+        for waitable, (state, task) in active_tasks.items():
+            if isinstance(task, DataOpTask) and remaining_output_budget.get(state) == 0:
+                output_backpressured.append(waitable)
+            else:
+                waitables.append(waitable)
+
+        ready = []
+        if waitables:
+            ready, _ = ray.wait(
+                waitables,
+                num_returns=len(waitables),
+                fetch_local=False,
+                timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+            )
+        ready += output_backpressured
 
         # Organize tasks by the operator they belong to, and sort them by task index.
         # So that we'll process them in a deterministic order.
         # This is because backpressure policies may limit the number of blocks to read
         # per operator. In this case, we want to have fewer tasks finish quickly and
         # yield resources, instead of having all tasks output blocks together.
-        ready_tasks_by_op = defaultdict(list)
+        ready_tasks_by_op: DefaultDict[OpState, List[OpTask]] = defaultdict(list)
         for ref in ready:
             state, task = active_tasks[ref]
             ready_tasks_by_op[state].append(task)
@@ -722,7 +1200,7 @@ def process_completed_tasks(
         # - threaded mode: every pulled pair is deferred (budget arithmetic uses
         #   the block's local ``object_size``, no per-ref ``ray.get``) and handed
         #   to the background fetcher by ``submit``; emission and the postponed
-        #   done-callback happen in ``emit_ready_and_fire_done_callbacks``, preserving the per-op,
+        #   done-callback happen in ``route_metadata_fetch_failures``, preserving the per-op,
         #   per-task, per-pair emission order.
         for state, ready_tasks in ready_tasks_by_op.items():
             # TODO elaborate why sorting (helps preserve_order case)
@@ -732,18 +1210,52 @@ def process_completed_tasks(
                 for task in ready_tasks:
                     if isinstance(task, DataOpTask):
                         try:
-                            bytes_read = task.on_data_ready(
-                                remaining_output_budget.get(state, None),
-                                metadata_fetcher,
+                            soft_upper_bound = TaskPullRequest(
+                                bytes_to_read=remaining_output_budget.get(
+                                    state, float("inf")
+                                ),
+                                blocks_to_read=float("inf"),
                             )
-                            op_data_tasks.append(task)
+                            response = task.on_data_ready(
+                                max_to_read=soft_upper_bound,
+                                metadata_fetcher=metadata_fetcher,
+                            )
+                            num_bytes_read += response.bytes_read
+                            if (
+                                response.bytes_read > 0
+                                and state.op in guard_released_ops
+                            ):
+                                # The guard's release produced real output, so
+                                # start this op's interval from here.
+                                guard_released_ops.discard(state.op)
+                                output_backpressure_guard.notify_release_emitted(
+                                    state.op
+                                )
                             if state in remaining_output_budget:
                                 # Clamp remaining output budget at 0
                                 remaining_output_budget[state] = max(
-                                    remaining_output_budget[state] - bytes_read, 0
+                                    remaining_output_budget[state]
+                                    - int(response.bytes_read),
+                                    0,
                                 )
+                            op_data_tasks.append(task)
+                        except (ObjectLostError, RayActorError) as e:
+                            num_errored_blocks, _ = recover_or_count_lost_output(
+                                topology=topology,
+                                lineage_tracker=lineage_tracker,
+                                state=state,
+                                task=task,
+                                error=e,
+                                max_errored_blocks=max_errored_blocks,
+                                num_errored_blocks=num_errored_blocks,
+                            )
                         except Exception as e:
-                            _record_errored_block(e, state.op.name)
+                            num_errored_blocks = _handle_data_op_task_exception(
+                                e,
+                                state.op.name,
+                                max_errored_blocks,
+                                num_errored_blocks,
+                            )
                     else:
                         assert isinstance(task, MetadataOpTask)
                         task.on_task_finished()
@@ -762,17 +1274,85 @@ def process_completed_tasks(
     # would strand them and stall output forever. Deferred metadata-fetch
     # failures go through the same `max_errored_blocks` accounting as inline
     # `on_data_ready` errors. (Inline mode returns nothing here.)
-    for (
-        failed_op_name,
-        fetch_exc,
-    ) in metadata_fetcher.emit_ready_and_fire_done_callbacks():
-        _record_errored_block(fetch_exc, failed_op_name)
+    num_errored_blocks = route_metadata_fetch_failures(
+        topology=topology,
+        lineage_tracker=lineage_tracker,
+        metadata_fetcher=metadata_fetcher,
+        max_errored_blocks=max_errored_blocks,
+        num_errored_blocks=num_errored_blocks,
+    )
 
     # Pull any operator outputs into the streaming op state.
     for op, op_state in topology.items():
         while op.has_next():
             op_state.add_output(op.get_next())
 
+    return CompletedTasks(
+        num_errored_blocks, idle=not waitables and num_bytes_read == 0
+    )
+
+
+def process_external_consumer_tasks(
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    external_consumer_tasks: "ExternalConsumerTasks",
+    output_splitter: Optional["OutputSplitter"],
+    max_errored_blocks: int,
+) -> int:
+    """Process the tasks external consumers reported since the last step. A task
+    whose input was lost is reconstructed like a task inside the executor, or
+    counted as an errored block if it can't be reconstructed.
+
+    Call after ``process_completed_tasks()``, with the errored-block budget it
+    left.
+
+    Args:
+        topology: The executor's operator topology.
+        lineage_tracker: Optional tracker for experimental lineage reconstruction.
+            ``None`` counts every lost input as an errored block.
+        external_consumer_tasks: The tasks outside the executor that consume
+            its outputs.
+        output_splitter: The executor's output operator, if it splits the
+            output. A block reconstructed for an external task goes back to the
+            split that received the original block.
+        max_errored_blocks: Max number of errored blocks to allow, unlimited if
+            negative.
+
+    Returns:
+        The number of errored blocks.
+    """
+    num_errored_blocks = 0
+    for lost_input in external_consumer_tasks.update_lineage(lineage_tracker):
+        if lineage_tracker is None:
+            num_errored_blocks = _handle_data_op_task_exception(
+                lost_input.error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        lineage_tracker.num_object_reconstruction_attempts += 1
+        try:
+            _reconstruct_lost_object(
+                topology,
+                lineage_tracker,
+                lost_input.lineage_task_id,
+                lost_input.reconstruction_plan_ids,
+                lost_input.error,
+            )
+        except LineageReconstructionError as recon_error:
+            num_errored_blocks = _handle_data_op_task_exception(
+                recon_error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        if lost_input.output_split_idx is not None:
+            assert output_splitter is not None, lost_input
+            output_splitter.route_reconstructed_block_to_split(
+                lost_input.lineage_task_id, lost_input.output_split_idx
+            )
     return num_errored_blocks
 
 
@@ -781,7 +1361,6 @@ def update_operator_states(topology: Topology) -> None:
     Should be called after `process_completed_tasks()`."""
 
     for op, op_state in topology.items():
-
         # Call inputs_done() on ops where no more inputs are coming.
         if op_state.inputs_done_called:
             continue
@@ -802,7 +1381,6 @@ def update_operator_states(topology: Topology) -> None:
     # For each op, if all of its downstream operators have completed,
     # call mark_execution_finished() to also complete this op.
     for op, op_state in reversed(list(topology.items())):
-
         dependents_completed = len(op.output_dependencies) > 0 and all(
             dep.has_completed() for dep in op.output_dependencies
         )
@@ -866,7 +1444,7 @@ def get_eligible_operators(
         if (
             not op.has_completed()
             and op.can_add_input()
-            and state.has_pending_bundles()
+            and state.has_pending_input_bundles()
         ):
             if not in_backpressure:
                 op_runnable = True
@@ -934,7 +1512,7 @@ def select_operator_to_run(
 
 
 def _actor_info_summary_str(info: ActorPoolInfo) -> str:
-    total = info.running + info.pending + info.restarting
+    total = info.running + info.pending + info.restarting + info.draining
     base = f"Actors: {total}"
 
     if total == info.running:
@@ -1081,6 +1659,7 @@ def dedupe_schemas_with_validation(
             schema=old_schema,
             owns_blocks=bundle.owns_blocks,
             output_split_idx=bundle.output_split_idx,
+            reconstruction_stamp=bundle.reconstruction_stamp,
             _cached_object_meta=bundle._cached_object_meta,
             _cached_preferred_locations=bundle._cached_preferred_locations,
         ),
@@ -1089,26 +1668,18 @@ def dedupe_schemas_with_validation(
 
 
 def format_op_state_summary(
-    op_state: OpState, resource_manager: ResourceManager, verbose: bool = False
+    op_state: OpState,
+    resource_manager: ResourceManager,
+    verbose: bool = False,
+    extra_summary: str = "",
 ) -> str:
     """Get a formatted summary of the OpState for progress reporting."""
     # Active tasks
     active = op_state.op.num_active_tasks()
     desc = f"Tasks: {active}"
-    if (
-        op_state.op._in_task_submission_backpressure
-        or op_state.op._in_task_output_backpressure
-    ):
-        backpressure_types = []
-        if op_state.op._in_task_submission_backpressure:
-            # The op is backpressured from submitting new tasks.
-            policy = op_state.op._task_submission_backpressure_policy or ""
-            backpressure_types.append(f"tasks({policy})")
-        if op_state.op._in_task_output_backpressure:
-            # The op is backpressured from producing new outputs.
-            policy = op_state.op._task_output_backpressure_policy or ""
-            backpressure_types.append(f"outputs({policy})")
-        desc += f" [backpressured:{','.join(backpressure_types)}]"
+    backpressure = op_state.op.backpressure_progress_str()
+    if backpressure:
+        desc += f" {backpressure}"
 
     # Actors info
     desc += f"; {_actor_info_summary_str(op_state.op.get_actor_info())}"
@@ -1121,5 +1692,12 @@ def format_op_state_summary(
     suffix = op_state.op.progress_str()
     if suffix:
         desc += f"; {suffix}"
+    if extra_summary:
+        desc += f"; Obj store: {extra_summary}"
+
+    # Lineage reconstruction status; empty unless reconstruction is enabled.
+    reconstruction = op_state.op.lineage_reconstruction_progress_str()
+    if reconstruction:
+        desc += f"; {reconstruction}"
 
     return desc

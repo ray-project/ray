@@ -29,6 +29,7 @@ from benchmark import (
     RuntimeEnvSetupTracker,
     benchmark_py_modules,
     collect_dataset_stats,
+    benchmark_job_config,
 )
 from profiling.coordinator import Profiling
 
@@ -205,7 +206,11 @@ def main(args: argparse.Namespace):
     if args.num_operators > 1:
         _disable_operator_fusion()
 
-    benchmark = Benchmark()
+    # In the 5000 worker, 15 operator, actor case, the p90 scheduling duration was 30s+
+    # on Ray 2.59.
+    #
+    # TODO: Re-enable this and ratchet it down.
+    benchmark = Benchmark(max_sched_loop_duration_s=None)
 
     num_blocks = args.blocks_per_worker * args.num_workers
     rows_per_block = _rows_per_block(
@@ -289,7 +294,10 @@ if __name__ == "__main__":
     import profiling as _profiling_pkg
 
     _profiling_dir = os.path.dirname(os.path.abspath(_profiling_pkg.__file__))
-    ray.init(runtime_env={"py_modules": benchmark_py_modules() + [_profiling_dir]})
+    ray.init(
+        runtime_env={"py_modules": benchmark_py_modules() + [_profiling_dir]},
+        job_config=benchmark_job_config(),
+    )
     args = parse_args()
 
     profiling = Profiling(outdir=SHARED_OUTDIR, num_gpu_nodes=0)

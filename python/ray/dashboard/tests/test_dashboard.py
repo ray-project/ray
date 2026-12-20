@@ -2,6 +2,7 @@ import asyncio
 import collections
 import contextlib
 import copy
+import importlib
 import ipaddress
 import json
 import logging
@@ -9,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import warnings
 from types import SimpleNamespace
@@ -46,6 +48,7 @@ from ray._private.test_utils import (
     format_web_url,
     get_error_message,
     init_error_pubsub,
+    request_with_auth_token,
     wait_until_server_available,
     wait_until_succeeded_without_exception,
 )
@@ -378,8 +381,8 @@ def test_http_get(enable_test_module, ray_start_with_dashboard):
     while True:
         time.sleep(3)
         try:
-            response = requests.get(
-                webui_url + "/test/http_get?url=" + quote_plus(target_url)
+            response = request_with_auth_token(
+                "GET", webui_url + "/test/http_get?url=" + quote_plus(target_url)
             )
             response.raise_for_status()
             try:
@@ -398,9 +401,10 @@ def test_http_get(enable_test_module, ray_start_with_dashboard):
             assert agent_addr is not None
             node_ip, http_port, _ = json.loads(agent_addr)
 
-            response = requests.get(
+            response = request_with_auth_token(
+                "GET",
                 f"http://{build_address(node_ip, http_port)}"
-                f"/test/http_get_from_agent?url={quote_plus(target_url)}"
+                f"/test/http_get_from_agent?url={quote_plus(target_url)}",
             )
             response.raise_for_status()
             try:
@@ -656,21 +660,24 @@ def test_browser_safe_methods_only(enable_test_module, ray_start_with_dashboard)
 
     def dashboard_available():
         try:
-            return requests.get(webui_url).status_code == 200
+            return request_with_auth_token("GET", webui_url).status_code == 200
         except Exception:
             return False
 
     wait_for_condition(dashboard_available)
 
     # Starting and getting jobs should be fine from API clients
-    response = requests.post(webui_url + "/api/jobs/", json={"entrypoint": "ls"})
+    response = request_with_auth_token(
+        "POST", webui_url + "/api/jobs/", json={"entrypoint": "ls"}
+    )
     response.raise_for_status()
-    response = requests.get(webui_url + "/api/jobs/")
+    response = request_with_auth_token("GET", webui_url + "/api/jobs/")
     response.raise_for_status()
 
     # Starting job should be blocked for browsers
     for testcase in testcases:
-        response = requests.post(
+        response = request_with_auth_token(
+            "POST",
             webui_url + "/api/jobs/",
             json={"entrypoint": "ls"},
             headers=testcase,
@@ -680,7 +687,8 @@ def test_browser_safe_methods_only(enable_test_module, ray_start_with_dashboard)
 
     # DELETE should be blocked for browsers
     for testcase in testcases:
-        response = requests.delete(
+        response = request_with_auth_token(
+            "DELETE",
             webui_url + "/api/jobs/nonexistent-job-id",
             headers=testcase,
         )
@@ -688,7 +696,8 @@ def test_browser_safe_methods_only(enable_test_module, ray_start_with_dashboard)
 
     # PATCH should also be blocked for browsers
     for testcase in testcases:
-        response = requests.patch(
+        response = request_with_auth_token(
+            "PATCH",
             webui_url + "/api/jobs/nonexistent-job-id",
             headers=testcase,
             json={},
@@ -696,7 +705,7 @@ def test_browser_safe_methods_only(enable_test_module, ray_start_with_dashboard)
         assert response.status_code == 405, "PATCH should be blocked for browsers"
 
     # Getting jobs should be fine for browsers
-    response = requests.get(webui_url + "/api/jobs/")
+    response = request_with_auth_token("GET", webui_url + "/api/jobs/")
     response.raise_for_status()
 
 
@@ -711,20 +720,23 @@ def test_deny_fetch_requests(enable_test_module, ray_start_with_dashboard):
 
     def dashboard_available():
         try:
-            return requests.get(webui_url).status_code == 200
+            return request_with_auth_token("GET", webui_url).status_code == 200
         except Exception:
             return False
 
     wait_for_condition(dashboard_available)
 
     # Starting and getting jobs should be fine from API clients
-    response = requests.post(webui_url + "/api/jobs/", json={"entrypoint": "ls"})
+    response = request_with_auth_token(
+        "POST", webui_url + "/api/jobs/", json={"entrypoint": "ls"}
+    )
     response.raise_for_status()
-    response = requests.get(webui_url + "/api/jobs/")
+    response = request_with_auth_token("GET", webui_url + "/api/jobs/")
     response.raise_for_status()
 
     # Starting job should be blocked for browsers
-    response = requests.post(
+    response = request_with_auth_token(
+        "POST",
         webui_url + "/api/jobs/",
         json={"entrypoint": "ls"},
         headers={
@@ -736,7 +748,7 @@ def test_deny_fetch_requests(enable_test_module, ray_start_with_dashboard):
         response.raise_for_status()
 
     # Getting jobs should be fine for browsers
-    response = requests.get(webui_url + "/api/jobs/")
+    response = request_with_auth_token("GET", webui_url + "/api/jobs/")
     response.raise_for_status()
 
 
@@ -762,7 +774,7 @@ def test_profiling_endpoints_disabled_by_default(
     ]
 
     for endpoint in profiling_endpoints:
-        response = requests.get(webui_url + endpoint)
+        response = request_with_auth_token("GET", webui_url + endpoint)
         assert response.status_code == 403, (
             f"Expected 403 for {endpoint} when profiling is disabled, "
             f"got {response.status_code}"
@@ -770,7 +782,7 @@ def test_profiling_endpoints_disabled_by_default(
         assert "RAY_DASHBOARD_ENABLE_PROFILING" in response.text
 
     # The status endpoint should report profiling as disabled.
-    response = requests.get(webui_url + "/api/profiling_enabled")
+    response = request_with_auth_token("GET", webui_url + "/api/profiling_enabled")
     response.raise_for_status()
     data = response.json()
     assert data["data"]["profilingEnabled"] is False
@@ -951,7 +963,9 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
 
     timestamps = set()
     for _ in range(10):
-        response = requests.get(webui_url + "/test/aiohttp_cache/t1?value=1")
+        response = request_with_auth_token(
+            "GET", webui_url + "/test/aiohttp_cache/t1?value=1"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         timestamps.add(timestamp)
@@ -959,7 +973,9 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
 
     timestamps.clear()
     for x in range(10):
-        response = requests.get(webui_url + "/test/aiohttp_cache/t1?value=1&nocache=1")
+        response = request_with_auth_token(
+            "GET", webui_url + "/test/aiohttp_cache/t1?value=1&nocache=1"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         timestamps.add(timestamp)
@@ -967,7 +983,9 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
 
     timestamps.clear()
     for x in range(10):
-        response = requests.get(webui_url + f"/test/aiohttp_cache/tt{x}?value=1")
+        response = request_with_auth_token(
+            "GET", webui_url + f"/test/aiohttp_cache/tt{x}?value=1"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         timestamps.add(timestamp)
@@ -975,14 +993,18 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
 
     timestamps.clear()
     for x in range(10):
-        response = requests.get(webui_url + f"/test/aiohttp_cache/tt?value={x}")
+        response = request_with_auth_token(
+            "GET", webui_url + f"/test/aiohttp_cache/tt?value={x}"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         timestamps.add(timestamp)
     assert len(timestamps) == 10
 
     timestamps.clear()
-    response = requests.get(webui_url + "/test/aiohttp_cache/raise_exception")
+    response = request_with_auth_token(
+        "GET", webui_url + "/test/aiohttp_cache/raise_exception"
+    )
     with pytest.raises(Exception):
         response.raise_for_status()
     result = response.json()
@@ -991,7 +1013,9 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
 
     timestamps.clear()
     for x in range(10):
-        response = requests.get(webui_url + f"/test/aiohttp_cache_lru/tt{x % 4}")
+        response = request_with_auth_token(
+            "GET", webui_url + f"/test/aiohttp_cache_lru/tt{x % 4}"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         timestamps.add(timestamp)
@@ -1000,7 +1024,9 @@ def test_aiohttp_cache(enable_test_module, ray_start_with_dashboard):
     timestamps.clear()
     data = collections.defaultdict(set)
     for x in [0, 1, 2, 3, 4, 5, 2, 1, 0, 3]:
-        response = requests.get(webui_url + f"/test/aiohttp_cache_lru/t1?value={x}")
+        response = request_with_auth_token(
+            "GET", webui_url + f"/test/aiohttp_cache_lru/t1?value={x}"
+        )
         response.raise_for_status()
         timestamp = response.json()["data"]["timestamp"]
         data[x].add(timestamp)
@@ -1023,7 +1049,7 @@ def test_get_cluster_status(ray_start_with_dashboard):
     # Check that the cluster_status endpoint works without the underlying data
     # from the GCS, but returns nothing.
     def get_cluster_status():
-        response = requests.get(f"{webui_url}/api/cluster_status")
+        response = request_with_auth_token("GET", f"{webui_url}/api/cluster_status")
         response.raise_for_status()
         print(response.json())
         assert response.json()["result"]
@@ -1044,7 +1070,7 @@ def test_get_cluster_status(ray_start_with_dashboard):
     )
     ray.experimental.internal_kv._internal_kv_put(DEBUG_AUTOSCALING_ERROR, "world")
 
-    response = requests.get(f"{webui_url}/api/cluster_status")
+    response = request_with_auth_token("GET", f"{webui_url}/api/cluster_status")
     response.raise_for_status()
     assert response.json()["result"]
     assert "autoscalingStatus" in response.json()["data"]
@@ -1078,7 +1104,7 @@ def test_get_nodes_summary(call_ray_start):
     webui_url = format_web_url(webui_url)
 
     def get_nodes_summary():
-        response = requests.get(f"{webui_url}/nodes?view=summary")
+        response = request_with_auth_token("GET", f"{webui_url}/nodes?view=summary")
         response.raise_for_status()
         response = response.json()
         print(response)
@@ -1186,6 +1212,7 @@ import time
 import requests
 from ray._private.test_utils import (
     format_web_url,
+    request_with_auth_token,
     wait_until_server_available,
 )
 import logging
@@ -1203,7 +1230,7 @@ start_time = time.time()
 while True:
     time.sleep(1)
     try:
-        response = requests.get(
+        response = request_with_auth_token("GET",
             webui_url + "/test/dump", proxies={"http": None, "https": None}
         )
         response.raise_for_status()
@@ -1326,7 +1353,9 @@ def test_dashboard_does_not_depend_on_serve():
     ctx = ray.init()
 
     # Ensure standard dashboard features, like component_activities, still work
-    response = requests.get(f"http://{ctx.dashboard_url}/api/component_activities")
+    response = request_with_auth_token(
+        "GET", f"http://{ctx.dashboard_url}/api/component_activities"
+    )
     assert response.status_code == 200
 
     assert "driver" in response.json()
@@ -1339,7 +1368,9 @@ def test_dashboard_does_not_depend_on_serve():
 
     # Check that Serve-dependent features fail
     try:
-        response = requests.get(f"http://{agent_url}/api/serve/applications/")
+        response = request_with_auth_token(
+            "GET", f"http://{agent_url}/api/serve/applications/"
+        )
         print(f"response status code: {response.status_code}, expected: 501")
         assert response.status_code == 501
     except requests.ConnectionError as e:
@@ -1377,7 +1408,9 @@ def test_agent_does_not_depend_on_serve(shutdown_only):
 
     # Check that Serve-dependent features fail
     try:
-        response = requests.get(f"http://{agent_url}/api/serve/applications/")
+        response = request_with_auth_token(
+            "GET", f"http://{agent_url}/api/serve/applications/"
+        )
         print(f"response status code: {response.status_code}, expected: 501")
         assert response.status_code == 501
     except requests.ConnectionError as e:
@@ -1570,7 +1603,7 @@ def test_middleware_with_httpserver_for_proxy_server(
     webui_url = address_info["webui_url"]
     webui_url = format_web_url(webui_url)
 
-    response = requests.get(f"{webui_url}{target_path}")
+    response = request_with_auth_token("GET", f"{webui_url}{target_path}")
     assert response.json() == mock_response
     assert response.status_code == 200
 
@@ -1593,9 +1626,144 @@ def test_middleware_with_httpserver_for_proxy_server_with_ray_start(
     webui_url = address["webui_url"]
     webui_url = format_web_url(webui_url)
 
-    response = requests.get(f"{webui_url}{target_path}")
+    response = request_with_auth_token("GET", f"{webui_url}{target_path}")
     assert response.json() == mock_response
     assert response.status_code == 200
+
+
+@pytest.mark.skipif(
+    os.environ.get("RAY_MINIMAL") == "1",
+    reason="This test is not supposed to work for minimal installation.",
+)
+@pytest.mark.asyncio
+async def test_proxy_server_timeout_validation(monkeypatch, caplog):
+    """Test env var parsing and invalid-value fallback for proxy server timeout."""
+    import ray.dashboard.http_server_head as http_server_head_mod
+    from ray.dashboard.http_server_head import HttpServerDashboardHead
+
+    monkeypatch.setattr(logging.getLogger("ray"), "propagate", True)
+    # Avoid mutating global DashboardHeadRouteTable across repeated instantiations.
+    monkeypatch.setattr(http_server_head_mod, "setup_static_dir", lambda: "/tmp")
+    monkeypatch.setattr(
+        http_server_head_mod.dashboard_optional_utils.DashboardHeadRouteTable,
+        "bind",
+        lambda _self: None,
+    )
+    try:
+        monkeypatch.delenv("RAY_DASHBOARD_PROXY_SERVER_TIMEOUT", raising=False)
+        importlib.reload(dashboard_consts)
+        assert (
+            dashboard_consts.PROXY_SERVER_TIMEOUT
+            == dashboard_consts.DEFAULT_PROXY_SERVER_TIMEOUT
+        )
+
+        for raw_valid, expected in [("0.25", 0.25), ("120", 120.0)]:
+            monkeypatch.setenv("RAY_DASHBOARD_PROXY_SERVER_TIMEOUT", raw_valid)
+            importlib.reload(dashboard_consts)
+            assert dashboard_consts.PROXY_SERVER_TIMEOUT == expected
+
+            head = HttpServerDashboardHead(
+                ip="127.0.0.1",
+                http_host="127.0.0.1",
+                http_port=8265,
+                http_port_retries=0,
+                gcs_address="127.0.0.1:6379",
+                session_name="test_session",
+                metrics=MagicMock(),
+                proxy_server_url="http://127.0.0.1:8080",
+            )
+            try:
+                assert head.proxy_server_timeout == expected
+            finally:
+                if not head.http_session.closed:
+                    await head.http_session.close()
+
+        for raw_invalid in ["0", "-5", "inf", "-inf", "nan", "abc"]:
+            caplog.clear()
+            monkeypatch.setenv("RAY_DASHBOARD_PROXY_SERVER_TIMEOUT", raw_invalid)
+            with caplog.at_level(logging.WARNING):
+                importlib.reload(dashboard_consts)
+                head = HttpServerDashboardHead(
+                    ip="127.0.0.1",
+                    http_host="127.0.0.1",
+                    http_port=8265,
+                    http_port_retries=0,
+                    gcs_address="127.0.0.1:6379",
+                    session_name="test_session",
+                    metrics=MagicMock(),
+                    proxy_server_url="http://127.0.0.1:8080",
+                )
+            try:
+                assert (
+                    head.proxy_server_timeout
+                    == dashboard_consts.DEFAULT_PROXY_SERVER_TIMEOUT
+                )
+                assert "RAY_DASHBOARD_PROXY_SERVER_TIMEOUT" in caplog.text
+            finally:
+                if not head.http_session.closed:
+                    await head.http_session.close()
+    finally:
+        monkeypatch.undo()
+        importlib.reload(dashboard_consts)
+
+
+@pytest.mark.skipif(
+    os.environ.get("RAY_MINIMAL") == "1",
+    reason="This test is not supposed to work for minimal installation.",
+)
+def test_middleware_with_httpserver_for_proxy_server_timeout(
+    monkeypatch, shutdown_only, httpserver
+):
+    """Test that proxy middleware respects RAY_DASHBOARD_PROXY_SERVER_TIMEOUT."""
+    from werkzeug.wrappers import Response
+
+    monkeypatch.setenv("RAY_DASHBOARD_PROXY_SERVER_TIMEOUT", "1.0")
+
+    mock_fast_response = {"status": "success", "source": "proxy"}
+    mock_slow_response = {"offset": "proxy", "value": "proxy"}
+    entered_slow = threading.Event()
+    release_slow = threading.Event()
+    done_slow = threading.Event()
+
+    def slow_handler(_request):
+        entered_slow.set()
+        try:
+            release_slow.wait(timeout=10.0)
+            return Response(
+                json.dumps(mock_slow_response), content_type="application/json"
+            )
+        finally:
+            done_slow.set()
+
+    httpserver.expect_request("/api/fast").respond_with_json(mock_fast_response)
+    httpserver.expect_request("/timezone").respond_with_handler(slow_handler)
+
+    address_info = ray.init(
+        num_cpus=1,
+        include_dashboard=True,
+        proxy_server_url=httpserver.url_for("/"),
+    )
+    assert wait_until_server_available(address_info["webui_url"]) is True
+    webui_url = format_web_url(address_info["webui_url"])
+
+    fast_resp = request_with_auth_token("GET", f"{webui_url}/api/fast")
+    assert fast_resp.status_code == 200
+    assert fast_resp.json() == mock_fast_response
+
+    start = time.monotonic()
+    try:
+        slow_resp = request_with_auth_token("GET", f"{webui_url}/timezone")
+        elapsed = time.monotonic() - start
+    finally:
+        release_slow.set()
+        if entered_slow.is_set():
+            assert done_slow.wait(timeout=5.0)
+
+    assert entered_slow.is_set()
+    assert slow_resp.status_code == 200
+    assert slow_resp.json() != mock_slow_response
+    assert "offset" in slow_resp.json()
+    assert elapsed < 5.0
 
 
 def test_dashboard_not_included_ray_init(shutdown_only, capsys):
@@ -1614,7 +1782,7 @@ def test_dashboard_not_included_ray_init(shutdown_only, capsys):
     with pytest.raises(ConnectionError):
         # Since the dashboard doesn't start, it should raise ConnectionError
         # becasue we cannot estabilish a connection.
-        requests.get("http://localhost:8265")
+        request_with_auth_token("GET", "http://localhost:8265")
 
 
 def test_dashboard_not_included_ray_start(shutdown_only, capsys):
@@ -1640,7 +1808,7 @@ def test_dashboard_not_included_ray_start(shutdown_only, capsys):
         with pytest.raises(ConnectionError):
             # Since the dashboard doesn't start, it should raise ConnectionError
             # becasue we cannot estabilish a connection.
-            requests.get("http://localhost:8265")
+            request_with_auth_token("GET", "http://localhost:8265")
     finally:
         runner.invoke(scripts.stop, ["--force"])
 
@@ -1665,7 +1833,7 @@ def test_dashboard_not_included_ray_minimal(shutdown_only, capsys):
     with pytest.raises(ConnectionError):
         # Since the dashboard doesn't start, it should raise ConnectionError
         # becasue we cannot estabilish a connection.
-        requests.get("http://localhost:8265")
+        request_with_auth_token("GET", "http://localhost:8265")
 
 
 @pytest.mark.skipif(
@@ -1687,14 +1855,17 @@ async def test_dashboard_exports_metric_on_event_loop_lag(
     import aiohttp
     from prometheus_client.samples import Sample
 
+    from ray._private.test_utils import _auth_token_header
+
     ray_context = ray_start_with_dashboard
     assert wait_until_server_available(ray_context["webui_url"]) is True
     webui_url = format_web_url(ray_context["webui_url"])
     blocking_url = webui_url + "/test/block_event_loop?seconds=1"
+    auth_headers = _auth_token_header()
 
     async def make_blocking_call():
         async with aiohttp.ClientSession() as session:
-            async with session.get(blocking_url) as resp:
+            async with session.get(blocking_url, headers=auth_headers) as resp:
                 resp.raise_for_status()
                 return await resp.text()
 

@@ -17,7 +17,7 @@ from opentelemetry.proto.collector.metrics.v1 import (
     metrics_service_pb2,
     metrics_service_pb2_grpc,
 )
-from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
+from opentelemetry.proto.metrics.v1.metrics_pb2 import AggregationTemporality, Metric
 from prometheus_client.core import REGISTRY
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -31,13 +31,18 @@ from ray._common.utils import (
     get_or_create_event_loop,
 )
 from ray._private import utils
-from ray._private.metrics_agent import Gauge, MetricsAgent, Record
+from ray._private.gcs_passive_utils import (
+    PassiveLatch,
+    is_refused_by_passive_gcs,
+)
+from ray._private.metrics_agent import Counter, Gauge, MetricsAgent, Record
 from ray._private.ray_constants import (
     DEBUG_AUTOSCALING_STATUS,
     RAY_ENABLE_OPEN_TELEMETRY,
     env_bool,
     env_integer,
 )
+from ray._private.runtime_env.redaction import redact_serialized_runtime_env
 from ray._private.telemetry.open_telemetry_metric_recorder import (
     OpenTelemetryMetricRecorder,
 )
@@ -60,6 +65,7 @@ from ray.dashboard.consts import (
     GCS_RPC_TIMEOUT_SECONDS,
     GPU_TAG_KEYS,
     NODE_TAG_KEYS,
+    NPU_TAG_KEYS,
     TPU_TAG_KEYS,
 )
 from ray.dashboard.modules.reporter.gpu_profile_manager import GpuProfilingManager
@@ -69,6 +75,11 @@ from ray.dashboard.modules.reporter.gpu_providers import (
     TpuUtilizationInfo,
 )
 from ray.dashboard.modules.reporter.jax_profile_manager import JaxProfilingManager
+from ray.dashboard.modules.reporter.npu_providers import (
+    MB as NPU_MEMORY_BYTES_PER_MIB,
+    NpuMetricProvider,
+    NpuUtilizationInfo,
+)
 from ray.dashboard.modules.reporter.profile_manager import (
     CpuProfilingManager,
     MemoryProfilingManager,
@@ -130,8 +141,16 @@ def jsonify_asdict(o) -> str:
     return json.dumps(dashboard_utils.to_google_style(recursive_asdict(o)))
 
 
-# A list of gauges to record and export metrics.
-METRICS_GAUGES = {
+# Metrics the reporter records, keyed by name.
+METRICS = {
+    # GPU collection health
+    "node_gpu_collection_errors_total": Counter(
+        "node_gpu_collection_errors_total",
+        "Number of failed reads of a GPU metric source on a ray node, by the "
+        "source (Api) and the error class (Reason)",
+        "",
+        NODE_TAG_KEYS + ["Api", "Reason"],
+    ),
     # CPU metrics
     "node_cpu_utilization": Gauge(
         "node_cpu_utilization",
@@ -248,6 +267,49 @@ METRICS_GAUGES = {
         "Current GPU temperature in Celsius",
         "celsius",
         GPU_TAG_KEYS,
+    ),
+    # Ascend NPU metrics
+    "node_npus_available": Gauge(
+        "node_npus_available",
+        "Ascend NPUs available on a Ray node",
+        "count",
+        NPU_TAG_KEYS,
+    ),
+    "node_npus_utilization": Gauge(
+        "node_npus_utilization",
+        "Ascend NPU AI Core utilization on a Ray node",
+        "percentage",
+        NPU_TAG_KEYS,
+    ),
+    "node_npu_hbm_used": Gauge(
+        "node_npu_hbm_used",
+        "Ascend NPU HBM usage on a Ray node",
+        "bytes",
+        NPU_TAG_KEYS,
+    ),
+    "node_npu_hbm_available": Gauge(
+        "node_npu_hbm_available",
+        "Ascend NPU HBM available on a Ray node",
+        "bytes",
+        NPU_TAG_KEYS,
+    ),
+    "node_npu_power_milliwatts": Gauge(
+        "node_npu_power_milliwatts",
+        "Current Ascend NPU power draw in milliwatts",
+        "milliwatts",
+        NPU_TAG_KEYS,
+    ),
+    "node_npu_temperature_celsius": Gauge(
+        "node_npu_temperature_celsius",
+        "Current Ascend NPU temperature in Celsius",
+        "celsius",
+        NPU_TAG_KEYS,
+    ),
+    "node_npu_health": Gauge(
+        "node_npu_health",
+        "Ascend NPU health: 0 OK, 1 minor, 2 major, 3 critical, 4 missing",
+        "state",
+        NPU_TAG_KEYS,
     ),
     # TPU metrics
     "tpu_tensorcore_utilization": Gauge(
@@ -455,6 +517,12 @@ METRICS_GAUGES = {
         "MB",
         COMPONENT_GPU_TAG_KEYS,
     ),
+    "component_npu_memory_mb": Gauge(
+        "component_npu_memory_mb",
+        "Ascend NPU memory usage of all components on the node.",
+        "MB",
+        COMPONENT_METRICS_TAG_KEYS,
+    ),
 }
 
 PSUTIL_PROCESS_ATTRS = (
@@ -470,6 +538,31 @@ PSUTIL_PROCESS_ATTRS = (
     # Only collect memory_full_info in Mac OS X
     + (["memory_full_info"] if sys.platform == "darwin" else [])
 )
+
+
+# `setup_worker.py` receives the runtime env context, including `env_vars`, on its
+# command line.
+_RUNTIME_ENV_CONTEXT_ARG = "--serialized-runtime-env-context="
+
+
+def _redact_cmdline(cmdline: Optional[List[str]]) -> Optional[List[str]]:
+    """Mask `env_vars` values in a process command line."""
+    if not cmdline:
+        return cmdline
+    return [
+        _RUNTIME_ENV_CONTEXT_ARG
+        + redact_serialized_runtime_env(arg[len(_RUNTIME_ENV_CONTEXT_ARG) :])
+        if arg.startswith(_RUNTIME_ENV_CONTEXT_ARG)
+        else arg
+        for arg in cmdline
+    ]
+
+
+def _process_as_dict(proc: psutil.Process) -> dict:
+    """`proc.as_dict(PSUTIL_PROCESS_ATTRS)` with secrets masked in the cmdline."""
+    info = proc.as_dict(attrs=PSUTIL_PROCESS_ATTRS)
+    info["cmdline"] = _redact_cmdline(info.get("cmdline"))
+    return info
 
 
 class ReporterAgent(
@@ -517,6 +610,7 @@ class ReporterAgent(
         # The last reported worker proc names (e.g., ray::*).
         self._latest_worker_proc_names = set()
         self._latest_gpu_worker_proc_names = set()
+        self._latest_npu_worker_proc_names = set()
         self._network_stats_hist = [(0, (0.0, 0.0))]  # time, (sent, recv)
         self._disk_io_stats_hist = [
             (0, (0.0, 0.0, 0, 0))
@@ -524,7 +618,17 @@ class ReporterAgent(
         self._metrics_collection_disabled = dashboard_agent.metrics_collection_disabled
         self._metrics_agent = None
         self._open_telemetry_metric_recorder = None
+        self._export_failure_warned = set()
+        self._cumulative_histogram_warned = set()
         self._session_name = dashboard_agent.session_name
+        self._physical_stats_passive_latch = PassiveLatch(
+            "node physical stats",
+            logger,
+            action_desc_passive=(
+                "GCS is in passive mode. Skipping publishing node physical stats until promoted."
+            ),
+            action_desc_promoted="GCS was promoted to leader. Resumed publishing node physical stats.",
+        )
         if not self._metrics_collection_disabled:
             stats_exporter = prometheus_exporter.new_stats_exporter(
                 prometheus_exporter.Options(
@@ -541,6 +645,8 @@ class ReporterAgent(
                 stats_exporter,
             )
             self._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
+            # This recorder ingests the histograms that emitters export over OTLP.
+            self._open_telemetry_metric_recorder.serve_aggregated_histograms()
             if self._metrics_agent.proxy_exporter_collector:
                 # proxy_exporter_collector is None
                 # if Prometheus server is not started.
@@ -565,6 +671,11 @@ class ReporterAgent(
             max_workers=RAY_DASHBOARD_REPORTER_AGENT_TPE_MAX_WORKERS,
             thread_name_prefix="reporter_agent_executor",
         )
+        # One worker preserves OTLP report order without blocking the event loop.
+        self._otlp_ingest_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="reporter_agent_otlp_ingest",
+        )
         self._gcs_pid = None
         self._gcs_proc = None
 
@@ -578,7 +689,10 @@ class ReporterAgent(
         )
 
         # Create GPU metric provider instance
-        self._gpu_metric_provider = GpuMetricProvider()
+        self._gpu_metric_provider = GpuMetricProvider(
+            enable_metric_report=dashboard_agent.enable_gpu_metrics
+        )
+        self._npu_metric_provider = NpuMetricProvider()
 
         if raylet_client:
             self._raylet_client = raylet_client
@@ -688,55 +802,44 @@ class ReporterAgent(
         metric: Metric,
     ) -> None:
         """
-        TODO(can-anyscale): once we launch the new open-telemetry stack, we need to
-        document and communicate that the histogram metric is an approximation to users.
-        The approximation is good enough for the dashboard to display the histogram
-        distribution. Only the sum of all data points will be the approximation. See
-        https://github.com/ray-project/ray/issues/54538 for the complete backlog of Ray
-        metric infra improvements.
+        Export histogram data points to the OpenTelemetry Metric Recorder. Emitters
+        aggregate each histogram into per-bucket counts and a sum, and export the
+        delta since their previous export. The recorder adds them exactly to the
+        node's cumulative series.
 
-        Export histogram data points to OpenTelemetry Metric Recorder. A histogram
-        metric is aggregated into several internal representations in C++ side:
-        - sum of all buckets
-        - count of all buckets
-        - count per bucket
-
-        We reconstruct the histogram data points from these internal representations
-        and export them to OpenTelemetry Metric Recorder. The reconstruction is an
-        approximation, but it is good enough for the dashboard to display the histogram
-        data points.
+        Histograms with cumulative temporality are skipped with a warning: adding
+        a running total on every export would inflate the series. Supporting them
+        needs a cumulative-to-delta conversion per source stream.
         """
-        data_points = metric.histogram.data_points
-        if not data_points:
+        if (
+            metric.histogram.aggregation_temporality
+            == AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE
+        ):
+            if metric.name not in self._cumulative_histogram_warned:
+                self._cumulative_histogram_warned.add(metric.name)
+                logger.warning(
+                    "Histogram %s was exported with cumulative temporality, which "
+                    "is not supported; only delta histograms are ingested. "
+                    "Skipping it.",
+                    metric.name,
+                )
             return
-        self._open_telemetry_metric_recorder.register_histogram_metric(
-            metric.name,
-            metric.description,
-            data_points[0].explicit_bounds,
-        )
-        # Collect all data points and record using a single call
-        batch_data_points = []
-        for data_point in data_points:
-            if data_point.count == 0:
-                continue
-
-            tags = {tag.key: tag.value.string_value for tag in data_point.attributes}
-            batch_data_points.append(
-                {
-                    "tags": tags,
-                    "bucket_counts": list(data_point.bucket_counts),
-                }
-            )
-
+        batch_data_points = [
+            {
+                "tags": {
+                    tag.key: tag.value.string_value for tag in data_point.attributes
+                },
+                "explicit_bounds": list(data_point.explicit_bounds),
+                "bucket_counts": list(data_point.bucket_counts),
+                "sum": data_point.sum,
+            }
+            for data_point in metric.histogram.data_points
+            if data_point.count > 0
+        ]
         if batch_data_points:
-            # Keep a single label schema for each histogram batch before
-            # recording the reconstructed data points.
-            all_keys = sorted({k for dp in batch_data_points for k in dp["tags"]})
-            for dp in batch_data_points:
-                tags = dp["tags"]
-                dp["tags"] = {k: tags.get(k, "") for k in all_keys}
             self._open_telemetry_metric_recorder.record_histogram_aggregated_batch(
                 metric.name,
+                metric.description,
                 batch_data_points,
             )
 
@@ -774,24 +877,46 @@ class ReporterAgent(
                 data_point.as_double,
             )
 
+    def _ingest_exported_metrics(
+        self,
+        request: metrics_service_pb2.ExportMetricsServiceRequest,
+    ) -> None:
+        for resource_metrics in request.resource_metrics:
+            for scope_metrics in resource_metrics.scope_metrics:
+                for metric in scope_metrics.metrics:
+                    # Isolate failures per metric: one bad metric must not discard
+                    # the reporting component's remaining metrics.
+                    try:
+                        if metric.WhichOneof("data") == "histogram":
+                            self._export_histogram_data(metric)
+                        else:
+                            self._export_number_data(metric)
+                    except Exception as e:
+                        # A failing metric usually keeps failing every interval, so
+                        # warn once per name rather than on every export.
+                        if metric.name not in self._export_failure_warned:
+                            self._export_failure_warned.add(metric.name)
+                            logger.warning(
+                                "Failed to export metric %s, skipping it: %r",
+                                metric.name,
+                                e,
+                            )
+
     async def Export(
         self,
         request: metrics_service_pb2.ExportMetricsServiceRequest,
         context: ServicerContext,
     ) -> metrics_service_pb2.ExportMetricsServiceResponse:
-        """
-        GRPC method that receives the open telemetry metrics exported from other Ray
+        """GRPC method that receives the open telemetry metrics exported from other Ray
         components running in the same node (e.g., raylet, worker, etc.). This method
         implements an interface of `metrics_service_pb2_grpc.MetricsServiceServicer` (https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/collector/metrics/v1/metrics_service.proto#L30),
         which is the default open-telemetry metrics service interface.
         """
-        for resource_metrics in request.resource_metrics:
-            for scope_metrics in resource_metrics.scope_metrics:
-                for metric in scope_metrics.metrics:
-                    if metric.WhichOneof("data") == "histogram":
-                        self._export_histogram_data(metric)
-                    else:
-                        self._export_number_data(metric)
+        await get_or_create_event_loop().run_in_executor(
+            self._otlp_ingest_executor,
+            self._ingest_exported_metrics,
+            request,
+        )
 
         return metrics_service_pb2.ExportMetricsServiceResponse()
 
@@ -805,6 +930,10 @@ class ReporterAgent(
     def _get_gpu_usage(self):
         """Get GPU usage information using the GPU metric provider."""
         return self._gpu_metric_provider.get_gpu_usage()
+
+    def _get_npu_usage(self) -> List[NpuUtilizationInfo]:
+        """Get Ascend NPU usage information using DCMI."""
+        return self._npu_metric_provider.get_npu_usage()
 
     @staticmethod
     def _get_tpu_usage() -> List[TpuUtilizationInfo]:
@@ -1100,7 +1229,9 @@ class ReporterAgent(
         return agents
 
     async def _async_get_workers_and_agents(
-        self, gpus: Optional[List[GpuUtilizationInfo]] = None
+        self,
+        gpus: Optional[List[GpuUtilizationInfo]] = None,
+        npus: Optional[List[NpuUtilizationInfo]] = None,
     ):
         workers, agents = await asyncio.gather(
             self._async_get_worker_processes(), self._async_get_agent_processes()
@@ -1134,6 +1265,16 @@ class ReporterAgent(
                         for proc in processes.values():
                             gpu_pid_mapping[proc["pid"]].append(proc)
 
+            # A process may use more than one NPU, so retain all matching
+            # entries and aggregate their memory usage below.
+            npu_pid_mapping = defaultdict(list)
+            if npus is not None:
+                for npu in npus:
+                    processes = npu.get("processes_pids")
+                    if processes:
+                        for proc in processes.values():
+                            npu_pid_mapping[proc["pid"]].append(proc)
+
             result = []
             for w in self._workers.values():
                 try:
@@ -1141,12 +1282,13 @@ class ReporterAgent(
                         continue
 
                     # Get basic process info
-                    worker_info = w.as_dict(attrs=PSUTIL_PROCESS_ATTRS)
+                    worker_info = _process_as_dict(w)
 
-                    # Add GPU information if available
+                    # Add accelerator information if available.
                     worker_pid = worker_info["pid"]
                     gpu_memory_usage = 0
                     gpu_utilization = 0
+                    npu_memory_usage = 0
 
                     if worker_pid in gpu_pid_mapping:
                         # Aggregate GPU memory and utilization across all GPUs for this process
@@ -1155,9 +1297,14 @@ class ReporterAgent(
                             utilization = gpu_proc["gpu_utilization"] or 0
                             gpu_utilization += utilization
 
-                    # Add GPU information to worker info
+                    if worker_pid in npu_pid_mapping:
+                        for npu_proc in npu_pid_mapping[worker_pid]:
+                            npu_memory_usage += npu_proc["npu_memory_usage"]
+
+                    # Add accelerator information to worker info.
                     worker_info["gpu_memory_usage"] = gpu_memory_usage  # in MB
                     worker_info["gpu_utilization"] = gpu_utilization  # percentage
+                    worker_info["npu_memory_usage"] = npu_memory_usage  # in bytes
 
                     result.append(worker_info)
                 except psutil.NoSuchProcess:
@@ -1196,7 +1343,7 @@ class ReporterAgent(
             if not self._gcs_proc or self._gcs_pid != self._gcs_proc.pid:
                 self._gcs_proc = psutil.Process(self._gcs_pid)
             if self._gcs_proc:
-                dictionary = self._gcs_proc.as_dict(attrs=PSUTIL_PROCESS_ATTRS)
+                dictionary = _process_as_dict(self._gcs_proc)
                 return dictionary
         return {}
 
@@ -1205,13 +1352,13 @@ class ReporterAgent(
         if raylet_proc is None:
             return None
         else:
-            return raylet_proc.as_dict(attrs=PSUTIL_PROCESS_ATTRS)
+            return _process_as_dict(raylet_proc)
 
     def _get_agent(self):
         # Current proc == agent proc
         if not self._agent_proc:
             self._agent_proc = psutil.Process()
-        return self._agent_proc.as_dict(attrs=PSUTIL_PROCESS_ATTRS)
+        return _process_as_dict(self._agent_proc)
 
     def _get_load_avg(self):
         if sys.platform == "win32":
@@ -1255,6 +1402,7 @@ class ReporterAgent(
         disk_speed_stats = self._compute_speed_from_hist(self._disk_io_stats_hist)
 
         gpus = self._get_gpu_usage()
+        npus = self._get_npu_usage()
         raylet = self._get_raylet()
         stats = {
             "now": now,
@@ -1268,7 +1416,7 @@ class ReporterAgent(
             "shm": self._get_shm_usage(),
             "host_mem": self._get_host_mem_usage(),
             "cgroup_mem": utils.get_cgroup_mem_stats(),
-            "workers": await self._async_get_workers_and_agents(gpus),
+            "workers": await self._async_get_workers_and_agents(gpus, npus),
             "raylet": raylet,
             "agent": self._get_agent(),
             "bootTime": self._get_boot_time(),
@@ -1277,6 +1425,7 @@ class ReporterAgent(
             "disk_io": disk_stats,
             "disk_io_speed": disk_speed_stats,
             "gpus": gpus,
+            "npus": npus,
             "tpus": self._get_tpu_usage(),
             "network": network_stats,
             "network_speed": network_speed_stats,
@@ -1302,49 +1451,49 @@ class ReporterAgent(
         records = []
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_cpu_percentage"],
+                gauge=METRICS["component_cpu_percentage"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_shared_bytes"],
+                gauge=METRICS["component_shared_bytes"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_rss_mb"],
+                gauge=METRICS["component_rss_mb"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_rss_bytes"],
+                gauge=METRICS["component_rss_bytes"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_uss_mb"],
+                gauge=METRICS["component_uss_mb"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_uss_bytes"],
+                gauge=METRICS["component_uss_bytes"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_num_fds"],
+                gauge=METRICS["component_num_fds"],
                 value=0,
                 tags=tags,
             )
@@ -1370,6 +1519,7 @@ class ReporterAgent(
         total_cpu_percentage = 0.0
         total_gpu_percentage = 0.0
         total_gpu_memory = 0.0
+        total_npu_memory = 0.0
         total_rss_bytes = 0.0
         total_uss_bytes = 0.0
         total_shm_bytes = 0.0
@@ -1380,6 +1530,7 @@ class ReporterAgent(
             # Aggregate GPU stats if available
             total_gpu_percentage += float(stat.get("gpu_utilization", 0.0))
             total_gpu_memory += float(stat.get("gpu_memory_usage", 0.0))
+            total_npu_memory += float(stat.get("npu_memory_usage", 0.0))
 
             memory_info = stat.get("memory_info")
             if memory_info:
@@ -1407,28 +1558,28 @@ class ReporterAgent(
         records = []
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_cpu_percentage"],
+                gauge=METRICS["component_cpu_percentage"],
                 value=total_cpu_percentage,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_shared_bytes"],
+                gauge=METRICS["component_shared_bytes"],
                 value=total_shm_bytes,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_rss_mb"],
+                gauge=METRICS["component_rss_mb"],
                 value=total_rss_bytes / 1.0e6,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_rss_bytes"],
+                gauge=METRICS["component_rss_bytes"],
                 value=total_rss_bytes,
                 tags=tags,
             )
@@ -1436,21 +1587,21 @@ class ReporterAgent(
         if total_uss_bytes > 0.0:
             records.append(
                 Record(
-                    gauge=METRICS_GAUGES["component_uss_mb"],
+                    gauge=METRICS["component_uss_mb"],
                     value=total_uss_bytes / 1.0e6,
                     tags=tags,
                 )
             )
             records.append(
                 Record(
-                    gauge=METRICS_GAUGES["component_uss_bytes"],
+                    gauge=METRICS["component_uss_bytes"],
                     value=total_uss_bytes,
                     tags=tags,
                 )
             )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_num_fds"],
+                gauge=METRICS["component_num_fds"],
                 value=total_num_fds,
                 tags=tags,
             )
@@ -1460,7 +1611,7 @@ class ReporterAgent(
         if total_gpu_memory > 0.0:
             records.append(
                 Record(
-                    gauge=METRICS_GAUGES["component_gpu_memory_mb"],
+                    gauge=METRICS["component_gpu_memory_mb"],
                     value=total_gpu_memory,
                     tags=tags,
                 )
@@ -1469,8 +1620,17 @@ class ReporterAgent(
         if total_gpu_percentage > 0.0:
             records.append(
                 Record(
-                    gauge=METRICS_GAUGES["component_gpu_percentage"],
+                    gauge=METRICS["component_gpu_percentage"],
                     value=total_gpu_percentage,
+                    tags=tags,
+                )
+            )
+
+        if total_npu_memory > 0.0:
+            records.append(
+                Record(
+                    gauge=METRICS["component_npu_memory_mb"],
+                    value=total_npu_memory / NPU_MEMORY_BYTES_PER_MIB,
                     tags=tags,
                 )
             )
@@ -1492,20 +1652,30 @@ class ReporterAgent(
         records = []
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_gpu_memory_mb"],
+                gauge=METRICS["component_gpu_memory_mb"],
                 value=0.0,
                 tags=tags,
             )
         )
         records.append(
             Record(
-                gauge=METRICS_GAUGES["component_gpu_percentage"],
+                gauge=METRICS["component_gpu_percentage"],
                 value=0.0,
                 tags=tags,
             )
         )
 
         return records
+
+    def _generate_reseted_npu_stats_record(self, component_name: str) -> List[Record]:
+        """Return a zero record for a component that stopped using an NPU."""
+        return [
+            Record(
+                gauge=METRICS["component_npu_memory_mb"],
+                value=0.0,
+                tags={"ip": self._ip, "Component": component_name},
+            )
+        ]
 
     def generate_worker_stats_record(self, worker_stats: List[dict]) -> List[Record]:
         """Generate a list of Record class for worker processes.
@@ -1516,16 +1686,17 @@ class ReporterAgent(
 
         Args:
             worker_stats: a list of stats dict generated by `psutil.as_dict`
-                for worker processes. Now with gpu usage information.
+                for worker processes. Now with GPU and NPU usage information.
 
         Returns:
-            A list of Record entries with per-process system and GPU stats,
+            A list of Record entries with per-process system and accelerator stats,
             including reset records for processes that no longer exist or no
-            longer report GPU usage.
+            longer report accelerator usage.
         """
         # worker cmd name (ray::*) -> stats dict.
         proc_name_to_stats = defaultdict(list)
         gpu_worker_proc_names = set()  # Track processes with GPU usage
+        npu_worker_proc_names = set()  # Track processes with NPU usage
 
         for stat in worker_stats:
             cmdline = stat.get("cmdline")
@@ -1540,6 +1711,8 @@ class ReporterAgent(
                     or stat.get("gpu_utilization", 0) > 0
                 ):
                     gpu_worker_proc_names.add(proc_name)
+                if stat.get("npu_memory_usage", 0) > 0:
+                    npu_worker_proc_names.add(proc_name)
 
         records = []
 
@@ -1564,6 +1737,15 @@ class ReporterAgent(
         for stale_gpu_proc in stale_gpu_worker_proc_names:
             records.extend(self._generate_reseted_gpu_stats_record(stale_gpu_proc))
 
+        # Reset NPU metrics for processes that no longer use an NPU.
+        stale_npu_worker_proc_names = (
+            self._latest_npu_worker_proc_names - npu_worker_proc_names
+        )
+        self._latest_npu_worker_proc_names = npu_worker_proc_names
+
+        for stale_npu_proc in stale_npu_worker_proc_names:
+            records.extend(self._generate_reseted_npu_stats_record(stale_npu_proc))
+
         return records
 
     def _to_records(self, stats, cluster_stats) -> List[Record]:
@@ -1583,7 +1765,7 @@ class ReporterAgent(
             for node_type, active_node_count in active_nodes.items():
                 records_reported.append(
                     Record(
-                        gauge=METRICS_GAUGES["cluster_active_nodes"],
+                        gauge=METRICS["cluster_active_nodes"],
                         value=active_node_count,
                         tags={"node_type": node_type},
                     )
@@ -1595,7 +1777,7 @@ class ReporterAgent(
                 for node_type, idle_node_count in idle_nodes.items():
                     records_reported.append(
                         Record(
-                            gauge=METRICS_GAUGES["cluster_idle_nodes"],
+                            gauge=METRICS["cluster_idle_nodes"],
                             value=idle_node_count,
                             tags={"node_type": node_type},
                         )
@@ -1612,7 +1794,7 @@ class ReporterAgent(
             for node_type, failed_node_count in failed_nodes_dict.items():
                 records_reported.append(
                     Record(
-                        gauge=METRICS_GAUGES["cluster_failed_nodes"],
+                        gauge=METRICS["cluster_failed_nodes"],
                         value=failed_node_count,
                         tags={"node_type": node_type},
                     )
@@ -1629,7 +1811,7 @@ class ReporterAgent(
             for node_type, pending_node_count in pending_nodes_dict.items():
                 records_reported.append(
                     Record(
-                        gauge=METRICS_GAUGES["cluster_pending_nodes"],
+                        gauge=METRICS["cluster_pending_nodes"],
                         value=pending_node_count,
                         tags={"node_type": node_type},
                     )
@@ -1638,34 +1820,34 @@ class ReporterAgent(
         # -- CPU per node --
         cpu_usage = float(stats["cpu"])
         cpu_record = Record(
-            gauge=METRICS_GAUGES["node_cpu_utilization"],
+            gauge=METRICS["node_cpu_utilization"],
             value=cpu_usage,
             tags=node_tags,
         )
 
         cpu_count, _ = stats["cpus"]
         cpu_count_record = Record(
-            gauge=METRICS_GAUGES["node_cpu_count"], value=cpu_count, tags=node_tags
+            gauge=METRICS["node_cpu_count"], value=cpu_count, tags=node_tags
         )
 
         # -- Mem per node --
         mem_total, mem_available, _, mem_used = stats["mem"]
         mem_used_record = Record(
-            gauge=METRICS_GAUGES["node_mem_used"], value=mem_used, tags=node_tags
+            gauge=METRICS["node_mem_used"], value=mem_used, tags=node_tags
         )
         mem_available_record = Record(
-            gauge=METRICS_GAUGES["node_mem_available"],
+            gauge=METRICS["node_mem_available"],
             value=mem_available,
             tags=node_tags,
         )
         mem_total_record = Record(
-            gauge=METRICS_GAUGES["node_mem_total"], value=mem_total, tags=node_tags
+            gauge=METRICS["node_mem_total"], value=mem_total, tags=node_tags
         )
 
         shm_used = stats["shm"]
         if shm_used:
             node_mem_shared = Record(
-                gauge=METRICS_GAUGES["node_mem_shared_bytes"],
+                gauge=METRICS["node_mem_shared_bytes"],
                 value=shm_used,
                 tags=node_tags,
             )
@@ -1675,12 +1857,12 @@ class ReporterAgent(
         records_reported.extend(
             [
                 Record(
-                    gauge=METRICS_GAUGES["node_mem_used_host"],
+                    gauge=METRICS["node_mem_used_host"],
                     value=host_mem_used,
                     tags=node_tags,
                 ),
                 Record(
-                    gauge=METRICS_GAUGES["node_mem_total_host"],
+                    gauge=METRICS["node_mem_total_host"],
                     value=host_mem_total,
                     tags=node_tags,
                 ),
@@ -1696,17 +1878,17 @@ class ReporterAgent(
             records_reported.extend(
                 [
                     Record(
-                        gauge=METRICS_GAUGES["node_swap_used"],
+                        gauge=METRICS["node_swap_used"],
                         value=swap_used,
                         tags=node_tags,
                     ),
                     Record(
-                        gauge=METRICS_GAUGES["node_swap_total"],
+                        gauge=METRICS["node_swap_total"],
                         value=swap_total,
                         tags=node_tags,
                     ),
                     Record(
-                        gauge=METRICS_GAUGES["node_swap_utilization"],
+                        gauge=METRICS["node_swap_utilization"],
                         value=swap_percent,
                         tags=node_tags,
                     ),
@@ -1719,12 +1901,12 @@ class ReporterAgent(
             records_reported.extend(
                 [
                     Record(
-                        gauge=METRICS_GAUGES["node_cgroup_mem_used"],
+                        gauge=METRICS["node_cgroup_mem_used"],
                         value=cgroup_used,
                         tags=node_tags,
                     ),
                     Record(
-                        gauge=METRICS_GAUGES["node_cgroup_mem_total"],
+                        gauge=METRICS["node_cgroup_mem_total"],
                         value=cgroup_total,
                         tags=node_tags,
                     ),
@@ -1746,12 +1928,10 @@ class ReporterAgent(
 
         if gpus_available:
             for gpu in gpus:
-                gpus_utilization, gram_used, gram_total = 0, 0, 0
-                # Consume GPU may not report its utilization.
-                if gpu["utilization_gpu"] is not None:
-                    gpus_utilization += gpu["utilization_gpu"]
-                gram_used += gpu["memory_used"]
-                gram_total += gpu["memory_total"]
+                # No utilization record if the device doesn't report it.
+                gpus_utilization = gpu["utilization_gpu"]
+                gram_used = gpu["memory_used"]
+                gram_total = gpu["memory_total"]
                 gpu_index = gpu.get("index")
                 gpu_name = gpu.get("name")
                 gpu_uuid = gpu.get("uuid")
@@ -1769,36 +1949,38 @@ class ReporterAgent(
 
                     # There's only 1 GPU per each index, so we record 1 here.
                     gpus_available_record = Record(
-                        gauge=METRICS_GAUGES["node_gpus_available"],
+                        gauge=METRICS["node_gpus_available"],
                         value=1,
                         tags=gpu_tags,
                     )
-                    gpus_utilization_record = Record(
-                        gauge=METRICS_GAUGES["node_gpus_utilization"],
-                        value=gpus_utilization,
-                        tags=gpu_tags,
-                    )
                     gram_used_record = Record(
-                        gauge=METRICS_GAUGES["node_gram_used"],
+                        gauge=METRICS["node_gram_used"],
                         value=gram_used,
                         tags=gpu_tags,
                     )
                     gram_available_record = Record(
-                        gauge=METRICS_GAUGES["node_gram_available"],
+                        gauge=METRICS["node_gram_available"],
                         value=gram_available,
                         tags=gpu_tags,
                     )
                     gpu_records_to_add = [
                         gpus_available_record,
-                        gpus_utilization_record,
                         gram_used_record,
                         gram_available_record,
                     ]
+                    if gpus_utilization is not None:
+                        gpu_records_to_add.append(
+                            Record(
+                                gauge=METRICS["node_gpus_utilization"],
+                                value=gpus_utilization,
+                                tags=gpu_tags,
+                            )
+                        )
                     # Optional GPU power and temperature (e.g. NVIDIA, AMD)
                     if gpu_power_mw is not None:
                         gpu_records_to_add.append(
                             Record(
-                                gauge=METRICS_GAUGES["node_gpu_power_milliwatts"],
+                                gauge=METRICS["node_gpu_power_milliwatts"],
                                 value=gpu_power_mw,
                                 tags=gpu_tags,
                             )
@@ -1806,12 +1988,107 @@ class ReporterAgent(
                     if gpu_temperature_c is not None:
                         gpu_records_to_add.append(
                             Record(
-                                gauge=METRICS_GAUGES["node_gpu_temperature_celsius"],
+                                gauge=METRICS["node_gpu_temperature_celsius"],
                                 value=gpu_temperature_c,
                                 tags=gpu_tags,
                             )
                         )
                     records_reported.extend(gpu_records_to_add)
+
+        # -- GPU collection health --
+        for (
+            api,
+            reason,
+        ), count in self._gpu_metric_provider.drain_collection_errors().items():
+            records_reported.append(
+                Record(
+                    gauge=METRICS["node_gpu_collection_errors_total"],
+                    value=count,
+                    tags={**node_tags, "Api": api, "Reason": reason},
+                )
+            )
+
+        # -- Ascend NPU per node --
+        for npu in stats.get("npus", []):
+            npu_tags = {
+                **node_tags,
+                "NpuIndex": str(npu["index"]),
+                "NpuCardId": str(npu["card_id"]),
+                "NpuDeviceId": str(npu["device_id"]),
+            }
+            if npu.get("name"):
+                npu_tags["NpuDeviceName"] = npu["name"]
+            if npu.get("physical_id") is not None:
+                npu_tags["NpuPhysicalId"] = str(npu["physical_id"])
+
+            npu_records_to_add = [
+                Record(
+                    gauge=METRICS["node_npus_available"],
+                    value=1,
+                    tags=npu_tags,
+                )
+            ]
+
+            utilization = npu.get("utilization_aicore")
+            if utilization is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npus_utilization"],
+                        value=utilization,
+                        tags=npu_tags,
+                    )
+                )
+
+            memory_used = npu.get("memory_used")
+            memory_total = npu.get("memory_total")
+            if memory_used is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npu_hbm_used"],
+                        value=memory_used,
+                        tags=npu_tags,
+                    )
+                )
+            if memory_used is not None and memory_total is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npu_hbm_available"],
+                        value=max(memory_total - memory_used, 0),
+                        tags=npu_tags,
+                    )
+                )
+
+            power_mw = npu.get("power_mw")
+            if power_mw is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npu_power_milliwatts"],
+                        value=power_mw,
+                        tags=npu_tags,
+                    )
+                )
+
+            temperature_c = npu.get("temperature_c")
+            if temperature_c is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npu_temperature_celsius"],
+                        value=temperature_c,
+                        tags=npu_tags,
+                    )
+                )
+
+            health_status = npu.get("health_status")
+            if health_status is not None:
+                npu_records_to_add.append(
+                    Record(
+                        gauge=METRICS["node_npu_health"],
+                        value=health_status,
+                        tags=npu_tags,
+                    )
+                )
+
+            records_reported.extend(npu_records_to_add)
 
         # -- TPU per node --
         tpus = stats["tpus"]
@@ -1835,27 +2112,27 @@ class ReporterAgent(
                 "TpuTopology": tpu_topology,
             }
             tensorcore_utilization_record = Record(
-                gauge=METRICS_GAUGES["tpu_tensorcore_utilization"],
+                gauge=METRICS["tpu_tensorcore_utilization"],
                 value=tensorcore_utilization,
                 tags=tpu_tags,
             )
             hbm_utilization_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_bandwidth_utilization"],
+                gauge=METRICS["tpu_memory_bandwidth_utilization"],
                 value=hbm_utilization,
                 tags=tpu_tags,
             )
             duty_cycle_record = Record(
-                gauge=METRICS_GAUGES["tpu_duty_cycle"],
+                gauge=METRICS["tpu_duty_cycle"],
                 value=duty_cycle,
                 tags=tpu_tags,
             )
             memory_used_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_used"],
+                gauge=METRICS["tpu_memory_used"],
                 value=memory_used,
                 tags=tpu_tags,
             )
             memory_total_record = Record(
-                gauge=METRICS_GAUGES["tpu_memory_total"],
+                gauge=METRICS["tpu_memory_total"],
                 value=memory_total,
                 tags=tpu_tags,
             )
@@ -1872,43 +2149,43 @@ class ReporterAgent(
         # -- Disk per node --
         disk_io_stats = stats["disk_io"]
         disk_read_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_read"],
+            gauge=METRICS["node_disk_io_read"],
             value=disk_io_stats[0],
             tags=node_tags,
         )
         disk_write_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_write"],
+            gauge=METRICS["node_disk_io_write"],
             value=disk_io_stats[1],
             tags=node_tags,
         )
         disk_read_count_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_read_count"],
+            gauge=METRICS["node_disk_io_read_count"],
             value=disk_io_stats[2],
             tags=node_tags,
         )
         disk_write_count_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_write_count"],
+            gauge=METRICS["node_disk_io_write_count"],
             value=disk_io_stats[3],
             tags=node_tags,
         )
         disk_io_speed_stats = stats["disk_io_speed"]
         disk_read_speed_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_read_speed"],
+            gauge=METRICS["node_disk_io_read_speed"],
             value=disk_io_speed_stats[0],
             tags=node_tags,
         )
         disk_write_speed_record = Record(
-            gauge=METRICS_GAUGES["node_disk_io_write_speed"],
+            gauge=METRICS["node_disk_io_write_speed"],
             value=disk_io_speed_stats[1],
             tags=node_tags,
         )
         disk_read_iops_record = Record(
-            gauge=METRICS_GAUGES["node_disk_read_iops"],
+            gauge=METRICS["node_disk_read_iops"],
             value=disk_io_speed_stats[2],
             tags=node_tags,
         )
         disk_write_iops_record = Record(
-            gauge=METRICS_GAUGES["node_disk_write_iops"],
+            gauge=METRICS["node_disk_write_iops"],
             value=disk_io_speed_stats[3],
             tags=node_tags,
         )
@@ -1916,13 +2193,13 @@ class ReporterAgent(
         free = stats["disk"]["/"].free
         disk_utilization = float(used / (used + free)) * 100
         disk_usage_record = Record(
-            gauge=METRICS_GAUGES["node_disk_usage"], value=used, tags=node_tags
+            gauge=METRICS["node_disk_usage"], value=used, tags=node_tags
         )
         disk_free_record = Record(
-            gauge=METRICS_GAUGES["node_disk_free"], value=free, tags=node_tags
+            gauge=METRICS["node_disk_free"], value=free, tags=node_tags
         )
         disk_utilization_percentage_record = Record(
-            gauge=METRICS_GAUGES["node_disk_utilization_percentage"],
+            gauge=METRICS["node_disk_utilization_percentage"],
             value=disk_utilization,
             tags=node_tags,
         )
@@ -1930,12 +2207,12 @@ class ReporterAgent(
         # -- Network speed (send/receive) stats per node --
         network_stats = stats["network"]
         network_sent_record = Record(
-            gauge=METRICS_GAUGES["node_network_sent"],
+            gauge=METRICS["node_network_sent"],
             value=network_stats[0],
             tags=node_tags,
         )
         network_received_record = Record(
-            gauge=METRICS_GAUGES["node_network_received"],
+            gauge=METRICS["node_network_received"],
             value=network_stats[1],
             tags=node_tags,
         )
@@ -1943,12 +2220,12 @@ class ReporterAgent(
         # -- Network speed (send/receive) per node --
         network_speed_stats = stats["network_speed"]
         network_send_speed_record = Record(
-            gauge=METRICS_GAUGES["node_network_send_speed"],
+            gauge=METRICS["node_network_send_speed"],
             value=network_speed_stats[0],
             tags=node_tags,
         )
         network_receive_speed_record = Record(
-            gauge=METRICS_GAUGES["node_network_receive_speed"],
+            gauge=METRICS["node_network_receive_speed"],
             value=network_speed_stats[1],
             tags=node_tags,
         )
@@ -2063,9 +2340,13 @@ class ReporterAgent(
                 await self._gcs_client.async_publish_node_resource_usage(
                     self._key, json_payload
                 )
+                self._physical_stats_passive_latch.promoted()
 
-            except Exception:
-                logger.exception("Error publishing node physical stats.")
+            except Exception as e:
+                if not is_refused_by_passive_gcs(
+                    e, latch=self._physical_stats_passive_latch
+                ):
+                    logger.exception("Error publishing node physical stats.")
 
             await asyncio.sleep(reporter_consts.REPORTER_UPDATE_INTERVAL_MS / 1000)
 
@@ -2154,6 +2435,9 @@ class ReporterAgent(
         for gpu in stats["gpus"]:
             if isinstance(gpu.get("processes_pids"), dict):
                 gpu["processes_pids"] = list(gpu["processes_pids"].values())
+        for npu in stats["npus"]:
+            if isinstance(npu.get("processes_pids"), dict):
+                npu["processes_pids"] = list(npu["processes_pids"].values())
 
         if StatsPayload is not None:
             stats_dict = dashboard_utils.to_google_style(recursive_asdict(stats))
@@ -2175,6 +2459,7 @@ class ReporterAgent(
 
         # Initialize GPU metric provider when the agent starts
         self._gpu_metric_provider.initialize()
+        self._npu_metric_provider.initialize()
 
         await self._run_loop()
 

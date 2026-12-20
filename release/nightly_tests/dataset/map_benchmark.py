@@ -7,7 +7,7 @@ import pyarrow.compute as pc
 import pandas as pd
 import ray
 
-from benchmark import Benchmark
+from benchmark import Benchmark, benchmark_job_config
 
 
 def parse_args() -> argparse.Namespace:
@@ -111,9 +111,10 @@ def main(args: argparse.Namespace) -> None:
             )
 
     def benchmark_fn():
-        ctx = ray.data.DataContext.get_current()
-        ctx.use_datasource_v2 = False
-        # Use V1 for this benchmark, since V2 is currently spilling
+        # Leave ``num_cpus`` unset: the fusion rule canonicalizes an unspecified
+        # ``num_cpus`` to 1, so any other value here (0.99 included) makes the
+        # read incompatible with the downstream ``map_batches`` ops and they stop
+        # fusing. Unfused, every read output crosses the object store.
         ds = ray.data.read_parquet(path)
 
         # Apply the map transformation.
@@ -179,5 +180,7 @@ class IncrementBatch:
 
 
 if __name__ == "__main__":
+    # Start Ray explicitly so the job config applies (see benchmark_job_config).
+    ray.init(job_config=benchmark_job_config())
     args = parse_args()
     main(args)

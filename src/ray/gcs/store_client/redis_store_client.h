@@ -16,7 +16,10 @@
 
 #include <gtest/gtest_prod.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <utility>
@@ -36,6 +39,8 @@ namespace gcs {
 // Typed key to avoid forgetting to prepend external_storage_namespace.
 struct RedisKey {
   const std::string external_storage_namespace;
+  // This becomes a TableName metric label. Keep it in the fixed GCS table-name
+  // domain and never put user-controlled data here.
   const std::string table_name;
   std::string ToString() const;
 };
@@ -130,9 +135,15 @@ class RedisStoreClient : public StoreClient {
   ///
   /// \param io_service The event loop for this client. Must be single threaded.
   /// \param options The options for connecting to Redis.
+  /// \param metrics Payload byte metrics for the commands this client issues,
+  /// or nullopt to record none. Ignored (treated as nullopt) when
+  /// RAY_gcs_redis_payload_metrics_enabled is false, so the config is read once
+  /// here rather than at every recording site. Ownership moves to the
+  /// RedisContext, which can outlive this client.
   explicit RedisStoreClient(instrumented_io_context &io_service,
                             const RedisClientOptions &options,
-                            ClockInterface &clock);
+                            ClockInterface &clock,
+                            std::optional<RedisMetrics> metrics = std::nullopt);
 
   void AsyncPut(const std::string &table_name,
                 const std::string &key,
@@ -173,8 +184,49 @@ class RedisStoreClient : public StoreClient {
 
   // Check if Redis is available.
   //
+  // Checks issued while one is still outstanding do not send another PING:
+  // they wait for the outstanding one and receive its result. The GCS health
+  // check fires on a fixed period whether or not the previous PING came back,
+  // so without this an outage would stockpile one pending PING per period for
+  // as long as the reconnect grace period keeps them alive.
+  //
   // \param callback The callback that will be called with a Status. OK means healthy.
   void AsyncCheckHealth(Postable<void(Status)> callback);
+
+  /// Check after every reconnect that Redis kept the writes it acknowledged
+  /// to this client, and exit if not; see RedisContext::EnableWriteWatermark.
+  /// Thread-safe.
+  ///
+  /// \param name This client's field in the watermark hash. Each client of a
+  /// gcs_server needs its own.
+  void EnableWriteWatermark(const std::string &name);
+
+  /// From now on, have Redis run a write of this client only if no other GCS
+  /// with the same or a higher leader epoch has written to this storage
+  /// namespace; see RedisAsyncContext::EnableFencing. The leader that last wrote
+  /// is recorded at the key "RAY<namespace>@GCS_LEADER_EPOCH", shared by every
+  /// client of the namespace. A rejected write is not retried and its callback
+  /// is not called. Thread-safe.
+  ///
+  /// \param epoch The leader epoch this GCS writes with.
+  /// \param owner Who holds that epoch: the same for every client of this GCS,
+  /// and for no other GCS.
+  /// \param on_fenced Called once, with the error, when Redis rejects a write.
+  /// It runs on this client's io_service and must not use the client. If null,
+  /// the process exits.
+  void EnableFencing(int64_t epoch,
+                     const std::string &owner,
+                     std::function<void(const std::string &)> on_fenced = nullptr);
+
+  /// Record the epoch and owner given to EnableFencing() in Redis, without
+  /// writing anything else. From the reply on, Redis rejects the writes of every
+  /// other GCS with the same or a lower epoch, so what this GCS reads afterwards
+  /// cannot change under it. If a higher epoch is recorded already, or the same
+  /// one for another owner, this GCS is the one fenced: `on_fenced` is called
+  /// and `on_claimed` is not.
+  ///
+  /// \param on_claimed Called once Redis has recorded the epoch.
+  void AsyncClaimFencingEpoch(Postable<void()> on_claimed);
 
  private:
   /// \class RedisScanner
@@ -297,6 +349,16 @@ class RedisStoreClient : public StoreClient {
   // The following context writes everything to the primary shard.
   std::shared_ptr<RedisContext> primary_context_;
 
+  /// Callers of AsyncCheckHealth waiting on the outstanding PING. Shared with
+  /// the PING's reply callback, which may run after this client is gone.
+  struct HealthCheckWaiters {
+    absl::Mutex mu;
+    bool in_flight ABSL_GUARDED_BY(mu) = false;
+    std::vector<Postable<void(Status)>> callbacks ABSL_GUARDED_BY(mu);
+  };
+  std::shared_ptr<HealthCheckWaiters> health_check_waiters_ =
+      std::make_shared<HealthCheckWaiters>();
+
   absl::Mutex mu_;
 
   // The pending redis requests queue for each key.
@@ -306,7 +368,22 @@ class RedisStoreClient : public StoreClient {
   FRIEND_TEST(RedisStoreClientTest, Random);
 };
 
-// Helper function used by Python to delete all redis HASHes with a given prefix.
+/**
+ * @brief Delete all Redis hashes in an external storage namespace.
+ *
+ * Uses DEL by default. When `redis_namespace_cleanup_use_unlink` is enabled, the Redis
+ * server must support UNLINK and the configured user must have permission to run it.
+ * Ray does not probe for support or fall back to DEL. Keys that are already absent count
+ * as success, so cleanup is idempotent.
+ *
+ * @param host Redis server host.
+ * @param port Redis server port.
+ * @param username Redis username.
+ * @param password Redis password.
+ * @param use_ssl Whether to use TLS for the Redis connection.
+ * @param external_storage_namespace Namespace whose hashes should be deleted.
+ * @return true after all discovered keys have been removed or were already absent.
+ */
 bool RedisDelKeyPrefixSync(const std::string &host,
                            int32_t port,
                            const std::string &username,

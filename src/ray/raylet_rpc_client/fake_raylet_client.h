@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <limits>
 #include <list>
 #include <memory>
@@ -37,7 +38,12 @@ class FakeRayletClient : public RayletClientInterface {
   void PinObjectIDs(const Address &caller_address,
                     const std::vector<ObjectID> &object_ids,
                     const ObjectID &generator_id,
-                    const ClientCallback<PinObjectIDsReply> &callback) override {}
+                    const WorkerID &producer_worker_id,
+                    const ClientCallback<PinObjectIDsReply> &callback) override {
+    for (const ObjectID &object_id : object_ids) {
+      pinned_producer_worker_ids[object_id] = producer_worker_id;
+    }
+  }
 
   void RequestWorkerLease(
       rpc::RequestWorkerLeaseRequest &&request,
@@ -292,7 +298,12 @@ class FakeRayletClient : public RayletClientInterface {
 
   void IsLocalWorkerDead(
       const WorkerID &worker_id,
-      const ClientCallback<IsLocalWorkerDeadReply> &callback) override {}
+      const ClientCallback<IsLocalWorkerDeadReply> &callback) override {
+    num_is_local_worker_dead_requests += 1;
+    if (is_local_worker_dead_hook) {
+      is_local_worker_dead_hook(worker_id, callback);
+    }
+  }
 
   std::shared_ptr<grpc::Channel> GetChannel() const override { return nullptr; }
 
@@ -302,6 +313,7 @@ class FakeRayletClient : public RayletClientInterface {
   void KillLocalActor(const KillLocalActorRequest &request,
                       const ClientCallback<KillLocalActorReply> &callback) override {
     killed_actors.push_back(ActorID::FromBinary(request.intended_actor_id()));
+    killed_workers.push_back(WorkerID::FromBinary(request.worker_id()));
   }
 
   void GlobalGC(const ClientCallback<GlobalGCReply> &callback) override {}
@@ -345,12 +357,19 @@ class FakeRayletClient : public RayletClientInterface {
   int num_commit_requested = 0;
   int num_cancel_local_task_requested = 0;
   int num_free_local_objects_requested = 0;
+  // The producer worker each PinObjectIDs request carried, by object.
+  absl::flat_hash_map<ObjectID, WorkerID> pinned_producer_worker_ids;
   // Object count of each FreeLocalObjects RPC, and the still-pending replies.
   std::vector<int> free_local_objects_batches;
   std::list<ClientCallback<FreeLocalObjectsReply>> free_local_objects_callbacks = {};
   int num_release_unused_bundles_requested = 0;
+  int num_is_local_worker_dead_requests = 0;
+  // Optional hook to drive IsLocalWorkerDead callbacks; no-op by default.
+  std::function<void(const WorkerID &, const ClientCallback<IsLocalWorkerDeadReply> &)>
+      is_local_worker_dead_hook;
   NodeID node_id_ = NodeID::FromRandom();
   std::vector<ActorID> killed_actors;
+  std::vector<WorkerID> killed_workers;
   absl::flat_hash_map<std::string, double> last_resize_local_resource_instances_request;
   std::list<ClientCallback<DrainRayletReply>> drain_raylet_callbacks = {};
   std::list<ClientCallback<ResizeLocalResourceInstancesReply>>

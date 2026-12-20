@@ -21,10 +21,10 @@ same dispatch shape V1 uses for ``plan_read_op_with_checkpoint_filter``.
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Iterable, List
 
-from ray.data._internal.datasource_v2.listing.file_manifest import FileManifest
-from ray.data._internal.datasource_v2.scanners.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -34,6 +34,10 @@ from ray.data._internal.execution.operators.map_transformer import (
 )
 from ray.data._internal.logical.operators import ReadFiles
 from ray.data._internal.output_buffer import OutputBlockSizeOption
+from ray.data._internal.untrusted_unpickling import (
+    forbid_untrusted_unpickling,
+    guard_iterator,
+)
 from ray.data.block import Block
 from ray.data.context import DataContext
 
@@ -58,19 +62,19 @@ def plan_read_files_op(
     block_udf = op.block_udf
 
     def do_read(blocks: Iterable[Block], _: TaskContext) -> Iterable[Block]:
-        reader = scanner.create_reader()
-        # File-level predicate pruning (partition predicates pushed down
-        # onto the scanner) runs per incoming manifest block. Only
-        # ``FileScanner`` subclasses expose ``prune_manifest``; the base
-        # implementation is an identity no-op, and ``ArrowFileScanner``
-        # overrides it to evaluate ``partition_predicate``.
+        # Scanner code runs with the forbid flag set, like ``reader.read``.
+        with forbid_untrusted_unpickling():
+            reader = scanner.create_reader()
+        # ``prune_input_split`` is an identity by default; ``FileScanner``
+        # overrides it to drop files failing a pushed-down partition predicate.
         for block in blocks:
-            manifest = FileManifest(block)
-            if isinstance(scanner, FileScanner):
-                manifest = scanner.prune_manifest(manifest)
+            with forbid_untrusted_unpickling():
+                manifest = scanner.prune_input_split(FileManifest(block))
             if len(manifest) == 0:
                 continue
-            for table in reader.read(manifest):
+            # Forbid unpickling flag set around the reader only; ``block_udf`` and fused
+            # downstream transforms run between yields, unguarded.
+            for table in guard_iterator(partial(reader.read, manifest)):
                 if block_udf is not None:
                     table = block_udf(table)
                 yield table
@@ -80,7 +84,6 @@ def plan_read_files_op(
             [
                 BlockMapTransformFn(
                     do_read,
-                    is_udf=False,
                     output_block_size_option=OutputBlockSizeOption.of(
                         target_max_block_size=data_context.target_max_block_size,
                     ),
@@ -93,4 +96,6 @@ def plan_read_files_op(
         compute_strategy=op.compute,
         ray_remote_args=op.ray_remote_args,
         isolate_workers=data_context.isolate_read_workers,
+        memory_from_input_estimate=data_context.read_task_memory_estimate_enabled,
+        is_read_op=True,
     )

@@ -82,7 +82,8 @@ class BigQueryDatasource(Datasource):
         def _read_single_partition(stream) -> Block:
             client = _create_read_client()
             reader = client.read_rows(stream.name)
-            return reader.to_arrow()
+            table = reader.to_arrow()
+            return table
 
         if self._query:
             query_client = _create_client(project_id=self._project_id)

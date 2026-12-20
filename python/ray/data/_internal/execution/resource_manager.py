@@ -3,11 +3,19 @@ import math
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+)
 
 from ray._common.utils import env_bool, env_float
 from ray.data._internal.execution import create_resource_allocator
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.execution.interfaces.execution_options import (
     ExecutionOptions,
     ExecutionResources,
@@ -16,17 +24,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     PhysicalOperator,
     ReportsExtraResourceUsage,
 )
-from ray.data._internal.execution.operators.base_physical_operator import (
-    AllToAllOperator,
-)
-from ray.data._internal.execution.operators.hash_shuffle import (
-    HashShufflingOperatorBase,
-)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
-    ShuffleMapOp,
-)
-from ray.data._internal.execution.operators.zip_operator import ZipOperator
 from ray.data._internal.execution.util import memory_string
 from ray.data.context import DataContext
 from ray.util.debug import log_once
@@ -48,18 +46,6 @@ LOG_DEBUG_TELEMETRY_FOR_RESOURCE_MANAGER_OVERRIDE: Optional[bool] = env_bool(
 #
 # I arbitrarily chose the default delay.
 STARVATION_WARNING_DELAY_S = env_float("RAY_DATA_STARVATION_WARNING_DELAY_S", 60)
-
-
-# Following list is a list of *blocking* materializing operators, that prevent
-# operators downstream from them from starting execution until these operators
-# finish executing.
-_BLOCKING_MATERIALIZING_OPERATORS = (
-    HashShufflingOperatorBase,
-    AllToAllOperator,
-    ShuffleMapOp,
-    # TODO remove after zip made fully streaming
-    ZipOperator,
-)
 
 
 def terminal_operator_from_topology(topology: "Topology") -> PhysicalOperator:
@@ -110,6 +96,7 @@ class ResourceManager:
         get_total_resources: Callable[[], ExecutionResources],
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
+        has_external_consumer: bool = True,
     ):
         self._topology = topology
         self._options = options
@@ -135,7 +122,13 @@ class ResourceManager:
         # - ds.iter_batches -> one iterator
         # - streaming_split -> multiple iterators
         self._external_consumer_bytes: int = 0
-        self._has_external_consumer: bool = False
+        # Whether an external consumer (an iterator or `streaming_split`) pulls
+        # the output. False only when the executor's caller drains every output
+        # bundle itself (`Dataset._execute`: materialize, write_datasink).
+        # Fixed at construction: the caller of the API already knows whether
+        # anything outside the executor reads the output, so this holds from the
+        # first scheduling step rather than from the first reported prefetch.
+        self._has_external_consumer: bool = has_external_consumer
 
         # Executor sink (DAG root: unique op with no output_dependencies).
         # Iterator/streaming_split prefetch bytes are charged on this
@@ -160,16 +153,29 @@ class ResourceManager:
 
     @property
     def has_external_consumer(self) -> bool:
-        """Return whether there is any external consumer."""
+        """Return whether there is any external consumer.
+
+        Decided at construction time and never changed afterwards; see
+        ``set_external_consumer_bytes()``.
+        """
         return self._has_external_consumer
 
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
-        """Set the bytes buffered by external consumers."""
+        """Report the bytes currently buffered by external consumers.
+
+        Only the byte count is dynamic here: whether an external consumer
+        exists at all is fixed by the constructor argument, so an execution
+        declared as consumer-less can never register one halfway through.
+        """
         assert (
             num_bytes >= 0
         ), f"external consumer bytes must be non-negative, got {num_bytes}"
+        assert self._has_external_consumer, (
+            "external consumer bytes reported for an execution declared to have "
+            "no external consumer; fix the `has_external_consumer` argument at "
+            "the executor's construction site"
+        )
         self._external_consumer_bytes = num_bytes
-        self._has_external_consumer = True
 
     def get_external_consumer_bytes(self) -> int:
         """Get the bytes buffered by external consumers."""
@@ -217,7 +223,7 @@ class ResourceManager:
             )
 
             if isinstance(op, ReportsExtraResourceUsage):
-                op_usage.add(op.extra_resource_usage())
+                op_usage = op_usage.add(op.extra_resource_usage())
 
             self._op_usages[op] = op_usage
             self._op_running_usages[op] = op_running_usage
@@ -265,6 +271,35 @@ class ResourceManager:
     def get_global_pending_usage(self) -> ExecutionResources:
         """Return the global pending resource usage at the current time."""
         return self._global_pending_usage
+
+    def is_blocked_on_consumer(self) -> bool:
+        """Whether the last op is waiting for the consumer to read its outputs.
+
+        More nodes won't help then, since they won't speed up the consumer.
+        """
+        for op in reversed(self._topology):
+            # Skip finished ops and pass-through ops, e.g., OutputSplitter.
+            if not self.is_op_eligible(op) and op.num_active_tasks() == 0:
+                continue
+            return self._is_blocked_on_object_store_memory(op)
+        # Every op has finished, so only outputs are left.
+        return True
+
+    def _is_blocked_on_object_store_memory(self, op: PhysicalOperator) -> bool:
+        """Whether the op is held back by its unread outputs in the object store,
+        rather than by CPU, GPU, or memory."""
+        if op.in_task_output_backpressure:
+            return True
+        if op.num_active_tasks() > 0:
+            return False
+        # An idle op short on CPU, GPU, or memory for its next task needs more nodes.
+        budget = self.get_budget(op)
+        if budget is not None and not op.incremental_resource_usage().satisfies_limit(
+            budget, ignore_object_store_memory=True
+        ):
+            return False
+        # Otherwise, if it can't submit tasks, it's waiting on object store memory.
+        return op.in_task_submission_backpressure
 
     def get_global_limits(self) -> ExecutionResources:
         """Return the global resource limits at the current time.
@@ -341,6 +376,18 @@ class ResourceManager:
     def get_op_usage_str(self, op: PhysicalOperator, *, verbose: bool) -> str:
         """Return a human-readable string representation of the resource usage of
         the given operator."""
+        if actor_only_backend_enabled(op.data_context):
+            # The actor-only backend never calls ``update_usages``, so the
+            # tracked usages below would be stale. Report the operator's own
+            # logical usage instead; its object store usage is reported
+            # separately ("Obj store: ...").
+            usage = op.running_logical_usage()
+            usage_str = f"{usage.cpu:.1f} CPU"
+            if usage.memory:
+                usage_str += f", {usage.memory_str()} memory"
+            if usage.gpu:
+                usage_str += f", {usage.gpu:.1f} GPU"
+            return usage_str
         # Handle case where operator is not in _op_running_usages dict
         if op not in self._op_running_usages:
             usage_str = "n/a"
@@ -423,6 +470,11 @@ class ResourceManager:
 
     def is_op_eligible(self, op: PhysicalOperator) -> bool:
         """Whether the op is eligible for memory reservation."""
+        # NOTE: An op reopened by lineage reconstruction is eligible here, but
+        #       `OpResourceAllocator` keeps it out of the reservation. Its usage is
+        #       taken out of the shared resources in `update_budgets`. Counting it
+        #       as ineligible here too would also add its usage to the completed ops
+        #       usage, through `_get_downstream_ineligible_ops`, and count it twice.
         return (
             not op.throttling_disabled()
             # As long as the op has finished execution, even if there are still
@@ -466,8 +518,7 @@ class ResourceManager:
         return None
 
     def _get_completed_ops_usage(self) -> ExecutionResources:
-        """
-        Resource reservation is based on the number of eligible operators.
+        """Resource reservation is based on the number of eligible operators.
         However, there might be completed operators that still have blocks in their output queue, which we need to exclude them from the reservation.
         And we also need to exclude the downstream ineligible operators.
 
@@ -514,7 +565,7 @@ class ResourceManager:
         """
 
         # Check if Op itself is a blocking, materializing operator
-        if isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS):
+        if op.is_synchronization_barrier:
             return True
 
         # Check if any of its direct *ineligible* downstream dependencies are
@@ -523,14 +574,28 @@ class ResourceManager:
         # NOTE: We only check ineligible downstream deps, since eligible downstream
         #       deps will have their own allocation that is adjusted appropriately
         return any(
-            isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS)
+            op.is_synchronization_barrier
             for op in self._get_downstream_ineligible_ops(op)
+        )
+
+    def _feeds_blocking_materializing_op(self, op: PhysicalOperator) -> bool:
+        """Whether a blocking, materializing operator consumes ``op``'s output.
+
+        Unlike ``_is_blocking_materializing_op``, eligibility is relevant here:
+        only the downstream *eligible* operators are inspected
+        (``get_downstream_eligible_ops`` skips over ineligible ones), and the op
+        itself is not checked. In ``Map1 -> Map2 -> Join`` it's Map2 that holds
+        the line, and exempting it keeps Map1 from backing up.
+        """
+        return any(
+            downstream_op.is_synchronization_barrier
+            for downstream_op in self.get_downstream_eligible_ops(op)
         )
 
 
 def _get_first_pending_materializing_op(topology: "Topology") -> int:
     for idx, op in enumerate(topology):
-        if isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS) and not op.has_completed():
+        if op.is_synchronization_barrier and not op.has_completed():
             return idx
 
     return -1
@@ -611,14 +676,33 @@ class OpResourceAllocator(ABC):
             )
         ]
 
-    @staticmethod
-    def _is_op_eligible(op: PhysicalOperator) -> bool:
-        """Whether the op is eligible for memory reservation."""
+    def _is_op_eligible(self, op: PhysicalOperator) -> bool:
+        """Whether the op is eligible for memory reservation.
+
+        An op that has finished execution stays ineligible even if lineage
+        reconstruction reopens it. Otherwise every reopened op would take a full
+        share of the reservation for a few reconstruction tasks, shrinking the
+        share of every op that still has work.
+        """
+        # As long as the op has finished execution, even if there are still
+        # non-taken outputs, we don't need to allocate resources for it.
         return (
-            not op.throttling_disabled()
-            # As long as the op has finished execution, even if there are still
-            # non-taken outputs, we don't need to allocate resources for it.
+            not op.has_execution_finished()
+            and not op.throttling_disabled()
+            and not self._topology[op].reopened_for_reconstruction
+        )
+
+    def _is_reconstructing(self, op: PhysicalOperator) -> bool:
+        """Whether lineage reconstruction reopened the op and it hasn't finished again.
+
+        Lineage reconstruction can reopen a finished op to re-run the tasks behind a
+        lost block. That work doesn't need a share of the reservation. A reopened op
+        downstream of the re-run counts too, even while it's idle waiting for input.
+        """
+        return (
+            self._topology[op].reopened_for_reconstruction
             and not op.has_execution_finished()
+            and not op.throttling_disabled()
         )
 
 
@@ -648,11 +732,38 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
     worse performance. And vice versa.
     """
 
-    def __init__(self, resource_manager: ResourceManager, reservation_ratio: float):
+    def __init__(
+        self,
+        resource_manager: ResourceManager,
+        reservation_ratio: float,
+        object_store_reservation_overshoot_ratio: Optional[float],
+        object_store_memory_pressure_fraction: Optional[float],
+    ):
         super().__init__(resource_manager)
 
         self._reservation_ratio = reservation_ratio
         assert 0.0 <= self._reservation_ratio <= 1.0
+        if (
+            object_store_reservation_overshoot_ratio is not None
+            and not 1.0 <= object_store_reservation_overshoot_ratio < math.inf
+        ):
+            raise ValueError(
+                "object_store_reservation_overshoot_ratio must be None or a finite "
+                f"float >= 1.0, got {object_store_reservation_overshoot_ratio}"
+            )
+        if object_store_memory_pressure_fraction is not None and not (
+            0.0 < object_store_memory_pressure_fraction <= 1.0
+        ):
+            raise ValueError(
+                "object_store_memory_pressure_fraction must be None or in the "
+                f"range (0.0, 1.0], got {object_store_memory_pressure_fraction}"
+            )
+        self._object_store_reservation_overshoot_ratio = (
+            object_store_reservation_overshoot_ratio
+        )
+        self._object_store_memory_pressure_fraction = (
+            object_store_memory_pressure_fraction
+        )
         # Per-op reserved resources, excluding `_reserved_for_op_outputs`.
         self._op_reserved: Dict[PhysicalOperator, ExecutionResources] = {}
         # Memory reserved exclusively for the outputs of each operator.
@@ -670,6 +781,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         self._op_budgets: Dict[PhysicalOperator, ExecutionResources] = {}
         # Remaining memory budget for generating new task outputs, per operator.
         self._output_budgets: Dict[PhysicalOperator, float] = {}
+        # Shared resources that no op is using. Reconstruction tasks of reopened ops
+        # are admitted against these. Recomputed in `update_budgets`.
+        self._reconstruction_budget = ExecutionResources.zero()
         # Whether each operator has reserved the minimum resources to run
         # at least one task.
         # This is used to avoid edge cases where the entire resource limits are not
@@ -680,9 +794,10 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         # starved of its minimum resources, or None if it currently has them.
         self._op_starved_since: Dict[PhysicalOperator, Optional[float]] = {}
 
-    def _update_reservation(self, limits: ExecutionResources):
-        eligible_ops = self._get_eligible_ops()
-
+    def _update_reservation(
+        self, limits: ExecutionResources, eligible_ops: List[PhysicalOperator]
+    ) -> None:
+        """Update reservations using this budget update's eligible-operator snapshot."""
         self._op_reserved.clear()
         self._reserved_for_op_outputs.clear()
         self._reserved_min_resources.clear()
@@ -768,23 +883,89 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 " The job may hang forever unless the cluster scales up."
             )
 
+    def _can_submit_reconstruction_task(self, op: PhysicalOperator) -> bool:
+        """Whether a reopened op can submit its next reconstruction task.
+
+        A reopened op has no reservation. Each task is admitted against the shared
+        resources that no op is using, so reconstruction never takes another op's
+        reservation, even an idle one. The unused shared object store memory also has
+        to fit the task's expected outputs, as it does for the op's budget on the
+        normal path. With no task running, one task is always admitted, so a busy
+        cluster can't stall reconstruction.
+
+        An actor pool op's tasks run on actors that already hold their CPU and GPU,
+        so for them new reconstruction tasks are only limited by the object store check.
+        """
+        if op.num_active_tasks() == 0:
+            return True
+        budget = self._reconstruction_budget
+        if not op.incremental_resource_usage().satisfies_limit(
+            budget, ignore_object_store_memory=True
+        ):
+            return False
+        return self._can_fit_task_outputs(op, budget)
+
+    def _can_fit_task_outputs(
+        self, op: PhysicalOperator, budget: ExecutionResources
+    ) -> bool:
+        """Whether the budget's object store memory fits the op's next task outputs."""
+        # The estimate is None until the op's first output, so admit the task then.
+        expected_output_bytes = (
+            op.metrics.obj_store_mem_max_pending_output_per_task or 0
+        )
+        return budget.object_store_memory >= expected_output_bytes
+
     def can_submit_new_task(self, op: PhysicalOperator) -> bool:
-        """Return whether the given operator can submit a new task based on budget."""
+        """Return whether the given operator can submit a new task based on budget.
+
+        CPU/GPU/memory limits are always enforced. When only the object-store
+        output budget is exhausted, an idle operator holding queued input is
+        allowed one task, so it drains what it holds instead of upstream being
+        relaxed to push more into an already-full store.
+        """
+        if self._is_reconstructing(op):
+            return self._can_submit_reconstruction_task(op)
+
         budget = self.get_budget(op)
 
         if budget is None:
             return True
 
+        if not op.incremental_resource_usage().satisfies_limit(budget):
+            return False
+
+        if self._can_fit_task_outputs(op, budget):
+            return True
+
+        # Object-store budget can't hold another task's outputs.
+        #
+        # NOTE: Returning True below also stops ``OutputBackpressureGuard.should_unblock``
+        #       from relaxing the upstream op's output backpressure. That guard unblocks
+        #       an op when a downstream op can't submit new tasks; here this op still can
+        #       — it's under object-store pressure with buffered inputs — so unblocking
+        #       upstream would only deepen the pressure.
+        #
+        # NOTE: The pressure check is load-bearing, not just an optimization. Being
+        #       idle with queued input is the *normal* steady state of an operator
+        #       held back by output backpressure, not evidence of a stall, and the
+        #       condition re-arms every time a task finishes. Without the check the
+        #       allowance would therefore admit one more task per idle cycle
+        #       indefinitely, defeating object-store backpressure on the default
+        #       path (see `test_input_backpressure_e2e`).
+        #
+        # Pressure check first: it short-circuits on the default path, where the
+        # threshold is unset.
         return (
-            op.incremental_resource_usage().satisfies_limit(budget)
-            and
-            # Avoid scheduling if there's no more Object Store budget (for
-            # task outputs)
-            budget.object_store_memory
-            >= (op.metrics.obj_store_mem_max_pending_output_per_task or 0)
+            self._is_execution_object_store_under_pressure()
+            and op.num_active_tasks() == 0
+            and self._topology[op].total_enqueued_input_blocks() > 0
         )
 
     def get_budget(self, op: PhysicalOperator) -> Optional[ExecutionResources]:
+        # A reopened op has no budget of its own. It gets the shared resources no op
+        # is using, so the actor autoscaler can't scale its pool up past them.
+        if self._is_reconstructing(op):
+            return self._reconstruction_budget
         return self._op_budgets.get(op)
 
     def get_output_budget(self, op: PhysicalOperator) -> Optional[int]:
@@ -824,21 +1005,109 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         self._output_budgets[op] = res
         return res
 
+    def _is_execution_object_store_under_pressure(self) -> bool:
+        """Whether object-store usage exceeds the configured fraction of the limit.
+
+        Returns False when the limit is unknown (<=0), leaving both the throttle
+        and the liveness allowance disabled.
+        """
+        if self._object_store_memory_pressure_fraction is None:
+            return False
+        object_store_limit = (
+            self._resource_manager.get_global_limits().object_store_memory
+        )
+        if object_store_limit <= 0:
+            return False
+        object_store_usage = (
+            self._resource_manager.get_global_usage().object_store_memory
+        )
+        return (
+            object_store_usage
+            > self._object_store_memory_pressure_fraction * object_store_limit
+        )
+
+    def _is_op_overshooting_object_store_reservation(
+        self, op: PhysicalOperator
+    ) -> bool:
+        """Whether ``op`` should lose its object-store share this round.
+
+        Only object-store is withheld, never CPU/GPU: the goal is to stop ``op``
+        *producing* more output while it keeps *draining* what it holds.
+
+        Off unless both thresholds are set. Requires ``op``'s object-store usage to
+        exceed ``object_store_reservation_overshoot_ratio`` times its reservation
+        (the >1x headroom absorbs ordinary output-buffer fluctuation) while the
+        execution is above ``object_store_memory_pressure_fraction`` of its limit.
+        Materializing operators and their feeders are exempt.
+        """
+        if (
+            self._object_store_reservation_overshoot_ratio is None
+            or self._object_store_memory_pressure_fraction is None
+        ):
+            return False
+        # Cheapest first, and execution-global: skips the per-op work below.
+        if not self._is_execution_object_store_under_pressure():
+            return False
+        total_reserved_os = (
+            self._op_reserved[op].object_store_memory
+            + self._reserved_for_op_outputs[op]
+        )
+        if total_reserved_os <= 0:
+            return False
+        op_usage_os = self._resource_manager.get_op_usage(
+            op, include_ineligible_downstream=True
+        ).object_store_memory
+        if (
+            op_usage_os
+            <= self._object_store_reservation_overshoot_ratio * total_reserved_os
+        ):
+            return False
+        # A materializer emits nothing until fully fed, so throttling its feeder
+        # only delays the release of what it holds. Two checks because
+        # `_is_blocking_materializing_op` walks ineligible deps only, missing the
+        # hash-shuffle family. Last because both walk the topology.
+        #
+        # NOTE: The unbounded-budget grant in `update_budgets` deliberately keeps
+        #       only the first check; widening it there would drop object-store
+        #       backpressure for every hash-shuffle feeder.
+        if self._resource_manager._is_blocking_materializing_op(op):
+            return False
+        if self._resource_manager._feeds_blocking_materializing_op(op):
+            return False
+        return True
+
     def update_budgets(
         self,
         *,
         limits: ExecutionResources,
     ):
-        # Remaining resources to be distributed across operators
-        remaining_shared = self._update_reservation(limits)
+        eligible_ops = self._get_eligible_ops()
+        self._update_reservation(limits, eligible_ops)
 
         self._op_budgets.clear()
-        eligible_ops = self._get_eligible_ops()
+        # Throttling-disabled ops right downstream of a reopened op, e.g. a limit, are
+        # counted with it, as they are for eligible ops.
+        reopened_usage = ExecutionResources.combine_sum(
+            self._resource_manager.get_op_usage(op, include_ineligible_downstream=True)
+            for op in self._topology
+            if self._is_reconstructing(op)
+        )
         if len(eligible_ops) == 0:
+            # Nothing is reserved, so every resource the reopened ops aren't using
+            # is shared. Usage can exceed the limits, e.g., actors on a dead node
+            # still count, so each resource is floored at zero.
+            self._reconstruction_budget = limits.subtract(reopened_usage).max(
+                ExecutionResources.zero()
+            )
             return
 
         # Remaining of shared resources.
         remaining_shared = self._total_shared
+        # A reopened op does not reserve resources, but its reconstruction tasks still use
+        # resources, so their usage comes out of the shared resources pool.
+        remaining_shared = remaining_shared.subtract(reopened_usage).max(
+            ExecutionResources.zero()
+        )
         for op in eligible_ops:
             # Calculate the memory usage of the operator.
             op_mem_usage = 0
@@ -871,11 +1140,40 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
             remaining_shared = remaining_shared.subtract(op_reserved_exceeded)
 
         remaining_shared = remaining_shared.max(ExecutionResources.zero())
+        # What's left of the shared resources after every op's usage. Reconstruction
+        # tasks are admitted against this only, never against a reservation.
+        #
+        # NOTE: The loop below also hands these resources out to the eligible ops, so
+        #       reconstruction competes with them for the shared resources. That can
+        #       oversubscribe by at most the unused shared resources, while every
+        #       op's reservation stays its own.
+        self._reconstruction_budget = remaining_shared
+
+        # Throttled ops don't participate in the object-store shared reservation,
+        # but still share CPU/GPU/memory, so the object-store split needs its own
+        # participant count and position.
+        throttled_ops = {
+            op
+            for op in eligible_ops
+            if self._is_op_overshooting_object_store_reservation(op)
+        }
+        num_os_participants = len(eligible_ops) - len(throttled_ops)
+        assert num_os_participants >= 0
+        os_position = 0
 
         # Allocate the remaining shared resources to each operator.
+        op_headroom: Dict[PhysicalOperator, ExecutionResources] = {}
         for i, op in enumerate(reversed(eligible_ops)):
             # By default, divide the remaining shared resources equally.
             op_shared = remaining_shared.scale(1.0 / (len(eligible_ops) - i))
+            if op in throttled_ops:
+                op_shared = op_shared.copy(object_store_memory=0)
+            else:
+                op_shared = op_shared.copy(
+                    object_store_memory=remaining_shared.object_store_memory
+                    * (1.0 / (num_os_participants - os_position))
+                )
+                os_position += 1
             # But if the op's budget is less than `min_scheduling_resources`,
             # it will be useless. So we'll let the downstream operator
             # borrow some resources from the upstream operator, if remaining_shared
@@ -885,6 +1183,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 .subtract(self._op_budgets[op].add(op_shared))
                 .max(ExecutionResources.zero())
             )
+            if op in throttled_ops:
+                # May top up CPU/GPU, but must not hand back withheld object-store.
+                to_borrow = to_borrow.copy(object_store_memory=0)
             if not to_borrow.is_zero() and op_shared.add(to_borrow).satisfies_limit(
                 remaining_shared
             ):
@@ -902,6 +1203,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                     ExecutionResources.zero()
                 )
                 op_shared = op_shared.min(max_shared)
+                op_headroom[op] = max_shared.subtract(op_shared).max(
+                    ExecutionResources.zero()
+                )
 
             remaining_shared = remaining_shared.subtract(op_shared)
             assert remaining_shared.is_non_negative(), (
@@ -913,14 +1217,23 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
             self._op_budgets[op] = self._op_budgets[op].add(op_shared)
 
-        # Give any remaining shared resources to the most downstream uncapped op.
-        # This can happen when some ops have their shared allocation capped.
-        if eligible_ops and not remaining_shared.is_zero():
-            for op in reversed(eligible_ops):
-                _, max_resource_usage = op.min_max_resource_requirements()
-                if max_resource_usage == ExecutionResources.inf():
-                    self._op_budgets[op] = self._op_budgets[op].add(remaining_shared)
-                    break
+        # Hand leftover resources out from the most downstream operator upwards,
+        # each taking as much as its remaining headroom allows. Matching per
+        # resource keeps one nobody wants (e.g. GPU) from vetoing one that's
+        # needed (e.g. CPU). Throttled ops may take everything but object-store.
+        for op in reversed(eligible_ops):
+            if remaining_shared.is_zero():
+                break
+            # Ops absent from `op_headroom` were never capped, so they can absorb
+            # the whole leftover.
+            headroom = op_headroom.get(op, ExecutionResources.inf())
+            if op in throttled_ops:
+                headroom = headroom.copy(object_store_memory=0)
+            op_leftover = remaining_shared.min(headroom)
+            if op_leftover.is_zero():
+                continue
+            self._op_budgets[op] = self._op_budgets[op].add(op_leftover)
+            remaining_shared = remaining_shared.subtract(op_leftover)
 
         # A materializing operator like `AllToAllOperator` waits for all its input
         # operator's outputs before processing data. This often forces the input
@@ -931,3 +1244,12 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 self._op_budgets[op] = self._op_budgets[op].copy(
                     object_store_memory=float("inf")
                 )
+
+        # Without an external consumer the caller holds every output block until
+        # execution ends, so throttling the last op can't free any object store.
+        if not self._resource_manager.has_external_consumer:
+            for op in eligible_ops:
+                if not any(self._resource_manager.get_downstream_eligible_ops(op)):
+                    self._op_budgets[op] = self._op_budgets[op].copy(
+                        object_store_memory=float("inf")
+                    )

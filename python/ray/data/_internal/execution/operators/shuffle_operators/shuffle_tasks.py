@@ -1,11 +1,27 @@
 """Shared remote tasks + helpers for ShuffleMapOp / ShuffleReduceOp."""
 
+import abc
+import contextlib
+import functools
+import inspect
 import logging
 import math
+import os
+import sys
 import time
 import typing
 from dataclasses import replace
-from typing import Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union
+from typing import (
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import pyarrow as pa
 
@@ -16,6 +32,7 @@ from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.util import yield_block_with_stats
 from ray.data._internal.output_buffer import BlockOutputBuffer, OutputBlockSizeOption
 from ray.data._internal.table_block import TableBlockAccessor
+from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import (
     Block,
     BlockAccessor,
@@ -36,6 +53,28 @@ logger = logging.getLogger(__name__)
 PartitionFn = Callable[[pa.Table], Dict[int, pa.Table]]
 ReduceFn = Callable[[int, List[List[pa.Table]]], Iterable[Block]]
 BlockTransformer = Callable[["pa.Table"], "pa.Table"]
+
+
+class TaskScopedPartitioner(abc.ABC):
+    """A partitioner whose partition function depends on the map task index.
+
+    Map tasks call ``bind(task_index)`` once and partition every block with the
+    returned function. Used where mappers must not share state, e.g. random
+    shuffle seeds.
+    """
+
+    @abc.abstractmethod
+    def bind(self, task_index: int) -> PartitionFn:
+        ...
+
+
+def resolve_partition_fn(
+    partition_fn: Union[PartitionFn, TaskScopedPartitioner], task_index: int
+) -> PartitionFn:
+    if isinstance(partition_fn, TaskScopedPartitioner):
+        return partition_fn.bind(task_index)
+    return partition_fn
+
 
 # Peak working-set of a shuffle map/reduce task is ~2x the input bytes
 SHUFFLE_PEAK_MEMORY_MULTIPLIER = 2
@@ -95,13 +134,91 @@ def _encode_partition_ipc(
     return sink.getvalue()
 
 
+_POLARS_POOL_WARNED = False
+
+
+@contextlib.contextmanager
+def cap_polars_threads() -> Iterator[None]:
+    """Restrict the polars thread pool to the CPUs this task was given.
+
+    Polars reads ``POLARS_MAX_THREADS`` once at import, so the cap only
+    takes if it runs first in the worker. A user-set value is left alone. If
+    polars was already imported with a bigger pool, the task runs on that
+    pool and the mismatch is logged once per worker. On exit the variable is
+    removed again if this set it, since the worker is reused by other tasks.
+    """
+    set_here = "POLARS_MAX_THREADS" not in os.environ
+    if set_here:
+        os.environ["POLARS_MAX_THREADS"] = str(_task_cpu_reservation())
+    _warn_once_if_polars_pool_exceeds_cap()
+    try:
+        yield
+    finally:
+        if set_here:
+            os.environ.pop("POLARS_MAX_THREADS", None)
+
+
+def with_polars_thread_cap(fn):
+    """Run ``fn``, a plain or generator function, under ``cap_polars_threads``."""
+    if inspect.isgeneratorfunction(fn):
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with cap_polars_threads():
+                yield from fn(*args, **kwargs)
+
+    else:
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with cap_polars_threads():
+                return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _warn_once_if_polars_pool_exceeds_cap() -> None:
+    pl = sys.modules.get("polars")
+    if pl is None:
+        return
+    global _POLARS_POOL_WARNED
+    if _POLARS_POOL_WARNED:
+        return
+    try:
+        pool = int(pl.thread_pool_size())
+        cap = int(os.environ["POLARS_MAX_THREADS"])
+    except (AttributeError, ValueError):
+        return
+    if pool > cap:
+        _POLARS_POOL_WARNED = True
+        logger.warning(
+            f"polars was imported with a {pool}-thread pool before Ray Data "
+            f"could cap it at {cap}; shuffle tasks in this worker will run "
+            "polars with that pool."
+        )
+
+
+def _task_cpu_reservation() -> int:
+    """Return the CPUs reserved for the running task, at least 1.
+
+    Outside a worker (driver, unit tests) there is no reservation: returns 1.
+    """
+    try:
+        cpus = ray.get_runtime_context().get_assigned_resources().get("CPU", 1)
+    except Exception:
+        return 1
+    return max(1, int(cpus))
+
+
 @ray.remote  # pyrefly: ignore[no-matching-overload]
+@with_polars_thread_cap
 def _shuffle_map_task(
     *blocks: Block,
     partition_fn: PartitionFn,
     num_partitions: int,
     compression: Optional[str],
     block_transformer: Optional[BlockTransformer] = None,
+    combine_input_blocks: bool = False,
 ) -> Tuple[
     Union[Tuple[BlockMetadata, Dict[int, Tuple[int, int]], "pa.Schema"], pa.Buffer],
     ...,
@@ -114,7 +231,7 @@ def _shuffle_map_task(
     total_rows = sum(a.num_rows() for a in accessors)
     total_bytes = sum((a.size_bytes() or 0) for a in accessors)
 
-    if block_transformer is not None:
+    if block_transformer is not None or combine_input_blocks:
         arrow_inputs = [
             TableBlockAccessor.try_convert_block_type(b, block_type=BlockType.ARROW)
             for a, b in zip(accessors, blocks)
@@ -125,7 +242,9 @@ def _shuffle_map_task(
             )
         ]
         combined_input = transform_pyarrow.concat(arrow_inputs, promote_types=True)
-        shard_source_blocks: Tuple[Block, ...] = (block_transformer(combined_input),)
+        if block_transformer is not None:
+            combined_input = block_transformer(combined_input)
+        shard_source_blocks: Tuple[Block, ...] = (combined_input,)
         partition_accumulators = _partition_blocks_to_shards(
             shard_source_blocks, partition_fn
         )
@@ -141,7 +260,9 @@ def _shuffle_map_task(
     output_schema = TableBlockAccessor.try_convert_block_type(
         shard_source_blocks[0], block_type=BlockType.ARROW
     ).schema
-    empty_shard = _encode_partition_ipc(output_schema.empty_table(), ipc_write_options)
+    empty_shard = _encode_partition_ipc(
+        _create_empty_table(output_schema), ipc_write_options
+    )
 
     shard_sizes: Dict[int, Tuple[int, int]] = {}
     partition_bufs: List[pa.Buffer] = []
@@ -150,7 +271,15 @@ def _shuffle_map_task(
         if not tables:
             partition_bufs.append(empty_shard)
             continue
-        merged = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        merged = (
+            transform_pyarrow.concat(
+                tables,
+                promote_types=True,
+                preserve_order=True,
+            )
+            if len(tables) > 1
+            else tables[0]
+        )
         shard_sizes[partition_id] = (merged.num_rows, merged.nbytes)
         partition_bufs.append(_encode_partition_ipc(merged, ipc_write_options))
         del merged
@@ -255,6 +384,7 @@ def _gather_input_shards(
 
 
 @ray.remote
+@with_polars_thread_cap
 def _shuffle_reduce_task(
     shard_refs_by_input: List[List[ObjectRef]],
     partition_id: int,
@@ -291,35 +421,45 @@ def _shuffle_reduce_task(
 
     output_buffer: Optional[BlockOutputBuffer] = None
 
+    exec_stats_builder = BlockExecStats.builder()
+
     def _yield_with_stats(block: Block):
         """Yield a block then its pickled metadata (streaming-gen protocol)."""
+        exec_stats_builder.finish()
 
         def build_metadata(block_ser_time_s):
-            exec_stats = BlockExecStats.builder()
-            exec_stats.finish()
-            return BlockMetadataWithSchema.from_block(
+            nonlocal exec_stats_builder
+            meta = BlockMetadataWithSchema.from_block(
                 block,
-                block_exec_stats=exec_stats.build(block_ser_time_s=block_ser_time_s),
+                block_exec_stats=exec_stats_builder.build(
+                    block_ser_time_s=block_ser_time_s,
+                    task_idx=partition_id,
+                ),
                 task_exec_stats=TaskExecWorkerStats(
                     task_wall_time_s=time.perf_counter() - start_time_s,
                 ),
             )
+            exec_stats_builder = BlockExecStats.builder()
+            return meta
 
         yield from yield_block_with_stats(block, build_metadata)
 
     def _flush(tables_by_input: List[List[pa.Table]]):
         nonlocal output_buffer
-        if output_buffer is None:
+        if output_buffer is None and target_max_block_size is not None:
             output_buffer = BlockOutputBuffer(
                 OutputBlockSizeOption.of(
                     target_max_block_size=target_max_block_size,
                 )
             )
         for block in reduce_fn(partition_id, tables_by_input):
-            output_buffer.add_block(block)
             # Yield raw blocks: a fused map (and `_yield_with_stats`) is applied
             # downstream of ``_reduce_output_blocks``.
-            yield from output_buffer.iter_ready_blocks()
+            if output_buffer is None:
+                yield block
+            else:
+                output_buffer.add_block(block)
+                yield from output_buffer.iter_ready_blocks()
 
     def _reduce_output_blocks():
         # Gather every input's full shard list, then call reduce_fn exactly once
@@ -343,10 +483,21 @@ def _shuffle_reduce_task(
     else:
         assert map_task_context is not None and data_context is not None
         with DataContext.current(data_context), TaskContext.current(map_task_context):
+            from ray.data._internal.execution.operators.map_transformer import (
+                TransformClock,
+            )
+
             map_transformer.override_target_max_block_size(
                 map_task_context.target_max_block_size_override
             )
             for block in map_transformer.apply_transform(
-                _reduce_output_blocks(), map_task_context
+                _reduce_output_blocks(),
+                map_task_context,
+                clock=TransformClock(),
             ):
+                if BlockAccessor.for_block(block).num_rows() == 0:
+                    # An unfused MapOperator bundles empty inputs with non-empty
+                    # ones, so it never emits an empty block for them; a fused
+                    # map sees one partition per task and would. Drop them.
+                    continue
                 yield from _yield_with_stats(block)

@@ -16,12 +16,15 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/id.h"
 #include "ray/common/status.h"
@@ -29,6 +32,7 @@
 #include "ray/object_manager/common.h"
 #include "ray/object_manager/object_buffer_pool.h"
 #include "ray/object_manager/object_directory.h"
+#include "ray/object_manager/object_manager_interface.h"
 #include "ray/object_manager/pull_manager.h"
 #include "ray/object_manager/push_manager.h"
 #include "ray/object_manager_rpc_client/object_manager_client_interface.h"
@@ -95,42 +99,6 @@ class ObjectStoreRunner {
 
  private:
   std::thread store_thread_;
-};
-
-class ObjectManagerInterface {
- public:
-  virtual uint64_t Pull(const std::vector<rpc::ObjectReference> &object_refs,
-                        BundlePriority prio,
-                        const TaskMetricsKey &task_key) = 0;
-  virtual void CancelPull(uint64_t request_id) = 0;
-  /// Mark the specified object as failed with the given error type.
-  ///
-  /// \param object_id The object id to store error message into.
-  /// \param error_type The type of the error that caused this task to fail.
-  virtual void MarkObjectFailed(const ObjectID &object_id, rpc::ErrorType error_type) = 0;
-  virtual bool PullRequestActiveOrWaitingForMetadata(uint64_t request_id) const = 0;
-  virtual int64_t PullManagerNumInactivePullsByTaskName(
-      const TaskMetricsKey &task_key) const = 0;
-  virtual int GetServerPort() const = 0;
-  virtual void FreeObjects(const std::vector<ObjectID> &object_ids) = 0;
-  virtual void HandleNodeRemoved(const NodeID &node_id) = 0;
-  virtual std::vector<ObjectID> GetLocalObjectsOwnedBy(
-      const WorkerID &worker_id) const = 0;
-  virtual std::vector<ObjectID> GetLocalObjectsOwnedByOwnersOn(
-      const NodeID &node_id) const = 0;
-  virtual bool IsPlasmaObjectSpillable(const ObjectID &object_id) = 0;
-  virtual int64_t GetUsedMemory() const = 0;
-  virtual bool PullManagerHasPullsQueued() const = 0;
-  virtual int64_t GetMemoryCapacity() const = 0;
-  virtual std::string DebugString() const = 0;
-  virtual void FillObjectStoreStats(rpc::GetNodeStatsReply *repOly) const = 0;
-  virtual double GetUsedMemoryPercentage() const = 0;
-  virtual void Stop() = 0;
-  virtual void RecordMetrics() = 0;
-  virtual void HandleObjectAdded(const ObjectInfo &object_info) = 0;
-  virtual void HandleObjectDeleted(const ObjectID &object_id) = 0;
-
-  virtual ~ObjectManagerInterface() = default;
 };
 
 // TODO(hme): Add success/failure callbacks for push and pull.
@@ -234,6 +202,47 @@ class ObjectManager : public ObjectManagerInterface,
   /// \param pull_request_id The request to cancel.
   void CancelPull(uint64_t pull_request_id) override;
 
+  /// Record that a pull of `object_id` to this node moves the object (the
+  /// requesting actor task's TaskArg.is_move is set), asked for by `worker_id`, the
+  /// worker that will run the task. An object is moved by one task, so a later call
+  /// for the same object replaces the worker. The record is erased when the last pull
+  /// that needs the object is cancelled, or by EraseMovePullsRequestedBy. Called on
+  /// the main service.
+  ///
+  /// \param object_id The object to pull as a move.
+  /// \param worker_id The worker whose task moves it.
+  void MarkMovePull(const ObjectID &object_id, const WorkerID &worker_id) override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
+
+  /// Whether a pull of `object_id` moves the object. Safe to call from any
+  /// thread; ReceiveObjectChunk reads it on the rpc service.
+  ///
+  /// \param object_id The object to look up.
+  /// \return True if a move record exists for the object.
+  bool IsMovePull(const ObjectID &object_id) const override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
+
+  /// The worker that asked for `object_id` to be pulled as a move. Called on the
+  /// main service.
+  ///
+  /// \param object_id The object to look up.
+  /// \return The worker from the move record, or nullopt if there is no record.
+  std::optional<WorkerID> GetMovePullRequester(const ObjectID &object_id) const override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
+
+  /// Erase the move records `worker_id` asked for that no pull needs. Called on
+  /// the main service when the worker disconnects.
+  ///
+  /// A record that a pull needs is left alone: that pull's cancel erases it, and
+  /// until then the copy must still arrive as a move. A record written after a
+  /// failed pin has no pull; only the worker's own fetch of its args would pick
+  /// it up. Once the worker is gone, that fetch never comes, and the record would
+  /// make the next plain pull of the object on this node a move.
+  ///
+  /// \param worker_id The worker that disconnected.
+  void EraseMovePullsRequestedBy(const WorkerID &worker_id) override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
+
   void MarkObjectFailed(const ObjectID &object_id, rpc::ErrorType error_type) override;
 
   /// Free a list of objects from the local object store.
@@ -253,6 +262,25 @@ class ObjectManager : public ObjectManagerInterface,
   std::vector<ObjectID> GetLocalObjectsOwnedBy(const WorkerID &worker_id) const override;
   std::vector<ObjectID> GetLocalObjectsOwnedByOwnersOn(
       const NodeID &node_id) const override;
+
+  /**
+   * @brief The producer worker recorded for the object's copy in local plasma.
+   *
+   * @param object_id The object to look up.
+   * @return The producer's ID, or Nil if the object isn't in local plasma or was created
+   * without one.
+   */
+  WorkerID GetLocalObjectProducerWorkerId(const ObjectID &object_id) const override;
+
+  /**
+   * @brief Records the producer on the object's copy in local plasma.
+   *
+   * @param object_id The object to update.
+   * @param producer_worker_id The producer to record.
+   * @return False if the object isn't in local plasma.
+   */
+  bool SetLocalObjectProducerWorkerId(const ObjectID &object_id,
+                                      const WorkerID &producer_worker_id) override;
 
   /// Returns debug string for class.
   ///
@@ -291,7 +319,7 @@ class ObjectManager : public ObjectManagerInterface,
   /// \param object_id The object's object id.
   /// \param node_id The remote node's id.
   /// \return true if the object was resident and the push was started; false if the
-  ///         store read failed (stale mirror from ObjectManager's local_objects_),
+  ///         store read failed (stale mirror from ObjectManager's local_plasma_objects_),
   ///         so the caller should fall back to the spilled copy.
   bool PushFromPlasma(const ObjectID &object_id, const NodeID &node_id);
 
@@ -442,9 +470,18 @@ class ObjectManager : public ObjectManagerInterface,
   /// Multi-thread asio service, deal with all outgoing and incoming RPC request.
   instrumented_io_context &rpc_service_;
 
-  /// Mapping from locally available objects to information about those objects
-  /// including when the object was last pushed to other object managers.
-  absl::flat_hash_map<ObjectID, LocalObjectInfo> local_objects_;
+  /// Potentially lagging mirror of objects this ObjectManager believes are resident in
+  /// the local plasma store (metadata used for pushes/pulls). Updated from plasma
+  /// add/delete notifications, so an entry may briefly remain after the object
+  /// has already left plasma (eviction or spill).
+  absl::flat_hash_map<ObjectID, LocalObjectInfo> local_plasma_objects_;
+
+  /// Objects whose pull moves the object (the requesting actor task's
+  /// TaskArg.is_move), each with the worker that asked for it. Written on the main
+  /// service (MarkMovePull, CancelPull, EraseMovePullsRequestedBy), read on the rpc
+  /// service through IsMovePull from ReceiveObjectChunk, once per received chunk.
+  mutable absl::Mutex move_pull_mutex_;
+  absl::flat_hash_map<ObjectID, WorkerID> move_pulls_ ABSL_GUARDED_BY(move_pull_mutex_);
 
   /// This is used as the callback identifier in Pull for
   /// SubscribeObjectLocations. We only need one identifier because we never need to

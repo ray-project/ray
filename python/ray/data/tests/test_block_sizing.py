@@ -1,7 +1,7 @@
 import pytest
 
 import ray
-from ray.data.context import DataContext
+from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
@@ -112,6 +112,13 @@ def test_shuffle(shutdown_only, restore_data_context, shuffle_op):
     mem_size = 800_000
 
     shuffle_fn, kwargs, fusion_supported = shuffle_op
+    # The intermediate-block accounting below describes the legacy all-to-all
+    # ops, which only run with the disk-based shuffle (the default) turned off;
+    # shuffle v2's map/reduce shards are covered in test_sort_shuffle_v2.py and
+    # test_random_shuffle_v2.py.
+    ctx.use_disk_based_hash_shuffle = False
+    if shuffle_fn is Dataset.sort:
+        ctx.shuffle_strategy = ShuffleStrategy.SORT_SHUFFLE_PULL_BASED
 
     ctx.target_max_block_size = 10_000 * 8
     num_blocks_expected = mem_size // ctx.target_max_block_size

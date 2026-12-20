@@ -51,7 +51,10 @@ from ray.data._internal.datasource.kafka_datasource import (
     PerPartitionOffsets,
 )
 from ray.data._internal.datasource.lance_datasource import LanceDatasource
-from ray.data._internal.datasource.lerobot_datasource import LeRobotDatasource
+from ray.data._internal.datasource.lerobot_datasource import (
+    LeRobotDatasource,
+    LeRobotPerDatasetDatasource,
+)
 from ray.data._internal.datasource.mcap_datasource import MCAPDatasource, TimeRange
 from ray.data._internal.datasource.mongo_datasource import MongoDatasource
 from ray.data._internal.datasource.numpy_datasource import NumpyDatasource
@@ -61,6 +64,7 @@ from ray.data._internal.datasource.parquet_datasource import (
     TensorColumnSchema,
 )
 from ray.data._internal.datasource.range_datasource import RangeDatasource
+from ray.data._internal.datasource.snowflake_datasource import SnowflakeDatasource
 from ray.data._internal.datasource.sql_datasource import SQLDatasource
 from ray.data._internal.datasource.text_datasource import TextDatasource
 from ray.data._internal.datasource.tfrecords_datasource import TFRecordDatasource
@@ -68,7 +72,14 @@ from ray.data._internal.datasource.torch_datasource import TorchDatasource
 from ray.data._internal.datasource.video_datasource import VideoDatasource
 from ray.data._internal.datasource.webdataset_datasource import WebDatasetDatasource
 from ray.data._internal.datasource.zarrv2_datasource import ZarrV2Datasource
+from ray.data._internal.datasource_v2.common.schema_inference import (
+    _FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT,
+)
+from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
+    HiveReadSpec,
+)
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import (
     FromArrow,
@@ -83,8 +94,10 @@ from ray.data._internal.logical.operators import (
 from ray.data._internal.remote_fn import cached_remote_fn
 from ray.data._internal.stats import DatasetStats
 from ray.data._internal.tensor_extensions.utils import _create_possibly_ragged_ndarray
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import (
     _autodetect_parallelism,
+    _normalize_paths_to_strings,
     get_compute_strategy_for_read_api,
     get_table_block_metadata_schema,
     merge_resources_to_ray_remote_args,
@@ -107,7 +120,7 @@ from ray.data.datasource import (
     Datasource,
     PathPartitionFilter,
 )
-from ray.data.datasource.datasource import Reader
+from ray.data.datasource.datasource import Reader, _DuckTypedReader
 from ray.data.datasource.file_based_datasource import (
     FileShuffleConfig,
     _validate_shuffle_arg,
@@ -140,14 +153,17 @@ if TYPE_CHECKING:
     import pyspark
     import tensorflow as tf
     import torch
+    from deltalake import DeltaTable
     from pyiceberg.expressions import BooleanExpression
     from tensorflow_metadata.proto.v0 import schema_pb2
 
+    from ray.data._internal.datasource_v2.interfaces.datasource_v2 import DataSourceV2
     from ray.data.catalog import Catalog
 
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
 INT32_MAX = 2**31 - 1
 
 
@@ -477,6 +493,10 @@ def _resolve_read_remote_args(
     if (
         "scheduling_strategy" not in ray_remote_args
         and "label_selector" not in ray_remote_args
+        # The actor-only backend places actors itself and ignores this default.
+        # Rules that copy the read's args, such as the count pushdown, would
+        # carry it to operators that reject a string strategy.
+        and not actor_only_backend_enabled(ctx)
     ):
         ray_remote_args["scheduling_strategy"] = ctx.scheduling_strategy
     return merge_resources_to_ray_remote_args(
@@ -489,7 +509,7 @@ def _resolve_read_remote_args(
 
 @wrap_auto_init
 def _read_datasource_v2(
-    datasource,
+    datasource: "DataSourceV2",
     *,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
@@ -499,6 +519,8 @@ def _read_datasource_v2(
     compute: Optional[ComputeStrategy] = None,
     partition_filter: Optional[PathPartitionFilter] = None,
     block_udf: Optional[Callable[[Any], Any]] = None,
+    block_udf_modified_columns: Optional[Set[str]] = None,
+    sample_all_files_for_schema: bool = False,
     # Advanced Ray remote parameters
     label_selector: Optional[Dict[str, str]] = None,
     fallback_strategy: Optional[List[Dict[str, Any]]] = None,
@@ -513,23 +535,39 @@ def _read_datasource_v2(
     Wires a ``ListFiles → ReadFiles`` logical chain:
 
     - :class:`ListFiles` owns listing (via the datasource's ``FileIndexer``),
-      optional global shuffle (``FileShuffleConfig``), and size-balanced
+      optional file shuffle (``FileShuffleConfig``, applied after path
+      discovery and before metadata fetch), and size-balanced
       bucketing (``RoundRobinPartitioner``). Its physical planner
       parallelizes listing across path shards and emits manifest blocks.
     - :class:`ReadFiles` consumes the manifest blocks and reads each bucket
       via ``scanner.create_reader().read(manifest)``.
 
-    Schema inference happens once on the driver by sampling the first
-    file — no caching layer needed.
+    Schema inference samples up to 16 files by default. The opt-in full-schema
+    path retains the discovered file infos so ``ListFiles`` reads that same set.
+
+    This function is the whole framework <-> datasource contract: every
+    attribute it reads is declared on ``DataSourceV2`` or, behind the one
+    ``isinstance`` check below, on ``FileDataSourceV2``. The object is not
+    referenced after it returns (``ReadFiles`` keeps only ``datasource.name``).
     """
+    import builtins
     import time
 
-    from ray.data._internal.datasource_v2.listing.listing_utils import (
+    from ray.data._internal.datasource_v2.common.listing_utils import (
+        DEFAULT_SCHEMA_FILE_INFO_BLOCK_SIZE,
         _build_pruners,
         sample_files,
     )
-    from ray.data._internal.datasource_v2.partitioners.round_robin_partitioner import (
-        RoundRobinPartitioner,
+    from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
+        DataSourceWithMetadata,
+        FileDataSourceV2,
+    )
+    from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+        FILE_SIZE_COLUMN_NAME,
+        PATH_COLUMN_NAME,
+    )
+    from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
+        PartitionHints,
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
@@ -561,19 +599,112 @@ def _read_datasource_v2(
         ctx=ctx,
     )
 
-    pruners = _build_pruners(datasource.file_extensions, partition_filter)
+    if isinstance(datasource, FileDataSourceV2):
+        filesystem = datasource.filesystem
+        file_extensions = datasource.file_extensions
+        shuffle = datasource.shuffle
+        source_paths = datasource.source_paths
+    elif isinstance(datasource, DataSourceWithMetadata):
+        # The source's own indexer finds the data: nothing to walk, nothing to
+        # filter by extension, no file shuffle.
+        filesystem = None
+        file_extensions = None
+        shuffle = None
+        source_paths = datasource.paths
+    else:
+        raise TypeError(
+            f"{type(datasource).__name__} extends DataSourceV2 directly. Extend "
+            "FileDataSourceV2 when Ray should list files through a filesystem, "
+            "or DataSourceWithMetadata when the source finds its own data."
+        )
+
+    pruners = _build_pruners(file_extensions, partition_filter)
 
     indexer = datasource._get_file_indexer()
 
-    # Sample a few files for schema inference. Listed again (cheaply) during
-    # execution inside the ListFiles op — no caching layer needed.
-    sample = sample_files(indexer, datasource.paths, datasource.filesystem, pruners)
-    if len(sample) == 0:
-        raise ValueError(
-            f"no files found under {datasource.paths!r}. Check the path and any "
-            "configured `partition_filter` or `file_extensions` filters."
+    # Stays ``None`` when the schema doesn't come from the files: then nothing is
+    # listed or opened here, so an empty table still reads and no partitioning is
+    # derived from paths.
+    sample = None
+    listing_started = time.perf_counter() if sample_all_files_for_schema else None
+    if datasource.schema_needs_file_sample:
+        # Full-schema mode retains the discovered files for execution. The
+        # default bounded sample is listed again by ListFiles as before.
+        # Sampling, schema inference and partition discovery parse file bytes
+        # on the driver, so they run with the forbid flag set.
+        with forbid_untrusted_unpickling():
+            sample = sample_files(
+                indexer,
+                datasource.paths,
+                filesystem,
+                pruners,
+                max_files=None if sample_all_files_for_schema else 16,
+            )
+        if len(sample) == 0:
+            raise ValueError(
+                f"no files found under {datasource.paths!r}. Check the path and any "
+                "configured `partition_filter` or `file_extensions` filters."
+            )
+        if (
+            sample_all_files_for_schema
+            and len(sample) > _FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT
+        ):
+            logger.warning(
+                "Full schema inference discovered %d candidate files, exceeding "
+                "the %d-file warning threshold. Reading every file's schema "
+                "before returning the Dataset may make planning slow.",
+                len(sample),
+                _FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT,
+            )
+
+    listing_elapsed = (
+        time.perf_counter() - listing_started if listing_started is not None else None
+    )
+    schema_started = time.perf_counter() if sample_all_files_for_schema else None
+    planning_num_rows = None
+    with forbid_untrusted_unpickling():
+        if sample_all_files_for_schema and isinstance(datasource, FileDataSourceV2):
+            assert sample is not None
+            inference = datasource.infer_full_schema_with_metadata(
+                sample, ray_remote_args=ray_remote_args
+            )
+            schema = inference.schema
+            planning_num_rows = inference.num_rows
+        else:
+            schema = datasource.infer_schema(sample)
+    schema_elapsed = (
+        time.perf_counter() - schema_started if schema_started is not None else None
+    )
+    # The listing op's indexer sizes files as they will decode, which can depend on
+    # the schema; until here it only listed the sample's paths.
+    indexer = indexer.with_read_schema(schema)
+    prelisted_file_infos = None
+    if sample_all_files_for_schema:
+        assert sample is not None
+        import pyarrow as pa
+
+        sample_block = sample.as_block()
+        assert isinstance(sample_block, pa.Table)
+        file_infos = sample_block.select([PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME])
+        prelisted_file_infos = []
+        for i in builtins.range(
+            0, file_infos.num_rows, DEFAULT_SCHEMA_FILE_INFO_BLOCK_SIZE
+        ):
+            stop = min(i + DEFAULT_SCHEMA_FILE_INFO_BLOCK_SIZE, file_infos.num_rows)
+            indices = pa.array(builtins.range(i, stop), type=pa.int64())
+            # Keep the chunking in Arrow to avoid converting every path to
+            # Python objects.
+            prelisted_file_infos.append(file_infos.take(indices))
+        assert listing_elapsed is not None and schema_elapsed is not None
+        logger.info(
+            "Full schema inference for %s: %d candidate files, %.2fs listing, "
+            "%.2fs schema merge, %d retained Arrow file-info bytes",
+            datasource.name,
+            len(sample),
+            listing_elapsed,
+            schema_elapsed,
+            sum(block.nbytes for block in prelisted_file_infos),
         )
-    schema = datasource.infer_schema(sample)
     # NOTE: ``block_udf``'s schema effect (e.g. a
     # ``tensor_column_schema``-derived cast) is probed lazily in
     # ``ReadFiles.infer_schema``, not here. We keep the *pre-UDF* schema
@@ -584,20 +715,17 @@ def _read_datasource_v2(
     # here (rather than mutating ``datasource._partitioning`` inside
     # ``infer_schema``) leaves the datasource instance immutable across
     # reads.
-    resolved_partitioning = datasource.resolve_partitioning(sample)
+    with forbid_untrusted_unpickling():
+        resolved_partitioning = datasource.resolve_partitioning(sample)
     scanner = datasource.create_scanner(
         schema=schema,
-        filesystem=datasource.filesystem,
+        filesystem=filesystem,
         partitioning=resolved_partitioning,
     )
 
-    # Size-balanced bucketing for the listing output. The partitioner is
-    # captured in a pickled closure and runs inside worker tasks, so its
-    # estimator must be I/O-free and pickle-safe — use the datasource's
-    # canonical estimator (``ParquetInMemorySizeEstimator`` is a fixed
-    # encoding-ratio multiplier). ``num_buckets`` is a hint;
-    # ``RoundRobinPartitioner`` honors ``[min, max]`` block-size limits
-    # first, so the actual bucket count scales with total data size.
+    # Sizing hints for the datasource's partitioner. ``num_buckets`` is a
+    # hint; ``RoundRobinPartitioner`` honors the ``[min, max]`` block-size
+    # limits first, so the actual bucket count scales with total data size.
     # ``target_*_block_size`` can be ``None`` (block sizing disabled); fall
     # back to sentinel bounds so the partitioner just rolls every file
     # into a single bucket.
@@ -613,13 +741,10 @@ def _read_datasource_v2(
     # (``-1`` when unset). Honoring it here per-read avoids mutating the
     # process-global ``DataContext.read_op_min_num_blocks``.
     num_buckets = parallelism if parallelism != -1 else ctx.read_op_min_num_blocks
-    # An indexer that already emits bin-packed read units (e.g. the footer-based
-    # Parquet indexer) doesn't use the size-estimate ``RoundRobinPartitioner``.
-    partitioner = (
-        None
-        if indexer.produces_partitioned_manifests
-        else RoundRobinPartitioner(
-            in_memory_size_estimator=datasource.get_size_estimator(),
+    # The datasource chooses how listing rows are grouped into read units and
+    # which size estimator, if any, its partitioner uses.
+    partitioner = datasource.get_file_partitioner(
+        hints=PartitionHints(
             min_bucket_size=min_bucket_size,
             max_bucket_size=max_bucket_size,
             num_buckets=num_buckets,
@@ -628,8 +753,6 @@ def _read_datasource_v2(
 
     # NOTE: We're using shuffle config factory to fix the seed at the planning
     #       time, rather than at the composition time (for backward-compatibility)
-    shuffle = getattr(datasource, "shuffle", None)
-
     def _shuffle_config_factory() -> Optional[FileShuffleConfig]:
         return (
             FileShuffleConfig(seed=time.time_ns() % INT32_MAX)
@@ -640,10 +763,11 @@ def _read_datasource_v2(
     list_files_op = ListFiles(
         paths=list(datasource.paths),
         file_indexer=indexer,
-        filesystem=datasource.filesystem,
-        source_paths=list(datasource.paths),
+        filesystem=filesystem,
+        source_paths=list(source_paths),
+        prelisted_file_infos=prelisted_file_infos,
         file_partitioner=partitioner,
-        file_extensions=datasource.file_extensions,
+        file_extensions=file_extensions,
         partition_filter=partition_filter,
         shuffle_config_factory=_shuffle_config_factory,
     )
@@ -655,9 +779,11 @@ def _read_datasource_v2(
         scanner=scanner,
         schema=schema,
         parallelism=parallelism,
+        planned_num_rows=planning_num_rows,
         ray_remote_args=ray_remote_args,
         compute=compute_strategy,
         block_udf=block_udf,
+        block_udf_modified_columns=block_udf_modified_columns,
         input_dependencies=[list_files_op],
     )
 
@@ -795,9 +921,10 @@ def read_datasource(
         placement_group=cur_pg,
     )
 
-    # TODO(hchen/chengsu): Remove the duplicated get_read_tasks call here after
-    # removing LazyBlockList code path.
-    read_tasks = datasource_or_legacy_reader.get_read_tasks(requested_parallelism)
+    # TODO(hchen/chengsu): Remove the duplicated get_read_tasks call here
+    read_tasks = datasource_or_legacy_reader.guarded_get_read_tasks(
+        requested_parallelism
+    )
 
     stats = DatasetStats(
         metadata={
@@ -1123,6 +1250,14 @@ def read_zarr(
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ):
     """Creates a :class:`~ray.data.Dataset` from a Zarr v2 store.
+
+    .. warning::
+
+        Arrays whose metadata declares the numcodecs ``pickle`` codec are
+        refused, because decoding them unpickles chunk bytes from the store,
+        which can execute arbitrary code. Set
+        ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` on all nodes only for
+        stores you trust.
 
     **Output schemas.** ``read_zarr`` produces one of two schemas, selected by
     ``align_axis_0``: long-form or wide-form.
@@ -1508,15 +1643,12 @@ def read_bigquery(
         The maximum query response size is 10GB.
 
     Examples:
-        .. testcode::
-            :skipif: True
-
-            import ray
-            # Users will need to authenticate beforehand (https://cloud.google.com/sdk/gcloud/reference/auth/login)
-            ds = ray.data.read_bigquery(
-                project_id="my_project",
-                query="SELECT * FROM `bigquery-public-data.samples.gsod` LIMIT 1000",
-            )
+        >>> import ray  # doctest: +SKIP_EXAMPLE
+        >>> # Users will need to authenticate beforehand (https://cloud.google.com/sdk/gcloud/reference/auth/login)
+        >>> ds = ray.data.read_bigquery(
+        ...     project_id="my_project",
+        ...     query="SELECT * FROM `bigquery-public-data.samples.gsod` LIMIT 1000",
+        ... )
 
     Args:
         project_id: The name of the associated Google Cloud Project that hosts the dataset to read.
@@ -1588,8 +1720,9 @@ def read_parquet(
     tensor_column_schema: Optional[TensorColumnSchema] = None,
     partition_filter: Optional[PathPartitionFilter] = None,
     partitioning: Optional[Partitioning] = Partitioning("hive"),
+    merge_schema: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
-    include_paths: bool = False,
+    include_paths: Union[bool, str] = False,
     include_row_hash: bool = False,
     file_extensions: Optional[List[str]] = ParquetDatasource._FILE_EXTENSIONS,
     ignore_missing_paths: bool = False,
@@ -1654,26 +1787,19 @@ def read_parquet(
         The Parquet reader also supports projection and filter pushdown, allowing column
         selection and row filtering to be pushed down to the file scan.
 
-        .. testcode::
-
-            from ray.data.expressions import col, lit
-
-            # Create a Dataset by reading a Parquet file, with column selection and
-            # row filtering pushed down to the file scan.
-            ds = (
-                ray.data.read_parquet(
-                    "s3://anonymous@ray-example-data/iris.parquet",
-                )
-                .filter(expr=col("sepal.length") > lit(5.0))
-                .select_columns(["sepal.length", "variety"])
-            )
-
-            ds.show(2)
-
-        .. testoutput::
-
-            {'sepal.length': 5.1, 'variety': 'Setosa'}
-            {'sepal.length': 5.4, 'variety': 'Setosa'}
+        >>> from ray.data.expressions import col, lit
+        >>> # Create a Dataset by reading a Parquet file, with column selection and
+        >>> # row filtering pushed down to the file scan.
+        >>> ds = (
+        ...     ray.data.read_parquet(
+        ...         "s3://anonymous@ray-example-data/iris.parquet",
+        ...     )
+        ...     .filter(expr=col("sepal.length") > lit(5.0))
+        ...     .select_columns(["sepal.length", "variety"])
+        ... )
+        >>> ds.show(2)
+        {'sepal.length': 5.1, 'variety': 'Setosa'}
+        {'sepal.length': 5.4, 'variety': 'Setosa'}
 
         For further arguments you can pass to PyArrow as a keyword argument, see the
         `PyArrow API reference <https://arrow.apache.org/docs/python/generated/\
@@ -1698,9 +1824,9 @@ def read_parquet(
         columns: A list of column names to read. Only the specified columns are
             read during the file scan. Deprecated — use
             :meth:`~ray.data.Dataset.select_columns` on the returned dataset
-            instead. To downselect when ``include_paths`` and/or
-            ``include_row_hash`` are ``True``, list the synthetic ``'path'``
-            / ``'row_hash'`` columns explicitly in your
+            instead. To downselect when ``include_paths`` or
+            ``include_row_hash`` is enabled, list the synthetic path column
+            (``'path'`` by default) and/or ``'row_hash'`` explicitly in your
             ``select_columns([...])`` call to retain them.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
@@ -1719,14 +1845,30 @@ def read_parquet(
             with a custom callback to read only selected partitions of a dataset.
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. Defaults to HIVE partitioning.
+        merge_schema: If ``True``, infer the schema from every eligible Parquet
+            file before returning the Dataset. Defaults to ``False``, which
+            infers from up to 16 files. Requires the V2 datasource and cannot be
+            combined with an explicit ``schema``. See the notes below for cost
+            and file-discovery behavior.
         shuffle: If setting to "files", randomly shuffle input files order before read.
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
-        include_paths: If ``True``, include the path to each file. File paths are
-            stored in the ``'path'`` column. To downselect to fewer columns,
-            use :meth:`~ray.data.Dataset.select_columns` on the returned
-            dataset and include ``'path'`` explicitly in the list to retain
-            it.
+        include_paths: If ``True``, include each file's path in the ``'path'``
+            column. With DataSourceV2, pass a nonempty string to use it as the
+            column name instead. Empty and reserved names raise ``ValueError``; a
+            nonempty string with DataSourceV1 raises ``NotImplementedError``.
+            ``False`` omits the path column. The path column overwrites a
+            same-named file column. For an unpartitioned
+            file, ``include_paths="source_file"`` preserves an existing
+            ``'path'`` column and stores file paths in ``'source_file'``. A
+            custom name other than ``'path'`` raises ``ValueError`` if it
+            matches a path-derived partition column or ``'row_hash'`` when
+            ``include_row_hash=True``. An enabled checkpoint generated ID
+            column must have a distinct name; a collision raises
+            ``InvalidCheckpointingConfig`` when the execution plan is built.
+            To downselect to fewer columns, use
+            :meth:`~ray.data.Dataset.select_columns` and
+            include the chosen path column name explicitly to retain it.
         include_row_hash: If ``True``, include a deterministic hash for each row.
             The hash is a uint64 computed from the source file path and the row's
             output position, making it reproducible across repeated reads of the
@@ -1773,6 +1915,23 @@ def read_parquet(
         :class:`~ray.data.Dataset` producing records read from the specified parquet
         files.
 
+    .. note::
+
+        ``merge_schema=True`` lists all eligible files and reads every footer during
+        planning, which can be expensive for large or remote datasets. Larger
+        eligible reads distribute schema I/O across Ray tasks. A plain count may
+        use row counts recorded during planning. Input files must remain stable:
+        files changed or removed after planning may not be reflected in count.
+        Other counts and row-group indexing read footer metadata during execution.
+        With more than 10,000 candidate files, the reader warns before schema
+        merging. Retained path and size metadata adds O(files) data to serialized
+        lineage.
+
+        The Dataset retains those candidate paths across actions. Files appended
+        after discovery aren't included. Concurrent directory traversal isn't an
+        atomic snapshot, and replacing a file at the same path is outside this
+        guarantee.
+
     .. tip::
 
         If you're reading large Parquet files and getting out-of-memory errors, try
@@ -1815,6 +1974,15 @@ def read_parquet(
             stacklevel=2,
         )
 
+    # Tensor decoding is a known transform of just the declared tensor
+    # columns. If a caller also supplies a custom block UDF, its effects are
+    # unknown and the read operator must retain the full predicate barrier.
+    block_udf_modified_columns = (
+        set(tensor_column_schema)
+        if tensor_column_schema is not None
+        and arrow_parquet_args.get("_block_udf") is None
+        else None
+    )
     arrow_parquet_args = _resolve_parquet_args(
         tensor_column_schema,
         **arrow_parquet_args,
@@ -1825,6 +1993,27 @@ def read_parquet(
     schema = arrow_parquet_args.pop("schema", None)
 
     ctx = DataContext.get_current()
+    if isinstance(include_paths, str):
+        if not include_paths:
+            raise ValueError("`include_paths` column name must be nonempty.")
+        if not ctx.use_datasource_v2:
+            raise NotImplementedError(
+                "A string `include_paths` column name requires DataSourceV2. "
+                "Enable `DataContext.get_current().use_datasource_v2` or set "
+                "`RAY_DATA_USE_DATASOURCE_V2=1` before importing Ray."
+            )
+        path_column_name = include_paths
+    else:
+        path_column_name = "path"
+
+    if merge_schema and schema is not None:
+        raise ValueError("`merge_schema=True` cannot be combined with `schema`.")
+    if merge_schema and not ctx.use_datasource_v2:
+        raise NotImplementedError(
+            "`merge_schema=True` on `read_parquet` requires the V2 datasource. "
+            "Enable it with `ray.data.DataContext.get_current().use_datasource_v2 = True` "
+            "(or set RAY_DATA_USE_DATASOURCE_V2=1)."
+        )
     if ctx.use_datasource_v2:
         # ``tensor_column_schema`` is folded into ``_block_udf`` by
         # ``_resolve_parquet_args`` above; passing that transform through
@@ -1867,16 +2056,16 @@ def read_parquet(
                 )
         select_columns_after_read: Optional[List[str]] = None
         if columns is not None:
-            # V1 ``columns=[...]`` implicitly retained the synthetic
-            # ``"path"`` / ``"row_hash"`` columns when ``include_paths``
-            # / ``include_row_hash`` were set (see
-            # ``ParquetDatasource.get_current_projection``).
-            # ``select_columns([...])`` is literal, so preserve V1's
-            # behavior by appending those columns when applying the
-            # projection on the caller's behalf.
+            # ``list()`` below would split a bare string into characters.
+            if isinstance(columns, str):
+                raise TypeError("`columns` must be a list of strings.")
+            # The deprecated ``columns=`` retains synthesized columns
+            # implicitly, while ``select_columns([...])`` is literal. Append
+            # their configured names to keep that behavior for the default
+            # and custom path column names.
             select_columns_after_read = list(columns)
-            if include_paths and "path" not in select_columns_after_read:
-                select_columns_after_read.append("path")
+            if include_paths and path_column_name not in select_columns_after_read:
+                select_columns_after_read.append(path_column_name)
             if include_row_hash and "row_hash" not in select_columns_after_read:
                 select_columns_after_read.append("row_hash")
             warnings.warn(
@@ -1891,7 +2080,7 @@ def read_parquet(
                 "Use `ray.data.read_parquet(path).filter(expr=expr)` instead."
             )
 
-        from ray.data._internal.datasource_v2.parquet_datasource_v2 import (
+        from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
             ParquetDatasourceV2,
         )
 
@@ -1925,6 +2114,8 @@ def read_parquet(
             concurrency=concurrency,
             partition_filter=partition_filter,
             block_udf=_block_udf,
+            block_udf_modified_columns=block_udf_modified_columns,
+            sample_all_files_for_schema=merge_schema,
         )
         if select_columns_after_read is not None:
             ds = ds.select_columns(select_columns_after_read)
@@ -2191,6 +2382,44 @@ def read_json(
     For JSON file, the whole file is read as one row.
     For JSONL file, each line of file is read as separate row.
 
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. It splits each large
+        uncompressed JSON Lines file into byte ranges read by separate tasks:
+        every such file when ``lines=True``, else only ``.jsonl`` files.
+
+        With ``lines=False`` it parses with ``pyarrow.json``, inferring column
+        types per piece, so a column of whole numbers early in a file and
+        decimals later is int64 in some blocks and double in others. Pieces
+        parse in parallel and each infers its own types, as V1 infers per file,
+        so no piece waits on another to agree on a type. Pass
+        ``parse_options=pyarrow.json.ParseOptions(explicit_schema=...)`` to pin
+        the types. A ``.jsonl`` file is expected to hold newline-delimited JSON
+        objects, one per line. A top-level JSON array, where the whole file is
+        one array instead of one object per line, is read only from a small
+        uncompressed ``.jsonl`` file; a compressed, unknown-size or split one
+        raises.
+
+        With ``lines=True`` it parses with ``pandas.read_json``, as V1 does,
+        and produces pandas blocks, so the schema is known only once a block is
+        read. Each pandas block infers its own types. Strings become timestamps
+        only in columns named like dates, numeric strings become numbers, and
+        integer columns with nulls become floats. Nested objects stay Python
+        objects, and a line that is an array becomes a row with columns ``"0"``,
+        ``"1"``, and so on.
+
+        Files are listed once, before the read, and a large file is split by
+        the sizes from that listing. Don't update or replace files while the
+        dataset executes: a split file that grows is read only up to its listed
+        size, and fails the read if that cuts its last line, a split file that
+        shrinks fails the read, and a replacement of the same size goes
+        unnoticed.
+
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options`` and
+        ``parse_options`` in ``**arrow_json_args``. Any other key raises a
+        ``ValueError`` that lists the supported ones.
+
     Examples:
         Read a JSON file in remote storage.
 
@@ -2234,8 +2463,8 @@ def read_json(
         paths: A single file or directory, or a list of file or directory paths.
             A list of paths can contain both files and directories.
         lines: [Experimental] If ``True``, read files assuming line-delimited JSON.
-            If set, will ignore the ``filesystem``, ``arrow_open_stream_args``, and
-            ``arrow_json_args`` parameters.
+            This mode doesn't support the ``filesystem``, ``arrow_open_stream_args``,
+            or ``arrow_json_args`` parameters.
         filesystem: The PyArrow filesystem
             implementation to read from. These filesystems are specified in the
             `PyArrow docs <https://arrow.apache.org/docs/python/api/\
@@ -2253,7 +2482,12 @@ def read_json(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``. Not supported with ``lines=True``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2263,7 +2497,11 @@ def read_json(
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. By default, this function parses
             `Hive-style partitions <https://athena.guide/articles/\
-                hive-style-partitioning/>`_.
+                hive-style-partitioning/>`_. The partition values from a file's path
+            become columns. If the file also has a column with the same name, the
+            path value must equal the file's values, or reading raises a
+            ``ValueError``: ``country=US/a.jsonl`` with rows containing
+            ``country=CA`` fails.
         include_paths: If ``True``, include the path to each file. File paths are
             stored in the ``'path'`` column.
         ignore_missing_paths: If True, ignores any file paths in ``paths`` that are not
@@ -2294,7 +2532,9 @@ def read_json(
             named remote parameters instead.
         **arrow_json_args: JSON read options to pass to `pyarrow.json.read_json <https://\
             arrow.apache.org/docs/python/generated/pyarrow.json.read_json.html#pyarrow.\
-            json.read_json>`_.
+            json.read_json>`_. The DataSourceV2 reader supports only
+            ``read_options`` and ``parse_options``. Other keys raise a
+            ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """  # noqa: E501
@@ -2307,7 +2547,41 @@ def read_json(
         }
         for param, value in incompatible_params.items():
             if value:
-                raise ValueError(f"`{param}` is not supported when `lines=True`. ")
+                raise ValueError(f"`{param}` is not supported when `lines=True`.")
+
+    from ray.data._internal.datasource_v2.formats.json.json_datasource_v2 import (
+        JsonDatasourceV2,
+    )
+
+    if DataContext.get_current().use_datasource_v2:
+        datasource_v2 = JsonDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            lines=lines,
+            arrow_json_args=arrow_json_args,
+            arrow_open_stream_args=arrow_open_stream_args,
+            filesystem=filesystem,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
 
     file_based_datasource_kwargs = dict(
         filesystem=filesystem,
@@ -2370,6 +2644,7 @@ def read_csv(
     ignore_missing_paths: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
     file_extensions: Optional[List[str]] = None,
+    validate_chunk_boundaries: bool = True,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     # Advanced Ray remote parameters
@@ -2383,6 +2658,35 @@ def read_csv(
     **arrow_csv_args,
 ) -> Dataset:
     """Creates a :class:`~ray.data.Dataset` from CSV files.
+
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. It splits each large
+        uncompressed file into byte ranges read by separate tasks, unless
+        ``parse_options.newlines_in_values`` or ``parse_options.escape_char``
+        is set, ``read_options`` skips rows, or the encoding isn't UTF-8.
+        Each piece of a split file parses with its own file's header line.
+        Column types are inferred per piece, so :meth:`Dataset.schema` before
+        execution is a guess from the first about 1 MiB of up to 16 sampled
+        files, and one file's pieces can produce different types for the same
+        column. Pieces parse in parallel and each infers its own types, as V1
+        infers per file, so no piece waits on another to agree on a type. By
+        default, a boundary between pieces that falls inside a quoted value
+        raises ``ValueError``. PyArrow handles the final record at EOF.
+        Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
+        to read files containing quoted newlines without splitting them.
+
+        Files are listed once, before the read, and a large file is split by
+        the sizes from that listing. Don't update or replace files while the
+        dataset executes: a split file that grows is read only up to its listed
+        size, and fails the read if that cuts its last line, a split file that
+        shrinks fails the read, and a replacement of the same size goes
+        unnoticed.
+
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options``,
+        ``parse_options`` and ``convert_options`` in ``**arrow_csv_args``. Any
+        other key raises a ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a file in remote storage.
@@ -2450,7 +2754,13 @@ def read_csv(
 
         >>> ray.data.read_csv("s3://anonymous@ray-example-data/different-extensions/",
         ...     file_extensions=["csv"])
-        Dataset(num_rows=?, schema=Unknown schema)
+        shape: (?, 2)
+        ╭───────┬───────╮
+        │ a     ┆ b     │
+        │ ---   ┆ ---   │
+        │ int64 ┆ int64 │
+        ╰───────┴───────╯
+        (Dataset isn't materialized)
 
     Args:
         paths: A single file or directory, or a list of file or directory paths.
@@ -2472,7 +2782,12 @@ def read_csv(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2480,7 +2795,11 @@ def read_csv(
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. By default, this function parses
             `Hive-style partitions <https://athena.guide/articles/\
-                hive-style-partitioning/>`_.
+                hive-style-partitioning/>`_. The partition values from a file's path
+            become columns. If the file also has a column with the same name, the
+            path value must equal the file's values, or reading raises a
+            ``ValueError``: ``country=US/a.csv`` with rows containing
+            ``country=CA`` fails.
         include_paths: If ``True``, include the path to each file. File paths are
             stored in the ``'path'`` column.
         ignore_missing_paths: If True, ignores any file paths in ``paths`` that are not
@@ -2489,6 +2808,12 @@ def read_csv(
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
         file_extensions: A list of file extensions to filter files by.
+        validate_chunk_boundaries: Check whether a boundary between byte-range
+            chunks falls inside a quoted field. Defaults to True. Set to False
+            to skip this check when the producer guarantees one physical line
+            per record. If a quoted field spans a chunk boundary, disabling the
+            check can silently produce incorrect rows. Applies only to DataSourceV2
+            split reads.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
@@ -2511,10 +2836,48 @@ def read_csv(
         **arrow_csv_args: CSV read options to pass to
             `pyarrow.csv.open_csv <https://arrow.apache.org/docs/python/generated/\
             pyarrow.csv.open_csv.html#pyarrow.csv.open_csv>`_
-            when opening CSV files.
+            when opening CSV files. The DataSourceV2 reader supports only
+            ``read_options``, ``parse_options`` and ``convert_options``. Other
+            keys raise a ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """
+    from ray.data._internal.datasource_v2.formats.csv.csv_datasource_v2 import (
+        CsvDatasourceV2,
+    )
+
+    if not isinstance(validate_chunk_boundaries, bool):
+        raise TypeError("validate_chunk_boundaries must be a bool")
+
+    if DataContext.get_current().use_datasource_v2:
+        datasource_v2 = CsvDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            arrow_csv_args=arrow_csv_args,
+            arrow_open_stream_args=arrow_open_stream_args,
+            validate_chunk_boundaries=validate_chunk_boundaries,
+            filesystem=filesystem,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
 
     datasource = CSVDatasource(
         paths,
@@ -2579,6 +2942,15 @@ def read_text(
     """Create a :class:`~ray.data.Dataset` from lines stored in text files.
 
     The column name default to "text".
+
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`. If you encounter a
+        DataSourceV2 limitation, use the V1 reader by setting
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray. This shared setting also affects ``read_parquet()`` and
+        ``read_orc()``.
 
     Examples:
         Read a file in remote storage.
@@ -2657,6 +3029,39 @@ def read_text(
         :class:`~ray.data.Dataset` producing lines of text read from the specified
         paths.
     """
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
+            TextDatasourceV2,
+        )
+
+        datasource_v2 = TextDatasourceV2(
+            paths=_normalize_paths_to_strings(paths),
+            encoding=encoding,
+            drop_empty_lines=drop_empty_lines,
+            filesystem=filesystem,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+            open_stream_args=arrow_open_stream_args,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
 
     datasource = TextDatasource(
         paths,
@@ -2840,6 +3245,7 @@ def read_orc(
     file_extensions: Optional[List[str]] = ORCDatasource._FILE_EXTENSIONS,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
+    merge_schema: bool = False,
     # Advanced Ray remote parameters
     label_selector: Optional[Dict[str, str]] = None,
     fallback_strategy: Optional[List[Dict[str, Any]]] = None,
@@ -2850,6 +3256,17 @@ def read_orc(
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ) -> Dataset:
     """Create a :class:`~ray.data.Dataset` from records stored in ORC files.
+
+    Note:
+        The DataSourceV2 reader is selected through the ``use_datasource_v2``
+        setting of :class:`~ray.data.context.DataContext`.
+        By default, it samples file schemas and may omit columns absent from the
+        sample. Use ``merge_schema=True`` to infer from all eligible files.
+        If you encounter a DataSourceV2 limitation, use the V1 reader by
+        setting ``ray.data.DataContext.get_current().use_datasource_v2 = False``,
+        or ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray. This shared setting also affects ``read_parquet()`` and
+        ``read_delta()``.
 
     Examples:
         Read an ORC file in remote storage or local storage.
@@ -2903,6 +3320,10 @@ def read_orc(
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources. You shouldn't manually set this
             value in most cases.
+        merge_schema: If ``True``, infer the schema from every eligible ORC file
+            before returning the Dataset. Defaults to ``False``, which infers from
+            up to 16 files. Requires the V2 datasource. See the notes below for cost
+            and file-discovery behavior.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -2917,7 +3338,64 @@ def read_orc(
             named remote parameters instead.
     Returns:
         :class:`~ray.data.Dataset` holding records from the ORC files.
+
+    .. note::
+
+        ``merge_schema=True`` lists all eligible files and reads their schemas
+        during planning, which can be expensive for large or remote datasets.
+        Larger eligible reads distribute schema I/O across bounded Ray tasks.
+        Execution reads ORC metadata again.
+        With more than 10,000 candidate files, Ray warns before schema merging.
+        Retained path and size metadata adds O(files) data to serialized lineage.
+
+        The Dataset retains those candidate paths across actions. Files appended
+        after discovery aren't included. Concurrent directory traversal isn't an
+        atomic snapshot, and replacing a file at the same path is outside this
+        guarantee. This option uses the existing schema unifier and reader; it
+        doesn't add support for otherwise unsupported schema changes. In particular,
+        evolved nested struct fields can fail at read time on PyArrow 17 (see
+        https://github.com/ray-project/ray/issues/67064).
     """
+
+    ctx = DataContext.get_current()
+    if merge_schema and not ctx.use_datasource_v2:
+        raise NotImplementedError(
+            "`merge_schema=True` on `read_orc` requires the V2 datasource. "
+            "Enable it with `ray.data.DataContext.get_current().use_datasource_v2 = True` "
+            "(or set RAY_DATA_USE_DATASOURCE_V2=1)."
+        )
+
+    if ctx.use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
+            OrcDatasourceV2,
+        )
+
+        datasource = OrcDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            filesystem=filesystem,
+            partitioning=partitioning,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            include_paths=include_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+            sample_all_files_for_schema=merge_schema,
+        )
 
     datasource = ORCDatasource(
         paths,
@@ -3204,6 +3682,8 @@ def read_mcap(
     time_range: Optional[Union[Tuple[int, int], TimeRange]] = None,
     message_types: Optional[Union[List[str], Set[str]]] = None,
     include_metadata: bool = True,
+    log_time_order: bool = True,
+    include_row_id: bool = False,
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
@@ -3231,6 +3711,36 @@ def read_mcap(
     MCAP is a format commonly used in robotics and autonomous systems for storing
     ROS2 messages and other time-series data. This reader provides predicate pushdown
     optimization for efficient filtering by topics, time ranges, and message types.
+
+    Each row is one message. The ``data`` column holds decoded JSON values when
+    every selected topic is JSON-encoded, and the raw payload bytes otherwise.
+    To decode the JSON topics of a recording that also has other encodings,
+    select them with ``topics`` or ``message_types``. JSON values are typed from
+    the values each read task holds: a field that only some files have is null
+    in the other rows, and a field whose type differs between files, such as a
+    number in one and a string in another, fails where their rows are combined.
+    On the V2 datasource, ``Dataset.schema()`` types them before reading, from
+    the selected messages of the first chunk that holds one. A field that first
+    appears in a later chunk or file is missing from that schema.
+
+    By default, ``read_mcap`` reads through the V2 datasource
+    (``DataContext.use_datasource_v2``). Its rows differ from the legacy reader's
+    in three ways:
+
+    - ``schema_data`` and the new ``channel_metadata`` column are
+      dictionary-encoded, so a block stores each channel's values once. pandas
+      shows them as category columns. Cast them to ``binary`` and ``string``
+      before you group by them or write blocks from several read tasks into one
+      Arrow IPC file. Cast ``schema_data`` before you mix this output with the
+      legacy reader's in one Parquet folder.
+    - A large file is split across read tasks. Its messages keep ``log_time``
+      order across the whole file, and files come out in the order they were
+      listed, only with ``DataContext.execution_options.preserve_order``.
+    - ``override_num_blocks`` has no effect.
+
+    To use the legacy reader, set ``DataContext.get_current().use_datasource_v2``
+    to ``False`` or set ``RAY_DATA_USE_DATASOURCE_V2=0``. This also moves
+    ``read_parquet`` back to its legacy reader.
 
     Examples:
         :noindex:
@@ -3275,6 +3785,14 @@ def read_mcap(
         ...     include_paths=True # doctest: +SKIP
         ... ) # doctest: +SKIP
 
+        Store ``schema_data`` as plain bytes, as the legacy reader does.
+
+        >>> import pyarrow as pa # doctest: +SKIP
+        >>> def plain_schema_data(t: pa.Table) -> pa.Table: # doctest: +SKIP
+        ...     i = t.schema.get_field_index("schema_data") # doctest: +SKIP
+        ...     return t.set_column(i, "schema_data", t["schema_data"].cast(pa.binary())) # doctest: +SKIP
+        >>> ds = ds.map_batches(plain_schema_data, batch_format="pyarrow") # doctest: +SKIP
+
     Args:
         paths: A single file or directory, or a list of file or directory paths.
             A list of paths can contain both files and directories.
@@ -3287,6 +3805,38 @@ def read_mcap(
             include. Only messages with matching schema names will be read.
         include_metadata: Whether to include MCAP metadata fields in the output.
             Defaults to True. When True, includes schema, channel, and message metadata.
+            On the V2 datasource, ``channel_metadata`` holds each channel's
+            metadata map as JSON text with sorted keys, such as ROS 2's
+            ``offered_qos_profiles``; read it with ``json.loads``. It and
+            ``schema_data`` are dictionary-encoded, so a block stores each of a
+            channel's values once.
+        log_time_order: Whether each file's messages come out in ascending
+            ``log_time`` order. Defaults to True. Messages with equal log times
+            keep the order they were written in. If False, messages come in the
+            order they were written. ``False`` requires the V2 datasource. On
+            the V2 datasource (``DataContext.use_datasource_v2``), a read task
+            holds about ``RAY_DATA_MCAP_BIN_PACKING_BYTES`` of estimated read
+            memory (128 MiB by default). A large file is split across several
+            tasks, and small files can share one. Each task returns each of its
+            files in order, but tasks finish in any order, so a split file is in
+            order only within each task. With
+            ``DataContext.execution_options.preserve_order``, files come out in
+            the order they were listed, and with ``log_time_order`` they are not
+            split: each file is read by one task, so it comes out in order from
+            start to end. That task holds the chunks that overlap in time
+            together, so a file whose chunks all overlap is held whole. A file
+            without a chunk index is always read by one task, which holds its
+            selected messages in memory to sort them.
+        include_row_id: If ``True``, add a ``row_id`` column with a deterministic
+            id per message, built from the file path and the message's position
+            in the file. A message gets the same id on every run, however the
+            read is split into tasks, so the column can serve as the
+            ``id_column`` of a :class:`~ray.data.checkpoint.CheckpointConfig`.
+            Turned on automatically when the current checkpoint config's
+            ``id_column`` is ``row_id``. Requires the V2 datasource
+            (``DataContext.use_datasource_v2``). ``read_mcap`` refuses
+            ``CheckpointConfig(generated_id_column=...)``, which only
+            ``read_parquet`` supports.
         filesystem: The PyArrow filesystem implementation to read from.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
@@ -3313,7 +3863,9 @@ def read_mcap(
         override_num_blocks: Override the number of output blocks from all read tasks.
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources. You shouldn't manually set this
-            value in most cases.
+            value in most cases. The V2 datasource ignores it and logs a warning: it
+            sizes each read task by bytes instead, about 128 MiB by default
+            (``RAY_DATA_MCAP_BIN_PACKING_BYTES``).
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -3342,6 +3894,82 @@ def read_mcap(
                 f"{time_range}"
             )
         time_range = TimeRange(start_time=time_range[0], end_time=time_range[1])
+
+    ctx = DataContext.get_current()
+    checkpoint_config = ctx.checkpoint_config
+    if checkpoint_config is not None and checkpoint_config.has_generated_id_column:
+        from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
+
+        raise InvalidCheckpointingConfig(
+            "`CheckpointConfig(generated_id_column=...)` works only with "
+            "`read_parquet`. For `read_mcap`, use "
+            '`CheckpointConfig(id_column="row_id")`. Its `row_id` column gives '
+            "each message an id that stays the same on every run."
+        )
+    from ray.data._internal.datasource_v2.formats.mcap.mcap_options import (
+        ROW_ID_COLUMN,
+    )
+
+    if checkpoint_config is not None and checkpoint_config.id_column == ROW_ID_COLUMN:
+        # A checkpoint keyed on ``row_id`` needs the column in the read output.
+        include_row_id = True
+    if ctx.use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.mcap.mcap_datasource_v2 import (
+            _BIN_PACKING_BYTES,
+            MCAPDatasourceV2,
+        )
+
+        num_blocks = _get_num_output_blocks(parallelism, override_num_blocks)
+        if num_blocks != -1:
+            given = (
+                "parallelism" if override_num_blocks is None else "override_num_blocks"
+            )
+            logger.warning(
+                f"`read_mcap` ignores `{given}` with the V2 datasource. It sizes "
+                f"each read task by bytes instead, about "
+                f"{_BIN_PACKING_BYTES / 2**20:g} MiB "
+                "(RAY_DATA_MCAP_BIN_PACKING_BYTES)."
+            )
+        datasource_v2 = MCAPDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            topics=topics,
+            time_range=time_range,
+            message_types=message_types,
+            include_metadata=include_metadata,
+            log_time_order=log_time_order,
+            include_row_id=include_row_id,
+            include_paths=include_paths,
+            filesystem=filesystem,
+            partitioning=partitioning,
+            partition_filter=partition_filter,
+            file_extensions=file_extensions,
+            ignore_missing_paths=ignore_missing_paths,
+            shuffle=shuffle,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=num_blocks,
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
+
+    if not log_time_order or include_row_id:
+        raise NotImplementedError(
+            "`log_time_order=False`, `include_row_id` and a checkpoint keyed on "
+            "`row_id` on `read_mcap` require the V2 datasource. Enable it with "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = True` "
+            "(or set RAY_DATA_USE_DATASOURCE_V2=1)."
+        )
 
     datasource = MCAPDatasource(
         paths,
@@ -3381,7 +4009,7 @@ def read_lerobot(
     root: Union[str, List[str]],
     *,
     episodes: Optional[List[int]] = None,
-    read_granularity: Literal["file", "episode"] = "file",
+    read_granularity: Literal["file", "episode", "dataset"] = "file",
     filesystem: Optional[
         "pyarrow.fs.FileSystem | fsspec.spec.AbstractFileSystem"
     ] = None,
@@ -3479,6 +4107,18 @@ def read_lerobot(
             per file group, so each file is opened once; ``"episode"`` emits one
             task per episode. Use ``override_num_blocks`` to tune the final
             number of output blocks.
+
+            ``"dataset"`` reads at the granularity of entire LeRobot datasets
+            and is intended for reading a very large number of them. It defers
+            all per-dataset metadata resolution to the read tasks -- only the
+            first root is resolved on the driver, for a representative schema --
+            so planning stays cheap as the root count grows. A dataset is the
+            atomic read unit and is never split across tasks, so this mode emits
+            at most one task per dataset and ``override_num_blocks`` may not
+            exceed the number of datasets. All roots must be homogeneous with
+            the first (same ``video_keys`` / ``image_keys`` / ``fps`` /
+            non-camera features); unlike the other granularities this is not
+            pre-checked on the driver.
         filesystem: Filesystem for reading metadata and parquet. A pyarrow
             ``FileSystem`` (wrapped internally with ``ArrowFSWrapper``) or an
             fsspec ``AbstractFileSystem``. By default it is selected from the URI
@@ -3563,23 +4203,65 @@ def read_lerobot(
         A :class:`~ray.data.Dataset` of fully-decoded frames with state, action,
         camera, task, and metadata columns.
     """
-    datasource = LeRobotDatasource(
-        root=root,
-        episodes=episodes,
-        read_granularity=read_granularity,
-        filesystem=filesystem,
-        storage_options=storage_options,
-        frame_tolerance_s=frame_tolerance_s,
-        delta_timestamps=delta_timestamps,
-        delta_tolerance_s=delta_tolerance_s,
-    )
-    if override_num_blocks is None:
-        # Default to one read task per video-file group. Ray's generic
-        # block-count floor would over-split a video read, where each split
-        # re-opens a file and re-inits a torchcodec decoder -- a cost a small
-        # dataset can't amortize. An explicit override_num_blocks still
-        # splits/merges from this base (e.g. to parallelize a monolithic mp4).
-        override_num_blocks = datasource.default_num_blocks()
+    # Validated here rather than only in ``LeRobotDatasource`` so the message
+    # lists every granularity this API accepts -- the datasource proper never
+    # sees ``"dataset"``, and keeps its own (narrower) check for direct use.
+    valid_granularities = ("file", "episode", "dataset")
+    if read_granularity not in valid_granularities:
+        raise ValueError(
+            f"read_granularity must be one of {list(valid_granularities)}, got "
+            f"{read_granularity!r}."
+        )
+
+    if read_granularity == "dataset":
+        # A dataset is the atomic read unit here and is never split across
+        # tasks, so per-dataset metadata resolution is deferred to the read
+        # tasks and at most ``num_datasets`` tasks are produced.
+        datasource = LeRobotPerDatasetDatasource(
+            root,
+            episodes=episodes,
+            filesystem=filesystem,
+            storage_options=storage_options,
+            frame_tolerance_s=frame_tolerance_s,
+            delta_timestamps=delta_timestamps,
+            delta_tolerance_s=delta_tolerance_s,
+        )
+        if (
+            override_num_blocks is not None
+            and override_num_blocks > datasource.num_datasets
+        ):
+            # Fail loudly rather than silently delivering fewer blocks than
+            # requested.
+            raise ValueError(
+                f"override_num_blocks={override_num_blocks} is greater than the "
+                f"number of datasets ({datasource.num_datasets}). "
+                f"read_granularity='dataset' produces at most one read task per "
+                f"dataset, so it cannot deliver {override_num_blocks} blocks. Set "
+                f"override_num_blocks <= {datasource.num_datasets}, or use "
+                f"read_granularity='episode' or 'file' to split within a dataset."
+            )
+        # Do NOT default override_num_blocks to a per-dataset count here: with a
+        # very large number of datasets that would create as many blocks.
+        # Leaving it None lets Ray pick a bounded parallelism (the datasource
+        # reports a None size estimate; see estimate_inmemory_data_size).
+    else:
+        datasource = LeRobotDatasource(
+            root=root,
+            episodes=episodes,
+            read_granularity=read_granularity,
+            filesystem=filesystem,
+            storage_options=storage_options,
+            frame_tolerance_s=frame_tolerance_s,
+            delta_timestamps=delta_timestamps,
+            delta_tolerance_s=delta_tolerance_s,
+        )
+        if override_num_blocks is None:
+            # Default to one read task per video-file group. Ray's generic
+            # block-count floor would over-split a video read, where each split
+            # re-opens a file and re-inits a torchcodec decoder -- a cost a small
+            # dataset can't amortize. An explicit override_num_blocks still
+            # splits/merges from this base (e.g. to parallelize a monolithic mp4).
+            override_num_blocks = datasource.default_num_blocks()
     return read_datasource(
         datasource,
         num_cpus=num_cpus,
@@ -3630,6 +4312,14 @@ def read_webdataset(
 ) -> Dataset:
     """Create a :class:`~ray.data.Dataset` from
     `WebDataset <https://github.com/webdataset/webdataset>`_ files.
+
+    Note:
+        With ``DataContext.use_datasource_v2`` enabled:
+
+        - A field whose dtype differs between samples can fail the read.
+        - The default decoder returns grayscale images as ``(H, W, 1)``.
+        - Arrays in one field whose number of dimensions differs between
+          samples, such as ``.npy`` members, can get a leading axis of size 1.
 
     Args:
         paths: A single file/directory path or a list of file/directory paths.
@@ -3691,6 +4381,43 @@ def read_webdataset(
 
     .. _tf.train.Example: https://www.tensorflow.org/api_docs/python/tf/train/Example
     """  # noqa: E501
+
+    ctx = DataContext.get_current()
+    if ctx.use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.webdataset.webdataset_datasource_v2 import (
+            WebDatasetDatasourceV2,
+        )
+
+        datasource_v2 = WebDatasetDatasourceV2(
+            paths=paths if isinstance(paths, list) else [paths],
+            filesystem=filesystem,
+            decoder=decoder,
+            fileselect=fileselect,
+            filerename=filerename,
+            suffixes=suffixes,
+            verbose_open=verbose_open,
+            expand_json=expand_json,
+            include_paths=include_paths,
+            file_extensions=file_extensions,
+            shuffle=shuffle,
+            open_stream_args=arrow_open_stream_args,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            partition_filter=partition_filter,
+        )
 
     datasource = WebDatasetDatasource(
         paths,
@@ -3869,6 +4596,279 @@ def read_binary_files(
 
 
 @PublicAPI(stability="alpha")
+def read_hive(
+    table: Optional[str] = None,
+    *,
+    connection_factory: Callable[[], Connection],
+    query: Optional[str] = None,
+    schema: Optional["pyarrow.Schema"] = None,
+    user: Optional[str] = None,
+    limit: Optional[int] = None,
+    read_mode: Literal["hs2", "direct"] = "hs2",
+    filesystem: Optional["pyarrow.fs.FileSystem"] = None,
+    merge_schema: bool = False,
+    num_cpus: Optional[float] = None,
+    memory: Optional[float] = None,
+    resources: Optional[Dict[str, float]] = None,
+    label_selector: Optional[Dict[str, str]] = None,
+    fallback_strategy: Optional[List[Dict[str, Any]]] = None,
+    runtime_env: Optional[Dict[str, Any]] = None,
+    override_num_blocks: Optional[int] = None,
+) -> Dataset:
+    """Read a Hive table or trusted SQL query into a Dataset.
+
+    Install the optional ``impyla`` package on the driver. The default HS2
+    mode also needs it on the read worker; direct workers use native file
+    and filesystem dependencies instead.
+    Configure authentication, transport, and TLS certificate verification in
+    ``connection_factory``. ``GSSAPI`` also requires ``impyla[kerberos]`` and
+    Kerberos credentials on those nodes.
+    The real-server integration test covers ``PLAIN`` with HiveServer2 in
+    server mode ``NONE``. It doesn't cover ``NOSASL`` or ``GSSAPI``.
+
+    .. note::
+
+        Query reads require an explicit Arrow schema. DataSourceV2 planning
+        needs it on the driver before the read worker executes the query.
+        See `issue #66840 <https://github.com/ray-project/ray/issues/66840>`_
+        for optional schema inference from the same query execution.
+        In HS2 mode, table schema inference checks every column before Dataset
+        optimization. If a table has unsupported column types, use ``query``
+        to select supported columns and provide a matching schema, even when
+        you need only a subset of the table columns.
+
+        In ``read_mode="hs2"``, each Dataset execution runs at most one
+        HiveServer2 data query in one Ray task. Ray doesn't retry failed
+        HS2 reads. With the default error
+        tolerance, a read error or worker loss fails that Dataset execution.
+        This API preserves ``DataContext.max_errored_blocks``. If you allow
+        block errors, execution can skip failed output and return an
+        incomplete result. For table reads, Ray pushes required columns and
+        ``Dataset.limit()`` into HiveServer2 when the operation order permits.
+        Ray pushes supported parts of top-level AND predicates, including integer
+        comparisons, equality between Hive STRING columns and string literals,
+        and null checks on simple column names. OR and NOT expressions must be
+        translatable as a whole. Ray evaluates remaining filters before any later
+        limit. Ray sends query SQL unchanged.
+        The ``limit`` argument adds a SQL ``LIMIT`` for table reads.
+        The HiveServer2 reader ignores ``override_num_blocks`` with a warning
+        to preserve streaming. Output blocks follow Ray's normal block-sizing
+        policy. This parameter doesn't parallelize the HiveServer2 query.
+
+        The reader attempts to cancel the HiveServer2 operation and close its
+        cursor and connection when reading ends. Closing a Dataset iterator
+        can force Ray to stop the read worker before Python cleanup runs.
+        Immediate operation cancellation or explicit connection cleanup isn't
+        guaranteed.
+
+        For projections containing special column names, Ray reads all columns
+        and selects the requested columns locally.
+
+    Notes:
+        Direct reads retain Hive's schema. Widening supports only signed
+        integers, FLOAT to DOUBLE, and same-scale DECIMAL precision increases,
+        including supported ARRAY/MAP/STRUCT types. Top-level CHAR/VARCHAR
+        enforce lengths, with padding for CHAR; nested CHAR/VARCHAR is unsupported.
+        TIMESTAMP uses timezone-naive microseconds, rounded down even before
+        the Unix epoch.
+        Filters use converted values.
+
+        Parquet uses names. ORC uses session settings:
+        ``orc.force.positional.evolution=true`` selects top-level positions;
+        ``orc.schema.evolution.case.sensitive`` controls names. ORC requires
+        ``hive.exec.schema.evolution=true`` and
+        ``orc.force.positional.evolution.level=1``. Files whose top-level names
+        all match ``_col[0-9]+`` follow the session's missing-schema policy.
+        Nested fields use names. Missing columns become typed NULLs; extras
+        are ignored.
+
+        Parquet schema checks add footer I/O that can repeat across splits
+        and delay first output.
+
+    Examples:
+
+        Read a table or a query result. These examples assume
+        ``analytics.events`` has exactly two columns, ``id BIGINT`` and
+        ``name STRING``, in that order. The ``SELECT *`` example assumes
+        HiveServer2 returns ``events.id`` and ``events.name`` as result labels.
+        Match the labels returned by your HiveServer2 instance.
+
+        >>> import os  # doctest: +SKIP_EXAMPLE
+        >>> import pyarrow as pa
+        >>> import ray
+        >>> def create_connection():
+        ...     from impala.dbapi import connect
+        ...     return connect(
+        ...         host="hive.example.com",
+        ...         port=10000,
+        ...         auth_mechanism="PLAIN",
+        ...         user="reader",
+        ...         password=os.environ["HIVE_NONE_PLACEHOLDER"],
+        ...         retries=1,
+        ...     )
+        >>> table_ds = ray.data.read_hive(
+        ...     "analytics.events", connection_factory=create_connection
+        ... )
+        >>> query_ds = ray.data.read_hive(
+        ...     query="SELECT * FROM analytics.events",
+        ...     schema=pa.schema(
+        ...         [("events.id", pa.int64()), ("events.name", pa.string())]
+        ...     ),
+        ...     connection_factory=create_connection,
+        ... )
+        >>> # Use explicit SQL aliases to choose unqualified result labels.
+        >>> aliased_query_ds = ray.data.read_hive(
+        ...     query=(
+        ...         "SELECT id AS event_id, name AS event_name "
+        ...         "FROM analytics.events"
+        ...     ),
+        ...     schema=pa.schema(
+        ...         [("event_id", pa.int64()), ("event_name", pa.string())]
+        ...     ),
+        ...     connection_factory=create_connection,
+        ... )
+
+    Args:
+        table: The Hive table to read, optionally qualified as
+            ``database.table``. Specify exactly one of ``table`` and ``query``.
+        connection_factory: A serializable function that takes no arguments and
+            returns a new Impyla HiveServer2 connection on each call. In HS2
+            mode, Ray calls it on the driver for table metadata and on the read
+            worker for data. Query reads with an explicit schema only call it
+            on the read worker. In direct mode, Ray calls it only on the driver
+            for table metadata; workers read the filesystem directly.
+            Ray closes each returned connection. Configure authentication, TLS
+            verification, and client retries in the factory. Read credentials
+            inside the factory to avoid capturing them in its serialized state.
+            Dependencies, credentials, and certificate files must be available
+            wherever the factory runs.
+        query: A trusted, row-producing SQL query. Specify exactly one of
+            ``table`` and ``query``. The query is sent to HiveServer2 as given
+            and must return a result set.
+        schema: The Arrow schema for a query read. Column names must match the
+            HiveServer2 result labels, case-insensitively and in order. Hive may
+            prefix ``SELECT *`` result labels with the table name or alias. Use
+            those labels in the schema or alias the columns in your query. Table
+            reads infer their schema from HiveServer2 metadata; ``schema`` is
+            only supported for query reads. Field types must use a supported
+            Arrow mapping. Hive ``TIMESTAMP`` maps to ``pa.timestamp("us")``
+            without a time zone; sub-microsecond precision is truncated.
+        user: The HiveServer2 session user or proxy user passed to
+            ``connection.cursor(user=user)``. If omitted, Impyla uses the
+            operating system username. Configure the authentication user
+            separately in ``connection_factory``.
+        limit: The maximum number of rows to read from a table. ``0`` skips
+            data scanning. HS2 mode sends it as SQL; direct mode uses Ray's
+            global limit. This argument isn't supported for query reads.
+        read_mode: ``"hs2"`` preserves the single-query HiveServer2 path.
+            ``"direct"`` uses native Parquet/ORC readers for nonpartitioned,
+            non-ACID tables. Queries, custom SerDes, Iceberg/Delta/Hudi, and
+            Parquet positional access are unsupported. The driver validates
+            Hive metadata before file planning. See Notes for compatibility.
+        filesystem: The direct-mode filesystem, inferred from LOCATION if omitted.
+            Driver and workers need storage credentials, network access and
+            client dependencies; storage access doesn't inherit HS2 policies.
+            HDFS needs Hadoop/libhdfs; S3 uses the filesystem's credentials.
+        merge_schema: In direct mode, ``True`` reads all eligible file schemas
+            on the driver before returning the Dataset and retains their paths
+            and sizes. ``False`` (default) samples up to 16 files and may miss
+            incompatible files. Mixed Parquet timestamp units can fail in Arrow
+            before Hive conversion. Native schema-evolution and retry limits
+            apply; errors never replay through HS2. Full inference adds driver
+            I/O and O(files) serialized lineage. Retained paths aren't an atomic
+            snapshot and don't protect against same-path replacements.
+            See https://github.com/ray-project/ray/issues/67040 for
+            planning optimizations.
+        num_cpus: The number of CPUs to reserve for the read task.
+        memory: The heap memory in bytes to reserve for the read task.
+        resources: Custom resources to reserve for the read task, expressed as
+            a mapping from resource name to quantity.
+        label_selector: Labels required on the node where the read task runs.
+        fallback_strategy: Alternative label requirements that Ray tries in
+            order if ``label_selector`` can't be satisfied.
+        runtime_env: The runtime environment to use for the read task.
+        override_num_blocks: An output block-count hint. The HiveServer2
+            reader ignores this hint and logs a warning when you supply a
+            value. Output blocks follow Ray's normal block-sizing policy.
+            Direct mode forwards this hint to native read planning. This
+            parameter doesn't add HiveServer2 query parallelism.
+
+    Returns:
+        A :class:`Dataset` containing the Hive table or query results.
+    """
+    if read_mode not in ("hs2", "direct"):
+        raise ValueError("read_mode must be 'hs2' or 'direct'")
+    if not isinstance(merge_schema, bool):
+        raise TypeError("merge_schema must be a bool")
+    if read_mode == "hs2" and (filesystem is not None or merge_schema):
+        raise ValueError("filesystem and merge_schema require read_mode='direct'")
+    if override_num_blocks is not None and (
+        isinstance(override_num_blocks, bool)
+        or not isinstance(override_num_blocks, int)
+        or override_num_blocks < 1
+    ):
+        raise ValueError("override_num_blocks must be a positive integer")
+
+    from ray.data._internal.datasource_v2.formats.hive.hive_datasource_v2 import (
+        HiveDatasourceV2,
+    )
+
+    spec = HiveReadSpec(
+        connection_factory=connection_factory,
+        user=user,
+        table=table,
+        query=query,
+        schema=schema,
+        limit=limit,
+    )
+    if read_mode == "direct":
+        from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
+            HiveDirectDatasource,
+            read_file_table_metadata,
+        )
+
+        source = HiveDirectDatasource(
+            read_file_table_metadata(spec),
+            filesystem=filesystem,
+            merge_schema=merge_schema,
+        )
+        dataset = _read_datasource_v2(
+            source,
+            parallelism=override_num_blocks or -1,
+            num_cpus=num_cpus,
+            memory=memory,
+            resources=resources,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            runtime_env=runtime_env,
+        )
+        if source.column_renames:
+            dataset = dataset.rename_columns(source.column_renames)
+        expressions = source.column_expressions()
+        if expressions:
+            dataset = dataset.with_columns(expressions)
+        return dataset.limit(limit) if limit is not None else dataset
+    if override_num_blocks is not None:
+        logger.warning(
+            "The `override_num_blocks` argument is ignored by read_hive to "
+            "preserve streaming. Output blocks follow Ray's normal "
+            "block-sizing policy."
+        )
+    dataset = _read_datasource_v2(
+        HiveDatasourceV2(spec),
+        parallelism=1,
+        num_cpus=num_cpus,
+        memory=memory,
+        resources=resources,
+        label_selector=label_selector,
+        fallback_strategy=fallback_strategy,
+        runtime_env=runtime_env,
+        ray_remote_args={"max_retries": 0},
+    )
+    return dataset
+
+
+@PublicAPI(stability="alpha")
 def read_sql(
     sql: str,
     connection_factory: Callable[[], Connection],
@@ -3908,50 +4908,44 @@ def read_sql(
         executed in a single task.
 
     Examples:
-
         For examples of reading from larger databases like MySQL and PostgreSQL, see
-        :ref:`Reading from SQL Databases <reading_sql>`.
+        :ref:`Read SQL databases <reading_sql>`.
 
-        .. testcode::
-
-            import sqlite3
-
-            import ray
-
-            # Create a simple database
-            connection = sqlite3.connect("example.db")
-            connection.execute("CREATE TABLE movie(title, year, score)")
-            connection.execute(
-                \"\"\"
-                INSERT INTO movie VALUES
-                    ('Monty Python and the Holy Grail', 1975, 8.2),
-                    ("Monty Python Live at the Hollywood Bowl", 1982, 7.9),
-                    ("Monty Python's Life of Brian", 1979, 8.0),
-                    ("Rocky II", 1979, 7.3)
-                \"\"\"
-            )
-            connection.commit()
-            connection.close()
-
-            def create_connection():
-                return sqlite3.connect("example.db")
-
-            # Get all movies
-            ds = ray.data.read_sql("SELECT * FROM movie", create_connection)
-            # Get movies after the year 1980
-            ds = ray.data.read_sql(
-                "SELECT title, score FROM movie WHERE year >= 1980", create_connection
-            )
-            # Get the number of movies per year
-            ds = ray.data.read_sql(
-                "SELECT year, COUNT(*) FROM movie GROUP BY year", create_connection
-            )
-
-        .. testcode::
-            :hide:
-
-            import os
-            os.remove("example.db")
+        >>> import os
+        >>> import sqlite3
+        >>> import tempfile
+        >>> import ray
+        >>> # Create a simple database
+        >>> db_dir = tempfile.TemporaryDirectory()
+        >>> db_path = os.path.join(db_dir.name, "example.db")
+        >>> connection = sqlite3.connect(db_path)
+        >>> _ = connection.execute("CREATE TABLE movie(title, year, score)")
+        >>> _ = connection.execute(
+        ...     \"\"\"
+        ...     INSERT INTO movie VALUES
+        ...         ('Monty Python and the Holy Grail', 1975, 8.2),
+        ...         ("Monty Python Live at the Hollywood Bowl", 1982, 7.9),
+        ...         ("Monty Python's Life of Brian", 1979, 8.0),
+        ...         ("Rocky II", 1979, 7.3)
+        ...     \"\"\"
+        ... )
+        >>> connection.commit()
+        >>> connection.close()
+        >>> def create_connection():
+        ...     return sqlite3.connect(db_path)
+        >>> # Get all movies
+        >>> ds = ray.data.read_sql("SELECT * FROM movie", create_connection)
+        >>> ds.count()
+        4
+        >>> # Get movies after the year 1980
+        >>> ds = ray.data.read_sql(
+        ...     "SELECT title, score FROM movie WHERE year >= 1980", create_connection
+        ... )
+        >>> # Get the number of movies per year
+        >>> ds = ray.data.read_sql(
+        ...     "SELECT year, COUNT(*) FROM movie GROUP BY year", create_connection
+        ... )
+        >>> db_dir.cleanup()
 
     Args:
         sql: The SQL query to execute.
@@ -4051,28 +5045,32 @@ def read_snowflake(
 ) -> Dataset:
     """Read data from a Snowflake data set.
 
-    Example:
+    Ray runs the query once. Snowflake returns the result as result batches, which
+    the read tasks download in parallel as Arrow tables.
 
-        .. testcode::
-            :skipif: True
+    Snowflake ``NUMBER`` columns with a nonzero scale, like ``NUMBER(10, 2)``, are
+    read as ``float64``.
 
-            import ray
-
-            connection_parameters = dict(
-                user=...,
-                account="ABCDEFG-ABC12345",
-                password=...,
-                database="SNOWFLAKE_SAMPLE_DATA",
-                schema="TPCDS_SF100TCL"
-            )
-            ds = ray.data.read_snowflake("SELECT * FROM CUSTOMERS", connection_parameters)
+    Examples:
+        >>> import ray  # doctest: +SKIP_EXAMPLE
+        >>> connection_parameters = dict(
+        ...     user=...,
+        ...     account="ABCDEFG-ABC12345",
+        ...     password=...,
+        ...     database="SNOWFLAKE_SAMPLE_DATA",
+        ...     schema="TPCDS_SF100TCL"
+        ... )
+        >>> ds = ray.data.read_snowflake("SELECT * FROM CUSTOMERS", connection_parameters)
 
     Args:
         sql: The SQL query to execute.
         connection_parameters: Keyword arguments to pass to
             ``snowflake.connector.connect``. To view supported parameters, read
             https://docs.snowflake.com/developer-guide/python-connector/python-connector-api#functions.
-        shard_keys: The keys to shard the data by.
+        shard_keys: The keys to shard the data by. If you set this, Ray reads with
+            :func:`~ray.data.read_sql` instead, which runs a separate query for each
+            output block that selects rows by a hash of these keys. You don't need
+            this for parallel reads.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -4084,10 +5082,10 @@ def read_snowflake(
             total number of tasks run or the total number of output blocks. By default,
             concurrency is dynamically decided based on the available resources.
         override_num_blocks: Override the number of output blocks from all read tasks.
-            This is used for sharding when shard_keys is provided.
-            By default, the number of output blocks is dynamically decided based on
-            input data size and available resources. You shouldn't manually set this
-            value in most cases.
+            Without ``shard_keys``, Ray creates at most one read task per result
+            batch. By default, the number of output blocks is dynamically decided
+            based on input data size and available resources. You shouldn't manually
+            set this value in most cases.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -4103,6 +5101,24 @@ def read_snowflake(
     Returns:
         A ``Dataset`` containing the data from the Snowflake data set.
     """  # noqa: E501
+    if shard_keys is None:
+        return read_datasource(
+            SnowflakeDatasource(sql=sql, connection_parameters=connection_parameters),
+            parallelism=parallelism,
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+            override_num_blocks=override_num_blocks,
+        )
+
     import snowflake.connector
 
     def snowflake_connection_factory():
@@ -4177,50 +5193,38 @@ def read_databricks_tables(
     .. note::
 
         This function is built on the
-        `Databricks statement execution API <https://docs.databricks.com/api/workspace/statementexecution>`_.
+        `Databricks statement execution API <https://docs.databricks.com/api/statement-execution/v1/execute-statement>`_.
 
     Examples:
-
         Read using environment variables:
 
-        .. testcode::
-            :skipif: True
-
-            import ray
-
-            ds = ray.data.read_databricks_tables(
-                warehouse_id='...',
-                catalog='catalog_1',
-                schema='db_1',
-                query='select id from table_1 limit 750000',
-            )
+        >>> import ray  # doctest: +SKIP_EXAMPLE
+        >>> ds = ray.data.read_databricks_tables(
+        ...     warehouse_id='...',
+        ...     catalog='catalog_1',
+        ...     schema='db_1',
+        ...     query='select id from table_1 limit 750000',
+        ... )
 
         Read using a custom credential provider:
 
-        .. testcode::
-            :skipif: True
-
-            from ray.data._internal.datasource.databricks_credentials import (
-                DatabricksCredentialProvider,
-            )
-
-            class MyCredentialProvider(DatabricksCredentialProvider):
-                def get_token(self) -> str:
-                    return "my-token"  # Fetch token from custom source
-
-                def get_host(self) -> str:
-                    return "my-host.databricks.com"
-
-                def invalidate(self) -> None:
-                    pass  # Clear cached credentials if applicable
-
-            ds = ray.data.read_databricks_tables(
-                warehouse_id='...',
-                catalog='catalog_1',
-                schema='db_1',
-                query='select id from table_1 limit 750000',
-                credential_provider=MyCredentialProvider(),
-            )
+        >>> from ray.data._internal.datasource.databricks_credentials import (
+        ...     DatabricksCredentialProvider,
+        ... )
+        >>> class MyCredentialProvider(DatabricksCredentialProvider):
+        ...     def get_token(self) -> str:
+        ...         return "my-token"  # Fetch token from custom source
+        ...     def get_host(self) -> str:
+        ...         return "my-host.databricks.com"
+        ...     def invalidate(self) -> None:
+        ...         pass  # Clear cached credentials if applicable
+        >>> ds = ray.data.read_databricks_tables(
+        ...     warehouse_id='...',
+        ...     catalog='catalog_1',
+        ...     schema='db_1',
+        ...     query='select id from table_1 limit 750000',
+        ...     credential_provider=MyCredentialProvider(),
+        ... )
 
     Args:
         warehouse_id: The ID of the Databricks warehouse. The query statement is
@@ -4346,8 +5350,7 @@ def read_hudi(
     runtime_env: Optional[Dict[str, Any]] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ) -> Dataset:
-    """
-    Create a :class:`~ray.data.Dataset` from an
+    """Create a :class:`~ray.data.Dataset` from an
     `Apache Hudi table <https://hudi.apache.org>`_.
 
     Examples:
@@ -4992,8 +5995,7 @@ def read_delta_sharing_tables(
     runtime_env: Optional[Dict[str, Any]] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ) -> Dataset:
-    """
-    Read data from a Delta Sharing table.
+    """Read data from a Delta Sharing table.
     Delta Sharing projct https://github.com/delta-io/delta-sharing/tree/main
 
     This function reads data from a Delta Sharing table specified by the URL.
@@ -5005,17 +6007,12 @@ def read_delta_sharing_tables(
     a valid delta_share profile in the working directory.
 
     Examples:
-
-        .. testcode::
-            :skipif: True
-
-            import ray
-
-            ds = ray.data.read_delta_sharing_tables(
-                url=f"your-profile.json#your-share-name.your-schema-name.your-table-name",
-                limit=100000,
-                version=1,
-            )
+        >>> import ray  # doctest: +SKIP_EXAMPLE
+        >>> ds = ray.data.read_delta_sharing_tables(
+        ...     url="your-profile.json#your-share-name.your-schema-name.your-table-name",
+        ...     limit=100000,
+        ...     version=1,
+        ... )
 
     Args:
         url: A URL under the format
@@ -5133,7 +6130,7 @@ def from_huggingface(
     It is recommended to use :func:`~ray.data.read_parquet` with the ``HfFileSystem``
     filesystem to read Hugging Face datasets rather than ``from_huggingface``.
 
-    See :ref:`Loading Hugging Face datasets <loading_huggingface_datasets>` for more details.
+    See :ref:`Load Hugging Face datasets <loading_huggingface_datasets>` for more details.
 
     Args:
         dataset: A `Hugging Face Datasets Dataset`_ or `Hugging Face Datasets IterableDataset`_.
@@ -5393,9 +6390,25 @@ def read_iceberg(
     Using PyIceberg, any intended row filters, selection of specific fields and
     picking of a particular snapshot ID are applied, and the files that satisfy
     the query are distributed across Ray read tasks.
-    The number of output blocks is determined by ``override_num_blocks``
-    which can be requested from this interface or automatically chosen if
-    unspecified.
+
+    By default, ``read_iceberg`` reads through the V2 datasource
+    (``DataContext.use_datasource_v2``), which differs from the legacy reader
+    in two ways:
+
+    - ``parallelism`` and ``override_num_blocks`` have no effect. The number of
+      read tasks follows the estimated in-memory size of the columns read.
+    - A filter Iceberg can't evaluate, like ``col("x") * 2 > 10``, runs in Ray
+      after the read instead of raising an error.
+
+    To use the legacy reader, set ``DataContext.get_current().use_datasource_v2``
+    to ``False`` or set ``RAY_DATA_USE_DATASOURCE_V2=0``. This also moves
+    ``read_parquet`` back to its legacy reader.
+
+    If the table's REST catalog plans scans on its server, the task that lists
+    the files calls the catalog too. Every node then needs the driver's access
+    to the catalog: network, credentials, and files such as a CA bundle.
+
+    Requires PyIceberg 0.11.0 or later.
 
     .. tip::
 
@@ -5445,7 +6458,7 @@ def read_iceberg(
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources, and capped at the number of
             physical files to be read. You shouldn't manually set this value in most
-            cases.
+            cases. Only the legacy reader uses it.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -5496,6 +6509,40 @@ def read_iceberg(
             catalog_kwargs = resolved.catalog_kwargs or {}
             if resolved.table_identifier is not None:
                 table_identifier = resolved.table_identifier
+
+    if DataContext.get_current().use_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
+            IcebergDatasourceV2,
+        )
+
+        # Under V2 the task count comes from bin-packing the planned files by
+        # size, so there is no knob for it to override.
+        if parallelism != -1 or override_num_blocks is not None:
+            logger.warning(
+                "`parallelism` and `override_num_blocks` are ignored by the "
+                "DataSourceV2 Iceberg reader; the number of read tasks is "
+                "determined by the size of the files being read."
+            )
+        return _read_datasource_v2(
+            IcebergDatasourceV2(
+                table_identifier=table_identifier,
+                row_filter=row_filter,
+                selected_fields=selected_fields,
+                snapshot_id=snapshot_id,
+                scan_kwargs=scan_kwargs,
+                catalog_kwargs=catalog_kwargs,
+            ),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            ray_remote_args=ray_remote_args,
+        )
 
     # Setup the Datasource
     datasource = IcebergDatasource(
@@ -5549,9 +6596,16 @@ def read_lance(
     runtime_env: Optional[Dict[str, Any]] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ) -> Dataset:
-    """
-    Create a :class:`~ray.data.Dataset` from one or more
+    """Create a :class:`~ray.data.Dataset` from one or more
     `Lance Datasets <https://lance-format.github.io/lance-python-doc/dataset.html>`_.
+
+    .. note::
+        Filtered reads leave row-count metadata unknown without scanning the
+        data during planning. ``count()`` executes the read. Non-stratified
+        ``train_test_split()`` uses materialized rows to determine split sizes.
+        Count-only reads may still read payload columns because this reader
+        does not support automatic projection pushdown. Use ``columns`` to
+        explicitly limit the columns read when appropriate.
 
     Examples:
         >>> import ray
@@ -5676,8 +6730,7 @@ def read_clickhouse(
     runtime_env: Optional[Dict[str, Any]] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ) -> Dataset:
-    """
-    Create a :class:`~ray.data.Dataset` from a ClickHouse table or view.
+    """Create a :class:`~ray.data.Dataset` from a ClickHouse table or view.
 
     Examples:
         >>> import ray
@@ -5885,6 +6938,9 @@ def read_delta(
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
     catalog: Optional["Catalog"] = None,
     columns: Optional[List[str]] = None,
+    partition_filters: Optional[
+        Union[List[Tuple[str, str, Any]], List[List[Tuple[str, str, Any]]]]
+    ] = None,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
     num_gpus: Optional[float] = None,
@@ -5905,14 +6961,45 @@ def read_delta(
 ):
     """Creates a :class:`~ray.data.Dataset` from a Delta Lake table.
 
-    This reader uses the ``deltalake`` library to read the Delta transaction
-    log and constructs a PyArrow dataset that preserves the table's unified
-    schema, partition information, and column statistics. This enables:
+    ``read_delta`` reads the table's transaction log with the ``deltalake``
+    library, then reads its Parquet data files with Ray Data. It supports:
 
-    - Schema evolution support (older files with missing columns are null-filled)
-    - Correct handling of cloud storage URIs (Azure, S3, GCS)
-    - Column statistics from the Delta log for row-group pruning
-    - Authentication via ``storage_options``
+    - Schema evolution: columns that older files lack are filled with nulls
+    - Tables in cloud storage (Azure, S3, GCS), with credentials from
+      ``storage_options``
+    - Skipping files with the column statistics in the Delta log, and row
+      groups with the statistics in each file's footer
+
+    .. note::
+
+        Tables with column mapping (``delta.columnMapping.mode`` set to
+        ``name`` or ``id``) aren't supported yet, and ``read_delta`` raises
+        ``NotImplementedError`` for them.
+
+    .. note::
+
+        ``read_delta`` reads through the DataSourceV2 pipeline. It opens the
+        table once, on the driver, when ``read_delta`` is called, which pins
+        the version and loads the file list. It skips files using the
+        statistics in the Delta log, and splits files into row-group read
+        units. It raises ``NotImplementedError`` for tables that need a reader
+        feature other than ``timestampNtz``, ``v2Checkpoint``,
+        ``vacuumProtocolCheck`` and ``columnMapping`` (with the mode
+        ``none``), or that have binary partition columns, ``RuntimeError``
+        for tables with deletion vectors, and ``ValueError`` if ``columns``
+        names a column twice, if ``include_paths`` would replace the table's
+        own ``path`` column or, once the dataset runs, if the log names data
+        files outside the table directory, as a shallow clone's does. With
+        ``preserve_order``, it reads the files in path order, not in the
+        log's order, and ``Dataset.input_files()`` returns an empty list, as
+        with ``read_parquet()``. The driver and the worker nodes
+        need read access to the table; credentials in ``storage_options`` are
+        passed to the Ray tasks that list and read its files. To read with
+        the V1 reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray). This shared setting also affects ``read_parquet()`` and
+        ``read_orc()``.
 
     Examples:
 
@@ -5936,6 +7023,13 @@ def read_delta(
         >>> ds = ray.data.read_delta(  # doctest: +SKIP
         ...     "az://container/delta-table/",
         ...     storage_options={"use_azure_cli": "true"},
+        ... )
+
+        Read only the files of one partition:
+
+        >>> ds = ray.data.read_delta(  # doctest: +SKIP
+        ...     "s3://bucket/delta-table/",
+        ...     partition_filters=[("date", "=", "2026-01-02")],
         ... )
 
     Args:
@@ -5967,6 +7061,17 @@ def read_delta(
             the catalog resolves the physical location and credentials.
         columns: A list of column names to read. Only the specified columns are
             read during the file scan.
+        partition_filters: Filters on the table's partition columns, so only the
+            matching partitions' files are listed and read. Uses ``deltalake``'s
+            tuple format: ``(column, op, value)`` with ``op`` one of ``=``,
+            ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``in`` and ``not in``. A flat
+            list of tuples is an AND of them, and a list of such lists is an OR
+            of the inner ANDs (this form needs ``deltalake`` 1.6.6 or later).
+            Every column must be a partition column, so the result is exact. To
+            filter on other columns, use :meth:`~ray.data.Dataset.filter`.
+            Write values in the column type's standard form, for example
+            ``'2024-01-02'`` for a date and ``'2024-01-02 03:04:05'`` for a
+            timestamp in UTC; ``''`` stands for null. NaN isn't supported.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -5999,7 +7104,12 @@ def read_delta(
         **arrow_parquet_args: Other parquet read options to pass to PyArrow. For the full
             set of arguments, see the `PyArrow API <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.dataset.Scanner.html\
-                    #pyarrow.dataset.Scanner.from_fragment>`_
+                    #pyarrow.dataset.Scanner.from_fragment>`_. The DataSourceV2
+            reader accepts only ``batch_size``, ``batch_readahead``,
+            ``fragment_readahead``, ``use_threads``, ``cache_metadata`` and
+            ``memory_pool``, and ignores them; it raises ``ValueError`` for
+            any other option. Use :meth:`~ray.data.Dataset.filter` instead of
+            ``filter``.
 
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified
@@ -6050,17 +7160,74 @@ def read_delta(
             _, normalized_path = pafs.FileSystem.from_uri(path)
             filesystem = pafs.SubTreeFileSystem(normalized_path, resolved.filesystem)
 
+    from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
+        DeltaDatasourceV2,
+        check_column_mapping,
+        check_delta_scan_options,
+        deletion_vectors_error,
+        open_delta_table,
+    )
+
+    ctx = DataContext.get_current()
+    if ctx.use_datasource_v2:
+        check_delta_scan_options(arrow_parquet_args)
+        # Opens the table once, and puts its file list in the object store for
+        # the listing.
+        table_info, loaded_add_actions = open_delta_table(
+            path,
+            version=version,
+            storage_options=storage_options,
+            partition_filters=partition_filters,
+            include_paths=include_paths,
+        )
+        datasource_v2 = DeltaDatasourceV2(
+            table_info,
+            loaded_add_actions=loaded_add_actions,
+            storage_options=storage_options,
+            filesystem=filesystem,
+            columns=columns,
+            include_paths=include_paths,
+            shuffle=shuffle,
+            version_pinned_by_caller=version is not None,
+            partition_filters=partition_filters,
+        )
+        return _read_datasource_v2(
+            datasource_v2,
+            parallelism=_get_num_output_blocks(parallelism, override_num_blocks),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            ray_remote_args=ray_remote_args,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            concurrency=concurrency,
+        )
+
     dt = DeltaTable(path, version=version, storage_options=storage_options)
+    # ``to_pyarrow_dataset`` doesn't apply column mapping, and some deltalake
+    # versions (1.6.4 to 1.6.6) don't reject the table either, so the columns
+    # would read back as nulls.
+    check_column_mapping(dt.metadata().configuration)
+    partition_filter_kwargs = (
+        _delta_partition_filter_kwargs(dt, partition_filters)
+        if partition_filters is not None
+        else {}
+    )
     try:
-        pa_dataset = dt.to_pyarrow_dataset(filesystem=filesystem)
+        pa_dataset = dt.to_pyarrow_dataset(
+            filesystem=filesystem, **partition_filter_kwargs
+        )
     except Exception as e:
         error_msg = str(e)
         # from: https://github.com/delta-io/delta-rs/blob/main/python/deltalake/table.py
         if "deletionVectors" in error_msg:
-            raise RuntimeError(
-                f"Delta table uses Deletion Vectors, which requires deltalake>=0.10.0. "
-                f"Error: {error_msg}\n"
-            ) from e
+            # `to_pyarrow_dataset` hands raw Parquet fragments to pyarrow, which
+            # can't apply the deletion-vector bitmaps, so deltalake refuses.
+            raise deletion_vectors_error(error_msg) from e
         raise
 
     datasource = ParquetDatasource.from_pyarrow_dataset(
@@ -6069,6 +7236,7 @@ def read_delta(
         to_batch_kwargs=arrow_parquet_args if arrow_parquet_args else None,
         shuffle=shuffle,
         include_paths=include_paths,
+        known_file_sizes=_delta_file_sizes(dt),
     )
 
     return read_datasource(
@@ -6123,46 +7291,36 @@ def read_kafka(
     have one read task for each partition.
 
     Examples:
+        >>> import ray  # doctest: +SKIP_EXAMPLE
+        >>> # Read from a single topic with offset range
+        >>> ds = ray.data.read_kafka(
+        ...     topics="my-topic",
+        ...     bootstrap_servers="localhost:9092",
+        ...     start_offset=0,
+        ...     end_offset=1000,
+        ... )
+        >>> # Read from a topic using datetime range
+        >>> from datetime import datetime
+        >>> ds = ray.data.read_kafka(
+        ...     topics="my-topic",
+        ...     bootstrap_servers="localhost:9092",
+        ...     start_offset=datetime(2025, 1, 1),
+        ...     end_offset=datetime(2025, 1, 2),
+        ... )
 
-        .. testcode::
-            :skipif: True
-
-            import ray
-
-            # Read from a single topic with offset range
-            ds = ray.data.read_kafka(
-                topics="my-topic",
-                bootstrap_servers="localhost:9092",
-                start_offset=0,
-                end_offset=1000,
-            )
-
-            # Read from a topic using datetime range
-            from datetime import datetime
-            ds = ray.data.read_kafka(
-                topics="my-topic",
-                bootstrap_servers="localhost:9092",
-                start_offset=datetime(2025, 1, 1),
-                end_offset=datetime(2025, 1, 2),
-            )
-
-        .. testcode::
-            :skipif: True
-
-            # Read using per-partition start offsets; partition 2 falls back
-            # to "earliest" because it is not listed
-            ds = ray.data.read_kafka(
-                topics="my-topic",
-                bootstrap_servers="localhost:9092",
-                start_offset={
-                    "my-topic": {
-                        0: 1500,
-                        1: "earliest",
-                    }
-                },
-                end_offset="latest",
-            )
-
+        >>> # Read using per-partition start offsets; partition 2 falls back
+        >>> # to "earliest" because it is not listed
+        >>> ds = ray.data.read_kafka(
+        ...     topics="my-topic",
+        ...     bootstrap_servers="localhost:9092",
+        ...     start_offset={
+        ...         "my-topic": {
+        ...             0: 1500,
+        ...             1: "earliest",
+        ...         }
+        ...     },
+        ...     end_offset="latest",
+        ... )
 
     Args:
         topics: Kafka topic name(s) to read from. Can be a single topic name
@@ -6285,7 +7443,12 @@ def _get_datasource_or_legacy_reader(
             "`Datasource.estimate_inmemory_data_size`.",
             RayDeprecationWarning,
         )
-        datasource_or_legacy_reader = ds.create_reader(**kwargs)
+        with forbid_untrusted_unpickling():
+            datasource_or_legacy_reader = ds.create_reader(**kwargs)
+        if not isinstance(datasource_or_legacy_reader, Reader):
+            # A reader written to the interface without subclassing ``Reader``
+            # lacks the guarded entry points the framework calls.
+            datasource_or_legacy_reader = _DuckTypedReader(datasource_or_legacy_reader)
     else:
         datasource_or_legacy_reader = ds
 
@@ -6346,3 +7509,96 @@ def _get_num_output_blocks(
     elif override_num_blocks is not None:
         parallelism = override_num_blocks
     return parallelism
+
+
+def _delta_partition_filter_kwargs(
+    dt: "DeltaTable",
+    partition_filters: Union[
+        List[Tuple[str, str, Any]], List[List[Tuple[str, str, Any]]]
+    ],
+) -> Dict[str, Any]:
+    """The ``to_pyarrow_dataset`` argument that applies ``partition_filters``.
+
+    deltalake 1.6.6 added ``file_pruning_predicate``, which takes an AND list
+    or an OR of AND lists, and deprecated ``partitions``, which older versions
+    use and which only takes an AND list.
+
+    Args:
+        dt: The table being read.
+        partition_filters: ``read_delta``'s ``partition_filters``.
+
+    Returns:
+        Keyword arguments for ``DeltaTable.to_pyarrow_dataset``.
+    """
+    from deltalake import DeltaTable
+
+    if not isinstance(partition_filters, list) or not partition_filters:
+        raise ValueError(
+            "`partition_filters` must be a non-empty list of (column, op, value) "
+            "tuples, or a list of such lists."
+        )
+    is_dnf = all(isinstance(group, list) for group in partition_filters)
+    groups = partition_filters if is_dnf else [partition_filters]
+    partition_columns = set(dt.metadata().partition_columns)
+    for group in groups:
+        if not isinstance(group, list) or not group:
+            raise ValueError(
+                "`partition_filters` must be a list of (column, op, value) tuples, "
+                f"or a list of such lists; got {partition_filters!r}."
+            )
+        for condition in group:
+            if not isinstance(condition, tuple) or len(condition) != 3:
+                raise ValueError(
+                    "Each partition filter must be a (column, op, value) tuple; "
+                    f"got {condition!r}."
+                )
+            # deltalake also accepts other columns, but prunes those only by
+            # file statistics, so non-matching rows would come back. Keep the
+            # result exact.
+            if condition[0] not in partition_columns:
+                raise ValueError(
+                    "`partition_filters` can only use partition columns, but "
+                    f"{condition[0]!r} isn't one (partition columns: "
+                    f"{sorted(partition_columns)}). Use `Dataset.filter` to "
+                    "filter on other columns."
+                )
+
+    parameters = inspect.signature(DeltaTable.to_pyarrow_dataset).parameters
+    if "file_pruning_predicate" in parameters:
+        return {"file_pruning_predicate": partition_filters}
+    if is_dnf:
+        raise ValueError(
+            "`partition_filters` with OR groups (a list of lists) needs deltalake "
+            "1.6.6 or later. Upgrade deltalake, or pass a single list of "
+            "conditions to AND them."
+        )
+    return {"partitions": partition_filters}
+
+
+def _delta_file_sizes(dt: "DeltaTable") -> Dict[str, int]:
+    """File sizes from the Delta log, keyed by ``to_pyarrow_dataset`` fragment path.
+
+    Lets the reader skip a ``get_file_info`` call (one request on object
+    storage) per file. The log stores paths URL-encoded once more than the
+    fragment paths ``to_pyarrow_dataset`` builds, so they're decoded once.
+
+    Args:
+        dt: The table being read.
+
+    Returns:
+        A map from fragment path to file size in bytes.
+    """
+    import urllib.parse
+
+    import pyarrow as pa
+
+    # deltalake 1.x returns an arro3-core table; ``pa.table`` converts it
+    # through the Arrow C stream interface.
+    actions = pa.table(dt.get_add_actions(flatten=True)).select(["path", "size_bytes"])
+    return {
+        urllib.parse.unquote(path): size
+        for path, size in zip(
+            actions["path"].to_pylist(), actions["size_bytes"].to_pylist()
+        )
+        if path is not None and size is not None
+    }

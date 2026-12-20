@@ -1,9 +1,16 @@
+import gc
+import sys
 import time
+import weakref
+from unittest.mock import Mock
 
+import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
 import ray
+from ray.data._internal import batcher as batcher_module
 from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.arrow_ops.transform_pyarrow import try_combine_chunked_columns
 from ray.data._internal.batcher import (
@@ -11,12 +18,239 @@ from ray.data._internal.batcher import (
     Batcher,
     ShufflingBatcher,
 )
+from ray.data._internal.block_batching.block_batching import _numpy_copy_is_deep
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+from ray.data._internal.tensor_extensions import chunked_tensor_take
+from ray.data._internal.tensor_extensions.arrow import (
+    ArrowTensorArray,
+    ArrowVariableShapedTensorArray,
+)
 from ray.data.block import BlockAccessor
+from ray.data.tests.batching_test_utils import chunked_array
 
 
 def gen_block(num_rows):
     return pa.table({"foo": [1] * num_rows})
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_batcher_rejects_non_positive_batch_size(batch_size):
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        Batcher(batch_size)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        ShufflingBatcher(batch_size=batch_size, shuffle_buffer_min_size=4)
+
+
+@pytest.mark.parametrize("ensure_copy", [False, True])
+@pytest.mark.parametrize("max_chunksize", [None, 2])
+@pytest.mark.parametrize("prefix_rows", [0, 1])
+def test_batching_arrow_ipc_bytes(ensure_copy, max_chunksize, prefix_rows):
+    table = pa.table({"value": [0, None, 2, 3, 4], "label": list("abcde")})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table, max_chunksize=max_chunksize)
+
+    batcher = Batcher(batch_size=2, ensure_copy=ensure_copy)
+    if prefix_rows:
+        batcher.add(table.slice(0, prefix_rows))
+    batcher.add(sink.getvalue().to_pybytes())
+    batcher.done_adding()
+
+    batches = []
+    while batcher.has_any():
+        batches.append(batcher.next_batch())
+
+    expected = pa.concat_tables([table.slice(0, prefix_rows), table])
+    assert [batch.num_rows for batch in batches] == (
+        [2, 2, 1] if prefix_rows == 0 else [2, 2, 2]
+    )
+    assert pa.concat_tables(batches).equals(expected)
+
+
+@pytest.mark.parametrize(
+    "chunk_size,batch_size,ensure_copy,skip_copy,shares_buffers",
+    [
+        pytest.param(4096, 256, False, None, True, id="within-chunk-view"),
+        pytest.param(4096, 256, True, None, False, id="within-chunk-copy"),
+        pytest.param(4, 3, False, None, True, id="cross-chunk-view"),
+        pytest.param(4, 3, True, None, False, id="cross-chunk-copy"),
+        pytest.param(4, 3, True, _numpy_copy_is_deep, True, id="numpy-copies-later"),
+    ],
+)
+def test_batcher_reuses_source_buffers(
+    monkeypatch, chunk_size, batch_size, ensure_copy, skip_copy, shares_buffers
+):
+    source = pa.concat_tables(
+        [
+            pa.table({"value": np.arange(i, i + chunk_size)})
+            for i in range(0, 3 * chunk_size, chunk_size)
+        ]
+    )
+    source_buffers = {chunk.buffers()[1].address for chunk in source["value"].chunks}
+    combine = batcher_module.transform_pyarrow.combine_chunked_array
+
+    def combine_batch_only(column, *args, **kwargs):
+        # Copy at most the current batch, never the whole input or its remainder.
+        assert len(column) <= batch_size
+        return combine(column, *args, **kwargs)
+
+    monkeypatch.setattr(
+        batcher_module.transform_pyarrow, "combine_chunked_array", combine_batch_only
+    )
+    batcher = Batcher(batch_size, ensure_copy=ensure_copy, skip_copy=skip_copy)
+    batcher.add(source)
+    batcher.done_adding()
+
+    batches = []
+    while batcher.has_any():
+        batch = batcher.next_batch()
+        for chunk in batch["value"].chunks:
+            assert (chunk.buffers()[1].address in source_buffers) == shares_buffers
+        batches.append(batch)
+    assert pa.concat_tables(batches).equals(source)
+
+
+@pytest.mark.parametrize("variable", [False, True])
+def test_batcher_tensor_copy_contains_only_batch_payload(variable):
+    values = [
+        np.full((64 if variable and i % 2 == 0 else 128, 128), i, dtype=np.float32)
+        for i in range(64)
+    ]
+    tensor_array = ArrowVariableShapedTensorArray if variable else ArrowTensorArray
+    chunks = [
+        tensor_array.from_numpy(
+            values[start : start + 32]
+            if variable
+            else np.stack(values[start : start + 32])
+        )
+        for start in (0, 32)
+    ]
+    source = pa.table({"tensor": pa.chunked_array(chunks)}).slice(1, 62)
+    batcher = Batcher(batch_size=2, ensure_copy=True)
+    batcher.add(source)
+    batch = batcher.next_batch()
+    payload_bytes = sum(row.nbytes for row in values[1:3])
+    # Protective copying must sever the large source buffers, including sliced
+    # tensor storage. Offset/shape metadata is small compared with this payload.
+    assert batch["tensor"].chunk(0).storage.get_total_buffer_size() < 2 * payload_bytes
+    actual = ArrowBlockAccessor(batch).to_numpy()["tensor"]
+    for row, expected in zip(actual, values[1:3], strict=True):
+        np.testing.assert_array_equal(row, expected)
+
+
+def test_batcher_reads_only_needed_pieces(monkeypatch):
+    source = pa.table(
+        {"value": chunked_array(pa.array(range(2048)), range(0, 2049, 2))}
+    )
+    cursor = batcher_module.create_arrow_block_cursor(source)
+    reader = Mock(wraps=cursor._reader)
+    monkeypatch.setattr(cursor, "_reader", reader)
+    factory = Mock(return_value=cursor)
+    monkeypatch.setattr(batcher_module, "create_arrow_block_cursor", factory)
+
+    batcher = Batcher(batch_size=1)
+    batcher.add(source)
+    factory.assert_not_called()
+    for row, reads in enumerate([1, 1, 2]):
+        assert batcher.next_batch()["value"].to_pylist() == [row]
+        assert reader.read_next_batch.call_count == reads
+
+
+@pytest.fixture(scope="module", params=["aligned", "misaligned"])
+def chunked_table(request):
+    cuts = [0, 0, 4, 4, 8, 12, 12]
+    id_cuts = cuts if request.param == "aligned" else [0, 3, 12]
+    values = {
+        "scalar": pa.array([None if i % 4 == 0 else str(i) for i in range(12)]),
+        "nested": pa.array([None if i % 4 == 0 else [i, i + 1] for i in range(12)]),
+        "dictionary": pa.array([str(i % 3) for i in range(12)]).dictionary_encode(),
+        "fixed": ArrowTensorArray.from_numpy(np.arange(72).reshape(12, 2, 3)),
+        "variable": ArrowVariableShapedTensorArray.from_numpy(
+            [np.full((i % 3 + 1, 3), i) for i in range(12)]
+        ),
+    }
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), metadata={b"field": b"value"})]
+        + [pa.field(name, col.type) for name, col in values.items()],
+        metadata={b"table": b"value"},
+    )
+    return pa.Table.from_arrays(
+        [chunked_array(pa.array(range(12)), id_cuts)]
+        + [chunked_array(col, cuts) for col in values.values()],
+        schema=schema,
+    )
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 8, 9, 10, 11, 20])
+@pytest.mark.parametrize("ensure_copy", [False, True], ids=["view", "copy"])
+def test_batcher_chunk_boundaries(chunked_table, batch_size, ensure_copy):
+    # The ten-row block needs a cursor only when batch_size < 10.
+    batcher = Batcher(batch_size, ensure_copy=ensure_copy)
+    batcher.add(chunked_table.slice(0, 1))
+    batcher.add(chunked_table.slice(1, 0))
+    batcher.add(chunked_table.slice(1, 10))
+    batcher.done_adding()
+
+    expected = chunked_table.slice(0, 11)
+    for start in range(0, len(expected), batch_size):
+        assert batcher.next_batch().equals(
+            expected.slice(start, batch_size), check_metadata=True
+        )
+    assert not batcher.has_any()
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_batcher_releases_consumed_block(aligned):
+    values = np.arange(8)
+    cut = 4 if aligned else 3
+    source = pa.table(
+        {
+            "value": chunked_array(pa.array(values), [0, 4, 8]),
+            "other": chunked_array(pa.array(values), [0, cut, 8]),
+        }
+    )
+    source_ref, values_ref = weakref.ref(source), weakref.ref(values)
+    batcher = Batcher(batch_size=4, ensure_copy=True)
+    batcher.add(source)
+    batcher.add(pa.table({"value": list(range(8)), "other": list(range(8))}))
+    del source, values
+
+    for _ in range(2):
+        batcher.next_batch()
+    gc.collect()
+
+    assert source_ref() is None
+    assert values_ref() is None
+    # The Batcher is still alive and has another input to consume.
+    assert batcher.has_batch()
+
+
+@pytest.mark.parametrize("batch_size", [None, 4])
+@pytest.mark.parametrize("numpy_format", [False, True])
+@pytest.mark.parametrize(
+    "values,copy_skippable",
+    [(list(range(4)), True), ([[i] for i in range(4)], False)],
+)
+def test_batcher_skip_copy(batch_size, numpy_format, values, copy_skippable):
+    block = pa.table({"a": values})
+    batcher = Batcher(
+        batch_size,
+        ensure_copy=True,
+        # What batch_blocks passes for batch_format='numpy'.
+        skip_copy=_numpy_copy_is_deep if numpy_format else None,
+    )
+    batcher.add(block)
+    batcher.done_adding()
+    batch = batcher.next_batch()
+
+    def data_address(table):
+        return table.column("a").chunk(0).buffers()[-1].address
+
+    # The block copy is skipped only for columns that the later NumPy copy
+    # fully copies.
+    copy_skipped = data_address(batch) == data_address(block)
+    assert copy_skipped == (numpy_format and copy_skippable)
+    assert batch.equals(block)
 
 
 def test_shuffling_batcher():
@@ -88,12 +322,15 @@ def test_shuffling_batcher():
     add_and_check(15, expect_has_batch=True)  # total=35
 
     # All 35 rows are still uncompacted since no next_batch() has been called.
-    assert batcher._shuffle_buffer is None
+    assert batcher._buffer_state is None
     assert batcher._builder.num_rows() == 35
 
     # Consume one batch — this triggers the first compaction.
     next_and_check(expect_full_batch=True, expect_has_batch_after=True)
-    assert batcher._shuffle_buffer is not None  # compaction happened
+    assert batcher._buffer_state is not None  # compaction happened
+    assert batcher._buffer_state.batch_head == batch_size
+    assert batcher._buffer_state.remaining_rows == 30
+    first_buffer_state = batcher._buffer_state
     assert batcher._builder.num_rows() == 0  # all rows moved to compacted buffer
 
     # Add more data while consuming.
@@ -104,6 +341,10 @@ def test_shuffling_batcher():
         batch = batcher.next_batch()
         assert len(batch) == batch_size
         total_yielded += batch_size
+
+    # Carrying remaining rows through a later compaction atomically replaces
+    # the buffer generation rather than resetting its fields independently.
+    assert batcher._buffer_state is not first_buffer_state
 
     # Streaming exhausted: remaining rows <= batch_size (not enough to trigger
     # has_batch without more data or done_adding).
@@ -235,7 +476,8 @@ def _collect_rows_full_method(blocks, batch_size, buffer_size, seed):
     shuffle_buffer_min_size = max(buffer_size, batch_size)
 
     min_rows_to_yield_batch = max(
-        1, int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD)
+        batch_size,
+        int(shuffle_buffer_min_size * SHUFFLE_BUFFER_COMPACTION_THRESHOLD),
     )
 
     builder = DelegatingBlockBuilder()
@@ -342,11 +584,9 @@ def test_incremental_index_matches_full_method(
 def test_no_partial_batch_mid_stream():
     """has_batch() must not return True when total rows < batch_size.
 
-    With SHUFFLE_BUFFER_COMPACTION_THRESHOLD < 1.0, _min_rows_to_yield_batch
-    can be less than batch_size. If we drain the compacted buffer below
-    batch_size while no uncompacted rows are available, has_batch() must
-    return False — otherwise next_batch() would return a partial batch
-    mid-stream.
+    Once the compacted buffer is drained below batch_size and no uncompacted
+    rows are waiting, has_batch() must return False. Otherwise next_batch()
+    would return a partial batch mid-stream.
     """
     batch_size = 10
     buffer_size = 10  # common case: equal to batch_size
@@ -383,6 +623,239 @@ def test_no_partial_batch_mid_stream():
 
     total = sum(len(b) for b in batches) + len(final_batch)
     assert total == 35
+
+
+def test_no_partial_batch_when_uncompacted_rows_available():
+    """Rows waiting in the builder must be merged instead of yielding a short batch.
+
+    Regression test: `has_batch()` gates on the total number of unyielded rows, but
+    `next_batch()` used to only recompact once the compacted buffer fell to
+    `_min_rows_to_yield_batch`. When the compacted buffer held more than that but
+    fewer than `batch_size` rows, it was sliced on its own and yielded a short batch
+    mid-stream, even though more rows were already waiting in the builder.
+
+    With ``batch_size=8`` and blocks of ``[30, 10]``, the 30-row block drains to a
+    remainder of 6, which must be merged with the 10 pending rows rather than emitted
+    as a batch of 6.
+    """
+    batch_size = 8
+    batcher = ShufflingBatcher(
+        batch_size=batch_size,
+        shuffle_buffer_min_size=batch_size,
+        shuffle_seed=0,
+    )
+
+    sizes = []
+    for block_size in (30, 10):
+        batcher.add(gen_block(block_size))
+        while batcher.has_batch():
+            sizes.append(len(batcher.next_batch()))
+    batcher.done_adding()
+    while batcher.has_batch() or batcher.has_any():
+        sizes.append(len(batcher.next_batch()))
+
+    short_mid_stream = [size for size in sizes[:-1] if size != batch_size]
+    assert not short_mid_stream, f"expected only the last batch to be short: {sizes}"
+    assert sum(sizes) == 40
+    # 40 rows in batches of 8 is 5 batches, whatever the blocking.
+    assert sizes == [batch_size] * 5
+
+
+@pytest.mark.parametrize("fail_stage", [None, "prepare", "take"])
+@pytest.mark.parametrize("variable_shape", [False, True])
+def test_shuffling_batcher_production_tensors(
+    shutdown_only, monkeypatch, fail_stage, variable_shape
+):
+    ray.shutdown()
+    ray.init(num_cpus=1)
+    blocks = []
+    for start in range(0, 4096, 256):
+        ids = np.arange(start, start + 256, dtype=np.int64)
+        if variable_shape:
+            values = np.empty(len(ids), dtype=object)
+            for i, row_id in enumerate(ids):
+                values[i] = np.full(
+                    (512 * (1 + row_id % 2), 4), row_id, dtype=np.float32
+                )
+        else:
+            values = np.broadcast_to(ids[:, None], (256, 256)).astype(np.float32).copy()
+        blocks.append(
+            pa.table({"row_id": ids, "tensor": ArrowTensorArray.from_numpy(values)})
+        )
+
+    def consume():
+        batcher = ShufflingBatcher(
+            batch_size=128, shuffle_buffer_min_size=1024, shuffle_seed=51
+        )
+        batches = []
+        generations = set()
+
+        def drain():
+            while batcher.has_batch():
+                batches.append(batcher.next_batch())
+                generations.add(id(batcher._buffer_state.shuffled_indices))
+
+        for block in blocks:
+            batcher.add(block)
+            drain()
+        batcher.done_adding()
+        drain()
+        if batcher.has_any():
+            batches.append(batcher.next_batch())
+        return pa.concat_tables(batches), generations
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chunked_tensor_take, "ENABLE_CHUNKED_TENSOR_TAKE", False)
+        expected, _ = consume()
+    calls = []
+    failures = []
+    plan_type = (
+        chunked_tensor_take.PreparedVariableShapedTensorTake
+        if variable_shape
+        else chunked_tensor_take.PreparedFixedShapedTensorTake
+    )
+    original = plan_type.take
+
+    def record_take(plan, indices):
+        if fail_stage == "take":
+            failures.append(1)
+            raise ValueError("injected take failure")
+        result = original(plan, indices)
+        calls.append(len(indices))
+        return result
+
+    monkeypatch.setattr(plan_type, "take", record_take)
+    preparation_calls = []
+    if fail_stage == "prepare":
+
+        def fail_prepare(*args, **kwargs):
+            preparation_calls.append(1)
+            raise ValueError("injected preparation failure")
+
+        monkeypatch.setattr(
+            batcher_module, "try_prepare_chunked_tensor_take", fail_prepare
+        )
+    actual, generations = consume()
+    assert len(generations) > 1
+    assert actual.equals(expected)
+    np.testing.assert_array_equal(
+        np.sort(actual.column("row_id").to_numpy()), np.arange(4096)
+    )
+    if fail_stage == "prepare":
+        assert preparation_calls
+        assert not calls
+    elif fail_stage == "take":
+        assert failures
+        assert not calls
+    else:
+        assert calls
+
+
+@pytest.mark.parametrize("fail_first_build", [False, True])
+def test_shuffle_generation_preserves_pandas_values(monkeypatch, fail_first_build):
+    monkeypatch.setattr(
+        batcher_module, "get_total_obj_store_mem_on_node", lambda: 10**12
+    )
+    batcher = ShufflingBatcher(batch_size=1, shuffle_buffer_min_size=2, shuffle_seed=17)
+    batcher.add(pd.DataFrame({"value": ["a", "b", "c", "d"]}))
+    batches = [batcher.next_batch() for _ in range(3)]
+    large_integer = 2**60 + 1
+    batcher.add(pd.DataFrame({"value": [large_integer]}))
+    batcher.add(pd.DataFrame({"value": [1.5]}))
+    batcher.done_adding()
+    old_state = batcher._buffer_state
+    old_rng_state = batcher._rng.bit_generator.state
+    original_concat = pd.concat
+    concat_inputs = []
+
+    def concat(tables, *args, **kwargs):
+        concat_inputs.append([len(table) for table in tables])
+        if fail_first_build and len(concat_inputs) == 1:
+            raise RuntimeError("concat failed")
+        return original_concat(tables, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd, "concat", concat)
+        if fail_first_build:
+            with pytest.raises(RuntimeError, match="concat failed"):
+                batcher.next_batch()
+            assert batcher._buffer_state is old_state
+            assert batcher._builder.num_rows() == 2
+            assert batcher._num_rows() == 3
+            assert batcher._rng.bit_generator.state == old_rng_state
+        while batcher.has_any():
+            batches.append(batcher.next_batch())
+
+    # Pending int/float blocks and object carry-over must be combined together.
+    # Combining the pending blocks first silently rounds the large integer.
+    assert concat_inputs == [[1, 1, 1]] * (2 if fail_first_build else 1)
+    values = pd.concat(batches)["value"].tolist()
+    assert [value for value in values if isinstance(value, int)] == [large_integer]
+    assert sorted(map(str, values)) == sorted(
+        map(str, ["a", "b", "c", "d", large_integer, 1.5])
+    )
+
+
+@pytest.mark.parametrize("block_format", ["arrow", "pandas"])
+@pytest.mark.parametrize("buffered", [False, True])
+def test_builder_additional_blocks_are_not_retained(block_format, buffered):
+    make_block = pa.table if block_format == "arrow" else pd.DataFrame
+    builder = DelegatingBlockBuilder()
+    if buffered:
+        builder.add_block(make_block({"id": [0]}))
+    extra = make_block({"id": [1]})
+    for _ in range(2):
+        actual = builder.build(additional_blocks=[extra])
+        assert actual.equals(make_block({"id": [0, 1] if buffered else [1]}))
+        assert builder.num_rows() == int(buffered)
+    assert BlockAccessor.for_block(builder.build()).num_rows() == int(buffered)
+
+
+@pytest.mark.parametrize("failure_stage", ["prepare", "publish"])
+def test_shuffle_generation_retry_preserves_rows_and_rng(
+    shutdown_only, monkeypatch, failure_stage
+):
+    ray.shutdown()
+    ray.init(num_cpus=1)
+    batcher = ShufflingBatcher(
+        batch_size=128, shuffle_buffer_min_size=1024, shuffle_seed=17
+    )
+    old_state = batcher_module._ShuffleBufferState(
+        pa.table({"id": np.arange(1024)}),
+        np.arange(1024, dtype=np.int64),
+        {},
+        batch_head=768,
+    )
+    batcher._buffer_state = old_state
+    batcher.add(pa.table({"id": np.arange(1024, 2048)}))
+    batcher.done_adding()
+    old_builder = batcher._builder
+    old_rng_state = batcher._rng.bit_generator.state
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("generation failed")
+
+    target = (
+        "_prepare_local_shuffle_arrow_table"
+        if failure_stage == "prepare"
+        else "_ShuffleBufferState"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(batcher_module, target, fail)
+        with pytest.raises(RuntimeError, match="generation failed"):
+            batcher.next_batch()
+    assert batcher._builder is old_builder
+    assert batcher._buffer_state is old_state
+    assert batcher._num_rows() == 1280
+    assert batcher._rng.bit_generator.state == old_rng_state
+
+    ids = []
+    while batcher.has_any():
+        ids.extend(batcher.next_batch().column("id").to_pylist())
+    source_ids = np.concatenate([np.arange(1024, 2048), np.arange(768, 1024)])
+    expected = source_ids[np.random.default_rng(17).permutation(1280)]
+    np.testing.assert_array_equal(ids, expected)
+    assert len(set(ids)) == 1280
 
 
 if __name__ == "__main__":
