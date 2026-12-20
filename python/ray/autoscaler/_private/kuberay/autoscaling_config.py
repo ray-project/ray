@@ -211,12 +211,14 @@ def _node_type_from_group_spec(
 
     if is_head:
         # The head node type has no workers because the head is not a worker.
-        min_workers = max_workers = 0
+        min_workers = max_workers = num_of_hosts = 0
     else:
         # `minReplicas` and `maxReplicas` are required fields for each workerGroupSpec.
         # numOfHosts specifies the number of workers per replica in KubeRay v1.1+.
-        min_workers = group_spec["minReplicas"] * group_spec.get("numOfHosts", 1)
-        max_workers = group_spec["maxReplicas"] * group_spec.get("numOfHosts", 1)
+        raw_num_hosts = group_spec.get("numOfHosts")
+        num_of_hosts = 1 if raw_num_hosts is None else max(0, int(raw_num_hosts))
+        min_workers = group_spec["minReplicas"] * num_of_hosts
+        max_workers = group_spec["maxReplicas"] * num_of_hosts
 
     resources = _get_ray_resources_from_group_spec(group_spec, is_head)
     labels = _get_labels_from_group_spec(group_spec, group_name, resources)
@@ -230,6 +232,28 @@ def _node_type_from_group_spec(
         "resources": resources,
         "labels": labels,
     }
+
+    if num_of_hosts > 0:
+        node_selector, pod_annotations = _get_pod_scheduling_metadata(group_spec)
+        replica_meta: Dict[str, Any] = {}
+        for accelerator_manager in sorted(
+            get_all_accelerator_managers(), key=lambda m: m.__name__
+        ):
+            meta = accelerator_manager.get_node_group_replica_metadata(
+                dict(resources),
+                node_selector,
+                pod_annotations,
+                group_name=group_name,
+            )
+            if meta:
+                replica_meta = meta
+                break
+
+        if replica_meta or num_of_hosts > 1:
+            node_type["replica_config"] = {
+                **replica_meta,
+                "workers_per_replica": num_of_hosts,
+            }
 
     idle_timeout_s = group_spec.get(IDLE_SECONDS_KEY)
     if idle_timeout_s is not None:

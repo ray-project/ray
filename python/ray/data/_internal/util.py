@@ -607,6 +607,8 @@ def get_compute_strategy(
     fn_constructor_args: Optional[Iterable[Any]] = None,
     compute: Optional[Union[str, "ComputeStrategy"]] = None,
     concurrency: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
+    *,
+    data_context: DataContext,
 ) -> "ComputeStrategy":
     """Get `ComputeStrategy` based on the function or class, and concurrency
     information.
@@ -618,6 +620,8 @@ def get_compute_strategy(
         compute: Either "tasks" (default) to use Ray Tasks or an
                 :class:`~ray.data.ActorPoolStrategy` to use an autoscaling actor pool.
         concurrency: The number of Ray workers to use concurrently.
+        data_context: The dataset context used to resolve the actor-only backend
+            override.
 
     Returns:
        The `ComputeStrategy` for execution.
@@ -658,7 +662,7 @@ def get_compute_strategy(
             # Under the actor-only backend, all map ops run on actors regardless of
             # UDF type, so an explicit ActorPoolStrategy must be passable downstream
             # (e.g. to control pool size or prevent operator fusion).
-            if not actor_only_backend_enabled():
+            if not actor_only_backend_enabled(data_context):
                 raise ValueError(
                     f"You specified the function {fn} as your UDF with the compute "
                     f"{compute}, but Ray Data can't schedule regular functions with the actor "
@@ -1369,11 +1373,13 @@ class RetryingContextManager:
         self,
         f: pyarrow.NativeFile,
         context: DataContext,
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         self._f = f
         self._data_context = context
+        if max_attempts is None:
+            max_attempts = context.io_retry_max_attempts
         self._max_attempts = max_attempts
         self._max_backoff_s = max_backoff_s
 
@@ -1418,7 +1424,7 @@ class RetryingPyFileSystem(pyarrow.fs.PyFileSystem):
         cls,
         fs: "pyarrow.fs.FileSystem",
         retryable_errors: List[str],
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         if isinstance(fs, RetryingPyFileSystem):
@@ -1449,7 +1455,7 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         self,
         fs: "pyarrow.fs.FileSystem",
         retryable_errors: List[str] = tuple(),
-        max_attempts: int = 10,
+        max_attempts: Optional[int] = None,
         max_backoff_s: int = 32,
     ):
         """Initialize the retrying filesystem wrapper.
@@ -1457,7 +1463,8 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         Args:
             fs: The underlying filesystem to wrap
             retryable_errors: Error substrings that should trigger a retry
-            max_attempts: Maximum number of retry attempts
+            max_attempts: Maximum total attempts (the first try plus retries).
+                Defaults to ``DataContext.io_retry_max_attempts`` at construction.
             max_backoff_s: Maximum backoff time in seconds
         """
         assert not isinstance(
@@ -1465,6 +1472,8 @@ class RetryingPyFileSystemHandler(pyarrow.fs.FileSystemHandler):
         ), "Cannot wrap a RetryingPyFileSystem"
         self._fs = fs
         self._retryable_errors = retryable_errors
+        if max_attempts is None:
+            max_attempts = DataContext.get_current().io_retry_max_attempts
         self._max_attempts = max_attempts
         self._max_backoff_s = max_backoff_s
 

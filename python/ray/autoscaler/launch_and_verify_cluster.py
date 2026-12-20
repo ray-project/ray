@@ -35,6 +35,11 @@ from ray.autoscaler._private.util import fillout_defaults
 RAY_INSTALL_COMMAND_PREFIX = "which ray ||"
 # Where this job's Ray wheel goes on each node, relative to the home directory.
 REMOTE_WHEEL_DIR = "release_test_ray_wheel"
+# The uv release that creates a node's Python environment, and where it goes
+# on the node. The directory is the test's own, so the installer changes no
+# shell profile.
+NODE_UV_VERSION = "0.13.4"
+NODE_UV_DIR = "$HOME/ray_release_test_uv"
 
 
 def check_arguments():
@@ -182,6 +187,39 @@ def find_local_ray_wheel() -> str:
     return wheels[0]
 
 
+def node_python_setup_command() -> str:
+    """Return a setup command that gives a node this job's Python version.
+
+    The Ray wheel under test is built for this job's Python, and a node
+    image's own Python can be another version: the AWS default AMI's newest
+    and the pinned GCP image's are 3.10. The command does nothing when
+    `python` on the node, or in its container, already is this job's version.
+    Otherwise it installs uv, which downloads a Python of that version into a
+    virtual environment, and puts the environment first on the PATH of the
+    later commands, which each run in a new shell that sources `~/.bashrc`.
+    The environment has pip, which the later commands install with.
+
+    The command can run more than once on a node, after a provider's default
+    setup command has put the image's Python first on the PATH again. It then
+    only puts the environment it made first again: `uv venv` asks before it
+    replaces an environment, which hangs the setup.
+
+    Returns:
+        The shell command.
+    """
+    major, minor = sys.version_info.major, sys.version_info.minor
+    env_dir = f"$HOME/ray_release_test_py{major}{minor}"
+    return (
+        f"python -c 'import sys; "
+        f"sys.exit(sys.version_info[:2] != ({major}, {minor}))' 2>/dev/null || "
+        f'(([ -x "{env_dir}/bin/python" ] || '
+        f"(curl -LsSf https://astral.sh/uv/{NODE_UV_VERSION}/install.sh | "
+        f'env UV_UNMANAGED_INSTALL="{NODE_UV_DIR}" sh && '
+        f'"{NODE_UV_DIR}/uv" venv --seed --python {major}.{minor} "{env_dir}")) && '
+        f"echo 'export PATH=\"{env_dir}/bin:$PATH\"' >> ~/.bashrc)"
+    )
+
+
 def override_wheel_with_local(
     config_yaml: dict, wheel_path: str, files_dir: str
 ) -> None:
@@ -189,8 +227,9 @@ def override_wheel_with_local(
 
     The provider's default setup commands install Ray from PyPI or the
     nightly wheel when a node has no Ray, so this fills in the defaults and
-    replaces that step with installing the given wheel. The node's Python
-    must be this job's version, which the wheel is built for.
+    replaces that step with installing the given wheel. The wheel is built
+    for this job's Python, so a node with another Python first gets an
+    environment of this job's version.
 
     Args:
         config_yaml: The cluster config, changed in place.
@@ -208,7 +247,8 @@ def override_wheel_with_local(
         for cmd in filled_config.get("setup_commands", [])
         if not cmd.startswith(RAY_INSTALL_COMMAND_PREFIX)
     ]
-    # Append the wheel installation instead
+    # Append the wheel installation instead, on a Python it installs on
+    setup_commands.append(node_python_setup_command())
     setup_commands.append(
         f"pip uninstall -y ray; "
         f'pip install -U "$HOME/{REMOTE_WHEEL_DIR}/{wheel_name}[default]"'
@@ -282,7 +322,7 @@ def download_ssh_key_aws():
 
     # Set the name of the S3 bucket and the key to download
     bucket_name = "aws-cluster-launcher-test"
-    key_name = "ray-autoscaler_59_us-west-2.pem"
+    key_name = "ray-autoscaler_60_us-west-2.pem"
 
     # Download the key from the S3 bucket to a local file
     local_key_path = os.path.expanduser(f"~/.ssh/{key_name}")
@@ -318,6 +358,35 @@ def download_ssh_key_gcp():
 
     # Set permissions on the key file
     os.chmod(local_key_path, 0o400)
+
+
+def print_head_node_diagnostics(cluster_config: Path, env: dict) -> None:
+    """Print the head node's view of the cluster and its autoscaler logs.
+
+    They say why a worker node didn't join, and are gone once the cluster is
+    cleaned up. A failure to get them is only printed.
+
+    Args:
+        cluster_config: The path of the cluster configuration file.
+        env: The environment that the other `ray` commands ran with.
+    """
+    print("======================================")
+    print("Head node diagnostics...")
+    command = (
+        "ray status; "
+        "tail -n 200 /tmp/ray/session_latest/logs/monitor*.log "
+        "/tmp/ray/session_latest/logs/monitor*.err "
+        "/tmp/ray/session_latest/logs/monitor*.out"
+    )
+    try:
+        subprocess.run(
+            ["ray", "exec", str(cluster_config), command],
+            check=False,
+            env=env,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Couldn't get the head node diagnostics: {e}")
 
 
 def cleanup_cluster(config_yaml: dict, cluster_config: Path) -> None:
@@ -523,6 +592,7 @@ def run_ray_commands(
             f"Error: Verification failed after {retries} attempts. Cleaning up cluster "
             "before exiting..."
         )
+        print_head_node_diagnostics(cluster_config, env)
         cleanup_cluster(config_yaml, cluster_config)
         print("======================================")
         print("Exiting script.")

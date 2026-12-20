@@ -990,8 +990,10 @@ def test_actor_pool_scale_logs_include_map_worker_cls_name(
         ), f"Expected scale-down log with map worker name; got: {caplog.text}"
 
 
-def test_setting_initial_size_for_actor_pool():
-    data_context = ray.data.DataContext.get_current()
+def test_setting_initial_size_for_actor_pool(restore_data_context):
+    data_context = restore_data_context
+    # Check the pool before its actors start: start() must not wait on them.
+    data_context.wait_for_min_actors_s = 0
     op = MapOperator.create(
         map_transformer=MagicMock(),
         input_op=InputDataBuffer(data_context, input_data=MagicMock()),
