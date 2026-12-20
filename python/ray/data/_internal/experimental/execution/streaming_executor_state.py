@@ -22,6 +22,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, DefaultDict, Dict, List, Optional, Tuple
 
 import ray
+from ray.data._internal.execution.interfaces.common import ActorId
 from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
@@ -92,8 +93,13 @@ def process_completed_tasks(
         # at the end of its step instead. Still process the zero-budget tasks
         # below so ``on_data_ready`` keeps tracking their backpressure time.
         output_backpressured: List[Waitable] = []
+        # An actor's tasks share its pull budget, and nothing reads or submits
+        # during this pass, so check each actor once.
+        zero_budget_by_actor: Dict[ActorId, bool] = {}
         for waitable, (state, task) in active_tasks.items():
-            if isinstance(task, DataOpTask) and _has_zero_pull_budget(state, task):
+            if isinstance(task, DataOpTask) and _has_zero_pull_budget(
+                state, task, zero_budget_by_actor
+            ):
                 output_backpressured.append(waitable)
             else:
                 waitables.append(waitable)
@@ -200,12 +206,27 @@ def process_completed_tasks(
     )
 
 
-def _has_zero_pull_budget(state: OpState, task: DataOpTask) -> bool:
+def _has_zero_pull_budget(
+    state: OpState, task: DataOpTask, zero_budget_by_actor: Dict[ActorId, bool]
+) -> bool:
     """Whether ``task``'s operator would let it read nothing this step: its
-    pull budget has no bytes or no blocks left."""
+    pull budget has no bytes or no blocks left.
+
+    Args:
+        state: The state of the task's operator.
+        task: The data task.
+        zero_budget_by_actor: Answers already worked out this pass, by actor.
+            The answer for ``task``'s actor is added to it.
+
+    Returns:
+        Whether the task's actor has no pull budget left.
+    """
     op = state.op
     assert isinstance(op, ExperimentalActorPoolMapOperator), op
-    budget = op.task_pull_request(task_idx=task.task_index())
-    # ``on_data_ready`` reads while the response is below the budget in both
-    # fields, so an empty response not below it means nothing is read.
-    return not TaskPullResponse().all_fields_lt(budget)
+    actor_id = op.task_actor_id(task.task_index())
+    if actor_id not in zero_budget_by_actor:
+        budget = op.task_pull_request(task_idx=task.task_index())
+        # ``on_data_ready`` reads while the response is below the budget in
+        # both fields, so an empty response not below it means nothing is read.
+        zero_budget_by_actor[actor_id] = not TaskPullResponse().all_fields_lt(budget)
+    return zero_budget_by_actor[actor_id]

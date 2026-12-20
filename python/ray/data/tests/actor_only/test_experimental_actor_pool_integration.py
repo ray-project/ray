@@ -14,6 +14,7 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
+from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.execution.resource_bank import (
     LiveObjStore,
@@ -232,6 +233,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         latest_task_submission_ts=0,
         status=ActorStatus.ACTIVE,
     )
+    pool._running_state_by_id[actor_id] = pool._running_actors[actor]
     pool._node_to_actor_states[node_id] = {actor_id: pool._running_actors[actor]}
     pool.set_resource_bank(bank)
     op._actor_pool = pool
@@ -242,7 +244,14 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     bank.maybe_register_actor(op=op, actor_id=actor_id, node_id=node_id)
     bank.on_task_submitted(actor_id=actor_id, task_id=task_id_1, input_bms=[])
 
-    assert pool.is_output_backpressured(actor_id) is False
+    def budget_used_up() -> bool:
+        # The bank changes below reach no pool hook, so check the budget the
+        # pool computes from them rather than its cached answer.
+        return not pool.output_pull_budget(actor_id).all_fields_gt(
+            TaskPullRequest.zero()
+        )
+
+    assert budget_used_up() is False
 
     bm = BlockMetadata(
         num_rows=1,
@@ -256,7 +265,7 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         bm=bm,
         task_id=task_id_1,
     )
-    assert pool.is_output_backpressured(actor_id) is False
+    assert budget_used_up() is False
 
     bank.on_new_output(
         op=op,
@@ -265,12 +274,12 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         task_id=task_id_1,
     )
     # Two unconsumed outputs fill the 2-output limit.
-    assert pool.is_output_backpressured(actor_id) is True
+    assert budget_used_up() is True
 
     # Completing the task leaves its outputs unconsumed: still backpressured.
     op._data_tasks.pop(1)
     bank.on_task_completed(op=op, task_id=task_id_1)
-    assert pool.is_output_backpressured(actor_id) is True
+    assert budget_used_up() is True
 
 
 def test_relieve_backpressure_deadlock_even_without_object_store_headroom():

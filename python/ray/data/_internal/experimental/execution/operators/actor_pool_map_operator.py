@@ -800,12 +800,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Breakdown of actor counts per node, pendings included (at their
         target node). Part of the ResourceBank's ``ActorPoolOperator``
         protocol."""
-        counts = {
-            node_id: Counter(status_counts)
-            for node_id, status_counts in (
-                self.actor_pool.running_actor_status_counts_by_node().items()
-            )
-        }
+        # Already a copy, so the pendings can be added to it.
+        counts = self.actor_pool.running_actor_status_counts_by_node()
         for (
             node_id,
             pending_ids,
@@ -1588,16 +1584,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 return True
         return False
 
-    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
-        """Return how many bytes to pull from streaming generators."""
+    def task_actor_id(self, task_idx: int) -> ActorId:
+        """The actor running the task ``task_idx``."""
         ray_task_id = self._task_ray_id.get(task_idx)
         actor_id = self.resource_bank.get_actor_id_from_task_id(
             op=self, task_id=ray_task_id
         )
         assert actor_id is not None
+        return actor_id
+
+    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
+        """Return how many bytes to pull from streaming generators."""
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self.actor_pool.output_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(self.task_actor_id(task_idx))
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their
@@ -1660,7 +1660,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Output backpressure here leaves out outputs that lineage
         reconstruction withholds: they wait for the plan's other tasks, not
         for this op's consumers, so holding the op's size doesn't free them.
-        Task dispatch still counts them.
+        Task dispatch still counts them. Reads the pool's cached answer rather
+        than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
         serving = busy = obp_actors = obp_busy = 0
