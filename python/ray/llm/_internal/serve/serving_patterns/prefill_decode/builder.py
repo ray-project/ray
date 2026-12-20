@@ -33,6 +33,9 @@ from ray.llm._internal.serve.core.server.builder import (
     _get_deployment_name,
     build_llm_deployment,
 )
+from ray.llm._internal.serve.engines.vllm.kv_transfer.factory import (
+    KVConnectorBackendFactory,
+)
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DEFAULT_KV_EVENTS_PORT_BASE,
@@ -52,6 +55,7 @@ from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDDecodeServer,
     PDPrefillServer,
 )
+from ray.serve._private.constants import RAY_SERVE_ENABLE_HA_PROXY
 from ray.serve.deployment import Application
 
 logger = get_logger(__name__)
@@ -305,6 +309,44 @@ def _get_pd_deployment_name(prefix: str, llm_config: LLMConfig) -> str:
     return prefix + name
 
 
+def _get_pd_connector(llm_config: LLMConfig) -> Optional[str]:
+    """The connector whose P/D protocol the stage follows."""
+    kv_transfer_config = llm_config.engine_kwargs["kv_transfer_config"]
+    connector = kv_transfer_config.get("kv_connector")
+    if connector == "MultiConnector":
+        # The first sub-connector sets the group's protocol.
+        connectors = kv_transfer_config.get("kv_connector_extra_config", {}).get(
+            "connectors"
+        )
+        connector = connectors[0].get("kv_connector") if connectors else None
+    return connector
+
+
+def _validate_pd_router_args(config: PDRouterServingArgs) -> None:
+    for stage, llm_config in [
+        ("prefill", config.prefill_config),
+        ("decode", config.decode_config),
+    ]:
+        if not is_kv_aware(llm_config):
+            # The backend would then run prefill again for every request.
+            raise ValueError(
+                "build_pd_router_app requires KVAwareRouter in both stages. "
+                f"Set it in the {stage} config's request_router_config."
+            )
+        connector = _get_pd_connector(llm_config)
+        if (
+            connector
+            and KVConnectorBackendFactory.get_backend_class(
+                connector
+            ).requires_peer_binding
+        ):
+            raise ValueError(
+                f"build_pd_router_app doesn't support {connector} yet. Use a "
+                "connector that hands off the KV cache after prefill, such as "
+                "NixlConnector."
+            )
+
+
 def build_pd_router_app(pd_serving_args: dict) -> Application:
     """Build the router application for a KV-aware P/D backend.
 
@@ -315,7 +357,18 @@ def build_pd_router_app(pd_serving_args: dict) -> Application:
         LLMPDRouter,
     )
 
+    if not RAY_SERVE_ENABLE_HA_PROXY:
+        raise ValueError(
+            "build_pd_router_app requires HAProxy. Set "
+            "RAY_SERVE_ENABLE_HA_PROXY=1 on the Ray cluster."
+        )
+    if not RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING:
+        raise ValueError(
+            "build_pd_router_app requires direct streaming. Set "
+            "RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING=1 on the Ray cluster."
+        )
     config = PDRouterServingArgs.model_validate(pd_serving_args)
+    _validate_pd_router_args(config)
     options = maybe_apply_llm_deployment_config_defaults(
         {
             # A route call stays open while prefill runs, so leave the number

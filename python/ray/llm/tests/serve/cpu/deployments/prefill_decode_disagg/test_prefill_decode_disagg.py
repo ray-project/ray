@@ -26,6 +26,9 @@ from ray.llm._internal.serve.core.server.llm_server import LLMServer
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TRANSFER_PARAMS_HEADER,
 )
+from ray.llm._internal.serve.serving_patterns.prefill_decode import (
+    builder as pd_builder,
+)
 from ray.llm._internal.serve.serving_patterns.prefill_decode.builder import (
     PDServingArgs,
     build_pd_openai_app,
@@ -1282,6 +1285,33 @@ class TestBuildPDOpenaiApp:
         assert ingress_deployment._deployment_config.max_ongoing_requests == 300
 
 
+def _pd_router_llm_config(kv_connector="NixlConnector", kv_aware=True, **kv_transfer):
+    return {
+        "model_loading_config": {"model_id": "test-model"},
+        "engine_kwargs": {
+            "kv_transfer_config": {
+                "kv_connector": kv_connector,
+                "kv_role": "kv_both",
+                **kv_transfer,
+            }
+        },
+        "deployment_config": {
+            "request_router_config": {
+                "request_router_class": "ray.serve.llm.request_router.KVAwareRouter"
+            }
+        }
+        if kv_aware
+        else {},
+    }
+
+
+@pytest.fixture
+def router_app_cluster(monkeypatch):
+    """HAProxy and direct streaming on, which the P/D router app needs."""
+    monkeypatch.setattr(pd_builder, "RAY_SERVE_ENABLE_HA_PROXY", True)
+    monkeypatch.setattr(pd_builder, "RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING", True)
+
+
 @pytest.mark.parametrize(
     "router_args,backend_app_name,route_timeout_s",
     [
@@ -1290,19 +1320,11 @@ class TestBuildPDOpenaiApp:
     ],
 )
 def test_pd_router_app_backend_and_route_timeout(
-    router_args, backend_app_name, route_timeout_s
+    router_app_cluster, router_args, backend_app_name, route_timeout_s
 ):
     """The P/D router routes to the named backend application. HAProxy waits
     route_timeout_s for its decision, and its replicas drain for as long."""
-    llm_config = {
-        "model_loading_config": {"model_id": "test-model"},
-        "engine_kwargs": {
-            "kv_transfer_config": {
-                "kv_connector": "NixlConnector",
-                "kv_role": "kv_both",
-            }
-        },
-    }
+    llm_config = _pd_router_llm_config()
     app = build_pd_router_app(
         {"prefill_config": llm_config, "decode_config": llm_config, **router_args}
     )
@@ -1311,6 +1333,49 @@ def test_pd_router_app_backend_and_route_timeout(
     assert router.init_kwargs["backend_app_name"] == backend_app_name
     assert app._router_route_timeout_s == route_timeout_s
     assert router._deployment_config.graceful_shutdown_timeout_s == route_timeout_s
+
+
+_MORIIO_FIRST = {
+    "kv_connector": "MultiConnector",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {"kv_connector": "MoRIIOConnector"},
+            {"kv_connector": "NixlConnector"},
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "flag_off,prefill,decode,match",
+    [
+        ("RAY_SERVE_ENABLE_HA_PROXY", {}, {}, "requires HAProxy"),
+        ("RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING", {}, {}, "direct streaming"),
+        (None, {"kv_aware": False}, {}, "the prefill config"),
+        (None, {}, {"kv_aware": False}, "the decode config"),
+        (
+            None,
+            {"kv_connector": "MoRIIOConnector"},
+            {"kv_connector": "MoRIIOConnector"},
+            "support MoRIIOConnector",
+        ),
+        (None, _MORIIO_FIRST, _MORIIO_FIRST, "support MoRIIOConnector"),
+    ],
+)
+def test_pd_router_app_rejects_unsupported_setups(
+    router_app_cluster, monkeypatch, flag_off, prefill, decode, match
+):
+    """The router app doesn't build where it would fail every request, or
+    where the backend would run prefill again for every request."""
+    if flag_off:
+        monkeypatch.setattr(pd_builder, flag_off, False)
+    with pytest.raises(ValueError, match=match):
+        build_pd_router_app(
+            {
+                "prefill_config": _pd_router_llm_config(**prefill),
+                "decode_config": _pd_router_llm_config(**decode),
+            }
+        )
 
 
 if __name__ == "__main__":
