@@ -2437,6 +2437,19 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
       continue;
     }
     const ObjectID object_id = ObjectRefToId(refs[i]);
+    // An object created on this node now belongs to the consumer, so its producer's
+    // hook runs here instead of when the last copy is deleted. The copy list knows the
+    // producer even if its pin hasn't arrived yet, and the pin record knows it after
+    // the in-memory copy of a spilled object is evicted.
+    WorkerID producer_worker_id =
+        object_manager_.GetLocalObjectProducerWorkerId(object_id);
+    if (producer_worker_id.IsNil()) {
+      producer_worker_id = local_object_manager_.GetProducerWorkerId(object_id);
+    }
+    if (!producer_worker_id.IsNil() &&
+        objects_freed_at_consume_.insert(object_id).second) {
+      FireOnObjectFreed(object_id, producer_worker_id);
+    }
     if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
       // This node already holds the primary copy, in memory or spilled; there is
       // nothing to move. A plasma lookup alone would miss a spilled primary.
@@ -2445,8 +2458,10 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
     // The store is asked only when the raylet believes a copy is here, so the common
     // cross-node case skips a plasma round trip on the main thread.
     if (lease_dependency_manager_.CheckObjectLocal(object_id)) {
+      // The producer's own pin may never arrive if it dies, and deleting a spilled
+      // copy clears objects_freed_at_consume_ only when the pin records a producer.
       const MovedObjectPinResult result =
-          PinAndReportMovedObject(object_id, refs[i].owner_address());
+          PinAndReportMovedObject(object_id, refs[i].owner_address(), producer_worker_id);
       if (result == MovedObjectPinResult::kPinned) {
         // A plain copy was already here, for example from the owner's ray.get on
         // this node, and is now the primary copy. No pull is needed.
@@ -2566,7 +2581,9 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
     owner_address.set_ip_address(object_info.owner_ip_address);
     owner_address.set_port(object_info.owner_port);
     owner_address.set_worker_id(object_info.owner_worker_id.Binary());
-    pin_missed = PinAndReportMovedObject(object_id, owner_address) ==
+    pin_missed = PinAndReportMovedObject(object_id,
+                                         owner_address,
+                                         /*producer_worker_id=*/WorkerID::Nil()) ==
                  MovedObjectPinResult::kNotInStore;
   }
   // Notify the task dependency manager that this object is local.
@@ -2618,7 +2635,8 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
   SpillIfOverPrimaryObjectsThreshold();
 }
 
-void NodeManager::HandleObjectMissing(const ObjectID &object_id) {
+void NodeManager::HandleObjectMissing(const ObjectID &object_id,
+                                      const WorkerID &producer_worker_id) {
   // Notify the lease dependency manager that this object is no longer local.
   const auto waiting_lease_ids = lease_dependency_manager_.HandleObjectMissing(object_id);
   std::stringstream result;
@@ -2632,6 +2650,58 @@ void NodeManager::HandleObjectMissing(const ObjectID &object_id) {
     }
   }
   RAY_LOG(DEBUG) << result.str();
+
+  // A restored or received copy records no producer, but its hook may have run when
+  // the object was moved.
+  if (producer_worker_id.IsNil() && !objects_freed_at_consume_.contains(object_id)) {
+    return;
+  }
+  // If the object is spilled, its disk copy is the last one, and deleting it runs the
+  // hook instead.
+  if (local_object_manager_.HasDiskCopy(object_id)) {
+    return;
+  }
+  // The hook already ran if an actor task on this node moved the object.
+  if (objects_freed_at_consume_.erase(object_id) == 0) {
+    FireOnObjectFreed(object_id, producer_worker_id);
+  }
+}
+
+void NodeManager::HandleSpilledCopyDeleted(const ObjectID &object_id,
+                                           const WorkerID &producer_worker_id) {
+  // If an in-memory copy remains, deleting it runs the hook instead. That copy may be
+  // restored or received, which records no producer, so it gets this one.
+  if (object_manager_.SetLocalObjectProducerWorkerId(object_id, producer_worker_id)) {
+    return;
+  }
+  // The hook already ran if an actor task on this node moved the object.
+  if (objects_freed_at_consume_.erase(object_id) == 0) {
+    FireOnObjectFreed(object_id, producer_worker_id);
+  }
+}
+
+void NodeManager::FireOnObjectFreed(const ObjectID &object_id,
+                                    const WorkerID &producer_worker_id) {
+  std::shared_ptr<WorkerInterface> worker =
+      worker_pool_.GetRegisteredWorker(producer_worker_id);
+  if (worker == nullptr) {
+    return;
+  }
+  rpc::OnObjectFreedRequest request;
+  request.set_intended_worker_id(producer_worker_id.Binary());
+  request.set_object_id(object_id.Binary());
+  worker->rpc_client()->OnObjectFreed(
+      request,
+      [object_id, producer_worker_id](const Status &status,
+                                      const rpc::OnObjectFreedReply &reply) {
+        if (!status.ok()) {
+          RAY_LOG(DEBUG) << absl::StrFormat(
+              "Failed to tell worker %s that object %s was freed: %s",
+              producer_worker_id.Hex(),
+              object_id.Hex(),
+              status.ToString());
+        }
+      });
 }
 
 void NodeManager::ProcessSubscribePlasmaReady(
@@ -2825,7 +2895,9 @@ void NodeManager::HandlePinObjectIDs(rpc::PinObjectIDsRequest request,
 }
 
 NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
-    const ObjectID &object_id, const rpc::Address &owner_address) {
+    const ObjectID &object_id,
+    const rpc::Address &owner_address,
+    const WorkerID &producer_worker_id) {
   if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
     return MovedObjectPinResult::kPinned;
   }
@@ -2875,7 +2947,7 @@ NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
                                                  std::move(results),
                                                  owner_address,
                                                  /*generator_id=*/ObjectID::Nil(),
-                                                 /*producer_worker_id=*/WorkerID::Nil());
+                                                 producer_worker_id);
   object_directory_.ReportObjectPrimaryMoved(object_id, self_node_id_, owner_address);
   num_moved_objects_pinned_++;
   return MovedObjectPinResult::kPinned;

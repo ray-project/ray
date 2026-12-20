@@ -243,9 +243,9 @@ anyio==4.16.0 \
     #   starlette
     #   taskiq
     #   watchfiles
-anyscale==0.26.124 \
-    --hash=sha256:bb9d72ee0e0170e5646b9addb82bd84118258e6c1c0a53852ae9a3a0b8132376 \
-    --hash=sha256:c9abc179c1e0adbd4e6f1388c7d84df4940384cc649ffa8c8212adb75f05b04f
+anyscale==0.26.125 \
+    --hash=sha256:2613b5dfe36cc4b3f021817553127167de2fd009b1bfccf7b6f3faa725d7f520 \
+    --hash=sha256:d3b4558c18f3f46e7dacac4662274ea5be38e785444f518e63d56657ada569f6
     # via
     #   -c python/deplocks/ray-torch/ray-torch-cu128_base_py3.11.lock
     #   -r docker/base-extra/requirements.in

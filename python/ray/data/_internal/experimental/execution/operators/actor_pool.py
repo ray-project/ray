@@ -78,6 +78,9 @@ from ray.data._internal.execution.interfaces import (
 )
 from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
 from ray.data._internal.execution.interfaces.execution_options import safe_or
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskPullRequest,
+)
 from ray.data._internal.execution.resource_bank import (
     ResourceBankBase,
     is_cross_node_transfer,
@@ -128,6 +131,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         map_worker_cls_name: str = "MapWorker",
         debounce_period_s: int = _ACTOR_POOL_SCALE_DOWN_DEBOUNCE_PERIOD_S,
         target_block_size_fn: Callable[[], Optional[int]] = lambda: None,
+        slot_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the actor pool.
 
@@ -145,6 +149,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             target_block_size_fn: The operator's configured target block
                 size, or None if unknown. Sizes the adoption floor and the
                 bytes-per-output estimate (see ``block_bytes``).
+            slot_clock: Monotonic clock, in seconds, that times the
+                ``slot_seconds`` and ``busy_slot_seconds`` integrals. Tests
+                pass a fake one.
         """
         super().__init__(config=config)
         # Actor-only metrics the pool records drain outcomes on, injected by
@@ -180,6 +187,18 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # ``process_draining_actors``): at most one line per
         # ``DRAIN_STALL_WARN_S`` for the whole pool.
         self._last_drain_stall_warn_ts: float = 0.0
+        # Time integrals for the bottleneck observer, advanced on every
+        # change so events shorter than a sizer tick still count:
+        # ``_slot_seconds`` integrates the serving (IDLE/ACTIVE) actors'
+        # slots, ``_busy_slot_seconds`` the ACTIVE actors'
+        # min(slots_per_actor, tasks in flight). Busy contributions keyed by
+        # actor id.
+        self._busy_slots_now = 0
+        self._busy_slot_seconds = 0.0
+        self._slot_seconds = 0.0
+        self._slot_clock = slot_clock
+        self._slot_clock_t = slot_clock()
+        self._busy_slots_by_actor: Dict[ActorId, int] = {}
         # Map from actor handle to its Ray actor id (hex).
         self._actor_to_id: Dict[ActorHandle, ActorId] = {}
         # Per-actor resource usage, needed because ray_remote_args_fn can
@@ -207,6 +226,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # ``num_*_actors()`` views cannot drift from ``_running_actors``.
         self._status_counts: Counter[ActorStatus] = Counter()
         self._total_num_tasks_in_flight: int = 0
+        # Running actors (any status) whose output budget is used up. Kept in
+        # step with each actor's heap entry (``_sync_actor_to_heaps``), so
+        # counting them never scans budgets. It's cached here because we check
+        # this pretty frequently.
+        self._output_backpressured_ids: Set[ActorId] = set()
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -234,6 +258,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def set_resource_bank(self, resource_bank: ResourceBankBase) -> None:
         self._resource_bank = resource_bank
+        # Consuming an actor's output frees its budget, which can make it
+        # schedulable again.
+        resource_bank.add_output_consumed_listener(self.on_output_budget_changed)
 
     def set_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         """Inject the actor-only metrics the pool records drain outcomes on."""
@@ -259,22 +286,142 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         step; returns whether the status changed."""
         if state.status is status:
             return False
+        self._advance_slot_clock()
         self._status_counts[state.status] -= 1
         self._status_counts[status] += 1
         state.status = status
+        self._update_busy_slots(state)
         return True
+
+    def slots_per_actor(self) -> int:
+        """Task slots per actor: its ``max_concurrency`` seats, at least 1.
+        Every slot count and slot integral uses this."""
+        return max(1, self.max_actor_concurrency())
+
+    def _advance_slot_clock(self) -> None:
+        """Bring both slot integrals up to now. Call before any change to
+        ``_busy_slots_now`` or the serving actors' status counts."""
+        now = self._slot_clock()
+        dt = now - self._slot_clock_t
+        self._busy_slot_seconds += self._busy_slots_now * dt
+        self._slot_seconds += self.num_serving_actors() * self.slots_per_actor() * dt
+        self._slot_clock_t = now
+
+    def _update_busy_slots(self, state: _ExperimentalActorState) -> None:
+        """Re-read one actor's busy slots after its in-flight count or status
+        changed. Only ACTIVE actors count: an IDLE one has no task in flight,
+        and a DRAINING one is outside the slots ``slot_usage`` counts. Callers
+        update the status before calling, so it matches the in-flight count."""
+        new = (
+            min(self.slots_per_actor(), state.num_tasks_in_flight)
+            if state.status is ActorStatus.ACTIVE
+            else 0
+        )
+        old = self._busy_slots_by_actor.get(state.actor_id, 0)
+        if new == old:
+            return
+        self._advance_slot_clock()
+        self._busy_slots_now += new - old
+        if new:
+            self._busy_slots_by_actor[state.actor_id] = new
+        else:
+            self._busy_slots_by_actor.pop(state.actor_id, None)
+
+    def busy_slot_seconds(self) -> float:
+        """Cumulative busy-slot seconds since the pool was created: the time
+        integral of each ACTIVE actor's min(slots_per_actor, tasks in
+        flight). Callers difference two reads to get a window's busy time."""
+        self._advance_slot_clock()
+        return self._busy_slot_seconds
+
+    def slot_seconds(self) -> float:
+        """Cumulative slot seconds since the pool was created: the time
+        integral of the serving (IDLE/ACTIVE) actors' slots. Callers
+        difference two reads to get a window's capacity, which counts actors
+        that joined or left the serving set partway through it."""
+        self._advance_slot_clock()
+        return self._slot_seconds
 
     def _is_available_for_scheduling(self, state: _ExperimentalActorState) -> bool:
         """Whether this actor may accept another task. Used by both scheduling
         heaps (per-node locality and global fallback).
 
-        A DRAINING actor never may (the draining gate).
-        Otherwise the actor is admitted while it has fewer than
-        ``max_tasks_in_flight`` tasks in flight.
+        A DRAINING actor never may (the draining gate), nor may an
+        output-backpressured one: its outputs cannot move, so a new task could
+        not emit, and it only lengthens the actor's drain. Otherwise the actor
+        is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
+        flight.
+
+        The heaps cache this answer. It changes when the actor's task count or
+        status changes, when its outputs are pulled, and when they are
+        consumed; each of those re-syncs the actor (``on_task_submitted``,
+        ``on_task_completed``, ``on_output_budget_changed``), and
+        ``refresh_actor_state`` rebuilds both heaps every step.
         """
         if state.status == ActorStatus.DRAINING:
             return False
+        if self.is_output_backpressured(state.actor_id):
+            return False
         return state.num_tasks_in_flight < state.max_tasks_in_flight
+
+    def output_pull_budget(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> TaskPullRequest:
+        """Remaining per-actor pull budget: limit minus pulled and prebuffered
+        outputs, clamped at zero. All tasks on an actor share it.
+
+        Outputs withheld by lineage reconstruction count as pulled. With
+        ``count_withheld=False`` they are left out: the budget the actor would
+        have once its plans release them."""
+        live = self.resource_bank.live_object_store(actor_id=actor_id)
+        pulled_bytes = live.num_pulled_output_bytes
+        pulled_blocks = live.num_pulled_output_blocks
+        if not count_withheld:
+            # Withheld outputs are part of the pulled counts; take them out.
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(0, pulled_bytes - live.num_withheld_output_bytes)
+            pulled_blocks = max(0, pulled_blocks - live.num_withheld_output_blocks)
+        max_bytes_to_read = max(
+            0.0,
+            self.output_bytes_limit(actor_id=actor_id)
+            - pulled_bytes
+            - live.num_prebuffered_output_bytes,
+        )
+        # NOTE: This can go below 0 when the user specified a max_output_per_actor
+        # less than _generator_backpressure_num_objects
+        max_blocks_to_read = max(
+            0.0,
+            self.output_count_limit(actor_id=actor_id)
+            - pulled_blocks
+            - live.num_prebuffered_output_blocks,
+        )
+        return TaskPullRequest(
+            bytes_to_read=max_bytes_to_read,
+            blocks_to_read=max_blocks_to_read,
+        )
+
+    def is_output_backpressured(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> bool:
+        """Whether ``actor_id``'s output pull budget is used up.
+
+        With ``count_withheld=False`` an actor blocked only by outputs that
+        lineage reconstruction withholds is not backpressured (see
+        ``output_pull_budget``)."""
+        return not self.output_pull_budget(
+            actor_id, count_withheld=count_withheld
+        ).all_fields_gt(TaskPullRequest.zero())
+
+    def on_output_budget_changed(self, actor_id: ActorId) -> None:
+        """Re-sync ``actor_id``'s place in the scheduling heaps after its
+        output budget changed: an output was pulled (budget down) or consumed
+        (budget up). Ignores actors this pool does not run."""
+        actor = self._id_to_actor.get(actor_id)
+        if actor is None:
+            return
+        state = self._running_actors.get(actor)
+        if state is not None:
+            self._sync_actor_to_heaps(actor, state)
 
     def _remove_from_heaps(self, actor: ActorHandle, node_id: NodeIdStr) -> None:
         """Drop the actor from both scheduling heaps if present."""
@@ -291,8 +438,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         Both heaps share the ``_is_available_for_scheduling`` gate, so their
         membership is identical; they differ only in what they index (per-node
-        for locality vs. global for fallback).
+        for locality vs. global for fallback). Also records whether the actor is
+        output-backpressured, for the counts that read
+        ``_output_backpressured_ids``.
         """
+        if self.is_output_backpressured(state.actor_id):
+            self._output_backpressured_ids.add(state.actor_id)
+        else:
+            self._output_backpressured_ids.discard(state.actor_id)
         if self._is_available_for_scheduling(state):
             rank = _ExperimentalActorRank(
                 num_tasks_in_flight=state.num_tasks_in_flight,
@@ -344,10 +497,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     @override
     def num_running_actors(self) -> int:
-        # NOTE: Draining actors are excluded -- they no longer accept work
-        # and are counted separately via ``num_draining_actors`` so sizing
-        # decisions see them as "going away but still holding resources".
-        return len(self._running_actors) - self.num_draining_actors()
+        """Serving actors plus draining actors."""
+        return len(self._running_actors)
+
+    @override
+    def num_serving_actors(self) -> int:
+        """IDLE and ACTIVE actors; DRAINING ones take no new tasks."""
+        return (
+            self._status_counts[ActorStatus.IDLE]
+            + self._status_counts[ActorStatus.ACTIVE]
+        )
 
     @override
     def num_draining_actors(self) -> int:
@@ -366,6 +525,28 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         per-node active map, whose invariant is "counted iff
         ``num_tasks_in_flight > 0``"."""
         return sum(self._node_to_active_actor_count.values())
+
+    @override
+    def num_output_backpressured_actors(self) -> int:
+        """Serving (IDLE / ACTIVE) actors whose output budget is used up: the
+        part of the serving pool that cannot take or finish work until its
+        outputs are consumed."""
+        return sum(
+            1
+            for actor_id in self._output_backpressured_ids
+            if self._running_actors[self._id_to_actor[actor_id]].status
+            in (ActorStatus.IDLE, ActorStatus.ACTIVE)
+        )
+
+    def num_output_backpressured_active_actors(self) -> int:
+        """Actors with tasks in flight, DRAINING ones included (the population
+        of ``num_active_actors``), whose output budget is used up. Their tasks
+        cannot hand off outputs until those are consumed."""
+        return sum(
+            1
+            for actor_id in self._output_backpressured_ids
+            if self._running_actors[self._id_to_actor[actor_id]].num_tasks_in_flight > 0
+        )
 
     @override
     def num_idle_actors(self) -> int:
@@ -402,6 +583,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         step."""
         self._alive_node_to_available_actor_heap.clear()
         self._available_actors_to_tasks_fallback_heap.clear()
+        self._output_backpressured_ids.clear()
         # NOTE: Copy the keys -- releasing a dead actor removes it from
         # ``_running_actors`` mid-iteration.
         for actor in list(self._running_actors):
@@ -415,6 +597,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         state.num_input_bytes_in_flight += input_bundle.size_bytes()
         state.latest_task_submission_ts = time.perf_counter()
         self._total_num_tasks_in_flight += 1
+        if state.num_tasks_in_flight == 1:
+            self._mark_node_actor_active(state)
+            # 0 -> 1 in flight is IDLE -> ACTIVE: only IDLE actors are
+            # selectable (DRAINING actors stay out of the heaps).
+            assert state.status is ActorStatus.IDLE, state.status
+            self._set_status(state, ActorStatus.ACTIVE)
+        self._update_busy_slots(state)
 
         # Transfer ownership of primary (local) inputs to this actor by
         # withdrawing them from the ResourceBank now: the producing actor's
@@ -428,13 +617,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 bm=entry.metadata, target_node_id=target_node_id
             ):
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
-
-        if state.num_tasks_in_flight == 1:
-            self._mark_node_actor_active(state)
-            # 0 -> 1 in flight is IDLE -> ACTIVE: only IDLE actors are
-            # selectable (DRAINING actors stay out of the heaps).
-            assert state.status is ActorStatus.IDLE, state.status
-            self._set_status(state, ActorStatus.ACTIVE)
 
         # Selected by `select_actors`, so it must have been available and thus
         # present in the scheduling heaps (both share the same membership).
@@ -495,6 +677,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._rollback_failed_pending(actor, pending_target_node)
             raise
         self._register_running_actor(actor, state, pending_target_node)
+        # The new actor brings its own output budget, which replaces the hatch's.
+        self.release_backpressure_deadlock_headroom()
         self._adopt_orphaned_loans(state)
         return actor
 
@@ -586,6 +770,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             # last task keeps its status; it is not schedulable.
             if state.status is ActorStatus.ACTIVE:
                 self._set_status(state, ActorStatus.IDLE)
+        self._update_busy_slots(state)
 
         # Reconcile both heaps: the completed task decreased
         # ``num_tasks_in_flight``, which may make the actor available for
@@ -774,6 +959,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._running_actors[actor] = state
         # New running actors join the pool IDLE with nothing in flight.
         assert state.status is ActorStatus.IDLE and state.num_tasks_in_flight == 0
+        self._advance_slot_clock()
         self._status_counts[state.status] += 1
         # Mirror the new actor into the logical-id and node indexes. These
         # two maps are the source of truth for "which actors / nodes does
@@ -864,7 +1050,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 state.actor_location,
                 state.num_tasks_in_flight,
             )
-        self._release_running_actor(actor)
+        self._release_running_actor(actor, force=False)
 
     def _add_pending_actor(
         self,
@@ -981,17 +1167,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         running = list(self._running_actors.keys())
 
         for actor in running:
-            self._release_running_actor(actor)
+            self._release_running_actor(actor, force=force)
 
-        # NOTE: Actors can't be brought back after being ``ray.kill``-ed,
-        #       hence we're only doing that if this is a forced release
-        if force:
-            for actor in running:
-                ray.kill(actor)
-
-    def _release_running_actor(self, actor: ActorHandle):
+    def _release_running_actor(self, actor: ActorHandle, *, force: bool):
         """Remove the given actor from the pool by dropping all pool references.
-        Ref counting then garbage collects the actor."""
+
+        Without ``force``, ref counting then garbage collects the actor. With
+        ``force``, also ``ray.kill`` it, which can't be undone: use it only when
+        the actor must die now, even if a handle to it is still held elsewhere.
+        No-op if the actor isn't running in the pool.
+        """
         if actor not in self._running_actors:
             return
 
@@ -1008,6 +1193,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         # Update total tasks in flight
         self._total_num_tasks_in_flight -= actor_state.num_tasks_in_flight
+        self._advance_slot_clock()
+        self._busy_slots_now -= self._busy_slots_by_actor.pop(actor_state.actor_id, 0)
 
         # The per-node active map counts any running actor (incl. draining)
         # with in-flight tasks, so unmark whenever the released actor still
@@ -1033,6 +1220,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         node_id = actor_state.actor_location
         actor_id = actor_state.actor_id
         self._id_to_actor.pop(actor_id, None)
+        self._output_backpressured_ids.discard(actor_id)
         node_states = self._node_to_actor_states.get(node_id)
         if node_states is not None:
             node_states.pop(actor_id, None)
@@ -1053,16 +1241,26 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Release this running actor's committed usage at its node.
         self._remove_committed_usage(node_id, usage)
 
+        if force:
+            ray.kill(actor)
+
     def _teardown_drained_actor(self, actor: ActorHandle) -> None:
         """Tear down a fully-drained actor (no in-flight tasks, no outstanding
-        outputs). The pool's references are dropped and Ray core reclaims the
-        actor."""
+        outputs): drop the pool's references and kill it.
+
+        The kill is explicit because releasing drops the actor's committed
+        usage from the sizer's view right away, while ref counting frees the
+        actor's node resources only once every handle is gone. A stray handle
+        left the actor alive and idle, holding capacity the sizer had already
+        handed out, so an actor pinned there could never schedule. Killing is
+        safe here: nothing is in flight and every output has been consumed.
+        """
         if self._metrics is not None:
             info = self._draining_actors[actor]
             self._metrics.record_drain_completed(
                 self._op_tag, info.reason.value, time.time() - info.since
             )
-        self._release_running_actor(actor)
+        self._release_running_actor(actor, force=True)
 
     def begin_draining(self, actor: ActorHandle, *, reason: DrainReason) -> None:
         """Mark an actor for draining. While draining, no new tasks can be
@@ -1309,11 +1507,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         return actor_id in self._id_to_actor
 
-    def is_actor_draining(self, actor: ActorHandle) -> bool:
-        """Whether this (still-running) actor is draining. False if released."""
-        state = self._running_actors.get(actor)
-        return state is not None and state.status == ActorStatus.DRAINING
-
     def pending_ids_by_target_node(self) -> Dict[NodeIdStr, List[ActorId]]:
         """Logical ids of pending actors, grouped by their target node."""
         result: DefaultDict[NodeIdStr, List[ActorId]] = defaultdict(list)
@@ -1500,12 +1693,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             f"running actors; pool has nodes={list(self._node_to_actor_states)}"
         )
 
-        alive = [
-            s for s in node_states.values() if s.status != ActorStatus.DRAINING
-        ] or list(node_states.values())
-        # Prefer actors with tasks in flight: they hold the stalled outputs, and
-        # raising an idle actor's caps relieves nothing.
-        candidate_states = [s for s in alive if s.num_tasks_in_flight > 0] or alive
+        # Prefer actors with tasks in flight, draining ones included: they hold
+        # the stalled outputs, and raising an idle actor's caps relieves
+        # nothing. Otherwise prefer actors that are not draining.
+        candidate_states = (
+            [s for s in node_states.values() if s.num_tasks_in_flight > 0]
+            or [s for s in node_states.values() if s.status != ActorStatus.DRAINING]
+            or list(node_states.values())
+        )
         best_state = min(
             candidate_states,
             key=lambda s: (s.max_num_output_bytes, s.max_num_outputs),
@@ -1784,13 +1979,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
     def running_actor_ids(self) -> List[ActorId]:
         """Ray actor ids of running actors, draining ones included."""
         return [state.actor_id for state in self._running_actors.values()]
-
-    def total_output_bytes_limit(self) -> float:
-        """Sum of ``output_bytes_limit`` over running actors. Draining ones
-        count: they hold their outputs until those are consumed."""
-        return sum(
-            state.max_num_output_bytes for state in self._running_actors.values()
-        )
 
     def block_bytes(self, output_limit: float) -> float:
         """Expected size of one output block from an actor whose output

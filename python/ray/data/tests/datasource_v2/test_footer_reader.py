@@ -22,6 +22,8 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReader,
+    _filter_null_state,
+    _FilterNullState,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
@@ -82,10 +84,11 @@ def _filter_leaves(reader, metadata):
     return reader._locate_filter_columns(metadata.schema)
 
 
-def _has_filter_nulls(reader, metadata, rg_idx=0):
+def _null_state(reader, metadata, rg_idx=0):
     """Run the null-count check the way ``_rg_can_fully_match`` does."""
     row_group = metadata.row_group(rg_idx)
-    return reader._has_filter_nulls(row_group, _filter_leaves(reader, metadata).indices)
+    indices = _filter_leaves(reader, metadata).indices
+    return _filter_null_state(row_group, indices)
 
 
 def _rg_can_fully_match(reader, metadata, rg_idx=0):
@@ -252,7 +255,7 @@ def test_footer_partition_conversion_error_has_path_and_cause(tmp_path):
     )
     reader = _reader(partition_pruner=pruner)
     with pytest.raises(pa.ArrowInvalid) as error:
-        reader._filter_for_file(str(path), pq.ParquetFile(path).metadata.schema)
+        reader._filter_for_file(str(path), pq.read_schema(path))
     assert str(path) in str(error.value)
     assert isinstance(error.value.__cause__, pa.ArrowInvalid)
 
@@ -325,7 +328,7 @@ class _FakeColumn:
 
 
 class _FakeMetadata:
-    """Enough of ``FileMetaData`` for ``_has_filter_nulls``: one row group.
+    """Enough of ``FileMetaData`` for ``_filter_null_state``: one row group.
 
     Doubles as its own ``ParquetSchema`` and ``RowGroupMetaData``, since the
     leaves line up one-to-one. Statistics states that no PyArrow writer emits
@@ -405,12 +408,12 @@ class TestReadAndChunk:
         assert by_idx[2] is True
         assert by_idx[3] is True
 
-    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+    def test_footer_answer_columns_zeroes_only_matched_runs(self, four_row_groups):
         path, size = four_row_groups
 
-        def runs(stub_fully_matched):
+        def runs(footer_answer_columns):
             reader = _reader(
-                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
+                filter_expr=col("id") >= 30, footer_answer_columns=footer_answer_columns
             )
             chunked = reader._read_and_chunk(FileInfo(path, size))
             return {
@@ -418,10 +421,10 @@ class TestReadAndChunk:
                 for rg in chunked.row_groups
             }
 
-        read, stubbed = runs(False), runs(True)
+        read, answered = runs(None), runs(frozenset())
         # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
         assert (0, 0) not in read.values()
-        assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}
+        assert answered == {1: read[1], 2: (0, 0), 3: (0, 0)}
 
     def test_predicate_matching_nothing_yields_no_row_groups(self, four_row_groups):
         path, size = four_row_groups
@@ -478,6 +481,35 @@ class TestReadAndChunk:
 
         assert filtered == union
         assert all(a > b for a, b in zip(filtered, projection_only))
+
+    def test_records_the_read_columns_uncompressed_size(self, four_row_groups):
+        # ``uncompressed_size_bytes`` is the footer's uncompressed bytes of the
+        # columns the read decodes: the projection's and the predicate's.
+        path, size = four_row_groups
+        metadata = pq.read_metadata(path)
+
+        def footer(leaves):
+            return [
+                sum(
+                    metadata.row_group(i).column(j).total_uncompressed_size
+                    for j in leaves
+                )
+                for i in range(metadata.num_row_groups)
+            ]
+
+        def recorded(**kwargs):
+            chunked = _reader(**kwargs)._read_and_chunk(FileInfo(path, size))
+            return [rg.uncompressed_size_bytes for rg in chunked.row_groups]
+
+        assert recorded() == footer([0, 1])
+        assert recorded(projected_cols=["id"]) == footer([0])
+        predicate = col("pad") != "y"
+        assert recorded(projected_cols=["id"], filter_expr=predicate) == footer([0, 1])
+        # A count answers row groups 2 and 3 from the footer, so they're never read.
+        answered = recorded(
+            filter_expr=col("id") >= 30, footer_answer_columns=frozenset()
+        )
+        assert answered == [footer([0, 1])[1], None, None]
 
     def test_coalescing_merges_contiguous_groups(self, four_row_groups):
         path, size = four_row_groups
@@ -555,7 +587,8 @@ class TestNullsAreNeverExactSurvivors:
         )
         reader = _reader(filter_expr=col(column) >= 30)
 
-        assert _has_filter_nulls(reader, pq.ParquetFile(path).metadata)
+        state = _null_state(reader, pq.ParquetFile(path).metadata)
+        assert state == _FilterNullState.HAS_NULLS
 
     def test_file_without_statistics_fails_closed(self, tmp_path):
         """No statistics at all means nothing was verified, so assume nulls.
@@ -571,7 +604,8 @@ class TestNullsAreNeverExactSurvivors:
         )
         reader = _reader(filter_expr=col("id") >= 30)
 
-        assert _has_filter_nulls(reader, pq.ParquetFile(path).metadata)
+        state = _null_state(reader, pq.ParquetFile(path).metadata)
+        assert state == _FilterNullState.UNKNOWN
         assert not any(
             rg.fully_matched
             for rg in reader._read_and_chunk(FileInfo(path, size)).row_groups
@@ -580,21 +614,37 @@ class TestNullsAreNeverExactSurvivors:
     @pytest.mark.parametrize(
         "statistics,expected",
         [
-            pytest.param(None, True, id="no-statistics"),
+            pytest.param([None], _FilterNullState.UNKNOWN, id="no-statistics"),
             pytest.param(
-                _FakeStatistics(has_null_count=False, null_count=0),
-                True,
+                [_FakeStatistics(has_null_count=False, null_count=0)],
+                _FilterNullState.UNKNOWN,
                 id="null-count-absent",
             ),
             pytest.param(
-                _FakeStatistics(has_null_count=True, null_count=1),
-                True,
+                [_FakeStatistics(has_null_count=True, null_count=1)],
+                _FilterNullState.HAS_NULLS,
                 id="null-count-positive",
             ),
             pytest.param(
-                _FakeStatistics(has_null_count=True, null_count=0),
-                False,
+                [_FakeStatistics(has_null_count=True, null_count=0)],
+                _FilterNullState.NULL_FREE,
                 id="null-count-zero",
+            ),
+            pytest.param(
+                [
+                    _FakeStatistics(has_null_count=False, null_count=0),
+                    _FakeStatistics(has_null_count=True, null_count=1),
+                ],
+                _FilterNullState.HAS_NULLS,
+                id="absent-then-positive",
+            ),
+            pytest.param(
+                [
+                    _FakeStatistics(has_null_count=True, null_count=1),
+                    _FakeStatistics(has_null_count=False, null_count=0),
+                ],
+                _FilterNullState.HAS_NULLS,
+                id="positive-then-absent",
             ),
         ],
     )
@@ -604,13 +654,14 @@ class TestNullsAreNeverExactSurvivors:
         """A null count is only trustworthy when the writer actually wrote one.
 
         ``null_count`` reads as ``0`` on statistics that never recorded it, so
-        the value is meaningless unless ``has_null_count`` is set.
+        the value is meaningless unless ``has_null_count`` is set. A null recorded
+        in one column still wins over a missing count in another, in either order.
         """
-        reader = _reader(filter_expr=col("id") >= 30)
+        row_group = _FakeMetadata(
+            *(_FakeColumn(f"c{i}", stats) for i, stats in enumerate(statistics))
+        )
 
-        metadata = _FakeMetadata(_FakeColumn("id", statistics))
-
-        assert _has_filter_nulls(reader, metadata) is expected
+        assert _filter_null_state(row_group, list(range(len(statistics)))) == expected
 
     def test_unlocatable_predicate_column_fails_closed(self, tmp_path):
         """Not finding a predicate column means unverified, not fully matched.
@@ -627,7 +678,7 @@ class TestNullsAreNeverExactSurvivors:
         reader.filter_columns = ["id", "not_in_this_file"]
         metadata = pq.ParquetFile(path).metadata
 
-        assert not _has_filter_nulls(reader, metadata)
+        assert _null_state(reader, metadata) == _FilterNullState.NULL_FREE
         assert not _rg_can_fully_match(reader, metadata)
 
     def test_survives_a_sharper_statistics_pruner(self, tmp_path):
@@ -698,7 +749,7 @@ class TestFloatsAreNeverExactSurvivors:
         statistics = metadata.row_group(0).column(0).statistics
         assert (statistics.min, statistics.max) == (35.0, 40.0)
         assert statistics.null_count == 0 and statistics.has_null_count
-        assert not _has_filter_nulls(reader, metadata)
+        assert _null_state(reader, metadata) == _FilterNullState.NULL_FREE
 
         chunks = reader._read_and_chunk(FileInfo(path, size))
 
