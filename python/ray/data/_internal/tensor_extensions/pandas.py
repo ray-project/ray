@@ -1059,9 +1059,10 @@ class TensorArray(
                 should_flatten = True
                 break
         if should_flatten:
-            concated = TensorArray(
-                np.array([e for a in to_concat for e in a._tensor], dtype=object)
-            )
+            # Even with dtype=object, np.array tries to broadcast rows that
+            # share a leading dimension, such as (1, 3) and (1, 5).
+            rows = [row for array in to_concat for row in array._tensor]
+            concated = TensorArray(create_ragged_ndarray(rows))
         else:
             concated = TensorArray(np.concatenate([a._tensor for a in to_concat]))
         return concated
