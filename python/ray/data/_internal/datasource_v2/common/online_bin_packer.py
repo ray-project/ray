@@ -424,6 +424,9 @@ class OnlineBinPacker(FilePartitioner):
         # row-group shuffle: its input interleaves runs from many files, and the
         # heavy pool seals its bin on every file switch, which would shred that
         # input into one-run bins and undo the shuffle's cross-file mixing.
+        # When preserve_order is True, this option is bypassed: ordered packing
+        # uses the heavy pool's next-fit bin so repeated and interleaved runs
+        # remain in stable listing order, which can create more small read tasks.
         self._isolate_heavy_files = isolate_heavy_files
         # Read from the listing task's DataContext on the first input, so it
         # reflects the dataset's execution options, including ordering that
@@ -465,6 +468,10 @@ class OnlineBinPacker(FilePartitioner):
         if item.run is None and item.file.size is None:
             # A whole file of unknown size can't be budgeted against the
             # others, so it gets its own bin, one read task per file.
+            if self._preserve_order:
+                # Preserve the listing position instead of emitting this bin
+                # ahead of the already-open ordered bin.
+                self._heavy.flush()
             self._output.append(Bin((item,), 0))
             return
         if self._preserve_order:
@@ -561,6 +568,9 @@ class OnlineBinPacker(FilePartitioner):
         # Each output row's place in the bin: a whole-file row's own, a file's
         # merged runs' that of its first run. Rows keep that order, so a bin
         # packed in listing order reads in listing order.
+        # This two-pass conversion intentionally appends whole-file rows while
+        # collecting runs, then sorts all rows back to their original positions.
+        # It is required for bins that mix runs and whole-file entries.
         positions: List[int] = []
         first_position_by_file: Dict[FileInfo, int] = {}
         for position, item in enumerate(bin_.items):

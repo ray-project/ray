@@ -204,6 +204,13 @@ def test_duplicated_file_keeps_one_row_per_copy() -> None:
             [[("a", [0]), ("b", None)]],
             id="run-then-whole-file",
         ),
+        pytest.param(
+            # An unknown-size whole file seals the ordered bin before it.
+            [_units("a", [20]), _whole("unknown", None), _units("b", [20])],
+            100,
+            [[("a", [0])], [("unknown", None)], [("b", [0])]],
+            id="unknown-whole-file-between-known-runs",
+        ),
     ],
 )
 def test_preserve_order_keeps_rows_in_listing_order(
