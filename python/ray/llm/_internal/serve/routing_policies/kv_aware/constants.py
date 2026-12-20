@@ -25,7 +25,8 @@ KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-pa
 # - Prefill: queued prefill tokens plus the request's uncached tokens. The scale
 #   makes them outweigh the replica's booked KV blocks, which only break ties.
 # - Decode: booked KV blocks only. Decode pulls the prompt's KV from prefill, so
-#   cache overlap earns no credit and the prompt adds no prefill load.
+#   the prompt adds no prefill load, and cache overlap earns no credit unless the
+#   decode config sets kv_overlap_score_credit (see SCORING_WEIGHT_KWARG_ENV).
 # The selection service reads its router config from DYN_ROUTER_* env vars once,
 # at construction, and takes these knobs from nowhere else.
 # TODO (jeffreywang): Pass these to SelectionService directly once it accepts a
@@ -38,6 +39,13 @@ DECODE_SELECTION_SVC_ENV = {
     "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0",
     "DYN_ROUTER_ASSUME_KV_REUSE": "false",
     "DYN_ROUTER_TRACK_PREFILL_TOKENS": "false",
+}
+
+# request_router_kwargs that set a deployment's scoring weights, and the
+# selection service variable each one sets. They override the stage's defaults.
+SCORING_WEIGHT_KWARG_ENV = {
+    "kv_overlap_score_credit": "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT",
+    "active_request_weight": "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT",
 }
 
 # Prompt-token channel resource bounds. Sending is best effort: if a ZMQ

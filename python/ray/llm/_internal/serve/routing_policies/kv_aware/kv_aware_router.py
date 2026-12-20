@@ -53,6 +53,8 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
     def initialize_state(
         self,
         session_affinity_ttl_s: float = DEFAULT_SESSION_AFFINITY_TTL_S,
+        kv_overlap_score_credit: Optional[float] = None,
+        active_request_weight: Optional[float] = None,
     ):
         """Bind to the ``KVTokenTracker`` the LLMRouter registered in this
         process. When absent (e.g. the proxy's fallback router), KV-aware
@@ -62,6 +64,16 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             session_affinity_ttl_s: How long to keep an idle session on the same
                 replica, in seconds. Defaults to 1800 (30 minutes).
                 ``0`` disables session pinning.
+            kv_overlap_score_credit: How many KV blocks of load each prompt
+                block a replica already holds offsets. Defaults to 1.0, or to 0
+                for a P/D decode deployment, whose replicas pull the prompt's KV
+                cache from prefill. Overrides ``DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT``.
+            active_request_weight: Cost, in KV blocks, of each request a replica
+                is serving. Defaults to 0. Overrides
+                ``DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT``.
+
+        The LLMRouter's ``KVTokenTracker`` reads these from the deployment's
+        ``request_router_kwargs``.
         """
         self._kv_token_tracker = get_kv_token_tracker(self._deployment_id)
         if self._kv_token_tracker is None:

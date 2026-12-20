@@ -44,7 +44,9 @@ class LLMPDRouter(LLMRouter):
     load, session bindings, a replica mesh or lifecycle events:
 
     - P is picked on queued prefill tokens plus the request's uncached tokens.
-    - D is picked on decode load alone.
+    - D is picked on decode load. The decode config's request_router_kwargs
+      can also credit the prompt blocks D holds and charge for each request it
+      serves.
     - A session sticks to its P replica and to its D replica.
 
     The router runs prefill through the prefill deployment's handle, whose

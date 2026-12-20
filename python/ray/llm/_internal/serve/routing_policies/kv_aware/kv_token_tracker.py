@@ -27,6 +27,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TOKEN_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
     RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S,
+    SCORING_WEIGHT_KWARG_ENV,
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
     SESSION_AFFINITY_MODE,
@@ -725,6 +726,19 @@ def get_kv_token_tracker(deployment_id: DeploymentID) -> Optional["KVTokenTracke
     return _KV_TOKEN_TRACKERS.get(deployment_id)
 
 
+def get_selection_svc_env(
+    router_kwargs: Dict[str, Any], stage_env: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    """The DYN_ROUTER_* config of a deployment's selection service: its P/D
+    stage's defaults, overridden by the scoring weights in its
+    request_router_kwargs."""
+    env = dict(stage_env or {})
+    for kwarg, name in SCORING_WEIGHT_KWARG_ENV.items():
+        if router_kwargs.get(kwarg) is not None:
+            env[name] = str(router_kwargs[kwarg])
+    return env
+
+
 def build_kv_token_tracker(
     llm_config: "LLMConfig",
     serve_deployment_id: DeploymentID,
@@ -749,7 +763,7 @@ def build_kv_token_tracker(
             KV_INDEXER_THREADS_KEY, DEFAULT_KV_INDEXER_THREADS
         ),
         serve_deployment_id=serve_deployment_id,
-        selection_svc_env=selection_svc_env,
+        selection_svc_env=get_selection_svc_env(router_kwargs, selection_svc_env),
     )
     _KV_TOKEN_TRACKERS[serve_deployment_id] = tracker
     return tracker
