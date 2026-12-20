@@ -304,7 +304,7 @@ def _running_test_script(
     # (the runner environment also carries CI infra vars and secrets), and
     # ``setdefault`` lets a test that pins its own value in runtime_env win.
     for key, value in os.environ.items():
-        if key.startswith("RAY_DATA_"):
+        if key.startswith(("RAY_DATA_", "PYSPY_")):
             command_env.setdefault(key, value)
 
     if smoke_test:
