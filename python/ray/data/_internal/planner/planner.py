@@ -548,28 +548,29 @@ class Planner:
     def _validate_generated_id_plan(
         logical_plan: LogicalPlan, generated_id_column: str
     ) -> None:
-        """Require every source of a generated-ID plan to be a V2 Parquet read
-        that produces the generated ID column.
+        """Require every source of a generated-ID plan to be a V2 read that
+        produces the generated ID column.
 
-        Generated row IDs come from Parquet row groups, so only ``ReadFiles``
-        over a ``ParquetScanner`` can produce them. ``BindGeneratedIdColumn``
-        adds the column to those reads while the plan is optimized. Only
-        plans that already support checkpointing (ending in a write or a
-        streaming split) get here, so ``schema()`` or ``count()`` on such a
-        dataset never trips this.
+        Generated row IDs name a row's place in its file, so only ``ReadFiles``
+        over a scanner that mixes in ``SupportsGeneratedIds`` can produce them.
+        ``BindGeneratedIdColumn`` adds the column to those reads while the plan
+        is optimized. Only plans that already support checkpointing (ending in
+        a write or a streaming split) get here, so ``schema()`` or ``count()``
+        on such a dataset never trips this.
         """
-        from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
-            ParquetScanner,
+        from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+            SupportsGeneratedIds,
         )
         from ray.data.checkpoint.generated_id import GeneratedIdColumn
         from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 
         def _validate(op: LogicalOperator) -> None:
             if isinstance(op, ReadFiles):
-                if not isinstance(op.scanner, ParquetScanner):
+                if not isinstance(op.scanner, SupportsGeneratedIds):
                     raise InvalidCheckpointingConfig(
-                        "`generated_id_column` supports only Parquet inputs, but "
-                        f"this dataset reads {op.datasource_name!r} data. Use "
+                        "`generated_id_column` supports only Parquet, Delta and "
+                        f"Iceberg inputs, but this dataset reads "
+                        f"{op.datasource_name!r} data. Use "
                         "`id_column` with a unique ID column instead."
                     )
                 if (
@@ -578,7 +579,7 @@ class Planner:
                     or generated_id_column not in op.scanner.read_schema().names
                 ):
                     raise InvalidCheckpointingConfig(
-                        "This dataset's Parquet read doesn't produce the generated "
+                        "This dataset's read doesn't produce the generated "
                         f"ID column {generated_id_column!r}. Ray Data adds it "
                         "while optimizing the plan, unless the read keeps no "
                         "columns."

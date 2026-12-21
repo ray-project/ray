@@ -17,7 +17,7 @@ lets one batch span two row groups.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import pyarrow as pa
 
@@ -102,3 +102,43 @@ class SynthesizedColumn(ABC):
     def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
         """Build the column for ``num_rows`` rows read at ``position``."""
         ...
+
+
+@DeveloperAPI
+@dataclass(frozen=True)
+class SupportsGeneratedIds(ABC):
+    """Mixin for scanners whose reader can stamp checkpoint row IDs.
+
+    ``CheckpointConfig(generated_id_column=...)`` works on any read whose
+    scanner mixes this in. Your scanner should:
+
+    1. Be a frozen dataclass with ``schema``, ``columns`` and
+       ``synthesized_columns`` fields; ``BindGeneratedIdColumn`` copies it with
+       the ID column added to each.
+    2. Hand its reader the synthesized columns, and split every file into the
+       same read units on every run, so a row gets the same ID again.
+    """
+
+    if TYPE_CHECKING:
+        # Fields of the scanner; properties here so a dataclass can define them.
+        @property
+        def schema(self) -> pa.Schema:
+            ...
+
+        @property
+        def columns(self) -> Optional[Tuple[str, ...]]:
+            ...
+
+        @property
+        def synthesized_columns(self) -> Tuple[SynthesizedColumn, ...]:
+            ...
+
+        def read_schema(self) -> pa.Schema:
+            ...
+
+    def check_generated_id_resume(self) -> None:
+        """Warn or raise if a resumed job could give this read's rows other IDs.
+
+        Called when a job that checkpoints with generated IDs is planned. The
+        default does nothing: plain files don't change between runs.
+        """

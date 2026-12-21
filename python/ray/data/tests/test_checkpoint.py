@@ -741,6 +741,37 @@ def test_generated_id_resume_skips_committed_work(ray_start_10_cpus_shared, tmp_
     assert written.equals(pa.Table.from_pylist(expected_rows, schema=written.schema))
 
 
+def test_generated_id_filtered_read_finishes_its_row_groups(
+    ray_start_10_cpus_shared, restore_data_context, tmp_path
+):
+    """A pushed filter keeps 1 of row group 0's 3 rows and none of row group
+    1's, whose statistics can't prune it. Both are done once the kept row is
+    committed, so a rerun reads nothing."""
+    ctx = ray.data.DataContext.get_current()
+    path = str(tmp_path / "in.parquet")
+    pq.write_table(pa.table({"x": [0, 10, 20, 1, 11, 21]}), path, row_group_size=3)
+    ctx.checkpoint_config = CheckpointConfig(
+        checkpoint_path=str(tmp_path / "ckpt"),
+        generated_id_column="generated_id",
+        delete_checkpoint_on_success=False,
+    )
+    out = str(tmp_path / "out")
+
+    def run():
+        ray.data.read_parquet(path).filter(expr=col("x") == 10).write_parquet(out)
+
+    run()
+
+    manager = GeneratedIdColumnCheckpointManager(ctx.checkpoint_config, ctx)
+    checkpoint = manager.load_generated_id_checkpoint()
+    assert checkpoint.done_unit_ids.to_pylist() == [path]
+    assert checkpoint.partial_masks.num_rows == 0
+
+    run()
+
+    assert pq.read_table(out)["x"].to_pylist() == [10]
+
+
 @pytest.mark.parametrize("data_format", ["parquet", "delta"])
 def test_generated_id_recovery_no_missing_rows(
     ray_start_10_cpus_shared, restore_data_context, tmp_path, data_format

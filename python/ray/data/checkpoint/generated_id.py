@@ -10,11 +10,16 @@ The ID is a struct whose path and row-group fields are constant within a row
 group, so they are dictionary-encoded and cost almost nothing per row. Its
 field names, order and types are the checkpoint format: changing them would
 make existing checkpoints unreadable.
+
+A checkpoint also holds count records, written by read tasks: an ID with a
+negative ``row_id`` says how many rows the reader produced from a read unit
+that a filter or deleted rows left short of its stored row count. Without it
+such a unit could never be told apart from one still in flight.
 """
 
 import posixpath
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Union
+from typing import Dict, Iterable, List, Mapping, Union
 
 import numpy as np
 import pyarrow as pa
@@ -23,6 +28,7 @@ import pyarrow.compute as pc
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
+from ray.data._internal.datasource_v2.interfaces.read_units import FinishedReadUnit
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
@@ -46,7 +52,8 @@ GENERATED_ID_COLUMN_FIELDS = {
     # Rows in the row group as stored on disk.
     NUM_ROWS_FIELD: pa.dictionary(pa.int32(), pa.int32()),
     # Position of the row among the rows the reader produced from its row
-    # group, counted after any pushed-down filter.
+    # group, counted after any pushed-down filter. ``-(n + 1)`` in a count
+    # record: the reader produced ``n`` rows from the row group.
     ROW_ID_FIELD: pa.int32(),
 }
 
@@ -101,6 +108,41 @@ def _build_generated_ids(
         pa.array(np.arange(rows_before, rows_before + num_rows), type=pa.int32())
     )
     return pa.StructArray.from_arrays(arrays, fields=list(GENERATED_ID_COLUMN_TYPE))
+
+
+def _count_records(finished: Iterable[FinishedReadUnit]) -> pa.StructArray:
+    """Build the count records of the read units a reader finished.
+
+    Args:
+        finished: Read units read to the end.
+
+    Returns:
+        One record per unit that produced fewer rows than it stores. A unit
+        that produced them all needs none: its committed IDs already say so.
+    """
+    # A unit without its unit count or row count can't have generated IDs.
+    short = [
+        f
+        for f in finished
+        if f.unit.count is not None
+        and f.unit.num_rows is not None
+        and f.num_rows_produced != f.unit.num_rows
+    ]
+    values = {
+        PATH_PREFIX_FIELD: [posixpath.dirname(f.unit.source) for f in short],
+        FILE_NAME_FIELD: [posixpath.basename(f.unit.source) for f in short],
+        FRAGMENT_FIELD: [f.unit.index for f in short],
+        NUM_FRAGMENTS_FIELD: [f.unit.count for f in short],
+        NUM_ROWS_FIELD: [f.unit.num_rows for f in short],
+        ROW_ID_FIELD: [-(f.num_rows_produced + 1) for f in short],
+    }
+    return pa.StructArray.from_arrays(
+        [
+            pa.array(values[name], type=value_type)
+            for name, value_type in GENERATED_ID_COLUMN_FIELDS.items()
+        ],
+        fields=list(GENERATED_ID_COLUMN_TYPE),
+    )
 
 
 @DeveloperAPI
@@ -191,11 +233,12 @@ def _id_field(
 def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
     """Compact the committed generated IDs of one file into read units.
 
-    Each row group with committed rows is either done (all its on-disk rows
-    are committed) or partial, in which case its committed ``row_id`` values
-    become a boolean mask. When every row group is done, the whole file is a
-    single done unit. Duplicate IDs, from rows written more than once, are
-    counted once.
+    Each row group with committed rows is either done (every row the reader
+    produces from it is committed) or partial, in which case its committed
+    ``row_id`` values become a boolean mask. The reader produces every stored
+    row unless a count record says it produced fewer. When every row group is
+    done, the whole file is a single done unit. Duplicate IDs, from rows
+    written more than once, are counted once.
 
     Args:
         ids: Generated IDs that all name the same file.
@@ -235,6 +278,11 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         row_group = int(row_groups[start])
         size = int(row_group_sizes[start])
         group_row_ids = row_ids[start:end]
+        # A count record is trusted only when every record of the row group
+        # agrees and no committed row lies past the count.
+        counts = np.unique(-group_row_ids[group_row_ids < 0] - 1)
+        if len(counts) == 1 and not (group_row_ids >= counts[0]).any():
+            size = min(size, int(counts[0]))
         # Only IDs inside the row group count; anything else must never mark
         # rows done.
         valid_ids = group_row_ids[(group_row_ids >= 0) & (group_row_ids < size)]
@@ -242,7 +290,7 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         mask[valid_ids] = True
         if len(valid_ids) >= size and mask.all():
             done_row_groups.append(row_group)
-        else:
+        elif len(valid_ids) > 0 or len(counts) == 0:
             partial_row_groups.append(row_group)
             partial_masks.append(mask)
 

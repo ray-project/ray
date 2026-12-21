@@ -6436,7 +6436,9 @@ def read_iceberg(
             Which columns from the data to read, passed directly to
             PyIceberg's load functions. Should be an tuple of string column names.
         snapshot_id: Optional snapshot ID for the Iceberg table, by default the latest
-            snapshot is used
+            snapshot is used. Required with
+            ``CheckpointConfig(generated_id_column=...)``, so that a resumed job
+            reads the same snapshot.
         scan_kwargs: Optional arguments to pass to PyIceberg's Table.scan() function
              (e.g., case_sensitive, limit, etc.)
         catalog_kwargs: Optional arguments to pass to PyIceberg's catalog.load_catalog()

@@ -1,9 +1,10 @@
 from abc import ABC, abstractmethod
-from typing import Generic, Iterator
+from typing import Generic, Iterator, List
 
 import pyarrow as pa
 
 from ray.data._internal.datasource_v2 import InputSplit
+from ray.data._internal.datasource_v2.interfaces.read_units import FinishedReadUnit
 from ray.util.annotations import DeveloperAPI
 
 
@@ -45,3 +46,12 @@ class Reader(ABC, Generic[InputSplit]):
             Iterator[pa.Table]: Iterator of PyArrow Tables containing the read data.
         """
         ...
+
+    def finished_read_units(self) -> List[FinishedReadUnit]:
+        """Read units this reader has read to the end, with the rows each produced.
+
+        A generated-ID checkpoint uses the counts to tell a finished unit that
+        a filter left short from one still in flight. A unit a limit cut short
+        must not be reported. The default reports none.
+        """
+        return []

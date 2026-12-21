@@ -108,6 +108,8 @@ When a job resumes, Ray Data skips committed work before reading it. It doesn't 
 
 Keep the following in mind when you use generated row IDs:
 
-- Ray Data generates row IDs only for Parquet inputs that `ray.data.read_parquet` reads on the V2 datasource path, which is the default. For other inputs, running the dataset raises an error. Use `id_column` for them instead.
+- Ray Data generates row IDs only for inputs that `ray.data.read_parquet`, `ray.data.read_delta`, or `ray.data.read_iceberg` reads on the V2 datasource path, which is the default. For other inputs, running the dataset raises an error. Use `id_column` for them instead.
+- For a Delta table, pass `version=` to `read_delta` so that a resumed job reads the same table version.
+- For an Iceberg table, pass `snapshot_id=` to `read_iceberg`. Without it, running the dataset raises an error, because rows deleted between runs change the IDs of the rows after them in the same data file. Ray Data treats each Iceberg data file as one row group: it skips a file whose rows are all committed, and reads any other file whole before it drops the committed rows.
 - Run the same pipeline when you resume, including any filters. Ray Data counts each row's position after it applies the filters it pushes into the read, so a changed filter gives rows different IDs.
 - Ray Data writes the generated ID column to the output. If you select columns, keep the generated column, or the write fails.

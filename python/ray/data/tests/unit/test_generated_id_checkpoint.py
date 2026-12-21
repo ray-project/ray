@@ -7,6 +7,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from ray.data._internal.datasource_v2.interfaces.read_units import (
+    FinishedReadUnit,
+    ReadUnit,
+)
 from ray.data.checkpoint.checkpoint_filter import _add_file_key_columns
 from ray.data.checkpoint.generated_id import (
     _COMPACTED_CHECKPOINT_SCHEMA,
@@ -17,6 +21,7 @@ from ray.data.checkpoint.generated_id import (
     _build_generated_ids,
     _checkpoint_from_compacted,
     _compact_file_ids,
+    _count_records,
     _drop_committed_rows,
     _partial_mask_lookup,
 )
@@ -83,6 +88,92 @@ def test_compact_counts_duplicate_ids_once():
 def test_compact_ignores_row_ids_outside_the_row_group():
     """Out-of-range IDs must never make a row group look done."""
     compacted = _compact_file_ids(_ids(PATH, [(0, [-1, 0, 1, 7])]))
+
+    assert compacted.to_pylist() == [
+        {"unit_id": f"{PATH}#rg0", "partial_mask": [True, True, False, False]}
+    ]
+
+
+def _unit(row_group: int) -> ReadUnit:
+    return ReadUnit(
+        id=f"{PATH}#rg{row_group}",
+        source=PATH,
+        index=row_group,
+        count=NUM_ROW_GROUPS,
+        num_rows=ROW_GROUP_SIZE,
+    )
+
+
+def _with_count_records(
+    ids: pa.ChunkedArray, rows_by_row_group: Iterable[Tuple[int, int]]
+) -> pa.ChunkedArray:
+    """``ids`` plus a count record per ``(row_group, rows the reader produced)``."""
+    records = _count_records(
+        [
+            FinishedReadUnit(unit=_unit(row_group), num_rows_produced=rows)
+            for row_group, rows in rows_by_row_group
+        ]
+    )
+    return pa.chunked_array([*ids.chunks, records], type=GENERATED_ID_COLUMN_TYPE)
+
+
+def test_count_records_only_for_units_left_short():
+    """A unit that produced every stored row needs no record."""
+    records = _count_records(
+        [
+            FinishedReadUnit(unit=_unit(0), num_rows_produced=ROW_GROUP_SIZE),
+            FinishedReadUnit(unit=_unit(1), num_rows_produced=2),
+            FinishedReadUnit(unit=_unit(2), num_rows_produced=0),
+        ]
+    )
+
+    assert records.type == GENERATED_ID_COLUMN_TYPE
+    assert [(r["fragment"], r["row_id"]) for r in records.to_pylist()] == [
+        (1, -3),
+        (2, -1),
+    ]
+
+
+def test_compact_count_record_finishes_a_row_group_left_short():
+    """A filter kept 2 of row group 0's 4 rows and none of row group 1's."""
+    committed = _ids(PATH, [(0, [0, 1]), (2, [0, 1])])
+
+    compacted = _compact_file_ids(_with_count_records(committed, [(0, 2), (1, 0)]))
+
+    assert compacted.to_pylist() == [
+        {"unit_id": f"{PATH}#rg0", "partial_mask": None},
+        {"unit_id": f"{PATH}#rg1", "partial_mask": None},
+        {"unit_id": f"{PATH}#rg2", "partial_mask": [True, True, False, False]},
+    ]
+
+
+def test_compact_names_whole_file_when_count_records_finish_it():
+    committed = _ids(PATH, [(0, [0, 1, 2, 3]), (1, [0])])
+
+    compacted = _compact_file_ids(_with_count_records(committed, [(1, 1), (2, 0)]))
+
+    assert compacted.to_pylist() == [{"unit_id": PATH, "partial_mask": None}]
+
+
+def test_compact_count_record_waits_for_its_rows():
+    """The reader produced 3 rows but only 1 is committed; a row group with a
+    record and no committed row is left out."""
+    committed = _ids(PATH, [(0, [1])])
+
+    compacted = _compact_file_ids(_with_count_records(committed, [(0, 3), (1, 2)]))
+
+    assert compacted.to_pylist() == [
+        {"unit_id": f"{PATH}#rg0", "partial_mask": [False, True, False]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "counts", [[(0, 1), (0, 2)], [(0, 1)]], ids=["disagree", "row_past_the_count"]
+)
+def test_compact_ignores_a_count_record_it_cannot_trust(counts):
+    committed = _ids(PATH, [(0, [0, 1])])
+
+    compacted = _compact_file_ids(_with_count_records(committed, counts))
 
     assert compacted.to_pylist() == [
         {"unit_id": f"{PATH}#rg0", "partial_mask": [True, True, False, False]}

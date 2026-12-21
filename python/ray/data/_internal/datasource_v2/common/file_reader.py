@@ -27,6 +27,7 @@ from ray.data._internal.datasource_v2.common.synthesized_columns import (  # noq
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import (
+    FinishedReadUnit,
     ReadUnit,
     ReadUnitFragment,
 )
@@ -158,6 +159,8 @@ class FileReader(Reader[FileManifest]):
         self._synthesized_columns: Tuple[SynthesizedColumn, ...] = tuple(
             synthesized_columns
         )
+        # See ``finished_read_units``. Scan threads append to it.
+        self._finished_read_units: List[FinishedReadUnit] = []
         self._schema = schema
 
     @cached_property
@@ -636,6 +639,14 @@ class FileReader(Reader[FileManifest]):
                         unit_start_row=fragment_to_read.unit_start_row,
                     )
                     rows_before += len(table)
+            self._finished_read_units.append(
+                FinishedReadUnit(
+                    unit=fragment_to_read.unit, num_rows_produced=rows_before
+                )
+            )
+
+    def finished_read_units(self) -> List[FinishedReadUnit]:
+        return list(self._finished_read_units)
 
     def _iter_unit_tables(
         self,

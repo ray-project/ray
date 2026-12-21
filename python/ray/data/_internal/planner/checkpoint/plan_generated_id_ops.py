@@ -14,13 +14,19 @@ uses:
 Both read the checkpoint loaded once, when execution starts, through
 ``load_checkpoint``; it is passed as a task kwarg lazily because it isn't
 loaded yet at planning time.
+
+A read task also writes a count record for each read unit a filter left short
+of its stored rows, so the next resume can tell that unit is done.
 """
 
 from functools import partial
 from typing import Callable, Iterable, List
 
+import pyarrow as pa
+
 from ray.data._internal.datasource_v2.interfaces.read_units import (
     EXCLUDED_READ_UNIT_IDS_KWARG_NAME,
+    FinishedReadUnit,
 )
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
@@ -34,11 +40,14 @@ from ray.data._internal.output_buffer import OutputBlockSizeOption
 from ray.data._internal.planner.plan_list_files_op import plan_list_files_op
 from ray.data._internal.planner.plan_read_files_op import plan_read_files_op
 from ray.data.block import Block, BlockAccessor
+from ray.data.checkpoint.checkpoint_writer import CheckpointWriter
 from ray.data.checkpoint.generated_id import (
     GeneratedIdCheckpoint,
+    _count_records,
     _drop_committed_rows,
     _partial_mask_lookup,
 )
+from ray.data.checkpoint.interfaces import CheckpointConfig
 from ray.data.context import DataContext
 
 # ``TaskContext.kwargs`` key for the masks of partly done row groups.
@@ -81,6 +90,20 @@ def _drop_committed_rows_in_blocks(
             yield block
 
 
+def _write_count_records(
+    finished: List[FinishedReadUnit], *, checkpoint_config: CheckpointConfig
+) -> None:
+    """Write one checkpoint file with the count records of a read task's units."""
+    records = _count_records(finished)
+    if len(records) == 0:
+        return
+    # A record is true whether or not the unit's rows are committed yet, so it
+    # needs no pending file.
+    CheckpointWriter.create(checkpoint_config).write_block_checkpoint(
+        BlockAccessor.for_block(pa.table({checkpoint_config.id_column: records}))
+    )
+
+
 def plan_read_files_op_with_done_rows(
     op: ReadFiles,
     physical_children: List[PhysicalOperator],
@@ -98,7 +121,14 @@ def plan_read_files_op_with_done_rows(
     """
     checkpoint_config = data_context.checkpoint_config
     assert checkpoint_config is not None
-    read_op = plan_read_files_op(op, physical_children, data_context)
+    read_op = plan_read_files_op(
+        op,
+        physical_children,
+        data_context,
+        on_read_units_finished=partial(
+            _write_count_records, checkpoint_config=checkpoint_config
+        ),
+    )
     id_column = checkpoint_config.id_column
     drop_op = MapOperator.create(
         MapTransformer(

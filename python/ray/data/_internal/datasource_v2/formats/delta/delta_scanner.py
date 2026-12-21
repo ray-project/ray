@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from typing import ClassVar, Dict, Iterator, Optional, Type
 
@@ -23,6 +24,9 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data.block import BlockMetadata
 from ray.util.annotations import DeveloperAPI
+from ray.util.debug import log_once
+
+logger = logging.getLogger(__name__)
 
 
 class DeltaFileReader(ParquetFileReader):
@@ -131,6 +135,30 @@ class DeltaScanner(ParquetScanner):
     version_pinned_by_caller: bool = False
 
     reader_class: ClassVar[Type[ParquetFileReader]] = DeltaFileReader
+
+    @override
+    def check_generated_id_resume(self) -> None:
+        """Warn that a resumed job may read a newer version of the Delta table.
+
+        A generated ID names a row's place in a data file. Delta data files never
+        change, so a job resumed at the same table version finds every ID again.
+        But ``read_delta`` without ``version=`` reads the latest version. If a
+        commit in between rewrote files (``OPTIMIZE``, an overwrite), the resumed
+        job's listing raises rather than process their rows again, so the warning
+        names the version to pass then.
+        """
+        if self.version_pinned_by_caller or not log_once(
+            f"delta_generated_id_unpinned_version:{self.table_uri}"
+        ):
+            return
+        logger.warning(
+            "`generated_id_column` is set for a `read_delta` of the latest version "
+            f"of {self.table_uri!r}, version {self.version}. A resumed job "
+            "reads the version that is latest then. If a commit in between rewrites "
+            "files this job finishes, for example by compaction or an overwrite, the "
+            "resumed job fails instead of writing their rows again. To resume "
+            f"against this version, pass `version={self.version}` to `read_delta`."
+        )
 
     @override
     def _create_partition_pruner(self) -> Optional[FilePruner]:

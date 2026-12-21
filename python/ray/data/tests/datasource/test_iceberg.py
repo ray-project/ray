@@ -54,6 +54,10 @@ from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
 from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
+from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint.checkpoint_filter import GeneratedIdColumnCheckpointManager
+from ray.data.checkpoint.generated_id import _build_generated_ids
+from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.expressions import col
 from ray.data.tests.test_util import (
     get_operator_types as _get_operator_types,
@@ -5193,6 +5197,116 @@ class TestIcebergDatasourceV2:
         for column, name in enumerate(read):
             assert summary(read[name]) == summary([r[column] for r in live])
         assert len(read["i"]) == expected_rows
+
+
+class TestGeneratedIdCheckpoint:
+    """``CheckpointConfig(generated_id_column=...)`` on a V2 read: a data file
+    is one read unit, so a resumed job skips done files and done rows."""
+
+    @pytest.fixture
+    def two_files(self, clean_table, restore_data_context, tmp_path):
+        """A table of two data files of 4 rows, ``col_a`` 0-3 and 10-13, and
+        each file's path by its first ``col_a``."""
+        restore_data_context.use_datasource_v2 = True
+        _, table = clean_table
+        for first in (0, 10):
+            _append_files(
+                table,
+                [{"col_a": first + i, "col_b": "x", "col_c": first} for i in range(4)],
+            )
+        restore_data_context.checkpoint_config = CheckpointConfig(
+            checkpoint_path=str(tmp_path / "ckpt"),
+            generated_id_column="generated_id",
+            delete_checkpoint_on_success=False,
+        )
+        paths = {
+            task.file.partition[0]: task.file.file_path
+            for task in table.scan().plan_files()
+        }
+        return table, paths
+
+    @staticmethod
+    def _read(table: Table, pinned: bool = True) -> ray.data.Dataset:
+        return ray.data.read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+            snapshot_id=table.current_snapshot().snapshot_id if pinned else None,
+        )
+
+    def test_needs_the_snapshot_named(self, two_files, tmp_path):
+        """A later snapshot's deletes would move rows to other IDs."""
+        table, _ = two_files
+
+        with pytest.raises(InvalidCheckpointingConfig, match="snapshot_id="):
+            self._read(table, pinned=False).write_parquet(str(tmp_path / "out"))
+
+    def test_resume_skips_done_files_and_rows(self, two_files, tmp_path):
+        """The first file is done and never listed; the second has its first
+        row committed, so only its other three rows are written."""
+        table, paths = two_files
+        checkpoint_dir = tmp_path / "ckpt"
+        checkpoint_dir.mkdir()
+        committed = [(paths[0], row_id) for row_id in range(4)] + [(paths[10], 0)]
+        ids = pa.concat_arrays(
+            [
+                _build_generated_ids(
+                    path,
+                    row_group_index=0,
+                    num_row_groups=1,
+                    row_group_num_rows=4,
+                    rows_before=row_id,
+                    num_rows=1,
+                )
+                for path, row_id in committed
+            ]
+        )
+        pq.write_table(pa.table({"generated_id": ids}), checkpoint_dir / "seed.parquet")
+        out = str(tmp_path / "out")
+
+        self._read(table).write_parquet(out)
+
+        written = pq.read_table(out).sort_by("col_a")
+        assert written["col_a"].to_pylist() == [11, 12, 13]
+        assert [id["row_id"] for id in written["generated_id"].to_pylist()] == [1, 2, 3]
+
+    @pytest.mark.parametrize("columns", [["col_a"], ["generated_id"]])
+    def test_projected_read_keeps_the_ids(self, two_files, tmp_path, columns):
+        """No file holds the ID column, so neither listing nor the reader asks
+        Iceberg for it, even when it is the only column kept."""
+        table, _ = two_files
+        out = str(tmp_path / "out")
+
+        self._read(table).select_columns(columns).write_parquet(out)
+
+        written = pq.read_table(out)
+        assert set(written.schema.names) == {*columns, "generated_id"}
+        row_ids = sorted(id["row_id"] for id in written["generated_id"].to_pylist())
+        assert row_ids == [0, 0, 1, 1, 2, 2, 3, 3]
+
+    def test_filtered_file_is_done_once_its_kept_rows_are_committed(
+        self, two_files, restore_data_context, tmp_path
+    ):
+        """The filter keeps 3 of the second file's 4 rows; a count record says
+        so, so both files are done and a rerun writes nothing."""
+        table, paths = two_files
+        out = str(tmp_path / "out")
+
+        def run():
+            self._read(table).filter(expr=col("col_a") != 11).write_parquet(out)
+
+        run()
+
+        manager = GeneratedIdColumnCheckpointManager(
+            restore_data_context.checkpoint_config, restore_data_context
+        )
+        checkpoint = manager.load_generated_id_checkpoint()
+        assert sorted(checkpoint.done_unit_ids.to_pylist()) == sorted(paths.values())
+        assert checkpoint.partial_masks.num_rows == 0
+
+        run()
+
+        written = pq.read_table(out)["col_a"].to_pylist()
+        assert sorted(written) == [0, 1, 2, 3, 10, 12, 13]
 
 
 if __name__ == "__main__":
