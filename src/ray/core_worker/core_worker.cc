@@ -1300,6 +1300,7 @@ Status CoreWorker::PutInLocalPlasmaStore(const RayObject &object,
           {object_id},
           /*generator_id=*/ObjectID::Nil(),
           /*producer_worker_id=*/WorkerID::Nil(),
+          /*pin_epochs=*/{},
           [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
             // RPC to the local raylet should never fail.
             if (!status.ok()) {
@@ -1456,6 +1457,7 @@ Status CoreWorker::SealExisting(const ObjectID &object_id,
         {object_id},
         generator_id,
         ProducerFreedCallbackWorkerId(),
+        /*pin_epochs=*/{},
         [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.
           if (!status.ok()) {
@@ -3577,6 +3579,7 @@ bool CoreWorker::PinExistingReturnObject(const ObjectID &return_id,
         {return_id},
         generator_id,
         /*producer_worker_id=*/WorkerID::Nil(),
+        /*pin_epochs=*/{},
         [return_id, pinned_return_object](const Status &pin_object_status,
                                           const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.

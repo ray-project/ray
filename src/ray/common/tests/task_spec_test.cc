@@ -397,4 +397,58 @@ TEST(TaskSpecTest, TestNodeLabelSchedulingStrategy) {
   ASSERT_FALSE(absl::Hash<rpc::SchedulingStrategy>()(scheduling_strategy_1) ==
                absl::Hash<rpc::SchedulingStrategy>()(scheduling_strategy_5));
 }
+
+TEST(TaskSpecTest, TestReturnPinEpochMapping) {
+  TaskID task_id = TaskID::FromRandom(JobID::FromInt(1));
+  TaskSpecification spec;
+  spec.GetMutableMessage().set_task_id(task_id.Binary());
+  spec.GetMutableMessage().set_num_returns(2);
+  spec.GetMutableMessage().set_returns_dynamic(true);
+
+  // Task specs from unversioned callers have no epochs on the wire.
+  TaskSpecification unversioned(spec.Serialize());
+  EXPECT_EQ(unversioned.ReturnPinEpoch(0), 0u);
+  EXPECT_EQ(unversioned.ReturnPinEpochForId(spec.ReturnId(0)), 0u);
+  EXPECT_EQ(unversioned.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 3)), 0u);
+
+  spec.SetReturnPinEpochs({3, 4});
+  EXPECT_EQ(spec.ReturnPinEpoch(0), 3);
+  EXPECT_EQ(spec.ReturnPinEpoch(1), 4);
+  EXPECT_EQ(spec.ReturnPinEpoch(2), 0);
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(0)), 3);
+  EXPECT_EQ(spec.ReturnPinEpochForId(spec.ReturnId(1)), 4);
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromRandom()), 0);
+
+  const ObjectID dynamic_id =
+      ObjectID::FromBinary(std::string(ObjectID::Size(), static_cast<char>(0xff)));
+  absl::flat_hash_map<ObjectID, uint64_t> dynamic_epochs{{dynamic_id, 7}};
+  spec.SetDynamicReturnPinEpochs(dynamic_epochs);
+  EXPECT_EQ(spec.ReturnPinEpochForId(dynamic_id), 7);
+  EXPECT_EQ(spec.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 4)), 0);
+
+  // Dynamic return keys are hex-encoded so the TaskSpec can be serialized and
+  // parsed even when the ObjectID bytes are not valid UTF-8.
+  const std::string serialized = spec.GetMessage().SerializeAsString();
+  rpc::TaskSpec parsed;
+  ASSERT_TRUE(parsed.ParseFromString(serialized));
+  TaskSpecification round_tripped(std::move(parsed));
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(dynamic_id), 7);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(spec.ReturnId(0)), 3);
+  EXPECT_EQ(round_tripped.ReturnPinEpochForId(ObjectID::FromIndex(task_id, 4)), 0);
+
+  spec.SetDynamicReturnPinEpochs({});
+  EXPECT_EQ(spec.ReturnPinEpochForId(dynamic_id), 0);
+
+  // Shrinking the static array must not leave stale entries behind.
+  spec.SetReturnPinEpochs({9});
+  EXPECT_EQ(spec.ReturnPinEpoch(0), 9);
+  EXPECT_EQ(spec.ReturnPinEpoch(1), 0);
+
+  // A dynamic return can share the task ID while using an index beyond the
+  // static returns; it must still resolve through the sparse map.
+  const ObjectID same_task_dynamic_id = ObjectID::FromIndex(task_id, 4);
+  absl::flat_hash_map<ObjectID, uint64_t> same_task_epochs{{same_task_dynamic_id, 11}};
+  spec.SetDynamicReturnPinEpochs(same_task_epochs);
+  EXPECT_EQ(spec.ReturnPinEpochForId(same_task_dynamic_id), 11);
+}
 }  // namespace ray
