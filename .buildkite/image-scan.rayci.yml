@@ -61,6 +61,7 @@ steps:
         --image ray:3.15
         --image ray-extra:3.11 --image ray-extra:3.12
         --image ray-extra:3.13 --image ray-extra:3.14
+        --image ray-extra:3.15
     array:
       platform:
         - cpu
@@ -125,6 +126,7 @@ steps:
         --image ray:3.15
         --image ray-extra:3.11 --image ray-extra:3.12
         --image ray-extra:3.13 --image ray-extra:3.14
+        --image ray-extra:3.15
     array:
       platform:
         - cpu
