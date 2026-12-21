@@ -5,6 +5,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
+import pyarrow as pa
 import pytest
 
 import ray
@@ -20,6 +21,8 @@ from ray.data._internal.iterator.push_split_iterator import (
     _PushReceiver,
     streaming_split_push_based,
 )
+from ray.data.context import DataContext
+from ray.data.tests.conftest import restore_data_context  # noqa: F401
 from ray.exceptions import ObjectLostError
 from ray.job_config import JobConfig
 
@@ -199,6 +202,9 @@ class _Consumer(PushSplitReceiverMixin):
 
     def stats(self) -> str:
         return self._it.stats()
+
+    def schema(self):
+        return self._it.schema()
 
     def epoch_result(self):
         """None while the epoch is still running; raises if it failed."""
@@ -474,6 +480,202 @@ def test_push_split_rejects_actor_task_thread(ray_start_regular_shared):
     consumer = _TaskThreadConsumer.remote()  # pyrefly: ignore[missing-attribute]
     with pytest.raises(Exception, match="background thread"):
         ray.get(consumer.iterate.remote(iterators[0]), timeout=60)
+
+
+@pytest.mark.parametrize(
+    "num_splits,early_query_splits",
+    [
+        (1, [0]),
+        (2, []),
+        (2, [0]),
+        (2, [0, 1]),
+    ],
+)
+def test_push_split_schema_reconciled_after_early_query(
+    ray_start_regular_shared,
+    restore_data_context,  # noqa: F811
+    num_splits,
+    early_query_splits,
+):
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = True
+    ctx.execution_options.preserve_order = True
+
+    @ray.remote(num_cpus=0)
+    class CallCounter:
+        def __init__(self):
+            self.calls = 0
+
+        def inc(self) -> int:
+            self.calls += 1
+            return self.calls
+
+        def get(self) -> int:
+            return self.calls
+
+    counter = CallCounter.remote()  # pyrefly: ignore[missing-attribute]
+
+    def transform(batch: pa.Table) -> pa.Table:
+        ray.get(counter.inc.remote())
+        seed = batch.column("seed")[0].as_py()
+        return pa.table(
+            {
+                "id": pa.array([seed * 2, seed * 2 + 1], type=pa.int64()),
+                "score": [None, None] if seed == 0 else [0.8, 0.9],
+            }
+        )
+
+    ds = ray.data.from_arrow(
+        [pa.table({"seed": [0]}), pa.table({"seed": [1]})]
+    ).map_batches(
+        transform,
+        batch_format="pyarrow",
+        batch_size=None,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    iterators = streaming_split_push_based(ds, num_splits)
+    consumers = _make_consumers(iterators)
+
+    initial_expected = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("score", pa.null())]
+    )
+
+    def _consumer_base_schema(consumer: Any) -> Any:
+        schema: Any = ray.get(consumer.schema.remote())
+        assert schema is not None
+        return schema.base_schema
+
+    def _iterator_base_schema(it: Any) -> Any:
+        schema = it.schema()
+        assert schema is not None
+        return schema.base_schema
+
+    for idx in early_query_splits:
+        assert _consumer_base_schema(consumers[idx]).equals(initial_expected)
+        # Repeated schema() calls must hit the coordinator cache without
+        # triggering another limit(1) execution.
+        assert _iterator_base_schema(iterators[idx]).equals(initial_expected)
+
+    expected_pre_calls = 1 if early_query_splits else 0
+    assert ray.get(counter.get.remote()) == expected_pre_calls
+
+    results = _run_epochs(consumers)
+    assert sum(r["rows"] for r in results) == 4
+
+    calls_after_epoch = expected_pre_calls + 2
+    assert ray.get(counter.get.remote()) == calls_after_epoch
+
+    reconciled_expected = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("score", pa.float64())]
+    )
+    for it, consumer in zip(iterators, consumers):
+        reported = _consumer_base_schema(consumer)
+        assert reported.equals(reconciled_expected)
+        assert _iterator_base_schema(it).equals(reconciled_expected)
+        assert pa.array([0.8], type=reported.field("score").type).to_pylist() == [0.8]
+
+    assert ray.get(counter.get.remote()) == calls_after_epoch
+
+
+def test_push_split_schema_evolution_across_epochs(
+    ray_start_regular_shared,
+    restore_data_context,  # noqa: F811
+):
+    ctx = DataContext.get_current()
+    ctx.enforce_schemas = True
+    ctx.execution_options.preserve_order = True
+
+    @ray.remote(num_cpus=0)
+    class EpochState:
+        def __init__(self):
+            self.epoch = 0
+            self.calls = 0
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = epoch
+
+        def record_call(self) -> int:
+            self.calls += 1
+            return self.epoch
+
+        def get_calls(self) -> int:
+            return self.calls
+
+    state = EpochState.remote()  # pyrefly: ignore[missing-attribute]
+
+    def transform(batch: pa.Table) -> pa.Table:
+        epoch = ray.get(state.record_call.remote())
+        seed = batch.column("seed")[0].as_py()
+        if epoch == 0:
+            vals = pa.array([seed + 1, seed + 2], type=pa.int32())
+        else:
+            vals = pa.array([2**40 + seed, 2**40 + seed + 1], type=pa.int64())
+        return pa.table(
+            {
+                "id": pa.array([seed * 2, seed * 2 + 1], type=pa.int64()),
+                "val": vals,
+            }
+        )
+
+    ds = ray.data.from_arrow(
+        [pa.table({"seed": [0]}), pa.table({"seed": [1]})]
+    ).map_batches(
+        transform,
+        batch_format="pyarrow",
+        batch_size=None,
+        compute=ray.data.TaskPoolStrategy(size=1),
+    )
+
+    iterators = streaming_split_push_based(ds, 2)
+    consumers = _make_consumers(iterators)
+
+    int32_schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int32())])
+    int64_schema = pa.schema([pa.field("id", pa.int64()), pa.field("val", pa.int64())])
+
+    def _consumer_base_schema(consumer: Any) -> Any:
+        schema: Any = ray.get(consumer.schema.remote())
+        assert schema is not None
+        return schema.base_schema
+
+    def _iterator_base_schema(it: Any) -> Any:
+        schema = it.schema()
+        assert schema is not None
+        return schema.base_schema
+
+    # Query schema before Epoch 0 (repeatedly and across both consumers).
+    assert _consumer_base_schema(consumers[0]).equals(int32_schema)
+    assert _iterator_base_schema(iterators[0]).equals(int32_schema)
+    assert _consumer_base_schema(consumers[1]).equals(int32_schema)
+    assert ray.get(state.get_calls.remote()) == 1
+
+    # Epoch 0: emits int32.
+    results = _run_epochs(consumers)
+    assert sum(r["rows"] for r in results) == 4
+    assert ray.get(state.get_calls.remote()) == 3
+
+    # Switch UDF state for Epoch 1, then query schema between epochs:
+    # cached Epoch 0 schema is returned without triggering a limit(1) run.
+    ray.get(state.set_epoch.remote(1))
+    assert _consumer_base_schema(consumers[0]).equals(int32_schema)
+    assert _consumer_base_schema(consumers[1]).equals(int32_schema)
+    assert ray.get(state.get_calls.remote()) == 3
+
+    # Epoch 1: emits int64.
+    results = _run_epochs(consumers)
+    assert sum(r["rows"] for r in results) == 4
+    assert ray.get(state.get_calls.remote()) == 5
+
+    # After Epoch 1, both consumers report the updated int64 runtime schema
+    # without extra dataset executions.
+    for it, consumer in zip(iterators, consumers):
+        reported = _consumer_base_schema(consumer)
+        assert reported.equals(int64_schema)
+        assert _iterator_base_schema(it).equals(int64_schema)
+        assert pa.array([2**40], type=reported.field("val").type).to_pylist() == [
+            2**40
+        ]
+    assert ray.get(state.get_calls.remote()) == 5
 
 
 @pytest.mark.parametrize(

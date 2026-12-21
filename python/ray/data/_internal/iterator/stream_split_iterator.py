@@ -1,7 +1,7 @@
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple
 
 import ray
 from ray.data._internal.execution.interfaces import (
@@ -215,7 +215,11 @@ class SplitCoordinator:
         self._locality_hints = locality_hints
         self._lock = threading.RLock()
         self._dataset_state_lock = threading.Lock()
-        self._schema = None
+        self._schema: Optional["Schema"] = None
+        self._has_fetched_schema = False
+        self._epoch_active = False
+        self._epoch_aborted = False
+        self._completed_empty_epoch = False
         self._current_executor = None
 
         # Guarded by self._lock.
@@ -263,18 +267,48 @@ class SplitCoordinator:
             "split_index": str(output_split_idx),
         }
 
-    def get_dataset_schema(self):
+    def get_dataset_schema(self) -> Optional["Schema"]:
         with self._dataset_state_lock:
             if self._schema is not None:
                 return self._schema
-            if self._current_executor is not None and self._current_executor.is_alive():
+            if self._epoch_active or (
+                self._current_executor is not None and self._current_executor.is_alive()
+            ):
                 raise RuntimeError(
                     "Cannot call schema() during active dataset execution. "
                     "Call schema() before or after iterating over the dataset, or call "
                     "schema() directly on the source Dataset object."
                 )
-            self._schema = self._base_dataset.schema()
+            if self._has_fetched_schema:
+                return None
+            self._schema = self._base_dataset.schema(
+                fetch_if_missing=not self._completed_empty_epoch
+            )
+            self._has_fetched_schema = True
             return self._schema
+
+    def _publish_completed_epoch_schema(
+        self, output_iterator: Any, aborted: bool
+    ) -> None:
+        """Publish the terminal operator's reconciled schema from a completed
+        epoch without triggering logical schema inference or a new execution."""
+        from ray.data.dataset import Schema
+
+        if aborted:
+            with self._dataset_state_lock:
+                self._epoch_active = False
+            return
+
+        topology = getattr(output_iterator, "_topology", None)
+        raw_schema = next(reversed(topology.values()))._schema if topology else None
+        with self._dataset_state_lock:
+            self._epoch_active = False
+            if raw_schema is not None:
+                self._schema = Schema(raw_schema, data_context=self._data_context)
+                self._has_fetched_schema = True
+                self._completed_empty_epoch = False
+            elif self._schema is None:
+                self._completed_empty_epoch = True
 
     def stats(self) -> DatasetStats:
         """Returns stats from the base dataset."""
@@ -325,6 +359,9 @@ class SplitCoordinator:
                     self._output_iterator = ds._build_bundle_iterator(
                         self._current_executor
                     )
+                    self._epoch_aborted = False
+                    with self._dataset_state_lock:
+                        self._epoch_active = True
                     # Register the streaming split external consumers with the executor's resource manager.
                     self._current_executor.set_external_consumer_bytes(0)
                     logger.debug(
@@ -333,6 +370,8 @@ class SplitCoordinator:
                     )
 
                 except Exception as e:
+                    with self._dataset_state_lock:
+                        self._epoch_active = False
                     logger.warning(
                         f"Error creating executor for epoch {self._cur_epoch}: {e}"
                     )
@@ -432,7 +471,10 @@ class SplitCoordinator:
             )
         except StopIteration:
             with self._lock:
+                output_iterator = self._output_iterator
+                aborted = self._epoch_aborted
                 num_rows = self._num_rows_dispatched[output_split_idx]
+            self._publish_completed_epoch_schema(output_iterator, aborted)
             logger.debug(
                 f"Split {output_split_idx} epoch {epoch_id} finished, dispatched "
                 f"{num_rows} rows."
@@ -518,6 +560,9 @@ class SplitCoordinator:
         """Shuts down the internal data executor."""
         logger.debug(f"Shutting down executor (epoch={self._cur_epoch}).")
         with self._lock:
+            self._epoch_aborted = True
+            with self._dataset_state_lock:
+                self._epoch_active = False
             # Call shutdown on the executor
             if self._current_executor is not None:
                 self._current_executor.shutdown(force=False)
@@ -554,6 +599,9 @@ class SplitCoordinator:
                 len(self._finished_splits) == self._n
                 and self._current_executor is not None
             ):
+                self._epoch_aborted = True
+                with self._dataset_state_lock:
+                    self._epoch_active = False
                 executor_to_shutdown = self._current_executor
 
         # Shut down outside the lock: ``StreamingExecutor.shutdown`` joins

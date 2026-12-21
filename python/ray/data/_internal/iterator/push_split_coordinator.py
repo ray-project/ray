@@ -64,7 +64,7 @@ if TYPE_CHECKING:
         ExternalConsumerTasks,
         ExternalTaskHandle,
     )
-    from ray.data.dataset import Dataset
+    from ray.data.dataset import Dataset, Schema
 
 logger = logging.getLogger(__name__)
 
@@ -294,7 +294,11 @@ class PushSplitCoordinator:
         # Barrier waiters sleep on this until the epoch can start.
         self._barrier_cond = threading.Condition(self._lock)
         self._dataset_state_lock = threading.Lock()
-        self._schema = None
+        self._schema: Optional["Schema"] = None
+        self._has_fetched_schema = False
+        self._epoch_active = False
+        self._epoch_aborted = False
+        self._completed_empty_epoch = False
 
         self._current_executor = None
         self._output_iterator = None
@@ -421,18 +425,48 @@ class PushSplitCoordinator:
             state["wait_output_s"][i] = flow.wait_output_s
         return dict(state)
 
-    def get_dataset_schema(self):
+    def get_dataset_schema(self) -> Optional["Schema"]:
         with self._dataset_state_lock:
             if self._schema is not None:
                 return self._schema
-            if self._current_executor is not None and self._current_executor.is_alive():
+            if self._epoch_active or (
+                self._current_executor is not None and self._current_executor.is_alive()
+            ):
                 raise RuntimeError(
                     "Cannot call schema() during active dataset execution. "
                     "Call schema() before or after iterating over the dataset, "
                     "or call schema() directly on the source Dataset object."
                 )
-            self._schema = self._base_dataset.schema()
+            if self._has_fetched_schema:
+                return None
+            self._schema = self._base_dataset.schema(
+                fetch_if_missing=not self._completed_empty_epoch
+            )
+            self._has_fetched_schema = True
             return self._schema
+
+    def _publish_completed_epoch_schema(
+        self, output_iterator: Any, aborted: bool
+    ) -> None:
+        """Publish the terminal operator's reconciled schema from a completed
+        epoch without triggering logical schema inference or a new execution."""
+        from ray.data.dataset import Schema
+
+        if aborted:
+            with self._dataset_state_lock:
+                self._epoch_active = False
+            return
+
+        topology = getattr(output_iterator, "_topology", None)
+        raw_schema = next(reversed(topology.values()))._schema if topology else None
+        with self._dataset_state_lock:
+            self._epoch_active = False
+            if raw_schema is not None:
+                self._schema = Schema(raw_schema, data_context=self._data_context)
+                self._has_fetched_schema = True
+                self._completed_empty_epoch = False
+            elif self._schema is None:
+                self._completed_empty_epoch = True
 
     def stats(self) -> DatasetStats:
         if self._current_executor:
@@ -455,6 +489,9 @@ class PushSplitCoordinator:
 
     def shutdown_executor(self):
         with self._lock:
+            self._epoch_aborted = True
+            with self._dataset_state_lock:
+                self._epoch_active = False
             stop_events = list(self._pusher_stop_events.values())
             executor = self._current_executor
         for event in stop_events:
@@ -549,6 +586,9 @@ class PushSplitCoordinator:
         it.
         """
         with self._lock:
+            self._epoch_aborted = True
+            with self._dataset_state_lock:
+                self._epoch_active = False
             stop_events = list(self._pusher_stop_events.values())
             threads = self._pusher_threads
             self._pusher_threads = []
@@ -603,6 +643,9 @@ class PushSplitCoordinator:
                     self._output_iterator = ds._build_bundle_iterator(
                         self._current_executor
                     )
+                    self._epoch_aborted = False
+                    with self._dataset_state_lock:
+                        self._epoch_active = True
                     # Register the external consumers with the resource
                     # manager.
                     self._current_executor.set_external_consumer_bytes(0)
@@ -612,6 +655,8 @@ class PushSplitCoordinator:
                         "clients synced)."
                     )
                 except Exception as e:
+                    with self._dataset_state_lock:
+                        self._epoch_active = False
                     logger.warning(f"Error starting epoch {self._cur_epoch}: {e}")
                     self._gen_epoch_error = e
                 finally:
@@ -769,7 +814,15 @@ class PushSplitCoordinator:
                 # SplitCoordinator.get() (which also blocks in get_next).
                 self._coordinator_overhead_s += time.monotonic() - t0
         except StopIteration:
+            with self._lock:
+                aborted = self._epoch_aborted or epoch_id != self._cur_epoch
             if not stop.is_set():
+                try:
+                    self._publish_completed_epoch_schema(output_iterator, aborted)
+                except Exception:
+                    logger.warning(
+                        "Failed to publish completed epoch schema.", exc_info=True
+                    )
                 logger.debug(
                     f"Split {split_idx} epoch {epoch_id} finished, dispatched "
                     f"{rows_dispatched} rows; sending EOF."
@@ -936,6 +989,9 @@ class PushSplitCoordinator:
                 len(self._finished_splits) == self._n
                 and self._current_executor is not None
             ):
+                self._epoch_aborted = True
+                with self._dataset_state_lock:
+                    self._epoch_active = False
                 executor_to_shutdown = self._current_executor
         self._update_external_consumer_bytes()
         # Shut down outside the lock (joins the scheduling thread).
