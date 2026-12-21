@@ -113,6 +113,27 @@ class TestNixlConnectorBackend:
                 30000 + 2 * num_devices
             )
 
+    def test_dp_side_channel_ports_unique_across_colocated_groups(self):
+        """Two DP groups on one node each have dp ranks 0 and 1. vLLM adds the dp
+        rank to the side channel port, so the bound ports must still differ."""
+        bound_ports = set()
+        for local_rank, dp_rank in [(0, 0), (1, 1), (2, 0), (3, 1)]:
+            backend = self._backend_with_port_base(30000)
+            backend.llm_config.engine_kwargs["data_parallel_rank"] = dp_rank
+            with (
+                patch.dict("os.environ", {}, clear=True),
+                patch(
+                    "ray.serve.get_replica_context",
+                    return_value=self._replica_context(local_rank),
+                ),
+            ):
+                backend.setup()
+                # vLLM binds VLLM_NIXL_SIDE_CHANNEL_PORT + data_parallel_rank.
+                bound_ports.add(
+                    int(os.environ["VLLM_NIXL_SIDE_CHANNEL_PORT"]) + dp_rank
+                )
+        assert bound_ports == {30000, 30001, 30002, 30003}
+
     def test_side_channel_port_requires_replica_context(self):
         """Outside a replica, get_replica_context() raises -> setup fails loudly
         instead of silently using a colliding 0 offset."""
