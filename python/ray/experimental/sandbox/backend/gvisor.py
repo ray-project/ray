@@ -1,4 +1,5 @@
 import collections
+import dataclasses
 import fcntl
 import functools
 import glob
@@ -767,6 +768,13 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
         if config.gpu_ids:
             self._validate_gpu_ids(config.gpu_ids)
+
+        # A local archive's cache entry is named for its absolute path. Name
+        # it absolute from here on, so that the pin, its release, the owner
+        # file that a later process may reclaim and a checkpoint all name the
+        # same entry whatever their working directory.
+        if is_local_image(config.image) and not os.path.isabs(config.image):
+            config = dataclasses.replace(config, image=os.path.abspath(config.image))
 
         sandbox_uuid = uuid.uuid4().hex[:12]
         sandbox_id = f"ray-sandbox-{sandbox_uuid}"

@@ -223,7 +223,9 @@ def image_cache_name(image: str) -> str:
     ``-local``, which a registry reference's name, ending in its own hash,
     never does. So an archive can't take over a registry image's entry
     whatever its file is named, and two archives with the same file name
-    keep separate entries.
+    keep separate entries. A relative path resolves against the working
+    directory, so the gVisor backend names a sandbox's archive by its
+    absolute path before it pins it.
 
     Args:
         image: Container image reference or path to a local tar archive.

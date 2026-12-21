@@ -20,6 +20,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ray.experimental.sandbox._internal.image_utils import is_local_image
 from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
@@ -414,11 +415,14 @@ def _same_saved_value(field: str, override: Any, recorded: Any) -> bool:
     """Whether a restore override means the value the checkpoint recorded.
 
     A size and a path have more than one spelling: ``disk=67108864`` is
-    ``disk="64Mi"``, and ``workdir="/workspace/"`` is ``workdir="/workspace"``.
+    ``disk="64Mi"``, ``workdir="/workspace/"`` is ``workdir="/workspace"``,
+    and a local image archive is recorded by its absolute path.
     """
     if override == recorded:
         return True
     try:
+        if field == "image" and is_local_image(override) and is_local_image(recorded):
+            return os.path.abspath(override) == os.path.abspath(recorded)
         if field == "disk":
             return (parse_memory_bytes(override) or 0) == (
                 parse_memory_bytes(recorded) or 0
