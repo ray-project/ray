@@ -22,7 +22,10 @@ from ray._common.network_utils import find_free_port
 from ray._common.test_utils import async_wait_for_condition
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.ingress.router import LLMRouter
-from ray.llm._internal.serve.routing_policies.kv_aware import kv_token_tracker
+from ray.llm._internal.serve.routing_policies.kv_aware import (
+    kv_token_tracker,
+    metrics as kv_aware_metrics,
+)
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DECODE_SELECTION_SVC_ENV,
     KV_LIFECYCLE_METADATA_KEY,
@@ -147,7 +150,8 @@ def test_indexer_threads_from_config(monkeypatch):
     assert tracker.indexer_threads == 8
 
 
-def test_replica_mesh_retries_a_taken_port(monkeypatch):
+@pytest.mark.asyncio
+async def test_replica_mesh_retries_a_taken_port(monkeypatch):
     """If another process takes the probed port first, the router binds the
     Dynamo mesh on another free port."""
     pytest.importorskip("dynamo.llm")
@@ -159,7 +163,7 @@ def test_replica_mesh_retries_a_taken_port(monkeypatch):
     try:
         tracker = _NoLongPollTracker()
         assert tracker._replica_sync_port not in (0, taken.getsockname()[1])
-        tracker._svc.shutdown()
+        await tracker.shutdown()
     finally:
         taken.close()
 
@@ -428,6 +432,56 @@ async def test_autoscaling_snapshot_tracks_request_phases(monkeypatch):
             await router.shutdown()
 
 
+class _RecordingGauge:
+    """Keeps the last value set for each tag set."""
+
+    def __init__(self):
+        self.values = {}
+
+    def set(self, value, tags):
+        self.values[(tags["deployment"], tags["application"], tags["replica"])] = value
+
+
+@pytest.mark.asyncio
+async def test_load_gauges_follow_the_selection_service(monkeypatch):
+    """Without an autoscaling callback, the tracker still exports each replica's
+    load as its selection service sees it, and zeroes a replica that leaves."""
+    pytest.importorskip("dynamo.llm")
+    monkeypatch.setattr(
+        kv_token_tracker, "RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S", 0.01
+    )
+    fields = ("potential_prefill_tokens", "potential_decode_blocks", "active_requests")
+    gauges = {field: _RecordingGauge() for field in fields}
+    monkeypatch.setattr(kv_aware_metrics, "_replica_load_gauges", lambda: gauges)
+
+    def exported():
+        """replica -> (queued prefill tokens, decode blocks, active requests)"""
+        loads = {}
+        for i, gauge in enumerate(gauges.values()):
+            for (deployment, app, replica), value in gauge.values.items():
+                assert (deployment, app) == ("LLMServer", "app")
+                loads.setdefault(replica, [0, 0, 0])[i] = value
+        return {replica: tuple(load) for replica, load in loads.items()}
+
+    tracker = _NoLongPollTracker()
+    try:
+        tracker._on_deployment_targets(_engine_targets({"e0": None, "e1": None}))
+        await async_wait_for_condition(
+            lambda: len(tracker._worker_loads()) == 2, timeout=10
+        )
+        # 64 tokens are 4 blocks of 16.
+        await tracker.select_worker("a", list(range(64)), [get_worker_id("e0")])
+        await async_wait_for_condition(
+            lambda: exported() == {"e0": (64, 4, 1), "e1": (0, 0, 0)}, timeout=10
+        )
+        tracker._on_deployment_targets(_engine_targets({"e1": None}))
+        await async_wait_for_condition(
+            lambda: exported() == {"e0": (0, 0, 0), "e1": (0, 0, 0)}, timeout=10
+        )
+    finally:
+        await tracker.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_raising_autoscaling_callback_does_not_fail_selection():
     pytest.importorskip("dynamo.llm")
@@ -576,7 +630,7 @@ async def _check_router_shutdown():
             )
         await asyncio.sleep(0)
         assert not tracker._pending_tasks
-        assert tracker._autoscaling_metrics_task is None
+        assert tracker._load_snapshot_task is None
         assert tracker._replica_peers._task is None
         assert tracker._lifecycle_sources._task is None
         assert sender._context is None

@@ -84,6 +84,8 @@ DEFAULT_KV_INDEXER_THREADS = 4
 # KVTokenTracker publishes the snapshot via set_autoscaling_metrics_callback.
 OUTSTANDING_EFFECTIVE_PREFILL_TOKENS = "outstanding_effective_prefill_tokens"
 
+# Period of KVTokenTracker's load snapshot, which sets the KV router's load
+# gauges and, once set, calls the autoscaling metrics callback.
 RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S = get_env_float_positive(
     "RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S", 10.0
 )

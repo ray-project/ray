@@ -32,7 +32,10 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     SELECTION_ROUTING_GROUP,
     SESSION_AFFINITY_MODE,
 )
-from ray.serve._private.common import DeploymentID, DeploymentTargetInfo
+from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
+    ReplicaLoadMetrics,
+)
+from ray.serve._private.common import DeploymentID, DeploymentTargetInfo, ReplicaID
 from ray.serve._private.constants import (
     SERVE_CONTROLLER_NAME,
     SERVE_LOGGER_NAME,
@@ -264,12 +267,17 @@ class KVTokenTracker:
         self._autoscaling_metrics_callback: Optional[
             Callable[[Dict[str, int]], None]
         ] = None
-        self._autoscaling_metrics_task: Optional[asyncio.Task] = None
+        self._load_metrics = ReplicaLoadMetrics(serve_deployment_id)
+        self._load_snapshot_task: Optional[asyncio.Task] = None
         self._pending_tasks: Set[asyncio.Task] = set()
         self._long_poll_client: Optional[LongPollClient] = None
         self._stopping = False
         self._create_selection_service()
         self._start_replica_tracking()
+        if self._svc is not None:
+            self._load_snapshot_task = asyncio.create_task(
+                self._publish_load_snapshots()
+            )
 
     def subscribe_token_endpoints(self, callback: Callable[[List[str]], None]) -> None:
         """Call ``callback`` with the token endpoints of workers as they join.
@@ -286,42 +294,65 @@ class KVTokenTracker:
         Snapshots refresh at the configured interval and after local selections.
         """
         self._autoscaling_metrics_callback = callback
-        if self._autoscaling_metrics_task is None:
-            self._autoscaling_metrics_task = asyncio.create_task(
-                self._publish_autoscaling_snapshots()
-            )
 
     async def get_autoscaling_snapshot(self) -> Dict[str, int]:
         """Return the workload of all in-flight requests, as this router's
         selection service sees it."""
         return self._get_autoscaling_snapshot()
 
-    def _get_autoscaling_snapshot(self) -> Dict[str, int]:
+    def _worker_loads(self) -> List[Dict[str, Any]]:
+        """Every worker's load, as this router's selection service sees it."""
         # The selection service applies every router's bookings and every
         # LLMServer's lifecycle events, so this covers all routers' requests.
-        outstanding_prefill_tokens = 0
-        if self._svc is not None:
+        if self._svc is None:
+            return []
+        return [
+            load
             for model in self._svc.loads(
                 model_name=SELECTION_MODEL_NAME, routing_group=SELECTION_ROUTING_GROUP
-            ):
-                for load in model["loads"]:
-                    outstanding_prefill_tokens += load["potential_prefill_tokens"]
-        return {OUTSTANDING_EFFECTIVE_PREFILL_TOKENS: outstanding_prefill_tokens}
+            )
+            for load in model["loads"]
+        ]
 
-    def _publish_autoscaling_snapshot(self) -> None:
+    def _get_autoscaling_snapshot(
+        self, loads: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, int]:
+        if loads is None:
+            loads = self._worker_loads()
+        return {
+            OUTSTANDING_EFFECTIVE_PREFILL_TOKENS: sum(
+                load["potential_prefill_tokens"] for load in loads
+            )
+        }
+
+    def _publish_autoscaling_snapshot(
+        self, loads: Optional[List[Dict[str, Any]]] = None
+    ) -> None:
         if self._autoscaling_metrics_callback is None:
             return
         # A raising callback must not fail the selection that triggered it.
         try:
-            self._autoscaling_metrics_callback(self._get_autoscaling_snapshot())
+            self._autoscaling_metrics_callback(self._get_autoscaling_snapshot(loads))
         except Exception:
             logger.exception("Autoscaling metrics callback failed.")
 
-    async def _publish_autoscaling_snapshots(self) -> None:
-        # Dynamo applies worker and peer events without invoking Python hooks.
+    def _record_load_metrics(self, loads: List[Dict[str, Any]]) -> None:
+        loads_by_replica = {}
+        for load in loads:
+            replica_id = self._replica_id_by_worker.get(load["worker_id"])
+            if replica_id is not None:
+                unique_id = ReplicaID.from_full_id_str(replica_id).unique_id
+                loads_by_replica[unique_id] = load
+        self._load_metrics.record(loads_by_replica)
+
+    async def _publish_load_snapshots(self) -> None:
+        # Dynamo applies worker and peer events without invoking Python hooks,
+        # so poll its loads for the load gauges and the autoscaling snapshot.
         while True:
             await asyncio.sleep(RAY_SERVE_LLM_AUTOSCALING_METRIC_PUSH_INTERVAL_S)
-            self._publish_autoscaling_snapshot()
+            loads = self._worker_loads()
+            self._record_load_metrics(loads)
+            self._publish_autoscaling_snapshot(loads)
 
     def _create_selection_service(self) -> None:
         """Create the router-local Dynamo selection service for this deployment."""
@@ -511,9 +542,9 @@ class KVTokenTracker:
             self._long_poll_client.stop()
             self._long_poll_client = None
         tasks = list(self._pending_tasks)
-        if self._autoscaling_metrics_task is not None:
-            tasks.append(self._autoscaling_metrics_task)
-            self._autoscaling_metrics_task = None
+        if self._load_snapshot_task is not None:
+            tasks.append(self._load_snapshot_task)
+            self._load_snapshot_task = None
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
