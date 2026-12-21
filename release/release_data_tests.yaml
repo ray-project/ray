@@ -1973,7 +1973,7 @@
     anyscale_sdk_2026: true
     cluster_compute: imgcls_compute.yaml
     byod:
-      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
+      type: torch-cu128
       runtime_env:
         RAY_DATA_ACTOR_ONLY_BACKEND: "{{actor_only}}"
         RAYTEST_FAIL_ON_DEAD_NODES: "0"
@@ -1981,12 +1981,10 @@
         # The kit has no OOM check; keep the run going and read OOMs from the logs.
         RAYTEST_FAIL_ON_RAY_OOM_KILL: "0"
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
-        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
-        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
 
   run:
     timeout: 7200
     script: >
-      python image_classification_from_parquet/main.py --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      python image_classification_from_parquet/main.py --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
       {{chaos}}
       --verify-output {{lr_flag}}
