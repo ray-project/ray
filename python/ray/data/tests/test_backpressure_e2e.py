@@ -380,6 +380,9 @@ def test_input_backpressure_e2e(restore_data_context, shutdown_only):  # noqa: F
     time.sleep(3)
 
     launched = ray.get(source.counter.get.remote())
+    if launched != 2:
+        # Let the executor's 5s progress log record its state in the CI log artifact.
+        time.sleep(6)
 
     # Clean up
     del it
@@ -433,16 +436,25 @@ _NUM_BLOCKS = 200
 _ROWS_PER_BLOCK = 1024
 
 
-def _make_payload_dataset():
-    """A ~200 MiB dataset of 1 MiB blocks, larger than the test object stores."""
+def _make_payload_dataset(blocks_per_task: int = 1):
+    """A ~200 MiB dataset of 1 MiB blocks, larger than the test object stores.
+
+    Each map task yields ``blocks_per_task`` blocks, so with more than one a
+    task can be held back with unread blocks still in its generator.
+    """
 
     def add_payload(batch):
-        num_rows = len(batch["id"])
-        return {"id": batch["id"], "payload": np.zeros((num_rows, 1024), np.uint8)}
+        for start in range(0, len(batch["id"]), _ROWS_PER_BLOCK):
+            ids = batch["id"][start : start + _ROWS_PER_BLOCK]
+            yield {"id": ids, "payload": np.zeros((len(ids), 1024), np.uint8)}
 
+    if blocks_per_task > 1:
+        # Keep each yielded 1 MiB chunk as its own block.
+        ray.data.DataContext.get_current().target_max_block_size = 1 * MiB
     return ray.data.range(
-        _NUM_BLOCKS * _ROWS_PER_BLOCK, override_num_blocks=_NUM_BLOCKS
-    ).map_batches(add_payload)
+        _NUM_BLOCKS * _ROWS_PER_BLOCK,
+        override_num_blocks=_NUM_BLOCKS // blocks_per_task,
+    ).map_batches(add_payload, batch_size=None)
 
 
 def _threads_named(prefix):
@@ -498,7 +510,10 @@ def _iterate_until_output_backpressured():
         SchedulingStepCounter
     )
 
-    it = iter(_make_payload_dataset().iter_batches(batch_size=_ROWS_PER_BLOCK))
+    # Tasks that yield several blocks stay active with unread blocks while
+    # output-backpressured, rather than only with an unread end-of-stream.
+    dataset = _make_payload_dataset(blocks_per_task=4)
+    it = iter(dataset.iter_batches(batch_size=_ROWS_PER_BLOCK))
     ids = list(next(it)["id"])
     wait_for_condition(lambda: stats["backpressured_streak"] >= 5)
     return it, ids, stats
