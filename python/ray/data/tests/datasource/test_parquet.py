@@ -194,6 +194,481 @@ def test_widen_offset_overflowing_columns(monkeypatch):
     assert _widen_offset_overflowing_columns([t1, t2], schema) is schema
 
 
+@pytest.mark.parametrize(
+    ("src_type", "block_values", "expected_type"),
+    [
+        pytest.param(
+            pa.list_(pa.binary()),
+            [[b"z" * 350, b"z" * 350]],
+            pa.list_(pa.large_binary()),
+            id="list_of_binary_bytes_overflow",
+        ),
+        pytest.param(
+            pa.large_list(pa.binary()),
+            [[b"z" * 350, b"z" * 350]],
+            pa.large_list(pa.large_binary()),
+            id="large_list_of_binary_bytes_overflow",
+        ),
+        pytest.param(
+            pa.struct(
+                [
+                    pa.field("a", pa.int64()),
+                    pa.field("b", pa.binary()),
+                    pa.field("small", pa.string()),
+                ]
+            ),
+            [{"a": 1, "b": b"z" * 600, "small": "ok"}],
+            pa.struct(
+                [
+                    pa.field("a", pa.int64()),
+                    pa.field("b", pa.large_binary()),
+                    pa.field("small", pa.string()),
+                ]
+            ),
+            id="struct_partial_field_overflow",
+        ),
+        pytest.param(
+            pa.list_(
+                pa.struct(
+                    [
+                        pa.field("s", pa.string()),
+                        pa.field("tag", pa.string()),
+                    ]
+                )
+            ),
+            [[{"s": "z" * 350, "tag": "t"}, {"s": "z" * 350, "tag": "t"}]],
+            pa.list_(
+                pa.struct(
+                    [
+                        pa.field("s", pa.large_string()),
+                        pa.field("tag", pa.string()),
+                    ]
+                )
+            ),
+            id="list_of_struct_of_string",
+        ),
+        pytest.param(
+            pa.list_(pa.binary(), 2),
+            [[b"z" * 350, b"z" * 350]],
+            pa.list_(pa.large_binary(), 2),
+            id="fixed_size_list_of_binary",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.binary()),
+            [[("k1", b"z" * 350), ("k2", b"z" * 350)]],
+            pa.map_(pa.string(), pa.large_binary()),
+            id="map_value_overflow_only",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.binary()),
+            [[("k" * 350, b"v"), ("q" * 350, b"v")]],
+            pa.map_(pa.large_string(), pa.binary()),
+            id="map_key_overflow_only",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.binary()),
+            [[("k" * 350, b"z" * 350), ("q" * 350, b"z" * 350)]],
+            pa.map_(pa.large_string(), pa.large_binary()),
+            id="map_key_and_value_overflow",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.list_(pa.binary())),
+            [[("k1", [b"z" * 350, b"z" * 350])]],
+            pa.map_(pa.string(), pa.list_(pa.large_binary())),
+            id="map_of_list_of_binary",
+        ),
+        pytest.param(
+            pa.list_(pa.int64()),
+            [list(range(600))],
+            pa.large_list(pa.int64()),
+            id="list_element_count_overflow",
+        ),
+        pytest.param(
+            pa.list_(pa.string()),
+            [[""] * 600],
+            pa.large_list(pa.string()),
+            id="list_element_overflow_without_inner_string_byte_overflow",
+        ),
+        pytest.param(
+            pa.list_(pa.binary()),
+            [[b"xy"] * 600],
+            pa.large_list(pa.large_binary()),
+            id="list_both_element_and_inner_byte_overflow",
+        ),
+    ],
+)
+def test_widen_offset_overflowing_columns_nested(
+    monkeypatch, src_type, block_values, expected_type
+):
+    from ray.data._internal.datasource import parquet_datasink
+    from ray.data._internal.datasource.parquet_datasink import (
+        _widen_offset_overflowing_columns,
+    )
+
+    monkeypatch.setattr(parquet_datasink, "INT32_MAX", 1024)
+
+    t1 = pa.table({"col": pa.array(block_values, type=src_type)})
+    t2 = pa.table({"col": pa.array(block_values, type=src_type)})
+    schema = pa.unify_schemas([t1.schema, t2.schema])
+
+    widened = _widen_offset_overflowing_columns([t1, t2], schema)
+    assert widened.field("col").type == expected_type
+
+    # Confirm PyArrow Table.cast succeeds onto the widened nested schema.
+    casted = t1.cast(widened)
+    assert casted.schema == widened
+    assert casted.to_pydict() == t1.to_pydict()
+
+
+def test_widen_offset_overflowing_columns_preserves_metadata_nullability_and_identity(
+    monkeypatch,
+):
+    from ray.data._internal.datasource import parquet_datasink
+    from ray.data._internal.datasource.parquet_datasink import (
+        _widen_offset_overflowing_columns,
+    )
+    from ray.data._internal.tensor_extensions.arrow import ArrowTensorArray
+
+    monkeypatch.setattr(parquet_datasink, "INT32_MAX", 1024)
+
+    list_elem_field = pa.field(
+        "custom_elem", pa.binary(), nullable=False, metadata={b"elem_m": b"1"}
+    )
+    fsl_elem_field = pa.field(
+        "fsl_elem", pa.binary(), nullable=False, metadata={b"fsl_m": b"2"}
+    )
+    struct_keep_field = pa.field(
+        "keep", pa.string(), nullable=False, metadata={b"keep_m": b"3"}
+    )
+    struct_wide_field = pa.field(
+        "blob", pa.binary(), nullable=False, metadata={b"blob_m": b"4"}
+    )
+    map_key_field = pa.field(
+        "m_key", pa.string(), nullable=False, metadata={b"mk": b"5"}
+    )
+    map_val_field = pa.field(
+        "m_val", pa.binary(), nullable=False, metadata={b"mv": b"6"}
+    )
+
+    tensor_arr = ArrowTensorArray.from_numpy(np.zeros((1, 2, 2), dtype=np.float32))
+    schema = pa.schema(
+        [
+            pa.field(
+                "lst",
+                pa.list_(list_elem_field),
+                nullable=False,
+                metadata={b"col": b"lst"},
+            ),
+            pa.field(
+                "fsl",
+                pa.list_(fsl_elem_field, 2),
+                nullable=True,
+                metadata={b"col": b"fsl"},
+            ),
+            pa.field(
+                "st",
+                pa.struct([struct_keep_field, struct_wide_field]),
+                nullable=False,
+                metadata={b"col": b"st"},
+            ),
+            pa.field(
+                "mp",
+                pa.map_(map_key_field, map_val_field, keys_sorted=True),
+                nullable=True,
+                metadata={b"col": b"mp"},
+            ),
+            pa.field("tensor", tensor_arr.type),
+        ],
+        metadata={b"schema_meta": b"preserved"},
+    )
+
+    small_block = pa.table(
+        {
+            "lst": pa.array([[b"ab"]], type=schema.field("lst").type),
+            "fsl": pa.array([[b"a", b"b"]], type=schema.field("fsl").type),
+            "st": pa.array(
+                [{"keep": "tiny", "blob": b"ab"}], type=schema.field("st").type
+            ),
+            "mp": pa.array([[("k", b"v")]], type=schema.field("mp").type),
+            "tensor": tensor_arr,
+        },
+        schema=schema,
+    )
+
+    # Non-overflowing inputs (including empty tables) return the exact schema object.
+    empty_block = small_block.slice(0, 0)
+    assert (
+        _widen_offset_overflowing_columns([empty_block, small_block], schema) is schema
+    )
+
+    big = b"z" * 600
+    big_block_1 = pa.table(
+        {
+            "lst": pa.array([[big]], type=schema.field("lst").type),
+            "fsl": pa.array([[big, b"x"]], type=schema.field("fsl").type),
+            "st": pa.array(
+                [{"keep": "tiny", "blob": big}], type=schema.field("st").type
+            ),
+            "mp": pa.array([[("k", big)]], type=schema.field("mp").type),
+            "tensor": tensor_arr,
+        },
+        schema=schema,
+    )
+    # Reorder columns in second block and include an all-null column block to
+    # verify column-name fallback and null safety.
+    big_block_2 = big_block_1.select(["mp", "tensor", "st", "fsl", "lst"])
+    null_block = pa.table(
+        {
+            "lst": pa.array([None], type=pa.null()),
+            "fsl": pa.array([None], type=pa.null()),
+            "st": pa.array([None], type=pa.null()),
+            "mp": pa.array([None], type=pa.null()),
+            "tensor": tensor_arr,
+        }
+    )
+
+    widened = _widen_offset_overflowing_columns(
+        [empty_block, null_block, big_block_1, big_block_2], schema
+    )
+    assert widened.metadata == {b"schema_meta": b"preserved"}
+    assert widened.field("tensor") == schema.field("tensor")
+
+    lst_f = widened.field("lst")
+    assert lst_f.nullable is False
+    assert lst_f.metadata == {b"col": b"lst"}
+    assert lst_f.type == pa.list_(list_elem_field.with_type(pa.large_binary()))
+    assert lst_f.type.value_field.name == "custom_elem"
+    assert lst_f.type.value_field.nullable is False
+    assert lst_f.type.value_field.metadata == {b"elem_m": b"1"}
+
+    fsl_f = widened.field("fsl")
+    assert fsl_f.nullable is True
+    assert fsl_f.metadata == {b"col": b"fsl"}
+    assert fsl_f.type.value_field.name == "fsl_elem"
+    assert fsl_f.type.value_field.nullable is False
+    assert fsl_f.type.value_field.metadata == {b"fsl_m": b"2"}
+    assert fsl_f.type.value_type == pa.large_binary()
+
+    st_f = widened.field("st")
+    assert st_f.nullable is False
+    assert st_f.metadata == {b"col": b"st"}
+    assert st_f.type[0] == struct_keep_field
+    assert st_f.type[1].name == "blob"
+    assert st_f.type[1].type == pa.large_binary()
+    assert st_f.type[1].nullable is False
+    assert st_f.type[1].metadata == {b"blob_m": b"4"}
+
+    mp_f = widened.field("mp")
+    assert mp_f.metadata == {b"col": b"mp"}
+    assert mp_f.type.keys_sorted is True
+    assert mp_f.type.key_field == map_key_field
+    assert mp_f.type.item_field.name == "m_val"
+    assert mp_f.type.item_field.type == pa.large_binary()
+    assert mp_f.type.item_field.nullable is False
+    assert mp_f.type.item_field.metadata == {b"mv": b"6"}
+
+
+def test_widen_offset_overflowing_columns_sliced_chunks(monkeypatch):
+    from ray.data._internal.datasource import parquet_datasink
+    from ray.data._internal.datasource.parquet_datasink import (
+        _widen_offset_overflowing_columns,
+    )
+
+    monkeypatch.setattr(parquet_datasink, "INT32_MAX", 1024)
+
+    huge = b"H" * 2000
+    tiny = b"t" * 100
+    # Build parent arrays whose full backing buffers exceed 1024 bytes/elements,
+    # then slice down to the single middle row whose active payload is tiny.
+    full_table = pa.table(
+        {
+            "s": pa.array(["H" * 2000, "t" * 100, "H" * 2000], type=pa.string()),
+            "lb": pa.array([[huge], [tiny], [huge]], type=pa.list_(pa.binary())),
+            "st": pa.array(
+                [{"b": huge}, {"b": tiny}, {"b": huge}],
+                type=pa.struct([("b", pa.binary())]),
+            ),
+            "fsl": pa.array(
+                [[huge, huge], [tiny, tiny], [huge, huge]],
+                type=pa.list_(pa.binary(), 2),
+            ),
+            "mp": pa.array(
+                [[("k", huge)], [("k", tiny)], [("k", huge)]],
+                type=pa.map_(pa.string(), pa.binary()),
+            ),
+            "le": pa.array(
+                [list(range(1500)), [1, 2], list(range(1500))],
+                type=pa.list_(pa.int64()),
+            ),
+        }
+    )
+    tiny_slice = full_table.slice(1, 1)
+    schema = full_table.schema
+    # Must NOT over-count backing buffers outside the active slice.
+    assert _widen_offset_overflowing_columns([tiny_slice, tiny_slice], schema) is schema
+
+    # Conversely, double-sliced nested chunks whose active spans cumulatively
+    # exceed INT32_MAX (600 + 600 = 1200 > 1024) MUST be promoted.
+    inner_bins = pa.array(
+        [b"skip", b"a" * 300, b"b" * 300, b"c" * 300, b"d" * 300]
+    ).slice(1, 4)
+    double_sliced_list = pa.ListArray.from_arrays([0, 2, 4], inner_bins).slice(1, 1)
+    double_sliced_fsl = pa.FixedSizeListArray.from_arrays(inner_bins, 2).slice(1, 1)
+    sliced_block = pa.table({"lb": double_sliced_list, "fsl": double_sliced_fsl})
+    widened = _widen_offset_overflowing_columns(
+        [sliced_block, sliced_block], sliced_block.schema
+    )
+    assert widened.field("lb").type == pa.list_(pa.large_binary())
+    assert widened.field("fsl").type == pa.list_(pa.large_binary(), 2)
+
+    # MapArray whose inner entries StructArray itself carries a non-zero offset.
+    base_map = pa.array(
+        [
+            [("k", b"z")],
+            [("a", b"x")],
+            [("b", b"z" * 600)],
+            [("c", b"a")],
+        ],
+        type=pa.map_(pa.string(), pa.binary()),
+    )
+    offset_entries_map = pa.Array.from_buffers(
+        base_map.type,
+        3,
+        base_map.buffers()[:2],
+        children=[base_map.values.slice(1)],
+    )
+    offset_entries_map.validate(full=True)
+    overflow_map_slice = pa.table({"m": offset_entries_map.slice(1, 1)})
+    assert _widen_offset_overflowing_columns(
+        [overflow_map_slice, overflow_map_slice], overflow_map_slice.schema
+    ).field("m").type == pa.map_(pa.string(), pa.large_binary())
+
+    small_map_slice = pa.table({"m": offset_entries_map.slice(2, 1)})
+    small_map_schema = small_map_slice.schema
+    assert (
+        _widen_offset_overflowing_columns(
+            [small_map_slice, small_map_slice], small_map_schema
+        )
+        is small_map_schema
+    )
+
+    # Heterogeneous-width fixed_size_list blocks unify to `list`; both inner
+    # binary bytes and outer element counts must still be accumulated.
+    fsl_b1 = pa.table({"x": pa.array([[b"a" * 400]], type=pa.list_(pa.binary(), 1))})
+    fsl_b2 = pa.table(
+        {"x": pa.array([[b"b" * 400, b"c" * 400]], type=pa.list_(pa.binary(), 2))}
+    )
+    fsl_unified = pa.unify_schemas([fsl_b1.schema, fsl_b2.schema])
+    assert fsl_unified.field("x").type == pa.list_(pa.binary())
+    assert _widen_offset_overflowing_columns([fsl_b1, fsl_b2], fsl_unified).field(
+        "x"
+    ).type == pa.list_(pa.large_binary())
+
+    monkeypatch.setattr(parquet_datasink, "INT32_MAX", (1 << 31) - 1)
+    fsl_n1 = pa.table(
+        {"x": pa.FixedSizeListArray.from_arrays(pa.nulls(1 << 30), 1 << 30)}
+    )
+    fsl_n2 = pa.table(
+        {"x": pa.FixedSizeListArray.from_arrays(pa.nulls((1 << 30) + 1), (1 << 30) + 1)}
+    )
+    fsl_null_schema = pa.unify_schemas([fsl_n1.schema, fsl_n2.schema])
+    widened_null_fsl = _widen_offset_overflowing_columns(
+        [fsl_n1, fsl_n2], fsl_null_schema
+    )
+    assert widened_null_fsl.field("x").type == pa.large_list(pa.null())
+    concat_fsl = pa.concat_arrays(
+        [t.cast(widened_null_fsl)[0].chunk(0) for t in (fsl_n1, fsl_n2)]
+    )
+    assert len(concat_fsl.values) == (1 << 31) + 1
+
+
+@pytest.mark.timeout(300)
+def test_write_parquet_nested_columns_over_2gib_e2e(ray_start_regular_shared, tmp_path):
+    # End-to-end multimodal write -> read verification: a two-level nested
+    # `list<struct<tag: string, blob: binary>>` column whose cumulative `blob`
+    # bytes exceed 2 GiB (~2.09 GiB across 1,120 rows) when `min_rows_per_file`
+    # coalesces all blocks into a single Parquet row group, keeping single-column
+    # CI memory bounded while exercising recursive `list -> struct -> binary`
+    # promotion without widening `tag`.
+    import struct
+
+    num_rows = 1120
+    item_bytes = 1_000_000  # 2 items/row * 1120 = 2.24 GB (~2.086 GiB) > INT32_MAX
+    body_a = b"A" * (item_bytes - 8)
+    body_b = b"B" * (item_bytes - 8)
+    item_struct_type = pa.struct(
+        [pa.field("tag", pa.string()), pa.field("blob", pa.binary())]
+    )
+    col_type = pa.list_(item_struct_type)
+
+    def expected_items(row_id: int):
+        b0 = struct.pack("<II", row_id, 0) + body_a
+        b1 = struct.pack("<II", row_id, 1) + body_b
+        return [
+            {"tag": f"r{row_id}_0", "blob": b0},
+            {"tag": f"r{row_id}_1", "blob": b1},
+        ]
+
+    def build_batch(batch):
+        ids = [int(x) for x in batch["id"]]
+        tags = []
+        blobs = []
+        offsets = [0]
+        for rid in ids:
+            items = expected_items(rid)
+            for item in items:
+                tags.append(item["tag"])
+                blobs.append(item["blob"])
+            offsets.append(len(tags))
+        struct_values = pa.StructArray.from_arrays(
+            [
+                pa.array(tags, type=pa.string()),
+                pa.array(blobs, type=pa.binary()),
+            ],
+            names=["tag", "blob"],
+        )
+        return pa.table(
+            {
+                "id": pa.array(ids, type=pa.int64()),
+                "frames": pa.ListArray.from_arrays(
+                    pa.array(offsets, type=pa.int32()), struct_values, type=col_type
+                ),
+            }
+        )
+
+    ds = ray.data.range(num_rows, override_num_blocks=14).map_batches(
+        build_batch, batch_format="numpy", batch_size=80
+    )
+    ds.write_parquet(str(tmp_path), min_rows_per_file=num_rows, compression="lz4")
+
+    parquet_files = list(pathlib.Path(tmp_path).glob("*.parquet"))
+    assert len(parquet_files) == 1
+    pf = pq.ParquetFile(str(parquet_files[0]))
+    assert pf.metadata.num_rows == num_rows
+    assert pf.metadata.num_row_groups == 1
+
+    arrow_schema = pq.read_schema(str(parquet_files[0]))
+    assert arrow_schema.field("frames").type == pa.list_(
+        pa.struct(
+            [
+                pa.field("tag", pa.string()),
+                pa.field("blob", pa.large_binary()),
+            ]
+        )
+    )
+
+    seen_ids = set()
+    for batch in ray.data.read_parquet(str(tmp_path)).iter_batches(
+        batch_format="pyarrow", batch_size=80
+    ):
+        ids = batch.column("id").to_pylist()
+        frames_col = batch.column("frames").to_pylist()
+        for rid, frames_val in zip(ids, frames_col):
+            assert frames_val == expected_items(rid)
+            seen_ids.add(rid)
+    assert seen_ids == set(range(num_rows))
+
+
 def test_write_parquet_string_column_over_2gib_e2e(ray_start_regular_shared, tmp_path):
     # End-to-end through the ray.data API: a dataset whose `payload` column, once
     # the writer coalesces blocks into a single row group (forced by
