@@ -692,12 +692,20 @@ def _broadcast_partition_value(
 def _check_partition_value_target_type(
     name: str, target_type: "pyarrow.DataType"
 ) -> None:
-    """Raise if a path-derived partition value would be cast to ``target_type``.
+    """Raise if a path-derived partition value can't be cast to ``target_type``.
 
-    A partition value is decoded from a directory name, and a file can give the
-    field a type. Casting the value to an extension type would turn path bytes
-    into that type's storage. For Ray's pickled-object type, reading the value
-    would then unpickle the directory name.
+    This applies only when a partition key is also stored as a column inside
+    the files (for example, ``year=2024/`` plus a ``year`` column in the
+    file). Most writers leave partition keys out of the files, so this is
+    rare. In that case the partition value, which is parsed from the
+    directory name as a string, is cast to the file column's type. Plain
+    types such as ``int64`` or ``date32`` work as usual.
+
+    Extension types are refused. Casting a directory name to one would make
+    path bytes the storage of a type whose values may be decoded in unsafe
+    ways (Ray's pickled-object type, for example). Every extension type is
+    refused, not only known-unsafe ones, since none has a meaningful cast
+    from a path string.
 
     Args:
         name: Partition field name.
