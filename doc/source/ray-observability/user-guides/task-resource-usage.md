@@ -62,6 +62,66 @@ Each attempt of a task has its own entry. A link to a task in the dashboard incl
 
 Unlike the metrics, the field also covers a canceled task and a last attempt that failed with an exception. It's empty for an attempt that Ray retried or killed. Ray keeps the details of a limited number of tasks, so use the metrics for jobs with many tasks.
 
+## Read the values from Python
+
+The state API returns the same values to Python scripts, in a `resource_usage` dictionary on each task:
+
+| Key | Value |
+| --- | --- |
+| `avg_cpu_cores` | The average number of cores over the whole task, as a float |
+| `peak_cpu_cores` | The average number of cores over the busiest second, as a float |
+| `start_memory_bytes`, `peak_memory_bytes` | The worker's memory at the start of the task and at its peak, in bytes |
+| `disk_read_bytes`, `disk_write_bytes` | The bytes read from and written to disk |
+
+A key is missing when Ray couldn't measure that value.
+
+The following examples use this task:
+
+```{literalinclude} ../doc_code/task_resource_usage.py
+:language: python
+:start-after: __usage_setup_start__
+:end-before: __usage_setup_end__
+```
+
+To get what one task used, pass its object reference to `get_task`. Ray sends the values with the task's final state, about a second after the task ends, so wait for that state:
+
+```{literalinclude} ../doc_code/task_resource_usage.py
+:language: python
+:start-after: __usage_one_task_start__
+:end-before: __usage_one_task_end__
+```
+
+To compare many tasks, put their values in a pandas `DataFrame`:
+
+```{literalinclude} ../doc_code/task_resource_usage.py
+:language: python
+:start-after: __usage_refs_start__
+:end-before: __usage_refs_end__
+```
+
+Without the object references, such as after a job ends or from another process, list the tasks with one call. Pass `detail=True`, because only the detailed output includes `resource_usage`. Each attempt of a task is a separate entry.
+
+```{literalinclude} ../doc_code/task_resource_usage.py
+:language: python
+:start-after: __usage_list_start__
+:end-before: __usage_list_end__
+```
+
+The histograms cover every measured task, including the ones that Ray no longer keeps. To read them from Python, query Prometheus's HTTP API. For example, the following script prints the 95th percentile of peak memory for each task name:
+
+```python
+import requests
+
+# The address of your Prometheus server.
+PROMETHEUS = "http://localhost:9090"
+
+query = "histogram_quantile(0.95, sum by (Name, le) (ray_task_memory_peak_bytes_bucket))"
+response = requests.get(f"{PROMETHEUS}/api/v1/query", params={"query": query}, timeout=30)
+response.raise_for_status()
+for series in response.json()["data"]["result"]:
+    print(series["metric"]["Name"], float(series["value"][1]))
+```
+
 ## Read the numbers correctly
 
 Keep the following in mind:
