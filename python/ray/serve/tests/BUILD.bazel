@@ -954,6 +954,7 @@ py_test_module_list_with_env_variants(
     data = [
         "test_config_files/ingress_router_fallback.py",
         "test_config_files/ingress_router_fallback.yaml",
+        "test_config_files/router_application_target.py",
     ],
     env_variants = {
         "system": {

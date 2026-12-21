@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,24 @@ def test_manager_carries_router_marker_to_backend_config():
     assert backend.is_router_application is True
 
 
+def test_manager_carries_router_route_timeout_to_backend_config():
+    manager_cls = HAProxyManager.__ray_metadata__.modified_class
+    manager = manager_cls.__new__(manager_cls)
+    manager._node_ip_address = "10.0.0.1"
+    target_group = TargetGroup(
+        protocol=RequestProtocol.HTTP,
+        route_prefix="/",
+        app_name="router",
+        targets=[Target(ip="10.0.0.1", port=9000, instance_id="", name="r1")],
+        is_router_application=True,
+        router_route_timeout_s=120.0,
+    )
+
+    backend = manager._create_backend_config(target_group, fallback_target=None)
+
+    assert backend.router_route_timeout_s == 120.0
+
+
 class TestRouterApplicationMaps:
     def test_pool_prefers_colocated_replicas_with_remote_fallbacks(self):
         backend = _backend(
@@ -256,9 +275,9 @@ def _fake_replica(port: int, name: str) -> uvicorn.Server:
             "query": request.url.query,
             "body": (await request.body()).decode(),
             "request_id": request.headers.get("x-request-id"),
-            "serve_headers": sorted(
-                k for k in request.headers if k.startswith("x-serve-")
-            ),
+            "serve_headers": {
+                k: v for k, v in request.headers.items() if k.startswith("x-serve-")
+            },
         }
 
     return _serve(app, port)
@@ -273,6 +292,8 @@ class FakeRouter:
         self.response_headers: Dict[str, str] = {}
         self.stream_response = False
         self.delay_s = 0.0
+        # Set when the proxy closes the connection while this router waits.
+        self.disconnected = threading.Event()
         app = FastAPI()
 
         @app.get("/-/healthz")
@@ -296,7 +317,12 @@ class FakeRouter:
                     "headers": dict(request.headers),
                 }
             )
-            await asyncio.sleep(self.delay_s)
+            deadline = time.monotonic() + self.delay_s
+            while time.monotonic() < deadline:
+                if await request.is_disconnected():
+                    self.disconnected.set()
+                    return Response(status_code=499)
+                await asyncio.sleep(0.05)
             status, body = self.response
             if self.stream_response:
                 midpoint = len(body) // 2
@@ -329,8 +355,11 @@ async def _router_cluster(
     router_scaled_to_zero: bool = False,
     router_fallback: bool = False,
     remote_router: bool = False,
+    router_targets: Tuple[str, ...] = (),
+    router_route_timeout_s: Optional[float] = None,
 ):
-    """HAProxy with a router at `router_prefix` and model-a, model-b, control."""
+    """HAProxy with a router at `router_prefix` and model-a, model-b, control.
+    The apps in `router_targets` are marked as router application targets."""
     with tempfile.TemporaryDirectory() as temp_dir:
         haproxy_port = find_free_port()
         replica_names = ["a1", "b1", "b2", "c1"]
@@ -358,6 +387,7 @@ async def _router_cluster(
                 router_prefix,
                 router_servers,
                 is_router_application=True,
+                router_route_timeout_s=router_route_timeout_s,
                 fallback_server=(
                     ServerConfig(name="proxy", host="127.0.0.1", port=ports["r1"])
                     if router_fallback
@@ -375,6 +405,8 @@ async def _router_cluster(
             ),
             _backend("control", "/v1/control", [_server("control", "c1", ports["c1"])]),
         ]
+        for backend in backends:
+            backend.is_router_application_target = backend.app_name in router_targets
         if extra_app:
             backends.append(
                 BackendConfig(
@@ -458,7 +490,7 @@ async def test_post_dispatches_to_selected_replica(router_cluster):
         assert served["path"] == f"/v1/{app}/v1/chat/completions"
         assert served["query"] == "x=1"
         assert json.loads(served["body"]) == body
-        assert served["serve_headers"] == []
+        assert served["serve_headers"] == {}
         call = router.calls[-1]
         assert call["method"] == "POST"
         assert call["path"] == "/internal/route"
@@ -483,6 +515,27 @@ async def test_post_dispatches_to_selected_replica(router_cluster):
             assert "x-serve-router-forged" not in call["headers"]
 
     assert len(router.calls) == len(cases)
+
+
+@pytest.mark.asyncio
+async def test_only_router_sets_request_headers(router_cluster):
+    """The decision's request headers are stamped on the forwarded request, and
+    a client can't set them."""
+    url, router, _ = router_cluster
+    header = "x-serve-router-kv-token-key"
+    router.response = (
+        200,
+        json.dumps(
+            {
+                "application": "model-a",
+                "replica_id": _replica_id("model-a", "a1"),
+                "request_headers": {header: "from-router"},
+            }
+        ),
+    )
+    resp = _chat(url, {"messages": []}, headers={header: "forged"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["serve_headers"] == {header: "from-router"}
 
 
 @pytest.mark.asyncio
@@ -677,17 +730,6 @@ async def test_returns_marked_responses_directly(router_cluster):
             {"application": "router", "replica_id": _replica_id("router", "r1")},
             "unknown_application",
         ),
-        (
-            200,
-            {"application": "model-a", "replica_id": _replica_id("model-a", "gone")},
-            "unknown_replica_id",
-        ),
-        # A replica of another application does not resolve.
-        (
-            200,
-            {"application": "model-a", "replica_id": _replica_id("model-b", "b1")},
-            "unknown_replica_id",
-        ),
     ],
 )
 async def test_fails_closed_on_bad_decision(router_cluster, status, decision, reason):
@@ -704,14 +746,51 @@ async def test_fails_closed_on_bad_decision(router_cluster, status, decision, re
 
 
 @pytest.mark.asyncio
-async def test_fails_closed_when_selected_replica_is_down(router_cluster):
-    """A DOWN pinned replica is not swapped for another one."""
+@pytest.mark.parametrize(
+    "replica_id",
+    [
+        # A replica this proxy doesn't know yet, such as one that just started.
+        _replica_id("model-b", "new"),
+        # A replica of another application does not resolve.
+        _replica_id("model-a", "a1"),
+    ],
+)
+async def test_unknown_replica_falls_back_to_application(router_cluster, replica_id):
+    """The request goes to one of the chosen application's replicas and keeps the
+    decision's request headers."""
+    url, router, _ = router_cluster
+    header = "x-serve-router-kv-token-key"
+    router.response = (
+        200,
+        json.dumps(
+            {
+                "application": "model-b",
+                "replica_id": replica_id,
+                "request_headers": {header: "from-router"},
+            }
+        ),
+    )
+
+    replicas = set()
+    for _ in range(4):
+        resp = _chat(url, {})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["path"] == "/v1/model-b/v1/chat/completions"
+        assert resp.json()["serve_headers"] == {header: "from-router"}
+        replicas.add(resp.json()["replica"])
+    assert replicas == {"b1", "b2"}
+
+
+@pytest.mark.asyncio
+async def test_down_replica_falls_back_to_application(router_cluster):
     url, router, replicas = router_cluster
     router.decide("model-b", "b1")
+    assert _chat(url, {}).json()["replica"] == "b1"
+
     replicas["b1"].should_exit = True
 
     await async_wait_for_condition(
-        lambda: _chat(url, {}).headers.get("x-serve-reason") == "replica_unavailable",
+        lambda: all(_chat(url, {}).json()["replica"] == "b2" for _ in range(4)),
         timeout=15,
     )
 
@@ -725,6 +804,29 @@ async def test_fails_closed_when_router_unreachable(router_cluster):
         lambda: _chat(url, {}).headers.get("x-serve-reason") == "router_unreachable",
         timeout=10,
     )
+
+
+@pytest.mark.asyncio
+async def test_router_application_target_has_no_public_route():
+    """Only the router reaches an application marked as its target. A request to
+    the target's own prefix gets a 404, and doesn't fall through to the router's
+    shorter prefix. The routes list leaves the target out."""
+    async with _router_cluster(router_targets=("model-a",)) as (url, router, _):
+        router.decide("model-a", "a1")
+        assert _chat(url, {}).json()["replica"] == "a1"
+        num_router_calls = len(router.calls)
+
+        resp = requests.post(
+            f"{url}/v1/model-a/v1/chat/completions", json={}, timeout=15
+        )
+
+        assert resp.status_code == 404, resp.text
+        assert len(router.calls) == num_router_calls
+        resp = requests.post(f"{url}/v1/model-b/v1/chat/completions", timeout=15)
+        assert resp.status_code == 200, resp.text
+        routes = requests.get(f"{url}/-/routes", timeout=15).json()
+        assert "/v1/model-a" not in routes
+        assert routes["/v1/model-b"] == "model-b"
 
 
 @pytest.mark.asyncio
@@ -763,6 +865,55 @@ async def test_fails_closed_when_router_times_out(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("router_times_out", [False, True])
+async def test_router_connection_closes_when_request_is_abandoned(router_times_out):
+    """The proxy closes its connection to the router when the route times out or
+    the client goes away, so the router can cancel the work it does for the
+    request."""
+    route_timeout_s = 1 if router_times_out else 30
+    async with _router_cluster(router_route_timeout_s=route_timeout_s) as (
+        url,
+        router,
+        _,
+    ):
+        router.decide("model-a", "a1")
+        router.delay_s = 20
+        start = time.monotonic()
+
+        if router_times_out:
+            assert _chat(url, {}).headers["x-serve-reason"] == "router_timeout"
+        else:
+            host, port = url.removeprefix("http://").split(":")
+            with socket.create_connection((host, int(port))) as client:
+                client.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: serve\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                )
+                await async_wait_for_condition(lambda: router.calls, timeout=5)
+
+        assert router.disconnected.wait(timeout=5)
+        assert time.monotonic() - start < 5
+
+
+@pytest.mark.asyncio
+async def test_router_route_timeout_overrides_default(monkeypatch):
+    """A router application's own route timeout replaces the default one."""
+    monkeypatch.setattr(
+        "ray.serve._private.haproxy.RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S",
+        1,
+    )
+    async with _router_cluster(router_route_timeout_s=10) as (url, router, _):
+        router.decide("model-a", "a1")
+        # Longer than HAProxy's 4 s Lua session timeout too.
+        router.delay_s = 6
+
+        resp = _chat(url, {})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["replica"] == "a1"
+
+
+@pytest.mark.asyncio
 async def test_truncated_body_is_marked_and_forwarded_whole(monkeypatch):
     """Over tune.bufsize the router sees a marked prefix; the replica gets all."""
     monkeypatch.setattr(
@@ -786,6 +937,47 @@ async def test_truncated_body_is_marked_and_forwarded_whole(monkeypatch):
         received, total = call["headers"]["x-body-truncated"].split("/")
         assert int(total) == len(raw)
         assert int(received) == len(call["body"]) < len(raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_fills_buffer", [False, True])
+async def test_large_request_header(monkeypatch, body_fills_buffer):
+    """A large header from the router reaches the replica. When the body leaves
+    no room in the routing buffer for it, the request fails instead of reaching
+    the replica without the header."""
+    bufsize = 256 * 1024
+    monkeypatch.setattr(
+        "ray.serve._private.haproxy.RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE",
+        bufsize,
+    )
+    header = "x-serve-router-kv-transfer-params"
+    value = "A" * (64 * 1024)
+    raw = json.dumps({"pad": "x" * (bufsize - 4096 if body_fills_buffer else 0)})
+    async with _router_cluster() as (url, router, _):
+        router.response = (
+            200,
+            json.dumps(
+                {
+                    "application": "model-a",
+                    "replica_id": _replica_id("model-a", "a1"),
+                    "request_headers": {header: value},
+                }
+            ),
+        )
+        resp = requests.post(
+            f"{url}/v1/chat/completions",
+            data=raw,
+            headers={"content-type": "application/json"},
+            timeout=15,
+        )
+
+        if body_fills_buffer:
+            assert resp.status_code == 503
+            assert resp.headers["x-serve-reason"] == "request_headers_too_large"
+        else:
+            assert resp.status_code == 200, resp.text[:500]
+            assert resp.json()["body"] == raw
+            assert resp.json()["serve_headers"] == {header: value}
 
 
 @pytest.mark.asyncio
