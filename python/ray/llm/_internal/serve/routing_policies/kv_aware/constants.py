@@ -29,9 +29,11 @@ KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-pa
 #   decode config sets kv_overlap_score_credit (see SCORING_WEIGHT_KWARG_ENV).
 # The selection service reads its router config from DYN_ROUTER_* env vars once,
 # at construction, and takes these knobs from nowhere else.
-# TODO (jeffreywang): Pass these to SelectionService directly once it accepts a
-# router config, and turn off active-block tracking for prefill instead of
-# scaling its load once SelectionService honors that.
+# TODO(https://github.com/ai-dynamo/dynamo/issues/21232): Pass these to
+# SelectionService directly once it accepts a router config.
+# TODO(https://github.com/ai-dynamo/dynamo/issues/21282): Turn off active-block
+# tracking for prefill instead of scaling its load once SelectionService honors
+# that.
 PREFILL_SELECTION_SVC_ENV = {
     "DYN_ROUTER_PREFILL_LOAD_SCALE": "1000000",
 }
