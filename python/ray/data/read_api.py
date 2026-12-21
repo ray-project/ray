@@ -7190,7 +7190,6 @@ def read_delta(
         DeltaDatasourceV2,
         check_column_mapping,
         check_delta_scan_options,
-        check_delta_schema,
         deletion_vectors_error,
         open_delta_table,
     )
@@ -7241,7 +7240,13 @@ def read_delta(
     check_column_mapping(dt.metadata().configuration)
     import pyarrow as pa
 
-    check_delta_schema(pa.schema(dt.schema().to_arrow()))
+    from ray.data._internal.object_extensions.arrow import (
+        raise_on_pickle_object_schema,
+    )
+
+    # As in ``check_delta_table_is_readable``: the log's schema is the read schema.
+    with forbid_untrusted_unpickling():
+        raise_on_pickle_object_schema(pa.schema(dt.schema().to_arrow()))
     partition_filter_kwargs = (
         _delta_partition_filter_kwargs(dt, partition_filters)
         if partition_filters is not None

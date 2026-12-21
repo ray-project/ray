@@ -178,27 +178,6 @@ def deletion_vectors_error(cause: str) -> RuntimeError:
     )
 
 
-def check_delta_schema(schema: pa.Schema) -> None:
-    """Raise if a Delta log's schema declares a pickled-object column.
-
-    The schema comes from the Delta log, not from the data files, so the
-    footer checks of the Parquet read never see it. A log field's metadata can
-    name ``ray.data.arrow_pickled_object``, at the top level or nested in a
-    struct or list. The read would then cast the file's plain binary values to
-    that type, and reading a row would unpickle them. No-op when
-    ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1``.
-
-    Args:
-        schema: The table's schema, converted from its Delta log.
-
-    Raises:
-        UntrustedUnpicklingError: If a field is, or nests, a pickled-object
-            column.
-    """
-    with forbid_untrusted_unpickling():
-        raise_on_pickle_object_schema(schema)
-
-
 def check_delta_table_is_readable(
     protocol: "ProtocolVersions",
     metadata: "Metadata",
@@ -223,10 +202,15 @@ def check_delta_table_is_readable(
         RuntimeError: If the table declares deletion vectors.
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
-        UntrustedUnpicklingError: What ``check_delta_schema`` raises.
+        UntrustedUnpicklingError: If the schema declares a pickled-object
+            column, top-level or nested.
     """
     check_column_mapping(metadata.configuration)
-    check_delta_schema(schema)
+    # The read schema comes from the log, which no footer check sees. A
+    # pickled-object type declared there would make the files' plain bytes
+    # unpickle on access.
+    with forbid_untrusted_unpickling():
+        raise_on_pickle_object_schema(schema)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
         raise deletion_vectors_error(
