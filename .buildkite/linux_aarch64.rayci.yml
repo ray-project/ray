@@ -425,6 +425,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -447,6 +448,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -498,6 +500,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     depends_on:
       - ray-extra-image-cpu-build-aarch64($)
       - ray-extra-image-cuda-build-aarch64($)
