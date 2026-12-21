@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
+from starlette.websockets import WebSocketClose
 
 from ray.llm._internal.serve.constants import CORS_ALLOWED_ORIGINS
 from ray.llm._internal.serve.observability.logging import get_logger
@@ -245,9 +246,16 @@ class CrossOriginGuardMiddleware:
         self.allowed_origins = frozenset(o.encode() for o in allowed_origins)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and is_cross_origin_request(
+        if scope["type"] not in ("http", "websocket") or not is_cross_origin_request(
             scope["headers"], self.allowed_origins
         ):
+            return await self.app(scope, receive, send)
+
+        # CORS doesn't cover WebSockets, so the handshake's Origin is the only
+        # thing that keeps another site's page from opening one.
+        if scope["type"] == "websocket":
+            response = WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)
+        else:
             response = JSONResponse(
                 {
                     "error": {
@@ -259,9 +267,7 @@ class CrossOriginGuardMiddleware:
                 },
                 status_code=status.HTTP_403_FORBIDDEN,
             )
-            return await response(scope, receive, send)
-
-        return await self.app(scope, receive, send)
+        await response(scope, receive, send)
 
 
 def get_user_id(request: Request) -> Optional[str]:

@@ -3,7 +3,9 @@
 import sys
 
 import pytest
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from ray.llm._internal.serve.core.configs.llm_config import (
     LLMConfig,
@@ -97,6 +99,12 @@ def _ingress_client(monkeypatch, allowed_origins) -> TestClient:
     def transcriptions():
         return {"text": "ok"}
 
+    @app.websocket("/v1/realtime")
+    async def realtime(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.send_text("ok")
+        await websocket.close()
+
     return TestClient(app)
 
 
@@ -179,6 +187,33 @@ class TestOpenAiIngress:
         assert response.status_code == 200
         assert response.headers["access-control-allow-origin"] == "*"
         assert "access-control-allow-credentials" not in response.headers
+
+    def test_cross_site_websocket_is_rejected(self, monkeypatch):
+        """Browsers send no preflight for a WebSocket and CORS doesn't cover it."""
+        client = _ingress_client(monkeypatch, [])
+
+        for headers in (
+            {"origin": ATTACKER_ORIGIN},
+            {"origin": ATTACKER_ORIGIN, "sec-fetch-site": "cross-site"},
+        ):
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                with client.websocket_connect("/v1/realtime", headers=headers):
+                    pass
+            assert exc_info.value.code == 1008
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {"origin": "http://testserver"},
+            {"origin": ALLOWED_ORIGIN, "sec-fetch-site": "cross-site"},
+        ],
+    )
+    def test_trusted_websocket_is_served(self, monkeypatch, headers):
+        client = _ingress_client(monkeypatch, [ALLOWED_ORIGIN])
+
+        with client.websocket_connect("/v1/realtime", headers=headers) as websocket:
+            assert websocket.receive_text() == "ok"
 
 
 async def _direct_streaming_client(engine_kwargs=None) -> TestClient:
