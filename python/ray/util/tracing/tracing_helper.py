@@ -2,6 +2,7 @@ import importlib
 import inspect
 import logging
 import os
+import sys
 from contextlib import contextmanager
 from functools import wraps
 from inspect import Parameter
@@ -127,9 +128,19 @@ def _sort_params_list(params_list: List[Parameter]):
     return params_list
 
 
-def _add_param_to_signature(function: Callable, new_param: Parameter):
+def _add_param_to_signature(
+    function: Callable, new_param: Parameter, *, for_actor: bool = False
+):
     """Add additional Parameter to function signature."""
-    old_sig = inspect.signature(function)
+    if for_actor and sys.version_info >= (3, 14):
+        # The signature travels with the tracing wrapper. Evaluated annotations
+        # can contain ForwardRef objects whose slots differ across Python patch
+        # releases (3.14.4 and 3.14.5). Argument binding only needs the shape.
+        from annotationlib import Format
+
+        old_sig = inspect.signature(function, annotation_format=Format.STRING)
+    else:
+        old_sig = inspect.signature(function)
     old_sig_list_repr = list(old_sig.parameters.values())
     # If new_param is already in signature, do not add it again.
     if any(param.name == new_param.name for param in old_sig_list_repr):
@@ -575,6 +586,7 @@ def _inject_tracing_into_class(_cls):
             inspect.Parameter(
                 "_ray_trace_ctx", inspect.Parameter.KEYWORD_ONLY, default=None
             ),
+            for_actor=True,
         )
 
         # If method was already wrapped by tracing (e.g., preserved through
@@ -589,6 +601,15 @@ def _inject_tracing_into_class(_cls):
             wrapped_method = wraps(method)(async_span_wrapper(method))
         else:
             wrapped_method = wraps(method)(span_wrapper(method))
+
+        if sys.version_info >= (3, 14):
+            # wraps also copies the annotation provider. cloudpickle evaluates
+            # it independently of __signature__ when serializing the wrapper.
+            from annotationlib import Format
+
+            wrapped_method.__annotations__ = inspect.get_annotations(
+                method, format=Format.STRING
+            )
 
         # Mark the wrapped method so we don't re-wrap it if this class
         # is processed again (e.g., after cloudpickle round-trip).
