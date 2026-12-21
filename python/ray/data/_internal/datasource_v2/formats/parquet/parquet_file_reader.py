@@ -82,6 +82,7 @@ from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
+from ray.data._internal.untrusted_unpickling import with_caller_unpickling_guard
 from ray.data._internal.util import MiB
 from ray.data.block import BlockMetadata
 from ray.data.expressions import Expr
@@ -1050,7 +1051,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         paths = [str(p) for p in file_manifest.paths]
         with ThreadPoolExecutor() as executor:
             for num_rows in executor.map(
-                _num_rows, paths, file_manifest.known_file_sizes
+                with_caller_unpickling_guard(_num_rows),
+                paths,
+                file_manifest.known_file_sizes,
             ):
                 yield BlockMetadata(
                     num_rows=num_rows,

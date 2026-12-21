@@ -11,6 +11,7 @@ from pyarrow.fs import FileType
 from pytest_lazy_fixtures import lf as lazy_fixture
 
 import ray
+from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
 from ray.data.block import Block
 from ray.data.dataset import Dataset
 from ray.data.datasource import FileBasedDatasource, PathPartitionParser
@@ -1302,6 +1303,26 @@ def test_broadcast_partition_value_string_fallback(schema):
 def test_broadcast_partition_value_invalid_cast(value, arrow_type):
     with pytest.raises(pa.ArrowInvalid):
         _broadcast_partition_value("year", value, 1, pa.schema([("year", arrow_type)]))
+
+
+@pytest.mark.parametrize(
+    "arrow_type",
+    [
+        pytest.param(ArrowPythonObjectType(), id="pickled_object"),
+        pytest.param(pa.list_(ArrowPythonObjectType()), id="nested"),
+        pytest.param(
+            pa.dictionary(pa.int32(), ArrowPythonObjectType()), id="dictionary"
+        ),
+    ],
+)
+def test_partition_value_not_cast_to_extension_type(arrow_type):
+    # A path value must never become extension-type storage: for the
+    # pickled-object type, reading it would unpickle the directory name.
+    with pytest.raises(ValueError, match="can't be cast to an extension type"):
+        _broadcast_partition_value("obj", "x", 1, pa.schema([("obj", arrow_type)]))
+    table = pa.table({"obj": pa.nulls(1, arrow_type)})
+    with pytest.raises(ValueError, match="can't be cast to an extension type"):
+        _add_partitions_to_table(table, {"obj": "x"})
 
 
 @pytest.mark.parametrize("arrow_type", [pa.int32(), pa.int64()])

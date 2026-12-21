@@ -683,8 +683,50 @@ def _broadcast_partition_value(
     if schema is not None:
         idx = schema.get_field_index(name)
         if idx != -1 and schema.field(idx).type != pa.string():
-            arr = arr.cast(schema.field(idx).type)
+            target_type = schema.field(idx).type
+            _check_partition_value_target_type(name, target_type)
+            arr = arr.cast(target_type)
     return arr
+
+
+def _check_partition_value_target_type(
+    name: str, target_type: "pyarrow.DataType"
+) -> None:
+    """Raise if a path-derived partition value would be cast to ``target_type``.
+
+    A partition value is decoded from a directory name, and a file can give the
+    field a type. Casting the value to an extension type would turn path bytes
+    into that type's storage. For Ray's pickled-object type, reading the value
+    would then unpickle the directory name.
+
+    Args:
+        name: Partition field name.
+        target_type: Type the value would be cast to.
+
+    Raises:
+        ValueError: ``target_type`` is or contains an Arrow extension type.
+    """
+    if _contains_extension_type(target_type):
+        raise ValueError(
+            f"Partition field {name!r} has type {target_type} in the data's "
+            f"schema. A value parsed from a path can't be cast to an extension "
+            f"type. Rename the column in the files, or read the data without "
+            f"path partitioning."
+        )
+
+
+def _contains_extension_type(dtype: "pyarrow.DataType") -> bool:
+    """Return whether ``dtype`` is, or nests, an Arrow extension type."""
+    import pyarrow as pa
+
+    if isinstance(dtype, pa.ExtensionType):
+        return True
+    # Dictionary types report ``num_fields == 0``, so recurse explicitly.
+    if pa.types.is_dictionary(dtype):
+        return _contains_extension_type(dtype.value_type)
+    return any(
+        _contains_extension_type(dtype.field(i).type) for i in range(dtype.num_fields)
+    )
 
 
 def _partition_field_types_to_pa_schema(

@@ -42,6 +42,7 @@ from ray.data.datasource.partitioning import (
     Partitioning,
     PathPartitionFilter,
     PathPartitionParser,
+    _check_partition_value_target_type,
     _null_partition_type,
 )
 from ray.data.datasource.path_util import (
@@ -546,6 +547,7 @@ def _add_partitions_to_table(
             column = pa.array([value] * len(table))
         if field in column_names:
             column_type = table.schema.field(field).type
+            _check_partition_value_target_type(field, column_type)
             try:
                 column = column.cast(column_type)
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as e:
