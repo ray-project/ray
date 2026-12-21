@@ -164,6 +164,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Kills drained actors off the scheduling loop. The executor owns it and
         # injects it via ``set_actor_killer``.
         self._actor_killer: Optional[FireAndForgetRunner] = None
+        # Whether this pool's inputs were produced with ``_consume_once=True``
+        # (moved by Ray Core). Set by the operator via ``set_inputs_moved``.
+        self._inputs_moved: bool = False
         self._create_actor_fn = create_actor_fn
         self._map_worker_cls_name = map_worker_cls_name
         self._debounce_period_s = debounce_period_s
@@ -281,6 +284,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Consuming an actor's output frees its budget, which can make it
         # schedulable again.
         resource_bank.add_object_consumed_listener(self.on_object_store_usage_changed)
+
+    def set_inputs_moved(self, inputs_moved: bool) -> None:
+        """Set whether this pool's inputs are moved by Ray Core (produced with
+        ``_consume_once=True``). See ``on_task_submitted``."""
+        self._inputs_moved = inputs_moved
 
     def set_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         """Inject the actor-only metrics the pool records drain outcomes on."""
@@ -691,9 +699,15 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # the bundle to be fully consumed when the downstream task is done.
         # The withdraw at task-done is idempotent, so it'll be a no-op
         # for these refs.
+        #
+        # Moved inputs are withdrawn now even when remote: Ray Core frees the
+        # producer's copy once this actor's node pulls the block, so the
+        # producer's budget is released at submit time, ahead of the actual
+        # free. The bank is eventually consistent with the object store here;
+        # the window is the cross-node pull.
         target_node_id = state.actor_location
         for entry in input_bundle.blocks:
-            if not is_cross_node_transfer(
+            if self._inputs_moved or not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
             ):
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)

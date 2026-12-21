@@ -319,6 +319,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._withheld_wait_started: Dict[ActorId, float] = {}
         # Parsed once on first use: constraints are fixed for the op's lifetime.
         self._placement_constraint: Optional[PlacementConstraint] = None
+        # Whether tasks produce their outputs with ``_consume_once=True``, so
+        # Ray Core moves them into the consumer. Set at planning time by the
+        # ``ConfigureConsumeOnceOutputs`` rule.
+        self._consume_outputs_once: bool = False
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -541,6 +545,28 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
+
+    @property
+    def consume_outputs_once(self) -> bool:
+        """Whether this op's outputs are moved into its consumer by Ray Core
+        (produced with ``_consume_once=True``)."""
+        return self._consume_outputs_once
+
+    def set_consume_outputs_once(self, consume_outputs_once: bool) -> None:
+        """Set whether this op produces its outputs with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``), which checks
+        that every output goes, whole, to exactly one actor task.
+        """
+        self._consume_outputs_once = consume_outputs_once
+
+    def set_inputs_moved(self, inputs_moved: bool) -> None:
+        """Set whether this op's inputs are moved by Ray Core, i.e. its
+        upstream produces them with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``).
+        """
+        self.actor_pool.set_inputs_moved(inputs_moved)
 
     @override
     def _scale_to_initial_size(self) -> None:
@@ -1165,6 +1191,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         return actor.submit.options(
             num_returns="streaming",
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id, **extra_labels},
+            _consume_once=self._consume_outputs_once,
             **actor_task_args,
         ).remote(
             self._data_context_ref,

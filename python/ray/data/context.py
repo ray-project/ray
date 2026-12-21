@@ -1434,6 +1434,11 @@ class DataContext:
     # the env var. Scoped to one dataset so concurrent executors are unaffected.
     _actor_only_backend_override: Optional[bool] = None
 
+    # Per-dataset override of ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE``; ``None``
+    # defers to the env var. Experimental, actor-only backend only: produce
+    # intermediate blocks with Ray Core move semantics (``_consume_once``).
+    _actor_backend_enable_move: Optional[bool] = None
+
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list
     )
