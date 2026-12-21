@@ -1,4 +1,5 @@
 import pyarrow as pa
+import pytest
 
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.logical.operators import InputData
@@ -14,3 +15,9 @@ def test_materialized_blocks_take_precedence_over_fallback_schema():
     fallback = pa.schema([("fallback", pa.int64())])
     bundle = RefBundle((), schema=schema, owns_blocks=False)
     assert InputData(input_data=[bundle], schema=fallback).infer_schema() == schema
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-sv", __file__]))
