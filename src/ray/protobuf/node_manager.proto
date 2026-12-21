@@ -202,6 +202,10 @@ message PinObjectIDsRequest {
   // ID of the worker that created the objects, if its actor defines
   // `__on_object_freed__`. Unset otherwise.
   optional bytes producer_worker_id = 4;
+  // Pin epoch for each object_id, in the same order as object_ids. Must be
+  // empty or have the same length as object_ids. An empty field or a zero
+  // epoch means unversioned.
+  repeated uint64 pin_epochs = 5;
 }
 
 message PinObjectIDsReply {
@@ -453,6 +457,11 @@ message CancelLocalTaskReply {
 
 message FreeLocalObjectsRequest {
   repeated bytes object_ids = 1;
+  // Owner that issued the free; compared with the owner recorded on the pin.
+  Address owner_address = 2;
+  // Free epoch for each object_id, parallel to object_ids. Missing or 0 means
+  // unversioned and always applies.
+  repeated uint64 free_epochs = 3;
 }
 
 message FreeLocalObjectsReply {}

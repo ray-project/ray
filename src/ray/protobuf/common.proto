@@ -638,6 +638,13 @@ message TaskSpec {
   // Private streaming generator option. The number of ObjectRefs produced by
   // each generator yield. Defaults to 1.
   uint64 num_objects_per_yield = 46;
+  // Pin epoch for each static return, indexed by the 0-based return index
+  // (matching TaskSpecification::ReturnId(index)). 0 or missing means
+  // unversioned.
+  repeated uint64 return_pin_epochs = 47;
+  // Pin epochs for known dynamic returns, keyed by the hex-encoded ObjectID.
+  // Missing or 0 means unversioned.
+  map<string, uint64> dynamic_return_pin_epochs = 48;
 }
 
 message TaskInfoEntry {

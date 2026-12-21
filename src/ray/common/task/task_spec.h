@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "ray/common/function_descriptor.h"
 #include "ray/common/grpc_util.h"
 #include "ray/common/id.h"
@@ -198,6 +199,17 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   bool UsesTensorTransport() const;
 
   ObjectID ReturnId(size_t return_index) const;
+
+  /// Pin epoch for a static return index; out of range returns 0.
+  uint64_t ReturnPinEpoch(size_t return_index) const;
+
+  /// Pin epoch for a return ID, checking static returns and the sparse dynamic map.
+  uint64_t ReturnPinEpochForId(const ObjectID &return_id) const;
+
+  void SetReturnPinEpochs(const std::vector<uint64_t> &pin_epochs);
+
+  void SetDynamicReturnPinEpochs(
+      const absl::flat_hash_map<ObjectID, uint64_t> &pin_epochs);
 
   bool ReturnsDynamic() const;
 

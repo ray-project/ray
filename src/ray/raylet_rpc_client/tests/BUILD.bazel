@@ -1,6 +1,18 @@
 load("//bazel:ray.bzl", "ray_cc_test")
 
 ray_cc_test(
+    name = "raylet_client_test",
+    size = "small",
+    srcs = ["raylet_client_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/asio:instrumented_io_context",
+        "//src/ray/common:id",
+        "//src/ray/raylet_rpc_client:raylet_client_lib",
+    ],
+)
+
+ray_cc_test(
     name = "raylet_client_pool_test",
     size = "small",
     srcs = ["raylet_client_pool_test.cc"],
