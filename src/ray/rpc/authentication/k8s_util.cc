@@ -158,7 +158,8 @@ static Status ConnectToK8sApiServer(net::io_context &ioc,
 
   beast::get_lowest_layer(*stream).expires_at(deadline);
 
-  if (!SSL_set_tlsext_host_name(stream->native_handle(), k8s_host)) {
+  // SNI can't carry an IP address (RFC 6066, section 3), so send it only for a DNS name.
+  if (!host_is_ip && !SSL_set_tlsext_host_name(stream->native_handle(), k8s_host)) {
     ec = beast::error_code{static_cast<int>(::ERR_get_error()),
                            net::error::get_ssl_category()};
     return Status::IOError(absl::StrCat("Failed to set SNI hostname: ", ec.message()));

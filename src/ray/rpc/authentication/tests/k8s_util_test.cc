@@ -19,6 +19,7 @@
 #include <openssl/evp.h>
 #include <openssl/nid.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -175,7 +176,7 @@ PemCertificate MakeSelfSignedCertificate(const std::string &subject_alt_name) {
 
 // A TLS server on 127.0.0.1 that plays the Kubernetes API server. It presents the given
 // certificate, answers every request with kNamespaceListResponse and records the
-// Authorization header of each request it receives.
+// Authorization header and SNI server name of each request it receives.
 class FakeApiServer {
  public:
   explicit FakeApiServer(const PemCertificate &certificate)
@@ -200,6 +201,13 @@ class FakeApiServer {
   std::vector<std::string> ReceivedAuthorizationHeaders() const {
     absl::MutexLock lock(&mutex_);
     return authorization_headers_;
+  }
+
+  // The SNI server name of each request's connection, or an empty string if the client
+  // sent none.
+  std::vector<std::string> ReceivedServerNames() const {
+    absl::MutexLock lock(&mutex_);
+    return server_names_;
   }
 
  private:
@@ -232,10 +240,13 @@ class FakeApiServer {
                 if (read_ec) {
                   return;
                 }
+                const char *server_name = SSL_get_servername(stream->native_handle(),
+                                                             TLSEXT_NAMETYPE_host_name);
                 {
                   absl::MutexLock lock(&mutex_);
                   authorization_headers_.emplace_back(
                       (*request)[http::field::authorization]);
+                  server_names_.emplace_back(server_name != nullptr ? server_name : "");
                 }
                 Respond(stream, request->version());
               });
@@ -264,6 +275,7 @@ class FakeApiServer {
   std::thread thread_;
   mutable absl::Mutex mutex_;
   std::vector<std::string> authorization_headers_ ABSL_GUARDED_BY(mutex_);
+  std::vector<std::string> server_names_ ABSL_GUARDED_BY(mutex_);
 };
 
 class K8sApiClientTlsTest : public ::testing::Test {
@@ -312,6 +324,8 @@ TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceIp) {
   EXPECT_EQ(response["kind"], "NamespaceList");
   EXPECT_THAT(server.ReceivedAuthorizationHeaders(),
               ElementsAre(absl::StrCat("Bearer ", kServiceAccountToken)));
+  // SNI can't carry an IP address, so the client sends none.
+  EXPECT_THAT(server.ReceivedServerNames(), ElementsAre(""));
 }
 
 TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceDnsName) {
@@ -321,6 +335,7 @@ TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceDnsName) {
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
   ASSERT_TRUE(status.ok()) << status.ToString();
+  EXPECT_THAT(server.ReceivedServerNames(), ElementsAre("localhost"));
 }
 
 TEST_F(K8sApiClientTlsTest, RejectsSelfSignedCertificate) {
