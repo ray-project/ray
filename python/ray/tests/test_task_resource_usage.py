@@ -139,6 +139,37 @@ def test_cpu(ray_with_usage):
     assert 1.7 < _usage("busy_threads")["task_cpu_cores_avg"] < 3.5
 
 
+def _load_slowly():
+    """Runs a child process and uses CPU, as importing a large library can."""
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    _use_cpu(0.5)
+    return "loaded"
+
+
+class _LoadsSlowly:
+    """Calls _load_slowly when a worker unpickles it, which happens when the worker
+    loads a function that refers to it."""
+
+    def __reduce__(self):
+        return (_load_slowly, ())
+
+
+def test_leaves_out_loading_the_function(ray_with_usage):
+    loads_slowly = _LoadsSlowly()
+
+    @ray.remote
+    def sleeps_after_loading():
+        assert loads_slowly == "loaded"
+        time.sleep(0.5)
+
+    ray.get(sleeps_after_loading.remote())
+    usage = _usage("sleeps_after_loading")
+    assert usage["task_cpu_cores_avg"] < 0.2
+    # The child process ran before the task, so the memory values are there.
+    assert usage["task_memory_peak_bytes"] is not None
+    assert usage["task_cpu_cores_peak"] is not None
+
+
 def test_peak_cpu_shows_demand_hidden_by_blocking(ray_with_usage):
     @ray.remote(num_cpus=0)
     def slow():

@@ -72,6 +72,10 @@ class TaskResourceUsageTracker {
 
   void StartTask() ABSL_LOCKS_EXCLUDED(mutex_);
 
+  /// Start measuring the running task again, leaving out what it used so far. Does
+  /// nothing if no task is running.
+  void RestartTask() ABSL_LOCKS_EXCLUDED(mutex_);
+
   /// Record the current usage if a task is running.
   void Sample() ABSL_LOCKS_EXCLUDED(mutex_);
 

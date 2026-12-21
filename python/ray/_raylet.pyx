@@ -2621,6 +2621,11 @@ cdef execute_task_with_cancellation_handler(
         execution_info = manager.get_execution_info(
             job_id, function_descriptor)
         execution_infos[function_descriptor] = execution_info
+        if <int>task_type == <int>TASK_TYPE_NORMAL_TASK:
+            # A worker loads each function once, which runs the imports of its module.
+            # Leave that out of what the task used, so that the first run in a worker
+            # isn't measured differently from the others.
+            CCoreWorkerProcess.GetCoreWorker().RestartTaskResourceUsage()
 
     global current_task_id
 

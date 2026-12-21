@@ -2883,6 +2883,12 @@ bool CoreWorker::IsTaskCanceled(const TaskID &task_id) const {
   return canceled_tasks_.find(task_id) != canceled_tasks_.end();
 }
 
+void CoreWorker::RestartTaskResourceUsage() {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->RestartTask();
+  }
+}
+
 bool CoreWorker::AddObjectOutOfScopeOrFreedCallback(
     const ObjectID &object_id, const std::function<void(const ObjectID &)> &callback) {
   auto wrapped = [&object_freed_callback_service = object_freed_callback_service_,

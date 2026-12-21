@@ -200,6 +200,27 @@ TEST_F(TaskResourceUsageTrackerTest, SamplesBetweenTasksDoNotCount) {
   EXPECT_EQ(usage->peak_memory_bytes(), 250);
 }
 
+TEST_F(TaskResourceUsageTrackerTest, RestartLeavesOutWhatTheTaskUsedSoFar) {
+  tracker_.StartTask();
+  // Loading the function, which imports modules and runs a child process.
+  RunFor(absl::Milliseconds(500), /*cores=*/4, /*memory_bytes=*/900);
+  RunChild(/*cpu=*/absl::Seconds(1));
+  tracker_.RestartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/1000);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_DOUBLE_EQ(usage->avg_cpu_cores(), 1);
+  EXPECT_DOUBLE_EQ(usage->peak_cpu_cores(), 1);
+  EXPECT_EQ(usage->start_memory_bytes(), 900);
+  EXPECT_EQ(usage->peak_memory_bytes(), 1000);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, RestartDoesNothingBetweenTasks) {
+  tracker_.RestartTask();
+  RunFor(absl::Milliseconds(200), /*cores=*/1, /*memory_bytes=*/100);
+  EXPECT_FALSE(tracker_.FinishTask().has_value());
+}
+
 TEST_F(TaskResourceUsageTrackerTest, CountsTheCpuOfChildrenButNotTheirMemory) {
   tracker_.StartTask();
   RunFor(absl::Milliseconds(500), /*cores=*/0, /*memory_bytes=*/100);
