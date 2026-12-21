@@ -1117,6 +1117,45 @@ def test_read_lerobot_rejects_data_path_outside_root(
         ray.data.read_lerobot(lerobot_dataset_no_video)
 
 
+def test_read_lerobot_remote_meta_key_cannot_escape_temp_dir(
+    lerobot_dataset_no_video, tmp_path
+):
+    """Only the ``meta/`` files lerobot reads are copied from a remote root, and
+    only inside the local copy, even when a ``..`` key names one of them."""
+    import uuid
+
+    import fsspec
+
+    from ray.data.datasource import LeRobotDatasource
+
+    fs = fsspec.filesystem("memory")
+    fs_root = f"/lerobot-{uuid.uuid4().hex}/ds"
+    fs.put(lerobot_dataset_no_video, fs_root, recursive=True)
+    escaped = tmp_path / "stats.json"
+    # Enough ``..`` to climb from the temp dir to ``/``, then down to ``escaped``.
+    fs.pipe(f"{fs_root}/meta/" + "../" * 64 + str(escaped).lstrip("/"), b"")
+    fs.pipe(f"{fs_root}/meta/episodes/../episodes-000.parquet", b"")
+    fs.pipe(f"{fs_root}/meta/extra.json", b"{}")
+
+    try:
+        meta = LeRobotDatasource(f"memory:/{fs_root}", filesystem=fs).meta
+        copied = {
+            os.path.relpath(os.path.join(d, f), meta.root / "meta")
+            for d, _, files in os.walk(meta.root / "meta")
+            for f in files
+        }
+    finally:
+        fs.rm(fs_root.rsplit("/", 1)[0], recursive=True)
+
+    assert copied == {
+        "info.json",
+        "stats.json",
+        "tasks.parquet",
+        "episodes/chunk-000/episodes-000.parquet",
+    }
+    assert not escaped.exists(), "remote meta/ key was written outside the temp dir"
+
+
 def _fsspec_fs_with_creds():
     """An fsspec filesystem carrying credential-like storage_options."""
     import fsspec

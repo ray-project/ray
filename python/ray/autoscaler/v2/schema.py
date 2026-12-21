@@ -525,6 +525,10 @@ class AutoscalerInstance:
     #
     im_instance: Optional[Instance] = None
 
+    # Provider-assigned replica group ID for `cloud_instance_id`, available before
+    # Ray registers.
+    cloud_instance_replica_id: Optional[str] = None
+
     # | cloud_instance_id | ray_node | im_instance |
     # |-------------------|----------|-------------|
     # | None              | None     | None        | Not possible.

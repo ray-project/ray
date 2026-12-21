@@ -5,11 +5,11 @@ steps:
     wanda: docker/base-extra-testdeps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       IMAGE_TYPE: "ray"
@@ -21,7 +21,6 @@ steps:
     wanda: docker/base-extra-testdeps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -94,6 +93,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       ARCH_SUFFIX: ""
@@ -150,6 +150,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
 
   - label: ":crane: publish: ray-anyscale py{{array.python}} {{array.gpu}}"
     key: anyscalecudabuild

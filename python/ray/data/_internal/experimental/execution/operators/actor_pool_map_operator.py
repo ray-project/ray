@@ -32,6 +32,7 @@ import math
 import time
 import types
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -47,8 +48,17 @@ from typing import (
 
 from typing_extensions import override
 
+if TYPE_CHECKING:
+    from ray.data._internal.execution.lineage_tracker import (
+        LineageTaskId,
+        LineageTracker,
+        ParentBlockOutput,
+        ReconstructionPlanId,
+    )
+    from ray.types import ObjectRef as BlockRef
+    from ray.util.placement_group import PlacementGroup
+
 import ray
-from ray import ObjectRef
 from ray._private.runtime_env.redaction import redact_runtime_env
 from ray.actor import ActorHandle
 from ray.data._internal.actor_autoscaler import AutoscalingActorPool
@@ -75,14 +85,20 @@ from ray.data._internal.execution.interfaces import (
     RefBundle,
     TaskContext,
 )
-from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
+from ray.data._internal.execution.interfaces.common import (
+    ActorId,
+    ActorStatus,
+    PlacementGroupIdStr,
+)
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.resource_request import (
+    actor_resource_dict,
+)
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
-    DEFAULT_BYTES_PER_OUTPUT,
     ResourceBankBase,
     _prebuffer_blocks_from_object_cap,
 )
@@ -113,7 +129,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, GetTimeoutError, RayActorError
+from ray.exceptions import ActorUnavailableError, ActorUnschedulableError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -132,34 +148,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# How stale the write-through (blocked, running) output-backpressure snapshot
-# may get before the progress-bar path recomputes it itself (i.e. when no
-# regular caller -- the executor or sizer -- is keeping it fresh).
-_OUTPUT_BACKPRESSURE_CACHE_TTL_S = 1.0
-
 # Floor on how much ``relieve_backpressure_deadlock`` raises an actor's output-bytes cap
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 
-# Wait budget for a pool's initial actors when ``wait_for_min_actors_s`` is unset:
-#   budget = min(BASE + PER_ACTOR * num_actors, MAX)
-# aborting early once no actor has started for STALL seconds. A single fixed
-# deadline fits pool sizes badly (5 min is generous for 2 actors, too tight for
-# 100 actors spread over several autoscaled nodes), so the budget scales with
-# the pool and progress -- not wall clock -- decides whether to keep waiting.
-# Deliberately not tunable: RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S is the one
-# override and replaces all of this with one explicit deadline.
-WAIT_FOR_MIN_ACTORS_BASE_S = 300
-WAIT_FOR_MIN_ACTORS_PER_ACTOR_S = 15
-WAIT_FOR_MIN_ACTORS_MAX_S = 1800
-WAIT_FOR_MIN_ACTORS_STALL_S = 300
-
-# Scheduling strategies Ray Data sets on its own behalf, not placement the user
-# asked for: ``DataContext.scheduling_strategy`` defaults to "SPREAD" (and is
-# deprecated in the new actor-only backend -- Data manages scheduling
-# internally), and ``read_api`` stamps it on every distributed read. They are
-# hints rather than pins, so ``_apply_default_remote_args`` drops them and the
-# sizer places actors itself.
+# Scheduling strategies the base operator fills in from
+# ``DataContext.scheduling_strategy``, not placement the user asked for. The
+# default is "SPREAD" (deprecated in the actor-only backend -- Data manages
+# scheduling internally). They are hints rather than pins, so
+# ``_apply_default_remote_args`` drops them and the sizer places actors itself.
 _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
 
 # The node-id label Ray core stamps on every node; a label_selector on it is a
@@ -171,20 +168,6 @@ _NODE_ID_LABEL_KEY: str = ray._raylet.RAY_NODE_ID_KEY
 def _ref_hex(ref: BlockRef) -> str:
     # pyrefly: ignore[missing-attribute]  # ``ray.types`` alias lacks ``hex``.
     return ref.hex()
-
-
-def wait_for_min_actors_budget_s(num_actors: int) -> float:
-    """Overall wait budget for ``num_actors`` initial actors to come up.
-
-    Grows linearly with the pool's minimum size (a bigger minimum may need
-    several nodes autoscaled in) and saturates at ``WAIT_FOR_MIN_ACTORS_MAX_S``:
-    1 actor -> ~5min, 20 -> 10min, 100 -> 30min (capped). This is only the
-    ceiling; the wait normally ends far sooner, and a stalled pool fails after
-    ``WAIT_FOR_MIN_ACTORS_STALL_S`` without waiting out the budget.
-    """
-    assert num_actors >= 0, f"num_actors must be non-negative, got {num_actors}"
-    budget = WAIT_FOR_MIN_ACTORS_BASE_S + WAIT_FOR_MIN_ACTORS_PER_ACTOR_S * num_actors
-    return float(min(budget, WAIT_FOR_MIN_ACTORS_MAX_S))
 
 
 def _configure_map_worker_for_core_backpressure(
@@ -242,14 +225,57 @@ def _redact_remote_args(ray_remote_args: Optional[Dict[str, Any]]) -> Any:
     return redacted
 
 
+@dataclass(frozen=True)
+class SlotUsage:
+    """An operator's serving task slots right now, for the bottleneck
+    observer. A slot is one of an actor's ``max_concurrency`` task seats.
+
+    Each field without a prefix covers all serving actors; its ``obp_``
+    counterpart covers the output-backpressured subset. ``*_slots`` counts
+    seats, ``busy_*`` counts the seats holding a task. At the sample, the
+    seats split into three disjoint groups::
+
+        slots = obp_slots + non_obp_busy_slots + idle_slots
+
+    The bottleneck observer integrates each group over an interval; see
+    ``sizer/bottleneck_observer.md``.
+    """
+
+    # IDLE or ACTIVE actors; DRAINING / RESTARTING ones are not serving.
+    serving_actors: int
+    # serving_actors x slots per actor.
+    slots: int
+    # Time integral of ``slots`` since the pool was created (see
+    # ``_ExperimentalActorPool.slot_seconds``).
+    slot_seconds: float
+    # Seats holding a task right now.
+    busy_slots: int
+    # Time integral of ``busy_slots`` since the pool was created (see
+    # ``_ExperimentalActorPool.busy_slot_seconds``).
+    busy_slot_seconds: float
+    # Of ``slots``, those on output-backpressured actors.
+    obp_slots: int
+    # Of ``busy_slots``, those on output-backpressured actors.
+    obp_busy_slots: int
+
+    @property
+    def non_obp_busy_slots(self) -> int:
+        """Seats holding a task on actors not output-backpressured."""
+        return self.busy_slots - self.obp_busy_slots
+
+    @property
+    def idle_slots(self) -> int:
+        """Seats free to start a task: on actors not output-backpressured,
+        and not holding one."""
+        return self.slots - self.obp_slots - self.non_obp_busy_slots
+
+
 class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     """Actor-only-backend ``ActorPoolMapOperator``. See the module docstring
     for the dispatch model, per-actor budgets, and the drain lifecycle."""
 
     # Cadence of the ``wait_for_min_actors`` poll loop, and how often it logs
     # progress while actors are still coming up.
-    MIN_ACTORS_POLL_INTERVAL_S: float = 1.0
-    MIN_ACTORS_LOG_INTERVAL_S: float = 30.0
 
     def __init__(self, *args, **kwargs):
         # Bind against the superclass signature so these copies match what it
@@ -265,9 +291,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._user_set_ray_remote_args_fn = (
             user_args.get("ray_remote_args_fn") is not None
         )
+        # Placement groups the ``ray_remote_args_fn`` created, one per actor.
+        self._fn_placement_groups: Dict[PlacementGroupIdStr, "PlacementGroup"] = {}
 
         super().__init__(*args, **kwargs)
+        # Whether an actor placement failed since the last
+        # ``get_and_reset_placement_failed_flag`` call.
+        self._placement_failed = False
         self._input_queue_bytes_by_node: DefaultDict[NodeIdStr, int] = defaultdict(int)
+        # Set when the first bundle is queued for dispatch (the same point
+        # ``on_start`` runs). Until then the sizer starts no actors for this op.
+        self._first_bundle_queued: bool = False
         # Pool draining-generation last reconciled into the output queue's
         # prioritized set. -1 forces the first sync. See _sync_draining_priorities.
         self._last_synced_draining_generation: int = -1
@@ -277,10 +311,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # ``set_actor_only_metrics``); the operator runs without them.
         self._actor_only_metrics: Optional[_ActorOnlyOpMetrics] = None
         self._metrics_op_tag: Optional[str] = None
-        # Write-through snapshot of ``output_backpressured_actors()`` for the
-        # progress-bar path (see ``cached_output_backpressured_actors``).
-        self._output_backpressured_actors_cache: Tuple[int, int] = (0, 0)
-        self._output_backpressured_actors_cache_ts: float = float("-inf")
         # Withheld reconstruction output (ref hex) -> the actor it is charged
         # to, for the withheld-deadlock check.
         self._withheld_producer: Dict[str, ActorId] = {}
@@ -365,17 +395,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             PlacementGroupSchedulingStrategy,
         )
         if isinstance(strategy, str):
-            # ``read_datasource`` (read_api.py) stamps
-            # DataContext.scheduling_strategy ("SPREAD") on its read op, so a
-            # string here is the user's unless this is a read.
-            # Either way it never reaches an actor: _apply_default_remote_args
-            # drops it and the sizer places instead.
-            if not self.is_read_op:
-                self._raise_unsupported(
-                    f"scheduling_strategy={strategy!r}; this backend supports "
-                    f"only a label_selector, a placement group, and "
-                    f"num_cpus / num_gpus / memory"
-                )
+            # Only the user sets a string here: ``read_api`` doesn't stamp the
+            # default on reads under this backend. The sizer owns placement, so
+            # reject it rather than ignore it.
+            self._raise_unsupported(
+                f"scheduling_strategy={strategy!r}; this backend supports "
+                f"only a label_selector, a placement group, and "
+                f"num_cpus / num_gpus / memory"
+            )
         elif strategy is not None and not isinstance(strategy, allowed_strategies):
             self._raise_unsupported(
                 "a custom scheduling_strategy (the sizer owns actor placement)"
@@ -404,20 +431,43 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 f"(operator {self.name})"
             )
 
+    def get_and_reset_placement_failed_flag(self) -> bool:
+        """Whether an actor placement failed since the last call: the
+        placement was rejected, or the actor was lost while starting.
+
+        Reading clears it, so each failure is acted on once. The executor
+        is the only caller: it refreshes the allocation before its next sizing
+        decision.
+        """
+        failed, self._placement_failed = self._placement_failed, False
+        return failed
+
     @override
     def _on_actor_init_death(self, error: Exception) -> None:
-        """Charge ``max_consecutive_actor_init_deaths`` for every startup
-        failure except a lost process or node. A broken UDF (``__init__``
-        raised) or a bad ``runtime_env`` (``RuntimeEnvSetupError``) fails every
-        replacement, so it must exhaust the budget and fail the dataset. A
-        process or node loss while starting (OOM, preemption, chaos) is not the
-        user's fault; the pool already dropped the pending actor and the sizer
-        re-places it.
+        """Charge the init-death budget for constructor/runtime-env failures.
+
+        Rejected placements and actors lost while starting don't charge the
+        budget. Both request a fresh allocation before the sizer retries,
+        since the actor's node may be gone. The pool has already rolled back
+        the failed pending actor's resource claims in every case.
         """
-        if isinstance(error, RayActorError) and not error.actor_init_failed:
+        if isinstance(error, ActorUnschedulableError):
+            self._placement_failed = True
             logger.debug(
-                f"{self.name}: an actor was lost while starting; the sizer "
-                "replaces it.",
+                f"{self.name}: actor placement failed; refreshing the allocation.",
+                exc_info=error,
+            )
+            return
+        if isinstance(error, RayActorError) and not error.actor_init_failed:
+            # The node's death is one cause, but the error doesn't say which:
+            # Python's ActorDiedError drops the NODE_DIED reason. Refreshing
+            # costs one skipped sizing step, so refresh on any cause.
+            # TODO(Justin): Refresh only on node death once ActorDiedError
+            # exposes the reason.
+            self._placement_failed = True
+            logger.debug(
+                f"{self.name}: an actor was lost while starting; refreshing the "
+                "allocation before the sizer replaces it.",
                 exc_info=error,
             )
             return
@@ -452,6 +502,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             self.target_max_block_size_override
             or self.data_context.target_max_block_size
         )
+
+    def awaiting_first_input(self) -> bool:
+        """Whether no bundle has been queued for dispatch yet.
+
+        The sizer starts no actors for an op until then: there is nothing for
+        them to run, and an ``on_start`` callback (e.g. Iceberg's
+        ``on_write_start``) runs on that first bundle and must run before the
+        first actor is created, since the actor ships the MapTransformer with
+        the state ``on_start`` sets.
+        """
+        return not self._first_bundle_queued
 
     @override
     def start(
@@ -515,123 +576,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
 
     @override
-    def wait_for_min_actors(self) -> None:
-        """Block until the pool's initial actors are up.
-
-        Always on for this backend. An explicit ``wait_for_min_actors_s`` (> 0)
-        is a hard deadline; otherwise the deadline scales with the number of
-        actors waited on (see ``wait_for_min_actors_budget_s``) and the wait
-        aborts as soon as actor startup stalls, so a wedged pool fails fast no
-        matter how large its budget is.
-        """
-        refs = self._actor_pool.get_pending_actor_refs()
-        if not refs:
-            return
-        configured = self.data_context.wait_for_min_actors_s
-        if configured > 0:
-            timeout, stall_timeout = float(configured), None
-            stall_note = ""
-        else:
-            timeout = wait_for_min_actors_budget_s(len(refs))
-            stall_timeout = float(WAIT_FOR_MIN_ACTORS_STALL_S)
-            stall_note = f", aborting early if no actor starts for {stall_timeout:.0f}s"
-        logger.info(
-            f"{self._name}: waiting for {len(refs)} minimum actors to start "
-            f"before execution begins (up to {timeout:.0f}s{stall_note})."
-        )
-        self._wait_for_pending_actors(refs, timeout, stall_timeout)
-
-    def _wait_for_pending_actors(
-        self,
-        refs: List[ObjectRef],
-        timeout_s: float,
-        stall_timeout_s: Optional[float],
-    ) -> None:
-        """Wait for ``refs`` to resolve, tracking startup progress.
-
-        Args:
-            refs: Pending actor readiness refs.
-            timeout_s: Overall budget for the whole set.
-            stall_timeout_s: If set, also fail when no ref resolves within this
-                many seconds of the last one that did.
-        """
-        total = len(refs)
-        pending = list(refs)
-        start_t = time.perf_counter()
-        last_progress_t = start_t
-        last_log_t = start_t
-
-        while pending:
-            now = time.perf_counter()
-            budget = start_t + timeout_s - now
-            stalled = stall_timeout_s is not None and (
-                now - last_progress_t >= stall_timeout_s
-            )
-            if budget <= 0 or stalled:
-                self._raise_min_actors_timeout(
-                    num_started=total - len(pending),
-                    total=total,
-                    elapsed_s=now - start_t,
-                    stalled_for_s=(now - last_progress_t) if stalled else None,
-                )
-
-            # Poll at most every MIN_ACTORS_POLL_INTERVAL_S; the stall check
-            # above runs on every iteration, so no tighter bound is needed.
-            ready, pending = ray.wait(
-                pending,
-                num_returns=len(pending),
-                timeout=min(budget, self.MIN_ACTORS_POLL_INTERVAL_S),
-            )
-            if ready:
-                # Surfaces actor construction failures (e.g. a raising
-                # __init__) immediately instead of at first task submission.
-                ray.get(ready)
-                last_progress_t = time.perf_counter()
-
-            now = time.perf_counter()
-            if pending and now - last_log_t >= self.MIN_ACTORS_LOG_INTERVAL_S:
-                last_log_t = now
-                logger.info(
-                    f"{self._name}: {total - len(pending)}/{total} minimum "
-                    f"actors started after {now - start_t:.0f}s."
-                )
-
-    def _raise_min_actors_timeout(
-        self,
-        *,
-        num_started: int,
-        total: int,
-        elapsed_s: float,
-        stalled_for_s: Optional[float],
-    ) -> NoReturn:
-        if stalled_for_s is not None:
-            cause = (
-                f"no additional actor started in the last {stalled_for_s:.0f}s "
-                f"({num_started}/{total} up after {elapsed_s:.0f}s)"
-            )
-        else:
-            cause = (
-                f"only {num_started}/{total} actors started within the "
-                f"{elapsed_s:.0f}s budget"
-            )
-        message = (
-            f"{self._name}: timed out waiting for the operator's minimum "
-            f"actors to start -- {cause}. This usually means the cluster "
-            "cannot fit every operator's minimum actors at once -- tune the "
-            "DAG's per-operator minimum concurrency so all minimums fit, or "
-            "increase RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S if your "
-            "infrastructure needs longer to provision nodes."
-        )
-        logger.error(message)
-        raise GetTimeoutError(message)
-
-    @override
     def _merge_ray_remote_args(
         self, scheduling_strategy: SchedulingStrategyT = None
     ) -> Dict[str, Any]:
         remote_args = super()._merge_ray_remote_args()
         if self._user_set_ray_remote_args_fn:
             self.validate_ray_remote_args(fn_resolved_args=remote_args)
+            # Validation guarantees a PlacementGroupSchedulingStrategy here.
+            pg = remote_args["scheduling_strategy"].placement_group
+            self._fn_placement_groups[pg.id.hex()] = pg
         if scheduling_strategy is not None:
             # Placement-resolved creation supersedes the op's default
             # scheduling_strategy (a string). Self-placed (PG /
@@ -640,6 +593,39 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # placement intent.
             remote_args["scheduling_strategy"] = scheduling_strategy
         return remote_args
+
+    @override
+    def get_resource_requests(self) -> List[Dict[str, float]]:
+        """Report the shape of every actor in the pool, plus one for each
+        actor the pool lacks of its min size.
+
+        The sizer creates an actor only where the dataset's slice has room,
+        and the cluster autoscaler only sees the shapes this method reports.
+        Without the min-size shapes, an op whose actors fit no node in the
+        slice, like a GPU op on a cluster with no GPU node yet, would never
+        get a node.
+
+        An op that launches no more tasks reports only its actors. So does an
+        op in a placement group: the sizer creates its actors without
+        checking room in the slice, and Ray's autoscaler sees a pending
+        placement group directly.
+        """
+        requests = super().get_resource_requests()
+        if (
+            self.will_launch_no_more_tasks()
+            or self.placement_constraint().is_pg_managed
+        ):
+            return requests
+        missing = self.actor_pool.min_size() - self.actor_pool.total_size()
+        if missing > 0:
+            shape = actor_resource_dict(self._ray_remote_args)
+            requests.extend(dict(shape) for _ in range(missing))
+        return requests
+
+    def fn_placement_groups(self) -> List["PlacementGroup"]:
+        """Placement groups this op's ``ray_remote_args_fn`` created so far,
+        one per actor it started. Empty without a fn."""
+        return list(self._fn_placement_groups.values())
 
     def _raise_unsupported(self, reason: str) -> NoReturn:
         """Reject an operator configuration this backend cannot honor. Shared by
@@ -751,6 +737,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             self.resource_bank.on_output_withheld(ref=entry.ref)
             self._withheld_producer[_ref_hex(entry.ref)] = actor_id
+        self.actor_pool.on_output_budget_changed(actor_id)
         if displaced is not None and displaced is not output:
             self._drop_withheld_outputs([[displaced]])
 
@@ -1006,6 +993,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Notify first input for deferred initialization (e.g., Iceberg schema
         # evolution).
         self._notify_first_input(bundled_input)
+        self._first_bundle_queued = True
 
     def has_queued_bundle(self) -> bool:
         """Whether a bundle is ready to dispatch (it may still wait on an
@@ -1217,6 +1205,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 self._warn_output_limit_overshoot(
                     actor, total_output_bytes, output_bytes_limit
                 )
+        # The pulled output used up some of the actor's budget, which may make
+        # it output-backpressured.
+        self.actor_pool.on_output_budget_changed(actor_logical_id)
 
     def _warn_block_size_overshoot(
         self, actor: ActorHandle, size_bytes: int, target: int
@@ -1305,9 +1296,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        info = self.get_actor_info()
-        if info.pending > 0:
-            self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
         return result
@@ -1338,7 +1326,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
         delta_bytes = max(
             _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES,
-            int(math.ceil(self._mean_output_bytes(best_node))),
+            int(
+                math.ceil(
+                    self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=best_node
+                    )
+                )
+            ),
         )
         granted = self.actor_pool.grant_backpressure_deadlock_headroom(
             node_id=best_node,
@@ -1350,23 +1344,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
 
-    def _mean_output_bytes(self, node_id: NodeIdStr) -> float:
-        """Expected size of one output block on ``node_id``. Block size is
-        derived per node (a CPU share of that node's object store): the node's
-        observed mean output first, then the pool's per-node estimate."""
-        return (
-            self.resource_bank.cumulative_object_store(
-                op=self, node_id=node_id
-            ).output_bytes.mean
-            or self.actor_pool.estimate_bytes_per_output(node_id=node_id)
-            or DEFAULT_BYTES_PER_OUTPUT
-        )
-
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
         all its drainable outputs are consumed: what is left (withheld plus
         prebuffered) fills its whole cap."""
-        budget = self._actor_pull_budget(actor_id)
+        budget = self.actor_pool.output_pull_budget(actor_id)
         if budget.bytes_to_read > 0 and budget.blocks_to_read > 0:
             return False
         live = self.resource_bank.live_object_store(actor_id=actor_id)
@@ -1522,7 +1504,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id,
             reason=HeadroomReason.WITHHELD_DEADLOCK,
             num_bytes=int(
-                math.ceil(max(0.0, stuck_bytes) + self._mean_output_bytes(node_id))
+                math.ceil(
+                    max(0.0, stuck_bytes)
+                    + self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=node_id
+                    )
+                )
             ),
             num_outputs=max(0.0, stuck_blocks) + 1,
             funding=funding,
@@ -1610,57 +1597,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         assert actor_id is not None
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self._actor_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(actor_id)
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their
         remaining per-actor pull budgets."""
         return sum(
-            self._actor_pull_budget(actor_id).bytes_to_read
+            self.actor_pool.output_pull_budget(actor_id).bytes_to_read
             for actor_id in self.actor_pool.running_actor_ids()
-        )
-
-    def _actor_pull_budget(
-        self, actor_id: ActorId, *, count_withheld: bool = True
-    ) -> TaskPullRequest:
-        """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it.
-
-        Outputs withheld by lineage reconstruction count as pulled. With
-        ``count_withheld=False`` they are left out: the budget the actor would
-        have once its plans release them."""
-        actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
-        pulled_bytes = actor_object_store.num_pulled_output_bytes
-        pulled_blocks = actor_object_store.num_pulled_output_blocks
-        if not count_withheld:
-            # Withheld outputs are part of the pulled counts; take them out.
-            # Clamp at zero so a negative difference can't inflate the budget.
-            pulled_bytes = max(
-                0, pulled_bytes - actor_object_store.num_withheld_output_bytes
-            )
-            pulled_blocks = max(
-                0, pulled_blocks - actor_object_store.num_withheld_output_blocks
-            )
-        max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
-        max_bytes_to_read = max(
-            0.0,
-            max_output_bytes_per_actor
-            - pulled_bytes
-            - actor_object_store.num_prebuffered_output_bytes,
-        )
-
-        max_outputs_per_actor = self.max_outputs_for_actor(actor_id=actor_id)
-        # NOTE: This can go below 0 when the user specified a max_output_per_actor
-        # less than _generator_backpressure_num_objects
-        max_blocks_to_read = max(
-            0.0,
-            max_outputs_per_actor
-            - pulled_blocks
-            - actor_object_store.num_prebuffered_output_blocks,
-        )
-        return TaskPullRequest(
-            bytes_to_read=max_bytes_to_read,
-            blocks_to_read=max_blocks_to_read,
         )
 
     @override
@@ -1678,141 +1622,69 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         progress-bar refreshes.
         """
         parts = []
-        blocked, _ = self.cached_output_backpressured_actors()
+        blocked = self.actor_pool.num_output_backpressured_actors()
         if blocked > 0:
             parts.append(f"blocked={blocked}/{self.actor_pool.total_size()}")
         if not parts:
             return ""
         return f"[{', '.join(parts)}]"
 
-    def is_output_backpressured(self) -> bool:
-        """Output backpressured means that the actor has the means
-        to physically produce more outputs, but because Ray Data wants to avoid
-        spilling, we intentionally do not pull outputs from the actor's
-        streaming generators."""
-        info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
-            return False
+    def all_active_actors_output_backpressured(self) -> bool:
+        """Whether every actor with tasks in flight has used up its output pull
+        budget, so none of the op's running tasks can hand off output until
+        some is consumed. This triggers the output-deadlock escape hatch.
+
+        ``_ExperimentalActorPool.is_output_backpressured`` answers for one
+        actor, idle or not; this answers for the op's in-flight work.
+        """
         if not self._data_tasks:
             return False
-        # TASK denomination, deliberately: this is the deadlock hatch's trigger,
-        # which asks "is every ACTIVE task blocked on output budget?". At the
-        # pipeline tail that is a couple of blocked tasks on a mostly-idle
-        # pool; the actor-denominated pair reads blocked < running there and
-        # would disable the hatch at exactly the state it exists for.
-        blocked, active = self.output_backpressured_fraction()
-        return blocked == active
+        pool = self.actor_pool
+        # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
+        # all serving actors: this is the deadlock hatch's trigger, which asks
+        # whether every task in flight is blocked on output budget. All tasks on
+        # an actor share its budget, so that is every active actor being
+        # output-backpressured. At the pipeline tail a couple of blocked actors
+        # sit beside idle ones with no input; counting the idle ones would
+        # disable the hatch at exactly the state it exists for.
+        active = pool.num_active_actors()
+        return active > 0 and pool.num_output_backpressured_active_actors() == active
 
-    def output_backpressured_fraction(self) -> Tuple[int, int]:
-        """(blocked, active) data-task counts for output backpressure.
+    def slot_usage(self) -> SlotUsage:
+        """Serving task slots, split for the bottleneck observer, from one
+        scan. Busy time and capacity come from the pool's event-driven
+        integrals, so tasks shorter than a sizer tick and actors that join or
+        leave mid-tick still count; output backpressure is sampled here, since
+        it changes on output pulls the pool does not see.
 
-        A task is blocked when any field of its pull budget is exhausted
-        (bytes or block count). ``is_output_backpressured`` is the
-        blocked == active special case; the fraction serves as an
-        operator-level output-queue-full signal.
+        Output backpressure here leaves out outputs that lineage
+        reconstruction withholds: they wait for the plan's other tasks, not
+        for this op's consumers, so holding the op's size doesn't free them.
+        Task dispatch still counts them.
         """
-        zeros = TaskPullRequest.zero()
-        blocked = 0
-        active = 0
-        for task in self._data_tasks.values():
-            actor_id = self.resource_bank.get_actor_id_from_task_id(
-                op=self, task_id=task.get_task_id()
-            )
-            if actor_id is None or not self.actor_pool.has_actor(actor_id):
-                # Skip tasks whose actor has been released (killed / died): the
-                # ref is a lingering orphan that task processing will reap and
-                # it carries no meaningful backpressure signal.
-                continue
-            active += 1
-            spec = self.task_pull_request(task_idx=task.task_index())
-            if not spec.all_fields_gt(zeros):
-                blocked += 1
-        return blocked, active
-
-    def productive_task_slots(self) -> int:
-        """Tasks that are running and able to emit, summed over serving actors.
-
-        Only ACTIVE actors count: IDLE ones have nothing in flight, and
-        DRAINING / RESTARTING ones are not serving. Each contributes its
-        in-flight tasks capped at its concurrency: tasks already sent to the
-        actor but queued behind those are waiting, not working. An
-        output-backpressured actor contributes nothing: its running tasks
-        can't emit their outputs, and the tasks queued behind them can't start
-        or move to another actor.
-        """
-        zeros = TaskPullRequest.zero()
-        conc = max(1, self.actor_pool.max_actor_concurrency())
-        slots = 0
-        for states in self.actor_pool.alive_actor_states_by_node().values():
-            for actor_id, state in states.items():
-                if state.status != ActorStatus.ACTIVE:
-                    continue
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                    continue
-                slots += min(state.num_tasks_in_flight, conc)
-        return slots
-
-    def output_backpressured_actors(
-        self, *, count_withheld: bool = True
-    ) -> Tuple[int, int]:
-        """(blocked, running) ACTOR counts for output backpressure.
-
-        An actor is blocked when its remaining pull budget is exhausted in any
-        field. Unlike ``output_backpressured_fraction`` the denominator is the
-        whole running pool, so idle actors count as unblocked capacity rather
-        than vanishing from the ratio. An idle actor with an exhausted budget
-        (consumed by prebuffered / still-unconsumed outputs) counts as blocked:
-        dispatching to it produces blocks it cannot emit.
-
-        Both counts cover the same population, the serving (IDLE / ACTIVE)
-        actors, so ``blocked == running`` means every serving actor is stuck.
-        Draining and restarting actors are excluded from both: they take no
-        new work, and a stuck drain shows up in the drain metrics instead.
-
-        With ``count_withheld=False`` an actor blocked only by outputs that
-        lineage reconstruction withholds counts as unblocked (see
-        ``_actor_pull_budget``). Its consumers aren't what holds it back:
-        the outputs wait for the plan's other tasks.
-
-        The scan is O(actors) with ResourceBank lookups, so every call also
-        write-throughs its result for the progress-bar path (see
-        ``cached_output_backpressured_actors``): callers that need exact
-        values (idle detection, the sizer) call this method and thereby keep
-        the cache fresh.
-        """
-        info = self.get_actor_info()
-        zeros = TaskPullRequest.zero()
-        blocked = 0
-        blocked_not_by_withheld = 0
+        conc = self.actor_pool.slots_per_actor()
+        serving = busy = obp_actors = obp_busy = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
                     continue
-                if self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                    continue
-                blocked += 1
-                if not count_withheld and not self._actor_pull_budget(
+                serving += 1
+                held = min(conc, state.num_tasks_in_flight)
+                busy += held
+                if self.actor_pool.is_output_backpressured(
                     actor_id, count_withheld=False
-                ).all_fields_gt(zeros):
-                    blocked_not_by_withheld += 1
-        # The cache keeps the default view, which the progress bar and metrics
-        # read.
-        self._output_backpressured_actors_cache = (blocked, info.running)
-        self._output_backpressured_actors_cache_ts = time.monotonic()
-        if count_withheld:
-            return blocked, info.running
-        return blocked_not_by_withheld, info.running
-
-    def cached_output_backpressured_actors(self) -> Tuple[int, int]:
-        """The last write-through result of ``output_backpressured_actors``,
-        recomputed only when stale (no regular caller has refreshed it within
-        the TTL). The progress bar reads this several times per refresh and
-        must never pay for the full scan itself."""
-        # TODO(sampan): Replace the scan + TTL cache with incremental tracking.
-        age = time.monotonic() - self._output_backpressured_actors_cache_ts
-        if age > _OUTPUT_BACKPRESSURE_CACHE_TTL_S:
-            return self.output_backpressured_actors()
-        return self._output_backpressured_actors_cache
+                ):
+                    obp_actors += 1
+                    obp_busy += held
+        return SlotUsage(
+            serving_actors=serving,
+            slots=serving * conc,
+            slot_seconds=self.actor_pool.slot_seconds(),
+            busy_slots=busy,
+            busy_slot_seconds=self.actor_pool.busy_slot_seconds(),
+            obp_slots=obp_actors * conc,
+            obp_busy_slots=obp_busy,
+        )
 
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
         """With low object store, the operator may not have enough budget

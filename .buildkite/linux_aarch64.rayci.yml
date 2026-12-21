@@ -52,7 +52,6 @@ steps:
     wanda: docker/base-deps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -68,7 +67,6 @@ steps:
     wanda: docker/base-extra/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -88,11 +86,11 @@ steps:
     wanda: docker/base-deps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -115,7 +113,6 @@ steps:
     wanda: docker/base-extra/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -355,6 +352,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "11.8.0-cudnn8"
         - "12.1.1-cudnn8"
@@ -406,31 +404,10 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
-    depends_on:
-      - ray-image-cpu-build-aarch64($)
-      - ray-image-cuda-build-aarch64($)
-    tags:
-      - python_dependencies
-      - docker
-      - oss
-      - skip-on-premerge
-
-  # No Python 3.15 CUDA images until cupy ships cp315 wheels.
-  - label: ":crane: publish: ray py{{array.python}} (aarch64)"
-    key: ray_images_py315_push_aarch64
-    instance_type: small  # x86_64 instance since crane is currently only x86_64
-    commands:
-      - bazel run //.buildkite:copy_files -- --destination docker_login
-      - bazel run //ci/ray_ci/automation:push_ray_image --
-        --python-version {{array.python}}
-        --platform cpu
-        --image-type ray
-        --architecture aarch64
-    array:
-      python:
         - "3.15"
     depends_on:
       - ray-image-cpu-build-aarch64($)
+      - ray-image-cuda-build-aarch64($)
     tags:
       - python_dependencies
       - docker

@@ -504,8 +504,7 @@ class HAProxyMetricsCollector:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
             sock.bind(socket_path)
-            # Match the existing admin socket pattern (mode 666) so HAProxy
-            # processes running as a different user can still send to it.
+            # Allow HAProxy processes running as a different user to send to it.
             os.chmod(socket_path, 0o666)
             transport, _ = await loop.create_datagram_endpoint(
                 lambda: _DatagramHandler(self), sock=sock

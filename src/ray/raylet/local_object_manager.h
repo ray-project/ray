@@ -56,6 +56,7 @@ class LocalObjectManager : public LocalObjectManagerInterface {
       int64_t max_fused_object_count,
       std::function<void(const std::vector<ObjectID> &)> on_objects_freed,
       std::function<bool(const ray::ObjectID &)> is_plasma_object_spillable,
+      std::function<void(const ObjectID &, const WorkerID &)> on_spilled_copy_deleted,
       IObjectDirectory *object_directory,
       ray::observability::MetricInterface &object_store_memory_gauge,
       ray::raylet::SpillManagerMetrics &spill_manager_metrics,
@@ -73,6 +74,7 @@ class LocalObjectManager : public LocalObjectManagerInterface {
         num_active_workers_(0),
         max_active_workers_(max_io_workers),
         is_plasma_object_spillable_(std::move(is_plasma_object_spillable)),
+        on_spilled_copy_deleted_(std::move(on_spilled_copy_deleted)),
         is_external_storage_type_fs_(is_external_storage_type_fs),
         max_fused_object_count_(max_fused_object_count),
         next_spill_error_log_bytes_(RayConfig::instance().verbose_spill_logs()),
@@ -118,10 +120,15 @@ class LocalObjectManager : public LocalObjectManagerInterface {
   /// that should already be owned by the same worker. If the outer ObjectID is
   /// still in scope, then the owner can add the dynamically created ObjectID
   /// to its ref count. Set to nil for statically allocated ObjectIDs.
-  void PinObjectsAndWaitForFree(const std::vector<ObjectID> &object_ids,
-                                std::vector<std::unique_ptr<RayObject>> &&objects,
-                                const rpc::Address &owner_address,
-                                const ObjectID &generator_id = ObjectID::Nil()) override;
+  /// \param producer_worker_id The worker that created the objects, if its actor
+  /// defines `__on_object_freed__`. Nil otherwise. An object that is already pinned
+  /// keeps the producer recorded by its first pin, unless that pin recorded none.
+  void PinObjectsAndWaitForFree(
+      const std::vector<ObjectID> &object_ids,
+      std::vector<std::unique_ptr<RayObject>> &&objects,
+      const rpc::Address &owner_address,
+      const ObjectID &generator_id = ObjectID::Nil(),
+      const WorkerID &producer_worker_id = WorkerID::Nil()) override;
 
   /// Spill objects as much as possible as fast as possible up to the max throughput.
   ///
@@ -223,21 +230,30 @@ class LocalObjectManager : public LocalObjectManagerInterface {
   std::vector<ObjectID> GetLocalObjectsOwnedByOwnersOn(
       const NodeID &node_id) const override;
 
+  /// The record stays until the object's last copy here is deleted, so it survives
+  /// spilling, eviction of the in-memory copy, and a free while spilled.
+  WorkerID GetProducerWorkerId(const ObjectID &object_id) const override;
+
+  bool HasDiskCopy(const ObjectID &object_id) const override;
+
   std::string DebugString() const override;
 
  private:
   struct LocalObjectInfo {
     LocalObjectInfo(const rpc::Address &owner_address,
                     const ObjectID &generator_id,
-                    size_t object_size)
+                    size_t object_size,
+                    const WorkerID &producer_worker_id)
         : owner_address_(owner_address),
           generator_id_(generator_id.IsNil() ? std::nullopt
                                              : std::optional<ObjectID>(generator_id)),
-          object_size_(object_size) {}
+          object_size_(object_size),
+          producer_worker_id_(producer_worker_id) {}
     rpc::Address owner_address_;
     bool is_freed_ = false;
     std::optional<ObjectID> generator_id_;
     size_t object_size_;
+    WorkerID producer_worker_id_;
   };
 
   FRIEND_TEST(LocalObjectManagerTest, TestTryToSpillObjectsZero);
@@ -369,6 +385,10 @@ class LocalObjectManager : public LocalObjectManagerInterface {
   /// Callback to check if a plasma object is pinned in workers.
   /// Return true if unpinned, meaning we can safely spill the object. False otherwise.
   std::function<bool(const ray::ObjectID &)> is_plasma_object_spillable_;
+
+  /// Called when a spilled object's disk copy is deleted after it was freed, with the
+  /// producer recorded at pin. Not called for objects pinned without a producer.
+  std::function<void(const ObjectID &, const WorkerID &)> on_spilled_copy_deleted_;
 
   /// Used to decide spilling protocol.
   /// If it is "filesystem", it restores spilled objects only from an owner node.
