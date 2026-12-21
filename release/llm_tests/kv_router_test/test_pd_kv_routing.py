@@ -199,6 +199,20 @@ class TestPDKVRouting:
         wait_until_pd_idle(except_replica=home, num_requests=1 + len(booked))
         pd_free(stage, booked_home, *(request_id for request_id, _ in booked))
 
+    def test_session_sticks_to_router_replica(self, model):
+        """HAProxy hashes a session to one router replica. Requests without a
+        session take turns."""
+        headers = {"x-session-id": uuid.uuid4().hex}
+        session_routers = {
+            pd_completion(model, _new_prompt(), headers=headers)[1]["router"]
+            for _ in range(6)
+        }
+        assert len(session_routers) == 1
+        other_routers = {
+            pd_completion(model, _new_prompt())[1]["router"] for _ in range(6)
+        }
+        assert len(other_routers) == 2
+
     def test_messages_request_is_split(self, model):
         """The router runs an Anthropic messages request's prefill on a prefill
         replica, and the decode replica pulls its KV cache from there."""
@@ -216,7 +230,7 @@ class TestPDKVRouting:
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["type"] == "message"
-        assert set(pd_picks(request_id)) == {"prefill", "decode"}
+        assert set(pd_picks(request_id)) == {"prefill", "decode", "router"}
 
     @pytest.mark.parametrize("fault", ["client_disconnect", "route_timeout"])
     def test_fault_during_prefill_frees_it(self, model, fault):

@@ -270,7 +270,7 @@ For each chat, completions or messages request, a router replica:
 
 ### Behavior and limits
 
-1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. To turn this off for a stage, set `session_affinity_ttl_s: 0` in its config's `request_router_kwargs`.
+1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. To turn this off for a stage, set `session_affinity_ttl_s: 0` in its config's `request_router_kwargs`. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
 1. **Decode selection**: A decode replica pulls only the prompt blocks it doesn't already hold. To prefer decode replicas that hold more of the prompt, and so transfer less KV cache, set `kv_overlap_score_credit` in the decode config's `request_router_kwargs`. Each block a replica holds then offsets that many blocks of its decode load. To keep requests from piling onto one replica, set `active_request_weight`, the cost in KV blocks of each request a replica serves. Both default to 0:
 
    ```yaml
@@ -302,6 +302,7 @@ For each chat, completions or messages request, a router replica:
    ```
 
 1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
+1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
 
 ## Router availability
 
