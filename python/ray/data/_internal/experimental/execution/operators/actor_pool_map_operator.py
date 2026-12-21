@@ -1200,7 +1200,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
-        if self._moves_outputs_now():
+        # A reconstruction task's output can be withheld for several reconstruction
+        # plans and released to the child once per plan, so its outputs aren't
+        # moved: a moved block can't be passed to a second actor task.
+        if self._moves_outputs_now() and bundle.reconstruction_stamp is None:
             # Only when on: Ray Client doesn't accept the option at all.
             actor_task_args["_consume_once"] = True
         return actor.submit.options(

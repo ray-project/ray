@@ -84,6 +84,8 @@ def _can_move_outputs(op: ExperimentalActorPoolMapOperator) -> bool:
     Ray Data lineage reconstruction stays correct: it rebuilds a failed task's
     inputs from the seed tasks rather than resubmitting them, and seed inputs
     come from an ``InputDataBuffer`` (``ray.put``), which are never movable.
+    Reconstruction tasks themselves don't move their outputs, since one output
+    can be released to the same child once per reconstruction plan.
     """
     if len(op.output_dependencies) != 1:
         return False

@@ -2610,6 +2610,34 @@ def test_reconstruction_tasks_queue_ahead_of_normal_input():
 
 
 @pytest.mark.parametrize(
+    "stamp, consume_once",
+    [
+        pytest.param(None, True, id="fresh-task-moves"),
+        pytest.param(
+            ReconstructionStamp("task:1", frozenset({"plan"})),
+            False,
+            id="reconstruction-task-copies",
+        ),
+    ],
+)
+def test_only_fresh_tasks_move_their_outputs(stamp, consume_once):
+    """A reconstruction task's outputs can be released to the same child once
+    per reconstruction plan, so they're never moved: Ray Core rejects a second
+    actor task on a moved block."""
+    op = _make_actor_op({"num_cpus": 1})
+    op.set_consume_outputs_once(True)
+    op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
+    actor = mock.Mock()
+
+    op._submit_to_actor(
+        actor, replace(_make_bundle(100), reconstruction_stamp=stamp), mock.Mock()
+    )
+
+    options = actor.submit.options.call_args.kwargs
+    assert options.get("_consume_once", False) is consume_once
+
+
+@pytest.mark.parametrize(
     "blocked, expected",
     [
         pytest.param(2, "[blocked=2/5]", id="some-blocked"),
