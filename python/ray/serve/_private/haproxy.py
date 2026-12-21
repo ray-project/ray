@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import string
 import time
 from abc import ABC, abstractmethod
@@ -331,17 +332,113 @@ def _format_router_target_apps_lua(backends: "List[BackendConfig]") -> str:
     return "{\n" + ",\n".join(entries) + "\n}"
 
 
+# The generated config reads no environment variables.
+_HAPROXY_ENV_ALLOWLIST = ("PATH", "LD_LIBRARY_PATH", "TZ")
+_OTHERS_CAN_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_ERROR_FILE_NAME = "500.http"
+_INGRESS_REQUEST_ROUTER_LUA_NAME = "ingress_request_router.lua"
+_ROUTER_APPLICATION_LUA_NAME = "router_application.lua"
+
+
 def _write_if_changed(path: str, content: str) -> bool:
     """Write content to path only if it differs from what's there."""
     try:
-        with open(path) as f:
+        with open(path, opener=_private_opener) as f:
             if f.read() == content:
                 return False
     except FileNotFoundError:
         pass
-    with open(path, "w") as f:
+    with open(path, "w", opener=_private_opener) as f:
         f.write(content)
     return True
+
+
+def _resolve_runtime_path(path: str) -> str:
+    """Resolve symlinks above the directory that holds `path`, once.
+
+    System symlinks such as /tmp on macOS are legitimate, but their owner can
+    repoint them, so every later use goes through the resolved path. The
+    directory itself is left as given: `ensure_private_dir` refuses a symlink.
+    """
+    runtime_dir, name = os.path.split(os.path.abspath(path))
+    parent, dir_name = os.path.split(runtime_dir)
+    return os.path.join(os.path.realpath(parent), dir_name, name)
+
+
+def _unsafe_runtime_path(path: str) -> PermissionError:
+    return PermissionError(
+        f"Refusing to use {path!r} for HAProxy runtime files: a user other "
+        "than the one running Ray can modify it, or it is not a regular "
+        "directory or file. If it is HAProxy's own runtime directory or a file "
+        "in it, stop Serve on this node and recreate that directory. If it is "
+        "a shared directory such as /tmp, don't remove it: correct its "
+        "permissions, or point the RAY_SERVE_HAPROXY_* paths at a location "
+        "only that user controls."
+    )
+
+
+def ensure_private_dir(path: str) -> None:
+    """Create `path` owner-only, and refuse it if another user could alter it.
+
+    HAProxy loads its config and Lua scripts from here, so anyone who can write
+    to the directory, or replace a directory above it, runs code as this user.
+    """
+    path = os.path.abspath(path)
+    euid = os.geteuid()
+
+    # Root downward, so each directory is created inside one already checked.
+    ancestors = [path]
+    while os.path.dirname(ancestors[-1]) != ancestors[-1]:
+        ancestors.append(os.path.dirname(ancestors[-1]))
+    for current in reversed(ancestors):
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            # Not makedirs: it applies `mode` only to the last directory.
+            try:
+                os.mkdir(current, 0o700)
+            except FileExistsError:
+                pass  # A manager starting concurrently created it.
+            st = os.lstat(current)
+        is_ancestor = current != path
+        # Above the runtime directory, root's directories and sticky ones such
+        # as /tmp are fine: other users can't replace our entry in them.
+        trusted = (
+            stat.S_ISDIR(st.st_mode)
+            and (st.st_uid == euid or (is_ancestor and st.st_uid == 0))
+            and (
+                not st.st_mode & _OTHERS_CAN_WRITE
+                or (is_ancestor and st.st_mode & stat.S_ISVTX)
+            )
+        )
+        if not trusted:
+            raise _unsafe_runtime_path(current)
+
+
+def ensure_private_file(path: str) -> None:
+    """Refuse an existing `path` unless it is a regular file only this user can
+    modify. A file left from before its directory was private keeps its owner
+    and mode."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or st.st_mode & _OTHERS_CAN_WRITE
+    ):
+        raise _unsafe_runtime_path(path)
+
+
+def _private_opener(path: str, flags: int) -> int:
+    """`open()` opener: never follow a symlink; new files are owner-only."""
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def _haproxy_env() -> Dict[str, str]:
+    """Environment for the HAProxy process, without the Serve actor's secrets."""
+    return {k: os.environ[k] for k in _HAPROXY_ENV_ALLOWLIST if k in os.environ}
 
 
 def _tail_file(path: str, n_bytes: int = 4096) -> str:
@@ -1040,29 +1137,49 @@ class HAProxyApi(ProxyApi):
         """Ensures all required directories exist, creates a unified 500 error file,
         and assigns its path to self.cfg.error_file_path. Called once during initialization.
         """
-        # Create a config file directory
+        self.config_file_path = _resolve_runtime_path(self.config_file_path)
         config_dir = os.path.dirname(self.config_file_path)
-        os.makedirs(config_dir, exist_ok=True)
 
-        # Create a socket directory
-        socket_dir = os.path.dirname(self.cfg.socket_path)
-        os.makedirs(socket_dir, exist_ok=True)
+        runtime_paths = ["socket_path"]
         if self.cfg.metrics_auth_required:
-            os.makedirs(os.path.dirname(self.cfg.exporter_socket_path), exist_ok=True)
+            runtime_paths.append("exporter_socket_path")
+        if self.cfg.metrics_enabled:
+            runtime_paths.append("metrics_socket_path")
+        # The server state file is only used when optimization is enabled
+        if self.cfg.enable_hap_optimization:
+            runtime_paths.append("server_state_file")
+
+        runtime_dirs = {config_dir}
+        for name in runtime_paths:
+            resolved = _resolve_runtime_path(getattr(self.cfg, name))
+            setattr(self.cfg, name, resolved)
+            runtime_dirs.add(os.path.dirname(resolved))
+        for runtime_dir in runtime_dirs:
+            ensure_private_dir(runtime_dir)
+
+        # Everything HAProxy loads, and every file this process writes in place.
+        runtime_files = [self.config_file_path, self.config_file_path + ".lock"]
+        runtime_files += [
+            os.path.join(config_dir, name)
+            for name in (
+                _ERROR_FILE_NAME,
+                _INGRESS_REQUEST_ROUTER_LUA_NAME,
+                _ROUTER_APPLICATION_LUA_NAME,
+            )
+        ]
+        if self.cfg.enable_hap_optimization:
+            runtime_files.append(self.cfg.server_state_file)
+        for runtime_file in runtime_files:
+            ensure_private_file(runtime_file)
 
         # Sweep std-stream logs left by a previous incarnation on this node.
         # No worker has spawned yet, so any match belongs to a dead actor.
         self._sweep_stale_logs()
 
-        # Create a server state directory only if optimization is enabled
-        if self.cfg.enable_hap_optimization:
-            server_state_dir = os.path.dirname(self.cfg.server_state_file)
-            os.makedirs(server_state_dir, exist_ok=True)
-
         # Create a single error file for both 502 and 504 errors
         # Both will be normalized to 500 Internal Server Error
-        error_file_path = os.path.join(config_dir, "500.http")
-        with open(error_file_path, "w") as ef:
+        error_file_path = os.path.join(config_dir, _ERROR_FILE_NAME)
+        with open(error_file_path, "w", opener=_private_opener) as ef:
             ef.write("HTTP/1.1 500 Internal Server Error\r\n")
             ef.write("Content-Type: text/plain\r\n")
             ef.write("Content-Length: 21\r\n")
@@ -1260,13 +1377,16 @@ class HAProxyApi(ProxyApi):
         base = f"{self.cfg.socket_path}.{self._log_id}.{self._spawn_seq}"
         stdout_path = f"{base}.stdout.log"
         stderr_path = f"{base}.stderr.log"
-        with open(stdout_path, "wb", buffering=0) as stdout_file, open(
-            stderr_path, "wb", buffering=0
+        with open(
+            stdout_path, "wb", buffering=0, opener=_private_opener
+        ) as stdout_file, open(
+            stderr_path, "wb", buffering=0, opener=_private_opener
         ) as stderr_file:
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=stdout_file,
                 stderr=stderr_file,
+                env=_haproxy_env(),
             )
         # stdout/stderr paths are stashed on the proc so they travel with it to
         # _retire_log_files; asyncio's Process does not declare them.
@@ -1294,7 +1414,7 @@ class HAProxyApi(ProxyApi):
     async def _save_server_state(self) -> None:
         """Save the server state to the file."""
         server_state = await self._send_socket_command("show servers state")
-        with open(self.cfg.server_state_file, "w") as f:
+        with open(self.cfg.server_state_file, "w", opener=_private_opener) as f:
             f.write(server_state)
 
     async def _graceful_reload(self) -> None:
@@ -1429,7 +1549,8 @@ class HAProxyApi(ProxyApi):
         )
 
         lua_path = os.path.join(
-            os.path.dirname(self.config_file_path), "ingress_request_router.lua"
+            os.path.dirname(self.config_file_path),
+            _INGRESS_REQUEST_ROUTER_LUA_NAME,
         )
         if _write_if_changed(lua_path, content):
             logger.debug(f"Wrote Lua routing script to {lua_path}")
@@ -1458,7 +1579,7 @@ class HAProxyApi(ProxyApi):
             APPS=_format_router_target_apps_lua(backends),
         )
         lua_path = os.path.join(
-            os.path.dirname(self.config_file_path), "router_application.lua"
+            os.path.dirname(self.config_file_path), _ROUTER_APPLICATION_LUA_NAME
         )
         if _write_if_changed(lua_path, content):
             logger.debug(f"Wrote router application Lua script to {lua_path}")
@@ -1625,10 +1746,10 @@ class HAProxyApi(ProxyApi):
             import fcntl
 
             lock_file_path = self.config_file_path + ".lock"
-            with open(lock_file_path, "w") as lock_f:
+            with open(lock_file_path, "w", opener=_private_opener) as lock_f:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
                 try:
-                    with open(self.config_file_path, "w") as f:
+                    with open(self.config_file_path, "w", opener=_private_opener) as f:
                         f.write(config_content)
                 finally:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -2085,7 +2206,13 @@ class HAProxyManager(ProxyActorInterface):
                 server_state_base=os.path.join(
                     RAY_SERVE_HAPROXY_SERVER_STATE_BASE, self._node_id
                 ),
-                server_state_file=_per_node(RAY_SERVE_HAPROXY_SERVER_STATE_FILE),
+                # HAProxy resolves a relative state file against the base.
+                server_state_file=_per_node(
+                    os.path.join(
+                        RAY_SERVE_HAPROXY_SERVER_STATE_BASE,
+                        RAY_SERVE_HAPROXY_SERVER_STATE_FILE,
+                    )
+                ),
                 metrics_socket_path=_per_node(RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH),
                 metrics_auth_required=metrics_auth_required,
                 exporter_socket_path=_per_node(RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH),
