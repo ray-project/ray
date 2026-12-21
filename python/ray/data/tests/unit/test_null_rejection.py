@@ -134,3 +134,9 @@ def test_null_rejection_across_backends(predicate, expected_rejection):
     assert nullable[eval_expr(predicate, nullable)].empty
     assert floats[eval_expr(predicate, floats)].empty == expected_rejection
     assert predicate._is_null_rejecting({"r"}) is expected_rejection
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-sv", __file__]))
