@@ -7190,6 +7190,7 @@ def read_delta(
         DeltaDatasourceV2,
         check_column_mapping,
         check_delta_scan_options,
+        check_delta_schema,
         deletion_vectors_error,
         open_delta_table,
     )
@@ -7238,6 +7239,9 @@ def read_delta(
     # versions (1.6.4 to 1.6.6) don't reject the table either, so the columns
     # would read back as nulls.
     check_column_mapping(dt.metadata().configuration)
+    import pyarrow as pa
+
+    check_delta_schema(pa.schema(dt.schema().to_arrow()))
     partition_filter_kwargs = (
         _delta_partition_filter_kwargs(dt, partition_filters)
         if partition_filters is not None

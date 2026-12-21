@@ -57,6 +57,8 @@ from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DataSourceWithMetadata,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_schema
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import (
@@ -176,6 +178,27 @@ def deletion_vectors_error(cause: str) -> RuntimeError:
     )
 
 
+def check_delta_schema(schema: pa.Schema) -> None:
+    """Raise if a Delta log's schema declares a pickled-object column.
+
+    The schema comes from the Delta log, not from the data files, so the
+    footer checks of the Parquet read never see it. A log field's metadata can
+    name ``ray.data.arrow_pickled_object``, at the top level or nested in a
+    struct or list. The read would then cast the file's plain binary values to
+    that type, and reading a row would unpickle them. No-op when
+    ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1``.
+
+    Args:
+        schema: The table's schema, converted from its Delta log.
+
+    Raises:
+        UntrustedUnpicklingError: If a field is, or nests, a pickled-object
+            column.
+    """
+    with forbid_untrusted_unpickling():
+        raise_on_pickle_object_schema(schema)
+
+
 def check_delta_table_is_readable(
     protocol: "ProtocolVersions",
     metadata: "Metadata",
@@ -200,8 +223,10 @@ def check_delta_table_is_readable(
         RuntimeError: If the table declares deletion vectors.
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
+        UntrustedUnpicklingError: What ``check_delta_schema`` raises.
     """
     check_column_mapping(metadata.configuration)
+    check_delta_schema(schema)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
         raise deletion_vectors_error(
