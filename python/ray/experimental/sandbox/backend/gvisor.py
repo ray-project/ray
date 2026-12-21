@@ -739,9 +739,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         cgroup = None
         try:
             # Only this user reaches the bundle: it holds files that runsc
-            # serves to the sandbox.
-            os.makedirs(root_dir, mode=0o700, exist_ok=True)
-            os.chmod(root_dir, 0o700)
+            # serves to the sandbox. The ID is new, so whatever is already
+            # at root_dir isn't this sandbox's, and the mode is set on the
+            # directory this call made, never through a link.
+            os.makedirs(root_dir, mode=0o700)
+            root_fd = os.open(root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(root_fd, 0o700)
+            finally:
+                os.close(root_fd)
             if cgroups is None:
                 owner_file = self._own_bundle(config, root_dir)
             else:

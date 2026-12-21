@@ -14,6 +14,7 @@ import sys
 import tarfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -618,6 +619,29 @@ def test_etc_hosts_writes_stay_in_the_sandbox():
         _assert_etc_hosts_writes_stay_inside(backend, sb)
     finally:
         backend.delete_sandbox(sb)
+
+
+def test_create_never_sets_a_mode_through_a_link(
+    private_bundles, tmp_path, monkeypatch
+):
+    """A create refuses a bundle path that already exists, such as a link to
+    another directory, and leaves the link's target alone."""
+    target = tmp_path / "target"
+    target.mkdir()
+    target.chmod(0o755)
+    monkeypatch.setattr(gvisor.uuid, "uuid4", lambda: uuid.UUID(int=1))
+    bundles = Path(gvisor._RAY_SANDBOX_DIR)
+    bundles.mkdir(parents=True)
+    (bundles / f"ray-sandbox-{uuid.UUID(int=1).hex[:12]}").symlink_to(target)
+    backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
+
+    def start(config, sandbox_id, root_dir, owner_file, cgroup):
+        raise AssertionError("started a sandbox in a bundle it didn't make")
+
+    with pytest.raises(SandboxCreationError, match="exists"):
+        backend._provision(GVisorSandboxConfig(image="busybox:latest"), None, start)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert os.listdir(target) == []
 
 
 @pytest.mark.skipif(
