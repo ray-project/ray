@@ -1600,3 +1600,393 @@
   run:
     timeout: 5400
     script: python tpch/tpch_{{query}}.py --sf 1000
+
+- name: ft_bench_uris_proxy_cap{{cap}}_{{arm}}
+  python: "3.11"
+  frequency: manual
+  group: data-batch-inference
+  working_dir: nightly_tests/dataset/ft_bench
+
+  matrix:
+    setup:
+      arm: []
+      actor_only: []
+      lr_flag: []
+      cap: []
+      chaos: []
+    adjustments:
+      # No kills: actor-only with and without Data FT, task backend with Core
+      # and with Data FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      - with:
+          arm: actor_only_ftoff
+          actor_only: "1"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: data
+          actor_only: "0"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      # Kills: actor-only with Data FT, task backend with Core FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 60"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 60"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 60"
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: uris_proxy_compute.yaml
+    byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "{{actor_only}}"
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        # The kit has no OOM check; keep the run going and read OOMs from the logs.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "0"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+
+  run:
+    timeout: 7200
+    script: >
+      python image_embedding_from_uris/main.py --inference-concurrency 100 100 --fake-gpu
+      {{chaos}}
+      --verify-output {{lr_flag}}
+
+- name: ft_bench_uris_real_cap{{cap}}_{{arm}}
+  python: "3.11"
+  frequency: manual
+  group: data-batch-inference
+  working_dir: nightly_tests/dataset/ft_bench
+
+  matrix:
+    setup:
+      arm: []
+      actor_only: []
+      lr_flag: []
+      cap: []
+      chaos: []
+    adjustments:
+      # No kills: actor-only with and without Data FT, task backend with Core
+      # and with Data FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      - with:
+          arm: actor_only_ftoff
+          actor_only: "1"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: data
+          actor_only: "0"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      # Kills: actor-only with Data FT, task backend with Core FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 60"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 60"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 60"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 60"
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: uris_real_compute.yaml
+    byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "{{actor_only}}"
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        # The kit has no OOM check; keep the run going and read OOMs from the logs.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "0"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+
+  run:
+    timeout: 7200
+    script: >
+      python image_embedding_from_uris/main.py --inference-concurrency 100 100
+      {{chaos}}
+      --verify-output {{lr_flag}}
+
+- name: ft_bench_jsonl_cap{{cap}}_{{arm}}
+  python: "3.11"
+  frequency: manual
+  group: data-batch-inference
+  working_dir: nightly_tests/dataset/ft_bench
+
+  matrix:
+    setup:
+      arm: []
+      actor_only: []
+      lr_flag: []
+      cap: []
+      chaos: []
+    adjustments:
+      # No kills: actor-only with and without Data FT, task backend with Core
+      # and with Data FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      - with:
+          arm: actor_only_ftoff
+          actor_only: "1"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: data
+          actor_only: "0"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      # Kills: actor-only with Data FT, task backend with Core FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 100"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 100"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 100"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 4 --chaos-max-kills 16 --chaos-min-alive-workers 100"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 100"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 8 --chaos-max-kills 32 --chaos-min-alive-workers 100"
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: jsonl_compute.yaml
+    byod:
+      python_depset: torch_cu128_data_image_embedding_py3.11.lock
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "{{actor_only}}"
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        # The kit has no OOM check; keep the run going and read OOMs from the logs.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "0"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+
+  run:
+    timeout: 7200
+    script: >
+      python image_embedding_from_jsonl/main.py --inference-concurrency 40 40 --fake-gpu
+      {{chaos}}
+      --verify-output {{lr_flag}}
+
+- name: ft_bench_imgcls_cap{{cap}}_{{arm}}
+  python: "3.11"
+  frequency: manual
+  group: data-batch-inference
+  working_dir: nightly_tests/dataset/ft_bench
+
+  matrix:
+    setup:
+      arm: []
+      actor_only: []
+      lr_flag: []
+      cap: []
+      chaos: []
+    adjustments:
+      # No kills: actor-only with and without Data FT, task backend with Core
+      # and with Data FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      - with:
+          arm: actor_only_ftoff
+          actor_only: "1"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 0
+          chaos: ""
+      - with:
+          arm: data
+          actor_only: "0"
+          lr_flag: "--lineage-reconstruction"
+          cap: 0
+          chaos: ""
+      # Kills: actor-only with Data FT, task backend with Core FT.
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 6"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 8
+          chaos: "--chaos --chaos-kill-interval-s 60 --chaos-kill-batch-size 2 --chaos-max-kills 8 --chaos-min-alive-workers 6"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 2 --chaos-max-kills 16 --chaos-min-alive-workers 6"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 16
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 2 --chaos-max-kills 16 --chaos-min-alive-workers 6"
+      - with:
+          arm: actor_only
+          actor_only: "1"
+          lr_flag: "--lineage-reconstruction"
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 32 --chaos-min-alive-workers 6"
+      - with:
+          arm: core
+          actor_only: "0"
+          lr_flag: ""
+          cap: 32
+          chaos: "--chaos --chaos-kill-interval-s 30 --chaos-kill-batch-size 4 --chaos-max-kills 32 --chaos-min-alive-workers 6"
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: imgcls_compute.yaml
+    byod:
+      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "{{actor_only}}"
+        RAYTEST_FAIL_ON_DEAD_NODES: "0"
+        RAYTEST_FAIL_ON_UNEXPECTED_WORKER_FAILURE: "0"
+        # The kit has no OOM check; keep the run going and read OOMs from the logs.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "0"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
+        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
+
+  run:
+    timeout: 7200
+    script: >
+      python image_classification_from_parquet/main.py --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      {{chaos}}
+      --verify-output {{lr_flag}}
