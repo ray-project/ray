@@ -704,7 +704,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # producer's copy once this actor's node pulls the block, so the
         # producer's budget is released at submit time, ahead of the actual
         # free. The bank is eventually consistent with the object store here;
-        # the window is the cross-node pull.
+        # the window is the cross-node pull, which grows while the consumer
+        # node's object store is full.
         target_node_id = state.actor_location
         for entry in input_bundle.blocks:
             if self._inputs_moved or not is_cross_node_transfer(

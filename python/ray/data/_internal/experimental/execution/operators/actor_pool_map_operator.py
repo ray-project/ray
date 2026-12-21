@@ -1188,10 +1188,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
+        if self._consume_outputs_once:
+            # Only when on: Ray Client doesn't accept the option at all.
+            actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id, **extra_labels},
-            _consume_once=self._consume_outputs_once,
             **actor_task_args,
         ).remote(
             self._data_context_ref,

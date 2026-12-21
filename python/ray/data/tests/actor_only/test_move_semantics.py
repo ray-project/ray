@@ -184,7 +184,27 @@ def test_moved_pipeline_returns_every_row_once(
 ):
     _enable_move()
     ds = build(_source())
+    assert any(_moved_ops(ds).values())
     assert sorted(row["id"] for row in ds.take_all()) == expected_ids
+
+
+def test_write_after_moved_pandas_blocks(
+    ray_start_10_cpus_shared, restore_data_context, tmp_path
+):
+    """A Datasink write may probe its first input's schema in a normal task,
+    which can't take a moved block, so blocks aren't moved into it."""
+    _enable_move()
+    ray.data.DataContext.get_current().batch_to_block_arrow_format = False
+    ds = _source().map_batches(
+        lambda df: df,
+        batch_format="pandas",
+        compute=ray.data.ActorPoolStrategy(size=2),
+    )
+
+    # ``min_bytes_per_file`` keeps the write from fusing into the map.
+    ds.write_parquet(str(tmp_path), min_bytes_per_file=1)
+
+    assert ray.data.read_parquet(str(tmp_path)).count() == NUM_ROWS
 
 
 def test_moved_blocks_cross_nodes(ray_start_cluster, restore_data_context):
@@ -204,6 +224,7 @@ def test_moved_blocks_cross_nodes(ray_start_cluster, restore_data_context):
         label_selector={"zone": "b"},
     )
 
+    assert any(_moved_ops(ds).values())
     assert sorted(row["id"] for row in ds.take_all()) == [
         i + 11 for i in range(NUM_ROWS)
     ]
@@ -230,6 +251,7 @@ def test_dead_consumer_rebuilds_moved_inputs(
         fn_constructor_kwargs={"marker": marker},
     )
 
+    assert any(_moved_ops(ds).values())
     assert sorted(row["id"] for row in ds.take_all()) == [
         i + 1 for i in range(NUM_ROWS)
     ]
