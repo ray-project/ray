@@ -169,6 +169,12 @@ def test_batch(ray_start_regular_shared):
     assert big_q.get_nowait_batch(100) == list(range(100))
 
 
+def test_put_nowait_batch_generator(ray_start_regular_shared):
+    q = Queue()
+    q.put_nowait_batch(i for i in range(3))
+    assert q.get_nowait_batch(3) == [0, 1, 2]
+
+
 def test_qsize(ray_start_regular_shared):
 
     q = Queue()
