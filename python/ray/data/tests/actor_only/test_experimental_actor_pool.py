@@ -88,6 +88,8 @@ class _RecordingResourceBank(ResourceBankBase):
 
     def __init__(self, node_resources: Optional[ExecutionResources] = None):
         self.deregistered: List[str] = []
+        # Refs reported consumed through ``on_block_consumed``, in order.
+        self.consumed: List[ObjectRef[Any]] = []
         self._node_resources = node_resources or ExecutionResources(
             cpu=4, object_store_memory=1024**3
         )
@@ -123,7 +125,7 @@ class _RecordingResourceBank(ResourceBankBase):
 
     @override
     def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
-        pass
+        self.consumed.append(input_ref)
 
     @override
     def node_capacity(self, node_id: NodeIdStr) -> ExecutionResources:
@@ -546,6 +548,27 @@ class TestExperimentalActorPool(unittest.TestCase):
         if actor is not None:
             pool.on_task_submitted(actor, bundle)
         return actor
+
+    def test_submit_releases_moved_remote_inputs_from_producer(self):
+        """A local input is released from its producer at submit time. A
+        remote input is too when the pool's inputs are moved; otherwise it
+        stays charged until the task completes."""
+        for inputs_moved in (False, True):
+            with self.subTest(inputs_moved=inputs_moved):
+                pool = self._create_pool()
+                pool.set_inputs_moved(inputs_moved)
+                self._add_ready_actor(pool, node_id="node1")
+                local = _make_bundle(100, node_id="node1")
+                remote = _make_bundle(100, node_id="node2")
+                bank = cast(_RecordingResourceBank, pool.resource_bank)
+
+                assert self._select_and_submit(pool, local) is not None
+                assert bank.consumed == list(local.block_refs)
+
+                bank.consumed.clear()
+                assert self._select_and_submit(pool, remote) is not None
+                expected = list(remote.block_refs) if inputs_moved else []
+                assert bank.consumed == expected
 
     # ---- max_tasks_in_flight tests ----
 

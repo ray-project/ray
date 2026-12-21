@@ -166,3 +166,25 @@ def actor_only_backend_enabled(data_context: "DataContext") -> bool:
     if data_context._actor_only_backend_override is not None:
         return data_context._actor_only_backend_override
     return env_bool("RAY_DATA_ACTOR_ONLY_BACKEND", False)
+
+
+def actor_backend_move_enabled(data_context: "DataContext") -> bool:
+    """Return whether the actor-only backend moves intermediate blocks.
+
+    When on, an actor-pool operator whose only consumer is another actor-pool
+    operator produces its outputs with ``_consume_once=True``. Ray Core then
+    moves each block into the consumer's node instead of copying it, and frees
+    the producer's copy once the consumer pulls it.
+
+    Args:
+        data_context: The dataset's context. Its
+            ``_actor_backend_enable_move`` wins when set. Otherwise reads
+            ``RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE`` on every call (not cached).
+
+    Returns:
+        Whether intermediate blocks are moved. Only takes effect on the
+        actor-only backend.
+    """
+    if data_context._actor_backend_enable_move is not None:
+        return data_context._actor_backend_enable_move
+    return env_bool("RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE", False)
