@@ -364,7 +364,9 @@ def test_format_snapshot():
                 producer="P",
                 consumer="C",
                 shares=EdgeOBPShareBreakdown(
-                    producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
+                    producer_obp_consumer_full=1.0,
+                    producer_obp_consumer_idle=0.0,
+                    producer_obp_consumer_queue_full=1.0,
                 ),
                 arrow=Arrow.DOWNSTREAM,
             ),
@@ -376,7 +378,7 @@ def test_format_snapshot():
         snapshot=snapshot, names={"P": "Read", "C": "Write"}, sizes={"P": 4, "C": 0}
     ) == (
         "bottlenecks=[Write(sev=1.00, n=0)] | "
-        "edges=[Read->Write blocked=1.00/self=0.00/starved=0.00 [->]] | "
+        "edges=[Read->Write blocked=1.00/qfull=1.00/self=0.00/starved=0.00 [->]] | "
         "ops=[Read busy=0.00 obp=1.00 starved=0.00 n=4, "
         "Write busy=1.00 obp=0.00 starved=0.00 n=0 unstaffed=1.00]"
     )
@@ -389,7 +391,9 @@ def test_format_snapshot():
             2,
             0,
             EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
+                producer_obp_consumer_full=1.0,
+                producer_obp_consumer_idle=0.0,
+                producer_obp_consumer_queue_full=1.0,
             ),
             "C",
             id="consumer-saturated",
@@ -398,20 +402,24 @@ def test_format_snapshot():
             1,
             0,
             EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=0.0, producer_obp_consumer_idle=1.0
+                producer_obp_consumer_full=0.0,
+                producer_obp_consumer_idle=1.0,
+                producer_obp_consumer_queue_full=0.0,
             ),
             "P",
             id="consumer-has-an-idle-slot",
         ),
-        # Every seat is busy, but each actor has a free queue position, so
-        # it still takes a task queued behind its running one.
+        # Every seat is busy, but each actor has a free queue position. C
+        # still holds P back, so C is named, but its queue is not full.
         pytest.param(
             2,
             2,
             EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=0.0, producer_obp_consumer_idle=1.0
+                producer_obp_consumer_full=1.0,
+                producer_obp_consumer_idle=0.0,
+                producer_obp_consumer_queue_full=0.0,
             ),
-            "P",
+            "C",
             id="consumer-accepts-a-queued-task",
         ),
     ],
@@ -419,10 +427,11 @@ def test_format_snapshot():
 def test_observer_attributes_output_backpressure_by_consumer_state(
     consumer_busy_now, consumer_free_queue, expected_edge, expected
 ):
-    """P's one actor is output-backpressured every step. If C has no free
-    task slot at those moments, C holds P back. If C has an idle seat or a
-    free queue position (and its queue is empty), P's own output budget holds
-    it back, so P is named: more P actors means more blocks in flight."""
+    """P's one actor is output-backpressured every step. If C has no idle
+    seat at those moments, C holds P back, so C is named; the queue-full
+    share also counts the moments C had no free queue position. If C has an
+    idle seat (and its queue is empty), P's own output budget holds it back,
+    so P is named: more P actors means more blocks in flight."""
     producer = _Op("P", serving=1, obp_actors=1)
     consumer = _Op("C", serving=2, busy_slots=float(consumer_busy_now))
     consumer.busy_now = consumer_busy_now
@@ -502,6 +511,7 @@ def test_why_should_not_upscale_bottleneck(named, self_limited, op, expected):
         shares=EdgeOBPShareBreakdown(
             producer_obp_consumer_full=1.0 - self_limited,
             producer_obp_consumer_idle=self_limited,
+            producer_obp_consumer_queue_full=1.0 - self_limited,
         ),
         arrow=Arrow.DOWNSTREAM,
     )
