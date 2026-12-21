@@ -911,7 +911,16 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
   task_retry_submissions_counter_ = std::unique_ptr<ray::stats::Count>(
       new ray::stats::Count(GetTaskRetrySubmissionsCountMetric()));
   if (RayConfig::instance().enable_task_resource_usage()) {
-    task_resource_usage_metrics_ = CreateTaskResourceUsageMetrics();
+    // A metric can't be moved, so each is created in place from its definition.
+    task_resource_usage_metrics_ = std::make_unique<TaskResourceUsageMetrics>(
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskCpuCoresAvgHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskCpuCoresPeakHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskMemoryGrowthBytesHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskMemoryPeakBytesHistogramMetric())));
   }
   scheduler_placement_time_percentile_ms_ = GetSchedulerPlacementTimePercentileMsMetric();
 
