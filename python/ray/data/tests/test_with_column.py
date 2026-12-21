@@ -1041,34 +1041,14 @@ def test_with_column_output_is_sliced_to_target_block_size(
     assert sum(meta.num_rows for b in bundles for meta in b.metadata) == num_rows
 
 
-def test_with_column_udf_returns_numpy_and_pandas_on_arrow_blocks(
-    ray_start_regular_shared,
-):
-    """Verify NumPy and pandas UDF outputs convert to Arrow columns per row."""
+def test_with_column_udf_returns_1d_numpy_on_arrow_blocks(ray_start_regular_shared):
+    """Verify 1D NumPy UDF outputs convert to Arrow columns per row."""
 
     @udf(return_dtype=DataType.int64())
     def double_numpy(x: pa.Array) -> np.ndarray:
         return x.to_numpy() * 2
 
-    @udf(return_dtype=DataType.tensor(shape=(2,), dtype=DataType.float64()))
-    def pair_tensor(x: pa.Array) -> np.ndarray:
-        vals = x.to_numpy().astype(np.float64)
-        return np.stack([vals, vals + 10.0], axis=1)
-
-    @udf(return_dtype=DataType.int64())
-    def nullable_series(x: pa.Array) -> pd.Series:
-        return pd.Series(
-            [None if v == 2 else v * 2 for v in x.to_pylist()],
-            dtype="Int64",
-        )
-
-    @udf(return_dtype=DataType.string())
-    def label_series(x: pa.Array) -> pd.Series:
-        return pd.Series([None if v == 2 else f"v{v}" for v in x.to_pylist()])
-
     ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
-
-    # 1D NumPy array result and composite arithmetic expression
     np_ds = ds.with_column("y", double_numpy(col("x"))).with_column(
         "y_plus_1", double_numpy(col("x")) + 1
     )
@@ -1080,7 +1060,18 @@ def test_with_column_udf_returns_numpy_and_pandas_on_arrow_blocks(
     mat_schema = np_ds.materialize().schema()
     assert mat_schema.types[mat_schema.names.index("y")] == pa.int64()
 
-    # 2D NumPy array result (tensor column)
+
+def test_with_column_udf_returns_2d_numpy_tensor_on_arrow_blocks(
+    ray_start_regular_shared,
+):
+    """Verify 2D NumPy UDF outputs convert to tensor columns on Arrow blocks."""
+
+    @udf(return_dtype=DataType.tensor(shape=(2,), dtype=DataType.float64()))
+    def pair_tensor(x: pa.Array) -> np.ndarray:
+        vals = x.to_numpy().astype(np.float64)
+        return np.stack([vals, vals + 10.0], axis=1)
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
     tensor_rows = ds.with_column("t", pair_tensor(col("x"))).take_all()
     assert [row["t"].tolist() for row in tensor_rows] == [
         [1.0, 11.0],
@@ -1088,14 +1079,28 @@ def test_with_column_udf_returns_numpy_and_pandas_on_arrow_blocks(
         [3.0, 13.0],
     ]
 
-    # pandas.Series results with nulls (Int64 and string)
-    series_ds = ds.with_column("s_int", nullable_series(col("x"))).with_column(
-        "s_str", label_series(col("x"))
-    )
-    assert series_ds.take_all() == [
-        {"x": 1, "s_int": 2, "s_str": "v1"},
-        {"x": 2, "s_int": None, "s_str": None},
-        {"x": 3, "s_int": 6, "s_str": "v3"},
+
+@pytest.mark.parametrize(
+    "return_dtype, values, series_dtype, expected",
+    [
+        (DataType.int64(), [2, None, 6], "Int64", [2, None, 6]),
+        (DataType.string(), ["v1", None, "v3"], None, ["v1", None, "v3"]),
+    ],
+)
+def test_with_column_udf_returns_pandas_series_on_arrow_blocks(
+    ray_start_regular_shared, return_dtype, values, series_dtype, expected
+):
+    """Verify pandas.Series UDF outputs with nulls convert to Arrow columns."""
+
+    @udf(return_dtype=return_dtype)
+    def series_udf(x: pa.Array) -> pd.Series:
+        return pd.Series(values, dtype=series_dtype)
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    assert ds.with_column("s", series_udf(col("x"))).take_all() == [
+        {"x": 1, "s": expected[0]},
+        {"x": 2, "s": expected[1]},
+        {"x": 3, "s": expected[2]},
     ]
 
 
@@ -1123,20 +1128,23 @@ def test_with_column_udf_returns_arrow_on_pandas_blocks(ray_start_regular_shared
     assert rows_same(result_df, expected_df)
 
 
-def test_with_column_udf_numpy_length_mismatch_raises(ray_start_regular_shared):
+@pytest.mark.parametrize("is_empty", [False, True])
+def test_with_column_udf_numpy_length_mismatch_raises(
+    ray_start_regular_shared, is_empty
+):
     """Verify mismatched-length NumPy UDF outputs raise instead of broadcasting."""
 
     @udf(return_dtype=DataType.int64())
     def wrong_length_numpy(x: pa.Array) -> np.ndarray:
         return np.array([10, 20], dtype=np.int64)
 
-    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    if is_empty:
+        ds = ray.data.from_arrow(pa.table({"x": pa.array([], type=pa.int64())}))
+    else:
+        ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+
     with pytest.raises((RayTaskError, UserCodeException)):
         ds.with_column("y", wrong_length_numpy(col("x"))).take_all()
-
-    empty_ds = ray.data.from_arrow(pa.table({"x": pa.array([], type=pa.int64())}))
-    with pytest.raises((RayTaskError, UserCodeException)):
-        empty_ds.with_column("y", wrong_length_numpy(col("x"))).take_all()
 
 
 if __name__ == "__main__":
