@@ -1023,7 +1023,7 @@ def read_audio(
             with a custom callback to read only selected partitions of a dataset.
         partitioning: A :class:`~ray.data.datasource.partitioning.Partitioning` object
             that describes how paths are organized. Defaults to ``None``.
-        include_paths: If ``True``, include the path to each image. File paths are
+        include_paths: If ``True``, include the path to each audio file. File paths are
             stored in the ``'path'`` column.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
             that are not found. Defaults to False.

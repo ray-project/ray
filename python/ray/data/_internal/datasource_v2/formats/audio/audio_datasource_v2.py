@@ -10,9 +10,18 @@ from typing_extensions import override
 from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
     FileStreamDatasourceV2,
 )
-from ray.data._internal.datasource_v2.formats.audio.audio_reader import AUDIO_SCHEMA
+from ray.data._internal.datasource_v2.common.size_estimators import (
+    SamplingInMemorySizeEstimator,
+)
+from ray.data._internal.datasource_v2.formats.audio.audio_reader import (
+    AUDIO_SCHEMA,
+    AudioReader,
+)
 from ray.data._internal.datasource_v2.formats.audio.audio_scanner import AudioScanner
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
+    InMemorySizeEstimator,
+)
 from ray.data._internal.util import _check_import
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import Partitioning
@@ -54,6 +63,15 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
             include_paths=include_paths,
             shuffle=shuffle,
         )
+
+    @override
+    def _size_estimator(self) -> InMemorySizeEstimator:
+        """Size read tasks by decoded memory, not bytes on disk.
+
+        Compressed formats such as MP3 and FLAC decode to many times their
+        encoded size. This reads one file to measure that ratio.
+        """
+        return SamplingInMemorySizeEstimator(AudioReader(filesystem=self._filesystem))
 
     @override
     def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:

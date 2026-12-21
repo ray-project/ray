@@ -17,7 +17,7 @@ from ray.data._internal.datasource_v2.formats.audio.audio_reader import (
 from ray.data._internal.datasource_v2.formats.audio.audio_scanner import (
     AudioScanner,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 soundfile = pytest.importorskip("soundfile")
 
@@ -35,16 +35,8 @@ def _amplitude(channels: int, samples: int) -> np.ndarray:
     )
 
 
-def _manifest(*paths: Path) -> FileManifest:
-    return FileManifest.construct_manifest(
-        paths=[str(path) for path in paths],
-        sizes=[path.stat().st_size for path in paths],
-        chunk_metadatas=[None] * len(paths),
-    )
-
-
 def _read(reader: AudioReader, *paths: Path) -> pa.Table:
-    return pa.concat_tables(list(reader.read(_manifest(*paths))))
+    return pa.concat_tables(list(reader.read(manifest_of(*paths))))
 
 
 def test_reader_yields_one_row_per_file_with_channels_first(tmp_path):
@@ -89,10 +81,23 @@ def test_datasource_plans_fixed_schema_without_opening_files(tmp_path):
     path.write_bytes(b"not audio")
     datasource = AudioDatasourceV2([str(tmp_path)])
 
-    schema = datasource.infer_schema(_manifest(path))
+    schema = datasource.infer_schema(manifest_of(path))
 
     assert schema == AUDIO_SCHEMA
     assert isinstance(datasource.create_scanner(schema), AudioScanner)
+
+
+def test_datasource_sizes_read_tasks_by_decoded_bytes(tmp_path):
+    path = _write_wav(tmp_path / "a.wav", _amplitude(2, 4000), 8000)
+    datasource = AudioDatasourceV2([str(tmp_path)])
+
+    (estimate,) = datasource._size_estimator().estimate_in_memory_sizes(
+        manifest_of(path)
+    )
+
+    # float32 samples plus the sample rate, not the file's on-disk bytes.
+    assert estimate == pytest.approx(2 * 4000 * 4, rel=0.1)
+    assert estimate != path.stat().st_size
 
 
 if __name__ == "__main__":
