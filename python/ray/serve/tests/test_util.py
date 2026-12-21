@@ -728,6 +728,37 @@ async def test_semaphore_dynamic_max_value():
     assert sema._value == 0
 
 
+@pytest.mark.asyncio
+async def test_semaphore_decrease_max_value_with_queued_waiters():
+    """Decreasing max_value must not wake queued waiters until _value drops below it."""
+    current_max = 2
+    sema = Semaphore(get_value_fn=lambda: current_max)
+
+    await sema.acquire()
+    await sema.acquire()
+
+    waiter = asyncio.create_task(sema.acquire())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    # Lower the cap below the current number of holders.
+    current_max = 1
+
+    # First release drops _value from 2 to 1 (still at cap), so waiter stays queued.
+    sema.release()
+    await asyncio.sleep(0)
+    assert sema._value == 1
+    assert not waiter.done()
+
+    # Second release drops _value below 1, waking the waiter.
+    sema.release()
+    assert await waiter is True
+    assert sema._value == 1
+
+    sema.release()
+    assert sema._value == 0
+
+
 if __name__ == "__main__":
     import sys
 
