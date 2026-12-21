@@ -1521,6 +1521,109 @@ def test_deploy_config_rejects_custom_ingress_request_router(ray_shutdown):
     wait_for_condition(deploy_failed)
 
 
+@pytest.mark.parametrize("router_times_out", [False, True])
+def test_router_application_cancels_abandoned_route_call(
+    ray_shutdown, router_times_out
+):
+    """Serve cancels the router's route handler when HAProxy closes the routing
+    call, after the route timeout or once the client goes away."""
+    ray.init(num_cpus=8)
+    serve.start()
+    router_api = FastAPI()
+
+    @serve.deployment
+    @serve._router_application
+    @serve.ingress(router_api)
+    class Router:
+        def __init__(self):
+            self._started = False
+            self._cancelled = False
+
+        @router_api.post("/internal/route")
+        async def route(self):
+            self._started = True
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self._cancelled = True
+                raise
+
+        def get_state(self):
+            return self._started, self._cancelled
+
+    route_timeout_s = 2 if router_times_out else 60
+    handle = serve.run(
+        Router.bind()._with_router_route_timeout(route_timeout_s),
+        name="router",
+        route_prefix="/",
+    )
+    wait_for_condition(
+        lambda: "/" in httpx.get("http://localhost:8000/-/routes").json()
+    )
+
+    if router_times_out:
+        response = httpx.post("http://localhost:8000/v1/chat", timeout=30)
+        assert response.headers["x-serve-reason"] == "router_timeout"
+    else:
+        with socket.create_connection(("localhost", 8000)) as client:
+            client.sendall(
+                b"POST /v1/chat HTTP/1.1\r\nHost: serve\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            wait_for_condition(lambda: handle.get_state.remote().result()[0])
+
+    wait_for_condition(
+        lambda: handle.get_state.remote().result() == (True, True), timeout=10
+    )
+
+
+@pytest.mark.parametrize("declarative", [False, True])
+def test_router_application_target_has_no_public_route(ray_shutdown, declarative):
+    """Only a router application reaches an application marked as its target.
+    A request to the target's own route prefix gets a 404, and doesn't fall
+    through to the router's shorter prefix."""
+    ray.init(num_cpus=8)
+    serve.start()
+    module = "ray.serve.tests.test_config_files.router_application_target"
+    if declarative:
+        _get_global_client().deploy_apps(
+            ServeDeploySchema.model_validate(
+                {
+                    "applications": [
+                        {
+                            "name": "target",
+                            "route_prefix": "/target",
+                            "import_path": f"{module}.target_app",
+                        },
+                        {
+                            "name": "router",
+                            "route_prefix": "/",
+                            "import_path": f"{module}.router_app",
+                        },
+                    ]
+                }
+            )
+        )
+    else:
+        from ray.serve.tests.test_config_files import router_application_target
+
+        serve.run(
+            router_application_target.target_app, name="target", route_prefix="/target"
+        )
+        serve.run(router_application_target.router_app, name="router", route_prefix="/")
+
+    def routed_through_router():
+        response = httpx.post("http://localhost:8000/v1/chat", timeout=10)
+        assert response.status_code == 200, response.text
+        assert response.json()["path"] == "/target/v1/chat"
+        return True
+
+    wait_for_condition(routed_through_router, timeout=60)
+    response = httpx.post("http://localhost:8000/target/v1/chat", timeout=10)
+    assert response.status_code == 404, response.text
+    assert httpx.get("http://localhost:8000/-/routes").json() == {"/": "router"}
+
+
 @pytest.mark.parametrize("router_scaled_to_zero", [False, True])
 def test_router_application_dispatches_across_applications(
     ray_shutdown, router_scaled_to_zero

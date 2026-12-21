@@ -7,9 +7,13 @@ import pyarrow.parquet as pq
 import pytest
 
 from ray.data._internal.datasource.lerobot_datasource import (
+    _build_schema,
+    _decode_image_frames,
+    _join_under_root,
     _LeRobotRoot,
     _prepare_delta_segment,
     _read_lerobot_segment,
+    _resolve_paths,
 )
 from ray.data._internal.object_extensions.arrow import (
     AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
@@ -159,6 +163,63 @@ def test_prepare_delta_segment_rejects_invalid_inputs(
     )
     with pytest.raises(exc_type, match=match):
         _prepare_delta_segment(root, full, ep_slice)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("../x", id="parent_dir"),
+        pytest.param("a/../../x", id="nested_parent_dir"),
+        pytest.param("/abs/x", id="absolute"),
+        pytest.param("..\\x", id="backslash_parent_dir"),
+    ],
+)
+def test_join_under_root_rejects_paths_outside_root(path):
+    with pytest.raises(ValueError, match="outside the dataset root"):
+        _join_under_root("/ds", path)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(
+            lambda root, episodes: _build_schema(
+                episodes, "../x", [], [], root.fs, root.fs_root
+            ),
+            id="schema",
+        ),
+        pytest.param(
+            lambda root, episodes: _resolve_paths(
+                root._replace(data_path="../x"), episodes
+            ),
+            id="data_path",
+        ),
+        pytest.param(
+            lambda root, episodes: _resolve_paths(
+                root._replace(video_keys=["cam"], video_path="../x"), episodes
+            ),
+            id="video_path",
+        ),
+        pytest.param(
+            lambda root, episodes: _decode_image_frames(
+                root._replace(image_keys=["cam"]),
+                pa.table({"cam": [{"bytes": None, "path": "../x"}]}),
+            ),
+            id="image_path",
+        ),
+    ],
+)
+def test_every_dataset_supplied_path_is_checked(tmp_path, read):
+    episodes = pa.table(
+        {
+            "data/chunk_index": [0],
+            "data/file_index": [0],
+            "videos/cam/chunk_index": [0],
+            "videos/cam/file_index": [0],
+        }
+    )
+    with pytest.raises(ValueError, match="outside the dataset root"):
+        read(_make_root(tmp_path), episodes)
 
 
 if __name__ == "__main__":

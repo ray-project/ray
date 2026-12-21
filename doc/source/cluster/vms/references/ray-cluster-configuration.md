@@ -1072,6 +1072,8 @@ Not available. The vSphere provider manages cluster capacity through its VM serv
 :::{tab-item} Local
 The `host:port` address of the coordinator server for an automatically managed local cluster. Setting this field selects coordinator-managed mode; Ray ignores `provider.head_ip`, `provider.worker_ips`, and `provider.external_head_ip` if they are also present. The top-level `max_workers` field is required, and `min_workers` defaults to `0`.
 
+With token authentication on, the coordinator server requires the token. See {ref}`Ray clusters on remote virtual machines <token-auth-remote-vms>`.
+
 * **Required:** Yes, unless both `provider.head_ip` and `provider.worker_ips` are set
 * **Importance:** High
 * **Type:** String

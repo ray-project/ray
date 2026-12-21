@@ -1,9 +1,12 @@
 import asyncio
+import base64
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from fastapi import FastAPI
 
 from ray import serve
 from ray.llm._internal.serve.core.configs.llm_config import (
@@ -20,13 +23,27 @@ from ray.llm._internal.serve.core.ingress.builder import (
 )
 from ray.llm._internal.serve.core.ingress.ingress import OpenAiIngress
 from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    KV_TRANSFER_PARAMS_HEADER,
+)
+from ray.llm._internal.serve.serving_patterns.prefill_decode import (
+    builder as pd_builder,
+)
 from ray.llm._internal.serve.serving_patterns.prefill_decode.builder import (
     PDServingArgs,
     build_pd_openai_app,
+    build_pd_router_app,
+)
+from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_router import (
+    LLMPDRouter,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDDecodeServer,
     PDPrefillServer,
+)
+from ray.serve._private.constants import (
+    RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
+    SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
 )
 from ray.serve._private.http_util import SERVE_SESSION_ID
 
@@ -78,21 +95,33 @@ class _FakePrefillHandle:
         return self._method("completions")
 
 
-@pytest.mark.asyncio
-async def test_forwards_lora_id():
-    """Both P/D engines must resolve the adapter selected for the request."""
+def _pd_server(cls):
+    """A P/D server with the default connector backend, without an engine."""
     from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
         DefaultConnectorBackend,
     )
 
-    server = PDDecodeServer.__new__(PDDecodeServer)
+    server = cls.__new__(cls)
     server._llm_config = LLMConfig(
         model_loading_config=ModelLoadingConfig(model_id="test-model")
     )
     server._llm_config._kv_connector_backend = DefaultConnectorBackend(
         server._llm_config
     )
+    return server
+
+
+def _decode_server() -> PDDecodeServer:
+    """A decode server with a fake prefill handle, without an engine."""
+    server = _pd_server(PDDecodeServer)
     server._prefill_handle = _FakePrefillHandle()
+    return server
+
+
+@pytest.mark.asyncio
+async def test_forwards_lora_id():
+    """Both P/D engines must resolve the adapter selected for the request."""
+    server = _decode_server()
 
     async def _fake_super_completions(self, req, raw_info):
         return _aiter(["decode-chunk"])
@@ -116,6 +145,194 @@ async def test_forwards_lora_id():
     assert (
         server._prefill_handle.calls[0]["multiplexed_model_id"] == multiplexed_model_id
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pd_router_target, header, client_params, decode_params, prefill_calls",
+    [
+        # The router ran prefill: decode with its params.
+        (True, {"remote_engine_id": "router"}, None, {"remote_engine_id": "router"}, 0),
+        # The router ran no prefill: serve the request here, ignoring the
+        # client's params.
+        (True, None, {"remote_host": "client"}, None, 0),
+        # No P/D router routes to this deployment: ignore the header and run
+        # prefill as usual.
+        (
+            False,
+            {"remote_engine_id": "client"},
+            None,
+            {"remote_engine_id": "prefill-1"},
+            1,
+        ),
+    ],
+)
+async def test_router_transfer_params_header(
+    pd_router_target, header, client_params, decode_params, prefill_calls
+):
+    server = _decode_server()
+    server._pd_router_target = pd_router_target
+    decoded = []
+
+    async def _fake_super_completions(self, req, raw_info):
+        decoded.append(req.kv_transfer_params)
+        return _aiter(["decode-chunk"])
+
+    request = CompletionRequest(model="test-model", prompt="hi")
+    request.kv_transfer_params = client_params
+    value = base64.b64encode(json.dumps(header).encode()).decode() if header else ""
+    raw_request_info = SimpleNamespace(headers={KV_TRANSFER_PARAMS_HEADER: value})
+    with patch.object(LLMServer, "completions", _fake_super_completions):
+        chunks = [c async for c in server._pd_handle_request(request, raw_request_info)]
+
+    assert chunks == ["decode-chunk"]
+    assert decoded == [decode_params]
+    assert len(server._prefill_handle.calls) == prefill_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pd_router_target, header, decode_params",
+    [
+        # The router ran prefill: decode with its params, keeping the prompt
+        # token IDs.
+        (
+            True,
+            {"remote_engine_id": "prefill-1"},
+            {"prompt_token_ids": [1, 2], "remote_engine_id": "prefill-1"},
+        ),
+        # The router ran no prefill: serve the request here.
+        (True, None, {"prompt_token_ids": [1, 2]}),
+        # No P/D router routes to this deployment: ignore the header.
+        (False, {"remote_engine_id": "client"}, {"prompt_token_ids": [1, 2]}),
+    ],
+)
+async def test_messages_decode_with_router_transfer_params(
+    pd_router_target, header, decode_params
+):
+    """vLLM's /v1/messages handler on a decode replica decodes with the KV
+    transfer params the router sent in a header."""
+    decoded = []
+
+    async def create_chat_completion(request, raw_request):
+        decoded.append(request.kv_transfer_params)
+        return "decode-response"
+
+    app = FastAPI()
+    serving = SimpleNamespace(create_chat_completion=create_chat_completion)
+    app.state.anthropic_serving_messages = serving
+
+    async def build_engine_app(self):
+        return app
+
+    server = _decode_server()
+    server._pd_router_target = pd_router_target
+    with patch.object(LLMServer, "__serve_build_asgi_app__", build_engine_app):
+        await server.__serve_build_asgi_app__()
+
+    # The handler converts the messages request to chat, then calls this.
+    request = ChatCompletionRequest(
+        model="test-model", messages=[{"role": "user", "content": "hi"}]
+    )
+    request.kv_transfer_params = {"prompt_token_ids": [1, 2]}
+    value = base64.b64encode(json.dumps(header).encode()).decode() if header else ""
+    raw_request = SimpleNamespace(headers={KV_TRANSFER_PARAMS_HEADER: value})
+    response = await serving.create_chat_completion(request, raw_request)
+
+    assert response == "decode-response"
+    assert decoded == [decode_params]
+
+
+@pytest.mark.asyncio
+async def test_prefill_runs_messages_as_chat():
+    """P prefills a messages request as the chat request the decode replica's
+    engine converts it to, on the router's prompt token IDs."""
+    server = _pd_server(PDPrefillServer)
+    converted = []
+
+    async def messages_to_chat_request(payload):
+        converted.append(payload)
+        return ChatCompletionRequest(
+            model="test-model", messages=[{"role": "user", "content": "hi"}]
+        )
+
+    server.engine = SimpleNamespace(messages_to_chat_request=messages_to_chat_request)
+    prefilled = []
+
+    async def chat(request):
+        prefilled.append(request)
+        return _aiter(
+            [SimpleNamespace(kv_transfer_params={"remote_engine_id": "prefill-1"})]
+        )
+
+    server.chat = chat
+    body = {
+        "model": "test-model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    result = await server.prefill(
+        SimpleNamespace(**body), "/v1/messages", request_token_ids=[1, 2, 3]
+    )
+
+    assert result == {"remote_engine_id": "prefill-1"}
+    assert converted == [body]
+    (request,) = prefilled
+    assert request.max_tokens == 1
+    assert request.kv_transfer_params["do_remote_decode"] is True
+    assert request.kv_transfer_params["prompt_token_ids"] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, split",
+    [
+        ("/v1/chat/completions", True),
+        ("/v1/completions", True),
+        ("/v1/messages", True),
+        ("/v1/responses", False),
+    ],
+)
+async def test_pd_router_splits_generation_routes(path, split):
+    """The P/D router runs prefill for chat, completions and messages requests.
+    A decode replica serves any other route by itself."""
+    router = LLMPDRouter.__new__(LLMPDRouter)
+    router._handle = None
+    router._backend_app_name = "pd-backend"
+    prefills = []
+
+    async def tokenize(payload, request_path):
+        return [1, 2, 3]
+
+    async def run_prefill(path, payload, token_ids, session_id):
+        prefills.append(path)
+        return {"remote_engine_id": "prefill-1"}
+
+    async def pick_replica(handle, payload, token_ids):
+        return None, None, "decode-1", None
+
+    router._tokenize = tokenize
+    router._run_prefill = run_prefill
+    router._pick_replica = pick_replica
+    router._build_request_headers = lambda **kwargs: {}
+
+    async def body():
+        return json.dumps(
+            {
+                "model": "test-model",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode()
+
+    request = SimpleNamespace(
+        headers={SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER: path}, body=body
+    )
+    decision = await router.route_request(request)
+
+    assert prefills == ([path] if split else [])
+    headers = decision[RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD]
+    assert bool(headers[KV_TRANSFER_PARAMS_HEADER]) is split
 
 
 class TestPDServingArgs:
@@ -1066,6 +1283,99 @@ class TestBuildPDOpenaiApp:
         assert ingress_deployment.ray_actor_options["num_cpus"] == 8
         assert ingress_deployment.ray_actor_options["memory"] == 4096
         assert ingress_deployment._deployment_config.max_ongoing_requests == 300
+
+
+def _pd_router_llm_config(kv_connector="NixlConnector", kv_aware=True, **kv_transfer):
+    return {
+        "model_loading_config": {"model_id": "test-model"},
+        "engine_kwargs": {
+            "kv_transfer_config": {
+                "kv_connector": kv_connector,
+                "kv_role": "kv_both",
+                **kv_transfer,
+            }
+        },
+        "deployment_config": {
+            "request_router_config": {
+                "request_router_class": "ray.serve.llm.request_router.KVAwareRouter"
+            }
+        }
+        if kv_aware
+        else {},
+    }
+
+
+@pytest.fixture
+def router_app_cluster(monkeypatch):
+    """HAProxy and direct streaming on, which the P/D router app needs."""
+    monkeypatch.setattr(pd_builder, "RAY_SERVE_ENABLE_HA_PROXY", True)
+    monkeypatch.setattr(pd_builder, "RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING", True)
+
+
+@pytest.mark.parametrize(
+    "router_args,backend_app_name,route_timeout_s",
+    [
+        ({}, "pd-backend", 600),
+        ({"backend_app_name": "pd-qwen", "route_timeout_s": 900}, "pd-qwen", 900),
+    ],
+)
+def test_pd_router_app_backend_and_route_timeout(
+    router_app_cluster, router_args, backend_app_name, route_timeout_s
+):
+    """The P/D router routes to the named backend application. HAProxy waits
+    route_timeout_s for its decision, and its replicas drain for as long."""
+    llm_config = _pd_router_llm_config()
+    app = build_pd_router_app(
+        {"prefill_config": llm_config, "decode_config": llm_config, **router_args}
+    )
+
+    router = app._bound_deployment
+    assert router.init_kwargs["backend_app_name"] == backend_app_name
+    assert app._router_route_timeout_s == route_timeout_s
+    assert router._deployment_config.graceful_shutdown_timeout_s == route_timeout_s
+
+
+_MORIIO_FIRST = {
+    "kv_connector": "MultiConnector",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {"kv_connector": "MoRIIOConnector"},
+            {"kv_connector": "NixlConnector"},
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "flag_off,prefill,decode,match",
+    [
+        ("RAY_SERVE_ENABLE_HA_PROXY", {}, {}, "requires HAProxy"),
+        ("RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING", {}, {}, "direct streaming"),
+        (None, {"kv_aware": False}, {}, "the prefill config"),
+        (None, {}, {"kv_aware": False}, "the decode config"),
+        (
+            None,
+            {"kv_connector": "MoRIIOConnector"},
+            {"kv_connector": "MoRIIOConnector"},
+            "support MoRIIOConnector",
+        ),
+        (None, _MORIIO_FIRST, _MORIIO_FIRST, "support MoRIIOConnector"),
+    ],
+)
+def test_pd_router_app_rejects_unsupported_setups(
+    router_app_cluster, monkeypatch, flag_off, prefill, decode, match
+):
+    """The router app doesn't build where it would fail every request, or
+    where the backend would run prefill again for every request."""
+    if flag_off:
+        monkeypatch.setattr(pd_builder, flag_off, False)
+    with pytest.raises(ValueError, match=match):
+        build_pd_router_app(
+            {
+                "prefill_config": _pd_router_llm_config(**prefill),
+                "decode_config": _pd_router_llm_config(**decode),
+            }
+        )
 
 
 if __name__ == "__main__":

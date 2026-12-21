@@ -52,6 +52,7 @@ from benchmark import (  # noqa: E402
     Benchmark,
     ObjectStoreMemorySampler,
     _get_spilled_bytes_total,
+    benchmark_job_config,
 )
 
 # Per-worker default batch count.
@@ -355,7 +356,12 @@ def run_once(args: argparse.Namespace) -> Dict[str, float]:
     if args.push_based_split:
         from ray.train._internal.push_based_data_config import PushBasedDataConfig
 
-        dataset_config = PushBasedDataConfig()
+        # Ray Data lineage reconstruction doesn't cover an equal split. Every
+        # worker stops after `num_batches`, so uneven shards don't change what
+        # the train loop runs.
+        dataset_config = PushBasedDataConfig(
+            equal=not args.ray_data_lineage_reconstruction
+        )
 
     trainer = TorchTrainer(
         train_loop_per_worker=train_loop,
@@ -496,6 +502,17 @@ def main() -> None:
         help="Shard the dataset with the push-based streaming split.",
     )
     p.add_argument(
+        "--ray-data-lineage-reconstruction",
+        action="store_true",
+        help=(
+            "Start the job with Ray Data lineage reconstruction, which tracks "
+            "every push of the push-based split. The push split then splits "
+            "unequally. The pull-based split isn't tracked, and Ray Core "
+            "lineage reconstruction is off for the whole job, so pull runs "
+            "have no lineage reconstruction."
+        ),
+    )
+    p.add_argument(
         "--compare-pull-push",
         action="store_true",
         help=(
@@ -519,6 +536,20 @@ def main() -> None:
     args = p.parse_args()
     if args.compare_pull_push and args.push_based_split:
         p.error("--compare-pull-push already runs the push-based split.")
+    if args.ray_data_lineage_reconstruction and not (
+        args.push_based_split or args.compare_pull_push
+    ):
+        p.error("--ray-data-lineage-reconstruction only tracks the push-based split.")
+    if args.ray_data_lineage_reconstruction and args.mock:
+        p.error("--ray-data-lineage-reconstruction needs a dataset, not --mock.")
+
+    if args.ray_data_lineage_reconstruction:
+        from ray.job_config import JobConfig
+
+        # Ray Data lineage reconstruction is gated on this job config. It also
+        # turns Ray Core lineage reconstruction off for the job.
+        ray.init(job_config=JobConfig(_disable_job_level_lineage_reconstruction=True))
+        assert ray.data.DataContext.get_current().enable_ray_data_reconstruction
 
     print(
         f"config: batch_size={BATCH_SIZE}  "
@@ -599,4 +630,6 @@ def _check_pull_push(comparison: Dict[str, float], args: argparse.Namespace) -> 
 
 
 if __name__ == "__main__":
+    # Start Ray explicitly so the job config applies (see benchmark_job_config).
+    ray.init(job_config=benchmark_job_config())
     main()
