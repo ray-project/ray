@@ -23,6 +23,7 @@ keeps them to what a pull needs:
 
 import ipaddress
 import socket
+import threading
 import urllib.parse
 import urllib.request
 from typing import List, Optional, Set, Union
@@ -73,6 +74,8 @@ class RegistryGuard:
         # pull. None until the first connection.
         self._registry_peers: Set[_Address] = set()
         self._local_registry: Optional[bool] = None
+        # A pull downloads layers on several threads, which share the guard.
+        self._lock = threading.Lock()
         self._opener = urllib.request.OpenerDirector()
         for handler in (
             urllib.request.ProxyHandler(),
@@ -146,26 +149,27 @@ class RegistryGuard:
             addresses: List[_Address] = [_address(info[4][0]) for info in infos]
         else:
             addresses = [_address(peer)]
-        for address in addresses:
-            denied = self._denied_address(address)
-            if peer is not None and host == self._registry_host:
-                if self._local_registry is None:
-                    self._local_registry = denied
-                # A local registry's later connections stay local, and a
-                # remote one's stay off the denied destinations: either way,
-                # a name that resolves elsewhere mid-pull is refused.
-                if denied == self._local_registry:
-                    self._registry_peers.add(address)
+        with self._lock:
+            for address in addresses:
+                denied = self._denied_address(address)
+                if peer is not None and host == self._registry_host:
+                    if self._local_registry is None:
+                        self._local_registry = denied
+                    # A local registry's later connections stay local, and a
+                    # remote one's stay off the denied destinations: either
+                    # way, a name that resolves elsewhere mid-pull is refused.
+                    if denied == self._local_registry:
+                        self._registry_peers.add(address)
+                        continue
+                elif not denied or address in self._registry_peers:
                     continue
-            elif not denied or address in self._registry_peers:
-                continue
-            raise RegistryDestinationError(
-                f"Refused to fetch {_display(url)!r} for a pull from registry "
-                f"'{self._registry_host}': the connection reached {address}, "
-                "where neither sandboxes nor image pulls may go (cloud "
-                "metadata, loopback, the Kubernetes API, or "
-                "RAY_SANDBOX_EGRESS_DENY)."
-            )
+                raise RegistryDestinationError(
+                    f"Refused to fetch {_display(url)!r} for a pull from registry "
+                    f"'{self._registry_host}': the connection reached {address}, "
+                    "where neither sandboxes nor image pulls may go (cloud "
+                    "metadata, loopback, the Kubernetes API, or "
+                    "RAY_SANDBOX_EGRESS_DENY)."
+                )
 
     def _connection_class(self, base, request: urllib.request.Request):
         guard = self

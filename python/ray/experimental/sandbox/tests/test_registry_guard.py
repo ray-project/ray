@@ -215,6 +215,46 @@ def test_local_registry_stays_local(monkeypatch):
             guard._check(url, peer)
 
 
+def test_concurrent_first_registry_connections_agree(monkeypatch):
+    """Layer downloads share a pull's guard. When two threads make its first
+    registry connections at once, one to a denied address and one to a public
+    one, the first decides what kind of registry it is and the other is
+    refused, as if they had run one after the other."""
+    guard = _guard(monkeypatch)
+    first_checking = threading.Event()
+    second_done = threading.Event()
+    denied_address = guard._denied_address
+
+    def slow_denied_address(address):
+        if not first_checking.is_set():
+            # Give the second thread time to decide first, which only a
+            # guard without a lock lets it do.
+            first_checking.set()
+            second_done.wait(timeout=0.5)
+        return denied_address(address)
+
+    monkeypatch.setattr(guard, "_denied_address", slow_denied_address)
+    refused = []
+
+    def connect(peer):
+        try:
+            guard._check("https://registry.example/v2/", peer)
+        except RegistryDestinationError:
+            refused.append(peer)
+
+    first = threading.Thread(target=connect, args=("127.0.0.1",))
+    first.start()
+    assert first_checking.wait(timeout=5)
+    second = threading.Thread(target=connect, args=("203.0.113.5",))
+    second.start()
+    second.join(timeout=0.2)
+    if not second.is_alive():
+        second_done.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert refused == ["203.0.113.5"]
+
+
 def test_proxied_requests_check_the_name_where_it_resolves(monkeypatch):
     guard = _guard(monkeypatch)
     guard._check("https://registry.example/v2/", None)
