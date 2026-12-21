@@ -869,6 +869,8 @@ Remote URIs support `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz` archive formats. Su
 The `smart_open`, `boto3`, `google-cloud-storage`, `azure-storage-blob`, and `azure-identity` packages aren't installed by default, and specifying them in the `pip` section of your `runtime_env` isn't sufficient. The relevant packages must already be installed on all nodes of the cluster when Ray starts.
 :::
 
+For private HTTP or HTTPS packages, see {ref}`Kerberos authentication <runtime-env-kerberos>` and {ref}`other authentication methods <runtime-env-auth>`.
+
 ### Verify remote archive integrity
 
 To verify a remote archive before extraction, append `#sha256=<64 hexadecimal characters>` to its URI. Calculate the digest before you upload the archive, or obtain it from a trusted source. For compressed archives, hash the compressed file.

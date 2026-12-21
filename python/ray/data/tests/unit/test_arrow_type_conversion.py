@@ -192,6 +192,33 @@ def test_infer_type_does_not_leak_memory(dtype):
     assert after - before < margin_of_error, memory_string(after - before)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float16",
+        "float32",
+        "float64",
+        "timedelta64[ns]",
+        "timedelta64[s]",
+    ],
+)
+def test_infer_type_numeric_ndarray_matches_pyarrow(dtype):
+    ndarray = np.arange(10).astype(dtype)
+
+    assert _infer_pyarrow_type(ndarray) == pa.infer_type(ndarray)
+    assert _infer_pyarrow_type(ndarray[::2]) == pa.infer_type(ndarray[::2])
+    assert convert_to_pyarrow_array(ndarray, "c").equals(pa.array(ndarray))
+
+
 def test_pa_infer_type_failing_to_infer():
     # Represent a single column that will be using `ArrowPythonObjectExtension` type
     # to ser/de native Python objects into bytes

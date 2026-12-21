@@ -1339,7 +1339,6 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
     const std::vector<ObjectID> &contained_object_ids,
     ObjectID *object_id,
     std::shared_ptr<Buffer> *data,
-    bool intended_put,
     bool inline_small_object,
     const std::optional<std::string> &tensor_transport) {
   auto status = WaitForActorRegistered(contained_object_ids);
@@ -1365,15 +1364,14 @@ Status CoreWorker::CreateOwnedAndIncrementLocalRef(
                                                            free_actor_object_callback_);
   }
 
-  status = plasma_store_provider_->Create(
-      metadata,
-      data_size,
-      *object_id,
-      /*owner_address=*/rpc_address_,
-      intended_put ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
-      data,
-      /*created_by_worker=*/true,
-      is_experimental_mutable_object);
+  status = plasma_store_provider_->Create(metadata,
+                                          data_size,
+                                          *object_id,
+                                          /*owner_address=*/rpc_address_,
+                                          ProducerFreedCallbackWorkerId(),
+                                          data,
+                                          /*created_by_worker=*/true,
+                                          is_experimental_mutable_object);
   if (!status.ok()) {
     RemoveLocalReference(*object_id);
     return status;
@@ -1432,14 +1430,8 @@ Status CoreWorker::ExperimentalChannelSetError(const ObjectID &object_id) {
   return experimental_mutable_object_provider_->SetError(object_id);
 }
 
-Status CoreWorker::SealOwned(const ObjectID &object_id,
-                             bool pin_object,
-                             bool intended_put) {
-  auto status = SealExisting(object_id,
-                             pin_object,
-                             ObjectID::Nil(),
-                             /*owner_address=*/nullptr,
-                             /*record_producer=*/intended_put);
+Status CoreWorker::SealOwned(const ObjectID &object_id, bool pin_object) {
+  auto status = SealExisting(object_id, pin_object, ObjectID::Nil());
   if (status.ok()) {
     return status;
   }
@@ -1454,8 +1446,7 @@ Status CoreWorker::SealOwned(const ObjectID &object_id,
 Status CoreWorker::SealExisting(const ObjectID &object_id,
                                 bool pin_object,
                                 const ObjectID &generator_id,
-                                const std::unique_ptr<rpc::Address> &owner_address,
-                                bool record_producer) {
+                                const std::unique_ptr<rpc::Address> &owner_address) {
   RAY_RETURN_NOT_OK(plasma_store_provider_->Seal(object_id));
   if (pin_object) {
     // Tell the raylet to pin the object **after** it is created.
@@ -1464,7 +1455,7 @@ Status CoreWorker::SealExisting(const ObjectID &object_id,
         owner_address != nullptr ? *owner_address : rpc_address_,
         {object_id},
         generator_id,
-        record_producer ? ProducerFreedCallbackWorkerId() : WorkerID::Nil(),
+        ProducerFreedCallbackWorkerId(),
         [this, object_id](const Status &status, const rpc::PinObjectIDsReply &reply) {
           // RPC to the local raylet should never fail.
           if (!status.ok()) {

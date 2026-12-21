@@ -15,6 +15,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
+    Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -182,10 +184,8 @@ class ShuffleHandle(TypedDict, total=False):
     node_id: str
     # First schema the task saw; types an empty partition's output.
     schema: Optional["pa.Schema"]
-    # Disk sort runs only: the chunk records as [C, 2] (offset, length) with
-    # their first keys, the key sample, and the run's totals.
-    chunk_index: "np.ndarray"
-    chunk_first_keys: "pa.Table"
+    # Disk sort runs only: the key sample and the run's totals. The chunk
+    # index stays on the mapper's node (``_write_run_index``).
     key_sample: "pa.Table"
     run_num_rows: int
     run_decoded_bytes: int
@@ -642,7 +642,8 @@ def _make_flight_server(host: str, base_dir: str):
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
 class ShuffleFileServer:
     """Per-node file fetch service: owns an Arrow Flight server that serves
-    byte-ranges of local shuffle files to remote reducers.
+    byte-ranges of local shuffle files to remote reducers. For the disk sort
+    it also cuts its node's runs to a reducer's key range (``run_ranges``).
 
     One per (shuffle, node), pinned with NodeAffinity. Created and owned by
     the driver-side ``DiskHashShuffleRegroupOp`` when the first mapper handle
@@ -661,45 +662,110 @@ class ShuffleFileServer:
         # Unique per actor process; Ray re-runs __init__ on every restart, so
         # this changes on restart. Reducers compare it to detect a restart.
         self._incarnation = uuid.uuid4().hex
+        # Run file name -> its chunk index, read from disk on first use.
+        self._run_indexes: Dict[str, _RunIndex] = {}
 
     def endpoint(self) -> _Endpoint:
         return _Endpoint(self._host, self._port, self._incarnation)
 
+    def run_ranges(
+        self, paths: List[str], key_range: "_KeyRange"
+    ) -> List[Tuple[int, int]]:
+        """Return, for each sorted run file in ``paths``, the ``(offset,
+        length)`` of the chunk records that can hold rows of ``key_range``;
+        length 0 when none can."""
+        ranges = []
+        for path in paths:
+            name = os.path.basename(path)
+            index = self._run_indexes.get(name)
+            if index is None:
+                index = _read_run_index(os.path.join(self.base_dir, name))
+                self._run_indexes[name] = index
+            ranges.append(key_range.chunk_range(index))
+        return ranges
+
+
+_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S = 60.0
+
 
 @ray.remote(num_cpus=0)
-def _cleanup_shuffle_dir(map_dir: str, reduce_dir: str) -> None:
-    """Best-effort ``rmtree`` of this shuffle's map + reduce staging dirs. Pinned
-    to its node with ``NodeAffinity(soft=False)``: on a live node it runs there;
-    if the node is gone the task just fails."""
+def _cleanup_shuffle_dir(
+    map_dir: str,
+    reduce_dir: str,
+    completion_refs: Tuple[ray.ObjectRef, ...],
+) -> None:
+    """Best-effort cleanup after in-flight shuffle tasks terminate.
+
+    Pinned to the node with NodeAffinity(soft=False).
+    """
     import shutil
 
+    # Remove existing directories before waiting, since the cleanup task
+    # may be terminated if the driver exits while the wait is pending.
     shutil.rmtree(map_dir, ignore_errors=True)
     shutil.rmtree(reduce_dir, ignore_errors=True)
 
+    if completion_refs:
+        # Completion refs may contain cancellation errors. Wait for readiness
+        # instead of fetching their values. Bound the wait in case a task
+        # cannot be cancelled.
+        _, pending_refs = ray.wait(
+            list(completion_refs),
+            num_returns=len(completion_refs),
+            timeout=_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
+            fetch_local=False,
+        )
 
-def teardown_disk_shuffle(shuffle_nodes: Iterable[Tuple[str, str]]) -> None:
-    """Remove the shuffle directories of every ``(shuffle_id, node_id)`` in
-    ``shuffle_nodes`` on that node. Called once from the regroup operator's
-    teardown, when no reducer can still need the files. The node's
-    ``ShuffleFileServer`` is owned by the regroup operator and killed there;
-    serving a removed directory is harmless, so the two need no ordering.
+        if pending_refs:
+            logger.warning(
+                "Timed out waiting for %d disk shuffle task(s) to finish "
+                "before cleanup.",
+                len(pending_refs),
+            )
+
+        # Remove directories that may have been created after the initial
+        # cleanup by tasks still completing cancellation.
+        shutil.rmtree(map_dir, ignore_errors=True)
+        shutil.rmtree(reduce_dir, ignore_errors=True)
+
+
+def teardown_disk_shuffle(
+    shuffle_nodes: Iterable[Tuple[str, str]],
+    completion_refs: Tuple[ray.ObjectRef, ...] = (),
+) -> None:
+    """Remove the shuffle directories on their respective nodes.
+
+    Cleanup tasks remove existing directories immediately and repeat the
+    cleanup after in-flight shuffle tasks terminate. The driver uses a
+    bounded ray.wait() so pending cleanup tasks can continue asynchronously
+    after teardown returns.
     """
     cleanup_refs = []
+
     for shuffle_id, node_id in shuffle_nodes:
         try:
             map_dir, reduce_dir = disk_shuffle_dirs(shuffle_id)
+
             cleanup_refs.append(
                 _cleanup_shuffle_dir.options(
                     scheduling_strategy=NodeAffinitySchedulingStrategy(
                         node_id, soft=False
                     ),
-                ).remote(map_dir, reduce_dir)
+                ).remote(
+                    map_dir,
+                    reduce_dir,
+                    completion_refs,
+                )
             )
         except Exception:
             pass
 
     if cleanup_refs:
-        ray.wait(cleanup_refs, num_returns=len(cleanup_refs), timeout=5.0)
+        ray.wait(
+            cleanup_refs,
+            num_returns=len(cleanup_refs),
+            timeout=5.0,
+        )
 
 
 # =============================================================================
@@ -711,6 +777,39 @@ def teardown_disk_shuffle(shuffle_nodes: Iterable[Tuple[str, str]]) -> None:
 # concurrent fetch threads.
 _ENDPOINT_CACHE: Dict[str, _Endpoint] = {}
 _ENDPOINT_CACHE_LOCK = threading.Lock()
+
+
+def _get_file_server(shuffle_id: str, node_id: str):
+    """Look up a node's ``ShuffleFileServer`` by its actor name."""
+    try:
+        return ray.get_actor(
+            _file_server_name(shuffle_id, node_id),
+            namespace=_SHUFFLE_FILE_SERVER_NAMESPACE,
+        )
+    except ValueError as e:
+        # Actor name isn't registered (never created or cleaned up)
+        raise ShuffleFileServerAnomalyError(
+            f"ShuffleFileServer on node {node_id} not found in namespace: {e}"
+        ) from e
+
+
+def _get_file_server_reply(ref: "ray.ObjectRef", node_id: str) -> Any:
+    """``ray.get`` a ``ShuffleFileServer`` call's result."""
+    try:
+        return ray.get(ref)
+    except ActorDiedError as e:
+        # Ray restarts the actor on mid-life death, so an ActorDiedError
+        # reaching us means init failure or external ray.kill.
+        raise ShuffleFileServerAnomalyError(
+            f"ShuffleFileServer on node {node_id} is dead: {e}"
+        ) from e
+    except ActorUnschedulableError as e:
+        # Pinned node is gone; soft=False can't relocate the actor.
+        raise ShuffleFileServerAnomalyError(
+            f"ShuffleFileServer on node {node_id} is unschedulable "
+            f"(node likely dead): {e}"
+        ) from e
+
 
 # --------------------------------------------------------- fetch routing types
 # Named containers for reducer fetch orchestration. ``slots=True`` keeps
@@ -868,30 +967,8 @@ def _fetch_from_file_server(
             ep = _ENDPOINT_CACHE.get(key)
         if ep is not None:
             return ep
-        try:
-            server = ray.get_actor(
-                _file_server_name(shuffle_id, node_id),
-                namespace=_SHUFFLE_FILE_SERVER_NAMESPACE,
-            )
-        except ValueError as e:
-            # Actor name isn't registered (never created or cleaned up)
-            raise ShuffleFileServerAnomalyError(
-                f"ShuffleFileServer on node {node_id} not found in namespace: {e}"
-            ) from e
-        try:
-            ep = cast(_Endpoint, ray.get(server.endpoint.remote()))
-        except ActorDiedError as e:
-            # Ray restarts the actor on mid-life death, so an ActorDiedError
-            # reaching us means init failure or external ray.kill.
-            raise ShuffleFileServerAnomalyError(
-                f"ShuffleFileServer on node {node_id} is dead: {e}"
-            ) from e
-        except ActorUnschedulableError as e:
-            # Pinned node is gone; soft=False can't relocate the actor.
-            raise ShuffleFileServerAnomalyError(
-                f"ShuffleFileServer on node {node_id} is unschedulable "
-                f"(node likely dead): {e}"
-            ) from e
+        server = _get_file_server(shuffle_id, node_id)
+        ep = cast(_Endpoint, _get_file_server_reply(server.endpoint.remote(), node_id))
         with _ENDPOINT_CACHE_LOCK:
             _ENDPOINT_CACHE[key] = ep
         return ep
@@ -1001,7 +1078,7 @@ class _PartitionInput(NamedTuple):
     """One upstream input's share of a partition, from its node or run table."""
 
     # One source per node (its whole partition file) or, for a run table, per
-    # sorted run (the chunks overlapping the partition's key range).
+    # sorted run (the chunks that can hold the partition's key range).
     sources: List[_SourceRef]
     # map_id -> attempt token the regroup committed; ``_decode_records``
     # keeps only records carrying it.
@@ -1019,7 +1096,7 @@ def _partition_input(
     committed size), the committed attempt tokens and the schema. A run
     table (disk sort) gives one source per run instead, see
     ``_run_partition_input``."""
-    if "ranges_by_run" in table:
+    if "runs" in table:
         return _run_partition_input(cast(_RunTable, table), partition_id)
     table = cast(_NodeTable, table)
     sources: List[_SourceRef] = []
@@ -1041,7 +1118,127 @@ def _partition_input(
 
 # ------------------------------------------------------------- disk sort runs
 # A sort map task writes its sorted input whole, as chunk records, since the
-# boundaries come later; the regroup then cuts each run per partition.
+# boundaries come later. The chunk index stays next to the run, and each
+# reducer has the run's file server cut it to the reducer's key range.
+
+_RUN_INDEX_SUFFIX = ".idx"
+
+
+def _write_run_index(
+    run_path: str, chunk_index: "np.ndarray", chunk_first_keys: pa.Table
+) -> None:
+    """Write a run's chunk index next to the run file: one row per chunk
+    record with its first key and, as the last two columns, its ``(offset,
+    length)`` in the file."""
+    index = chunk_first_keys.append_column(
+        "__chunk_offset__", pa.array(chunk_index[:, 0])
+    ).append_column("__chunk_length__", pa.array(chunk_index[:, 1]))
+    with open(run_path + _RUN_INDEX_SUFFIX, "wb") as f:
+        f.write(_encode_shard(index, None))
+
+
+class _RunIndex(NamedTuple):
+    """A sorted run's chunk index, in the form ``_KeyRange.chunk_range``
+    searches: the ``(offset, length)`` of each chunk record in file order,
+    and each chunk's first key, one array per key column.
+
+    A key column is a NumPy array when Arrow converts it to a native dtype,
+    else (strings, for one) the Arrow array itself, since a NumPy array of
+    Python objects takes several times the memory.
+    """
+
+    offsets: "np.ndarray"
+    lengths: "np.ndarray"
+    key_columns: Dict[str, Union["np.ndarray", pa.Array]]
+    has_nulls: Dict[str, bool]
+
+
+def _read_run_index(run_path: str) -> _RunIndex:
+    """Read back ``_write_run_index``."""
+    from ray.data.block import BlockColumnAccessor
+
+    with open(run_path + _RUN_INDEX_SUFFIX, "rb") as f:
+        index = _read_ipc(f.read(), None)
+    num_key_columns = index.num_columns - 2
+    key_columns, has_nulls = {}, {}
+    for name in index.column_names[:num_key_columns]:
+        column = index.column(name)
+        column = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
+        values = BlockColumnAccessor.for_column(column).to_numpy()
+        key_columns[name] = column if values.dtype == object else values
+        has_nulls[name] = column.null_count > 0 or (
+            values.dtype.kind == "f" and bool(np.isnan(values).any())
+        )
+    return _RunIndex(
+        offsets=index.column(num_key_columns).to_numpy(),
+        lengths=index.column(num_key_columns + 1).to_numpy(),
+        key_columns=key_columns,
+        has_nulls=has_nulls,
+    )
+
+
+def _first_index(start: int, end: int, predicate: Callable[[int], bool]) -> int:
+    """The first index in ``[start, end)`` where ``predicate`` holds, or
+    ``end``; ``predicate`` must hold from that index on."""
+    while start < end:
+        mid = (start + end) // 2
+        if predicate(mid):
+            end = mid
+        else:
+            start = mid + 1
+    return start
+
+
+def _first_keys_before(
+    key_columns: List[Union["np.ndarray", pa.Array]],
+    has_nulls: List[bool],
+    bound: Tuple,
+    descending: List[bool],
+) -> int:
+    """How many of a run's chunk first keys sort before ``bound``.
+
+    The same answer as ``find_insertion_index``, which ``_KeyRange.trim``
+    splits by, but an Arrow key column is read one value per binary search
+    step instead of being converted whole on every call.
+    """
+    import pandas as pd
+
+    from ray.data._internal.util import find_insertion_index
+
+    if all(isinstance(column, np.ndarray) for column in key_columns):
+        return find_insertion_index(key_columns, bound, descending, has_nulls=has_nulls)
+    left, right = 0, len(key_columns[0])
+    for column, has_null, value, desc in zip(key_columns, has_nulls, bound, descending):
+        if left == right:
+            return right
+        if isinstance(column, np.ndarray):
+            # The steps of ``find_insertion_index`` for one column.
+            view = column[left:right]
+            if has_null:
+                view = view[~pd.isna(view)]
+            if value is None:
+                return left + len(view)
+            if desc:
+                first = len(view) - np.searchsorted(view[::-1], value, side="right")
+                last = len(view) - np.searchsorted(view[::-1], value, side="left")
+            else:
+                first = np.searchsorted(view, value, side="left")
+                last = np.searchsorted(view, value, side="right")
+            left, right = left + int(first), left + int(last)
+            continue
+        # Nulls sort last within the keys that tie on the columns before.
+        end = right
+        if has_null:
+            end = _first_index(left, right, lambda i: not column[i].is_valid)
+        if value is None:
+            return end
+        if desc:
+            left = _first_index(left, end, lambda i: column[i].as_py() <= value)
+            right = _first_index(left, end, lambda i: column[i].as_py() < value)
+        else:
+            left = _first_index(left, end, lambda i: column[i].as_py() >= value)
+            right = _first_index(left, end, lambda i: column[i].as_py() > value)
+    return right if descending[0] else left
 
 
 class _RunFile(NamedTuple):
@@ -1059,9 +1256,9 @@ class _RunTable(TypedDict):
     shared by every reducer; ``_run_partition_input`` picks one partition
     out of it."""
 
-    # Run file -> [P, 2] ``(offset, length)`` of the chunk records a reducer
-    # for partition ``p`` reads from the file, length 0 when none.
-    ranges_by_run: Dict[_RunFile, "np.ndarray"]
+    # The runs holding rows. A reducer asks each run's file server for the
+    # chunk records of its key range (``ShuffleFileServer.run_ranges``).
+    runs: List[_RunFile]
     committed_token_by_map_id: Dict[int, int]
     schema: Optional["pa.Schema"]
     sort_key: "SortKey"
@@ -1071,71 +1268,41 @@ class _RunTable(TypedDict):
 
 
 def _run_partition_input(table: _RunTable, partition_id: int) -> _PartitionInput:
-    sources: List[_SourceRef] = []
-    for run, ranges in table["ranges_by_run"].items():
-        offset, length = (int(x) for x in ranges[partition_id])
-        if length == 0:
-            continue
-        sources.append(
-            _SourceRef(
-                shuffle_id=run.shuffle_id,
-                node_id=run.node_id,
-                file=_FileRanges(path=run.path, ranges=[(offset, length)]),
-            )
-        )
     boundaries = table["boundaries"]
     lower = boundaries[partition_id - 1] if partition_id > 0 else None
     upper = boundaries[partition_id] if partition_id < len(boundaries) else None
+    key_range = _KeyRange(table["sort_key"], lower, upper)
+    sources: List[_SourceRef] = []
+    # A repeated boundary makes an empty partition, which reads nothing.
+    if lower is None or lower != upper:
+        runs_by_node: Dict[Tuple[str, str], List[_RunFile]] = {}
+        for run in table["runs"]:
+            runs_by_node.setdefault((run.shuffle_id, run.node_id), []).append(run)
+        # Ask every node at once; each cuts its own runs' chunk indexes.
+        replies = [
+            (
+                runs,
+                _get_file_server(shuffle_id, node_id).run_ranges.remote(
+                    [run.path for run in runs], key_range
+                ),
+            )
+            for (shuffle_id, node_id), runs in runs_by_node.items()
+        ]
+        for runs, ref in replies:
+            ranges = _get_file_server_reply(ref, runs[0].node_id)
+            for run, (offset, length) in zip(runs, ranges):
+                if length == 0:
+                    continue
+                sources.append(
+                    _SourceRef(
+                        shuffle_id=run.shuffle_id,
+                        node_id=run.node_id,
+                        file=_FileRanges(path=run.path, ranges=[(offset, length)]),
+                    )
+                )
     return _PartitionInput(
-        sources,
-        table["committed_token_by_map_id"],
-        table["schema"],
-        _KeyRange(table["sort_key"], lower, upper),
+        sources, table["committed_token_by_map_id"], table["schema"], key_range
     )
-
-
-def _run_chunk_ranges(
-    chunk_index: "np.ndarray",
-    chunk_first_keys: pa.Table,
-    boundaries: List[Tuple],
-    sort_key: "SortKey",
-) -> "np.ndarray":
-    """Cut a run's chunk index into one byte range per partition.
-
-    ``chunk_index`` is ``[C, 2]`` ``(offset, length)`` of the run's chunk
-    records in file order and ``chunk_first_keys`` the first key of each.
-    Partition ``p`` may hold rows of the chunks whose first key is below
-    its upper boundary, from the last chunk whose first key is below its
-    lower boundary on (the lower boundary falls inside it), so its range
-    spans those chunks; the first and last of them straddle a boundary and
-    are trimmed by the reducer (``_KeyRange``). A repeated boundary makes
-    an empty partition, which reads nothing.
-    """
-    from ray.data.block import BlockAccessor
-
-    num_partitions = len(boundaries) + 1
-    out = np.zeros((num_partitions, 2), dtype=np.int64)
-    num_chunks = len(chunk_index)
-    if num_chunks == 0:
-        return out
-    if boundaries:
-        pieces = BlockAccessor.for_block(chunk_first_keys)._find_partitions_sorted(
-            boundaries, sort_key
-        )
-        # Number of chunks whose first key precedes each boundary.
-        cuts = np.cumsum([piece.num_rows for piece in pieces[:-1]])
-    else:
-        cuts = np.zeros(0, dtype=np.int64)
-    ends = np.append(cuts, num_chunks)
-    starts = np.concatenate(([0], np.maximum(0, cuts - 1)))
-    for p in range(num_partitions):
-        if 0 < p < num_partitions - 1 and boundaries[p - 1] == boundaries[p]:
-            continue
-        start, end = int(starts[p]), int(ends[p])
-        if start < end:
-            offset = int(chunk_index[start, 0])
-            out[p] = (offset, int(chunk_index[end - 1].sum()) - offset)
-    return out
 
 
 class _KeyRange:
@@ -1154,6 +1321,34 @@ class _KeyRange:
         self._lower = lower
         self._upper = upper
 
+    def chunk_range(self, index: _RunIndex) -> Tuple[int, int]:
+        """The ``(offset, length)`` of the chunk records of one run that can
+        hold rows of the range; length 0 when none can.
+
+        Those are the chunks whose first key is below ``upper``, from the last
+        chunk whose first key is below ``lower`` on (``lower`` falls inside
+        it). The first and last of them straddle a bound and are trimmed by
+        the reducer (``trim``). ``lower == upper`` is an empty range.
+        """
+        num_chunks = len(index.offsets)
+        if num_chunks == 0 or (self._lower is not None and self._lower == self._upper):
+            return 0, 0
+        columns = self._sort_key.get_columns()
+        key_columns = [index.key_columns[column] for column in columns]
+        has_nulls = [index.has_nulls[column] for column in columns]
+
+        def chunks_before(bound: Tuple) -> int:
+            return _first_keys_before(
+                key_columns, has_nulls, bound, self._sort_key.get_descending()
+            )
+
+        start = 0 if self._lower is None else max(0, chunks_before(self._lower) - 1)
+        end = num_chunks if self._upper is None else chunks_before(self._upper)
+        if start >= end:
+            return 0, 0
+        offset = int(index.offsets[start])
+        return offset, int(index.offsets[end - 1] + index.lengths[end - 1]) - offset
+
     def trim(self, tables: List[pa.Table]) -> List[pa.Table]:
         """Drop the rows outside the range from one run's consecutive chunks."""
         if not tables:
@@ -1167,17 +1362,23 @@ class _KeyRange:
 
     def trim_records(self, records: List[Tuple[int, pa.Table]]) -> List[pa.Table]:
         """Trim decoded ``(map_id, chunk)`` records sorted by map id, run by
-        run, keeping their order."""
+        run, into one sorted table per run (a zero-copy concatenation)."""
         out: List[pa.Table] = []
         run: List[pa.Table] = []
         run_id: Optional[int] = None
+
+        def flush() -> None:
+            trimmed = self.trim(run)
+            if trimmed:
+                out.append(pa.concat_tables(trimmed))
+
         for map_id, table in records:
             if map_id != run_id and run:
-                out.extend(self.trim(run))
+                flush()
                 run = []
             run_id = map_id
             run.append(table)
-        out.extend(self.trim(run))
+        flush()
         return out
 
 

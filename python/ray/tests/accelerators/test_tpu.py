@@ -9,6 +9,7 @@ import requests
 
 import ray
 from ray._private.accelerators import TPUAcceleratorManager, tpu
+from ray._private.resource_and_label_spec import ResourceAndLabelSpec
 from ray._private.test_utils import mock_accelerator_detection
 
 
@@ -1078,6 +1079,92 @@ def test_get_current_process_visible_accelerator_ids(monkeypatch):
     assert TPUAcceleratorManager.get_current_process_visible_accelerator_ids() == [
         str(i) for i in range(4)
     ]
+
+
+@pytest.mark.parametrize(
+    "visible_chips, resource_per_chip, expected",
+    [
+        pytest.param("3,0,1,2", "1", ["0", "1", "2", "3"], id="unsorted_full_rpc1"),
+        pytest.param("3,1", "2", ["2", "3", "6", "7"], id="unsorted_partial_rpc2"),
+        pytest.param(" 3, 0, 1, 2, ", "1", ["0", "1", "2", "3"], id="whitespace_rpc1"),
+        pytest.param("2,0,2", "1", ["0", "2"], id="duplicates_rpc1"),
+        pytest.param("10,2", "1", ["2", "10"], id="numeric_multidigit_rpc1"),
+        pytest.param("none", "invalid", [], id="no_valid_index_skips_rpc_validation"),
+        pytest.param("-1,2,bad,0", "2", ["0", "1", "4", "5"], id="mixed_invalid_rpc2"),
+    ],
+)
+def test_get_current_process_visible_accelerator_ids_canonical(
+    monkeypatch, visible_chips, resource_per_chip, expected
+):
+    """TPU_VISIBLE_CHIPS is deduplicated, sorted numerically, and ignores non-decimal tokens."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, visible_chips)
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
+    assert (
+        TPUAcceleratorManager.get_current_process_visible_accelerator_ids() == expected
+    )
+
+
+def test_get_current_process_visible_accelerator_ids_invalid_rpc_raises(monkeypatch):
+    """Non-empty valid TPU_VISIBLE_CHIPS still validates RAY_TPU_RESOURCE_PER_CHIP."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0")
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "0")
+    with pytest.raises(
+        ValueError, match="RAY_TPU_RESOURCE_PER_CHIP must be a positive integer"
+    ):
+        TPUAcceleratorManager.get_current_process_visible_accelerator_ids()
+
+
+def test_resource_and_label_spec_deduplicates_visible_tpu_chips(monkeypatch):
+    """Duplicate chip indices do not inflate the node's TPU count."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2,0,2")
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    for env_var in (
+        tpu.GKE_TPU_NAME_ENV_VAR,
+        tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR,
+        tpu.GKE_TPU_TOPOLOGY_ENV_VAR,
+        tpu.GKE_TPU_WORKER_ID_ENV_VAR,
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(tpu, "_get_tpu_metadata", lambda key: None)
+
+    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=8):
+        spec = ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={}).resolve(
+            is_head=True
+        )
+        assert spec.to_resource_dict().get("TPU") == 4
+
+        # Three raw tokens x 2 devices is 6 IDs before deduplication and 4 after,
+        # so requesting 6 must exceed the visible set.
+        with pytest.raises(ValueError, match="Attempting to start raylet with 6 TPU"):
+            ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={"TPU": 6}).resolve(
+                is_head=True
+            )
+
+
+def test_tpu_worker_unsorted_visible_chips_concurrent_half_hosts(
+    shutdown_only, monkeypatch
+):
+    """Two concurrent half-host actors receive the chip pairs {0,1} and {2,3}."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0,1,2")
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+    monkeypatch.delenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, raising=False)
+    monkeypatch.delenv(tpu.NOSET_TPU_VISIBLE_CHIPS_ENV_VAR, raising=False)
+    ray.init(resources={"TPU": 4})
+
+    @ray.remote(resources={"TPU": 2})
+    class HalfHostWorker:
+        def inspect(self):
+            return {
+                "ids": sorted(
+                    ray.get_runtime_context().get_accelerator_ids()["TPU"], key=int
+                ),
+                "chips": os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR),
+            }
+
+    actors = [HalfHostWorker.remote(), HalfHostWorker.remote()]
+    infos = ray.get([a.inspect.remote() for a in actors])
+    assert sorted(i["ids"] for i in infos) == [["0", "1"], ["2", "3"]]
+    assert sorted(i["chips"] for i in infos) == ["0,1", "2,3"]
 
 
 def test_get_tpu_resource_per_chip(monkeypatch):
