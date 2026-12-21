@@ -1,9 +1,11 @@
 import asyncio
 import glob
+import inspect
 import json
 import os
 import shutil
 import sys
+from typing import TYPE_CHECKING, List
 from unittest.mock import patch
 
 import pytest
@@ -11,9 +13,31 @@ import pytest
 import ray
 from ray._private.test_utils import check_call_ray
 from ray.util.tracing.setup_local_tmp_tracing import setup_tracing, spans_dir
-from ray.util.tracing.tracing_helper import _enable_tracing
+from ray.util.tracing.tracing_helper import _enable_tracing, _inject_tracing_into_class
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 setup_tracing_path = "ray.util.tracing.setup_local_tmp_tracing:setup_tracing"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="Requires deferred annotations")
+def test_actor_trace_signature_forward_references():
+    class Actor:
+        def method(self, items: List["Path"], count=1, **kwargs) -> List["Path"]:
+            return items
+
+    wrapped = _inject_tracing_into_class(Actor)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(wrapped))
+    signature = inspect.signature(restored.method)
+    assert isinstance(signature.parameters["items"].annotation, str)
+    assert isinstance(signature.return_annotation, str)
+    assert isinstance(restored.method.__annotations__["items"], str)
+    assert isinstance(restored.method.__annotations__["return"], str)
+    bound = signature.bind(None, [], _ray_trace_ctx={})
+    bound.apply_defaults()
+    assert bound.arguments["count"] == 1
+    assert bound.arguments["_ray_trace_ctx"] == {}
 
 
 @pytest.fixture()
