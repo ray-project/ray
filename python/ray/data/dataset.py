@@ -48,7 +48,11 @@ from ray.data._internal.datasource.iceberg_datasink import IcebergDatasink
 from ray.data._internal.datasource.image_datasink import ImageDatasink
 from ray.data._internal.datasource.json_datasink import JSONDatasink
 from ray.data._internal.datasource.kafka_datasink import KafkaDatasink
-from ray.data._internal.datasource.lance_datasink import LanceDatasink
+from ray.data._internal.datasource.lance_datasink import (
+    _DEFAULT_MIN_ROWS_PER_FILE as _LANCE_DEFAULT_MIN_ROWS_PER_FILE,
+    DEFAULT_MAX_ROWS_PER_FILE as _LANCE_DEFAULT_MAX_ROWS_PER_FILE,
+    LanceDatasink,
+)
 from ray.data._internal.datasource.mongo_datasink import MongoDatasink
 from ray.data._internal.datasource.numpy_datasink import NumpyDatasink
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
@@ -6801,8 +6805,10 @@ class Dataset:
         *,
         schema: Optional["pyarrow.Schema"] = None,
         mode: SaveMode = SaveMode.CREATE,
-        min_rows_per_file: int = 1024 * 1024,
-        max_rows_per_file: int = 64 * 1024 * 1024,
+        min_rows_per_file: Optional[int] = _LANCE_DEFAULT_MIN_ROWS_PER_FILE,
+        max_rows_per_file: Optional[int] = _LANCE_DEFAULT_MAX_ROWS_PER_FILE,
+        min_bytes_per_file: Optional[int] = None,
+        max_bytes_per_file: Optional[int] = None,
         data_storage_version: Optional[str] = None,
         storage_options: Optional[Dict[str, Any]] = None,
         table_id: Optional[List[str]] = None,
@@ -6834,11 +6840,23 @@ class Dataset:
             mode: The write mode using SaveMode enum:
                 SaveMode.CREATE, SaveMode.APPEND, or SaveMode.OVERWRITE.
                 Namespace-backed writes currently support only SaveMode.CREATE.
-            min_rows_per_file: The minimum number of rows per file.
-            max_rows_per_file: The maximum number of rows per file.
+            min_rows_per_file: The minimum number of rows to bundle for each write task.
+                Defaults to ``1024 * 1024`` when ``min_bytes_per_file`` is not set.
+                Pass ``None`` to disable row-based write bundling. Cannot be used with
+                ``min_bytes_per_file``.
+            max_rows_per_file: The maximum number of rows per Lance data file.
+            min_bytes_per_file: [Experimental] The minimum in-memory size, in bytes,
+                of input blocks to combine for each write task. This must be a positive
+                integer. Ray Data combines small input blocks until their total
+                in-memory size reaches this value. Operator fusion is disabled when
+                this parameter is set. Cannot be used with an explicit
+                ``min_rows_per_file``.
+            max_bytes_per_file: The soft maximum number of bytes written per Lance data
+                file before rolling over to a new fragment. If ``None``, uses Lance's
+                default (90 GiB).
             data_storage_version: The version of the data storage format to use. Newer versions are more
                 efficient but require newer versions of lance to read.  The default is
-                "legacy" which will use the legacy v1 version.  See the user guide
+                chosen by Lance when ``None``.  See the user guide
                 for more details.
             storage_options: The storage options for the writer. Default is None.
             table_id: The table identifier as a list of strings, used with namespace params.
@@ -6858,6 +6876,8 @@ class Dataset:
             mode=mode,
             min_rows_per_file=min_rows_per_file,
             max_rows_per_file=max_rows_per_file,
+            min_bytes_per_file=min_bytes_per_file,
+            max_bytes_per_file=max_bytes_per_file,
             data_storage_version=data_storage_version,
             storage_options=storage_options,
             table_id=table_id,
