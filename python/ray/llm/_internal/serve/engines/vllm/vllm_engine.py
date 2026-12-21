@@ -363,7 +363,9 @@ class VLLMEngine(LLMEngine):
             init_tokenization_bypass_counter()
         # Publishes request lifecycle events to every LLMRouter.
         self._lifecycle_publisher = (
-            LifecyclePublisher() if is_kv_aware(self.llm_config) else None
+            LifecyclePublisher()
+            if is_kv_aware(self.llm_config) and try_import("dynamo.llm")
+            else None
         )
 
         # vLLM Integration points. Will be set through .start()
@@ -515,10 +517,9 @@ class VLLMEngine(LLMEngine):
                 ),
                 dp_rank=self.llm_config.engine_kwargs.get("data_parallel_rank") or 0,
             )
-            if lifecycle_endpoint is not None:
-                self._routing_stats[KV_LIFECYCLE_METADATA_KEY] = {
-                    "endpoint": lifecycle_endpoint
-                }
+            self._routing_stats[KV_LIFECYCLE_METADATA_KEY] = {
+                "endpoint": lifecycle_endpoint
+            }
 
         self._running = True
         if is_model_express(self.llm_config):

@@ -29,18 +29,9 @@ class LifecyclePublisher:
     def __init__(self):
         self._publisher: Optional["WorkerSequenceEventPublisher"] = None
 
-    def start(self, worker_id: int, dp_rank: int) -> Optional[str]:
-        """Bind a publisher and return the endpoint to advertise.
-
-        Returns None, publishing nothing, if ai-dynamo is not installed.
-        """
-        try:
-            from dynamo.llm import WorkerSequenceEventPublisher
-        except ImportError:
-            logger.warning(
-                "ai-dynamo is not installed; not publishing KV lifecycle events."
-            )
-            return None
+    def start(self, worker_id: int, dp_rank: int) -> str:
+        """Bind a publisher and return the endpoint to advertise."""
+        from dynamo.llm import WorkerSequenceEventPublisher
 
         self._publisher = WorkerSequenceEventPublisher(
             model_name=SELECTION_MODEL_NAME,
