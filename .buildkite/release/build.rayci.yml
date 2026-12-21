@@ -25,6 +25,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
       cuda:
         - "12.3.2-cudnn9"
         - "13.0.0-cudnn"
@@ -119,6 +120,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON_VERSION: "{{array.python}}"
       GPU: "{{array.gpu}}"
@@ -177,6 +179,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
 
   - name: ray-llm-anyscale-cuda-build
     label: "wanda: ray-llm-anyscale py{{array.python}} {{array.gpu}}"
