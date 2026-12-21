@@ -748,6 +748,21 @@ RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE = get_env_int(
     "RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE", 1
 )
 
+# The longest a replica, having sent the proxy a chunk of a streamed HTTP response, gathers
+# the next ones to send them together. It saves the proxy work when many responses stream
+# at once. A response's first chunk and its end are never held back. 0 sends every chunk
+# as soon as possible.
+RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS = get_env_float_non_negative(
+    "RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS", 100.0
+)
+
+# A replica's budget of batches a second for its streamed HTTP responses. Each gathers
+# chunks for its share of the budget, up to the timeout above, so with few responses
+# streaming, a chunk is rarely held back. 0 has each wait the timeout.
+RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S = get_env_float_non_negative(
+    "RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S", 5000.0
+)
+
 # Feature flag to fail the deployment if the rank is not set.
 # TODO (abrar): Remove this flag after the feature is stable.
 RAY_SERVE_FAIL_ON_RANK_ERROR = get_env_bool("RAY_SERVE_FAIL_ON_RANK_ERROR", "0")

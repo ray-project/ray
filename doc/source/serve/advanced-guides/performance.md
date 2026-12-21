@@ -106,6 +106,15 @@ Ray Serve's request router probes replicas for their queue lengths to make intel
 - `RAY_SERVE_MAX_QUEUE_LENGTH_RESPONSE_DEADLINE_S`: The maximum timeout (in seconds) for queue length responses. When retrying with exponential backoff, the deadline increases but is capped at this value. Default is `1.0`.
 - `RAY_SERVE_QUEUE_LENGTH_CACHE_TIMEOUT_S`: How long (in seconds) cached queue length information from replicas is considered valid. After this timeout, the cache entry expires and the router must probe the replica again. Default is `10.0`.
 
+### Tune how replicas gather streamed HTTP chunks
+
+When a replica streams many HTTP responses at once, for example a model's output one token at a time, Ray Serve gathers each response's chunks into fewer, larger messages to the proxy, which cuts the replica's and the proxy's work per chunk. Each streaming response waits for its share of a budget of messages per second for the whole replica, so a replica with few streams sends each chunk as soon as it's ready. A response's first chunk, its end, and WebSocket messages never wait. Ray Serve gathers chunks only for requests that come through its Python proxy, not for requests that HAProxy or another load balancer sends straight to a replica. You can tune this behavior with the following environment variables:
+
+- `RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S`: The budget, in messages per second, that a replica sends the proxy for its streaming responses. Each streaming response waits its share, which is the number of the replica's responses that are gathering chunks divided by this value. Default is `5000`. Set it to `0` to have each streaming response wait the full timeout.
+- `RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS`: The longest time (in milliseconds) that a streaming response waits before it sends the chunks it has. Default is `100`. Set it to `0` to send every chunk as soon as it's ready.
+
+Each replica counts only its own streaming responses, so many replicas that each stream a few responses through the same proxy don't gather chunks.
+
 ### Configure locality-based routing
 
 Ray Serve routes requests to replicas based on locality to reduce network latency. The system applies locality routing in two scenarios: proxy-to-replica communication (HTTP/gRPC requests) and inter-deployment communication (replica-to-replica calls through `DeploymentHandle`).

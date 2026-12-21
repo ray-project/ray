@@ -5,6 +5,7 @@ import logging
 import math
 import pickle
 import socket
+import threading
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
@@ -341,6 +342,187 @@ class MessageQueue(Send):
 
             if wait_for_msg_task is not None and not wait_for_msg_task.done():
                 wait_for_msg_task.cancel()
+
+
+class ResponseBatching:
+    """Share a replica's batch budget among its active HTTP responses.
+
+    After sending a body chunk, a response gathers more chunks for up to
+    `num_streaming / batches_per_s` seconds, capped by `timeout_s`. If it has
+    nothing to send at that deadline, checked once its last batch is sent, it
+    stops counting until its next chunk.
+    """
+
+    def __init__(self, timeout_s: float, batches_per_s: float = 0):
+        """Set the gathering window for the replica's responses.
+
+        Args:
+            timeout_s: Maximum time in seconds to gather chunks. Zero disables
+                waiting for more chunks.
+            batches_per_s: Target batches per second across the replica. Zero
+                gives each stream the full timeout regardless of load.
+        """
+        self.timeout_s = timeout_s
+        self.batches_per_s = batches_per_s
+        self.num_streaming = 0
+
+    def wait_s(self) -> float:
+        """Return this stream's share of the budget, capped by the timeout."""
+        if self.batches_per_s <= 0:
+            return self.timeout_s
+        return min(self.timeout_s, self.num_streaming / self.batches_per_s)
+
+
+def _has_more_body(message: Message) -> bool:
+    return message["type"] == "http.response.body" and message.get("more_body", False)
+
+
+class ASGIResponseQueue:
+    """Pass one response's ASGI messages from user code to the replica's loop.
+
+    Only intermediate HTTP body chunks wait for the batching deadline. The
+    first chunk, the end of the response and non-body messages (including
+    WebSocket messages) never wait for it. Reaching 64 KiB of body data also
+    ends the batch immediately.
+    """
+
+    MAX_GATHERED_BYTES = 64 * 1024
+
+    def __init__(self, *, batching: ResponseBatching, threadsafe: bool = True):
+        """Create the queue on the event loop that consumes its batches.
+
+        Args:
+            batching: The batching policy and active stream count shared by
+                the replica's responses.
+            threadsafe: Whether user code can call `put` from another thread.
+                Set to False only when both sides run on the same loop.
+        """
+        self._loop = asyncio.get_running_loop()
+        self._batching = batching
+        self._threadsafe = threadsafe
+        self._event = asyncio.Event()
+        self._lock = threading.Lock()
+        self._messages: List[Message] = []
+        self._size = 0
+        self._ready = False
+        self._deadline: Optional[float] = None
+        self._timer: Optional[asyncio.TimerHandle] = None
+
+    def put(self, message: Message) -> None:
+        """Enqueue a message on the user thread.
+
+        Args:
+            message: An ASGI response message. The app may reuse the dict
+                after this call returns.
+        """
+        message = dict(message)
+        size = len(message.get("body", b""))
+        more_body = _has_more_body(message)
+        with self._lock:
+            self._messages.append(message)
+            self._size += size
+            if self._ready:
+                return
+            if (
+                self._deadline is not None
+                and self._size < self.MAX_GATHERED_BYTES
+                and more_body
+            ):
+                return
+            self._ready = True
+
+        if self._threadsafe:
+            self._loop.call_soon_threadsafe(self._wake_up)
+        else:
+            self._wake_up()
+
+    def _wake_up(self):
+        if self._ready:
+            self._event.set()
+
+    def _cancel_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._deadline is not None:
+            self._deadline = None
+            self._batching.num_streaming -= 1
+
+    def _flush(self):
+        with self._lock:
+            if self._messages:
+                self._ready = True
+                self._event.set()
+            else:
+                self._cancel_timer()
+
+    def _take_batch(self) -> List[Message]:
+        with self._lock:
+            messages, self._messages = self._messages, []
+            self._ready = False
+            self._size = 0
+            self._event.clear()
+            self._cancel_timer()
+            if messages and _has_more_body(messages[-1]) and self._batching.timeout_s:
+                self._batching.num_streaming += 1
+                self._deadline = self._loop.time() + self._batching.wait_s()
+            return messages
+
+    async def batches(
+        self, call_fut: asyncio.Future
+    ) -> AsyncGenerator[List[Message], None]:
+        """Consume the response on the replica's loop.
+
+        Args:
+            call_fut: The user call producing the messages. Closing this
+                generator early cancels the call if it is still running.
+
+        Yields:
+            List[Message]: The next nonempty batch of ASGI messages, in order.
+
+        Raises:
+            Exception: Propagates the user call's error after yielding all its
+                queued messages.
+            asyncio.CancelledError: If the user call was cancelled.
+        """
+
+        def on_done(_):
+            self._event.set()
+
+        call_fut.add_done_callback(on_done)
+        try:
+            while True:
+                ready = self._event.is_set()
+                await self._event.wait()
+                if (
+                    not call_fut.done()
+                    and self._messages
+                    and self._messages[-1]["type"] != "http.response.body"
+                ):
+                    # Middleware may send the start and body two loop turns apart.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                elif ready:
+                    # An always-ready stream must still give other tasks a turn.
+                    await asyncio.sleep(0)
+
+                finished = call_fut.done()
+                messages = self._take_batch()
+                if messages:
+                    yield messages
+                    if self._deadline is not None:
+                        # Check the deadline only once the batch is sent: until then
+                        # Ray may still be sending it to the proxy; the response isn't idle.
+                        self._timer = self._loop.call_at(self._deadline, self._flush)
+                if finished:
+                    call_fut.result()
+                    return
+        finally:
+            with self._lock:
+                self._cancel_timer()
+            call_fut.remove_done_callback(on_done)
+            if not call_fut.done():
+                call_fut.cancel()
 
 
 class ASGIReceiveProxy:

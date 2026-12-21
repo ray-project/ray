@@ -1,14 +1,26 @@
 import asyncio
+import contextlib
 import pickle
+import queue
 import sys
 import threading
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Callable, Dict, Generator, Optional, Tuple
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Tuple,
+)
 
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, StreamingResponse
 
 import ray.serve._private.replica as replica_module
 from ray import serve
@@ -624,6 +636,153 @@ async def test_http_handler(
         "type": "http.response.body",
         "body": b"Hello b'\"world\"'!",
     }
+
+
+async def _drain(batches: AsyncIterator) -> None:
+    async for _ in batches:
+        pass
+
+
+@pytest.mark.parametrize("run_user_code_in_separate_thread", [False, True])
+@pytest.mark.parametrize("is_direct_ingress", [False, True])
+@pytest.mark.asyncio
+async def test_http_response_batch_timeout(
+    monkeypatch, run_user_code_in_separate_thread: bool, is_direct_ingress: bool
+):
+    """With a batch timeout, chunks after the first are sent together, unless the
+    request came straight to the replica: there's no proxy to save messages."""
+    # Longer than the test: what's held back is sent when the response ends. Without
+    # a budget, a response waits all of it.
+    monkeypatch.setattr(
+        replica_module, "RAY_SERVE_HTTP_RESPONSE_BATCH_TIMEOUT_MS", 3_600_000
+    )
+    monkeypatch.setattr(replica_module, "RAY_SERVE_HTTP_RESPONSE_BATCHES_PER_S", 0)
+    produce: "queue.Queue[Optional[bytes]]" = queue.Queue()
+
+    class Streamer:
+        def __call__(self, request: Request) -> StreamingResponse:
+            # A sync generator, so it can wait for the test from its own thread.
+            return StreamingResponse(iter(produce.get, None))
+
+    wrapper = _make_user_callable_wrapper(
+        Streamer, run_user_code_in_separate_thread=run_user_code_in_separate_thread
+    )
+    await wrapper.initialize_callable()
+    metadata = _make_request_metadata(is_http_request=True, is_streaming=True)
+    metadata.is_direct_ingress = is_direct_ingress
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET",
+        "path": "/",
+        "query_string": b"",
+        "headers": [],
+    }
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    batches = wrapper.call_http_entrypoint(metadata, lambda _: None, scope, receive)
+
+    async def next_bodies() -> List[bytes]:
+        while True:
+            batch = await asyncio.wait_for(anext(batches), timeout=10)
+            bodies = [m["body"] for m in batch if m["type"] == "http.response.body"]
+            if bodies:
+                return bodies
+
+    try:
+        produce.put(b"a")
+        assert await next_bodies() == [b"a"]
+        # The replica's responses share one budget, which counts this one.
+        assert wrapper._response_batching.num_streaming == (
+            0 if is_direct_ingress else 1
+        )
+        produce.put(b"b")
+        if is_direct_ingress:
+            assert await next_bodies() == [b"b"]
+        produce.put(b"c")
+        if is_direct_ingress:
+            assert await next_bodies() == [b"c"]
+        produce.put(None)
+        bodies = [b""] if is_direct_ingress else [b"b", b"c", b""]
+        assert await next_bodies() == bodies
+        assert wrapper._response_batching.num_streaming == 0
+    finally:
+        # A failed check mustn't leave the response unfinished: the user code's thread
+        # would wait for a chunk, and the process couldn't exit.
+        produce.put(None)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(_drain(batches), timeout=10)
+
+
+middleware_app = FastAPI()
+
+
+@middleware_app.middleware("http")
+async def passthrough(request: Request, call_next):
+    return await call_next(request)
+
+
+@serve.ingress(middleware_app)
+class MiddlewareHandler:
+    @middleware_app.get("/")
+    async def handle_root(self) -> str:
+        return "hi"
+
+
+@pytest.mark.asyncio
+async def test_http_response_through_a_middleware_is_one_batch(monkeypatch):
+    """A middleware passes on a response's start and its body a turn or two apart, and
+    the replica still sends them to the proxy together."""
+    wrapper = _make_user_callable_wrapper(
+        MiddlewareHandler, run_user_code_in_separate_thread=False
+    )
+    await wrapper.initialize_callable()
+
+    @dataclass
+    class MockReplicaContext:
+        servable_object: Callable
+
+    monkeypatch.setattr(
+        serve,
+        "get_replica_context",
+        lambda: MockReplicaContext(wrapper.user_callable),
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.1"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "root_path": "",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "headers": [],
+    }
+    asgi_messages = [
+        {"type": "http.request", "body": b"", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive_asgi_messages(_: str):
+        return pickle.dumps(asgi_messages)
+
+    metadata = _make_request_metadata(is_http_request=True, is_streaming=True)
+    batches = [
+        batch
+        async for batch in wrapper.call_http_entrypoint(
+            metadata,
+            lambda _: None,
+            scope,
+            ASGIReceiveProxy(scope, metadata, receive_asgi_messages),
+        )
+    ]
+    # One item for the proxy: the response's start and all of its body.
+    assert len(batches) == 1
+    assert batches[0][0]["type"] == "http.response.start"
+    assert b"".join(m.get("body", b"") for m in batches[0][1:]) == b'"hi"'
 
 
 failing_init_app = FastAPI()
