@@ -30,6 +30,8 @@ from ray.serve.llm import LLMConfig, ModelLoadingConfig, build_openai_app
 from ray.serve.llm.request_router import KVAwareRouter
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
+# KV cache block size the tests count prompt blocks in.
+BLOCK_SIZE = 16
 
 
 def build_kv_config(
@@ -61,6 +63,7 @@ def build_kv_config(
             ),
         ),
         engine_kwargs=dict(
+            block_size=BLOCK_SIZE,
             max_model_len=2048,
             gpu_memory_utilization=0.4,
         ),
