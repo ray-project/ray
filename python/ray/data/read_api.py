@@ -5872,6 +5872,13 @@ def from_arrow(
 
     Returns:
         :class:`~ray.data.Dataset` holding data from the PyArrow tables.
+
+    Raises:
+        UntrustedUnpicklingError: A table has a column stored as
+            ``ray.data.arrow_pickled_object``. Reading it would unpickle its
+            values, which is unsafe if the table came from an untrusted file. To
+            allow it, set ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` on all
+            nodes.
     """
     import builtins
 
@@ -5958,6 +5965,13 @@ def from_arrow_refs(
 
     Returns:
          :class:`~ray.data.Dataset` holding data read from the tables.
+
+    Raises:
+        UntrustedUnpicklingError: A table has a column stored as
+            ``ray.data.arrow_pickled_object``. Reading it would unpickle its
+            values, which is unsafe if the table came from an untrusted file. To
+            allow it, set ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` on all
+            nodes.
     """
     if isinstance(tables, ray.ObjectRef):
         tables = [tables]
@@ -5967,6 +5981,18 @@ def from_arrow_refs(
     if label_selector:
         get_metadata_schema = get_metadata_schema.options(label_selector=label_selector)
     metadata_schema = ray.get([get_metadata_schema.remote(t) for t in tables])
+    import pyarrow as pa
+
+    from ray.data._internal.object_extensions.arrow import (
+        raise_on_pickle_object_schema,
+    )
+
+    # The tables may come from a file the caller read (``pq.read_table``, for
+    # example), so they get the same pickled-object check as a datasource read.
+    with forbid_untrusted_unpickling():
+        for block_metadata in metadata_schema:
+            if isinstance(block_metadata.schema, pa.Schema):
+                raise_on_pickle_object_schema(block_metadata.schema)
     stats = DatasetStats(metadata={"FromArrow": metadata_schema}, parent=None)
     context = DataContext.get_current().copy()
     logical_plan = LogicalPlan(FromArrow(tables, metadata_schema), context)

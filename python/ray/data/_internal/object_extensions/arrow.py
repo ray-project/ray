@@ -27,10 +27,19 @@ def raise_on_pickle_object_columns(table: "pa.Table") -> None:
     extension type was never rebuilt under the guard), such as HuggingFace
     datasets loaded by the user.
     """
+    raise_on_pickle_object_schema(table.schema)
+
+
+def raise_on_pickle_object_schema(schema: "pa.Schema") -> None:
+    """Raise if ``schema`` has a pickled-object column and unpickling is forbidden.
+
+    Like :func:`raise_on_pickle_object_columns`, for callers that hold only the
+    schema of tables built elsewhere (``from_arrow_refs``, for example).
+    """
     if not is_unpickling_forbidden():
         return
     pickle_cols = [
-        field.name for field in table.schema if _contains_pickle_object_type(field.type)
+        field.name for field in schema if _contains_pickle_object_type(field.type)
     ]
     if pickle_cols:
         raise UntrustedUnpicklingError(
