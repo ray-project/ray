@@ -890,7 +890,7 @@ def _task_usage_p95(metric: str, highest_bound: float) -> str:
     )
 
 
-# The highest bucket bounds, see src/ray/core_worker/task_resource_usage_metrics.cc.
+# The highest bucket bounds, see src/ray/core_worker/metrics.h.
 _HIGHEST_CPU_BOUND = 70
 _HIGHEST_MEMORY_BOUND = 512 * 1024**3
 

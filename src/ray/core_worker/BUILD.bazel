@@ -502,7 +502,6 @@ ray_cc_library(
     deps = [
         "//src/ray/observability:metric_interface",
         "//src/ray/protobuf:common_cc_proto",
-        "//src/ray/stats:stats_metric",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/synchronization",

@@ -1259,6 +1259,12 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \return Whether the task has been canceled.
   bool IsTaskCanceled(const TaskID &task_id) const;
 
+  /// Leave what the running normal task used so far out of its resource usage. A worker
+  /// calls this after it loads the task's function for the first time, so that loading,
+  /// which imports modules and happens once per worker, doesn't count toward the task.
+  /// Does nothing unless RAY_enable_task_resource_usage is on.
+  void RestartTaskResourceUsage();
+
   /// True when this thread is running a task that was marked canceled (ray.cancel on
   /// sync actor workers). Safe from periodic / io threads: no-op without job + task.
   bool ShouldInterruptTaskForCancellation() const;

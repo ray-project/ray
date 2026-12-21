@@ -14,13 +14,10 @@
 
 #include "ray/core_worker/task_resource_usage_metrics.h"
 
-#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include "ray/stats/metric.h"
 
 namespace ray {
 namespace core {
@@ -75,57 +72,6 @@ void TaskResourceUsageMetrics::RecordBatch(const Batch &batch) {
       peak_memory_bytes_->Record(usage.peak_memory_bytes(), {{"Name", name}});
     }
   }
-}
-
-std::unique_ptr<TaskResourceUsageMetrics> CreateTaskResourceUsageMetrics() {
-  const std::vector<std::string> tag_keys = {"Name"};
-  // Slightly above the usual core counts, because a task that keeps one core busy uses a
-  // bit more than one in total. With a bound at 1, it would look like it needs 1.5.
-  const std::vector<double> cpu_bounds = {
-      0.1, 0.25, 0.5, 0.75, 1.1, 1.5, 2.2, 3.3, 4.4, 6.6, 8.8, 13, 17.6, 26, 35, 50, 70};
-  // 64 MiB to 512 GiB. Each is 1.41 times the previous one, which limits how far off a
-  // percentile computed from the buckets can be.
-  std::vector<double> memory_bounds;
-  for (int i = 0; i <= 26; i++) {
-    memory_bounds.push_back(std::round(64.0 * 1024 * 1024 * std::pow(2, i / 2.0)));
-  }
-  // Many tasks grow the worker's memory by nothing or by a few MiB. Without buckets
-  // below 64 MiB, a percentile of such growth would come out near 61 MiB, because
-  // Prometheus places values evenly within a bucket.
-  std::vector<double> growth_bounds = {0};
-  for (int mib = 1; mib < 64; mib *= 2) {
-    growth_bounds.push_back(mib * 1024.0 * 1024);
-  }
-  growth_bounds.insert(growth_bounds.end(), memory_bounds.begin(), memory_bounds.end());
-  return std::make_unique<TaskResourceUsageMetrics>(
-      std::make_unique<stats::Histogram>(
-          /*name=*/"task_cpu_cores_avg",
-          /*description=*/
-          "Average number of CPU cores that a task used, including its child processes.",
-          /*unit=*/"",
-          cpu_bounds,
-          tag_keys),
-      std::make_unique<stats::Histogram>(
-          /*name=*/"task_cpu_cores_peak",
-          /*description=*/"Number of CPU cores that a task used in its busiest second.",
-          /*unit=*/"",
-          cpu_bounds,
-          tag_keys),
-      std::make_unique<stats::Histogram>(
-          /*name=*/"task_memory_growth_bytes",
-          /*description=*/
-          "How far the worker's memory, excluding the object store, rose above its level "
-          "at the start of a task.",
-          /*unit=*/"bytes",
-          growth_bounds,
-          tag_keys),
-      std::make_unique<stats::Histogram>(
-          /*name=*/"task_memory_peak_bytes",
-          /*description=*/
-          "Peak memory of the worker, excluding the object store, while a task ran.",
-          /*unit=*/"bytes",
-          memory_bounds,
-          tag_keys));
 }
 
 }  // namespace core

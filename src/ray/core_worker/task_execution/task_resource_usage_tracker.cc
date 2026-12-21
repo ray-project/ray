@@ -141,6 +141,16 @@ void TaskResourceUsageTracker::StartTask() {
   }
 }
 
+void TaskResourceUsageTracker::RestartTask() {
+  {
+    absl::MutexLock lock(&mutex_);
+    if (!start_.has_value()) {
+      return;
+    }
+  }
+  StartTask();
+}
+
 void TaskResourceUsageTracker::Sample() {
   absl::MutexLock lock(&mutex_);
   if (!start_.has_value()) {

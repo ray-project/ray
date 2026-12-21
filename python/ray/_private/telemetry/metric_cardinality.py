@@ -20,7 +20,7 @@ HIGH_CARDINALITY_COUNTER_METRICS: List[str] = [
     "object_recovery_attempts",
 ]
 # High-cardinality histogram metrics. The metrics agent adds up their buckets. Keep the
-# names in sync with src/ray/core_worker/task_resource_usage_metrics.cc.
+# names in sync with src/ray/core_worker/metrics.h.
 TASK_RESOURCE_USAGE_METRICS: List[str] = [
     "task_cpu_cores_avg",
     "task_cpu_cores_peak",

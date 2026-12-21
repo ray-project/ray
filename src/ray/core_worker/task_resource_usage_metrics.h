@@ -78,10 +78,5 @@ class TaskResourceUsageMetrics {
   Batch pending_ ABSL_GUARDED_BY(mutex_);
 };
 
-/// Create the recorder with the metrics that are exported to Prometheus. Their names are
-/// also listed in python/ray/_private/telemetry/metric_cardinality.py, so that the
-/// metrics agent merges the series of all workers on a node.
-std::unique_ptr<TaskResourceUsageMetrics> CreateTaskResourceUsageMetrics();
-
 }  // namespace core
 }  // namespace ray
