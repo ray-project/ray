@@ -62,7 +62,7 @@ HAPROXY_CONFIG_TEMPLATE = """global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log {{ config.log_target }} local0 info
-    stats socket {{ config.socket_path }} mode 666 level admin expose-fd listeners
+    stats socket {{ config.socket_path }} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn {{ config.maxconn }}
     nbthread {{ config.nbthread }}
@@ -283,6 +283,10 @@ frontend http_frontend
     {%- endif %}
     # Static routing based on path prefixes in decreasing length then alphabetical order
 {%- for backend in backends %}
+    {%- if backend.is_router_application_target %}
+    # Only router applications route to this application, so its own path 404s.
+    use_backend default_backend if is_{{ backend.name or 'unknown' }}
+    {%- else %}
     {%- if has_ingress_request_router and backend.ingress_request_router_servers %}
     use_backend {{ backend.name or 'unknown' }}-via-ingress-request-router if is_{{ backend.name or 'unknown' }} { var(txn.via_ingress_request_router) -m found }
     {%- if backend.fallback_server %}
@@ -291,6 +295,7 @@ frontend http_frontend
     {%- endif %}
     {%- endif %}
     use_backend {{ backend.name or 'unknown' }} if is_{{ backend.name or 'unknown' }}
+    {%- endif %}
 {%- endfor %}
     default_backend default_backend
 backend default_backend

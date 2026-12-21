@@ -26,6 +26,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecError,
+    SandboxFileTooLargeError,
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
@@ -368,4 +369,5 @@ __all__ = [
     "SandboxTimeoutError",
     "SandboxExecError",
     "SandboxNotFoundError",
+    "SandboxFileTooLargeError",
 ]

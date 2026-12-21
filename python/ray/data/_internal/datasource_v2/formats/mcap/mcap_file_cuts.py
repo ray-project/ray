@@ -39,6 +39,7 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_task_summary import (
     chunk_start_time,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    REQUIRED_COLUMN_NAMES,
     FileChunk,
     FileManifest,
 )
@@ -223,6 +224,10 @@ def _rows_by_file(manifest: FileManifest) -> Iterator[_FileRows]:
     block = manifest.as_block()
     assert isinstance(block, pa.Table)
     records: List[Optional[bytes]] = block.column(CHUNK_INDEX_COLUMN).to_pylist()
+    # Without the listing's record columns, like ``_task_manifest``: the packer
+    # rejects a bin whose rows disagree on extra columns, and
+    # ``TaskSummaryPartitioner`` already holds the records.
+    required = block.select(list(REQUIRED_COLUMN_NAMES))
     rows_by_path: Dict[str, List[int]] = {}
     for i, path in enumerate(manifest.paths):
         rows_by_path.setdefault(str(path), []).append(i)
@@ -230,7 +235,7 @@ def _rows_by_file(manifest: FileManifest) -> Iterator[_FileRows]:
         yield _FileRows(
             path=path,
             size=int(manifest.file_sizes[rows[0]]),
-            rows=FileManifest(block.take(rows)),
+            rows=FileManifest(required.take(rows)),
             chunks=_chunks(manifest, records, rows),
         )
 
