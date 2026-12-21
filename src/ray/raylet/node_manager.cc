@@ -1097,7 +1097,7 @@ bool NodeManager::ResourceCreateUpdated(const NodeID &node_id,
     if (cluster_resource_scheduler_.GetClusterResourceManager().UpdateResourceCapacity(
             scheduling::NodeID(node_id.Binary()),
             resource_id,
-            createUpdatedResources.Get(resource_id).Double())) {
+            createUpdatedResources.Get(resource_id))) {
       capacity_updated = true;
     }
   }

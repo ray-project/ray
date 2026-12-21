@@ -80,7 +80,7 @@ class ClusterResourceManager {
   /// \return True if the node was newly added or its total capacity changed.
   bool UpdateResourceCapacity(scheduling::NodeID node_id,
                               scheduling::ResourceID resource_id,
-                              double resource_total);
+                              FixedPoint resource_total);
 
   /// Return local resources in human-readable string form.
   std::string GetNodeResourceViewString(scheduling::NodeID node_id) const;

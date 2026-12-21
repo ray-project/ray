@@ -246,7 +246,7 @@ int64_t ClusterResourceManager::NumNodes() const { return nodes_.size(); }
 
 bool ClusterResourceManager::UpdateResourceCapacity(scheduling::NodeID node_id,
                                                     scheduling::ResourceID resource_id,
-                                                    double resource_total) {
+                                                    FixedPoint resource_total) {
   auto it = nodes_.find(node_id);
   bool node_was_new = false;
   if (it == nodes_.end()) {
@@ -255,16 +255,15 @@ bool ClusterResourceManager::UpdateResourceCapacity(scheduling::NodeID node_id,
     node_was_new = true;
   }
 
-  FixedPoint resource_total_fp(resource_total);
   const auto &const_view = it->second.GetLocalView();
   auto local_total = const_view.total.Get(resource_id);
   auto local_available = const_view.GetAvailableSum(resource_id);
-  if (!node_was_new && resource_total_fp == local_total && local_available >= 0) {
+  if (!node_was_new && resource_total == local_total && local_available >= 0) {
     return false;
   }
 
   auto local_view = it->second.GetMutableLocalView();
-  auto diff_capacity = resource_total_fp - local_total;
+  auto diff_capacity = resource_total - local_total;
   auto total = local_total + diff_capacity;
   auto available = local_available + diff_capacity;
   if (total < 0) {

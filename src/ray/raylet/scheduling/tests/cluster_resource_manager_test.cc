@@ -276,4 +276,21 @@ TEST_F(ClusterResourceManagerTest, ResourceIndexConsistencyAndLookup) {
   EXPECT_FALSE(manager->SetNodeLabels(new_node, {}));
 }
 
+TEST_F(ClusterResourceManagerTest, UpdateResourceCapacityPreservesFixedPointPrecision) {
+  // 1.13 converts to 11,299 fixed-point units, while round-tripping through
+  // FixedPoint::Double() truncates back to 11,298 (matching 1.1298) and would
+  // miss the capacity change.
+  const auto frac_res = scheduling::ResourceID("custom_frac");
+  const FixedPoint initial_cap(1.1298);
+  const FixedPoint updated_cap(1.13);
+  ASSERT_NE(initial_cap, updated_cap);
+  ASSERT_EQ(FixedPoint(updated_cap.Double()), initial_cap);
+
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, frac_res, initial_cap));
+  EXPECT_EQ(manager->GetNodeTotalResources(node0, frac_res), initial_cap);
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, frac_res, updated_cap));
+  EXPECT_EQ(manager->GetNodeTotalResources(node0, frac_res), updated_cap);
+  EXPECT_FALSE(manager->UpdateResourceCapacity(node0, frac_res, updated_cap));
+}
+
 }  // namespace ray

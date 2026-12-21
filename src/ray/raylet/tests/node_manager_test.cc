@@ -2612,4 +2612,71 @@ TEST_F(NodeManagerTest, TestConsumeSyncMessagesInfeasibleRescanTriggers) {
   EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 1u);
 }
 
+TEST_F(NodeManagerTest,
+       TestConsumeSyncMessagesFractionalCapacityIncreaseTriggersInfeasibleRescan) {
+  // Regression test for lossy FixedPoint -> double -> FixedPoint truncation in
+  // ResourceCreateUpdated: 1.13 converts to 11,299 fixed-point units, while
+  // FixedPoint(1.13).Double() converts back to 11,298 (matching 1.1298).
+  const double initial_cap = 1.1298;
+  const double updated_cap = 1.13;
+  ASSERT_NE(FixedPoint(initial_cap), FixedPoint(updated_cap));
+  ASSERT_EQ(FixedPoint(FixedPoint(updated_cap).Double()), FixedPoint(initial_cap));
+
+  const NodeID remote_node = NodeID::FromRandom();
+  rpc::GcsNodeAddressAndLiveness remote_info;
+  remote_info.set_node_id(remote_node.Binary());
+  remote_info.set_node_manager_address("10.0.0.21");
+  remote_info.set_node_manager_port(10021);
+  remote_info.set_state(GcsNodeInfo::ALIVE);
+  fake_gcs_client_->fake_node_accessor->AddAliveNode(remote_node);
+  fake_gcs_client_->fake_node_accessor->SetNodeAddressAndLiveness(remote_node,
+                                                                  remote_info);
+
+  auto make_sync_msg = [&](double custom_cap) {
+    syncer::ResourceViewSyncMessage payload;
+    (*payload.mutable_resources_total())["CPU"] = 4.0;
+    (*payload.mutable_resources_available())["CPU"] = 4.0;
+    (*payload.mutable_resources_total())["custom_frac"] = custom_cap;
+    (*payload.mutable_resources_available())["custom_frac"] = custom_cap;
+    std::string serialized;
+    RAY_CHECK(payload.SerializeToString(&serialized));
+    auto msg = std::make_shared<syncer::RaySyncMessage>();
+    msg->set_node_id(remote_node.Binary());
+    msg->set_message_type(syncer::MessageType::RESOURCE_VIEW);
+    msg->set_sync_message(serialized);
+    return msg;
+  };
+
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {make_sync_msg(initial_cap)});
+
+  // Submit a lease whose effective scheduling demand after GetResourceMap() is
+  // 11,299 fixed-point units (FixedPoint(0.8 + 0.33) = 11,300 -> Double() = 1.13 ->
+  // FixedPoint(1.13) = 11,299), which is infeasible while the remote node has
+  // `initial_cap` (11,298 units) and becomes feasible at `updated_cap` (11,299 units).
+  const double lease_req = 0.8 + 0.33;
+  ASSERT_EQ(FixedPoint(FixedPoint(lease_req).Double()), FixedPoint(updated_cap));
+  auto spec = BuildLeaseSpec({{"CPU", 1.0}, {"custom_frac", lease_req}});
+  rpc::RequestWorkerLeaseRequest req;
+  req.mutable_lease_spec()->CopyFrom(spec.GetMessage());
+  rpc::RequestWorkerLeaseReply reply;
+  bool replied = false;
+  node_manager_->HandleRequestWorkerLease(
+      req, &reply, [&](Status, std::function<void()>, std::function<void()>) {
+        replied = true;
+      });
+  ASSERT_FALSE(replied);
+  ASSERT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 1u);
+
+  // Increasing capacity from 1.1298 to 1.13 must be detected as a capacity
+  // change, trigger an infeasible rescan, and schedule the lease on remote_node.
+  const int rescans_before = cluster_lease_manager_->num_infeasible_rescan_passes;
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {make_sync_msg(updated_cap)});
+  EXPECT_EQ(cluster_lease_manager_->num_infeasible_rescan_passes, rescans_before + 1);
+  EXPECT_TRUE(replied);
+  EXPECT_EQ(reply.retry_at_raylet_address().node_id(), remote_node.Binary());
+  EXPECT_EQ(cluster_lease_manager_->GetInfeasibleQueueSize(), 0u);
+}
+
 }  // namespace ray::raylet
