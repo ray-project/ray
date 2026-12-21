@@ -114,6 +114,8 @@ def test_null_boolean_and_string_columns(predicate):
     "predicate,expected_rejection",
     [
         pytest.param(col("r") > 0, True, id="greater"),
+        pytest.param(col("r") == lit(None), True, id="eq_none"),
+        pytest.param(col("r") == col("l"), True, id="eq_column"),
         pytest.param(col("r").is_not_null(), True, id="is_not_null"),
         pytest.param((col("r") > 0) & (col("l") > 0), True, id="and"),
         pytest.param(col("r") != 0, False, id="not_equal"),
@@ -127,12 +129,16 @@ def test_null_rejection_across_backends(predicate, expected_rejection):
     )
     floats = block.to_pandas()
     nullable = floats.astype({"r": "Float64"})
+    objects = floats.assign(r=pd.Series([None] * 3, dtype=object))
 
     # Arrow and nullable pandas comparisons propagate null. With NumPy-backed
     # floats, NaN > 0 is False, so comparing that result to False keeps the row.
+    # Object columns compare a missing value as unequal, as NumPy floats do:
+    # only Python scalars evaluate None == None as True.
     assert block.filter(eval_expr(predicate, block)).to_pylist() == []
     assert nullable[eval_expr(predicate, nullable)].empty
     assert floats[eval_expr(predicate, floats)].empty == expected_rejection
+    assert objects[eval_expr(predicate, objects)].empty == expected_rejection
     assert predicate._is_null_rejecting({"r"}) is expected_rejection
 
 
