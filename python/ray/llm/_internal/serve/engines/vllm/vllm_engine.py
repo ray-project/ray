@@ -515,9 +515,10 @@ class VLLMEngine(LLMEngine):
                 ),
                 dp_rank=self.llm_config.engine_kwargs.get("data_parallel_rank") or 0,
             )
-            self._routing_stats[KV_LIFECYCLE_METADATA_KEY] = {
-                "endpoint": lifecycle_endpoint
-            }
+            if lifecycle_endpoint is not None:
+                self._routing_stats[KV_LIFECYCLE_METADATA_KEY] = {
+                    "endpoint": lifecycle_endpoint
+                }
 
         self._running = True
         if is_model_express(self.llm_config):

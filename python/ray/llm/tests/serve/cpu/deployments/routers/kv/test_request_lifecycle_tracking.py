@@ -12,6 +12,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
     LifecycleEvent,
+    LifecyclePublisher,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.vllm.token_tracking import (
     enable_token_tracking,
@@ -152,6 +153,16 @@ def test_is_kv_aware(request_router_config, expected):
         deployment_config=deployment_config,
     )
     assert is_kv_aware(llm_config) is expected
+
+
+def test_publisher_without_dynamo(monkeypatch):
+    """Without ai-dynamo, the publisher advertises no endpoint and drops events."""
+    monkeypatch.setitem(sys.modules, "dynamo", None)
+    monkeypatch.setitem(sys.modules, "dynamo.llm", None)
+    publisher = LifecyclePublisher()
+    assert publisher.start(worker_id=1, dp_rank=0) is None
+    publisher.publish("r", FINISHED)
+    publisher.close()
 
 
 if __name__ == "__main__":
