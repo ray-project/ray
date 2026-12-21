@@ -233,14 +233,14 @@ def test_executor_reconstruction_enabled_follows_lineage_tracker():
     assert tracked.ray_data_reconstruction_enabled is True
 
 
-def test_executor_checkpoint_config_follows_checkpoint_callback(tmp_path):
+def test_executor_checkpoint_config_set_by_checkpoint_callback(tmp_path):
     config = CheckpointConfig("id", str(tmp_path / "ckpt"))
     ctx = ray.data.DataContext.get_current().copy()
     ctx.checkpoint_config = config
-    assert StreamingExecutor(ctx).checkpoint_config is None
-    checkpointed = StreamingExecutor(ctx)
-    checkpointed._callbacks = [LoadCheckpointCallback(config)]
-    assert checkpointed.checkpoint_config is config
+    executor = StreamingExecutor(ctx)
+    assert executor.checkpoint_config is None
+    LoadCheckpointCallback(config).before_execution_starts(executor)
+    assert executor.checkpoint_config is config
 
 
 def test_execution_setting_missing_on_executor_recorded_as_none():

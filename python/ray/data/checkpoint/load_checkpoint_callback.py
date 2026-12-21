@@ -41,6 +41,7 @@ class LoadCheckpointCallback(ExecutionCallback):
 
     def before_execution_starts(self, executor: StreamingExecutor):
         assert self._config is executor._data_context.checkpoint_config
+        executor._checkpoint_config = self._config
         # A run that doesn't restore (e.g. a later epoch) plans no operator
         # that reads the checkpoint, so don't load it.
         if self._config.has_generated_id_column and self._config._should_restore:

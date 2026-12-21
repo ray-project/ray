@@ -307,6 +307,8 @@ class StreamingExecutor(Executor, threading.Thread):
         # Set by IssueDetectionExecutionCallback when issue detection is registered;
         # otherwise remains None. Access via the issue_detector_manager property.
         self._issue_detector_manager: Optional["IssueDetectorManager"] = None
+        # Set by LoadCheckpointCallback when the planner enabled checkpointing.
+        self._checkpoint_config: Optional["CheckpointConfig"] = None
         # Stores if an operator is completed,
         # used for marking when an op has just completed.
         self._has_op_completed: Optional[Dict[PhysicalOperator, bool]] = None
@@ -365,12 +367,7 @@ class StreamingExecutor(Executor, threading.Thread):
         """The checkpoint config this execution runs with, or ``None`` when the
         planner didn't enable checkpointing (no config, or a plan that doesn't
         support it). ``None`` before ``execute``."""
-        # Lazy import: ``load_checkpoint_callback`` imports this module.
-        from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
-
-        if any(isinstance(cb, LoadCheckpointCallback) for cb in self._callbacks):
-            return self._data_context.checkpoint_config
-        return None
+        return self._checkpoint_config
 
     def execute(
         self,
@@ -388,6 +385,7 @@ class StreamingExecutor(Executor, threading.Thread):
             self._callbacks = callbacks
         else:
             self._callbacks = []
+        self._checkpoint_config = None
 
         self._initial_stats = initial_stats
         self._start_time = time.perf_counter()
