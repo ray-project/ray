@@ -86,6 +86,12 @@ def test_event_loop_monitor_consistent_tag_schema():
         loop_type=EventLoopMonitor.LOOP_TYPE_ROUTER,
         actor_id="actor_proxy",
     )
+    partial_extra = EventLoopMonitor(
+        component=EventLoopMonitor.COMPONENT_REPLICA,
+        loop_type=EventLoopMonitor.LOOP_TYPE_MAIN,
+        actor_id="actor_replica",
+        extra_tags={"deployment": "dep_a"},
+    )
 
     expected_keys = (
         "component",
@@ -94,7 +100,13 @@ def test_event_loop_monitor_consistent_tag_schema():
         "deployment",
         "application",
     )
-    for monitor in (replica_main, replica_user_code, proxy_main, router_loop):
+    for monitor in (
+        replica_main,
+        replica_user_code,
+        proxy_main,
+        router_loop,
+        partial_extra,
+    ):
         assert monitor._tag_keys == expected_keys
         for metric in (
             monitor._scheduling_latency,
@@ -107,8 +119,29 @@ def test_event_loop_monitor_consistent_tag_schema():
     assert proxy_main.tags["application"] == ""
     assert router_loop.tags["deployment"] == ""
     assert router_loop.tags["application"] == ""
+    assert partial_extra.tags["deployment"] == "dep_a"
+    assert partial_extra.tags["application"] == ""
     assert replica_main.tags["deployment"] == "dep_a"
     assert replica_main.tags["application"] == "app_a"
+
+
+@pytest.mark.parametrize(
+    "bad_extra_tags",
+    [
+        {"unexpected": "val"},
+        {"component": "other"},
+        {"deployment": "dep_a", "unexpected": "val"},
+    ],
+)
+def test_event_loop_monitor_invalid_extra_tags(bad_extra_tags: Dict[str, str]):
+    """extra_tags rejects keys outside deployment/application to preserve schema."""
+    with pytest.raises(ValueError, match="Unsupported extra_tags keys"):
+        EventLoopMonitor(
+            component=EventLoopMonitor.COMPONENT_REPLICA,
+            loop_type=EventLoopMonitor.LOOP_TYPE_MAIN,
+            actor_id="actor_replica",
+            extra_tags=bad_extra_tags,
+        )
 
 
 @pytest.mark.parametrize(
