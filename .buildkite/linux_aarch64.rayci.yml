@@ -52,7 +52,6 @@ steps:
     wanda: docker/base-deps/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -68,7 +67,6 @@ steps:
     wanda: docker/base-extra/cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -88,7 +86,6 @@ steps:
     wanda: docker/base-deps/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -115,7 +112,6 @@ steps:
     wanda: docker/base-extra/cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -207,7 +203,6 @@ steps:
     env_file: rayci.env
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -226,7 +221,6 @@ steps:
     env_file: rayci.env
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -260,9 +254,6 @@ steps:
       - ./ci/build/copy_build_artifacts.sh wheel
     array:
       python:
-        # py3.10 wheels still go to S3 for downstream image builds (the Anyscale
-        # runtime images install them). They are no longer released to PyPI.
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -296,7 +287,7 @@ steps:
     wanda: ci/docker/ray-cpp-wheel.wanda.yaml
     env_file: rayci.env
     env:
-      PYTHON_VERSION: "3.10"  # Used for upstream images; wheel is Python-agnostic
+      PYTHON_VERSION: "3.11"  # Used for upstream images; wheel is Python-agnostic
       ARCH_SUFFIX: "-aarch64"
       HOSTTYPE: "aarch64"
     tags:
@@ -304,7 +295,7 @@ steps:
       - linux_wheels
       - oss
     depends_on:
-      - ray-core-build-aarch64(python=3.10)
+      - ray-core-build-aarch64(python=3.11)
       - ray-cpp-core-build-aarch64
       - ray-java-build-aarch64
       - ray-dashboard-build-aarch64
@@ -333,7 +324,6 @@ steps:
     wanda: ci/docker/ray-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -357,7 +347,6 @@ steps:
     wanda: ci/docker/ray-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -449,7 +438,6 @@ steps:
     wanda: ci/docker/ray-extra-image-cpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -472,7 +460,6 @@ steps:
     wanda: ci/docker/ray-extra-image-cuda.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -633,16 +620,16 @@ steps:
     commands:
       - bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... //doc/... core
         --build-type wheel-aarch64
-        --build-name oss-ci-base_build-aarch64-py3.10
+        --build-name oss-ci-base_build-aarch64-py3.11
         --parallelism-per-worker 3
         --only-tags post_wheel_build
         --test-env=RAY_CI_POST_WHEEL_TESTS=True
-        --python-version 3.10
+        --python-version 3.11
     depends_on:
       - manylinux-aarch64
-      - oss-ci-base_build-aarch64(python=3.10)
+      - oss-ci-base_build-aarch64(python=3.11)
       - forge-aarch64
-      - ray-wheel-build-aarch64(python=3.10)
+      - ray-wheel-build-aarch64(python=3.11)
     job_env: forge-aarch64
 
   - label: ":ray-serve: serve: wheel-aarch64 tests"
@@ -651,16 +638,16 @@ steps:
     commands:
       - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... //doc/... serve
         --build-type wheel-aarch64
-        --build-name oss-ci-base_build-aarch64-py3.10
+        --build-name oss-ci-base_build-aarch64-py3.11
         --parallelism-per-worker 3
         --only-tags post_wheel_build
         --test-env=RAY_CI_POST_WHEEL_TESTS=True
-        --python-version 3.10
+        --python-version 3.11
     depends_on:
       - manylinux-aarch64
-      - oss-ci-base_build-aarch64(python=3.10)
+      - oss-ci-base_build-aarch64(python=3.11)
       - forge-aarch64
-      - ray-wheel-build-aarch64(python=3.10)
+      - ray-wheel-build-aarch64(python=3.11)
     job_env: forge-aarch64
 
   - label: ":llm: llm: wheel-aarch64 tests"

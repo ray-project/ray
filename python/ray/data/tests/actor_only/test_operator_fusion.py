@@ -112,6 +112,29 @@ def test_actor_actor_fuses_when_strategies_equal(
     assert _is_fused(ds, "Sync", "Sync2"), _plan(ds)
 
 
+@pytest.mark.parametrize("env_value", [None, "1"], ids=["env_unset", "env_enabled"])
+def test_dataset_backend_override(
+    ray_start_10_cpus_shared, restore_data_context, monkeypatch, env_value
+):
+    monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", env_value)
+    datasets = []
+    for enabled in (True, False):
+        ray.data.DataContext.get_current()._actor_only_backend_override = enabled
+        datasets.append(
+            ray.data.range(4, override_num_blocks=1)
+            .map_batches(Sync, compute=_SAME_STRATEGY)
+            .map_batches(Sync2, compute=_SAME_STRATEGY)
+        )
+
+    # Each captured context controls both fusion and execution, even after
+    # creating another dataset with the opposite backend in the same process.
+    for ds, enabled in zip(datasets, (True, False)):
+        assert _is_fused(ds, "Sync", "Sync2") is enabled
+        assert ds.take_all() == [{"id": i} for i in range(4)]
+
+
 def test_actor_actor_no_fuse_when_pool_size_differs(
     ray_start_10_cpus_shared: "BaseContext",
 ) -> None:

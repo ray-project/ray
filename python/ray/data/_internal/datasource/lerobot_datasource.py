@@ -54,6 +54,10 @@ logger = logging.getLogger(__name__)
 _DATA_CHUNK_INDEX_COLUMN = "data/chunk_index"
 _DATA_FILE_INDEX_COLUMN = "data/file_index"
 
+# The files under ``meta/`` that lerobot's ``LeRobotDatasetMetadata`` reads
+# (``_load_metadata`` in lerobot 0.5), besides the episode parquet files.
+_LEROBOT_META_FILES = ("info.json", "stats.json", "tasks.parquet", "subtasks.parquet")
+
 
 class _LeRobotRoot(NamedTuple):
     """Per-root derived state for the LeRobot datasource built on the driver."""
@@ -483,6 +487,43 @@ def _resolve_filesystem(
     return fs, fs_root, video_root_uri, video_storage_options
 
 
+def _copy_lerobot_metadata(
+    fs: "fsspec.AbstractFileSystem", fs_root: str, local_meta: str
+) -> None:
+    """Copy the ``meta/`` files lerobot reads from a remote root to ``local_meta``.
+
+    Object names in a remote dataset are untrusted, and fsspec's recursive
+    ``get`` maps each listed name onto a local path without checking it, so a
+    name with ``..`` segments would be written outside ``local_meta``. Only the
+    files lerobot reads are copied instead: ``_LEROBOT_META_FILES`` plus
+    the ``meta/episodes/<chunk>/<file>.parquet`` files whose local path stays
+    exactly that deep inside ``local_meta/episodes``. Other names are ignored.
+    """
+    remote_meta = f"{fs_root}/meta"
+    listed = {
+        p.rstrip("/").rsplit("/", 1)[-1] for p in fs.ls(remote_meta, detail=False)
+    }
+    names = [name for name in _LEROBOT_META_FILES if name in listed]
+    sources = [f"{remote_meta}/{name}" for name in names]
+    destinations = [os.path.join(local_meta, name) for name in names]
+
+    # lerobot loads every ``meta/episodes/*/*.parquet``. ``*`` also matches
+    # ``..`` (and, on Windows, a drive like ``C:``), so skip any match whose
+    # local path would land outside ``meta/episodes``.
+    local_episodes = os.path.normpath(os.path.join(local_meta, "episodes"))
+    for path in fs.glob(f"{remote_meta}/episodes/*/*.parquet"):
+        chunk, name = path.rsplit("/", 2)[-2:]
+        destination = os.path.normpath(os.path.join(local_episodes, chunk, name))
+        if os.path.dirname(os.path.dirname(destination)) != local_episodes:
+            continue
+        sources.append(path)
+        destinations.append(destination)
+
+    for destination in destinations:
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+    fs.get(sources, destinations)
+
+
 def _load_lerobot_metadata(
     root: Union[str, Path],
     fs: "fsspec.AbstractFileSystem",
@@ -511,7 +552,7 @@ def _load_lerobot_metadata(
     # Remote URI: copy meta/ locally and let lerobot parse the local copy.
     local_root = tempfile.mkdtemp(prefix="ray_data_lerobot_")
     try:
-        fs.get(f"{fs_root}/meta", os.path.join(local_root, "meta"), recursive=True)
+        _copy_lerobot_metadata(fs, fs_root, os.path.join(local_root, "meta"))
         meta = LeRobotDatasetMetadata(repo_id=root_uri, root=local_root)
     except Exception:
         # The finalizer below is attached to ``meta``, which doesn't exist yet, so
