@@ -226,7 +226,7 @@ def main(args: argparse.Namespace):
     benchmark = Benchmark(max_sched_loop_duration_s=None)
     ft_metrics = FTMetrics(
         lineage_reconstruction=args.lineage_reconstruction,
-        actor_only=actor_only_backend_enabled(),
+        actor_only=actor_only_backend_enabled(ray.data.DataContext.get_current()),
     )
     kill_events = []
 
