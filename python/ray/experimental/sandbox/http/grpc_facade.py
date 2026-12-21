@@ -416,6 +416,11 @@ def _job_stream(info: Dict[str, Any], want_stdout: bool) -> bytes:
         return b""
     if info.get("failure_code") == "file_not_found":
         return _fs_error("NotFound", "path does not exist")
+    if info.get("failure_code") == "too_large":
+        # The kind the client SDK raises its file-too-large error for.
+        return _fs_error(
+            "FileTooLarge", info.get("error") or "file exceeds the size limit"
+        )
     return _fs_error("Other", info.get("error") or "file operation failed")
 
 
@@ -692,6 +697,7 @@ class _ControlServicer(ModalClientServicer):
         host_settings: HostSettings = {
             "max_output_bytes": settings.max_output_bytes,
             "max_exec_history": settings.max_exec_history,
+            "max_exec_history_bytes": settings.max_exec_history_bytes,
             "max_file_bytes": settings.max_file_bytes,
         }
         handle = await asyncio.to_thread(

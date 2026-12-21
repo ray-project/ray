@@ -236,6 +236,7 @@ class SandboxRuntime:
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a command inside the specified sandbox.
 
@@ -253,6 +254,10 @@ class SandboxRuntime:
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
                 the order written, in ``ExecResult.output``.
+            max_output_bytes: Keep at most this many bytes, plus one to show
+                that there were more, of stdout and of stderr (of the
+                combined output with ``combine_output``). The rest is read
+                and dropped rather than held in memory. None keeps all of it.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
@@ -266,6 +271,7 @@ class SandboxRuntime:
             shell=shell,
             user=user,
             combine_output=combine_output,
+            max_output_bytes=max_output_bytes,
         )
 
     async def exec_async(
@@ -278,6 +284,7 @@ class SandboxRuntime:
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a command inside the specified sandbox asynchronously.
 
@@ -295,6 +302,10 @@ class SandboxRuntime:
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
                 the order written, in ``ExecResult.output``.
+            max_output_bytes: Keep at most this many bytes, plus one to show
+                that there were more, of stdout and of stderr (of the
+                combined output with ``combine_output``). The rest is read
+                and dropped rather than held in memory. None keeps all of it.
 
         Returns:
             ExecResult containing exit code, stdout, and stderr.
@@ -309,6 +320,7 @@ class SandboxRuntime:
             shell=shell,
             user=user,
             combine_output=combine_output,
+            max_output_bytes=max_output_bytes,
         )
 
     def upload_file(self, instance_id: str, local_path: str, remote_path: str) -> None:
@@ -357,17 +369,24 @@ class SandboxRuntime:
         """
         self._backend.write_file(instance_id, path, content, append=append)
 
-    def read_file(self, instance_id: str, path: str) -> bytes:
+    def read_file(
+        self, instance_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read binary content from a file inside the sandbox.
 
         Args:
             instance_id: Unique identifier of the sandbox instance.
             path: Path to the file inside the sandbox to read.
+            max_bytes: Refuse a file larger than this rather than read all
+                of it. None reads any size.
 
         Returns:
             File content as bytes.
+
+        Raises:
+            SandboxFileTooLargeError: The file is larger than ``max_bytes``.
         """
-        return self._backend.read_file(instance_id, path)
+        return self._backend.read_file(instance_id, path, max_bytes=max_bytes)
 
     def get_status(self, instance_id: str) -> SandboxStatus:
         """Query operational status of the sandbox.

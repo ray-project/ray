@@ -607,7 +607,8 @@ def get_compute_strategy(
     fn_constructor_args: Optional[Iterable[Any]] = None,
     compute: Optional[Union[str, "ComputeStrategy"]] = None,
     concurrency: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
-    data_context: Optional[DataContext] = None,
+    *,
+    data_context: DataContext,
 ) -> "ComputeStrategy":
     """Get `ComputeStrategy` based on the function or class, and concurrency
     information.
@@ -620,7 +621,7 @@ def get_compute_strategy(
                 :class:`~ray.data.ActorPoolStrategy` to use an autoscaling actor pool.
         concurrency: The number of Ray workers to use concurrently.
         data_context: The dataset context used to resolve the actor-only backend
-            override. If omitted, backend selection uses the environment.
+            override.
 
     Returns:
        The `ComputeStrategy` for execution.
