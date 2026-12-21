@@ -158,6 +158,24 @@ def test_find_partitions_duplicates():
     assert partitions[3].to_pydict() == {"value": []}  # >=3
 
 
+def test_find_partitions_nulls_end_each_group_of_the_first_key():
+    """With two keys, the second key's nulls end each group of the first key,
+    not the block, so its null rows are found within the group."""
+    table = pa.table(
+        {
+            "a": [1, 1, 1, 2, 2, 2],
+            "b": pa.array([5, 6, None, 5, 6, None], pa.int64()),
+        }
+    )
+    sort_key = SortKey(key=["a", "b"], descending=[False, False])
+
+    partitions = BlockAccessor.for_block(table)._find_partitions_sorted(
+        [(1, None), (2, 6)], sort_key
+    )
+
+    assert [p["b"].to_pylist() for p in partitions] == [[5, 6], [None, 5], [6, None]]
+
+
 @pytest.mark.parametrize("descending", [False, True])
 def test_find_partitions_large_ints_cut_the_same_with_nulls(descending):
     """float64 cannot tell these keys apart, so a block with a null must not
