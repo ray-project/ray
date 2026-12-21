@@ -115,8 +115,8 @@ class ArrowFileScanner(
         OR or NOT stays intact.
 
         Filters offered after a pushed limit stay above the read. Filters also
-        stay above readers that synthesize values from physical row positions,
-        so filtering doesn't change those values.
+        stay above readers that output values synthesized from physical row
+        positions, so filtering doesn't change those values.
 
         Args:
             predicate: Ray Data expression to push down.
@@ -127,8 +127,11 @@ class ArrowFileScanner(
             the conjuncts that must run after the read or use arithmetic the
             schema can't type, or ``None`` if all conjuncts were accepted.
         """
+        # The reader skips synthesized columns that projection removed, so only
+        # a produced boundary-dependent column blocks pushdown.
         if self.limit is not None or any(
             column.requires_read_unit_boundaries
+            and (self.columns is None or column.name in self.columns)
             for column in getattr(self, "synthesized_columns", ())
         ):
             return self, predicate
