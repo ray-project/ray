@@ -269,6 +269,19 @@ def _recorded_contexts(mock_record):
     return [e["env"]["context"] for e in json.loads(payload_json)["executions"]]
 
 
+def _recorded_start_contexts(mock_record):
+    contexts = []
+    for _, payload_json in mock_record:
+        if not isinstance(payload_json, str) or not payload_json.startswith("{"):
+            continue
+        contexts.extend(
+            e["env"]["context"]
+            for e in json.loads(payload_json)["executions"]
+            if "performance" not in e
+        )
+    return contexts
+
+
 def test_execution_settings_read_real_executor(
     reset_collector, mock_record, tmp_path, monkeypatch
 ):
@@ -289,6 +302,19 @@ def test_checkpoint_settings_recorded(
     assert context["checkpoint_enabled"] is True
     assert context["checkpoint_storage_backend"] == "FILE_STORAGE"
     assert context["checkpoint_write_num_threads"] == 3
+
+
+def test_checkpoint_settings_recorded_in_start_record(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """The start record reports checkpointing, so a run whose driver is killed
+    before finishing still shows checkpointing was on."""
+    _checkpointed_write(tmp_path, monkeypatch)
+
+    (start_context,) = _recorded_start_contexts(mock_record)
+    assert start_context["checkpoint_enabled"] is True
+    assert start_context["checkpoint_storage_backend"] == "FILE_STORAGE"
+    assert start_context["checkpoint_write_num_threads"] == 3
 
 
 def test_checkpoint_write_num_threads_records_only_ints():

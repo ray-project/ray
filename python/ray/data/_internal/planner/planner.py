@@ -360,7 +360,6 @@ class Planner:
         checkpoint_config = logical_plan.context.checkpoint_config
 
         callbacks = [cls() for cls in logical_plan.context.execution_callback_classes]
-        callbacks.append(create_usage_callback(logical_plan))
 
         if checkpoint_config is not None and self._check_supports_checkpointing(
             logical_plan
@@ -411,6 +410,9 @@ class Planner:
                 "You've enabled checkpointing, but the logical plan doesn't support "
                 "checkpointing. Checkpointing will be disabled."
             )
+        # Appended last so its start record sees state the other callbacks set
+        # in before_execution_starts (e.g. _checkpoint_config).
+        callbacks.append(create_usage_callback(logical_plan))
         physical_dag, op_map = self._plan_recursively(
             logical_plan.dag, logical_plan.context
         )
