@@ -467,6 +467,49 @@ def test_score_model(model_name):
     time.sleep(1)
 
 
+@pytest.mark.parametrize("model_name", ["BAAI/bge-reranker-base"])
+def test_rerank_model(model_name):
+    """
+    Test that cross-encoder models can serve rerank requests.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=dict(
+            model_id=model_name,
+        ),
+        deployment_config=dict(
+            num_replicas=1,
+        ),
+        engine_kwargs=dict(
+            enforce_eager=True,
+        ),
+    )
+    app = build_openai_app({"llm_configs": [llm_config]})
+    serve.run(app, blocking=False)
+    wait_for_condition(is_default_app_running, timeout=180)
+
+    # One deployment for both paths: parametrizing would deploy the model twice.
+    for path in ["/v1/rerank", "/v2/rerank"]:
+        response = requests.post(
+            f"http://localhost:8000{path}",
+            json={
+                "model": model_name,
+                "query": "What is the capital of France?",
+                "documents": [
+                    "Berlin is in Germany.",
+                    "Paris is the capital of France.",
+                ],
+                "top_n": 1,
+            },
+        )
+        assert response.status_code == 200, response.text
+        results = response.json()["results"]
+        assert [result["index"] for result in results] == [1]
+        assert isinstance(results[0]["relevance_score"], float)
+
+    shutdown_serve_and_wait_for_controller()
+    time.sleep(1)
+
+
 def _validate_classify(item):
     assert isinstance(item["probs"], list)
     assert len(item["probs"]) > 0

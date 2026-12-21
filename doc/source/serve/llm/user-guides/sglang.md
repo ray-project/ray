@@ -130,7 +130,7 @@ The following SGLang features are available upstream but not yet integrated into
 - **Prefill disaggregation:** Separating prefill and decode phases across different workers.
 - **Wide EP:** Wide expert parallelism for Mixture-of-Experts models.
 - **Elastic EP:** Fault-tolerant expert parallelism with dynamic rank health tracking.
-- **Transcriptions and score:** The `/v1/audio/transcriptions` and `/v1/score` endpoints.
+- **Transcriptions, score, and rerank:** The `/v1/audio/transcriptions`, `/v1/score`, and `/v1/rerank` endpoints.
 
 ## Dependencies
 
