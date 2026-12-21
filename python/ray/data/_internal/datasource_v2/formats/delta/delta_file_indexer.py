@@ -14,6 +14,7 @@ carries them to the reader in a manifest column (``PARTITION_VALUES_COLUMN``).
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import logging
 import posixpath
@@ -60,12 +61,14 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_util
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 
 if TYPE_CHECKING:
     from deltalake import DeltaTable
     from pyarrow.fs import FileSystem
 
+    from ray import ObjectRef
     from ray.data.block import BlockColumn
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.expressions import Expr
@@ -96,8 +99,9 @@ class DeltaTableSnapshot:
     """One version of a Delta table, by reference.
 
     A ``deltalake.DeltaTable`` wraps a Rust handle that can't be pickled, so
-    listing tasks receive this instead and open the table themselves, at the
-    version the driver pinned.
+    listing tasks receive this instead. ``read_delta`` opens the table once, on
+    the driver, and puts its ``add`` actions in the object store
+    (``loaded_add_actions``), so the listing needn't load the log again.
 
     Attributes:
         table_uri: The table URI, as ``DeltaTable.table_uri`` reports it.
@@ -106,6 +110,8 @@ class DeltaTableSnapshot:
             out of the ``repr``.
         partition_filters: ``read_delta``'s ``partition_filters``, already
             checked: only the data files they select are read.
+        loaded_add_actions: The ``add`` actions loaded when ``read_delta``
+            opened the table, or ``None`` to load them in the listing.
     """
 
     table_uri: str
@@ -114,6 +120,9 @@ class DeltaTableSnapshot:
         default=None, repr=False
     )
     partition_filters: Optional[List[Any]] = None
+    loaded_add_actions: Optional["ObjectRef[pa.Table]"] = dataclasses.field(
+        default=None, repr=False
+    )
 
     def open(self) -> "DeltaTable":
         """Open the table at the pinned version."""
@@ -128,18 +137,57 @@ class DeltaTableSnapshot:
     def add_actions(self) -> pa.Table:
         """The ``add`` actions of the pinned version, one row per data file.
 
-        Sorted by path. ``deltalake`` lists them in the order it replays the
-        log, which follows the layout of the latest checkpoint, so one version
-        could otherwise list its files in another order once a checkpoint is
-        written with its rows in another order. With ``partition_filters``,
-        only the files they select.
+        Sorted by path, as ``load_add_actions`` returns them. With
+        ``partition_filters``, only the files they select. The table is
+        loaded again only if the ``add`` actions loaded with it are lost.
         """
-        # ``deltalake`` returns an arro3-core table, not a PyArrow one;
-        # ``pa.table`` converts it through the Arrow C stream interface.
-        add_actions = pa.table(self.open().get_add_actions(flatten=True))
-        if self.partition_filters is not None:
-            add_actions = select_files(add_actions, self.partition_filters)
-        return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)
+        if self.loaded_add_actions is not None:
+            import ray
+            from ray.exceptions import ObjectLostError
+
+            try:
+                # ``read_delta`` put them: Ray wrote these bytes, not the files.
+                with allow_unsafe_unpickling():
+                    return ray.get(self.loaded_add_actions)
+            except ObjectLostError:
+                pass
+        return load_add_actions(self.open(), partition_filters=self.partition_filters)
+
+
+def load_add_actions(
+    table: "DeltaTable", partition_filters: Optional[List[Any]] = None
+) -> pa.Table:
+    """The ``add`` actions of ``table``'s version, one row per data file.
+
+    Args:
+        table: The table, opened at the version to read.
+        partition_filters: ``read_delta``'s ``partition_filters``, already
+            checked. Only the files they select are returned.
+
+    Returns:
+        The ``add`` actions, as ``DeltaTable.get_add_actions(flatten=True)``
+        gives them. Sorted by path: ``deltalake`` lists them in the order it
+        replays the log, which follows the layout of the latest checkpoint, so
+        a version reloaded after a checkpoint written with its rows in another
+        order would otherwise list its files in another order. Statistics
+        columns whose names repeat are left out.
+    """
+    # ``deltalake`` returns an arro3-core table, not a PyArrow one; ``pa.table``
+    # converts it through the Arrow C stream interface.
+    add_actions = pa.table(table.get_add_actions(flatten=True))
+    # ``flatten=True`` names statistics by the column's dotted path, so a
+    # top-level column ``s.x`` and the field ``x`` of a struct ``s`` both get
+    # ``min.s.x``. Their statistics can't be told apart, and ``ray.put`` fails
+    # on repeated column names, so drop them: files just aren't skipped on
+    # those columns.
+    counts = collections.Counter(add_actions.column_names)
+    if len(counts) < add_actions.num_columns:
+        add_actions = add_actions.select(
+            [i for i, name in enumerate(add_actions.column_names) if counts[name] == 1]
+        )
+    if partition_filters is not None:
+        add_actions = select_files(add_actions, partition_filters)
+    return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)
 
 
 def resolve_data_file_path(logged_path: str) -> str:

@@ -589,6 +589,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -995,6 +996,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         if num_cpus is not None:
@@ -2041,6 +2043,7 @@ class Dataset:
             fn_constructor_args=fn_constructor_args,
             compute=compute,
             concurrency=concurrency,
+            data_context=self.context,
         )
 
         ray_remote_args = merge_resources_to_ray_remote_args(
@@ -2268,6 +2271,7 @@ class Dataset:
                 fn=None,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
         else:
             warnings.warn(
@@ -2290,6 +2294,7 @@ class Dataset:
                 fn_constructor_args=fn_constructor_args,
                 compute=compute,
                 concurrency=concurrency,
+                data_context=self.context,
             )
 
         # Create Filter operator with explicitly typed arguments
@@ -3745,10 +3750,11 @@ class Dataset:
                 used as keys for the join operation. When none, `on` will
                 be assumed to be a list of columns to be used for the right dataset
                 as well.
-            left_suffix: (Optional) Suffix to be appended for columns of the left
-                operand.
-            right_suffix: (Optional) Suffix to be appended for columns of the right
-                operand.
+            left_suffix: Suffix for left non-key columns with overlapping names,
+                including list and struct columns. Semi and anti joins keep the
+                original names of the retained side.
+            right_suffix: Suffix for right output columns with overlapping names,
+                including list and struct columns.
             condition: (Optional) Additional join condition, as an expression over
                 the *input* column names of both operands (before any suffix is
                 applied). Every conjunct of the form ``col("a") == col("b")``

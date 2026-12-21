@@ -40,7 +40,7 @@ chmod +x /tmp/bazel
 
 echo "--- Install uv"
 
-UV_PYTHON_VERSION=3.10
+UV_PYTHON_VERSION=3.11
 curl -LsSf https://astral.sh/uv/0.11.33/install.sh | sh
 UV_BIN="${HOME}/.local/bin/uv"
 "${UV_BIN}" python install "${UV_PYTHON_VERSION}"

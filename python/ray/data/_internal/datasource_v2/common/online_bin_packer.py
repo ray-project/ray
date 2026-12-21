@@ -5,7 +5,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -15,6 +15,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     ChunkMetadata,
     FileChunk,
     FileManifest,
+    sum_matched_rows,
     sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
@@ -101,6 +102,8 @@ def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> Bi
     # limit push-down. ``prefix_sums`` is of the run's ``unit_sizes``.
     run = item.run
     assert run is not None
+    # ``_units`` keeps a run answered from metadata whole.
+    assert run.needs_read
     size_bytes = prefix_sums[b] - prefix_sums[a]
     rows = run.unit_rows[a:b]
     memory = run.peak_decoded_memory_bytes
@@ -340,6 +343,33 @@ def _group_disjoint_runs(runs: List[FileChunk]) -> List[List[FileChunk]]:
     return groups
 
 
+def _merge_runs_by_needs_read(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
+    """Merge a copy's runs into at most one run answered from the footer and one
+    run to read, keeping each unit's ``fully_matched``.
+
+    The reader answers the first without reading it, so row order does not
+    matter.
+    """
+    answered = [run for run in disjoint_runs if not run.needs_read]
+    to_read = [run for run in disjoint_runs if run.needs_read]
+    for span in (answered, to_read):
+        if span:
+            matched_by_unit = {
+                unit: run.fully_matched for run in span for unit in run.unit_ids
+            }
+            unit_ids = tuple(sorted(matched_by_unit))
+            flags = tuple(matched_by_unit[unit] for unit in unit_ids)
+            yield FileChunk(
+                unit_ids=unit_ids,
+                num_rows=sum(run.num_rows for run in span),
+                size_bytes=sum(run.size_bytes for run in span),
+                peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(span),
+                fully_matched=all(flags),
+                matched_rows=sum_matched_rows(span),
+                unit_fully_matched=flags if len(set(flags)) > 1 else (),
+            )
+
+
 class OnlineBinPacker(FilePartitioner):
     """Streaming coloured bin packer over listing rows.
 
@@ -404,11 +434,17 @@ class OnlineBinPacker(FilePartitioner):
 
     def _units(self, item: BinItem) -> List[int]:
         # The boundaries an item may be cut between, as unit sizes. A splittable
-        # run (split_coalesced and more than one unit) yields one entry per
-        # unit; anything else yields a single indivisible entry (the whole
-        # item). Placement only ever cuts at unit boundaries.
+        # run (split_coalesced, read rather than answered from metadata, and
+        # more than one unit) yields one entry per unit; anything else yields a
+        # single indivisible entry (the whole item). Placement only ever cuts at
+        # unit boundaries.
         run = item.run
-        if self._split_coalesced and run is not None and len(run.unit_ids) > 1:
+        if (
+            self._split_coalesced
+            and run is not None
+            and run.needs_read
+            and len(run.unit_ids) > 1
+        ):
             return list(run.unit_sizes)
         return [item.size_bytes]
 
@@ -490,9 +526,10 @@ class OnlineBinPacker(FilePartitioner):
         # overlap, so they collapse to a single row, while a file the user
         # listed N times carries each unit id N times across its runs and
         # gets one row per copy — unioning those would silently drop the
-        # repeats (the reader scans each row's unit set once). Every row
-        # keeps the on-disk file size the listing gave it; a run's bytes
-        # live in its chunk metadata.
+        # repeats (the reader scans each row's unit set once). Within a copy,
+        # runs answered from the footer (see ``FileChunk.matched_rows``) get a
+        # row of their own. Every row keeps the on-disk file size the listing
+        # gave it; a run's bytes live in its chunk metadata.
         files: List[FileInfo] = []
         chunk_metadatas: List[Optional[ChunkMetadata]] = []
         extra_columns: List[Optional[pa.Table]] = []
@@ -514,20 +551,10 @@ class OnlineBinPacker(FilePartitioner):
 
         for file, runs in runs_by_file.items():
             for disjoint_runs in _group_disjoint_runs(runs):
-                merged = FileChunk(
-                    unit_ids=tuple(
-                        sorted(i for run in disjoint_runs for i in run.unit_ids)
-                    ),
-                    num_rows=sum(run.num_rows for run in disjoint_runs),
-                    size_bytes=sum(run.size_bytes for run in disjoint_runs),
-                    peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(
-                        disjoint_runs
-                    ),
-                    fully_matched=all(run.fully_matched for run in disjoint_runs),
-                )
-                files.append(file)
-                chunk_metadatas.append(merged.to_metadata())
-                extra_columns.append(extra_columns_by_file[file])
+                for merged in _merge_runs_by_needs_read(disjoint_runs):
+                    files.append(file)
+                    chunk_metadatas.append(merged.to_metadata())
+                    extra_columns.append(extra_columns_by_file[file])
         # The bin's read task requests its runs' summed memory estimates; nothing
         # when the bin holds a whole file or a run without an estimate.
         runs = [item.run for item in bin_.items if item.run is not None]
