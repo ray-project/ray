@@ -1,0 +1,20 @@
+# image_embedding_from_uris on the real-GPU cluster's shape without GPUs: 100
+# m5.2xlarge with a logical GPU each, running the calibrated fake model.
+cloud: {{env["ANYSCALE_CLOUD_NAME"]}}
+
+enable_cross_zone_scaling: true
+
+advanced_instance_config:
+    IamInstanceProfile: {"Name": "ray-autoscaler-v1"}
+
+head_node:
+    instance_type: m5.2xlarge
+
+worker_nodes:
+    - instance_type: m5.2xlarge
+      min_nodes: 100
+      max_nodes: 100
+      market_type: ON_DEMAND
+      resources:
+        CPU: 8
+        GPU: 1

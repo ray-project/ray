@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FT report card</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+/* VOICE work: an engineering report card, regenerated after every FT improvement
+   IDEA a control-room board: one dominant readout per test, thin strips beside it
+   PICTURE dumbbells of end-to-end time, task + Core FT vs actor-only + Data FT, per test and kill count
+   COLOUR steel panel, black ink, white, alarm red for actor-only (the arm being improved)
+   TYPE Inter Tight 600/700 for figures and titles, Inter for text
+   LAYOUT steel title band with the verdict and key figures; tabs; per tab, chart first then tables; one column under 600px */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16191c);--ink:light-dark(#0d0f11,#e9edf0);--mute:light-dark(#5b6670,#9aa6b1);--panel:light-dark(#d5dbe0,#23292e);--soft:light-dark(#eef1f3,#1d2226);--rule:light-dark(#c4ccd3,#353d44);--ao:#e8251a;--ao2:light-dark(#f4a29c,#8f2620);--core:var(--ink);--data:light-dark(#7b8794,#7f8b97);--good:light-dark(#1f7a3d,#57c27a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.fig-n{font-family:"Inter Tight",Inter,sans-serif;letter-spacing:-.02em}
+h1{font-size:clamp(28px,4vw,44px);line-height:1.05;margin:0 0 10px;text-wrap:balance;max-width:28ch}
+h2{font-size:24px;line-height:1.15;margin:34px 0 8px;text-wrap:balance}
+h3{font-size:17px;margin:22px 0 6px}
+p{max-width:72ch;margin:6px 0}
+a{color:inherit}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px)}
+.top{background:var(--panel)}
+.lede{color:var(--mute);max-width:80ch}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:2px;margin-top:18px;background:var(--rule);border:1px solid var(--rule)}
+.kpi{background:var(--bg);padding:12px 14px}
+.kpi b{display:block;font:700 clamp(24px,3vw,34px)/1.05 "Inter Tight",sans-serif;white-space:nowrap}
+.kpi span{color:var(--mute);font-size:13px}
+nav{position:sticky;top:0;z-index:5;background:var(--ink);display:flex;flex-wrap:wrap;gap:0 4px;padding:0 max(4vw,16px)}
+nav a{color:var(--bg);text-decoration:none;padding:12px 10px;font-weight:600;font-size:14px;border-bottom:3px solid transparent}
+nav a[aria-current=page]{border-bottom-color:var(--ao)}
+nav a:focus-visible{outline:2px solid var(--ao);outline-offset:-2px}
+main{max-width:1240px;margin:0 auto;padding:0 max(4vw,16px) 64px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--mute);margin:8px 0}
+.sw{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;margin:8px 0 4px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th{font-weight:600;color:var(--mute);font-size:13px;vertical-align:bottom}
+td:first-child,th:first-child{text-align:left;white-space:normal}
+td.l,th.l{text-align:left}
+tbody tr:hover{background:var(--soft)}
+.num{font-variant-numeric:tabular-nums}
+.ao{color:var(--ao);font-weight:600}
+.worse{color:var(--ao)}.better{color:var(--good)}
+.note{font-size:13px;color:var(--mute);max-width:90ch}
+.pill{display:inline-block;padding:1px 7px;border-radius:9px;font-size:12px;background:var(--soft);border:1px solid var(--rule)}
+[hidden]{display:none!important}
+#banner{font-size:14px;padding:4px 10px;margin:0 0 12px}
+.pill.bad{background:var(--ao);color:#fff;border-color:var(--ao)}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:18px 28px}
+.fig{position:relative;width:100%}
+.fig svg{display:block;width:100%}
+.fig svg text{font:12px Inter,sans-serif;fill:var(--mute);paint-order:stroke;stroke:var(--bg);stroke-width:3px}
+.seg{display:inline-flex;flex-wrap:wrap;max-width:100%;border:1px solid var(--rule);border-radius:6px;overflow:hidden;margin:6px 0}
+.seg button{font:600 13px Inter,sans-serif;background:var(--bg);color:var(--ink);border:0;padding:8px 12px;min-height:36px;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.seg button:focus-visible{outline:2px solid var(--ao);outline-offset:-2px}
+.ice{position:relative;overflow:auto;max-height:560px;border:1px solid var(--rule);background:var(--soft)}
+.ice div{position:absolute;height:19px;font-size:11px;line-height:19px;padding:0 4px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border:1px solid var(--bg);cursor:pointer;color:#111}
+.empty{padding:18px;border:1px dashed var(--rule);color:var(--mute)}
+details{margin:8px 0}summary{cursor:pointer;font-weight:600}
+code{font-size:13px;overflow-wrap:anywhere}
+pre{overflow-x:auto;background:var(--soft);padding:10px;font-size:13px}
+@media(max-width:600px){table{font-size:12.5px}th,td{padding:5px 4px}nav a{padding:10px 7px}}
+</style>
+</head>
+<body>
+<header class="band top">
+  <p class="pill bad" id="banner" hidden></p>
+  <h1 id="title">Fault tolerance report card</h1>
+  <p class="lede" id="lede">Loading runs…</p>
+  <div id="trials" hidden></div>
+  <div class="kpis" id="kpis"></div>
+</header>
+<nav id="tabs" aria-label="Sections"></nav>
+<main id="main"><p class="note">Loading data.json…</p></main>
+
+<template id="setup">
+<h2 id="setup-top">How the test is set up</h2>
+<p>Four Ray Data pipelines run on Anyscale staging through the rayturbo release pipeline: <b>uris_proxy</b> and <b>uris_real</b> (image embedding from S3 URIs), <b>jsonl</b> (image embedding from 10 TiB of JSONL, fake GPUs) and <b>imgcls</b> (image classification from Parquet). Each pipeline writes Parquet and is checked row by row afterwards (<code>--verify-output</code>).</p>
+<h3>Arms</h3>
+<div class="scroll"><table><thead><tr><th>Arm</th><th class="l">Backend</th><th class="l">Recovery</th><th class="l">Runs at</th></tr></thead><tbody>
+<tr><td><span class="sw" style="background:var(--ao)"></span>actor-only + Data FT</td><td class="l">actor-only (<code>RAY_DATA_ACTOR_ONLY_BACKEND=1</code>)</td><td class="l">Ray Data lineage reconstruction</td><td class="l">0, 8, 16, 32 kills</td></tr>
+<tr><td><span class="sw" style="background:var(--core)"></span>task + Core FT</td><td class="l">task</td><td class="l">Ray Core lineage reconstruction</td><td class="l">0, 8, 16, 32 kills</td></tr>
+<tr><td><span class="sw" style="background:var(--ao2)"></span>actor-only, FT off</td><td class="l">actor-only</td><td class="l">none</td><td class="l">0 kills</td></tr>
+<tr><td><span class="sw" style="background:var(--data)"></span>task + Data FT</td><td class="l">task</td><td class="l">Ray Data lineage reconstruction</td><td class="l">0 kills</td></tr>
+</tbody></table></div>
+<h3>How nodes are killed, and why this way</h3>
+<p>A chaos actor on the head node terminates worker EC2 instances through the EC2 API with no grace period. It starts 60 s after the pipeline does, then kills a batch at a random point in each interval until it reaches the cap. A floor keeps a minimum number of workers alive; kills wait for replacements to join.</p>
+<p><b>Why not kill the raylet?</b> Killing only the raylet leaves the host up, and that favours the task backend. When a task's push fails, the driver asks the dead node's raylet why the worker died; the host refuses the connection at once, so the task is marked as lost to a dead node and retried on a live node within 1–2 s. Actor-only actors run with no restarts and unlimited task retries, so a failed push is treated as "actor temporarily unavailable" and the task waits until the cluster declares the actor dead. That needs the node's health checks to fail: 14–68 s (median 26 s) in earlier runs, with 21–64 tasks stuck per node. Terminating the instance takes the host away too, so both backends wait for the same node-death detection (about 65–70 s). The task-backend side of this comes from reading the code; the kill times logged in every run let the report measure it.</p>
+<div class="scroll"><table><thead><tr><th>Test</th><th>Min workers alive</th><th>8 kills</th><th>16 kills</th><th>32 kills</th></tr></thead><tbody>
+<tr><td>uris_proxy</td><td>60</td><td>2 every 60 s</td><td>4 every 30 s</td><td>8 every 30 s</td></tr>
+<tr><td>uris_real</td><td>60</td><td>2 every 60 s</td><td>4 every 30 s</td><td>8 every 30 s</td></tr>
+<tr><td>jsonl</td><td>100</td><td>2 every 60 s</td><td>4 every 60 s</td><td>8 every 60 s</td></tr>
+<tr><td>imgcls</td><td>6</td><td>2 every 60 s</td><td>2 every 30 s</td><td>4 every 30 s</td></tr>
+</tbody></table></div>
+<h3>What each number means</h3>
+<div class="scroll"><table><thead><tr><th>Metric</th><th class="l">task + Core FT</th><th class="l">actor-only + Data FT</th></tr></thead><tbody>
+<tr><td>End-to-end time</td><td class="l" colspan="2">Driver wall clock from building the dataset to <code>write_parquet</code> returning. Excludes cluster start, the wait for killed nodes to be declared dead, output checks and metric collection.</td></tr>
+<tr><td>Kills</td><td class="l" colspan="2">EC2 terminations logged by the chaos actor (<code>FT_KILL</code>), times relative to the start of the run.</td></tr>
+<tr><td>Scheduling loop</td><td class="l" colspan="2">Duration of every streaming-executor step, recorded in the driver. Ticks = number of steps.</td></tr>
+<tr><td>Failed attempts retried</td><td class="l">Core task resubmissions whose reason is a failure (node died, worker died, …)</td><td class="l">Data FT re-runs of tasks that failed</td></tr>
+<tr><td>Upstream re-runs to rebuild</td><td class="l">Core resubmissions for lineage reconstruction</td><td class="l">Data FT re-runs of tasks that had not failed</td></tr>
+<tr><td>Lost objects rebuilt</td><td class="l">Core <code>object_recovery_attempts{Type=Reconstruct}</code>; total only, Core has no op label</td><td class="l">Re-run outputs that were needed and handed on (lineage status OBJECT_REUSED)</td></tr>
+<tr><td>Restored from a surviving copy</td><td class="l" colspan="2">Core <code>object_recovery_attempts{Type=Pin}</code> on both: attempts to promote another copy of a lost object.</td></tr>
+<tr><td>Re-run outputs thrown away</td><td class="l">not counted by Core</td><td class="l">Re-run outputs no plan needed (OBJECT_PRUNED or OBJECT_UNRELATED)</td></tr>
+<tr><td>Drains, idle, starved</td><td class="l">n/a</td><td class="l">Sampled once a second from the actor pools: drain durations by op, CPU-seconds held by idle or draining actors, time an op had queued work but no actor to run it.</td></tr>
+<tr><td>Profile</td><td class="l" colspan="2">py-spy on the driver at 100 Hz (<code>release-profiling=yes</code>). py-spy runs non-blocking and falls behind its 100 Hz target (about 45 Hz here), so raw sample seconds undercount. The page shows how often a thread was busy as a share of all py-spy samples, and turns that into seconds by multiplying by the run's end-to-end time. Treat those seconds as estimates. Idle waits are not sampled. The scheduling loop is found by its stack (<code>streaming_executor.py run</code>), since py-spy sometimes files its samples under another thread's name.</td></tr>
+</tbody></table></div>
+<h3>Regenerating this page</h3>
+<pre>cd release/nightly_tests/dataset/ft_bench/report
+BUILDKITE_API_TOKEN=… python collect.py --builds &lt;n&gt; [&lt;n&gt; …] --aws-profile &lt;profile&gt; --out data.json
+# then republish index.html and data.json to the same artifact</pre>
+</template>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const TESTS=['uris_proxy','uris_real','jsonl','imgcls'];
+const CAPS=[0,8,16,32];
+const ARMS={actor_only:{name:'actor-only + Data FT',c:'var(--ao)'},core:{name:'task + Core FT',c:'var(--core)'},actor_only_ftoff:{name:'actor-only, FT off',c:'var(--ao2)'},data:{name:'task + Data FT',c:'var(--data)'}};
+const fmt=(v,d=0)=>v==null||Number.isNaN(v)?'—':Number(v).toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
+const secs=v=>v==null?'—':(v>=100?fmt(v):fmt(v,v>=10?1:2))+' s';
+const pct=(a,b)=>a==null||b==null||!b?null:(a/b-1)*100;
+const dpct=p=>p==null?'—':`<span class="${p>2?'worse':p<-2?'better':''}">${p>0?'+':''}${fmt(p,0)}%</span>`;
+const sum=o=>Object.values(o||{}).reduce((a,b)=>a+(+b||0),0);
+let D=null, byKey={}, TRIAL=1, TRIALS=[1];
+// Every tab but Runs shows one trial at a time; Overview also compares trials.
+const RUNS=()=>D.runs.filter(r=>(r.trial||1)===TRIAL);
+const run=(t,c,a)=>byKey[`${t}|${c}|${a}`];
+const links=r=>r?`<a href="${esc(r.bk_url)}">BK</a>${r.anyscale_url?` · <a href="${esc(r.anyscale_url)}">Anyscale</a>`:''}`:'';
+const legend=arms=>`<div class="legend">${arms.map(a=>`<span><i class="sw" style="background:${ARMS[a].c}"></i>${ARMS[a].name}</span>`).join('')}</div>`;
+const realKills=r=>r?.kills?.length??null;
+
+function observe(el,draw){const ro=new ResizeObserver(()=>draw(el.clientWidth));ro.observe(el);}
+
+/* Dumbbell rows: one row per (test, cap), core vs actor-only end-to-end time. */
+function dumbbell(el,rows){
+  observe(el,W=>{
+    const narrow=W<520,lab=narrow?84:130,right=56,rh=26,top=22;
+    const max=Math.max(1,...rows.flatMap(r=>[r.core??0,r.ao??0]));
+    const x=v=>lab+(W-lab-right)*v/max, H=top+rows.length*rh+8;
+    const ticks=[];const step=Math.pow(10,Math.floor(Math.log10(max)));const s=max/step>5?step*2:step;
+    for(let v=0;v<=max;v+=s)ticks.push(v);
+    let g=ticks.map(v=>`<line x1="${x(v)}" x2="${x(v)}" y1="${top-6}" y2="${H-6}" stroke="var(--rule)"/><text x="${x(v)}" y="12" text-anchor="middle">${fmt(v)}${v===ticks[ticks.length-1]?' s':''}</text>`).join('');
+    rows.forEach((r,i)=>{const y=top+i*rh+rh/2;
+      g+=`<text x="0" y="${y+4}">${esc(narrow?r.short:r.label)}</text>`;
+      if(r.core!=null&&r.ao!=null)g+=`<line x1="${x(r.core)}" x2="${x(r.ao)}" y1="${y}" y2="${y}" stroke="var(--rule)" stroke-width="5"/>`;
+      if(r.core!=null)g+=`<circle cx="${x(r.core)}" cy="${y}" r="6" fill="var(--core)"><title>${esc(r.label)} task + Core FT: ${fmt(r.core)} s</title></circle>`;
+      if(r.ao!=null)g+=`<circle cx="${x(r.ao)}" cy="${y}" r="6" fill="var(--ao)"><title>${esc(r.label)} actor-only + Data FT: ${fmt(r.ao)} s</title></circle>`;
+      const p=pct(r.ao,r.core);if(p!=null)g+=`<text x="${W-4}" y="${y+4}" text-anchor="end" style="fill:${p>2?'var(--ao)':'var(--ink)'}">${p>0?'+':''}${fmt(p)}%</text>`;
+    });
+    el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="End-to-end time per test and kill count">${g}</svg>`;
+  });
+}
+
+/* Line chart over time; series: [{name,color,pts:[[t,v]],dash}], kill marks per series. */
+function lines(el,series,{yLabel='',kills=[],h=220,log=false}={}){
+  observe(el,W=>{
+    const L=46,R=10,T=14,B=26,H=h;
+    const all=series.flatMap(s=>s.pts);if(!all.length){el.innerHTML='<div class="empty">No samples.</div>';return;}
+    const tx=Math.max(...all.map(p=>p[0]),1), ty=Math.max(...all.map(p=>p[1]),1e-3);
+    const f=log?v=>Math.log10(Math.max(v,0.01)/0.01)/Math.log10(ty/0.01):v=>v/ty;
+    const x=t=>L+(W-L-R)*t/tx, y=v=>T+(H-T-B)*(1-f(v));
+    let g='';
+    const yt=log?[0.01,0.1,1,10,100].filter(v=>v<=ty*1.01):[0,ty/2,ty];
+    g+=yt.map(v=>`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--rule)"/><text x="${L-4}" y="${y(v)+4}" text-anchor="end">${fmt(v,v<1?2:0)}</text>`).join('');
+    const xs=W<520?[0,tx]:[0,tx/4,tx/2,3*tx/4,tx];
+    g+=xs.map(t=>`<text x="${x(t)}" y="${H-6}" text-anchor="middle">${fmt(t)} s</text>`).join('');
+    kills.forEach(k=>k.ts.forEach(t=>{g+=`<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${T+8}" stroke="${k.color}" stroke-width="2"><title>${esc(k.name)} kill at ${fmt(t)} s</title></line>`;}));
+    series.forEach(s=>{if(!s.pts.length)return;g+=`<polyline fill="none" stroke="${s.color}" stroke-width="1.8" ${s.dash?'stroke-dasharray="4 3"':''} points="${s.pts.map(p=>`${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(' ')}"><title>${esc(s.name)}</title></polyline>`;});
+    g+=`<text x="${L}" y="10">${esc(yLabel)}</text>`;
+    el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(yLabel)}">${g}</svg>`;
+  });
+}
+
+/* Horizontal grouped bars: groups [{label, bars:[{arm,v,title}]}]. */
+function bars(el,groups,unit='s'){
+  const max=Math.max(1,...groups.flatMap(g=>g.bars.map(b=>b.v||0)));
+  el.innerHTML=groups.map(g=>`<div style="display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:4px 10px;align-items:center;margin:8px 0"><b>${esc(g.label)}</b><div>${g.bars.map(b=>`<div style="display:grid;grid-template-columns:minmax(0,1fr) 6.5em;gap:8px;align-items:center;margin:2px 0"><div style="height:14px;background:${ARMS[b.arm].c};width:${b.v==null?0:Math.max(0.5,100*b.v/max)}%" title="${esc(b.title)}"></div><span class="num" style="font-size:13px">${b.v==null?'not run':fmt(b.v)+' '+unit}</span></div>`).join('')}</div></div>`).join('');
+}
+
+function kpis(){
+  const pairs=[];TESTS.forEach(t=>CAPS.forEach(c=>{const a=run(t,c,'actor_only'),k=run(t,c,'core');if(a?.pipeline_s&&k?.pipeline_s)pairs.push({t,c,a,k});}));
+  const chaos=pairs.filter(p=>p.c>0),base=pairs.filter(p=>p.c===0);
+  const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
+  const dChaos=avg(chaos.map(p=>pct(p.a.pipeline_s,p.k.pipeline_s))),dBase=avg(base.map(p=>pct(p.a.pipeline_s,p.k.pipeline_s)));
+  const p90=avg(pairs.map(p=>p.a.sched?.p90_s/p.k.sched?.p90_s).filter(Number.isFinite));
+  const known=chaos.filter(p=>Number.isFinite(p.a.recovery?.objects_rebuilt)&&Number.isFinite(p.k.recovery?.objects_rebuilt));
+  const rbK=known.reduce((s,p)=>s+p.k.recovery.objects_rebuilt,0),rb=rbK?known.reduce((s,p)=>s+p.a.recovery.objects_rebuilt,0)/rbK:null;
+  const n=RUNS().length,bad=RUNS().filter(r=>r.state!=='passed').length;
+  $('#title').textContent=dChaos==null?'Fault tolerance report card':`Under node kills, actor-only + Data FT runs ${fmt(Math.abs(dChaos))}% ${dChaos>0?'slower':'faster'} than task + Core FT`;
+  $('#lede').textContent=`${TRIALS.length>1?`Trial ${TRIAL} of ${TRIALS.length}: `:''}${n} runs from build${tb().length>1?'s':''} ${tb().map(b=>b.number).join(', ')} (commit ${tb().map(b=>b.commit).filter((v,i,a)=>a.indexOf(v)===i).join(', ')}). Averages are over test and kill-count pairs where both arms finished. ${bad?bad+' run(s) did not pass; see Runs.':'Every run passed.'}`;
+  const k=[[dChaos==null?'—':`${dChaos>0?'+':''}${fmt(dChaos)}%`,`end-to-end vs Core, with kills (${chaos.length} pairs)`],[dBase==null?'—':`${dBase>0?'+':''}${fmt(dBase)}%`,`end-to-end vs Core, no kills (${base.length} pairs)`],[p90==null?'—':`${fmt(p90,1)}×`,'scheduling-loop p90 vs Core'],[rb==null?'—':`${fmt(rb,1)}×`,`lost objects rebuilt vs Core (total, ${known.length} pairs)`]];
+  $('#kpis').innerHTML=k.map(([b,s])=>`<div class="kpi"><b>${esc(b)}</b><span>${esc(s)}</span></div>`).join('');
+}
+
+function overview(){
+  const rows=[];TESTS.forEach(t=>CAPS.forEach(c=>{const a=run(t,c,'actor_only'),k=run(t,c,'core');if(a||k)rows.push({label:`${t} · ${c} kills`,short:`${t.replace('uris_','u_')} ${c}`,ao:a?.pipeline_s,core:k?.pipeline_s});}));
+  let h=`<h2 id="ov-e2e">End-to-end time by test and kill count</h2>${legend(['core','actor_only'])}<div class="fig" id="dumb"></div><p class="note">Percent on the right is actor-only vs Core. Hover a dot for the value.</p>${trialsTable()}`;
+  h+=`<h2 id="ov-base">Without kills: what each backend costs on its own</h2><div class="scroll"><table><thead><tr><th>Test</th>${['core','actor_only','actor_only_ftoff','data'].map(a=>`<th>${ARMS[a].name}</th><th>vs Core</th>`).join('')}</tr></thead><tbody>${TESTS.map(t=>{const k=run(t,0,'core');return `<tr><td>${t}</td>${['core','actor_only','actor_only_ftoff','data'].map(a=>{const r=run(t,0,a);return `<td class="num">${secs(r?.pipeline_s)}</td><td class="num">${a==='core'?'':dpct(pct(r?.pipeline_s,k?.pipeline_s))}</td>`;}).join('')}</tr>`;}).join('')}</tbody></table></div>`;
+  h+=`<h2 id="ov-avg">Averages across tests</h2><div class="scroll"><table><thead><tr><th>Kills</th><th>Pairs</th><th>End-to-end vs Core</th><th>Loop p90 AO / Core</th><th>Loop ticks AO / Core</th><th>Failed attempts retried AO / Core</th><th>Upstream re-runs AO / Core</th><th>Objects rebuilt AO / Core</th></tr></thead><tbody>${CAPS.map(c=>{
+    const ps=TESTS.map(t=>({a:run(t,c,'actor_only'),k:run(t,c,'core')})).filter(p=>p.a?.pipeline_s&&p.k?.pipeline_s);
+    const av=f=>{const v=ps.map(f).filter(Number.isFinite);return v.length?v.reduce((x,y)=>x+y,0)/v.length:null;};
+    const ratio=(f)=>{const v=av(p=>f(p.a)/f(p.k));return v==null?'—':fmt(v,1)+'×';};
+    const tot=(f)=>{const q=ps.filter(p=>Number.isFinite(f(p.a))&&Number.isFinite(f(p.k)));const a=q.reduce((s,p)=>s+f(p.a),0),k=q.reduce((s,p)=>s+f(p.k),0);return q.length?`${fmt(a)} / ${fmt(k)}${q.length<ps.length?` <sup>(${q.length})</sup>`:''}`:'—';};
+    return `<tr><td>${c}</td><td class="num">${ps.length}</td><td class="num">${dpct(av(p=>pct(p.a.pipeline_s,p.k.pipeline_s)))}</td><td class="num">${ratio(r=>r.sched?.p90_s)}</td><td class="num">${ratio(r=>r.sched?.count)}</td><td class="num">${tot(r=>r.recovery?.retries)}</td><td class="num">${tot(r=>r.recovery?.rebuilds)}</td><td class="num">${tot(r=>r.recovery?.objects_rebuilt)}</td></tr>`;}).join('')}</tbody></table></div><p class="note">Ratios are averaged per test. Recovery columns are totals across the tests in the row; a superscript count means some Core counts are missing and only that many tests are summed.</p>`;
+  h+=matching();
+  $('#main').innerHTML=h;
+  dumbbell($('#dumb'),rows);
+}
+
+/* Pair each actor-only chaos run with the Core run of the same test whose
+   upstream re-runs per op are closest, so time is compared at similar recovery work. */
+function matching(){
+  const out=[];
+  TESTS.forEach(t=>CAPS.filter(c=>c>0).forEach(c=>{
+    const a=run(t,c,'actor_only');if(!a?.recovery)return;
+    let best=null;
+    CAPS.filter(cc=>cc>0).forEach(cc=>{const k=run(t,cc,'core');if(!k?.recovery?.by_op)return;
+      const ops=new Set([...Object.keys(a.recovery.by_op||{}),...Object.keys(k.recovery.by_op||{})]);
+      let d=0;ops.forEach(op=>{const x=(a.recovery.by_op[op]?.rebuilds||0)+(a.recovery.by_op[op]?.retries||0),y=(k.recovery.by_op?.[op]?.rebuilds||0)+(k.recovery.by_op?.[op]?.retries||0);d+=(x-y)**2;});
+      d=Math.sqrt(d);if(!best||d<best.d)best={k,cc,d};});
+    if(best)out.push({t,c,a,...best});
+  }));
+  if(!out.length)return `<h2 id="ov-match">Runs matched by recovery work</h2><p class="empty">Needs Core runs with per-op retry counts (recorded from build 9680 on).</p>`;
+  return `<h2 id="ov-match">Runs matched by recovery work</h2><p class="note">Each actor-only chaos run next to the Core run of the same test whose re-runs per op (retries + upstream re-runs) are closest, at any kill count.</p><div class="scroll"><table><thead><tr><th>Test</th><th>AO kills</th><th>Core kills</th><th>AO re-runs</th><th>Core re-runs</th><th>AO objects rebuilt</th><th>Core objects rebuilt</th><th>AO time</th><th>Core time</th><th>vs Core</th></tr></thead><tbody>${out.map(m=>`<tr><td>${m.t}</td><td class="num">${realKills(m.a)}</td><td class="num">${realKills(m.k)}</td><td class="num">${fmt(m.a.recovery.retries+m.a.recovery.rebuilds)}</td><td class="num">${fmt(m.k.recovery.retries+m.k.recovery.rebuilds)}</td><td class="num">${fmt(m.a.recovery.objects_rebuilt)}</td><td class="num">${fmt(m.k.recovery.objects_rebuilt)}</td><td class="num">${secs(m.a.pipeline_s)}</td><td class="num">${secs(m.k.pipeline_s)}</td><td class="num">${dpct(pct(m.a.pipeline_s,m.k.pipeline_s))}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+function runCell(r){return r?`${secs(r.pipeline_s)} ${r.state!=='passed'?'<span class="pill bad">'+esc(r.state)+'</span>':''}`:'<span class="note">not run</span>';}
+
+function testTab(t){
+  const capsRun=CAPS.filter(c=>Object.keys(ARMS).some(a=>run(t,c,a)));
+  let h=`<h2 id="${t}-e2e">${t}: end-to-end time by kill count</h2>${legend(Object.keys(ARMS))}<div id="bars"></div>`;
+  h+=`<h2 id="${t}-detail">Every run</h2><div class="scroll"><table><thead><tr><th>Kills (cap)</th><th class="l">Arm</th><th>End-to-end</th><th>vs Core</th><th>Kills</th><th>Ticks</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>Max</th><th>Ticks &gt;1 s</th><th class="l">Links</th></tr></thead><tbody>${capsRun.flatMap(c=>Object.keys(ARMS).map(a=>{const r=run(t,c,a);if(!r)return '';const s=r.sched||{},k=run(t,c,'core');return `<tr><td>${c}</td><td class="l"><i class="sw" style="background:${ARMS[a].c}"></i>${ARMS[a].name}</td><td class="num">${runCell(r)}</td><td class="num">${a==='core'?'':dpct(pct(r.pipeline_s,k?.pipeline_s))}</td><td class="num">${realKills(r)??'—'}</td><td class="num">${fmt(s.count)}</td><td class="num">${secs(s.p50_s)}</td><td class="num">${secs(s.p90_s)}</td><td class="num">${secs(s.p95_s)}</td><td class="num">${secs(s.p99_s)}</td><td class="num">${secs(s.max_s)}</td><td class="num">${fmt(s.over_1s)}</td><td class="l">${links(r)}${(r.other_attempts||[]).map(o=>` · <a href="${esc(o.bk_url)}">other attempt: ${esc(o.state)}</a>`).join('')}</td></tr>`;})).join('')}</tbody></table></div>`;
+  h+=`<h2 id="${t}-rec">Recovery work, same definitions on both arms</h2><div class="scroll"><table><thead><tr><th>Metric</th>${capsRun.filter(c=>c>0).map(c=>`<th>${c} kills<br>AO</th><th>${c} kills<br>Core</th>`).join('')}</tr></thead><tbody>${[
+    ['Kills (EC2 terminations)',r=>realKills(r)],
+    ['Failed attempts retried',r=>r?.recovery?.retries,1],
+    ['Upstream re-runs to rebuild',r=>r?.recovery?.rebuilds,1],
+    ['Lost objects rebuilt',r=>r?.recovery?.objects_rebuilt,1],
+    ['Restored from a surviving copy (attempts)',r=>r?.recovery?.pin_attempts,1],
+    ['Re-run outputs thrown away',r=>r?.recovery?.discarded],
+    ['Recovery plans (Data FT)',r=>r?.recovery?.plans],
+  ].map(([n,f,fromCore])=>`<tr><td>${n}</td>${capsRun.filter(c=>c>0).map(c=>{const a=run(t,c,'actor_only'),k=run(t,c,'core');const cell=r=>!r?'—':(fromCore&&f(r)==null&&r.recovery?.core_missing?'<span class="pill">missing</span>':fmt(f(r)));return `<td class="num ao">${cell(a)}</td><td class="num">${cell(k)}</td>`;}).join('')}</tr>`).join('')}</tbody></table></div><p class="note">“—” on Core means Core keeps no such count. “missing” means the end-of-run Prometheus query for the Core counters came back empty, so the count is unknown (the driver log still shows Core recovering objects). Runs before build 9680 derive retries as Data FT failed tasks and lack Core's per-op retries.</p>`;
+  h+=`<h3 id="${t}-ops">By op</h3><div class="seg" id="capseg">${capsRun.filter(c=>c>0).map((c,i)=>`<button type="button" data-cap="${c}" aria-pressed="${i===0}">${c} kills</button>`).join('')}</div><div id="opt"></div>`;
+  h+=`<h2 id="${t}-loop">Scheduling loop over time</h2><p class="note">p90 step duration per 10 s window (log scale). Ticks at the top mark kills, one colour per arm.</p><div id="loops" class="grid2"></div>`;
+  h+=`<h2 id="${t}-ao">Actor-only health against kill count</h2><p class="note">0 kills is the baseline. “Avg CPUs” is CPU-seconds held, divided by the seconds sampled.</p><div id="aoh"></div>`;
+  h+=`<h2 id="${t}-cl">Cluster size</h2><p class="note">From the release harness’s Prometheus dump, which covers a fixed recent window. Some runs start late or miss nodes, so treat this as rough.</p><div id="cl" class="grid2"></div>`;
+  $('#main').innerHTML=h;
+  bars($('#bars'),CAPS.map(c=>({label:`${c} kills`,bars:Object.keys(ARMS).filter(a=>c===0||a==='actor_only'||a==='core').map(a=>{const r=run(t,c,a);return {arm:a,v:r?.pipeline_s,title:`${ARMS[a].name}: ${r?fmt(r.pipeline_s)+' s':'not run'}`};})})));
+  const opTable=c=>{const a=run(t,c,'actor_only'),k=run(t,c,'core');
+    const ops=[...new Set([...Object.keys(a?.recovery?.by_op||{}),...Object.keys(k?.recovery?.by_op||{})])];
+    if(!ops.length){$('#opt').innerHTML='<p class="empty">No recovery work recorded at this kill count.</p>';return;}
+    const cause=a?.recovery?.failure_causes||{};const errs=[...new Set(Object.values(cause).flatMap(o=>Object.keys(o)))];
+    $('#opt').innerHTML=`${[a,k].some(r=>r?.recovery?.core_missing)?'<p class="note">The Core counters for this kill count came back empty, so Core columns (and AO’s Core-level retries) show —.</p>':''}<div class="scroll"><table><thead><tr><th>Op</th><th>Retried AO</th><th>Retried Core</th><th>Re-runs AO</th><th>Re-runs Core</th><th>Rebuilt AO</th><th>Thrown away AO</th><th>Core-level retries AO</th>${errs.map(e=>`<th>AO failed: ${esc(e)}</th>`).join('')}</tr></thead><tbody>${ops.map(op=>`<tr><td>${esc(op)}</td><td class="num ao">${fmt(a?.recovery?.by_op?.[op]?.retries)}</td><td class="num">${fmt(k?.recovery?.by_op?.[op]?.retries)}</td><td class="num ao">${fmt(a?.recovery?.by_op?.[op]?.rebuilds)}</td><td class="num">${fmt(k?.recovery?.by_op?.[op]?.rebuilds)}</td><td class="num ao">${fmt(a?.recovery?.objects_rebuilt_by_op?.[op])}</td><td class="num ao">${fmt(a?.recovery?.discarded_by_op?.[op])}</td><td class="num ao">${fmt(sum(a?.recovery?.core_retries?.[op]))}</td>${errs.map(e=>`<td class="num ao">${fmt(cause[op]?.[e])}</td>`).join('')}</tr>`).join('')}</tbody></table></div><p class="note">Failure causes are actor-only only: on the task backend a consumer whose input is lost waits while Core rebuilds it, so it never fails.</p>`;};
+  const seg=$('#capseg');if(seg){seg.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;seg.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));opTable(+b.dataset.cap);});const f=seg.querySelector('button');if(f)opTable(+f.dataset.cap);}
+  $('#loops').innerHTML=capsRun.map(c=>`<div><h3>${c} kills</h3><div class="fig" id="loop-${c}"></div></div>`).join('');
+  capsRun.forEach(c=>{const ser=[],kills=[];Object.keys(ARMS).forEach(a=>{const r=run(t,c,a);if(!r?.sched?.series_10s)return;ser.push({name:ARMS[a].name,color:ARMS[a].c,pts:r.sched.series_10s.map(p=>[p[0],p[2]])});if(r.kills?.length)kills.push({name:ARMS[a].name,color:ARMS[a].c,ts:r.kills});});lines($(`#loop-${c}`),ser,{yLabel:'p90 step (s)',kills,log:true});});
+  aoHealth(t);
+  $('#cl').innerHTML=capsRun.map(c=>`<div><h3>${c} kills: worker nodes</h3><div class="fig" id="cl-${c}"></div></div>`).join('');
+  capsRun.forEach(c=>{const ser=[],kills=[];Object.keys(ARMS).forEach(a=>{const r=run(t,c,a);const rows=r?.cluster?.rows;if(!rows)return;ser.push({name:ARMS[a].name,color:ARMS[a].c,pts:rows.map(x=>[x[0],x[1]])});if(r.kills?.length)kills.push({name:ARMS[a].name,color:ARMS[a].c,ts:r.kills});});lines($(`#cl-${c}`),ser,{yLabel:'worker nodes',kills,h:180});});
+}
+
+function aoHealth(t){
+  const rs=CAPS.map(c=>({c,r:run(t,c,'actor_only')})).filter(x=>x.r?.ao);
+  if(!rs.length){$('#aoh').innerHTML='<p class="empty">No actor-only runs with pool samples yet.</p>';return;}
+  const ops=[...new Set(rs.flatMap(x=>Object.keys(x.r.ao.resources||{})))];
+  const res=(r,op,k)=>{const v=r.ao.resources?.[op];return v&&v.sampled_s?v[k]/v.sampled_s:null;};
+  const drain=(r,op)=>r.ao.drains?.[op]?.completed;
+  let h=`<div class="scroll"><table><thead><tr><th>Op</th>${rs.map(x=>`<th colspan="7" style="text-align:center;border-left:1px solid var(--rule)">${x.c} kills</th>`).join('')}</tr><tr><th></th>${rs.map(()=>['Drains','Drain p50','Drain p90','Avg CPUs idle','Avg CPUs draining','Idle while another op starved','Starved'].map((n,i)=>`<th${i===0?' style="border-left:1px solid var(--rule)"':''}>${n}</th>`).join('')).join('')}</tr></thead><tbody>${ops.map(op=>`<tr><td>${esc(op.replace(/_\d+$/,''))}</td>${rs.map(({r})=>{const d=drain(r,op);return `<td class="num" style="border-left:1px solid var(--rule)">${fmt(d?.count)}</td><td class="num">${secs(d?.p50_s)}</td><td class="num">${secs(d?.p90_s)}</td><td class="num">${fmt(res(r,op,'idle_cpu_s'),1)}</td><td class="num">${fmt(res(r,op,'draining_cpu_s'),1)}</td><td class="num">${fmt(res(r,op,'idle_while_starved_cpu_s'),1)}</td><td class="num">${secs(r.ao.resources?.[op]?.starved_s)}</td>`;}).join('')}</tr>`).join('')}</tbody></table></div>`;
+  h+=`<h3>Revived ops</h3><div class="scroll"><table><thead><tr><th>Kills</th><th>Revivals</th><th>Still open at the end</th><th>Revival p50</th><th>Revival max</th><th>Drain after last task, p50</th><th>Sampler cost</th></tr></thead><tbody>${rs.map(({c,r})=>{const v=r.ao.revivals||[];const q=(a,p)=>{if(!a.length)return null;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.floor(p*s.length))];};return `<tr><td>${c}</td><td class="num">${v.length}</td><td class="num">${(r.ao.open_revivals||[]).length}</td><td class="num">${secs(q(v.map(x=>x.duration_s),.5))}</td><td class="num">${secs(q(v.map(x=>x.duration_s),1))}</td><td class="num">${secs(q(v.map(x=>x.drain_s).filter(x=>x!=null),.5))}</td><td class="num">${r.ao.sampler?secs(r.ao.sampler.busy_s)+` / ${fmt(r.ao.sampler.samples)} samples`:'—'}</td></tr>`;}).join('')}</tbody></table></div>`;
+  h+=`<h3>Actors per op over time</h3><div class="seg" id="aoseg">${rs.map((x,i)=>`<button type="button" data-cap="${x.c}" aria-pressed="${i===rs.length-1}">${x.c} kills</button>`).join('')}</div><div id="aots" class="grid2"></div>`;
+  $('#aoh').innerHTML=h;
+  const draw=c=>{const r=run(t,c,'actor_only');const S=r.ao.series_10s||[];const opsS=[...new Set(S.flatMap(row=>row.slice(1).map(o=>o[0])))];
+    $('#aots').innerHTML=opsS.map((op,i)=>`<div><h3 style="font-size:14px">${esc(op.replace(/_\d+$/,''))}</h3><div class="fig" id="aots-${i}"></div></div>`).join('');
+    opsS.forEach((op,i)=>{const get=k=>S.map(row=>{const o=row.slice(1).find(x=>x[0]===op);return [row[0],o?o[k]:0];});
+      lines($(`#aots-${i}`),[{name:'running',color:'var(--ink)',pts:get(2)},{name:'idle',color:'var(--data)',pts:get(1)},{name:'draining',color:'var(--ao)',pts:get(3)},{name:'pending',color:'var(--ao2)',pts:get(4),dash:true}],{yLabel:'actors (ink running, grey idle, red draining, dashed pending)',kills:[{name:'actor-only',color:'var(--ao)',ts:r.kills||[]}],h:170});});};
+  const seg=$('#aoseg');seg.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;seg.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));draw(+b.dataset.cap);});
+  draw(rs[rs.length-1].c);
+}
+
+/* Profiling: driver py-spy, scheduling-loop thread first. */
+function profiling(){
+  const withP=RUNS().filter(r=>r.profile?.threads?.length);
+  let h=`<h2 id="prof-top">Where the scheduling loop spends its time</h2><p class="note">Driver py-spy at 100 Hz. Shares are of the thread's active time. Pick a test and kill count; actor-only and Core sit side by side.</p>`;
+  if(!withP.length){$('#main').innerHTML=h+`<p class="empty">No profiles collected yet. Profiles come from runs with <code>release-profiling=yes</code> (build 9680 on), read with <code>collect.py --aws-profile</code>.</p>`;return;}
+  const both=k=>{const [t,c]=k.split('|');return ['actor_only','core'].every(a=>run(t,+c,a)?.profile?.threads?.length);};
+  const keys=[...new Set(withP.map(r=>`${r.test}|${r.cap}`))].sort((x,y)=>both(y)-both(x));
+  h+=`<div class="seg" id="pseg">${keys.map((k,i)=>`<button type="button" data-k="${esc(k)}" aria-pressed="${i===0}">${esc(k.replace('|',' · '))} kills</button>`).join('')}</div><div id="pbody"></div>`;
+  $('#main').innerHTML=h;
+  const loopOf=r=>r?.profile?.threads?.find(x=>x.is_loop)||r?.profile?.threads?.[0];
+  const show=k=>{const [t,c]=k.split('|');const a=run(t,+c,'actor_only'),co=run(t,+c,'core');const la=loopOf(a),lc=loopOf(co);
+    // Busy share = thread samples / all py-spy samples (each weighs 0.01 s); py-spy falls behind 100 Hz, so raw seconds undercount.
+    const busy=(r,th)=>{const p=r?.profile?.pyspy;return th&&p?.samples?th.active_s/(p.samples/100):null;};
+    const est=(r,th)=>{const b=busy(r,th);return b!=null&&r.pipeline_s?b*r.pipeline_s:th?.active_s??null;};
+    const sec=(th,share,r)=>th?share*est(r,th):null;
+    const cmp=new Map();(la?.top_total||[]).forEach(([n,s])=>cmp.set(n,{n,a:sec(la,s,a),c:null}));(lc?.top_total||[]).forEach(([n,s])=>{const e=cmp.get(n)||{n,a:null};e.c=sec(lc,s,co);cmp.set(n,e);});
+    const diff=[...cmp.values()].filter(d=>!/^(process |_bootstrap|run \(ray\/data)/.test(d.n)).sort((x,y)=>((y.a||0)-(y.c||0))-((x.a||0)-(x.c||0))).slice(0,20);
+    let b=`<div class="grid2">${[['actor-only + Data FT',a,la],['task + Core FT',co,lc]].map(([n,r,th])=>`<div><h3>${n}</h3>${th?`<p class="note">Thread “${esc(th.name)}”: busy in ${busy(r,th)!=null?fmt(100*busy(r,th),0)+'%':'?'} of py-spy samples, about ${fmt(est(r,th))} s of the ${fmt(r.pipeline_s)} s run. ${links(r)}</p><div class="scroll"><table><thead><tr><th>Function, by own time</th><th>Share</th><th>Seconds</th></tr></thead><tbody>${th.top_self.slice(0,15).map(([f,s])=>`<tr><td><code>${esc(f)}</code></td><td class="num">${fmt(s*100,1)}%</td><td class="num">${fmt(s*est(r,th),1)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty">No profile.</p>'}</div>`).join('')}</div>`;
+    b+=`<h3>Where actor-only spends more loop time than Core</h3><div class="scroll"><table><thead><tr><th>Function (including callees)</th><th>AO s</th><th>Core s</th><th>Extra s</th></tr></thead><tbody>${diff.map(d=>`<tr><td><code>${esc(d.n)}</code></td><td class="num ao">${fmt(d.a,1)}</td><td class="num">${fmt(d.c,1)}</td><td class="num">${fmt((d.a||0)-(d.c||0),1)}</td></tr>`).join('')}</tbody></table></div>`;
+    b+=`<h3>Flame graph, scheduling-loop thread</h3><div class="seg" id="fseg"><button type="button" data-w="a" aria-pressed="true">actor-only</button><button type="button" data-w="c" aria-pressed="false">Core</button></div><p class="note">Width is share of loop-thread samples. Click a frame to zoom; click the top row to zoom out.</p><div class="ice" id="ice"></div>`;
+    b+=`<h3>Other driver threads</h3><div class="scroll"><table><thead><tr><th>Thread</th><th>Arm</th><th>Active s</th></tr></thead><tbody>${[['actor-only',a],['Core',co]].flatMap(([n,r])=>(r?.profile?.threads||[]).map(th=>`<tr><td>${esc(th.name)}</td><td>${n}</td><td class="num">${fmt(est(r,th),1)}</td></tr>`)).join('')}</tbody></table></div>`;
+    $('#pbody').innerHTML=b;
+    const ice=(tree)=>{const box=$('#ice');if(!tree){box.innerHTML='<p class="empty">No profile.</p>';box.style.height='auto';return;}
+      let root=tree;const paint=()=>{const cells=[];let depth=0;const walk=(n,x,w,d)=>{if(w<0.15)return;depth=Math.max(depth,d);cells.push({n,x,w,d});let cx=x;n.c.forEach(ch=>{const cw=w*ch.v/(n.v||1);walk(ch,cx,cw,d+1);cx+=cw;});};walk(root,0,100,0);
+        box.style.height=Math.min(560,(depth+1)*20+4)+'px';
+        box.innerHTML=cells.map((c,i)=>{const hue=c.d===0?'#9aa6b1':`hsl(${(c.d*37)%50+0},${60+(c.d*13)%30}%,${62+(c.d*7)%14}%)`;return `<div data-i="${i}" style="left:${c.x}%;width:${c.w}%;top:${c.d*20}px;background:${hue}" title="${esc(c.n.n)} — ${fmt(c.n.v*100,1)}%">${esc(c.n.n)}</div>`;}).join('');
+        box.onclick=e=>{const el=e.target.closest('[data-i]');if(!el)return;const c=cells[+el.dataset.i];root=c.d===0&&root!==tree?tree:c.n;paint();};};paint();};
+    const fseg=$('#fseg');fseg.addEventListener('click',e=>{const bt=e.target.closest('button');if(!bt)return;fseg.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===bt));ice(bt.dataset.w==='a'?la?.flame:lc?.flame);});
+    ice(la?.flame);};
+  const ps=$('#pseg');ps.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;ps.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));show(b.dataset.k);});
+  show(keys[0]);
+}
+
+function runsTab(){
+  const rs=[...D.runs].sort((a,b)=>TESTS.indexOf(a.test)-TESTS.indexOf(b.test)||a.cap-b.cap||a.arm.localeCompare(b.arm)||(a.trial||1)-(b.trial||1));
+  $('#main').innerHTML=`<h2 id="runs-top">All runs</h2><div class="scroll"><table><thead><tr><th>Test</th><th>Kills (cap)</th><th class="l">Arm</th><th>Trial</th><th class="l">State</th><th>End-to-end</th><th>Kills</th><th>Build</th><th class="l">Links</th><th class="l">Profile</th></tr></thead><tbody>${rs.map(r=>`<tr><td>${r.test}</td><td>${r.cap}</td><td class="l">${ARMS[r.arm]?.name||esc(r.arm)}</td><td class="num">${r.trial||1}</td><td class="l">${r.state==='passed'?'passed':`<span class="pill bad">${esc(r.state)}</span>`}${(r.other_attempts||[]).length?` <span class="pill">${r.other_attempts.length} other attempt${r.other_attempts.length>1?"s":""}</span>`:''}</td><td class="num">${secs(r.pipeline_s)}</td><td class="num">${realKills(r)??'—'}</td><td class="num">${r.build}</td><td class="l">${links(r)}</td><td class="l">${r.profile?.uri?`<code>${esc(r.profile.uri)}</code>`:r.profile?.error?'error':'—'}</td></tr>`).join('')}</tbody></table></div><h3>Builds</h3><ul>${D.builds.map(b=>`<li><a href="${esc(b.url)}">Build ${b.number}</a>${TRIALS.length>1?` (trial ${b.trial||1})`:''}: commit <code>${esc(b.commit)}</code>, ${esc(b.created_at.slice(0,10))}</li>`).join('')}</ul>${D.notes?.length?`<h3>Notes</h3><ul>${D.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul>`:''}`;
+}
+
+function tb(){return D.builds.filter(b=>(b.trial||1)===TRIAL);}
+function setTrial(n){TRIAL=n;byKey={};RUNS().forEach(r=>{byKey[`${r.test}|${r.cap}|${r.arm}`]=r;});kpis();route();}
+
+/* Trials side by side: end-to-end per trial for the two main arms, and the spread. */
+function trialsTable(){
+  if(TRIALS.length<2)return '';
+  const get=(tr,t,c,a)=>D.runs.find(r=>(r.trial||1)===tr&&r.test===t&&r.cap===c&&r.arm===a);
+  const spread=v=>{v=v.filter(Number.isFinite);return v.length>1?(Math.max(...v)/Math.min(...v)-1)*100:null;};
+  const rows=TESTS.flatMap(t=>CAPS.map(c=>{
+    const ao=TRIALS.map(tr=>get(tr,t,c,'actor_only')?.pipeline_s),co=TRIALS.map(tr=>get(tr,t,c,'core')?.pipeline_s);
+    if(!ao.some(Number.isFinite)&&!co.some(Number.isFinite))return '';
+    return `<tr><td>${t}</td><td class="num">${c}</td>${TRIALS.map((tr,i)=>`<td class="num ao">${secs(ao[i])}</td><td class="num">${secs(co[i])}</td><td class="num">${dpct(pct(ao[i],co[i]))}</td>`).join('')}<td class="num">${spread(ao)==null?'—':fmt(spread(ao))+'%'}</td><td class="num">${spread(co)==null?'—':fmt(spread(co))+'%'}</td></tr>`;}));
+  return `<h2 id="ov-trials">Trials side by side</h2><p class="note">End-to-end time per trial. Spread is the slowest trial over the fastest, per arm, so it shows how much an identical run moves.</p><div class="scroll"><table><thead><tr><th>Test</th><th>Kills</th>${TRIALS.map(tr=>`<th>T${tr} AO</th><th>T${tr} Core</th><th>T${tr} vs Core</th>`).join('')}<th>AO spread</th><th>Core spread</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+
+const VIEWS={overview:['Overview',overview],...Object.fromEntries(TESTS.map(t=>[t,[t,()=>testTab(t)]])),profiling:['Profiling',profiling],runs:['Runs',runsTab],setup:['Test setup',()=>{$('#main').innerHTML=$('#setup').innerHTML;}]};
+function route(){const v=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'overview';
+  document.querySelectorAll('#tabs a').forEach(a=>a.toggleAttribute('aria-current',false));const cur=$(`#tabs a[href="#${v}"]`);if(cur)cur.setAttribute('aria-current','page');
+  try{VIEWS[v][1]();}catch(e){$('#main').innerHTML=`<p class="empty">This section failed to draw: ${esc(e.message)}</p>`;}}
+$('#tabs').innerHTML=Object.entries(VIEWS).map(([k,[n]])=>`<a href="#${k}">${esc(n)}</a>`).join('');
+window.addEventListener('hashchange',route);
+fetch('data.json').then(r=>{if(!r.ok)throw new Error('data.json: HTTP '+r.status);return r.json();}).then(d=>{
+  if(d.banner){const b=$('#banner');b.textContent=d.banner;b.hidden=false;}
+  D=d;TRIALS=[...new Set(D.runs.map(r=>r.trial||1))].sort((a,b)=>a-b);
+  // Open on the latest trial: it has the newest code and metrics.
+  TRIAL=TRIALS[TRIALS.length-1];
+  if(TRIALS.length>1){const t=$('#trials');t.hidden=false;t.innerHTML=`<span class="note">Showing</span> <div class="seg" id="tseg">${TRIALS.map(n=>`<button type="button" data-t="${n}" aria-pressed="${n===TRIAL}">Trial ${n}</button>`).join('')}</div>`;
+    t.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;t.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));setTrial(+b.dataset.t);});}
+  setTrial(TRIAL);
+}).catch(e=>{$('#main').innerHTML=`<p class="empty">Could not load the run data: ${esc(e.message)}</p>`;});
+}
+</script>
+</body>
+</html>

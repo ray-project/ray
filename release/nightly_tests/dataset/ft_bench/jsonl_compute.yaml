@@ -1,0 +1,23 @@
+# image_embedding_from_jsonl on its release cluster's shape with fake GPUs.
+cloud: {{env["ANYSCALE_CLOUD_NAME"]}}
+
+enable_cross_zone_scaling: true
+
+advanced_instance_config:
+    IamInstanceProfile: {"Name": "ray-autoscaler-v1"}
+
+head_node:
+    instance_type: r6a.8xlarge
+
+worker_nodes:
+    - instance_type: r6a.8xlarge
+      min_nodes: 100
+      max_nodes: 100
+      market_type: ON_DEMAND
+    - instance_type: m5n.4xlarge
+      min_nodes: 40
+      max_nodes: 40
+      market_type: ON_DEMAND
+      resources:
+        CPU: 16
+        GPU: 1
