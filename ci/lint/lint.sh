@@ -125,9 +125,10 @@ api_policy_check() {
   PYTHONPATH="$(pwd)${PYTHONPATH:+:$PYTHONPATH}" python doc/source/api_autogen.py
 
   echo "--- Check API/doc consistency"
-  # Run via the image interpreter, not `bazel run`: the bazel target's @py_deps_py310
-  # (cp310) wheels can't import under the py3.11 docbuild image (e.g. rpds).
-  # TODO(elliot-barn): #64070 switch back to bazel once hermetic python 3.11 is setup
+  # Run via the image interpreter, not `bazel run`. This dates from when the bazel
+  # target's hermetic deps were cp310 wheels, which can't import under the py3.11
+  # docbuild image (e.g. rpds).
+  # TODO(elliot-barn): #64070 switch back to bazel now that hermetic python is 3.11
   PYTHONPATH="$(pwd)${PYTHONPATH:+:$PYTHONPATH}" python ci/ray_ci/doc/cmd_check_api_discrepancy.py /ray "$@"
 }
 
@@ -139,6 +140,11 @@ api_param_coverage() {
   echo "--- Check new-parameter documentation coverage"
   local base_branch="${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-master}"
   git fetch --depth=500 origin "${base_branch}" >/dev/null 2>&1 || true
+  # The depth-limited fetch makes the clone shallow, so a branch forked more
+  # than 500 commits back has no merge-base in it. Fetch the full history then.
+  if ! git merge-base "origin/${base_branch}" HEAD >/dev/null 2>&1; then
+    git fetch --unshallow origin "${base_branch}" >/dev/null 2>&1 || true
+  fi
   PYTHONPATH="$(pwd)${PYTHONPATH:+:$PYTHONPATH}" python ci/ray_ci/doc/cmd_check_api_param_coverage.py \
     "$(pwd)" --base-ref "origin/${base_branch}" "$@"
 }

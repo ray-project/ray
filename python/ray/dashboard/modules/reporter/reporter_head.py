@@ -41,7 +41,7 @@ from ray._private.ray_constants import (
 from ray.autoscaler._private.commands import debug_status
 from ray.core.generated import reporter_pb2, reporter_pb2_grpc
 from ray.dashboard.consts import GCS_RPC_TIMEOUT_SECONDS
-from ray.dashboard.modules.reporter.utils import HealthChecker
+from ray.dashboard.modules.reporter.utils import HealthChecker, parse_require_leader
 from ray.dashboard.state_aggregator import StateAPIManager
 from ray.dashboard.subprocesses.module import SubprocessModule
 from ray.dashboard.subprocesses.routes import SubprocessRouteTable as routes
@@ -163,10 +163,6 @@ class ReportHead(SubprocessModule):
             thread_name_prefix="reporter_head_executor",
         )
 
-        # Fetched from GCS only once on startup in run(). It's static throughout the
-        # the cluster's lifetime.
-        self.cluster_metadata = None
-
         self._health_checker = HealthChecker(self.gcs_client)
 
     def _profiling_disabled_response(self) -> aiohttp.web.Response:
@@ -222,7 +218,7 @@ class ReportHead(SubprocessModule):
         return dashboard_optional_utils.rest_response(
             status_code=dashboard_utils.HTTPStatusCode.OK,
             message="",
-            **self.cluster_metadata,
+            **(await self._get_cluster_metadata()),
         )
 
     @routes.get("/api/cluster_status")
@@ -1133,8 +1129,26 @@ class ReportHead(SubprocessModule):
 
     @routes.get("/api/gcs_healthz")
     async def health_check(self, req: aiohttp.web.Request) -> aiohttp.web.Response:
+        """Check the health of the GCS.
+
+        By default this is a liveness check. With `?require_leader=true` it is
+        a readiness check: it also fails while the GCS is a passive standby,
+        which keeps a passive head out of the head service's endpoints.
+        """
         try:
-            alive = await self._health_checker.check_gcs_liveness()
+            require_leader = parse_require_leader(req.query)
+        except ValueError as e:
+            return aiohttp.web.HTTPBadRequest(text=str(e))
+
+        try:
+            if require_leader:
+                if not await self._health_checker.check_gcs_leadership():
+                    return aiohttp.web.HTTPServiceUnavailable(
+                        text="Readiness check failed: GCS is not the leader"
+                    )
+                alive = True
+            else:
+                alive = await self._health_checker.check_gcs_liveness()
             if alive is True:
                 return aiohttp.web.Response(
                     text="success",
@@ -1227,8 +1241,14 @@ class ReportHead(SubprocessModule):
         self.service_discovery.daemon = True
         self.service_discovery.start()
 
+    async def _get_cluster_metadata(self) -> dict:
+        """Read the cluster metadata, empty until some head has stored it.
+
+        Read per request rather than cached at startup: no head stores it while
+        its GCS is passive, and a promoted one rewrites it.
+        """
         cluster_metadata = await self.gcs_client.async_internal_kv_get(
             CLUSTER_METADATA_KEY,
             namespace=KV_NAMESPACE_CLUSTER,
         )
-        self.cluster_metadata = json.loads(cluster_metadata.decode("utf-8"))
+        return json.loads(cluster_metadata.decode("utf-8")) if cluster_metadata else {}

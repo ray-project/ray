@@ -62,7 +62,7 @@ HAPROXY_CONFIG_TEMPLATE = """global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log {{ config.log_target }} local0 info
-    stats socket {{ config.socket_path }} mode 666 level admin expose-fd listeners
+    stats socket {{ config.socket_path }} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn {{ config.maxconn }}
     nbthread {{ config.nbthread }}
@@ -283,6 +283,10 @@ frontend http_frontend
     {%- endif %}
     # Static routing based on path prefixes in decreasing length then alphabetical order
 {%- for backend in backends %}
+    {%- if backend.is_router_application_target %}
+    # Only router applications route to this application, so its own path 404s.
+    use_backend default_backend if is_{{ backend.name or 'unknown' }}
+    {%- else %}
     {%- if has_ingress_request_router and backend.ingress_request_router_servers %}
     use_backend {{ backend.name or 'unknown' }}-via-ingress-request-router if is_{{ backend.name or 'unknown' }} { var(txn.via_ingress_request_router) -m found }
     {%- if backend.fallback_server %}
@@ -291,10 +295,41 @@ frontend http_frontend
     {%- endif %}
     {%- endif %}
     use_backend {{ backend.name or 'unknown' }} if is_{{ backend.name or 'unknown' }}
+    {%- endif %}
 {%- endfor %}
     default_backend default_backend
 backend default_backend
     http-request return status 404 content-type text/plain lf-string "Path \'%[path]\' not found. Ping http://.../-/routes for available routes."
+{%- if ingress_router_server_ids %}
+frontend ingress_request_routers
+    bind unix@{{ config.ingress_router_socket_path }} mode 600
+    no log
+    {%- for backend in backends if backend.name in ingress_router_server_ids %}
+    use_backend {{ backend.name }}-ingress-request-routers if { path /{{ backend.name }} }
+    {%- endfor %}
+    default_backend default_backend
+{%- for item in backends_with_health_config if item.backend.name in ingress_router_server_ids %}
+{%- set backend = item.backend %}
+{%- set hc = item.health_config %}
+backend {{ backend.name }}-ingress-request-routers
+    no log
+    balance hdr(x-serve-router-session-id)
+    hash-type consistent sdbm avalanche
+    hash-balance-factor 0
+    http-request set-path /internal/route
+    http-reuse always
+    timeout server {{ ingress_request_router_timeout_s }}s
+    # Draining routers fail /-/healthz and leave the ring.
+    {%- if hc.health_path %}
+    option httpchk GET {{ hc.health_path }}
+    http-check expect status 200
+    {%- endif %}
+    {{ hc.default_server_directive }} weight {{ ingress_router_weight }}
+    {%- for server in backend.ingress_request_router_servers %}
+    server {{ server.name }} {{ server.host }}:{{ server.port }} id {{ ingress_router_server_ids[backend.name][server.name] }} check
+    {%- endfor %}
+{%- endfor %}
+{%- endif %}
 {%- for item in backends_with_health_config %}
 {%- set backend = item.backend %}
 {%- set hc = item.health_config %}
@@ -403,6 +438,11 @@ frontend grpc_frontend
     bind {{ config.grpc_frontend_host }}:{{ config.grpc_frontend_port }} proto h2
     mode http
     log global
+    {%- if config.grpc_timeout_client_fin_ms %}
+    # Close idle connections a soft-stopping worker has sent GOAWAY on, so
+    # clients reconnect to the new worker instead of waiting on them.
+    timeout client-fin {{ config.grpc_timeout_client_fin_ms }}ms
+    {%- endif %}
     # No per-request ingress-metrics log line here (unlike http_frontend): a
     # gRPC call's real status is `grpc-status`, sent in HTTP/2 trailers on
     # success, and HAProxy cannot read trailers in log-format (haproxy/haproxy#112).

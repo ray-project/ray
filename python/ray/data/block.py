@@ -24,6 +24,7 @@ import numpy as np
 import pyarrow as pa
 
 import ray
+from ray.data._internal.execution.interfaces.common import LogicalActorId
 from ray.data._internal.util import _check_pyarrow_version, _truncated_repr
 from ray.data.context import DataContext
 from ray.types import ObjectRef
@@ -129,6 +130,8 @@ BlockPartitionMetadata = List["BlockMetadata"]
 
 VALID_BATCH_FORMATS = ["pandas", "pyarrow", "numpy", "cudf", None]
 DEFAULT_BATCH_FORMAT = "numpy"
+# Sentinel used when BlockStats/BlockMetadata is constructed before Ray init.
+UNKNOWN_NODE_ID = "unknown"
 
 
 def _is_cudf_dataframe(obj: Any) -> bool:
@@ -196,12 +199,44 @@ class CustomOpStats:
 
     A generic extension slot carried by :class:`TaskExecWorkerStats`. Operators
     that want to report extra per-task stats to the driver subclass this; it
-    cannot be instantiated directly.
+    cannot be instantiated directly. The one per-block exception is
+    :class:`BlockStatsOverride`, which travels on its block's metadata instead.
     """
 
     def __post_init__(self):
         if type(self) is CustomOpStats:
             raise TypeError("CustomOpStats cannot be instantiated directly")
+
+
+@DeveloperAPI
+@dataclass(frozen=True)
+class BlockStatsOverride(CustomOpStats):
+    """Per-block override of the stats a block reports.
+
+    For blocks that stand in for data held elsewhere, such as the disk-shuffle
+    writer's one-row handle block for the rows it wrote to a file. It overrides
+    only what observability reads: ``BlockStats`` (``Dataset.stats()``), progress
+    bars, row metrics and output-row estimates. The block metadata's own
+    ``num_rows`` and ``size_bytes`` stay physical, for object store accounting,
+    backpressure and slicing.
+
+    Unlike other :class:`CustomOpStats`, which describe the whole task, this
+    describes one block. A transform reports it through
+    ``report_custom_op_stats`` immediately before yielding the block it
+    describes, and it applies to that block only. Only the last transform of
+    the task, built with block shaping disabled, may report it: any other
+    transform's blocks can be split or merged before they leave the task, which
+    would put the override on another block. Reporting it from another
+    transform, twice before a block, or after the last block raises
+    ``RuntimeError``.
+
+    Attributes:
+        num_rows: Rows the block stands for, or None to keep its physical count.
+        size_bytes: Bytes the block stands for, or None to keep its physical size.
+    """
+
+    num_rows: Optional[int] = None
+    size_bytes: Optional[int] = None
 
 
 @DeveloperAPI
@@ -231,10 +266,9 @@ class BlockExecStats:
     # to individual tasks in per-task statistics.
     task_idx: Optional[int] = None
 
-    # Ray node ID of the worker that produced this block.
-    node_id: str = field(
-        default_factory=lambda: ray.runtime_context.get_runtime_context().get_node_id()
-    )
+    # Logical id of the actor that produced this block, for operators that run
+    # on an actor pool. ``None`` for task-based operators.
+    actor_id: Optional[LogicalActorId] = None
 
     # `time.perf_counter()` reading on the producing worker when block
     # generation started. Monotonic with an undefined, per-machine reference
@@ -329,6 +363,15 @@ class BlockStats:
     # Overall task execution stats (reported from the worker).
     task_exec_stats: Optional[TaskExecWorkerStats] = field(default=None)
 
+    # Ray node ID of the worker/driver that produced this block.
+    node_id: str = field(
+        default_factory=lambda: (
+            ray.get_runtime_context().get_node_id()
+            if ray.is_initialized()
+            else UNKNOWN_NODE_ID
+        )
+    )
+
     def __post_init__(self):
         if self.size_bytes is not None:
             # Require size_bytes to be int, ray.util.metrics objects
@@ -337,6 +380,10 @@ class BlockStats:
 
 
 _BLOCK_STATS_FIELD_NAMES = {f.name for f in fields(BlockStats)}
+
+# The Arrow schema-metadata key a producer stamps a table block with: the memory
+# its consumer needs, read into ``BlockMetadata.consumer_memory_bytes``.
+CONSUMER_MEMORY_BYTES_METADATA_KEY = b"ray.data.consumer_memory_bytes"
 
 
 @DeveloperAPI
@@ -349,6 +396,14 @@ class BlockMetadata(BlockStats):
     # the empty list if indeterminate.
     # Stored as a tuple for hash-ability.
     input_files: Optional[Tuple[str, ...]] = field(default=None)
+    # Estimated bytes of heap memory the task consuming this block needs, or
+    # None when its producer made no estimate.
+    consumer_memory_bytes: Optional[int] = field(default=None)
+
+    # What this block reports in stats and row metrics in place of its physical
+    # size, if it stands in for data held elsewhere (see BlockStatsOverride).
+    # None for ordinary blocks.
+    stats_override: Optional[BlockStatsOverride] = field(default=None)
 
     def __post_init__(self):
         super().__post_init__()
@@ -356,10 +411,39 @@ class BlockMetadata(BlockStats):
         if self.input_files is not None and not isinstance(self.input_files, tuple):
             object.__setattr__(self, "input_files", tuple(self.input_files))
 
+    @property
+    def reported_num_rows(self) -> Optional[int]:
+        """Rows this block represents in stats and row metrics: the override's
+        count if set, else the physical ``num_rows``. Use ``num_rows`` for
+        slicing and accounting."""
+        override = self.stats_override
+        if override is not None and override.num_rows is not None:
+            return override.num_rows
+        return self.num_rows
+
+    @property
+    def reported_size_bytes(self) -> Optional[int]:
+        """Bytes this block represents in stats: the override's size if set,
+        else the physical ``size_bytes``. Use ``size_bytes`` for object store
+        accounting."""
+        override = self.stats_override
+        if override is not None and override.size_bytes is not None:
+            return override.size_bytes
+        return self.size_bytes
+
     def to_stats(self):
-        return BlockStats(
-            **{key: self.__getattribute__(key) for key in _BLOCK_STATS_FIELD_NAMES}
-        )
+        stats = {key: self.__getattribute__(key) for key in _BLOCK_STATS_FIELD_NAMES}
+        stats["num_rows"] = self.reported_num_rows
+        stats["size_bytes"] = self.reported_size_bytes
+        return BlockStats(**stats)
+
+    # NOTE: `exec_stats` is optional, so each accessor below reports `None`
+    # rather than raising when a block carries no execution stats.
+    def get_task_index(self) -> Optional[int]:
+        return self.exec_stats.task_idx if self.exec_stats is not None else None
+
+    def get_actor_id(self) -> Optional[LogicalActorId]:
+        return self.exec_stats.actor_id if self.exec_stats is not None else None
 
 
 @functools.lru_cache(maxsize=128)
@@ -388,6 +472,9 @@ class BlockMetadataWithSchema(BlockMetadata):
             exec_stats=metadata.exec_stats,
             task_exec_stats=metadata.task_exec_stats,
             input_files=metadata.input_files,
+            consumer_memory_bytes=metadata.consumer_memory_bytes,
+            node_id=metadata.node_id,
+            stats_override=metadata.stats_override,
             schema=schema,
         )
 
@@ -415,6 +502,9 @@ class BlockMetadataWithSchema(BlockMetadata):
             exec_stats=self.exec_stats,
             input_files=self.input_files,
             task_exec_stats=self.task_exec_stats,
+            consumer_memory_bytes=self.consumer_memory_bytes,
+            node_id=self.node_id,
+            stats_override=self.stats_override,
         )
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -476,7 +566,7 @@ class BlockAccessor:
         """
         raise NotImplementedError
 
-    def take(self, indices: List[int]) -> Block:
+    def take(self, indices: Union[List[int], np.ndarray]) -> Block:
         """Return a new block containing the provided row indices.
 
         Args:
@@ -739,6 +829,10 @@ class BlockAccessor:
 
     def sort(self, sort_key: "SortKey") -> "Block":
         """Returns new block sorted according to provided `sort_key`"""
+        raise NotImplementedError
+
+    def top_n(self, sort_key: "SortKey", limit: int) -> "Block":
+        """Return the first ``limit`` rows ordered by ``sort_key``."""
         raise NotImplementedError
 
     def sort_and_partition(

@@ -43,7 +43,6 @@ steps:
       - bash ci/ray_ci/windows/install_tools.sh
       - bazel run //ci/ray_ci:build_in_docker_windows -- wheel --python-version {{matrix}} --operating-system windows --upload
     matrix:
-      - "3.10"
       - "3.11"
       - "3.12"
       - "3.13"
@@ -119,10 +118,13 @@ steps:
       - windows
     job_env: WINDOWS
     instance_type: windows
-    parallelism: 2
+    # Three shards keep each one well under the 4 hours after which rayci
+    # terminates a Windows CI host; with two, a shard ran for up to 230 minutes.
+    parallelism: 3
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --build-name windowsbuild
         --operating-system windows
         --except-tags no_windows,use_all_core_windows
@@ -142,7 +144,8 @@ steps:
     instance_type: windows
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --build-name windowsbuild
         --operating-system windows
         --only-tags use_all_core_windows
@@ -207,7 +210,8 @@ steps:
     instance_type: windows
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST=1 &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
         --except-tags no_windows
         --run-flaky-tests
         --build-name windowsbuild

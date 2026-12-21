@@ -831,6 +831,19 @@ class RpcError(RayError):
 
 
 @DeveloperAPI
+class GcsPassiveError(RpcError):
+    """Indicates the GCS rejected the request because it is not the active leader.
+
+    Subclasses RpcError so that callers written against the pre-active/passive
+    behavior keep catching it. Catch this instead when the response to a passive
+    GCS differs from the response to an unreachable one: both otherwise arrive as
+    RpcError with a gRPC UNAVAILABLE code.
+    """
+
+    pass
+
+
+@DeveloperAPI
 class ReferenceCountingAssertionError(ObjectLostError, AssertionError):
     """Indicates that an object has been deleted while there was still a
     reference to it.
@@ -960,6 +973,11 @@ class ObjectReconstructionFailedError(ObjectLostError):
         ErrorType.OBJECT_UNRECONSTRUCTABLE_LINEAGE_DISABLED: (
             "The object cannot be reconstructed because lineage reconstruction "
             "is disabled system-wide (object_reconstruction_enabled=False)."
+        ),
+        ErrorType.OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY: (
+            "The object cannot be reconstructed because an argument or return "
+            "value of the task that created it uses Ray Direct Transport (RDT), "
+            "and RDT doesn't support lineage reconstruction yet."
         ),
     }
 
