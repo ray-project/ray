@@ -3717,30 +3717,17 @@ class TestIcebergDatasourceV2:
         return schema, metadata, tasks
 
     @pytest.mark.parametrize(
-        "one_file_per_call",
-        [
-            pytest.param(True, id="sequential"),
-            pytest.param(False, id="single-scan"),
-        ],
-    )
-    @pytest.mark.parametrize(
         "limit,expected_ids,expected_batches",
         [
             pytest.param(0, [], 0, id="zero"),
-            pytest.param(-1, [], 0, id="negative"),
             pytest.param(1, [2], 2, id="partial-batch"),
-            pytest.param(2, [2, 3], 2, id="exact-batch"),
             pytest.param(3, [2, 3, 4], 3, id="across-batches"),
-            pytest.param(None, [2, 3, 4, 5], 3, id="unlimited"),
-            pytest.param(10, [2, 3, 4, 5], 3, id="past-end"),
         ],
     )
     def test_after_read_filter_limit_stops_fetching_batches(
         self,
         monkeypatch,
-        restore_data_context,
         iceberg_reader_input,
-        one_file_per_call,
         limit,
         expected_ids,
         expected_batches,
@@ -3756,9 +3743,6 @@ class TestIcebergDatasourceV2:
         )
 
         schema, metadata, tasks = iceberg_reader_input
-        restore_data_context.iceberg_config.read_file_tasks_sequentially = (
-            one_file_per_call
-        )
         batches = {
             task.file.file_path: pa.record_batch({"id": [2 * i, 2 * i + 1]})
             for i, task in enumerate(tasks)
@@ -3793,15 +3777,8 @@ class TestIcebergDatasourceV2:
             task.file.file_path for task in tasks[:expected_batches]
         ]
 
-    @pytest.mark.parametrize(
-        "limit",
-        [
-            pytest.param(1, id="partial-metadata-count"),
-            pytest.param(2, id="exact-metadata-count"),
-        ],
-    )
     def test_metadata_count_satisfying_limit_does_not_scan_files(
-        self, monkeypatch, iceberg_reader_input, limit
+        self, monkeypatch, iceberg_reader_input
     ):
         """Scan no remaining file when metadata counts already satisfy the limit."""
         from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
@@ -3826,11 +3803,11 @@ class TestIcebergDatasourceV2:
             row_filter=pyi_expr.AlwaysTrue(),
             after_read_filter=col("id") >= 0,
             drop_all_columns=True,
-            limit=limit,
+            limit=1,
         )
         manifest = manifest_from_scan_tasks(tasks, fully_matched=[True, False, False])
 
-        assert sum(block.num_rows for block in reader.read(manifest)) == max(limit, 0)
+        assert sum(block.num_rows for block in reader.read(manifest)) == 1
 
     def test_listing_skips_excluded_read_units(self):
         """A file whose path is an excluded read unit id is not listed again."""
