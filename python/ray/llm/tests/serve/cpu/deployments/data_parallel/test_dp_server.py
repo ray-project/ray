@@ -1,14 +1,17 @@
 import asyncio
+import math
 import os
 import sys
 import types
 from copy import deepcopy
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from ray.llm._internal.serve.core.configs.accelerators import TPUConfig
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
+from ray.llm._internal.serve.core.server.builder import build_llm_deployment
 from ray.llm._internal.serve.serving_patterns.data_parallel.dp_server import (
     DPServer,
     GangMasterInfoRegistry,
@@ -18,6 +21,7 @@ from ray.serve.config import (
     GangRuntimeFailurePolicy,
     GangSchedulingConfig,
 )
+from ray.serve.llm import build_dp_deployment
 
 
 class TestGetDeploymentOptions:
@@ -144,8 +148,12 @@ class TestGetDeploymentOptions:
         with pytest.raises(
             ValueError,
             match=f"single-host per-rank.*got {expected_bundles} bundles per rank",
-        ):
+        ) as exc_info:
             DPServer.get_deployment_options(llm_config)
+        msg = str(exc_info.value)
+        assert "data_parallel_size=1" not in msg
+        assert "build_llm_deployment" in msg
+        assert "build_openai_app" in msg
 
     def test_tpu_topology_dp_size_one_still_defers_pg(self, monkeypatch):
         """Counter-case: dp_size == 1 does not enable gang scheduling and keeps deferred TPU PG."""
@@ -184,6 +192,580 @@ class TestGetDeploymentOptions:
         assert opts["placement_group_bundles"] == [
             {"CPU": 1, "GPU": 0, "TPU": 8, "accelerator_type:TPU-V7X": 0.001},
         ]
+
+    @pytest.mark.parametrize(
+        "accelerator_type,topology,chips_per_vm,tpu_resource_per_chip,"
+        "engine_kwargs,placement_group_config,match",
+        [
+            (
+                "TPU-V6E",
+                "2x4",
+                4,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 8},
+                {"bundles": [{"TPU": 8}]},
+                "single-host per-rank",
+            ),
+            (
+                "TPU-V6E",
+                "2x4",
+                4,
+                None,
+                {
+                    "data_parallel_size": 2,
+                    "tensor_parallel_size": 4,
+                    "pipeline_parallel_size": 2,
+                },
+                {"bundles": [{"TPU": 4}]},
+                "single-host per-rank",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 4},
+                {"bundles": [{"TPU": 8}]},
+                "exceeding resolved host capacity",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 4},
+                {"bundles": []},
+                "got 0 bundles per rank",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 4},
+                {"bundles": [{"CPU": 4}]},
+                "request 'TPU' resources",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 4},
+                {"bundles": [{"TPU": 0}]},
+                "Invalid 'TPU' resource request",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 2},
+                {"bundles": [{"TPU": 3}]},
+                "Invalid 'TPU' resource request",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 4},
+                {"bundles": [{"TPU": 2}]},
+                "fewer than the 4 TPU resources",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 1},
+                {"bundles": [{"TPU": True}]},
+                "finite numeric value",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 1},
+                {"bundles": [{"TPU": math.inf}]},
+                "finite numeric value",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 1},
+                {"bundles": [{"TPU": math.nan}]},
+                "finite numeric value",
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 0},
+                {"bundles": [{"TPU": 1}]},
+                "positive integer",
+            ),
+            (
+                "TPU-V6E",
+                "2x4",
+                3,
+                None,
+                {"data_parallel_size": 2, "tensor_parallel_size": 1},
+                {"bundles": [{"TPU": 1}]},
+                "must evenly divide total chips",
+            ),
+            (
+                "TPU-V6E",
+                "2x4",
+                None,
+                2,
+                {"data_parallel_size": 2, "tensor_parallel_size": 1},
+                {"bundles": [{"TPU": 1}]},
+                "exceeds the 1 core",
+            ),
+            (
+                "TPU-V7X",
+                "2x2x2",
+                None,
+                2,
+                {"data_parallel_size": 2, "tensor_parallel_size": 16},
+                {"bundles": [{"TPU": 8}]},
+                "single-host per-rank",
+            ),
+        ],
+    )
+    def test_tpu_topology_dp_rejects_invalid_placement_group_overrides(
+        self,
+        monkeypatch,
+        accelerator_type,
+        topology,
+        chips_per_vm,
+        tpu_resource_per_chip,
+        engine_kwargs,
+        placement_group_config,
+        match,
+    ):
+        """Explicit placement_group_config cannot bypass single-host TPU rank
+        demand, host capacity, or valid TPU bundle checks on DPServer.
+        """
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type=accelerator_type,
+            accelerator_config=TPUConfig(
+                kind="tpu",
+                topology=topology,
+                chips_per_vm=chips_per_vm,
+                tpu_resource_per_chip=tpu_resource_per_chip,
+            ),
+            engine_kwargs=deepcopy(engine_kwargs),
+            placement_group_config=deepcopy(placement_group_config),
+        )
+
+        with pytest.raises(ValueError, match=match):
+            DPServer.get_deployment_options(llm_config)
+
+    @pytest.mark.parametrize(
+        "accelerator_type,topology,chips_per_vm,tpu_resource_per_chip,"
+        "tp_size,placement_group_config,expected_bundle",
+        [
+            (
+                "TPU-V6E",
+                "2x4",
+                4,
+                None,
+                4,
+                {"bundles": [{"TPU": 4}]},
+                {"CPU": 1, "GPU": 0, "TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                4,
+                {"bundles": [{"TPU": 4, "CPU": 4}]},
+                {"CPU": 5, "GPU": 0, "TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                4,
+                {"bundles": [{"TPU": 4.0}]},
+                {"CPU": 1, "GPU": 0, "TPU": 4.0, "accelerator_type:TPU-V6E": 0.001},
+            ),
+            (
+                "TPU-V6E",
+                "4x4",
+                None,
+                None,
+                2,
+                {"bundles": [{"TPU": 4}]},
+                {"CPU": 1, "GPU": 0, "TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+            ),
+            (
+                "TPU-V6E",
+                "2x4",
+                None,
+                None,
+                8,
+                {"bundles": [{"TPU": 8}]},
+                {"CPU": 1, "GPU": 0, "TPU": 8, "accelerator_type:TPU-V6E": 0.001},
+            ),
+            (
+                "TPU-V7X",
+                "2x2x2",
+                None,
+                2,
+                8,
+                {"bundles": [{"TPU": 8, "CPU": 2}]},
+                {"CPU": 3, "GPU": 0, "TPU": 8, "accelerator_type:TPU-V7X": 0.001},
+            ),
+        ],
+    )
+    def test_tpu_topology_dp_accepts_valid_placement_group_overrides(
+        self,
+        monkeypatch,
+        accelerator_type,
+        topology,
+        chips_per_vm,
+        tpu_resource_per_chip,
+        tp_size,
+        placement_group_config,
+        expected_bundle,
+    ):
+        """Valid single-bundle explicit overrides covering the rank within host
+        capacity continue to pass on DPServer.
+        """
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type=accelerator_type,
+            accelerator_config=TPUConfig(
+                kind="tpu",
+                topology=topology,
+                chips_per_vm=chips_per_vm,
+                tpu_resource_per_chip=tpu_resource_per_chip,
+            ),
+            engine_kwargs={"data_parallel_size": 2, "tensor_parallel_size": tp_size},
+            placement_group_config=deepcopy(placement_group_config),
+        )
+
+        opts = DPServer.get_deployment_options(llm_config)
+        assert opts["gang_scheduling_config"].gang_size == 2
+        assert opts["placement_group_bundles"] == [expected_bundle]
+
+    @pytest.mark.parametrize(
+        "tp_size,placement_group_config,actor_tpu,match",
+        [
+            # Default 4-TPU worker bundle + 4-TPU actor = 8 TPUs on 4-TPU host.
+            (4, None, 4, "exceeding resolved host capacity"),
+            # Explicit 4-TPU worker bundle + 4-TPU actor = 8 TPUs on 4-TPU host.
+            (4, {"bundles": [{"TPU": 4}]}, 4, "exceeding resolved host capacity"),
+            # Merged 2 + 1 = 3 is not a valid TPU resource quantity.
+            (2, {"bundles": [{"TPU": 2}]}, 1, "Invalid 'TPU' resource request"),
+            # Empty worker bundle cannot be masked by actor TPU.
+            (2, {"bundles": []}, 2, "got 0 bundles per rank"),
+            # CPU-only worker bundle cannot be masked by actor TPU.
+            (2, {"bundles": [{"CPU": 2}]}, 2, "request 'TPU' resources"),
+        ],
+    )
+    def test_tpu_topology_dp_rejects_invalid_merged_actor_bundles(
+        self, monkeypatch, tp_size, placement_group_config, actor_tpu, match
+    ):
+        """Effective merged bundle (actor + worker bundle 0) must stay within
+        host capacity and valid TPU quantities while leaving worker TPU intact.
+        """
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type="TPU-V6E",
+            accelerator_config=TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4),
+            engine_kwargs={"data_parallel_size": 2, "tensor_parallel_size": tp_size},
+            placement_group_config=deepcopy(placement_group_config),
+            deployment_config={"ray_actor_options": {"resources": {"TPU": actor_tpu}}},
+        )
+
+        with pytest.raises(ValueError, match=match):
+            DPServer.get_deployment_options(llm_config)
+
+    @pytest.mark.parametrize(
+        "tp_size,placement_group_config,actor_resources,expected_tpu",
+        [
+            # actor=2 + worker=2 with TP=2 merges to 4 TPUs on a 4-TPU host.
+            (2, {"bundles": [{"TPU": 2}]}, {"TPU": 2}, 4),
+            # actor=2 + default worker=2 with TP=2 merges to 4 TPUs.
+            (2, None, {"TPU": 2}, 4),
+            # actor=0 + worker=4 with TP=4 merges to 4 TPUs.
+            (4, {"bundles": [{"TPU": 4}]}, {"TPU": 0}, 4),
+        ],
+    )
+    def test_tpu_topology_dp_accepts_valid_merged_actor_bundles(
+        self,
+        monkeypatch,
+        tp_size,
+        placement_group_config,
+        actor_resources,
+        expected_tpu,
+    ):
+        """Valid actor + worker TPU combinations fitting on one host succeed."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type="TPU-V6E",
+            accelerator_config=TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4),
+            engine_kwargs={"data_parallel_size": 2, "tensor_parallel_size": tp_size},
+            placement_group_config=deepcopy(placement_group_config),
+            deployment_config={"ray_actor_options": {"resources": actor_resources}},
+        )
+
+        opts = DPServer.get_deployment_options(llm_config)
+        assert opts["placement_group_bundles"] == [
+            {
+                "CPU": 1,
+                "GPU": 0,
+                "TPU": expected_tpu,
+                "accelerator_type:TPU-V6E": 0.001,
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "override_serve_options,match",
+        [
+            ({"placement_group_bundles": [{"CPU": 1}]}, "request 'TPU' resources"),
+            ({"placement_group_bundles": []}, "got 0 bundles per rank"),
+            ({"placement_group_bundles": None}, "1 bundle per rank"),
+            (
+                {"placement_group_bundles": [{"CPU": 1, "TPU": 2}, {"TPU": 2}]},
+                "got 2 bundles per rank",
+            ),
+            (
+                {"placement_group_bundles": [{"CPU": 1, "TPU": 8}]},
+                "exceeding resolved host capacity",
+            ),
+            (
+                {"placement_group_bundles": [{"CPU": 1, "TPU": 2}]},
+                "fewer than the 4 TPU resources",
+            ),
+            (
+                {
+                    "placement_group_bundles": [{"CPU": 1, "TPU": 4}],
+                    "ray_actor_options": {"resources": {"TPU": 2}},
+                },
+                "leaves 2 TPU resources for workers",
+            ),
+            (
+                {"ray_actor_options": {"resources": {"TPU": 2}}},
+                "leaves 2 TPU resources for workers",
+            ),
+            (
+                {"ray_actor_options": {"resources": {"TPU": True}}},
+                "finite numeric value",
+            ),
+            (
+                {"ray_actor_options": {"resources": {"TPU": math.nan}}},
+                "finite numeric value",
+            ),
+            (
+                {
+                    "placement_group_bundles": [{"CPU": 1, "TPU": 2}],
+                    "ray_actor_options": {"resources": {"TPU": -2}},
+                },
+                "non-negative",
+            ),
+        ],
+    )
+    def test_tpu_topology_dp_rejects_invalid_override_serve_options(
+        self, monkeypatch, override_serve_options, match
+    ):
+        """build_dp_deployment re-validates after applying override_serve_options."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type="TPU-V6E",
+            accelerator_config=TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4),
+            engine_kwargs={"data_parallel_size": 2, "tensor_parallel_size": 4},
+        )
+
+        with pytest.raises(ValueError, match=match):
+            build_dp_deployment(
+                llm_config, override_serve_options=deepcopy(override_serve_options)
+            )
+
+    @pytest.mark.parametrize(
+        "tp_size,deployment_config,override_serve_options,expected_bundles",
+        [
+            (
+                4,
+                {},
+                {"placement_group_bundles": [{"CPU": 2, "TPU": 4}]},
+                [{"CPU": 2, "TPU": 4}],
+            ),
+            (
+                2,
+                {"ray_actor_options": {"resources": {"TPU": 2}}},
+                {"placement_group_bundles": [{"CPU": 2, "TPU": 4}]},
+                [{"CPU": 2, "TPU": 4}],
+            ),
+            (
+                4,
+                {},
+                {"name": "custom-dp-name"},
+                [{"CPU": 1, "GPU": 0, "TPU": 4, "accelerator_type:TPU-V6E": 0.001}],
+            ),
+        ],
+    )
+    def test_tpu_topology_dp_accepts_valid_override_serve_options(
+        self,
+        monkeypatch,
+        tp_size,
+        deployment_config,
+        override_serve_options,
+        expected_bundles,
+    ):
+        """Valid override_serve_options on build_dp_deployment pass validation."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type="TPU-V6E",
+            accelerator_config=TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4),
+            engine_kwargs={"data_parallel_size": 2, "tensor_parallel_size": tp_size},
+            deployment_config=deepcopy(deployment_config),
+        )
+
+        app = build_dp_deployment(
+            llm_config, override_serve_options=deepcopy(override_serve_options)
+        )
+        assert app._bound_deployment._replica_config.placement_group_bundles == (
+            expected_bundles
+        )
+
+    def test_build_llm_deployment_skips_missing_validate_hook(self):
+        """Custom deployment_cls without validate_deployment_options still builds."""
+
+        class _MinimalServer:
+            @classmethod
+            def get_deployment_options(cls, llm_config):
+                return {"num_replicas": 1}
+
+        llm_config = LLMConfig(model_loading_config=dict(model_id="test_model"))
+        app = build_llm_deployment(
+            llm_config,
+            deployment_cls=cast(Any, _MinimalServer),
+            override_serve_options={"name": "minimal"},
+        )
+        assert app._bound_deployment.name == "minimal"
+
+    @pytest.mark.parametrize(
+        "engine_kwargs,placement_group_config,match",
+        [
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": True},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "pipeline_parallel_size": True},
+                {"bundles": [{"TPU": 4}]},
+                "pipeline_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": 1.25},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {
+                    "data_parallel_size": 2,
+                    "tensor_parallel_size": 1.5,
+                    "pipeline_parallel_size": 2,
+                },
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": math.nan},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "pipeline_parallel_size": math.nan},
+                {"bundles": [{"TPU": 4}]},
+                "pipeline_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": math.inf},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {
+                    "data_parallel_size": 2,
+                    "tensor_parallel_size": -2,
+                    "pipeline_parallel_size": -2,
+                },
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": "4"},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": None},
+                {"bundles": [{"TPU": 4}]},
+                "tensor_parallel_size must be a positive integer",
+            ),
+            # Without explicit placement_group_config, invalid degrees fail before
+            # bundle generation (not with TypeError or bogus bundles).
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": True},
+                None,
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": 1.25},
+                None,
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {"data_parallel_size": 2, "tensor_parallel_size": math.nan},
+                None,
+                "tensor_parallel_size must be a positive integer",
+            ),
+            (
+                {
+                    "data_parallel_size": 2,
+                    "tensor_parallel_size": -2,
+                    "pipeline_parallel_size": -2,
+                },
+                None,
+                "tensor_parallel_size must be a positive integer",
+            ),
+        ],
+    )
+    def test_tpu_topology_dp_rejects_invalid_parallelism_degrees(
+        self, monkeypatch, engine_kwargs, placement_group_config, match
+    ):
+        """TP and PP must each be positive non-bool ints before multiplying."""
+        monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+        llm_config = LLMConfig(
+            model_loading_config=dict(model_id="test_model"),
+            accelerator_type="TPU-V6E",
+            accelerator_config=TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4),
+            engine_kwargs=deepcopy(engine_kwargs),
+            placement_group_config=deepcopy(placement_group_config),
+        )
+
+        with pytest.raises(ValueError, match=match):
+            DPServer.get_deployment_options(llm_config)
 
 
 class TestGangMasterInfoRegistry:

@@ -218,7 +218,11 @@ class LLMConfig(BaseModelExtended):
             `autoscaling_config`, `max_queued_requests`, `user_config`,
             `health_check_period_s`, `health_check_timeout_s`,
             `graceful_shutdown_wait_loop_s`, `graceful_shutdown_timeout_s`,
-            `logging_config`, `request_router_config`.
+            `logging_config`, `request_router_config`,
+            `placement_group_bundle_label_selector` (forwarded to
+            `SlicePlacementGroup` only on deferred topology-aware TPU
+            deployments; gang-scheduled `DPServer` deployments keep it in Ray
+            Serve).
             For more details, see the `Ray Serve Documentation <https://docs.ray.io/en/latest/serve/configure-serve-deployment.html>`_.
         """,
     )

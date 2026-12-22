@@ -464,6 +464,187 @@ def test_tpu_create_placement_group_forwards_tpu_resource_per_chip_and_replaces_
     ]
 
 
+@pytest.mark.parametrize(
+    "bad_slice_name",
+    [
+        "",
+        " ",
+        "in(a,b)",
+        "in(a, b)",
+        "in(a)",
+        "in()",
+        "!in(a,b)",
+        "!a",
+        "!=a",
+        "(a,b)",
+        "=a",
+        "a,b",
+        "a" * 64,
+    ],
+)
+def test_tpu_create_placement_group_rejects_invalid_slice_name_selector(
+    monkeypatch, bad_slice_name
+):
+    """ray.io/tpu-slice-name rejects empty values, selector operators, and
+    invalid label values before shutting down any prior wrapper or calling
+    slice_placement_group.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4))
+    prior_wrapper = MagicMock()
+    accelerator._slice_pg_wrapper = prior_wrapper
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group"
+    ) as mock_slice_pg:
+        with pytest.raises(ValueError, match="ray.io/tpu-slice-name"):
+            accelerator.create_placement_group(
+                bundles=[{"TPU": 4}, {"TPU": 4}],
+                strategy="PACK",
+                name="test-bad-slice-name",
+                accelerator_type_str="TPU-V6E",
+                bundle_label_selector=[{"ray.io/tpu-slice-name": bad_slice_name}],
+            )
+
+    mock_slice_pg.assert_not_called()
+    prior_wrapper.shutdown.assert_not_called()
+    assert accelerator._slice_pg_wrapper is prior_wrapper
+
+
+@pytest.mark.parametrize(
+    "bundles",
+    [
+        [{"TPU": 4}],
+        [{"TPU": 1}] * 4,
+    ],
+)
+@pytest.mark.parametrize("bad_slice_name", ["in(a,b)", "!a", ""])
+def test_tpu_create_placement_group_rejects_slice_name_predicate_single_host(
+    monkeypatch, bundles, bad_slice_name
+):
+    """Single-host topology-aware requests enforce the same literal slice-name
+    requirement when forwarding bundle_label_selector to slice_placement_group.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(TPUConfig(kind="tpu", topology="2x2"))
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group"
+    ) as mock_slice_pg:
+        with pytest.raises(ValueError, match="ray.io/tpu-slice-name"):
+            accelerator.create_placement_group(
+                bundles=bundles,
+                strategy="PACK",
+                name="test-sh-bad-slice-name",
+                accelerator_type_str="TPU-V6E",
+                bundle_label_selector=[{"ray.io/tpu-slice-name": bad_slice_name}],
+            )
+
+    mock_slice_pg.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        [
+            {"ray.io/tpu-slice-name": "slice-a"},
+            {"ray.io/tpu-slice-name": "slice-b"},
+        ],
+        [
+            {"ray.io/tpu-slice-name": "slice-a"},
+            {"zone": "us-a"},
+        ],
+        [
+            {"zone": "us-a"},
+            {"ray.io/tpu-slice-name": "slice-a"},
+        ],
+        [
+            {"ray.io/tpu-slice-name": "slice-a"},
+            {},
+        ],
+        [
+            {"ray.io/tpu-slice-name": "slice-a"},
+            {"ray.io/tpu-slice-name": ""},
+        ],
+        [
+            {"ray.io/tpu-slice-name": ""},
+            {"ray.io/tpu-slice-name": "slice-a"},
+        ],
+    ],
+)
+def test_tpu_create_placement_group_rejects_conflicting_or_partial_slice_name(
+    monkeypatch, selector
+):
+    """Per-bundle selectors must agree on one literal ray.io/tpu-slice-name when
+    any bundle sets it (no conflicting names, empty values, or unpinned bundles).
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4))
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group"
+    ) as mock_slice_pg:
+        with pytest.raises(ValueError, match="ray.io/tpu-slice-name"):
+            accelerator.create_placement_group(
+                bundles=[{"TPU": 4}, {"TPU": 4}],
+                strategy="PACK",
+                name="test-conflict-slice-name",
+                accelerator_type_str="TPU-V6E",
+                bundle_label_selector=selector,
+            )
+
+    mock_slice_pg.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "selector,expected",
+    [
+        (
+            [{"pool": "in(p1,p2)"}],
+            [{"pool": "in(p1,p2)"}, {"pool": "in(p1,p2)"}],
+        ),
+        (
+            [{"pool": "in(p1,p2)"}, {"pool": "!canary"}],
+            [{"pool": "in(p1,p2)"}, {"pool": "!canary"}],
+        ),
+        (
+            [
+                {"ray.io/tpu-slice-name": "slice-a", "zone": "in(us-a,us-b)"},
+                {"ray.io/tpu-slice-name": "slice-a", "zone": "!us-c"},
+            ],
+            [
+                {"ray.io/tpu-slice-name": "slice-a", "zone": "in(us-a,us-b)"},
+                {"ray.io/tpu-slice-name": "slice-a", "zone": "!us-c"},
+            ],
+        ),
+    ],
+)
+def test_tpu_create_placement_group_preserves_unrelated_selector_operators(
+    monkeypatch, selector, expected
+):
+    """Operator expressions on unrelated label keys remain intact when
+    ray.io/tpu-slice-name is omitted or pinned to one consistent literal.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    accelerator = TPUAccelerator(TPUConfig(kind="tpu", topology="2x4", chips_per_vm=4))
+    mock_wrapper = MagicMock(placement_group=MagicMock(spec=PlacementGroup))
+
+    with patch(
+        "ray.llm._internal.serve.core.configs.accelerators.slice_placement_group",
+        return_value=mock_wrapper,
+    ) as mock_slice_pg:
+        pg = accelerator.create_placement_group(
+            bundles=[{"TPU": 4}, {"TPU": 4}],
+            strategy="PACK",
+            name="test-unrelated-ops",
+            accelerator_type_str="TPU-V6E",
+            bundle_label_selector=selector,
+        )
+
+    assert pg is mock_wrapper.placement_group
+    assert mock_slice_pg.call_args.kwargs["bundle_label_selector"] == expected
+
+
 def test_tpu_create_placement_group_rejects_rpc_exceeding_cores_per_chip(monkeypatch):
     """Negative counter-case: tpu_resource_per_chip=2 is rejected for single-core v6e."""
     monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)

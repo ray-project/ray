@@ -44,6 +44,7 @@ You can also customize host shape and logical device scaling on `accelerator_con
 ```python
 # Two four-chip VMs forming a v6e 2x4 slice
 LLMConfig(
+    model_loading_config=dict(model_id="google/gemma-4-31B-it"),
     accelerator_type="TPU-V6E",
     accelerator_config={"kind": "tpu", "topology": "2x4", "chips_per_vm": 4},
     engine_kwargs={"tensor_parallel_size": 8},
@@ -51,6 +52,7 @@ LLMConfig(
 
 # Dual-chiplet TPU7x 2x2x2 slice with two logical resources per physical chip
 LLMConfig(
+    model_loading_config=dict(model_id="google/gemma-4-31B-it"),
     accelerator_type="TPU-V7X",
     accelerator_config={
         "kind": "tpu",
@@ -82,15 +84,15 @@ This makes the TPU slice an atomic scheduling unit. A replica reserves the compl
 
 ### Bundle label selectors
 
-You can pass `placement_group_bundle_label_selector` in `deployment_config` on topology-aware TPU deployments. Ray Serve LLM strips the selector from Serve's deployment options and forwards it to `SlicePlacementGroup` at runtime, broadcasting a single-element selector across every bundle in the slice.
+You can pass `placement_group_bundle_label_selector` in `deployment_config` on deferred topology-aware TPU deployments. Ray Serve LLM strips the selector from Serve's deployment options and forwards it to `SlicePlacementGroup` at runtime, broadcasting a single-element selector across every bundle in the slice. Gang-scheduled data-parallel deployments (`DPServer` with `data_parallel_size > 1`) aren't deferred and keep `placement_group_bundle_label_selector` in Ray Serve instead of forwarding it to `SlicePlacementGroup`.
 
 :::{caution}
-On multi-host TPU slices, head reservation picks an available slice before applying custom bundle labels. If `placement_group_bundle_label_selector` omits `ray.io/tpu-slice-name` and targets labels that only some slices carry, `SlicePlacementGroup` can reserve a slice whose nodes don't match the selector, and the replica waits until the engine start timeout expires. Include `ray.io/tpu-slice-name` when pinning a specific slice.
+On multi-host TPU slices, head reservation picks an available slice before applying custom bundle labels. If `placement_group_bundle_label_selector` omits `ray.io/tpu-slice-name` and targets labels that only some slices carry, `SlicePlacementGroup` can reserve a slice whose nodes don't match the selector, and the replica waits until the engine start timeout expires. When pinning a specific slice, set `ray.io/tpu-slice-name` to the same non-empty literal slice name on every bundle selector, without selector operators such as `!`, `in(...)`, or `!in(...)`.
 :::
 
 ### Data-parallel serving on TPU topologies
 
-When `data_parallel_size` is greater than 1 on a topology-aware TPU deployment, `DPServer` populates `placement_group_bundles` in Serve's deployment options so Serve creates a gang placement group with TPU resources for all ranks instead of deferring to `SlicePlacementGroup`. Because Serve's gang placement group doesn't reserve a multi-host TPU slice atomically, data-parallel serving on a TPU topology supports only single-host per-rank configurations with one bundle per rank. Reduce `tensor_parallel_size * pipeline_parallel_size` to fit on one host, or set `data_parallel_size=1` for multi-host topology-aware replicas.
+When `data_parallel_size` is greater than 1 on a topology-aware TPU deployment, `DPServer` populates `placement_group_bundles` in Serve's deployment options so Serve creates a gang placement group with TPU resources for all ranks instead of deferring to `SlicePlacementGroup`. Because Serve's gang placement group doesn't reserve a multi-host TPU slice atomically, data-parallel serving on a TPU topology supports only single-host per-rank configurations with one bundle per rank. Reduce `tensor_parallel_size * pipeline_parallel_size` to fit on one host, or omit data parallelism and deploy with a non-data-parallel builder such as `build_llm_deployment` or `build_openai_app` for multi-host topology-aware replicas.
 
 ## How the TPU vLLM executor uses the bundles
 

@@ -1,7 +1,7 @@
 import math
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Sequence, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from pydantic import BaseModel, Field, model_validator
 from typing_extensions import Annotated
@@ -14,6 +14,7 @@ from ray._private.accelerators.tpu import (
     get_tpu_cores_per_chip,
     get_tpu_resource_per_chip,
 )
+from ray._private.label_utils import validate_label_value
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.tpu import (
@@ -25,6 +26,10 @@ from ray.util.tpu import (
 logger = get_logger(__name__)
 
 AcceleratorType = Enum("AcceleratorType", vars(accelerators))
+
+# Matches RAY_NODE_TPU_SLICE_NAME_KEY (kLabelKeyTpuSliceName in constants.h).
+_TPU_SLICE_NAME_LABEL_KEY = "ray.io/tpu-slice-name"
+_UNSET: Any = object()
 
 # Set of TPU string values from Ray's known accelerators.
 TPU_ACCELERATOR_VALUES = {
@@ -50,6 +55,87 @@ def _normalize_bundle_label_selector(
         single_selector = bundle_label_selector[0]
         return [dict(single_selector) for _ in range(num_bundles)]
     return [dict(selector) for selector in bundle_label_selector]
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    """Reject bool, non-integer, and non-positive parallelism degrees."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f"{name} must be a positive integer for TPU data-parallel serving, "
+            f"got {value!r}."
+        )
+    return value
+
+
+def _validate_finite_tpu_value(tpu_val: Any) -> None:
+    """Reject non-numeric, bool, and non-finite TPU resource quantities."""
+    # BundleConfig.validate_extra_resources already rejects non-numeric and
+    # negative values, but still permits bool (int subclass) and non-finite
+    # floats (NaN/Inf).
+    if (
+        isinstance(tpu_val, bool)
+        or not isinstance(tpu_val, (int, float))
+        or not math.isfinite(tpu_val)
+    ):
+        raise ValueError(
+            "TPU resource count must be a finite numeric value "
+            f"(not bool), got {tpu_val!r}."
+        )
+
+
+def _validate_slice_bundle_label_selector(
+    bundle_label_selector: Sequence[Dict[str, str]],
+) -> None:
+    """Require any ``ray.io/tpu-slice-name`` selector to pin one literal slice."""
+    slice_key = _TPU_SLICE_NAME_LABEL_KEY
+    pinned_indices = {
+        idx
+        for idx, selector in enumerate(bundle_label_selector)
+        if slice_key in selector
+    }
+    if not pinned_indices:
+        return
+
+    slice_names = set()
+    for idx in sorted(pinned_indices):
+        value = bundle_label_selector[idx][slice_key]
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                f"`{slice_key}` must be a non-empty literal slice name "
+                f"(bundle selector index {idx}), got {value!r}."
+            )
+        # Validate against Kubernetes/Ray literal label syntax (alphanumerics,
+        # '-', '_', '.', max 63 chars), which rejects all selector operators
+        # accepted by LabelSelector::ParseLabelSelectorValue ('!' prefix and
+        # 'in(...)' / '!in(...)') as well as malformed predicates.
+        try:
+            validate_label_value(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"`{slice_key}` must be a single literal slice name without "
+                "selector operators such as '!', 'in(...)', or '!in(...)' "
+                f"(bundle selector index {idx}), got {value!r}."
+            ) from exc
+        slice_names.add(value)
+
+    if len(pinned_indices) != len(bundle_label_selector):
+        missing = [
+            idx
+            for idx in range(len(bundle_label_selector))
+            if idx not in pinned_indices
+        ]
+        raise ValueError(
+            f"When `{slice_key}` is set in `bundle_label_selector`, every "
+            "bundle selector must specify the same literal slice name; "
+            f"missing at index/indices {missing}."
+        )
+
+    if len(slice_names) > 1:
+        raise ValueError(
+            f"Conflicting `{slice_key}` values across bundle selectors: "
+            f"{sorted(slice_names)}. Every bundle in a TPU slice must target "
+            "the same literal slice name."
+        )
 
 
 def infer_hardware_kind_from_bundles(
@@ -189,6 +275,28 @@ class AcceleratorBackend(ABC):
     def get_remote_options(self, accelerator_type_str: str = None) -> Dict[str, Any]:
         """Returns the hardware-specific kwargs for ray.remote().options()."""
         pass
+
+    def validate_dp_rank_placement(
+        self,
+        *,
+        tensor_parallel_size: Any,
+        pipeline_parallel_size: Any,
+        bundles: Any = _UNSET,
+        accelerator_type_str: Optional[str] = None,
+        ray_actor_options: Any = None,
+    ) -> None:
+        """Validate one data-parallel rank's demand and bundles for gang scheduling.
+
+        Args:
+            tensor_parallel_size: Tensor parallel degree for one DP rank.
+            pipeline_parallel_size: Pipeline parallel degree for one DP rank.
+            bundles: Per-rank placement group bundles to validate. When omitted,
+                only validates parallelism degrees before bundle generation.
+            accelerator_type_str: Optional accelerator type identifier.
+            ray_actor_options: Optional effective actor options whose accelerator
+                resources are reserved from bundle 0.
+        """
+        return
 
     def shutdown(self) -> None:
         """Release any resources owned by this backend. Idempotent."""
@@ -348,15 +456,7 @@ class TPUAccelerator(AcceleratorBackend):
         if bundles:
             for b in bundles:
                 if "TPU" in b:
-                    tpu_val = b["TPU"]
-                    # BundleConfig.validate_extra_resources already rejects
-                    # non-numeric and negative values, but still permits bool
-                    # (int subclass) and non-finite floats (NaN/Inf).
-                    if isinstance(tpu_val, bool) or not math.isfinite(tpu_val):
-                        raise ValueError(
-                            "TPU resource count must be a finite numeric value "
-                            f"(not bool), got {tpu_val!r}."
-                        )
+                    _validate_finite_tpu_value(b["TPU"])
 
             # Filter for bundles that actually specify TPU resources
             tpu_bundles = [b for b in bundles if b.get("TPU", 0) > 0]
@@ -377,12 +477,6 @@ class TPUAccelerator(AcceleratorBackend):
             # Default to 1 TPU per bundle.
             worker_bundle = {"TPU": 1}
 
-        if self._slice_pg_wrapper is not None:
-            logger.debug(
-                "Existing TPU slice PG found. Shutting it down before creating a new one."
-            )
-            self.shutdown()
-
         resolved_selector: Optional[List[Dict[str, str]]] = None
         if bundle_label_selector:
             num_slice_bundles, _ = get_tpu_worker_resources(
@@ -395,6 +489,14 @@ class TPUAccelerator(AcceleratorBackend):
             resolved_selector = _normalize_bundle_label_selector(
                 bundle_label_selector, num_slice_bundles
             )
+            if resolved_selector:
+                _validate_slice_bundle_label_selector(resolved_selector)
+
+        if self._slice_pg_wrapper is not None:
+            logger.debug(
+                "Existing TPU slice PG found. Shutting it down before creating a new one."
+            )
+            self.shutdown()
 
         self._slice_pg_wrapper = slice_placement_group(
             topology=self._config.topology,
@@ -434,6 +536,133 @@ class TPUAccelerator(AcceleratorBackend):
                 "ray.io/accelerator-type": accelerator_type_str
             }
         return options
+
+    def validate_dp_rank_placement(
+        self,
+        *,
+        tensor_parallel_size: Any,
+        pipeline_parallel_size: Any,
+        bundles: Any = _UNSET,
+        accelerator_type_str: Optional[str] = None,
+        ray_actor_options: Any = None,
+    ) -> None:
+        if not self._config.topology:
+            return
+        tp = _validate_positive_int("tensor_parallel_size", tensor_parallel_size)
+        pp = _validate_positive_int("pipeline_parallel_size", pipeline_parallel_size)
+        if bundles is _UNSET:
+            return
+
+        if not accelerator_type_str:
+            raise ValueError(
+                "`accelerator_type` must be specified when `topology` is present "
+                "in order to compute TPU resource requirements."
+            )
+        version = get_tpu_version_from_type(accelerator_type_str)
+        tpu_resources_per_host = self._resolve_tpu_resources_per_host(version)
+
+        if not isinstance(bundles, Sequence) or isinstance(bundles, (str, bytes)):
+            raise ValueError(
+                "Data parallel serving (data_parallel_size > 1) with a TPU "
+                "topology requires placement_group_bundles to be a sequence of "
+                f"1 bundle per rank, got {bundles!r}."
+            )
+
+        num_devices = tp * pp
+        if num_devices > tpu_resources_per_host:
+            bundle_word = "bundle" if len(bundles) == 1 else "bundles"
+            raise ValueError(
+                "Data parallel serving (data_parallel_size > 1) with a TPU "
+                "topology supports only single-host per-rank configurations "
+                f"(1 bundle per rank, at most {tpu_resources_per_host} TPU "
+                f"resources per host), got {len(bundles)} {bundle_word} per rank "
+                "for tensor_parallel_size * pipeline_parallel_size = "
+                f"{num_devices}. Reduce tensor_parallel_size * "
+                "pipeline_parallel_size to fit on one host, or omit data "
+                "parallelism and deploy with build_llm_deployment or "
+                "build_openai_app for multi-host topology-aware replicas."
+            )
+
+        if len(bundles) != 1:
+            raise ValueError(
+                "Data parallel serving (data_parallel_size > 1) with a TPU "
+                "topology supports only single-host per-rank configurations "
+                f"(1 bundle per rank), got {len(bundles)} bundles per rank."
+            )
+
+        rank_bundle = bundles[0]
+        if not isinstance(rank_bundle, Mapping):
+            raise ValueError(
+                "Data parallel serving (data_parallel_size > 1) with a TPU "
+                "topology requires each rank bundle to be a resource mapping, "
+                f"got {rank_bundle!r}."
+            )
+
+        actor_tpu: Union[int, float] = 0
+        if ray_actor_options is not None:
+            if not isinstance(ray_actor_options, Mapping):
+                raise ValueError(
+                    "ray_actor_options must be a mapping for TPU data-parallel "
+                    f"serving, got {type(ray_actor_options).__name__}."
+                )
+            actor_resources = ray_actor_options.get("resources")
+            if actor_resources is not None:
+                if not isinstance(actor_resources, Mapping):
+                    raise ValueError(
+                        "ray_actor_options['resources'] must be a mapping for "
+                        "TPU data-parallel serving, got "
+                        f"{type(actor_resources).__name__}."
+                    )
+                actor_tpu = actor_resources.get("TPU", 0)
+                _validate_finite_tpu_value(actor_tpu)
+                if actor_tpu < 0:
+                    raise ValueError(
+                        "Replica actor 'TPU' resource request must be "
+                        f"non-negative, got {actor_tpu!r}."
+                    )
+
+        tpu_val = rank_bundle.get("TPU")
+        if tpu_val is None:
+            raise ValueError(
+                "Data parallel serving (data_parallel_size > 1) with a TPU "
+                "topology requires the single rank bundle to request 'TPU' "
+                f"resources, got {rank_bundle}."
+            )
+        _validate_finite_tpu_value(tpu_val)
+        valid_qty, qty_err = TPUAcceleratorManager.validate_resource_request_quantity(
+            tpu_val
+        )
+        if not valid_qty:
+            raise ValueError(
+                f"Invalid 'TPU' resource request in data-parallel rank bundle: {qty_err}"
+            )
+        if tpu_val > tpu_resources_per_host:
+            actor_detail = (
+                f" (including {actor_tpu} for the replica actor)"
+                if actor_tpu > 0
+                else ""
+            )
+            raise ValueError(
+                f"Data parallel rank bundle requests {tpu_val} TPU "
+                f"resources{actor_detail}, exceeding resolved host capacity of "
+                f"{tpu_resources_per_host} TPU resources for topology "
+                f"'{self._config.topology}'."
+            )
+        remaining_tpu = tpu_val - actor_tpu
+        if remaining_tpu < num_devices:
+            if actor_tpu > 0:
+                raise ValueError(
+                    f"Data parallel rank bundle leaves {remaining_tpu} TPU "
+                    f"resources for workers after reserving {actor_tpu} for the "
+                    f"replica actor, which is fewer than the {num_devices} TPU "
+                    "resources required by tensor_parallel_size * "
+                    "pipeline_parallel_size."
+                )
+            raise ValueError(
+                f"Data parallel rank bundle requests {tpu_val} TPU resources, "
+                f"which is fewer than the {num_devices} TPU resources required by "
+                "tensor_parallel_size * pipeline_parallel_size."
+            )
 
     def shutdown(self):
         if self._slice_pg_wrapper is not None:
