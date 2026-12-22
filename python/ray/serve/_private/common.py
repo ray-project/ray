@@ -988,7 +988,7 @@ class CreatePlacementGroupRequest:
     target_node_id: Optional[str]
     name: str
     runtime_env: Optional[Dict[str, Any]] = None
-    bundle_label_selector: Optional[List[Dict[str, str]]] = None
+    bundle_label_selector: Optional[List[Dict[str, Any]]] = None
     fallback_strategy: Optional[List[Dict[str, Any]]] = None
 
 
