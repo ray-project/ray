@@ -13,6 +13,9 @@ from ray.data._internal.datasource_v2.formats.audio.audio_datasource_v2 import (
 from ray.data._internal.datasource_v2.formats.audio.audio_reader import (
     AUDIO_SCHEMA,
     AudioReader,
+    audio_schema,
+    native_dtype,
+    widest_dtype,
 )
 from ray.data._internal.datasource_v2.formats.audio.audio_scanner import (
     AudioScanner,
@@ -26,6 +29,11 @@ def _write_wav(path: Path, amplitude: np.ndarray, sample_rate: int) -> Path:
     """Write ``amplitude``, shaped (channels, samples), losslessly."""
     path.parent.mkdir(parents=True, exist_ok=True)
     soundfile.write(path, amplitude.T, sample_rate, subtype="FLOAT")
+    return path
+
+
+def _write_pcm(path: Path, subtype: str, channels: int = 1, samples: int = 8) -> Path:
+    soundfile.write(path, np.zeros((samples, channels)), 8000, subtype=subtype)
     return path
 
 
@@ -76,7 +84,7 @@ def test_reader_raises_on_unreadable_file(tmp_path, content, columns):
         _read(AudioReader(columns=columns), path)
 
 
-def test_datasource_plans_fixed_schema_without_opening_files(tmp_path):
+def test_datasource_plans_float32_when_no_sampled_file_is_readable(tmp_path):
     path = tmp_path / "bad.wav"
     path.write_bytes(b"not audio")
     datasource = AudioDatasourceV2([str(tmp_path)])
@@ -85,6 +93,109 @@ def test_datasource_plans_fixed_schema_without_opening_files(tmp_path):
 
     assert schema == AUDIO_SCHEMA
     assert isinstance(datasource.create_scanner(schema), AudioScanner)
+
+
+@pytest.mark.parametrize(
+    "subtype, expected",
+    [
+        ("PCM_16", "int16"),
+        ("PCM_U8", "int16"),
+        ("PCM_24", "int32"),
+        ("PCM_32", "int32"),
+        ("FLOAT", "float32"),
+        ("DOUBLE", "float64"),
+        ("VORBIS", "float32"),
+        ("MPEG_LAYER_III", "float32"),
+    ],
+)
+def test_native_dtype_follows_the_stored_subtype(subtype, expected):
+    assert native_dtype(subtype) == expected
+
+
+@pytest.mark.parametrize(
+    "dtypes, expected",
+    [
+        (["int16"], "int16"),
+        (["int16", "int32"], "int32"),
+        (["int16", "float32"], "float32"),
+        (["int32", "float32"], "float64"),
+        (["float32", "float64"], "float64"),
+    ],
+)
+def test_widest_dtype_holds_every_input(dtypes, expected):
+    assert widest_dtype(dtypes) == expected
+
+
+def test_datasource_infers_widest_dtype_from_sampled_files(tmp_path):
+    narrow = _write_pcm(tmp_path / "a.wav", "PCM_16")
+    wide = _write_pcm(tmp_path / "b.wav", "FLOAT")
+    datasource = AudioDatasourceV2([str(tmp_path)])
+
+    only_narrow = datasource.infer_schema(manifest_of(narrow))
+    both = datasource.infer_schema(manifest_of(narrow, wide))
+
+    assert only_narrow == audio_schema("int16")
+    assert both == audio_schema("float32")
+
+
+def test_datasource_skips_unreadable_files_when_inferring_dtype(tmp_path):
+    good = _write_pcm(tmp_path / "a.wav", "PCM_16")
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"not audio")
+    datasource = AudioDatasourceV2([str(tmp_path)])
+
+    assert datasource.infer_schema(manifest_of(bad, good)) == audio_schema("int16")
+
+
+def test_dtype_argument_overrides_inference(tmp_path):
+    path = _write_pcm(tmp_path / "a.wav", "PCM_16")
+    datasource = AudioDatasourceV2([str(tmp_path)], dtype="float64")
+
+    schema = datasource.infer_schema(manifest_of(path))
+
+    assert schema == audio_schema("float64")
+    assert datasource.create_scanner(schema).check_dtype is False
+
+
+def test_dtype_argument_rejects_unsupported_types():
+    with pytest.raises(ValueError, match="Unsupported audio dtype"):
+        AudioDatasourceV2(["/tmp"], dtype="uint8")
+
+
+def test_reader_keeps_the_stored_integer_samples(tmp_path):
+    path = tmp_path / "a.wav"
+    soundfile.write(path, np.array([[0], [1000], [-1000]], dtype="int16"), 8000)
+
+    table = _read(AudioReader(dtype="int16", check_dtype=True), path)
+
+    (amplitude,) = table.column("amplitude").combine_chunks().to_numpy()
+    assert amplitude.dtype == np.int16
+    np.testing.assert_array_equal(amplitude, [[0, 1000, -1000]])
+
+
+def test_reader_raises_on_file_wider_than_the_inferred_dtype(tmp_path):
+    path = _write_pcm(tmp_path / "a.wav", "FLOAT")
+
+    with pytest.raises(ValueError, match="dtype='float32'"):
+        _read(AudioReader(dtype="int16", check_dtype=True), path)
+
+
+def test_reader_narrows_to_an_explicit_dtype(tmp_path):
+    path = _write_pcm(tmp_path / "a.wav", "FLOAT")
+
+    table = _read(AudioReader(dtype="int16", check_dtype=False), path)
+
+    assert table.schema == audio_schema("int16")
+
+
+def test_read_audio_refuses_dtype_on_the_v1_reader(monkeypatch):
+    import ray
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", False)
+
+    with pytest.raises(ValueError, match="requires the DataSourceV2 reader"):
+        ray.data.read_audio("/tmp", dtype="int16")
 
 
 def test_datasource_sizes_read_tasks_by_decoded_bytes(tmp_path):

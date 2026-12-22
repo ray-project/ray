@@ -966,6 +966,7 @@ def read_audio(
     ignore_missing_paths: bool = False,
     file_extensions: Optional[List[str]] = AudioDatasource._FILE_EXTENSIONS,
     shuffle: Union[Literal["files"], None] = None,
+    dtype: Optional[Union[str, np.dtype]] = None,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     num_cpus: Optional[float] = None,
@@ -988,7 +989,9 @@ def read_audio(
         The DataSourceV2 reader is selected through the ``use_datasource_v2``
         setting of :class:`~ray.data.context.DataContext`. It types
         ``amplitude`` as a variable-shaped tensor, because files differ in
-        length. To use the V1 reader, set
+        length, and keeps the samples in the type the files store, such as
+        ``int16`` for 16-bit PCM, where the V1 reader converts them all to
+        ``float32``. To use the V1 reader, set
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
         Ray.
@@ -1000,7 +1003,7 @@ def read_audio(
         >>> ds.schema()
         Column       Type
         ------       ----
-        amplitude    ArrowVariableShapedTensorType(ndim=2, dtype=float)
+        amplitude    ArrowVariableShapedTensorType(ndim=2, dtype=int16)
         sample_rate  int64
 
     Args:
@@ -1030,6 +1033,13 @@ def read_audio(
         file_extensions: A list of file extensions to filter files by.
         shuffle: If ``"files"``, randomly shuffle input files order before read.
             Defaults to ``None``.
+        dtype: The type to decode the samples of ``amplitude`` to: ``"float64"``,
+            ``"float32"``, ``"int32"`` or ``"int16"``. Integer types keep PCM
+            samples as stored, and float types scale them to the range -1 to 1.
+            By default, Ray reads the headers of a sample of the files and uses the
+            widest type among them. A file outside the sample that stores a wider
+            type raises an error; pass ``dtype`` to read it. Only the DataSourceV2
+            reader supports this argument.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
@@ -1073,6 +1083,7 @@ def read_audio(
             ignore_missing_paths=ignore_missing_paths,
             include_paths=include_paths,
             shuffle=shuffle,
+            dtype=dtype,
         )
         return _read_datasource_v2(
             datasource_v2,
@@ -1091,6 +1102,11 @@ def read_audio(
             partition_filter=partition_filter,
         )
 
+    if dtype is not None:
+        raise ValueError(
+            "`dtype` requires the DataSourceV2 reader. Set "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = True`."
+        )
     datasource = AudioDatasource(
         paths,
         filesystem=filesystem,

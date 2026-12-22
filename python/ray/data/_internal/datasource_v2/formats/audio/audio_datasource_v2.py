@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 import pyarrow as pa
@@ -10,12 +11,21 @@ from typing_extensions import override
 from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
     FileStreamDatasourceV2,
 )
+from ray.data._internal.datasource_v2.common.open_stream import (
+    open_file_stream,
+    resolve_compression,
+)
 from ray.data._internal.datasource_v2.common.size_estimators import (
     SamplingInMemorySizeEstimator,
 )
 from ray.data._internal.datasource_v2.formats.audio.audio_reader import (
-    AUDIO_SCHEMA,
+    DEFAULT_DTYPE,
     AudioReader,
+    audio_schema,
+    dtype_of_schema,
+    native_dtype,
+    validate_dtype,
+    widest_dtype,
 )
 from ray.data._internal.datasource_v2.formats.audio.audio_scanner import AudioScanner
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -35,8 +45,9 @@ if TYPE_CHECKING:
 class AudioDatasourceV2(FileStreamDatasourceV2):
     """V2 datasource that lists audio files and decodes each into one row.
 
-    The schema is fixed: ``amplitude`` and ``sample_rate``, the partition
-    columns found in the sampled paths, and ``path`` for ``include_paths``.
+    The schema is ``amplitude`` and ``sample_rate``, the partition columns
+    found in the sampled paths, and ``path`` for ``include_paths``. The type of
+    ``amplitude`` is ``dtype``, or else the widest type the sampled files store.
     """
 
     def __init__(
@@ -50,7 +61,24 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
         ignore_missing_paths: bool = False,
         include_paths: bool = False,
         shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+        dtype: Optional[Any] = None,
     ):
+        """Initialize the datasource.
+
+        Args:
+            paths: Files or directories to read.
+            filesystem: Filesystem the paths resolve against.
+            open_stream_args: Arguments for ``open_input_stream``.
+            partitioning: Path partitioning whose values become columns.
+            file_extensions: Extensions of the files to read.
+            ignore_missing_paths: Skip paths that don't exist.
+            include_paths: Add a ``path`` column.
+            shuffle: Shuffle the input files.
+            dtype: Type to decode samples to, one of ``float64``, ``float32``,
+                ``int32`` and ``int16``. If ``None``, it is the widest type the
+                sampled files store, and a file that stores a wider one raises.
+        """
+        self._dtype = validate_dtype(dtype) if dtype is not None else None
         _check_import(self, module="soundfile", package="soundfile")
         super().__init__(
             paths,
@@ -75,7 +103,32 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
 
     @override
     def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
-        return AUDIO_SCHEMA
+        if self._dtype is not None:
+            return audio_schema(self._dtype)
+        return audio_schema(self._infer_dtype(sample))
+
+    def _infer_dtype(self, sample: Optional[FileManifest]) -> str:
+        """Return the widest type the sampled files store, from their headers."""
+        import soundfile
+
+        dtypes = []
+        for path in sample.paths.tolist() if sample is not None else []:
+            try:
+                dtypes.append(native_dtype(self._read_subtype(soundfile, path)))
+            except soundfile.LibsndfileError:
+                # An unreadable file fails its own read, not the planning.
+                continue
+        return widest_dtype(dtypes) if dtypes else DEFAULT_DTYPE
+
+    def _read_subtype(self, soundfile: Any, path: str) -> str:
+        if resolve_compression(path, self._open_stream_args) is not None:
+            with open_file_stream(
+                path, self._filesystem, self._open_stream_args
+            ) as stream:
+                return soundfile.info(io.BytesIO(stream.read())).subtype
+        # Header only: the file is opened for random access, not read whole.
+        with self._filesystem.open_input_file(path) as file:
+            return soundfile.info(file).subtype
 
     @override
     def create_scanner(
@@ -84,4 +137,8 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
         filesystem: Optional["FileSystem"] = None,
         **options: Any,
     ) -> AudioScanner:
-        return AudioScanner(**self._scanner_kwargs(schema, filesystem, options))
+        return AudioScanner(
+            **self._scanner_kwargs(schema, filesystem, options),
+            dtype=dtype_of_schema(schema),
+            check_dtype=self._dtype is None,
+        )
