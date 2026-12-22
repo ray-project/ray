@@ -259,10 +259,10 @@ You can also use an {py:class}`~ray.rllib.env.env_runner.EnvRunner` standalone t
 The following example creates a set of remote {py:class}`~ray.rllib.env.env_runner.EnvRunner` actors and uses them to gather experiences in parallel:
 
 ```{testcode}
-import tree  # pip install dm_tree
 import ray
 from ray.rllib.algorithms.ppo import PPOConfig
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
+from ray.rllib.utils import tree
 
 # Configure the EnvRunners.
 config = (

@@ -90,6 +90,11 @@ void Worker::KillAsync(instrumented_io_context &io_service, bool force) {
     SignalProcess(/*force=*/true);
     return;
   }
+#ifndef _WIN32
+  if (!IsProcessAlive()) {
+    return;
+  }
+#endif
   // Attempt to gracefully shutdown the worker before force killing it.
   SignalProcess(/*force=*/false);
 

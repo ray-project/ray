@@ -649,14 +649,26 @@ class _WrappedDataLoader(DataLoader):
             return i
 
         with self.device_manager.get_stream_context(self._memcpy_stream):
-            if isinstance(item, collections.abc.Mapping):
+            if isinstance(item, torch.Tensor):
+                item_on_device = try_move_device(item)
+            elif isinstance(item, collections.abc.Mapping):
                 item_on_device = {k: self._move_to_device(v) for k, v in item.items()}
             elif isinstance(item, tuple):
-                item_on_device = tuple(self._move_to_device(i) for i in item)
+                if isinstance(item, torch.nn.utils.rnn.PackedSequence):
+                    # A namedtuple, but its constructor needs `batch_sizes` on CPU,
+                    # which its own `to()` takes care of.
+                    item_on_device = try_move_device(item)
+                else:
+                    moved = [self._move_to_device(i) for i in item]
+                    if hasattr(item, "_fields"):  # namedtuple, as default_collate does
+                        try:
+                            item_on_device = type(item)(*moved)
+                        except TypeError:  # subclass with a custom __new__
+                            item_on_device = tuple(moved)
+                    else:
+                        item_on_device = tuple(moved)
             elif isinstance(item, list):
                 item_on_device = [self._move_to_device(i) for i in item]
-            elif isinstance(item, torch.Tensor):
-                item_on_device = try_move_device(item)
             else:
                 logger.debug(
                     f"Data type {type(item)} doesn't support being moved to device."
