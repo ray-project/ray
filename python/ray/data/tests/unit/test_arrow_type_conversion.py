@@ -1,7 +1,10 @@
 import gc
 from dataclasses import dataclass, field
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -166,6 +169,36 @@ def test_convert_datetime_array(
 
     assert expected.type == converted.type
     assert expected == converted
+
+
+DATE = datetime(2024, 1, 1)
+NANOS = pd.Timestamp("2024-01-01 22:30:00.123456789")
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([DATE, None], pa.array([DATE, None], pa.timestamp("s"))),
+        ([NANOS, None, pd.NaT], pa.array([NANOS, None, None], pa.timestamp("ns"))),
+        ([pd.NaT, NANOS], pa.array([None, NANOS], pa.timestamp("ns"))),
+        # Null type, like a column with only `None`.
+        ([pd.NaT, pd.NaT], pa.nulls(2)),
+    ],
+    ids=["none", "nanoseconds", "leading_nat", "only_nat"],
+)
+def test_convert_datetimes_with_nulls(
+    values, expected, disable_fallback_to_object_extension
+):
+    assert convert_to_pyarrow_array(values, "ts") == expected
+
+
+def test_convert_datetimes_with_nulls_keeps_time_zone():
+    new_york = ZoneInfo("America/New_York")
+
+    converted = convert_to_pyarrow_array([DATE.replace(tzinfo=new_york), None], "ts")
+
+    value, null = converted.to_pylist()
+    assert (value.replace(tzinfo=None), value.tzinfo, null) == (DATE, new_york, None)
 
 
 @pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])

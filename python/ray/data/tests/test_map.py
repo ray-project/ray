@@ -6,6 +6,7 @@ import random
 import threading
 import time
 import warnings
+from datetime import datetime, timedelta
 from typing import Callable, Iterable, Iterator, List, Literal, Optional
 from unittest.mock import Mock
 
@@ -541,6 +542,24 @@ def test_map_timestamp_nanosecs(
     processed_df["timestamp"] = processed_df["timestamp"].astype("datetime64[ns]")
     expected_df = expected_df.astype(processed_df.dtypes.to_dict())
     pd.testing.assert_frame_equal(processed_df, expected_df)
+
+
+def test_map_datetime_with_null(ray_start_regular_shared, tmp_path):
+    early = datetime(2024, 1, 1, 22, 30, 0, 1)
+    late = early + timedelta(days=1)
+    # A value comes first because a leading `None` skips the `datetime64` conversion.
+    table = pa.table({"ts": pa.array([late, early, None], pa.timestamp("us"))})
+
+    ds = ray.data.from_arrow(table).map(lambda row: row).materialize()
+
+    assert ds.schema().types == [pa.timestamp("us")]
+    assert extract_values("ts", ds.take_all()) == [late, early, None]
+    assert extract_values("ts", ds.sort("ts").take_all()) == [early, late, None]
+    counts = ds.groupby("ts").count().take_all()
+    assert {row["ts"]: row["count()"] for row in counts} == {early: 1, late: 1, None: 1}
+
+    ds.write_parquet(tmp_path)
+    assert pq.read_table(tmp_path)["ts"].to_pylist() == [late, early, None]
 
 
 def test_add_column(ray_start_regular_shared):
