@@ -4,6 +4,7 @@ Defined in a dedicated module to avoid circular imports between
 ``streaming_executor`` and operator packages (e.g. ``actor_pool_map_operator``).
 """
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 from ray._common.utils import env_bool, env_float, env_integer
@@ -188,3 +189,42 @@ def actor_backend_move_enabled(data_context: "DataContext") -> bool:
     if data_context._actor_backend_enable_move is not None:
         return data_context._actor_backend_enable_move
     return env_bool("RAY_DATA_ACTOR_BACKEND_ENABLE_MOVE", False)
+
+
+MOVE_CONSISTENCY_EVENTUAL = "eventual"
+MOVE_CONSISTENCY_STRICT = "strict"
+
+
+def actor_backend_move_consistency(data_context: "DataContext") -> str:
+    """Return when a producer's budget is released for a block it moved.
+
+    - ``"eventual"``: when the block is submitted to its consumer, even from
+      another node, ahead of Ray Core freeing the producer's copy.
+    - ``"strict"``: a block moved to another node, when Ray Core reports the
+      producer's copy freed, through the producer actor's
+      ``__on_object_freed__`` hook. A block that stays on its node is released
+      at submit, as without move. Ray Core reports only object-store blocks, so
+      a block small enough to be inlined stays charged until its consumer's
+      task completes.
+
+    Args:
+        data_context: The dataset's context. Its
+            ``_actor_backend_move_consistency`` wins when set. Otherwise reads
+            ``RAY_DATA_ACTOR_BACKEND_MOVE_CONSISTENCY`` on every call.
+
+    Returns:
+        ``"eventual"`` or ``"strict"``.
+
+    Raises:
+        ValueError: The setting is neither.
+    """
+    consistency = data_context._actor_backend_move_consistency or os.environ.get(
+        "RAY_DATA_ACTOR_BACKEND_MOVE_CONSISTENCY", MOVE_CONSISTENCY_EVENTUAL
+    )
+    if consistency not in (MOVE_CONSISTENCY_EVENTUAL, MOVE_CONSISTENCY_STRICT):
+        raise ValueError(
+            "The actor-only backend's move consistency must be "
+            f"{MOVE_CONSISTENCY_EVENTUAL!r} or {MOVE_CONSISTENCY_STRICT!r}, "
+            f"got {consistency!r}."
+        )
+    return consistency

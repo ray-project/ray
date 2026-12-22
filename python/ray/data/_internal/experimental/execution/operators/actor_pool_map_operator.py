@@ -109,6 +109,10 @@ from ray.data._internal.experimental.execution.actor_only_op_metrics import (
 from ray.data._internal.experimental.execution.bundle_queue import (
     DrainingActorPriorityBundleQueue,
 )
+from ray.data._internal.experimental.execution.object_freed_recorder import (
+    OBJECT_FREED_CONCURRENCY_GROUP,
+    with_object_freed_hook,
+)
 from ray.data._internal.experimental.execution.operators.actor_pool import (
     _ExperimentalActorPool,
     _NodeAwareExperimentalActorPool,
@@ -323,6 +327,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Ray Core moves them into the consumer. Set at planning time by the
         # ``ConfigureConsumeOnceOutputs`` rule.
         self._consume_outputs_once: bool = False
+        # Whether its actors report each freed output to the ResourceBank, which
+        # then releases it from this op's budget (strict move consistency). Set
+        # at planning time by the ``ConfigureConsumeOnceOutputs`` rule.
+        self._report_freed_outputs: bool = False
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -542,6 +550,18 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
+        if self._report_freed_outputs:
+            # Before ``super().start`` builds the actor class from these.
+            self._map_worker_cls = with_object_freed_hook(
+                self._map_worker_cls, resource_bank.object_freed_recorder()
+            )
+            self._ray_remote_args = {
+                **self._ray_remote_args,
+                "concurrency_groups": {
+                    **(self._ray_remote_args.get("concurrency_groups") or {}),
+                    OBJECT_FREED_CONCURRENCY_GROUP: 1,
+                },
+            }
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
@@ -559,6 +579,22 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         that every output goes, whole, to exactly one actor task.
         """
         self._consume_outputs_once = consume_outputs_once
+
+    @property
+    def report_freed_outputs(self) -> bool:
+        """Whether this op's actors report each output Ray Core frees to the
+        ResourceBank (strict move consistency)."""
+        return self._report_freed_outputs
+
+    def set_report_freed_outputs(self, report_freed_outputs: bool) -> None:
+        """Set whether this op's actors report each output Ray Core frees, so
+        the ResourceBank releases it from this op's budget then rather than when
+        its consumer's task completes (strict move consistency).
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``) before
+        ``start``.
+        """
+        self._report_freed_outputs = report_freed_outputs
 
     def set_inputs_moved(self, inputs_moved: bool) -> None:
         """Set whether this op's inputs are moved by Ray Core, i.e. its
@@ -618,6 +654,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # is None for them -- this never silently overrides genuine user
             # placement intent.
             remote_args["scheduling_strategy"] = scheduling_strategy
+        # Declared on the actor class by ``ray.remote``; ``.options()`` rejects
+        # it.
+        remote_args.pop("concurrency_groups", None)
         return remote_args
 
     @override

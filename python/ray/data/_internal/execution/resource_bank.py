@@ -39,6 +39,7 @@ import threading
 from abc import ABC
 from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -70,6 +71,12 @@ from ray.data._internal.execution.interfaces.distribution_tracker import (
 from ray.data.block import Block, BlockMetadata
 from ray.data.context import DataContext
 from ray.types import ObjectRef
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+    from ray.data._internal.experimental.execution.object_freed_recorder import (
+        FreedRecordPoller,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1160,6 +1167,12 @@ class ResourceBankBase(ABC):
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
+    def object_freed_recorder(self) -> "ActorHandle":
+        """The actor that producers report freed objects to under strict move
+        consistency. Started on first use; reports reach the bank through
+        ``drain_consumed_blocks``."""
+        raise NotImplementedError
+
     def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
         """Call ``listener`` with the producing actor's id each time one of its
         outputs is consumed, which frees that much of its output budget.
@@ -1287,6 +1300,10 @@ class ResourceBank(ResourceBankBase):
         # Object-store bytes escape hatches have granted from each node's free
         # space and not yet given back (see ``free_object_store_bytes``).
         self._reserved_headroom_bytes: Dict[NodeIdStr, int] = {}
+        # Strict move consistency only: where producers report freed objects,
+        # and the non-blocking reader of those reports. Started on first use.
+        self._object_freed_recorder: Optional["ActorHandle"] = None
+        self._freed_record_poller: Optional["FreedRecordPoller"] = None
 
     @override
     def maybe_register_actor(
@@ -1425,6 +1442,17 @@ class ResourceBank(ResourceBankBase):
         if not actor_only_backend_enabled(self._data_context):
             raise NotImplementedError
 
+        if self._freed_record_poller is not None:
+            # A producer's copy of each of these was freed (strict move
+            # consistency). A report carries no metadata to check against
+            # ``live_block_refs``, so a late report for an output that a retried
+            # task re-yielded under the same ID releases that output early, so its
+            # producer's budget misses it until Ray Core frees it.
+            freed = self._freed_record_poller.poll()
+            if freed:
+                with self._consumed_refs_lock:
+                    self._consumed_refs.extend((ref_key, None) for ref_key in freed)
+
         with self._consumed_refs_lock:
             if not self._consumed_refs:
                 return
@@ -1434,6 +1462,20 @@ class ResourceBank(ResourceBankBase):
             # Skip a free report for an output that a rebuilt one has replaced.
             if freed_bm is None or self.live_block_refs.get(ref_key) is freed_bm:
                 self._apply_consumed_ref(ref_key=ref_key)
+
+    @override
+    def object_freed_recorder(self) -> "ActorHandle":
+        if not actor_only_backend_enabled(self._data_context):
+            raise NotImplementedError
+        if self._object_freed_recorder is None:
+            from ray.data._internal.experimental.execution.object_freed_recorder import (  # noqa: E501
+                FreedRecordPoller,
+                start_object_freed_recorder,
+            )
+
+            self._object_freed_recorder = start_object_freed_recorder()
+            self._freed_record_poller = FreedRecordPoller(self._object_freed_recorder)
+        return self._object_freed_recorder
 
     @override
     def release_taken_sink_outputs(self) -> None:
@@ -1752,6 +1794,10 @@ class ResourceBank(ResourceBankBase):
             self._consumed_refs = []
             self._taken_sink_refs = set()
             self._finalized = True
+        if self._object_freed_recorder is not None and ray.is_initialized():
+            ray.kill(self._object_freed_recorder)
+        self._object_freed_recorder = None
+        self._freed_record_poller = None
 
     @override
     def node_ids(self) -> Set[NodeIdStr]:

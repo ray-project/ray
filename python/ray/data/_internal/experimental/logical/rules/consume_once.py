@@ -6,6 +6,8 @@ The last rule of the physical ruleset
 from typing import Dict, List, Type
 
 from ray.data._internal.execution.execution_flags import (
+    MOVE_CONSISTENCY_STRICT,
+    actor_backend_move_consistency,
     actor_backend_move_enabled,
     actor_only_backend_enabled,
 )
@@ -26,8 +28,12 @@ __all__ = ["ConfigureConsumeOnceOutputs"]
 
 class ConfigureConsumeOnceOutputs(Rule):
     """Mark the actor-only ops whose outputs Ray Core should move into their
-    consumer (produce them with ``_consume_once=True``), and mark that consumer
-    so its pool withdraws moved inputs from the producer at submit time.
+    consumer (produce them with ``_consume_once=True``), and mark when each
+    moved block is released from its producer's budget:
+
+    - Eventual consistency: the consumer's pool releases it at submit time.
+    - Strict consistency: the producer's actors report it once Ray Core frees
+      the producer's copy, and the bank releases it then.
 
     A no-op unless the plan's DataContext enables both the actor-only backend
     and move (``actor_backend_move_enabled``).
@@ -46,13 +52,20 @@ class ConfigureConsumeOnceOutputs(Rule):
             if isinstance(op, ExperimentalActorPoolMapOperator)
         ]
         moves: Dict[PhysicalOperator, bool] = {op: _can_move_outputs(op) for op in ops}
+        strict = actor_backend_move_consistency(plan.context) == MOVE_CONSISTENCY_STRICT
         # Set every flag, not just the true ones: the optimizer reruns the
         # ruleset until the DAG stops changing, so a flag from an earlier pass
         # may be stale.
         for op in ops:
             op.set_consume_outputs_once(moves[op])
+            op.set_report_freed_outputs(strict and moves[op])
+            # Under strict, the consumer's pool releases moved inputs at
+            # submit only when they don't cross nodes, as without move.
             op.set_inputs_moved(
-                any(moves.get(upstream, False) for upstream in op.input_dependencies)
+                not strict
+                and any(
+                    moves.get(upstream, False) for upstream in op.input_dependencies
+                )
             )
         return plan
 
