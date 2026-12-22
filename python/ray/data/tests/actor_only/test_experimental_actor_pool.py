@@ -46,7 +46,6 @@ from ray.data._internal.experimental.execution.operators.actor_pool import (
     _ExperimentalActorPool,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
-    NUM_TASK_DURATION_SAMPLES,
     ExperimentalActorPoolMapOperator,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
@@ -264,7 +263,10 @@ class TestExperimentalActorPool(unittest.TestCase):
         per_actor_resource_usage=None,
         node_resources=None,
         slot_clock: Callable[[], float] = time.monotonic,
+        lift_tasks_in_flight_cap: bool = True,
     ) -> _ExperimentalActorPool:
+        """A pool of 1-seat actors. ``lift_tasks_in_flight_cap`` lifts the
+        pool to ``max_tasks_in_flight``, as the sizer does for fast tasks."""
         config = AutoscalingActorConfig(
             min_size=min_size,
             max_size=max_size,
@@ -282,6 +284,8 @@ class TestExperimentalActorPool(unittest.TestCase):
             slot_clock=slot_clock,
         )
         pool.set_resource_bank(_RecordingResourceBank(node_resources))
+        if lift_tasks_in_flight_cap:
+            pool.lift_tasks_in_flight_cap()
         return pool
 
     def _create_pool_with_metrics(
@@ -638,11 +642,10 @@ class TestExperimentalActorPool(unittest.TestCase):
             ) == (0, 1, 1)
 
     def test_tasks_in_flight_limit_holds_extra_slot_for_next_actor(self):
-        """Under a limit of 1, a busy actor's extra slot is held back, so the
-        second task goes to the actor that becomes ready rather than queueing
-        behind the first task."""
-        pool = self._create_pool(max_tasks_in_flight=2)
-        pool.cap_tasks_in_flight_per_actor(1)
+        """Before the lift, a busy actor takes no second task, so the second
+        task goes to the actor that becomes ready rather than queueing behind
+        the first task."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
         actor1 = self._add_ready_actor(pool, node_id="node1")
         pending, ready_ref = self._add_pending_actor(pool, node_id="node2")
 
@@ -657,31 +660,19 @@ class TestExperimentalActorPool(unittest.TestCase):
     def test_lifting_tasks_in_flight_cap_reopens_slot_at_once(self):
         """Lifting the cap re-syncs the scheduling heaps, so a busy actor
         takes its extra task without waiting for a refresh."""
-        pool = self._create_pool(max_tasks_in_flight=2)
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
         actor = self._add_ready_actor(pool)
-        pool.cap_tasks_in_flight_per_actor(1)
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
-        pool.cap_tasks_in_flight_per_actor(2)
-        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
-        assert pool.select_actors(bundle=_make_bundle(1000)) is None
-
-    def test_tasks_in_flight_cap_never_raises_the_configured_limit(self):
-        """A user may configure fewer tasks in flight than the actor's
-        concurrency. A cap above that configured limit leaves it in place."""
-        pool = self._create_pool(max_tasks_in_flight=1)
-        actor = self._add_ready_actor(pool)
-        pool.cap_tasks_in_flight_per_actor(4)
-
+        pool.lift_tasks_in_flight_cap()
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     def test_tasks_in_flight_limit_survives_refresh(self):
         """The heaps rebuilt on refresh honor the limit."""
-        pool = self._create_pool(max_tasks_in_flight=2)
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
         actor = self._add_ready_actor(pool)
-        pool.cap_tasks_in_flight_per_actor(1)
         pool.refresh_actor_state()
 
         assert self._select_and_submit(pool, _make_bundle(1000)) == actor
@@ -2209,39 +2200,6 @@ def test_dead_actor_is_released_before_its_task_is_reversed():
     )
 
     assert [c.args[0] for c in calls.call_args_list] == ["release", "complete"]
-
-
-def test_task_duration_samples_skip_first_tasks_failures_and_backpressure():
-    """The sampled duration skips each actor's first task and failed tasks,
-    and leaves out output backpressure. It stays None until enough tasks
-    are sampled."""
-    op = _make_actor_op({"num_cpus": 1})
-    op._actor_pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
-    op._resource_bank = mock.Mock()
-    # Each task ran 5 s, 2 s of it output-backpressured.
-    task = mock.Mock(output_backpressure_s=lambda: 2.0)
-    next_index = iter(range(1_000))
-
-    def finish(actor_id, exception=None):
-        i = next(next_index)
-        op._task_ray_id[i] = ray.TaskID.nil()
-        op._timed_tasks[i] = (actor_id, time.perf_counter() - 5.0, task)
-        op._on_task_done(
-            _make_bundle(100),
-            task_index=i,
-            exception=exception,
-            actor_to_return=mock.Mock(name="actor"),
-        )
-
-    finish("a")
-    finish("b")
-    finish("a", exception=ValueError("udf error"))
-    for _ in range(NUM_TASK_DURATION_SAMPLES - 1):
-        finish("a")
-    assert op.sampled_task_duration_s() is None
-
-    finish("b")
-    assert op.sampled_task_duration_s() == pytest.approx(3.0, abs=0.5)
 
 
 def test_dead_actor_is_released_when_reconstruction_could_not_start():

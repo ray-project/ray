@@ -9,11 +9,11 @@
   submission).
 
 - **Per-actor budgets**: on the input side, an actor accepts tasks while it
-  has fewer in flight than the pool's limit, which the sizer may cap below
-  ``max_tasks_in_flight_per_actor`` (``_is_available_for_scheduling``). On
-  the output side each actor carries bytes/blocks budgets that bound how much
-  of its generator output may be pulled; the bytes budget is derived per node
-  from object-store capacity, clamped into
+  has fewer in flight than ``tasks_in_flight_limit``
+  (``_is_available_for_scheduling``). On the output side each actor carries
+  bytes/blocks budgets that bound how much of its generator output may be
+  pulled; the bytes budget is derived per node from object-store capacity,
+  clamped into
   [``PER_ACTOR_OBJECT_STORE_MIN_BYTES``, ``PER_ACTOR_OBJECT_STORE_MAX_BYTES``],
   and can be raised at runtime by ``grant_backpressure_deadlock_headroom`` -- the deadlock
   hatch when every task is blocked on output budget.
@@ -231,11 +231,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # counting them never scans budgets. It's cached here because we check
         # this pretty frequently.
         self._output_backpressured_ids: Set[ActorId] = set()
-        # Tasks in flight per actor that the sizer currently allows, at most
-        # the configured ``max_tasks_in_flight_per_actor``. Set by
-        # ``cap_tasks_in_flight_per_actor``; read by
-        # ``_is_available_for_scheduling``.
-        self._max_tasks_in_flight_limit: int = self.max_tasks_in_flight_per_actor()
+        # Tasks in flight each actor may have now. See ``tasks_in_flight_limit``.
+        self._max_tasks_in_flight_limit: int = min(
+            self.slots_per_actor(), self.max_tasks_in_flight_per_actor()
+        )
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -354,8 +353,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
-        is admitted while it has fewer tasks in flight than the pool's limit:
-        ``max_tasks_in_flight_per_actor``, or the sizer's lower cap.
+        is admitted while it has fewer tasks in flight than the pool's limit
+        (``tasks_in_flight_limit``).
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled, and when they are
@@ -370,21 +369,23 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return state.num_tasks_in_flight < self._max_tasks_in_flight_limit
 
     def tasks_in_flight_limit(self) -> int:
-        """The most tasks each actor may have in flight now: the configured
-        ``max_tasks_in_flight_per_actor``, or the sizer's lower cap."""
+        """Return the most tasks each actor may have in flight now.
+
+        The limit starts at ``slots_per_actor``, or at
+        ``max_tasks_in_flight_per_actor`` when that is lower.
+        ``lift_tasks_in_flight_cap`` raises the limit to
+        ``max_tasks_in_flight_per_actor``.
+        """
         return self._max_tasks_in_flight_limit
 
-    def cap_tasks_in_flight_per_actor(self, cap: int) -> None:
-        """Cap how many tasks each actor may have in flight. Re-syncs the
-        scheduling heaps when the limit changes, so the next selection honors it.
+    def lift_tasks_in_flight_cap(self) -> None:
+        """Raise each actor's tasks-in-flight limit to
+        ``max_tasks_in_flight_per_actor``. Re-sync the scheduling heaps, so
+        the next selection sees the new limit.
 
-        Args:
-            cap: The most tasks in flight per actor. The limit never goes
-                above the configured ``max_tasks_in_flight_per_actor``, so
-                passing that value lifts the cap.
+        NOTE: Does nothing after the first call.
         """
-        assert cap >= 1, cap
-        limit = min(cap, self.max_tasks_in_flight_per_actor())
+        limit = self.max_tasks_in_flight_per_actor()
         if limit == self._max_tasks_in_flight_limit:
             return
         self._max_tasks_in_flight_limit = limit

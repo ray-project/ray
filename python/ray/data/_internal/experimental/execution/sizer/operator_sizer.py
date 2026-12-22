@@ -185,7 +185,6 @@ class OperatorSizer:
         self._critical_ops = critical_ops(topology)
         # Ops whose tasks-in-flight limit is set for the rest of the run.
         self._tasks_in_flight_decided: Set[ExperimentalActorPoolMapOperator] = set()
-        self._limit_tasks_in_flight()
 
     # --- one sizing evaluation ------------------------------------------------
 
@@ -259,9 +258,9 @@ class OperatorSizer:
         Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
     ]:
         """Reserve room, take the bottleneck snapshot, advance the phase, then
-        evict, decide, apply, then set the tasks-in-flight limit of each op
-        whose task durations came in. Returns the evictions and every request
-        applied, evictions included."""
+        evict, decide, apply. After warmup, also set each op's tasks in flight
+        per actor once. Returns the evictions and every request applied,
+        evictions included."""
         bottleneck_snapshot = self._prepare_tick(snapshot=snapshot)
         evicted = self._evict(snapshot=snapshot)
         decisions = self._decide(
@@ -378,35 +377,27 @@ class OperatorSizer:
         return requests
 
     def _limit_tasks_in_flight(self) -> None:
-        """Set each pool's tasks in flight per actor, once per op.
+        """Set each op's tasks in flight per actor once, after warmup.
 
-        An op starts at its ``max_concurrency`` seats per actor, so no task
-        waits behind a running one. Once ``sampled_task_duration_s`` is known,
-        an op with tasks shorter than ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``
-        moves to its configured ``max_tasks_in_flight_per_actor`` for the rest
-        of the run; an op with slower tasks stays at its seats. A queued task
-        can't move to an actor that becomes ready later, and for a slow task
-        that wait costs more than the input fetch the queue overlaps.
+        Once warmup ends and an op has finished a task, the sizer reads the
+        op's ``average_task_completion_time_excl_backpressure_s``. If the
+        average is under ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``, the sizer calls
+        ``lift_tasks_in_flight_cap``. Otherwise the pool stays at its seats.
 
-        An op whose configured limit is no more than its seats, or any op
-        while the threshold is unset, takes its configured limit at once.
+        NOTE: Each pool starts at its seats, so no task waits at an actor
+        before the sizer decides. The average then holds no queue wait.
         """
-        threshold = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+        if self.phase is SizerPhase.WARMUP:
+            return
+        threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
         for op in self._profiles.actor_pool_ops:
             if op in self._tasks_in_flight_decided:
                 continue
-            pool = op.actor_pool
-            configured = pool.max_tasks_in_flight_per_actor()
-            seats = pool.slots_per_actor()
-            duration_s = op.sampled_task_duration_s()
-            if threshold is None or configured <= seats:
-                limit = configured
-            elif duration_s is None:
-                pool.cap_tasks_in_flight_per_actor(seats)
+            duration_s = op.metrics.average_task_completion_time_excl_backpressure_s
+            if duration_s is None:
                 continue
-            else:
-                limit = configured if duration_s < threshold else seats
-            pool.cap_tasks_in_flight_per_actor(limit)
+            if duration_s < threshold_s:
+                op.actor_pool.lift_tasks_in_flight_cap()
             self._tasks_in_flight_decided.add(op)
 
     # --- phase ------------------------------------------------------------------

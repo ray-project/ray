@@ -90,10 +90,7 @@ from ray.data._internal.execution.interfaces.common import (
     ActorStatus,
     PlacementGroupIdStr,
 )
-from ray.data._internal.execution.interfaces.physical_operator import (
-    DataOpTask,
-    TaskPullRequest,
-)
+from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
 )
@@ -161,10 +158,6 @@ _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 # scheduling internally). They are hints rather than pins, so
 # ``_apply_default_remote_args`` drops them and the sizer places actors itself.
 _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
-
-# Finished tasks the sizer samples per op before it sets the op's tasks in
-# flight per actor (``OperatorSizer``).
-NUM_TASK_DURATION_SAMPLES = 10
 
 # The node-id label Ray core stamps on every node; a label_selector on it is a
 # node pin.
@@ -314,14 +307,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._last_synced_draining_generation: int = -1
         # Ray task ids by task index, for ResourceBank attribution.
         self._task_ray_id: Dict[int, ray.TaskID] = {}
-        # Task durations the sizer sets the tasks-in-flight limit from (see
-        # ``sampled_task_duration_s``). Tasks being timed, by task index:
-        # (actor, submit time, task). Cleared once enough samples are in.
-        self._timed_tasks: Dict[int, Tuple[ActorId, float, DataOpTask]] = {}
-        # Actors that finished a timed task. Each actor's first task is not
-        # sampled.
-        self._actors_with_a_timed_task: Set[ActorId] = set()
-        self._task_duration_samples: List[float] = []
         # Actor-only metrics, injected by the streaming executor (see
         # ``set_actor_only_metrics``); the operator runs without them.
         self._actor_only_metrics: Optional[_ActorOnlyOpMetrics] = None
@@ -1114,7 +1099,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         task_index = self._next_data_task_idx
 
         ctx = self._create_task_context(actor, bundle)
-        submitted_s = time.perf_counter()
         gen = self._submit_to_actor(actor, bundle, ctx)
 
         self._submit_data_task(
@@ -1132,8 +1116,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             ),
         )
         data_task = self._data_tasks[task_index]
-        if len(self._task_duration_samples) < NUM_TASK_DURATION_SAMPLES:
-            self._timed_tasks[task_index] = (actor_logical_id, submitted_s, data_task)
         ray_task_id = data_task.get_task_id()
         self._task_ray_id[task_index] = ray_task_id
         self.resource_bank.on_task_submitted(
@@ -1280,9 +1262,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         draining actor that dies on its last task records the drain as
         interrupted, not completed."""
         ray_task_id = self._task_ray_id.pop(task_index)
-        timed = self._timed_tasks.pop(task_index, None)
-        if timed is not None and exception is None:
-            self._sample_task_duration(*timed)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
         if isinstance(exception, LineageReconstructionError):
@@ -1296,33 +1275,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
         for entry in inputs.blocks:
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
-
-    def _sample_task_duration(
-        self, actor_id: ActorId, submitted_s: float, task: DataOpTask
-    ) -> None:
-        """Record a finished task's duration: from submit to done, less its
-        output backpressure. Skips each actor's first task, which also pays
-        for the actor's first-call setup."""
-        if len(self._task_duration_samples) >= NUM_TASK_DURATION_SAMPLES:
-            return
-        if actor_id not in self._actors_with_a_timed_task:
-            self._actors_with_a_timed_task.add(actor_id)
-            return
-        self._task_duration_samples.append(
-            time.perf_counter() - submitted_s - task.output_backpressure_s()
-        )
-        if len(self._task_duration_samples) >= NUM_TASK_DURATION_SAMPLES:
-            self._timed_tasks.clear()
-            self._actors_with_a_timed_task.clear()
-
-    def sampled_task_duration_s(self) -> Optional[float]:
-        """Mean duration of this op's first ``NUM_TASK_DURATION_SAMPLES``
-        sampled tasks, or None until that many finished. A task is sampled
-        from submit to done, less its output backpressure; each actor's first
-        task and failed tasks are not sampled."""
-        if len(self._task_duration_samples) < NUM_TASK_DURATION_SAMPLES:
-            return None
-        return sum(self._task_duration_samples) / len(self._task_duration_samples)
 
     def max_output_bytes_for_actor(self, actor_id: ActorId) -> float:
         """The (soft) maximum number of bytes that we can pull for this actor.
