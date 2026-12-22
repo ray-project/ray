@@ -777,6 +777,42 @@ class TestPDOrchestratorMixin:
         assert server._prefill_handle.calls[0]["session_id"] == "session-a"
         assert decode_calls[0].kv_transfer_params == {"remote_engine_id": "prefill-1"}
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path,body",
+        [
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/completions", {"prompt": "hi"}),
+        ],
+    )
+    @pytest.mark.parametrize("field", ["kv_transfer_params", "ec_transfer_params"])
+    async def test_direct_streaming_http_rejects_orchestrator_only_fields(
+        self, path, body, field
+    ):
+        """A client can't supply the fields that the orchestrator sets."""
+        from fastapi.testclient import TestClient
+
+        from ray.llm.tests.serve.mocks.mock_vllm_engine import MockVLLMEngine
+
+        server = PDDecodeServer.__new__(PDDecodeServer)
+        server._prefill_handle = _FakePrefillHandle()
+        server._llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test-model")
+        )
+        server.engine = MockVLLMEngine(server._llm_config)
+        await server.engine.start()
+
+        app = await server.__serve_build_asgi_app__()
+        with TestClient(app) as client:
+            resp = client.post(
+                path,
+                json={"model": "test-model", **body, field: {"remote_port": 1}},
+            )
+
+        assert resp.status_code == 400, resp.text
+        assert field in resp.json()["error"]["message"]
+        assert server._prefill_handle.calls == []
+
 
 class _ChooseReplicaPrefillHandle:
     """Fake prefill DeploymentHandle exercising the choose_replica/dispatch path.

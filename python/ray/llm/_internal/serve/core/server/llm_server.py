@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
 import copy
+import functools
+import inspect
 import os
 from typing import (
     TYPE_CHECKING,
@@ -15,6 +17,8 @@ from typing import (
 )
 
 from fastapi import HTTPException
+from fastapi.routing import APIRoute
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -36,9 +40,13 @@ from ray.llm._internal.serve.core.configs.llm_config import (
 )
 from ray.llm._internal.serve.core.configs.openai_api_models import (
     ModelCard,
+    OpenAIHTTPException,
     to_model_metadata,
 )
 from ray.llm._internal.serve.core.engine.protocol import LLMEngine
+from ray.llm._internal.serve.core.ingress.middleware import (
+    check_no_orchestrator_only_fields,
+)
 from ray.llm._internal.serve.core.protocol import LLMServerProtocol, RawRequestInfo
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.observability.usage_telemetry.usage import (
@@ -161,6 +169,44 @@ def _add_middleware_to_built_app(app, middleware_cls, **options) -> None:
     """
     app.middleware_stack = None
     app.add_middleware(middleware_cls, **options)
+
+
+async def _openai_http_exception_response(
+    request: Request, exc: OpenAIHTTPException
+) -> JSONResponse:
+    error = get_response_for_error(exc, get_serve_request_id())
+    return JSONResponse(error.model_dump(), status_code=exc.status_code)
+
+
+def _reject_orchestrator_only_fields(app) -> None:
+    """Make the engine's own routes reject orchestrator-only fields from clients.
+
+    The engine parses these requests itself, so each endpoint is wrapped to
+    check the request it's about to be called with.
+    """
+    # This relies on FastAPI internals: that vLLM registers its routes directly
+    # on the app, and that FastAPI calls `route.dependant.call` on each request.
+    # Neither holds on newer FastAPI (the guard has no effect on 0.168), which
+    # vLLM's `fastapi<0.137` pin excludes for now. Recheck when that pin moves:
+    # `TestBuildAsgiApp.test_orchestrator_only_fields` fails if this stops working.
+
+    def guard(endpoint):
+        @functools.wraps(endpoint)
+        async def guarded(**kwargs):
+            for value in kwargs.values():
+                check_no_orchestrator_only_fields(value)
+            return await endpoint(**kwargs)
+
+        return guarded
+
+    for route in app.routes:
+        if (
+            isinstance(route, APIRoute)
+            and route.body_field is not None
+            and inspect.iscoroutinefunction(route.dependant.call)
+        ):
+            route.dependant.call = guard(route.dependant.call)
+    app.add_exception_handler(OpenAIHTTPException, _openai_http_exception_response)
 
 
 def _merge_replica_actor_and_child_actor_bundles(
@@ -314,6 +360,7 @@ class LLMServer(LLMServerProtocol):
 
     async def __serve_build_asgi_app__(self):
         app = await self.engine.build_asgi_app()
+        _reject_orchestrator_only_fields(app)
         # Native vLLM ASGI handlers bypass LLMServer's LoRA-resolving methods.
         _add_middleware_to_built_app(app, _ResolveLoRAMiddleware, server=self)
         _add_middleware_to_built_app(app, _DisconnectOnCancelMiddleware)

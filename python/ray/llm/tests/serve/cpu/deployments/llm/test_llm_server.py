@@ -864,6 +864,76 @@ class TestBuildAsgiApp:
         assert response.status_code == 500
         assert response.json()["error"]["message"] == EngineDeadError.CLIENT_MESSAGE
 
+    @pytest.mark.asyncio
+    async def test_orchestrator_only_fields(self):
+        """The engine's own routes reject the fields from a client, and the
+        prompt tokens a KV-aware router staged are still forwarded."""
+        from vllm.platforms import current_platform
+
+        from ray.llm._internal.serve.routing_policies.kv_aware import token_channel
+        from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+            KV_TOKEN_KEY_HEADER,
+        )
+
+        if not current_platform.device_type:
+            current_platform.device_type = "cpu"
+
+        served = []
+
+        class Serving:
+            async def create_completion(self, request, raw_request):
+                served.append(request)
+
+                async def stream():
+                    yield "data: [DONE]\n\n"
+
+                return stream()
+
+        engine = VLLMEngine.__new__(VLLMEngine)
+        engine._vllm_args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+        engine._engine_client = SimpleNamespace(model_config=None)
+        engine._token_receiver = object()
+        engine._prompt_token_store = token_channel.TokenStore()
+        engine._app_state = State({"openai_serving_completion": Serving()})
+        server = LLMServer.__new__(LLMServer)
+        server._llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test-model")
+        )
+        server.engine = engine
+
+        app = await server.__serve_build_asgi_app__()
+        app.state.args = engine._vllm_args
+        client = TestClient(app)
+
+        for path, body in (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/completions", {"prompt": "hi"}),
+            ("/v1/responses", {"input": "hi"}),
+            (
+                "/v1/messages",
+                {"max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]},
+            ),
+        ):
+            for field in ("kv_transfer_params", "ec_transfer_params"):
+                response = client.post(
+                    path,
+                    json={"model": "test-model", **body, field: {"remote_port": 1}},
+                )
+                assert response.status_code == 400, (path, response.text)
+                assert field in response.json()["error"]["message"]
+        assert served == []
+
+        engine._prompt_token_store.put(
+            "token-key", payload=token_channel.encode_prompt_token_ids([1, 2, 3])
+        )
+        response = client.post(
+            "/v1/completions",
+            json={"model": "test-model", "prompt": "hi", "kv_transfer_params": None},
+            headers={KV_TOKEN_KEY_HEADER: "token-key"},
+        )
+        assert response.status_code == 200, response.text
+        assert served[0].kv_transfer_params == {"prompt_token_ids": [1, 2, 3]}
+
 
 class TestDisconnectOnCancelMiddleware:
     @pytest.mark.asyncio
