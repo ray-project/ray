@@ -145,6 +145,26 @@ class GpuProvider(abc.ABC):
         """Get GPU utilization information for all available GPUs."""
         pass
 
+    def read_devices(
+        self, device_ids: List[str]
+    ) -> Optional[List[Tuple[Bytes, List[Tuple[int, Percentage]]]]]:
+        """Read the memory in use and the utilization of the given devices.
+
+        Unlike get_gpu_utilization, this is meant to be called often for the same
+        devices, so a provider keeps what it needs open between calls.
+
+        Args:
+            device_ids: The IDs that the accelerator runtime uses for the devices, such
+                as the values of CUDA_VISIBLE_DEVICES.
+
+        Returns:
+            For each device, the memory in use, in bytes, and the utilization samples
+            that the device took since the previous call for it, oldest first, as
+            (timestamp in microseconds, percent). None if a device can't be identified
+            or read with certainty, or if the provider doesn't support this.
+        """
+        return None
+
     @staticmethod
     def _decode(b: Union[str, bytes]) -> str:
         """Decode bytes to string for Python 3 compatibility."""
@@ -178,6 +198,12 @@ class NvidiaGpuProvider(GpuProvider):
         self._force_fallback_this_cycle = False
         self._process_util_detection_failure_count = 0
         self._last_process_util_detection_failure_log_ts = 0.0
+        # The handles of the devices that read_devices was called for, or None if they
+        # can't be identified with certainty.
+        self._device_handles: Dict[Tuple[str, ...], Optional[list]] = {}
+        # The newest utilization sample that read_devices returned for each device, in
+        # the driver's microseconds.
+        self._utilization_cursors: Dict[str, int] = {}
 
     def get_provider_name(self) -> GpuProviderType:
         return GpuProviderType.NVIDIA
@@ -225,11 +251,113 @@ class NvidiaGpuProvider(GpuProvider):
                 logger.debug(f"Error shutting down NVIDIA GPU provider: {e}")
             finally:
                 self._initialized = False
+                self._device_handles.clear()
+                self._utilization_cursors.clear()
 
     def get_gpu_utilization(self) -> List[GpuUtilizationInfo]:
         """Get GPU utilization information for all NVIDIA GPUs and MIG devices."""
 
         return self._get_pynvml_gpu_usage()
+
+    def read_devices(
+        self, device_ids: List[str]
+    ) -> Optional[List[Tuple[Bytes, List[Tuple[int, Percentage]]]]]:
+        """Read whole NVIDIA GPUs by their CUDA IDs, keeping NVML open between calls.
+
+        Args:
+            device_ids: CUDA device indices or UUIDs, as in CUDA_VISIBLE_DEVICES.
+
+        Returns:
+            For each device, the memory in use, in bytes, and the utilization samples
+            that the driver took since the previous call for that device, oldest first,
+            as (timestamp in microseconds, percent): the share of time that a kernel
+            ran in each sample period. The driver keeps samples for several seconds,
+            such as 14 s of samples every 200 ms on an L4. None for MIG devices, GPUs
+            with MIG on, devices that may not support every NVML call, and indices that
+            might refer to another device in NVML than in CUDA.
+        """
+        key = tuple(str(device_id) for device_id in device_ids)
+        if key not in self._device_handles:
+            try:
+                handles = self._initialize() and [self._find_device(d) for d in key]
+            except Exception as e:
+                logger.debug(f"Failed to find NVIDIA GPUs {key}: {e}")
+                handles = None
+            self._device_handles[key] = (
+                handles if handles and all(h is not None for h in handles) else None
+            )
+        handles = self._device_handles[key]
+        if handles is None:
+            return None
+        try:
+            return [
+                (
+                    int(self._pynvml.nvmlDeviceGetMemoryInfo(handle).used),
+                    self._new_utilization_samples(device_id, handle),
+                )
+                for device_id, handle in zip(key, handles)
+            ]
+        except Exception as e:
+            logger.debug(f"Failed to read NVIDIA GPUs {key}: {e}")
+            return None
+
+    def _new_utilization_samples(
+        self, device_id: str, handle
+    ) -> List[Tuple[int, Percentage]]:
+        # Reading the samples, rather than the utilization over the last sample period,
+        # covers all of the time between two reads, so a workload that alternates
+        # between kernels and idle time can't be read at the same point each time.
+        cursor = self._utilization_cursors.get(device_id, 0)
+        try:
+            _, samples = self._pynvml.nvmlDeviceGetSamples(
+                handle, self._pynvml.NVML_GPU_UTILIZATION_SAMPLES, cursor
+            )
+        except Exception as e:
+            if self._is_nvml_error(e, "NVMLError_NotFound"):
+                return []  # No sample since the cursor.
+            raise
+        new = sorted((int(s.timeStamp), int(s.sampleValue.uiVal)) for s in samples)
+        if new:
+            self._utilization_cursors[device_id] = new[-1][0]
+        return new
+
+    def _find_device(self, device_id: str):
+        """Return the NVML handle of a whole GPU, or None if it isn't one, might be
+        another device than CUDA's, or might crash on some NVML calls."""
+        if device_id.startswith("MIG-") or self._force_skip_process_util_api:
+            # Users set RAY_SKIP_PROCESS_UTIL_API when NVML calls crash on their
+            # devices, so don't risk the calls that read_devices makes either.
+            return None
+        if device_id.startswith("GPU-"):
+            handle = self._pynvml.nvmlDeviceGetHandleByUUID(device_id)
+        else:
+            # NVML numbers devices in PCI bus order, while CUDA puts the fastest first
+            # unless CUDA_DEVICE_ORDER=PCI_BUS_ID. The two agree if all GPUs are alike.
+            if os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+                names = {
+                    self._decode(
+                        self._pynvml.nvmlDeviceGetName(
+                            self._pynvml.nvmlDeviceGetHandleByIndex(i)
+                        )
+                    )
+                    for i in range(self._pynvml.nvmlDeviceGetCount())
+                }
+                if len(names) != 1:
+                    return None
+            handle = self._pynvml.nvmlDeviceGetHandleByIndex(int(device_id))
+        try:
+            if self._pynvml.nvmlDeviceGetMigMode(handle)[0]:
+                return None
+        except (self._pynvml.NVMLError, AttributeError):
+            pass  # The GPU doesn't support MIG.
+        # The process utilization API can crash the process on these NVML-compatible
+        # devices, so don't risk the other calls that read_devices makes either.
+        name = self._decode(self._pynvml.nvmlDeviceGetName(handle))
+        if name.casefold() in self._skip_process_util_device_names or any(
+            pattern.search(name) for pattern in _UNSAFE_PROCESS_UTIL_NAME_PATTERNS
+        ):
+            return None
+        return handle
 
     def _detect_ppu_devices(self, num_gpus: int) -> None:
         """Detect devices that cannot safely use the process utilization API."""

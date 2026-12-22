@@ -51,6 +51,7 @@
 #include "ray/core_worker/store_provider/plasma_store_provider.h"
 #include "ray/core_worker/task_event_buffer.h"
 #include "ray/core_worker/task_execution/task_receiver.h"
+#include "ray/core_worker/task_execution/task_resource_usage_tracker.h"
 #include "ray/core_worker/task_submission/normal_task_submitter.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
 #include "ray/observability/ray_event_recorder_interface.h"
@@ -1248,6 +1249,21 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \return Whether the task has been canceled.
   bool IsTaskCanceled(const TaskID &task_id) const;
 
+  /// Leave what the running normal task used so far out of its resource usage. A worker
+  /// calls this after it loads the task's function for the first time, so that loading,
+  /// which imports modules and happens once per worker, doesn't count toward the task.
+  /// It also calls this after it reads the GPUs of a task that requested whole GPUs,
+  /// which starts NVML the first time. Does nothing unless
+  /// RAY_enable_task_resource_usage is on.
+  void RestartTaskResourceUsage();
+
+  /// Add the GPU usage that the language runtime measured for the running normal task to
+  /// the usage that the task reports. Does nothing unless RAY_enable_task_resource_usage
+  /// is on.
+  void SetTaskGpuUsage(double utilization_percent,
+                       int64_t start_memory_bytes,
+                       int64_t peak_memory_bytes);
+
   /// True when this thread is running a task that was marked canceled (ray.cancel on
   /// sync actor workers). Safe from periodic / io threads: no-op without job + task.
   bool ShouldInterruptTaskForCancellation() const;
@@ -2271,6 +2287,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   /// Used to wait for actor task arguments to be ready before executing the task.
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
+
+  /// Measures the resources that normal tasks use. Null if that's disabled.
+  std::unique_ptr<TaskResourceUsageTracker> task_resource_usage_tracker_;
 
   // Interface that receives tasks from direct actor calls.
   std::unique_ptr<TaskReceiver> task_receiver_;

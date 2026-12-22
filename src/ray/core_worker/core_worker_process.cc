@@ -546,6 +546,7 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
       *task_by_state_gauge_,
       *total_lineage_bytes_gauge_,
       *task_retry_submissions_counter_,
+      task_resource_usage_metrics_.get(),
       /*free_actor_object_callback=*/
       [this](const ObjectID &object_id) {
         auto core_worker = GetCoreWorker();
@@ -909,6 +910,22 @@ CoreWorkerProcessImpl::CoreWorkerProcessImpl(const CoreWorkerOptions &options)
       new ray::stats::Count(GetObjectRecoveryAttemptsCountMetric()));
   task_retry_submissions_counter_ = std::unique_ptr<ray::stats::Count>(
       new ray::stats::Count(GetTaskRetrySubmissionsCountMetric()));
+  if (RayConfig::instance().enable_task_resource_usage()) {
+    // A metric can't be moved, so each is created in place from its definition.
+    task_resource_usage_metrics_ = std::make_unique<TaskResourceUsageMetrics>(
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskCpuCoresAvgHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskCpuCoresPeakHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskMemoryGrowthBytesHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskMemoryPeakBytesHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskGpuUtilizationPercentHistogramMetric())),
+        std::unique_ptr<ray::stats::Histogram>(
+            new ray::stats::Histogram(GetTaskGpuMemoryPeakBytesHistogramMetric())));
+  }
   scheduler_placement_time_percentile_ms_ = GetSchedulerPlacementTimePercentileMsMetric();
 
   // Dependencies for the RayTaskEventRecorder.

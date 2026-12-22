@@ -361,6 +361,7 @@ py_test_module_list(
         "test_streaming_generator_3.py",
         "test_streaming_generator_4.py",
         "test_task_metrics.py",
+        "test_task_resource_usage.py",
         "test_tempdir.py",
         "test_tls_auth.py",
         "test_token_auth_integration_2.py",
@@ -582,6 +583,7 @@ py_test_module_list(
         "test_state_api_manager.py",
         "test_streaming_generator_regression.py",
         "test_system_metrics.py",
+        "test_task_gpu_usage.py",
         "test_task_metrics_reconstruction.py",
         "test_top_level_api.py",
         "test_tqdm.py",
@@ -666,6 +668,7 @@ py_test_module_list(
         "rdt/test_rdt_nccl.py",
         "test_gpu_provider_on_gpu.py",
         "test_gpu_tensor_zero_copy_serialization.py",
+        "test_task_gpu_usage_on_gpu.py",
     ],
     tags = [
         "custom_setup",

@@ -518,12 +518,33 @@ CoreWorker::CoreWorker(
               args, is_move, task_id, attempt_number))
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
+    if (RayConfig::instance().enable_task_resource_usage()) {
+      // Otherwise every task would come back without usage, with nothing to say why.
+      if (!ReadProcessUsage().has_value()) {
+        RAY_LOG(WARNING) << "RAY_enable_task_resource_usage is set, but this worker "
+                            "can't read its resource usage, which only works on Linux. "
+                            "Its tasks won't report any.";
+      } else if (RayConfig::instance()
+                     .kill_child_processes_on_worker_exit_with_raylet_subreaper()) {
+        RAY_LOG(WARNING)
+            << "RAY_enable_task_resource_usage is set, but with "
+               "RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper "
+               "the worker can't tell whether a task's child processes are "
+               "running, so its tasks won't report resource usage.";
+      }
+      task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
+      periodical_runner_->RunFnPeriodically(
+          [this] { task_resource_usage_tracker_->Sample(); },
+          TaskResourceUsageTracker::kSampleIntervalMs,
+          "CoreWorker.SampleTaskResourceUsage");
+    }
     task_receiver_ = std::make_unique<TaskReceiver>(task_execution_service_,
                                                     *task_event_buffer_,
                                                     *ray_task_event_recorder_,
                                                     execute_task,
                                                     *actor_task_execution_arg_waiter_,
-                                                    options_.initialize_thread_callback);
+                                                    options_.initialize_thread_callback,
+                                                    task_resource_usage_tracker_.get());
   }
 
   RegisterToGcs(options_.worker_launch_time_ms, options_.worker_launched_time_ms);
@@ -2864,6 +2885,21 @@ bool CoreWorker::IsTaskCanceled(const TaskID &task_id) const {
   // populated when CancelTask RPC is received.
   absl::MutexLock lock(&canceled_tasks_mutex_);
   return canceled_tasks_.find(task_id) != canceled_tasks_.end();
+}
+
+void CoreWorker::RestartTaskResourceUsage() {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->RestartTask();
+  }
+}
+
+void CoreWorker::SetTaskGpuUsage(double utilization_percent,
+                                 int64_t start_memory_bytes,
+                                 int64_t peak_memory_bytes) {
+  if (task_resource_usage_tracker_ != nullptr) {
+    task_resource_usage_tracker_->SetGpuUsage(
+        utilization_percent, start_memory_bytes, peak_memory_bytes);
+  }
 }
 
 bool CoreWorker::AddObjectOutOfScopeOrFreedCallback(

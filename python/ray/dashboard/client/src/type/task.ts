@@ -23,6 +23,18 @@ export enum TypeTaskType {
   DRIVER_TASK = "DRIVER_TASK",
 }
 
+export type TaskResourceUsage = {
+  avg_cpu_cores?: number;
+  peak_cpu_cores?: number;
+  start_memory_bytes?: number;
+  peak_memory_bytes?: number;
+  disk_read_bytes?: number;
+  disk_write_bytes?: number;
+  gpu_utilization_percent?: number;
+  start_gpu_memory_bytes?: number;
+  peak_gpu_memory_bytes?: number;
+};
+
 export type Task = {
   task_id: string;
   name: string;
@@ -44,6 +56,8 @@ export type Task = {
   profiling_data: ProfilingData;
   error_type: string | null;
   error_message: string | null;
+  // Older Ray versions don't report it, and a field that wasn't measured is missing.
+  resource_usage?: TaskResourceUsage | null;
   task_log_info: { [key: string]: string | null | number };
   call_site: string | null;
   label_selector: { [key: string]: string } | null;

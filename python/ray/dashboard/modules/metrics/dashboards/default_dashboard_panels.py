@@ -1,5 +1,7 @@
 # ruff: noqa: E501
 
+from typing import Optional
+
 from ray.dashboard.modules.metrics.dashboards.common import (
     K8S_DISK_USAGE_NOTE,
     DashboardConfig,
@@ -863,6 +865,177 @@ NODE_TPU_UTILIZATION_PANELS = [
     ),
 ]
 
+_TASK_RESOURCE_USAGE_NOTE = (
+    "Covers the successful normal tasks, not actor methods, that the cluster's nodes "
+    "submitted so far. Only available if RAY_enable_task_resource_usage=1 is set on every "
+    "node, and for drivers that you start yourself. "
+    "https://docs.ray.io/en/master/ray-observability/user-guides/task-resource-usage.html"
+)
+
+
+def _task_usage_mean(metric: str) -> str:
+    return (
+        f"sum(ray_{metric}_sum{{{{{{global_filters}}}}}}) by (Name) / "
+        f"sum(ray_{metric}_count{{{{{{global_filters}}}}}}) by (Name)"
+    )
+
+
+def _task_usage_p95(metric: str, highest_bound: Optional[float]) -> str:
+    # The buckets aren't wrapped in rate() because that would miss tasks that finished
+    # before the first scrape, which can be all the tasks of a short job. A percentile
+    # in the bucket above the highest bound comes out as that bound, which would
+    # understate it, so those are left out. A metric with no values above its highest
+    # bound has no such bucket.
+    quantile = (
+        "histogram_quantile(0.95, "
+        f"sum(ray_{metric}_bucket{{{{{{global_filters}}}}}}) by (Name, le))"
+    )
+    return quantile if highest_bound is None else f"{quantile} < {highest_bound:.0f}"
+
+
+# The highest bucket bounds, see src/ray/core_worker/metrics.h.
+_HIGHEST_CPU_BOUND = 70
+_HIGHEST_MEMORY_BOUND = 512 * 1024**3
+
+_TASK_GPU_NOTE = (
+    "Only for tasks that requested whole NVIDIA GPUs and ran for at least a second. The "
+    "values are for the whole GPUs, read about once a second, so they include any other "
+    "process on them. "
+)
+
+
+TASK_RESOURCE_USAGE_PANELS = [
+    Panel(
+        id=73,
+        title="Task CPU Cores Used",
+        description="The CPU cores that each task used, by task name. A task might need anything between its average and its busiest second. This is what the task got, so a value close to num_cpus can mean that num_cpus limited it. Percentiles are estimated from histogram buckets, and a 95th percentile above 70 cores isn't shown. "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="cores",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_cpu_cores_avg"),
+                legend="Mean: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_cpu_cores_avg", _HIGHEST_CPU_BOUND),
+                legend="p95 (estimate): {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_cpu_cores_peak", _HIGHEST_CPU_BOUND),
+                legend="p95 of the busiest second (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=74,
+        title="Task Memory Used",
+        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Ray OOM Kills (Tasks). Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="bytes",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_memory_peak_bytes"),
+                legend="Mean peak: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_memory_peak_bytes", _HIGHEST_MEMORY_BOUND),
+                legend="p95 peak (estimate): {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_memory_growth_bytes", _HIGHEST_MEMORY_BOUND),
+                legend="p95 growth (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=77,
+        title="Task GPU Utilization",
+        description="The average utilization of each task's GPUs while it ran, by task name: the share of time that a kernel ran. A task that keeps its GPU busy only part of the time could share it with others, with num_gpus below 1. Percentiles are estimated from histogram buckets. "
+        + _TASK_GPU_NOTE
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="%",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_gpu_utilization_percent"),
+                legend="Mean: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95("task_gpu_utilization_percent", None),
+                legend="p95 (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=78,
+        title="Task GPU Memory Used",
+        description="The peak GPU memory in use while each task ran, by task name, summed over the task's GPUs. When Ray reuses workers for these tasks, as it does unless num_gpus is set in @ray.remote, it includes memory that earlier tasks in the same worker kept, such as PyTorch's cache. Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
+        + _TASK_GPU_NOTE
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="bytes",
+        targets=[
+            Target(
+                expr=_task_usage_mean("task_gpu_memory_peak_bytes"),
+                legend="Mean peak: {{Name}}",
+            ),
+            Target(
+                expr=_task_usage_p95(
+                    "task_gpu_memory_peak_bytes", _HIGHEST_MEMORY_BOUND
+                ),
+                legend="p95 peak (estimate): {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=75,
+        title="Ray OOM Kills (Tasks)",
+        description="The number of tasks that the Ray Out of Memory killer killed, by the task name that the worker was started for. Their memory isn't part of Task Memory Used. When Ray reuses a worker for tasks with other names, a kill can show up under one of those, so treat this as a hint.",
+        unit="tasks",
+        targets=[
+            Target(
+                expr='sum(ray_memory_manager_worker_eviction_total{{Type="MemoryManager.TaskEviction.Total",{global_filters}}}) by (Name)',
+                legend="{{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+    Panel(
+        id=76,
+        title="Tasks Measured",
+        description="The number of tasks that the panels above are based on, by task name. Some tasks have an average but no busiest second or memory, for example tasks that run child processes. Names beyond the limit on time series are counted under (other). "
+        + _TASK_RESOURCE_USAGE_NOTE,
+        unit="tasks",
+        targets=[
+            Target(
+                expr="sum(ray_task_cpu_cores_avg_count{{{global_filters}}}) by (Name)",
+                legend="With average cores: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_cpu_cores_peak_count{{{global_filters}}}) by (Name)",
+                legend="With busiest second: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_memory_peak_bytes_count{{{global_filters}}}) by (Name)",
+                legend="With memory: {{Name}}",
+            ),
+            Target(
+                expr="sum(ray_task_gpu_utilization_percent_count{{{global_filters}}}) by (Name)",
+                legend="With GPUs: {{Name}}",
+            ),
+        ],
+        fill=0,
+        stack=False,
+    ),
+]
+
 DEFAULT_GRAFANA_ROWS = [
     Row(
         title="Overview and Health",
@@ -898,6 +1071,12 @@ DEFAULT_GRAFANA_ROWS = [
         title="TPU Utilization by Node",
         id=1006,
         panels=NODE_TPU_UTILIZATION_PANELS,
+        collapsed=True,
+    ),
+    Row(
+        title="Task Resource Usage",
+        id=1007,
+        panels=TASK_RESOURCE_USAGE_PANELS,
         collapsed=True,
     ),
 ]
