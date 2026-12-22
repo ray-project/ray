@@ -2,7 +2,7 @@
 
 Wires the V2 listing (:class:`IcebergFileIndexer`, driven by the upstream
 ``ListFiles`` op), scanning (:class:`IcebergScanner`) and reading
-(:class:`IcebergFileReader`) components against a table in a PyIceberg catalog.
+(:class:`IcebergFileReader`) components for a PyIceberg table.
 ``read_iceberg`` uses this reader when ``DataContext.use_datasource_v2`` is
 enabled (the default). ``read_hive`` uses it for direct Iceberg reads.
 
