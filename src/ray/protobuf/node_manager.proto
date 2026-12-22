@@ -204,7 +204,9 @@ message PinObjectIDsRequest {
   optional bytes producer_worker_id = 4;
   // Pin epoch for each object_id, in the same order as object_ids. Must be
   // empty or have the same length as object_ids. An empty field or a zero
-  // epoch means unversioned.
+  // epoch means unversioned. When an epoch-protected repeat pin is accepted
+  // for an already spilled object, the raylet must report its existing spill
+  // URL again: the owner may have cleared that location when it freed the object.
   repeated uint64 pin_epochs = 5;
 }
 
@@ -460,7 +462,10 @@ message FreeLocalObjectsRequest {
   // Owner that issued the free; compared with the owner recorded on the pin.
   Address owner_address = 2;
   // Free epoch for each object_id, parallel to object_ids. Missing or 0 means
-  // unversioned and always applies.
+  // unversioned and always applies. Retries of the same free authorization
+  // retain its epoch. Final lineage release after a reconstruction is a new
+  // authorization and must advance beyond the reconstruction's pin epoch,
+  // even if the object never came back into application scope.
   repeated uint64 free_epochs = 3;
 }
 

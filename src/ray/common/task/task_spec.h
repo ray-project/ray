@@ -200,16 +200,12 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
 
   ObjectID ReturnId(size_t return_index) const;
 
-  /// Pin epoch for a static return index; out of range returns 0.
-  uint64_t ReturnPinEpoch(size_t return_index) const;
-
-  /// Pin epoch for a return ID, checking static returns and the sparse dynamic map.
+  /// Pin epoch for a return ID; missing entries and IDs from other tasks return 0.
   uint64_t ReturnPinEpochForId(const ObjectID &return_id) const;
 
-  void SetReturnPinEpochs(const std::vector<uint64_t> &pin_epochs);
-
-  void SetDynamicReturnPinEpochs(
-      const absl::flat_hash_map<ObjectID, uint64_t> &pin_epochs);
+  /// Replace the epoch snapshot, keyed by ObjectID::ObjectIndex() for this task.
+  void SetReturnPinEpochs(
+      const absl::flat_hash_map<ObjectIDIndexType, uint64_t> &pin_epochs);
 
   bool ReturnsDynamic() const;
 
