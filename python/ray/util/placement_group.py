@@ -5,7 +5,10 @@ import ray
 from ray._common.utils import PLACEMENT_GROUP_BUNDLE_RESOURCE_NAME, hex_to_binary
 from ray._private.auto_init_hook import auto_init_ray
 from ray._private.client_mode_hook import client_mode_should_convert, client_mode_wrap
-from ray._private.label_utils import validate_label_selector
+from ray._private.label_utils import (
+    join_label_selector_expressions,
+    validate_label_selector,
+)
 from ray._private.utils import get_ray_doc_version
 from ray._raylet import PlacementGroupID
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -131,7 +134,7 @@ def placement_group(
     name: str = "",
     lifetime: Optional[str] = None,
     _soft_target_node_id: Optional[str] = None,
-    bundle_label_selector: List[Dict[str, str]] = None,
+    bundle_label_selector: List[Dict[str, Union[str, List[str]]]] = None,
     topology_strategy: Optional[Dict[str, str]] = None,
 ) -> PlacementGroup:
     """Asynchronously creates a PlacementGroup.
@@ -159,7 +162,8 @@ def placement_group(
             bundles can be placed elsewhere.
             This currently only works with STRICT_PACK pg.
         bundle_label_selector: A list of label selectors to apply to a
-            placement group on a per-bundle level.
+            placement group on a per-bundle level. A value can be a list of
+            expressions that a node must all match.
         topology_strategy: Topology strategy placement. A dict mapping each
             topology label key to a placement strategy (e.g.,
             ``{"ray.io/gpu-domain": "STRICT_PACK"}``).
@@ -212,7 +216,7 @@ def placement_group(
         node_level_strategy,
         detached,
         _soft_target_node_id,
-        bundle_label_selector,
+        [join_label_selector_expressions(s) for s in bundle_label_selector],
         stripped_topology_strategy,
     )
 
@@ -360,7 +364,7 @@ def validate_placement_group(
     strategy: Optional[str] = None,
     lifetime: Optional[str] = None,
     _soft_target_node_id: Optional[str] = None,
-    bundle_label_selector: List[Dict[str, str]] = None,
+    bundle_label_selector: List[Dict[str, Union[str, List[str]]]] = None,
     topology_strategy: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Validates inputs for placement_group.
@@ -514,7 +518,9 @@ def _validate_bundles(bundles: List[Dict[str, float]]):
             )
 
 
-def _validate_bundle_label_selector(bundle_label_selector: List[Dict[str, str]]):
+def _validate_bundle_label_selector(
+    bundle_label_selector: List[Dict[str, Union[str, List[str]]]]
+):
     """Validates each label selector and raises a ValueError if any label selector is invalid."""
 
     if not isinstance(bundle_label_selector, list):
@@ -531,11 +537,11 @@ def _validate_bundle_label_selector(bundle_label_selector: List[Dict[str, str]])
         if (
             not isinstance(label_selector, dict)
             or not all(isinstance(k, str) for k in label_selector.keys())
-            or not all(isinstance(v, str) for v in label_selector.values())
+            or not all(isinstance(v, (str, list)) for v in label_selector.values())
         ):
             raise ValueError(
-                "Bundle label selector must be a list of string dictionary"
-                " label selectors. For example: "
+                "Bundle label selector must be a list of dictionary label selectors"
+                " with string or list of string values. For example: "
                 '`[{ray.io/market_type": "spot"}, {"ray.io/accelerator-type": "A100"}]`.'
             )
         # Call helper function to validate label selector key-value syntax.
@@ -549,7 +555,7 @@ def _validate_bundle_label_selector(bundle_label_selector: List[Dict[str, str]])
     gpu_domain_accelerator = None
     for label_selector in bundle_label_selector:
         accel = label_selector.get("ray.io/accelerator-type")
-        if accel in {"GB200", "GB300"}:
+        if isinstance(accel, str) and accel in {"GB200", "GB300"}:
             gpu_domain_accelerator = accel
             break
 

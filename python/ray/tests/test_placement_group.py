@@ -784,18 +784,29 @@ class TestPlacementGroupValidation:
         _validate_bundle_label_selector([])
 
         # List with non-dictionary elements should raise an exception.
-        with pytest.raises(ValueError, match="must be a list of string dictionary"):
+        with pytest.raises(
+            ValueError, match="must be a list of dictionary label selectors"
+        ):
             _validate_bundle_label_selector(["not a dict", {"valid": "label"}])
 
         # Dictionary with non-string keys or values should raise an exception.
-        with pytest.raises(ValueError, match="must be a list of string dictionary"):
+        with pytest.raises(
+            ValueError, match="must be a list of dictionary label selectors"
+        ):
             _validate_bundle_label_selector([{1: "value"}, {"key": "val"}])
-        with pytest.raises(ValueError, match="must be a list of string dictionary"):
+        with pytest.raises(
+            ValueError, match="must be a list of dictionary label selectors"
+        ):
             _validate_bundle_label_selector([{"key": 123}, {"valid": "label"}])
 
         # Invalid label key or value syntax (delegated to validate_label_selector).
         with pytest.raises(ValueError, match="Invalid label selector provided"):
             _validate_bundle_label_selector([{"INVALID key!": "value"}])
+
+        _validate_bundle_label_selector([{"zone": ["in(a,b)", "!b"]}])
+        for value in (["in(a,b),!b"], [], [1]):
+            with pytest.raises(ValueError, match="Invalid label selector provided"):
+                _validate_bundle_label_selector([{"zone": value}])
 
 
 if __name__ == "__main__":

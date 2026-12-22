@@ -88,6 +88,14 @@ def test_label_selector_not_in(cluster_with_labeled_nodes):
     assert ray.get(actor.get_node_id.remote(), timeout=3) == node_2
 
 
+def test_label_selector_list_of_expressions(cluster_with_labeled_nodes):
+    _, _, node_3 = cluster_with_labeled_nodes
+    actor = MyActor.options(
+        label_selector={"region": ["in(us-west4, us-east4)", "!us-west4"]}
+    ).remote()
+    assert ray.get(actor.get_node_id.remote(), timeout=3) == node_3
+
+
 def test_label_selector_multiple(cluster_with_labeled_nodes):
     _, _, node_3 = cluster_with_labeled_nodes
     actor = MyActor.options(

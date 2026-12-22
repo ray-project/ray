@@ -74,6 +74,8 @@ logger = logging.getLogger(__name__)
 # Protobuf enum attribute lookups are slow, so hoist the ones used per label check.
 _LABEL_OPERATOR_IN = LabelSelectorOperator.LABEL_OPERATOR_IN
 _LABEL_OPERATOR_NOT_IN = LabelSelectorOperator.LABEL_OPERATOR_NOT_IN
+_LABEL_OPERATOR_EXISTS = LabelSelectorOperator.LABEL_OPERATOR_EXISTS
+_LABEL_OPERATOR_DOES_NOT_EXIST = LabelSelectorOperator.LABEL_OPERATOR_DOES_NOT_EXIST
 
 # Prefix for synthetic pending replica IDs.
 _PENDING_DOMAIN_PREFIX = "\x00pending_domain_"
@@ -1000,6 +1002,14 @@ class SchedulingNode:
                         break
                 elif op == _LABEL_OPERATOR_NOT_IN:
                     if node_val in values:
+                        all_constraints_pass = False
+                        break
+                elif op == _LABEL_OPERATOR_EXISTS:
+                    if constraint.label_key not in self.labels:
+                        all_constraints_pass = False
+                        break
+                elif op == _LABEL_OPERATOR_DOES_NOT_EXIST:
+                    if constraint.label_key in self.labels:
                         all_constraints_pass = False
                         break
                 else:

@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <future>
 #include <memory>
 #include <string>
@@ -915,6 +916,30 @@ TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeForHardNodeAffinity) {
   auto pinned_to_dead = NewGcsActorPinnedToNode(NodeID::FromRandom().Hex());
   auto fallback = gcs_actor_scheduler_->SelectForwardingNode(pinned_to_dead);
   ASSERT_TRUE(fallback == node_a_id || fallback == node_b_id);
+}
+
+TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeSkipsExcludedNodes) {
+  auto node_a = AddNewNode({{"CPU", 8.0}});
+  auto node_b = AddNewNode({{"CPU", 8.0}});
+  std::vector<std::string> node_ids = {NodeID::FromBinary(node_a->node_id()).Hex(),
+                                       NodeID::FromBinary(node_b->node_id()).Hex()};
+  std::sort(node_ids.begin(), node_ids.end());
+
+  rpc::TaskSpec msg = MakeActorTaskSpec({});
+  auto *in = msg.mutable_label_selector()->add_label_constraints();
+  in->set_label_key(kLabelKeyNodeID);
+  in->set_operator_(rpc::LabelSelectorOperator::LABEL_OPERATOR_IN);
+  in->add_label_values(node_ids[0]);
+  in->add_label_values(node_ids[1]);
+  auto *not_in = msg.mutable_label_selector()->add_label_constraints();
+  not_in->set_label_key(kLabelKeyNodeID);
+  not_in->set_operator_(rpc::LabelSelectorOperator::LABEL_OPERATOR_NOT_IN);
+  not_in->add_label_values(node_ids[0]);
+  auto actor = MakeGcsActor(msg);
+  for (int i = 0; i < 20; i++) {
+    ASSERT_EQ(gcs_actor_scheduler_->SelectForwardingNode(actor),
+              NodeID::FromHex(node_ids[1]));
+  }
 }
 
 TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeForNodeAffinityStrategy) {
