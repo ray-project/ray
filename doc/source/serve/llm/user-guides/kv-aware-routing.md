@@ -227,6 +227,64 @@ Serve runs one ingress replica per proxy node by default. Raise `RAY_SERVE_INGRE
 
 Ray Serve LLM keeps the KV cache and token load views synchronized across ingress replicas. These views are **eventually consistent**: token load and engine updates are propagated in the background, so an ingress replica may briefly make routing decisions based on a slightly stale KV cache or token load view.
 
+### Log routing decisions
+
+To compare what the router expected with what the engine did, set `RAY_SERVE_LLM_LOG_KV_ROUTING=1` in the cluster environment. The model replica then logs one `KV routing:` line when each request ends, with a JSON object such as this one:
+
+```json
+{
+  "request_id": "0f9d6c1e-5b0a-4f7e-9a52-3c7f7a3b1e11",
+  "session_hash": "9f2c1a7be04d5c38",
+  "router": "k3v8x1pd",
+  "replica": "t6m2q9wz",
+  "predicted": {
+    "prompt_tokens": 4096,
+    "cached_tokens": 3968,
+    "effective_prefill_tokens": 128,
+    "queued_prefill_tokens": 512,
+    "decode_blocks": 640,
+    "active_requests": 7,
+    "idle_replicas": 3
+  },
+  "actual": {
+    "active_requests": 9,
+    "cached_tokens": 3968,
+    "output_tokens": 256,
+    "queue_ms": 412.5,
+    "prefill_ms": 38.1,
+    "ttft_ms": 455.0
+  }
+}
+```
+
+The `predicted` fields describe the router's view when it picked the replica:
+
+| Field | Description |
+| --- | --- |
+| `prompt_tokens` | Length of the prompt. |
+| `cached_tokens` | Prompt tokens the router expects the replica to hold in its KV cache. |
+| `effective_prefill_tokens` | Prompt tokens left to prefill after the KV cache overlap credit. |
+| `queued_prefill_tokens`, `decode_blocks`, `active_requests` | Load booked on the replica before this request. |
+| `idle_replicas` | Candidate replicas with no active requests. |
+
+The `actual` fields describe what the engine observed:
+
+| Field | Description |
+| --- | --- |
+| `active_requests` | Requests already running or waiting in the engine when this one arrived. |
+| `cached_tokens` | Prompt tokens the engine reused. |
+| `output_tokens` | Tokens the engine generated. |
+| `queue_ms`, `prefill_ms` | Time the request waited in the engine's queue, and time from its first scheduling to its first token. |
+| `ttft_ms` | Time from the request's arrival at the engine to its first token. |
+
+Use the line to find the cause of a slow request:
+
+- **Stale cache view**: `cached_tokens` is much lower in `actual` than in `predicted`.
+- **Stale load view**: `active_requests` is much higher in `actual` than in `predicted`.
+- **Request sent to a busy replica**: `queue_ms` is high while `idle_replicas` is above 0. A pinned session can cause this.
+
+A request that ends before its first token has only `active_requests` in `actual`. Requests that the router doesn't score, such as a batch of prompts, have no line. The prefill/decode router application doesn't log these lines.
+
 ## Prefill/decode disaggregation
 
 `KVAwareRouter` also routes {ref}`prefill/decode disaggregated <prefill-decode-guide>` deployments. Set it as the request router of both the prefill and the decode config, and deploy two applications from the same arguments: the prefill and decode deployments, and a router application in front of them.

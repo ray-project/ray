@@ -6,10 +6,14 @@ from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DEFAULT_SESSION_AFFINITY_TTL_S,
     REQUEST_TOKEN_IDS_KWARG,
+    ROUTING_LOG_KWARG,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
     get_kv_token_tracker,
     get_worker_id,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.routing_log import (
+    describe_prediction,
 )
 from ray.serve._private.constants import SERVE_LOGGER_NAME
 from ray.serve._private.request_router.common import PendingRequest
@@ -144,6 +148,13 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             get_worker_id(replica.replica_id.unique_id): replica
             for replica in candidate_replicas
         }
+        routing_log = pending_request.kwargs.get(ROUTING_LOG_KWARG)
+        # Read the loads before the pick books this request.
+        candidate_loads = (
+            self._kv_token_tracker.get_worker_loads(worker_id_to_replica)
+            if routing_log is not None
+            else {}
+        )
         selection = await self._kv_token_tracker.select_worker(
             pending_request.metadata.request_id,
             token_ids,
@@ -155,7 +166,18 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             lora_name=pending_request.metadata.multiplexed_model_id or None,
             session_id=pending_request.metadata.session_id or None,
         )
-        return [[worker_id_to_replica[selection["worker_id"]]]]
+        replica = worker_id_to_replica[selection["worker_id"]]
+        if routing_log is not None:
+            routing_log.update(
+                describe_prediction(
+                    pending_request.metadata,
+                    replica.replica_id.unique_id,
+                    len(token_ids),
+                    selection,
+                    candidate_loads,
+                )
+            )
+        return [[replica]]
 
 
 def is_kv_aware(llm_config: LLMConfig) -> bool:
