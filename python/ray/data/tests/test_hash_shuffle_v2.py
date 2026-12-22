@@ -260,9 +260,13 @@ def test_slice_repartition(
 
 
 def test_slice_repartition_chunked_extensions(
-    ray_start_regular_shared_2_cpus, use_disk
+    ray_start_regular_shared_2_cpus, use_disk, monkeypatch
 ):
     from ray.data.extensions import ArrowPythonObjectArray, ArrowTensorArray
+
+    # from_arrow refuses pickled-object columns unless the caller opts in. The
+    # objects here are built in this test, so they're trusted.
+    monkeypatch.setenv("RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR", "1")
 
     tensors = np.arange(48).reshape(12, 2, 2)
     table = pa.table(
