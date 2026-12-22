@@ -44,6 +44,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Any,
     Callable,
     Deque,
@@ -254,15 +255,33 @@ def why_should_not_upscale_bottleneck(
     snapshot: Snapshot[K],
     next_ops: Adjacency[K],
     margin: float,
+    cannot_grow: AbstractSet[K] = frozenset(),
 ) -> Optional[str]:
-    """Why upscaling the named bottleneck ``op`` would not help this tick,
-    or None if it would: a more severe bottleneck upstream limits its input,
-    or a producer feeding it is held back by its own output budget while
-    ``op`` has idle slots. Either way new actors would wait for input."""
+    """Explain why upscaling the named bottleneck ``op`` would not help this
+    tick: a more severe bottleneck upstream limits its input, or a producer
+    feeding it is held back by its own output budget while ``op`` has idle
+    slots. Either way, new actors would wait for input.
+
+    NOTE: A more severe bottleneck in ``cannot_grow`` doesn't stop the
+    upscale. It gets no new actors this tick, so ``op`` is the one that can
+    raise throughput.
+
+    Args:
+        op: The named bottleneck to upscale.
+        snapshot: The observer's snapshot for this tick.
+        next_ops: Each op's consumers.
+        margin: The self-limited share at or above which ``op``'s input
+            counts as held back by its producer.
+        cannot_grow: Bottlenecks that can't get new actors this tick.
+
+    Returns:
+        The reason not to upscale ``op``, or None to upscale it.
+    """
     named = dict(snapshot.bottlenecks)
     for other, sev in named.items():
         if (
             other is not op
+            and other not in cannot_grow
             and sev > named[op]
             and _path_between(src=other, dst=op, next_ops=next_ops) is not None
         ):
