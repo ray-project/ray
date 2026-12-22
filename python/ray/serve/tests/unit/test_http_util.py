@@ -473,6 +473,10 @@ async def test_asgi_app_wrapper_copies_lifespan_state_into_request(scope_type):
     await wrapper._serve_asgi_lifespan.shutdown()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Only on Linux do accepted sockets keep IPPROTO_TCP, which asyncio checks.",
+)
 def test_start_asgi_http_server_sets_tcp_nodelay():
     async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
