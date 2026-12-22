@@ -189,6 +189,16 @@ def _add_label_constraints_to_requests(
     return updated
 
 
+def _is_worker_index_in_range(val: str, workers_per_replica: int) -> bool:
+    """Return whether `val` is a canonical planned worker index `< workers_per_replica`."""
+    return (
+        val.isascii()
+        and val.isdigit()
+        and str(int(val)) == val
+        and int(val) < workers_per_replica
+    )
+
+
 def _unpack_bundle_selector(
     bs: BundleSelector,
 ) -> Tuple[List[ResourceRequest], Optional[LocalityRequirement]]:
@@ -405,16 +415,17 @@ def _domain_fits_resource_totals(
         n.get_ippr_effective_available(ResourceRequestSource.PENDING_DEMAND)
         for n in pool
     ]
-    if any(
-        sum(
+    for k, needed in req_resource_totals.items():
+        supply = math.fsum(
             a.get(k, 1.0 if k.startswith(IMPLICIT_RESOURCE_PREFIX) else 0.0)
             for a in eff_avail
         )
-        + RESOURCE_EPSILON
-        < needed
-        for k, needed in req_resource_totals.items()
-    ):
-        return False
+        # Use a scale-aware tolerance so large byte/credit sums whose ULP
+        # exceeds RESOURCE_EPSILON defer near-equal totals to exact packing.
+        if supply < needed and not math.isclose(
+            supply, needed, rel_tol=1e-12, abs_tol=RESOURCE_EPSILON
+        ):
+            return False
     fit_nodes = 0
     for a in eff_avail:
         if ResourceRequestUtil.can_fit_any_request(a, resource_shapes):
@@ -450,12 +461,13 @@ class _GangSearch:
 
     gang_ctx: "ResourceDemandScheduler.ScheduleContext"
     all_nodes: List[SchedulingNode]
-    skipped_static_nodes: List[SchedulingNode]
+    skipped_dup_nodes: List[SchedulingNode]
     requests: List[ResourceRequest]
     locality_label: str
     min_nodes_needed: int
     domains: Dict[str, List[SchedulingNode]]
     static_domains: Set[str]
+    indexed_types: Set[NodeType]
     exclusive_domain_type_set: Set[NodeType]
     unlabeled_candidate_types: List[NodeType]
     unlabeled_pending_by_type: Dict[NodeType, List[SchedulingNode]]
@@ -470,11 +482,14 @@ class _GangSearch:
         self.availabilities = self.gang_ctx.get_cloud_resource_availabilities()
         self.recoverable = self.gang_ctx.get_recoverable_resource_availabilities()
         self.headroom = self.gang_ctx.get_headroom()
-        self.req_resource_totals: Dict[str, float] = defaultdict(float)
+        req_resource_parts: Dict[str, List[float]] = defaultdict(list)
         for req in self.requests:
             for res_name, qty in req.resources_bundle.items():
                 if qty > 0:
-                    self.req_resource_totals[res_name] += qty
+                    req_resource_parts[res_name].append(qty)
+        self.req_resource_totals: Dict[str, float] = {
+            k: math.fsum(v) for k, v in req_resource_parts.items()
+        }
         self.shapes = ResourceRequestUtil.collect_unique_resource_shapes(self.requests)
 
     def node_type_rank(self, nt: NodeType) -> Tuple[float, int, float]:
@@ -491,6 +506,10 @@ class _GangSearch:
             nt
             for nt, cfg in self.worker_node_types.items()
             if cfg.labels.get(self.locality_label) == domain_val
+            or (
+                nt in self.indexed_types
+                and _is_worker_index_in_range(domain_val, cfg.workers_per_replica)
+            )
         }
         if not nts:
             nts = {n.node_type for n in domain_nodes}
@@ -518,7 +537,7 @@ class _GangSearch:
     ) -> bool:
         # A skipped duplicate still counts as a running label observation for
         # the static trial, even though only one row can supply capacity.
-        observed = chain(added, self.skipped_static_nodes) if is_static else added
+        observed = chain(added, self.skipped_dup_nodes) if is_static else added
         has_running = any(
             n.is_running
             and n.labels.get(self.locality_label) == target_domain
@@ -743,8 +762,8 @@ class _GangSearch:
         for nt, count in self.node_type_available.items():
             cfg = self.node_type_configs[nt]
             if cfg.labels.get(self.locality_label) == domain_val or (
-                cfg.replica_config is not None
-                and cfg.replica_config.worker_index_label_key == self.locality_label
+                nt in self.indexed_types
+                and _is_worker_index_in_range(domain_val, cfg.workers_per_replica)
             ):
                 available[nt] = count
         return self.gang_ctx.restricted_to(nodes, node_type_available=available)
@@ -912,6 +931,47 @@ def _try_schedule_bundle_selector(
         for cfg in worker_node_types.values()
         if cfg.labels.get(locality_label)
     }
+    indexed_types = {
+        nt
+        for nt, cfg in worker_node_types.items()
+        if cfg.replica_config is not None
+        and cfg.replica_config.worker_index_label_key == locality_label
+        and not cfg.labels.get(locality_label)
+        and locality_label not in ctx.get_suppressed_runtime_keys(nt)
+    }
+    if indexed_types:
+        referenced_vals: Set[str] = set(domains.keys())
+        if pinned:
+            referenced_vals |= pinned_domains
+        else:
+            for sel in (
+                locality_req.label_selector,
+                *(s for r in requests for s in r.label_selectors),
+            ):
+                for c in sel.label_constraints:
+                    if c.label_key == locality_label:
+                        referenced_vals.update(c.label_values)
+        sizes = sorted(
+            {worker_node_types[nt].workers_per_replica for nt in indexed_types}
+        )
+        max_indexed_size = sizes[-1]
+        for val in referenced_vals:
+            if val not in excluded_domains and _is_worker_index_in_range(
+                val, max_indexed_size
+            ):
+                static_domains.add(val)
+        if not pinned:
+            # Seed slot 0 (which keeps head_resources) plus one unoccupied
+            # non-head index per distinct replica-size interval so larger types
+            # are tried independently of smaller or fixed-label groups.
+            occupied = static_domains | referenced_vals | excluded_domains
+            static_domains.add("0")
+            for lo, hi in zip([1, *sizes[:-1]], sizes):
+                for i in range(lo, hi):
+                    val = str(i)
+                    if val not in occupied:
+                        static_domains.add(val)
+                        break
     exclusive_domain_types = [
         nt
         for nt, cfg in worker_node_types.items()
@@ -922,7 +982,7 @@ def _try_schedule_bundle_selector(
         nt
         for nt, cfg in worker_node_types.items()
         if cfg.labels.get(locality_label) or cfg.domain_label_key == locality_label
-    }
+    } | indexed_types
     running_by_type: Dict[NodeType, List[SchedulingNode]] = defaultdict(list)
     for n in dedup_nodes:
         if (
@@ -945,6 +1005,7 @@ def _try_schedule_bundle_selector(
         for nt, cfg in worker_node_types.items()
         if not cfg.labels.get(locality_label)
         and nt not in exclusive_domain_type_set
+        and nt not in indexed_types
         and (not declaring_types or nt in declaring_types)
         and nt not in observed_missing_label_types
         and locality_label not in ctx.get_suppressed_runtime_keys(nt)
@@ -954,9 +1015,6 @@ def _try_schedule_bundle_selector(
     if pinned:
         candidate_domains &= pinned_domains
     static_sched_nodes = [n for n in dedup_nodes if not n.is_leaving]
-    skipped_static_nodes = list(skipped_dup_nodes) + [
-        n for n in dedup_nodes if n.is_leaving
-    ]
     gang_ctx = (
         ctx.with_ordered_nodes(
             sorted(static_sched_nodes, key=lambda n: not n.is_running)
@@ -981,12 +1039,13 @@ def _try_schedule_bundle_selector(
     search = _GangSearch(
         gang_ctx=gang_ctx,
         all_nodes=all_nodes,
-        skipped_static_nodes=skipped_static_nodes,
+        skipped_dup_nodes=skipped_dup_nodes,
         requests=requests,
         locality_label=locality_label,
         min_nodes_needed=math.ceil(len(requests) / max_bundles_per_node),
         domains=domains,
         static_domains=static_domains,
+        indexed_types=indexed_types,
         exclusive_domain_type_set=exclusive_domain_type_set,
         unlabeled_candidate_types=unlabeled_candidate_types,
         unlabeled_pending_by_type=unlabeled_pending_by_type,

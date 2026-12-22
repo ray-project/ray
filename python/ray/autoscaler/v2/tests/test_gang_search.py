@@ -2066,7 +2066,7 @@ def test_vanished_midboot_batch_absorbs_strict_pack_gang_without_overlaunch():
 def test_schedule_in_domain_prefers_running_before_booting_regardless_of_instance_order():
     """Mixed running + booting domains must place bundles on idle running nodes
     before pending nodes even when pending nodes appear first in current_instances."""
-    cfgs = {"w0": _nt("w0", _C4, mx=4, labels={_RK: "d0"}, idle_s=30.0)}
+    cfgs = {"w0": _nt("w0", _C4, mx=4, labels={_RK: "d0"}, idle=30.0)}
     insts = [
         _pend("w0", "pend-1", _ALLOC, cid="cp-1"),
         _pend("w0", "pend-2", _ALLOC, cid="cp-2"),
@@ -2132,6 +2132,104 @@ def test_pinned_idle_unscheduled_min_workers_feasible_gang_and_multihost_units()
         [_sp(_CK, _GPU4, 4, "_pg_mh_pin", "c0")],
         idle_s=10.0,
     )
+
+
+def test_worker_index_locality_scales_without_fixed_label_helper():
+    """Planned worker-index labels must scale from zero when pinned and must not
+    collapse distinct indices onto one synthetic domain when unpinned."""
+    cfgs = {"tpu": _nt("tpu", _T4, sz=4, mx=12, dom=_SLICE, wid=_WID)}
+    # Pinned to worker index 0: each 4-host replica supplies one worker 0, so two
+    # 4-TPU bundles require two replicas (8 hosts).
+    _up(cfgs, [], {"tpu": 8}, [_sp(_WID, _T4, 2, pin="0")])
+    # Unpinned on worker-index key: two 4-TPU bundles still need two replicas
+    # because no single replica has two hosts sharing the same worker index.
+    _up(cfgs, [], {"tpu": 8}, [_sp(_WID, _T4, 2)])
+    # Out-of-range worker index stays infeasible; NOT_IN ["0"] picks a non-zero slot.
+    _check(cfgs, [], gangs=[_sp(_WID, _T4, 1, pin="4")], launch={}, inf_g=1)
+    _up(cfgs, [], {"tpu": 4}, [_gang(_WID, [_req(_T4, [(_WID, _NOT_IN, ["0"])])])])
+    # Distinct replica sizes + fixed-index shadowing must seed a clean large-only index.
+    mixed = {
+        "small": _nt("small", _C4, sz=2, mx=2, dom=_SLICE, wid=_WID),
+        "large": _nt("large", {"CPU": 16}, sz=4, mx=4, dom=_SLICE, wid=_WID),
+    }
+    _up(
+        mixed,
+        [],
+        {"large": 4},
+        [_lgang([_req(_C4), _req(_C4)], label=_WID)],
+        max_nodes=4,
+    )
+    shadowed = {
+        "fix1": _nt("fix1", _C4, mx=1, labels={_WID: "1"}),
+        "large": _nt("large", {"CPU": 16}, sz=4, mx=4, dom=_SLICE, wid=_WID),
+    }
+    _up(
+        shadowed,
+        [],
+        {"large": 4},
+        [
+            _gang(
+                _WID,
+                [
+                    _req(_C4, [(_WID, _NOT_IN, ["0"])]),
+                    _req(_C4, [(_WID, _NOT_IN, ["0"])]),
+                ],
+            )
+        ],
+        max_nodes=4,
+    )
+
+
+def test_domain_resource_totals_prefilter_is_bundle_order_independent():
+    """Large + fractional resource totals must not drift past RESOURCE_EPSILON
+    and prune a feasible static or cold-start domain based on bundle order."""
+    key = "credits"
+    big = 20_000_000
+    # Static full-rack domain: 20_000_000 + 10 * 0.1 == 20_000_001 exactly.
+    cfgs = {
+        "big": _nt("big", {key: big}, mx=1, labels={_RK: "a"}),
+        "small": _nt("small", {key: 1}, mx=1, labels={_RK: "a"}),
+    }
+    insts = [_run(nt, nt, cfg.resources, {_RK: "a"}) for nt, cfg in cfgs.items()]
+    for quantities in ([0.1] * 10 + [big], [big] + [0.1] * 10):
+        gang = _lgang([_req({key: q}) for q in quantities], label=_RK)
+        _check(cfgs, insts, gangs=[gang], max_nodes=2, launch={}, term=[], inf_g=0)
+
+    # Fractional used supply at large magnitude (1 ULP > RESOURCE_EPSILON):
+    # (20M - 0.1) + (1 - 0.6) rounds to 20000000.299999997 vs demand 20000000.3.
+    frac_cfgs = {
+        "big": _nt("big", {key: big}, mx=1, labels={_RK: "a", "tier": "big"}),
+        "small": _nt("small", {key: 1}, mx=1, labels={_RK: "a", "tier": "small"}),
+    }
+    frac_insts = [
+        _run("big", "big", {key: big}, {_RK: "a", "tier": "big"}, used={key: 0.1}),
+        _run("small", "small", {key: 1}, {_RK: "a", "tier": "small"}, used={key: 0.6}),
+    ]
+    frac_gang = _lgang(
+        [
+            _req({key: 19_999_999}),
+            _req({key: 0.9}, [("tier", _IN, ["big"])]),
+            _req({key: 0.4}, [("tier", _IN, ["small"])]),
+        ],
+        label=_RK,
+    )
+    _check(
+        frac_cfgs,
+        frac_insts,
+        gangs=[frac_gang],
+        max_nodes=2,
+        launch={},
+        term=[],
+        inf_g=0,
+    )
+
+    # Cold-start exclusive domain (4-host slice, 5M credits each = 20M total).
+    tpu_cfg = {"tpu": _nt("tpu", {key: 5_000_000, "TPU": 4}, sz=4, mx=12, dom=_SLICE)}
+    whole = [{key: 5_000_000, "TPU": 4}] * 3 + [{key: 4_999_999, "TPU": 4}]
+    parts = [{key: 0.1}] * 10
+    for bundles in (parts + whole, whole + parts):
+        gang = _lgang([_req(b) for b in bundles], label=_SLICE)
+        _up(tpu_cfg, [], {"tpu": 4}, [gang])
 
 
 if __name__ == "__main__":
