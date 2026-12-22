@@ -9,6 +9,8 @@ from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray.train import RunConfig, ScalingConfig
 from ray.train.v2._internal.constants import get_env_vars_to_propagate
 from ray.train.v2._internal.execution.controller.controller import TrainController
+from ray.train.v2._internal.execution.worker_group import WorkerGroupContext
+from ray.util.tpu import SlicePlacementGroup
 
 
 def test_scaling_config_validation():
@@ -321,7 +323,9 @@ def test_scaling_config_tpu_invalid_topology_and_default_tpu():
     assert cfg._resources_per_worker_not_none["CPU"] == 2
 
 
-def _plan_controller_num_slices(scaling_config: ScalingConfig, num_workers: int) -> int:
+def _plan_worker_group(
+    scaling_config: ScalingConfig, num_workers: int
+) -> WorkerGroupContext:
     controller = object.__new__(TrainController)
     controller._scaling_policy = MagicMock(scaling_config=scaling_config)
     controller._train_run_context = MagicMock(scaling_config=scaling_config)
@@ -335,9 +339,7 @@ def _plan_controller_num_slices(scaling_config: ScalingConfig, num_workers: int)
         num_workers=num_workers,
         resources_per_worker=scaling_config._resources_per_worker_not_none,
     )
-    return controller.worker_group_cls.create.call_args.kwargs[
-        "worker_group_context"
-    ].num_slices
+    return controller.worker_group_cls.create.call_args.kwargs["worker_group_context"]
 
 
 @pytest.mark.parametrize(
@@ -360,9 +362,8 @@ def test_controller_num_slices_respects_chips_per_vm(
         topology="2x4",
         chips_per_vm=chips_per_vm,
     )
-    assert _plan_controller_num_slices(scaling_config, num_workers) == (
-        expected_num_slices
-    )
+    context = _plan_worker_group(scaling_config, num_workers)
+    assert context.num_slices == expected_num_slices
 
 
 def test_controller_tpu_resource_per_chip_two_way_propagation(monkeypatch):
@@ -385,7 +386,7 @@ def test_controller_tpu_resource_per_chip_two_way_propagation(monkeypatch):
     driver_unset_cfg = _make_tpu7x_config()
 
     monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-    assert _plan_controller_num_slices(driver_unset_cfg, 16) == 1
+    assert _plan_worker_group(driver_unset_cfg, 16).num_slices == 1
 
     # Direction B: driver explicitly sets RAY_TPU_RESOURCE_PER_CHIP=2 while the
     # cluster head/controller has it unset. Propagation forwards "2" so the
@@ -399,7 +400,64 @@ def test_controller_tpu_resource_per_chip_two_way_propagation(monkeypatch):
     assert RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR not in os.environ
     for k, v in propagated.items():
         monkeypatch.setenv(k, v)
-    assert _plan_controller_num_slices(driver_set_cfg, 16) == 1
+    assert _plan_worker_group(driver_set_cfg, 16).num_slices == 1
+
+
+def _tpu7x_full_host_config() -> ScalingConfig:
+    return ScalingConfig(
+        num_workers=2,
+        use_tpu=True,
+        accelerator_type="TPU-V7X",
+        topology="2x2x2",
+        resources_per_worker={"TPU": 8},
+    )
+
+
+def test_tpu7x_full_host_uses_controller_resource_per_chip(monkeypatch):
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    config = _tpu7x_full_host_config()
+
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    context = _plan_worker_group(config, 2)
+    assert context.num_slices == 1
+    assert context.resources_per_worker["TPU"] == 8
+
+
+def test_tpu7x_full_host_rejected_at_placement_with_one_resource_per_chip(monkeypatch):
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    config = _tpu7x_full_host_config()
+
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+    context = _plan_worker_group(config, 2)
+    with pytest.raises(ValueError, match=r"logical TPU devices per host \(4\)"):
+        SlicePlacementGroup(
+            topology="2x2x2",
+            accelerator_version="v7x",
+            resources_per_bundle=context.resources_per_worker,
+            num_slices=context.num_slices,
+        )
+
+
+def test_tpu7x_driver_distinguishes_explicit_one_from_unset(monkeypatch):
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+    with pytest.raises(ValueError, match=r"logical TPU devices per host \(4\)"):
+        _tpu7x_full_host_config()
+
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
+    assert _tpu7x_full_host_config().num_tpus_per_worker == 8
+
+
+def test_tpu_request_cannot_exceed_generation_capacity(monkeypatch):
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    with pytest.raises(ValueError, match="logical TPU devices per host"):
+        ScalingConfig(
+            num_workers=2,
+            use_tpu=True,
+            accelerator_type="TPU-V6E",
+            topology="2x4",
+            chips_per_vm=4,
+            resources_per_worker={"TPU": 8},
+        )
 
 
 def test_storage_filesystem_repr():

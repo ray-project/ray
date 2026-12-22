@@ -8,11 +8,14 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union
 import pyarrow.fs
 
 from ray._private.accelerators.tpu import (
+    RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
     TPUAcceleratorManager,
     get_chips_per_host,
     get_num_chips_from_topology,
+    get_tpu_cores_per_chip,
     get_tpu_resource_per_chip,
 )
+from ray._private.ray_constants import env_set_by_user
 from ray.air.config import (
     FailureConfig as FailureConfigV1,
     ScalingConfig as ScalingConfigV1,
@@ -65,7 +68,11 @@ class ScalingConfig(ScalingConfigV1):
             - ``"GPU"``: number of logical GPUs per worker. Prefer setting
               ``use_gpu=True`` (which reserves 1 GPU per worker) and only
               override this key when you need a different per-worker count.
-            - ``"TPU"``: number of logical TPUs per worker, when ``use_tpu=True``.
+            - ``"TPU"``: positive integer number of logical TPUs per worker when
+              ``use_tpu=True``. With a topology and accelerator type, this must
+              evenly divide the logical TPUs per VM. If omitted, the driver
+              requests one VM using its ``RAY_TPU_RESOURCE_PER_CHIP`` setting
+              (default 1), or one TPU if the VM layout is unspecified.
             - ``"memory"``: heap memory reserved per worker, in bytes
               (for example, ``"memory": 1e9`` reserves 1 GB per worker).
             - Any :ref:`custom resource <custom-resources>` name configured on
@@ -312,6 +319,16 @@ class ScalingConfig(ScalingConfigV1):
                 )
 
             tpu_resource_per_chip = get_tpu_resource_per_chip()
+            cores_per_chip = get_tpu_cores_per_chip(tpu_version)
+            # An unset driver may submit to a controller counting each core.
+            # Only try that layout if the request cannot fit in chip units.
+            # SlicePlacementGroup checks the actual host capacity at reservation.
+            if (
+                not env_set_by_user(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
+                and resolved_chips_per_vm % self.num_tpus_per_worker != 0
+            ):
+                tpu_resource_per_chip = cores_per_chip
+
             try:
                 workers_per_slice, tpu_resources = get_tpu_worker_resources(
                     topology=self.topology,
@@ -336,6 +353,14 @@ class ScalingConfig(ScalingConfigV1):
                     f"divide the logical TPU devices per host "
                     f"({logical_devices_per_host}) for topology '{norm_topology}' "
                     f"with chips_per_vm={resolved_chips_per_vm}."
+                )
+
+            max_devices_per_host = resolved_chips_per_vm * cores_per_chip
+            if tpus_per_worker > max_devices_per_host:
+                raise ValueError(
+                    f"TPU resources per worker ({tpus_per_worker}) exceed the "
+                    f"maximum logical TPU devices per host ({max_devices_per_host}) "
+                    f"for {tpu_version} with chips_per_vm={resolved_chips_per_vm}."
                 )
 
             if workers_per_slice > 0 and max_workers % workers_per_slice != 0:
