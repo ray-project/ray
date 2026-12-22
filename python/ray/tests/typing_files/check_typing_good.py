@@ -2,6 +2,7 @@ from typing import Generator
 
 import ray
 from ray import ObjectRef
+from ray.types import ObjectRef as TypesObjectRef
 
 ray.init()
 
@@ -33,6 +34,10 @@ def func(a: "ObjectRef[str]"):
     pass
 
 
+def func_types(a: "TypesObjectRef[str]") -> None:
+    pass
+
+
 # Make sure the function arg is check
 print(f.remote(1))
 object_ref_str = f.remote(1)
@@ -44,6 +49,7 @@ print(g.remote(object_ref_str))
 # Make sure it is backward compatible after
 # introducing generator types.
 func(object_ref_str)
+func_types(object_ref_str)
 
 # Make sure there can be mixed T0 and ObjectRef[T1] for args
 print(h.remote(object_ref_str, 100))
