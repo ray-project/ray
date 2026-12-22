@@ -183,8 +183,6 @@ def _lost_error(ref_hex: str = ray.ObjectRef.nil().hex()) -> ObjectLostError:
             [],
             id="wrapped_producer_death",
         ),
-        # A block taken twice, or one from the source, has no slot of its own.
-        pytest.param(ActorDiedError(), set(), 2, [], id="untracked_input"),
     ],
 )
 def test_reusable_inputs_of_failed_task(
@@ -193,11 +191,21 @@ def test_reusable_inputs_of_failed_task(
     _, producer, consumer = _ops(_first_run(), num_input_blocks=num_input_blocks)
     _locate(monkeypatch, lost=lost)
 
-    reused = producer.reusable_inputs(consumer.input_reuse_candidates(0), error)
+    reused = producer.claim_reusable_inputs(consumer.input_reuse_candidates(0), error)
 
     assert {slot: bundle.blocks for slot, bundle in reused.items()} == {
         SLOTS[index]: (_BLOCKS[index],) for index in expected_reused
     }
+
+
+def test_seed_task_has_no_reuse_candidates():
+    """A seed task's inputs come from the source, not from a task, so there
+    is nothing to reuse."""
+    tracker = LineageTracker()
+    tracker.register_task_submission(CHILD, [])
+    _, _, consumer = _ops(tracker)
+
+    assert consumer.input_reuse_candidates(0) == {}
 
 
 # --- Which actor stays charged for a live input ---
@@ -261,38 +269,78 @@ def test_orphans_go_to_the_actor_with_the_most_output_budget(
 # --- Handing the reused inputs to the producer ---
 
 
-def _hand_off(reused: List[int], *, orphans: AbstractSet[int] = frozenset()):
-    """Register ``CHILD``'s failure, reusing the inputs at ``reused``, and
-    hand them to the producer, as the executor does right before the abort.
+def _claim(
+    monkeypatch: pytest.MonkeyPatch,
+    reused: List[int],
+    *,
+    orphans: AbstractSet[int] = frozenset(),
+):
+    """Have the producer claim the inputs at ``reused`` for ``CHILD``'s
+    retry, as the executor does before registering the failure.
 
     Args:
+        monkeypatch: Patches the location lookup.
         reused: Indices of the inputs the child's retry reuses.
         orphans: Indices of the inputs no actor is charged for, which
             ``OTHER_PRODUCER``, the only serving actor, adopts.
 
     Returns:
-        The bank, the producer, the consumer, the plan and whether the child
-        was released.
+        The tracker, the bank, the producer, the consumer and the claimed
+        inputs.
     """
     tracker = _first_run()
     bank, producer, consumer = _ops(tracker)
-    orphan_refs = {_BLOCKS[index].ref for index in orphans}
-    bank.producer_actor_id.side_effect = lambda ref: (
-        None if ref in orphan_refs else PRODUCER
+    charges = {
+        entry.ref: None if index in orphans else PRODUCER
+        for index, entry in enumerate(_BLOCKS)
+    }
+    bank.producer_actor_id.side_effect = lambda ref: charges[ref]
+    bank.adopt_orphan_block.side_effect = lambda ref, bm, actor_id: (
+        charges.__setitem__(ref, actor_id)
     )
     producer.actor_pool.serving_actor_ids_on_node.return_value = [OTHER_PRODUCER]
+    _locate(monkeypatch)
     candidates = consumer.input_reuse_candidates(0)
-    reused_inputs = {SLOTS[index]: candidates[SLOTS[index]] for index in reused}
-    _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(reused_inputs))
-    released = consumer.withhold_inputs_for_retry(0, plan, reused_inputs)
+    claimed = producer.claim_reusable_inputs(
+        {SLOTS[index]: candidates[SLOTS[index]] for index in reused},
+        ActorDiedError(),
+    )
+    assert list(claimed) == [SLOTS[index] for index in reused]
+    return tracker, bank, producer, consumer, claimed
+
+
+def _hand_off(
+    monkeypatch: pytest.MonkeyPatch,
+    reused: List[int],
+    *,
+    orphans: AbstractSet[int] = frozenset(),
+):
+    """Claim the inputs at ``reused`` (see ``_claim``), register ``CHILD``'s
+    failure, and hand them to the producer, as the executor does right before
+    the abort.
+
+    Args:
+        monkeypatch: Patches the location lookup.
+        reused: Indices of the inputs the child's retry reuses.
+        orphans: Indices of the inputs no actor is charged for.
+
+    Returns:
+        The bank, the producer, the consumer, the plan and whether the child
+        was released.
+    """
+    tracker, bank, producer, consumer, claimed = _claim(
+        monkeypatch, reused, orphans=orphans
+    )
+    _, plan = tracker.register_task_failed(CHILD, reused_inputs=set(claimed))
+    released = consumer.withhold_inputs_for_retry(0, plan, claimed)
     return bank, producer, consumer, plan, released
 
 
-def test_partly_reused_input_waits_withheld_in_the_producer():
+def test_partly_reused_input_waits_withheld_in_the_producer(monkeypatch):
     """Two of three inputs are reused: the producer withholds them, charged
     and attributed to their actors, and releases nothing until the lost one is
     rebuilt."""
-    bank, producer, _, plan, released = _hand_off([0, 2], orphans={0})
+    bank, producer, _, plan, released = _hand_off(monkeypatch, [0, 2], orphans={0})
 
     assert not released
     assert not producer._output_queue.has_next()
@@ -310,11 +358,11 @@ def test_partly_reused_input_waits_withheld_in_the_producer():
     }
 
 
-def test_wholly_reused_input_is_released_at_once():
+def test_wholly_reused_input_is_released_at_once(monkeypatch):
     """Every input is reused: the producer releases them at once as the
     child's stamped retry, and records it as the consumer's queued retry so a
     later plan can join it."""
-    _, producer, consumer, plan, released = _hand_off([0, 1, 2])
+    _, producer, consumer, plan, released = _hand_off(monkeypatch, [0, 1, 2])
 
     assert released
     retry = producer._output_queue.get_next()
@@ -328,10 +376,10 @@ def test_wholly_reused_input_is_released_at_once():
     assert consumer.join_queued_reconstruction_task(CHILD, {"later_plan"})
 
 
-def test_aborted_task_leaves_its_reused_inputs_charged():
+def test_aborted_task_leaves_its_reused_inputs_charged(monkeypatch):
     """The failed attempt's abort stops charging only the inputs its retry
     doesn't reuse."""
-    bank, _, consumer, _, _ = _hand_off([0, 2])
+    bank, _, consumer, _, _ = _hand_off(monkeypatch, [0, 2])
     consumer._task_ray_id[0] = "task-0"
 
     consumer._on_task_done(
@@ -345,6 +393,26 @@ def test_aborted_task_leaves_its_reused_inputs_charged():
         _BLOCKS[1].ref
     ]
     assert consumer._inputs_reused_on_abort == {}
+
+
+def test_abort_without_hand_off_releases_adopted_inputs(monkeypatch):
+    """Reconstruction can fail to start after the producer claimed the inputs
+    and adopted an orphan. The abort then stops charging every input,
+    the adopted one included, so the adoption doesn't leak."""
+    bank, _, consumer = _claim(monkeypatch, [0, 2], orphans={0})[1:4]
+    consumer._task_ray_id[0] = "task-0"
+    bank.adopt_orphan_block.assert_called_once()
+
+    consumer._on_task_done(
+        consumer._metrics.running_task_inputs.return_value,
+        0,
+        None,
+        actor_to_return=MagicMock(),
+    )
+
+    assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
+        entry.ref for entry in _BLOCKS
+    ]
 
 
 if __name__ == "__main__":

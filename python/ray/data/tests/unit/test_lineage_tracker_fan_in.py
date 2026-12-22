@@ -1222,7 +1222,9 @@ def test_reuse_is_allowed_only_for_a_task_re_run_for_one_plan():
     the task while it ran), which supply them all."""
     tracker = LineageTracker()
     deps = _fan_in_three_seeds(tracker)
-    assert tracker.input_slots_if_reuse_allowed(_REUSE_CHILD) == deps
+    assert (
+        tracker.ordered_parent_block_dependencies_if_reuse_allowed(_REUSE_CHILD) == deps
+    )
     tracker.register_block_output(_REUSE_CHILD, "child/0", 0)
     tracker.register_block_queued(_REUSE_CHILD, 0)
     tracker.register_task_complete(_REUSE_CHILD, num_outputs=1)
@@ -1233,8 +1235,16 @@ def test_reuse_is_allowed_only_for_a_task_re_run_for_one_plan():
     # The leaf's plan re-runs every seed. A seed failing in its re-run for
     # that plan may reuse inputs; failing on its own, it needs a second plan.
     _, plan = tracker.register_task_failed("leaf")
-    assert tracker.input_slots_if_reuse_allowed(_REUSE_SEEDS[0], plan) == []
-    assert tracker.input_slots_if_reuse_allowed(_REUSE_SEEDS[0]) is None
+    assert (
+        tracker.ordered_parent_block_dependencies_if_reuse_allowed(
+            _REUSE_SEEDS[0], {plan}
+        )
+        == []
+    )
+    assert (
+        tracker.ordered_parent_block_dependencies_if_reuse_allowed(_REUSE_SEEDS[0])
+        is None
+    )
 
     # The child re-runs for the plan, and the leaf's retry reads its output.
     # The leaf fails again, so the plan owes the running child its inputs
@@ -1243,9 +1253,44 @@ def test_reuse_is_allowed_only_for_a_task_re_run_for_one_plan():
     tracker.register_block_queued(_REUSE_CHILD, 0, plan)
     tracker.register_task_submission("leaf", [ParentBlockOutput(_REUSE_CHILD, 0)], plan)
     tracker.register_task_failed("leaf", plan)
-    assert tracker.input_slots_if_reuse_allowed(_REUSE_CHILD, plan) is None
+    assert (
+        tracker.ordered_parent_block_dependencies_if_reuse_allowed(_REUSE_CHILD, {plan})
+        is None
+    )
     with pytest.raises(ValueError, match="may not reuse inputs"):
         tracker.register_task_failed(_REUSE_CHILD, plan, reused_inputs={deps[0]})
+
+
+def test_reuse_is_not_allowed_for_an_attempt_serving_several_plans():
+    """The child fails, and so does the leaf that read an output the child
+    yielded before failing. One re-run of the child serves both plans.
+    Submitting it for the child's own plan drops that plan from the child's
+    node, so the node shows only the leaf's plan. If that re-run fails, the
+    tracker must still deny reuse, from the plans the attempt served, or the
+    failure registered for the child's own plan would reject the reused
+    inputs."""
+    tracker = LineageTracker()
+    deps = _fan_in_three_seeds(tracker)
+    tracker.register_block_output(_REUSE_CHILD, "child/0", 0)
+    tracker.register_block_queued(_REUSE_CHILD, 0)
+    tracker.register_task_submission(
+        "leaf", tracker.resolve_dependencies(["child/0"]), None
+    )
+    _, child_plan = tracker.register_task_failed(_REUSE_CHILD)
+    _, leaf_plan = tracker.register_task_failed("leaf")
+    for plan in (child_plan, leaf_plan):
+        _release_child(tracker, deps, plan)
+
+    served_plans = {child_plan, leaf_plan}
+    assert (
+        tracker.ordered_parent_block_dependencies_if_reuse_allowed(
+            _REUSE_CHILD, served_plans
+        )
+        is None
+    )
+    # Without reused inputs, the failure registers for every plan served.
+    for plan in sorted(served_plans):
+        tracker.register_task_failed(_REUSE_CHILD, plan)
 
 
 if __name__ == "__main__":

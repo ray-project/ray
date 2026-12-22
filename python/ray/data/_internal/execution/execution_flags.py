@@ -51,7 +51,7 @@ BUDGET_BASED_BLOCK_SIZING: bool = env_bool(
 # Whether lineage reconstruction keeps a failed task's input blocks that are
 # still alive and that an actor of the producer operator can stay charged for,
 # and rebuilds only the others (see
-# ``ExperimentalActorPoolMapOperator.reusable_inputs``). Actor-only backend
+# ``ExperimentalActorPoolMapOperator.claim_reusable_inputs``). Actor-only backend
 # only; elsewhere this changes nothing.
 FT_TRACK_SURVIVING_INPUTS: bool = env_bool("RAY_DATA_FT_TRACK_SURVIVING_INPUTS", True)
 

@@ -643,8 +643,10 @@ class LineageTracker:
                 the target of reconstruction from a fresh attempt.
             reused_inputs: Inputs of the failed task that the caller hands to
                 the parent operator to withhold for the task's retry, as if
-                re-produced. Only allowed where ``input_slots_if_reuse_allowed``
-                returns the task's inputs. The plan still owes every input of
+                re-produced. Only allowed where
+                ``ordered_parent_block_dependencies_if_reuse_allowed`` returns
+                the task's inputs, so only for a failed attempt that served at
+                most this one plan. The plan still owes every input of
                 the task, but a parent all of whose outputs to the task are
                 reused is not re-run.
 
@@ -671,7 +673,12 @@ class LineageTracker:
                 "a failure status but was not."
             )
         if reused_inputs:
-            if not self._may_reuse_inputs(task_node, reconstruction_plan_id):
+            if not self._may_reuse_inputs(
+                task_node,
+                frozenset()
+                if reconstruction_plan_id is None
+                else frozenset({reconstruction_plan_id}),
+            ):
                 raise ValueError(
                     f"Task {lineage_task_id} may not reuse inputs for plan "
                     f"{reconstruction_plan_id}: another plan needs the task, or "
@@ -801,10 +808,10 @@ class LineageTracker:
         # Sort to keep the order of the seed task IDs deterministic.
         return sorted(seed_task_ids), reconstruction_plan_id_to_attach
 
-    def input_slots_if_reuse_allowed(
+    def ordered_parent_block_dependencies_if_reuse_allowed(
         self,
         lineage_task_id: LineageTaskId,
-        reconstruction_plan_id: Optional[ReconstructionPlanId] = None,
+        reconstruction_plan_ids: AbstractSet[ReconstructionPlanId] = frozenset(),
     ) -> Optional[List[ParentBlockOutput]]:
         """The inputs of a failed task, in its first attempt's order, if lineage
         allows its retry to reuse some of them (see ``_may_reuse_inputs``), or
@@ -813,15 +820,15 @@ class LineageTracker:
 
         Args:
             lineage_task_id: The ID of the failed data task.
-            reconstruction_plan_id: The plan the failed attempt served, or None
-                for a fresh attempt.
+            reconstruction_plan_ids: Every plan the failed attempt served, or
+                empty for a fresh attempt.
 
         Returns:
             The parent outputs the task consumes, in its input order, or None.
         """
         task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
         if task_node is None or not self._may_reuse_inputs(
-            task_node, reconstruction_plan_id
+            task_node, reconstruction_plan_ids
         ):
             return None
         return list(task_node.ordered_parent_block_dependencies)
@@ -829,34 +836,44 @@ class LineageTracker:
     def _may_reuse_inputs(
         self,
         task_node: TaskNode,
-        reconstruction_plan_id: Optional[ReconstructionPlanId],
+        reconstruction_plan_ids: AbstractSet[ReconstructionPlanId],
     ) -> bool:
         """Whether a failed task's re-run may reuse some of its inputs.
 
-        Reusing inputs plans the re-run for exactly one plan. So no other plan
-        may need the task: lineage reconstruction batches the plans that re-run
-        a task into one re-run, and a second re-run would run the task twice.
-        A later plan can still join the re-run once it is queued. Nor may the
-        plan already rebuild the task's inputs (a later failure traced through
-        the task while it ran): that rebuild supplies them all.
+        Reusing inputs plans the re-run for exactly one plan. So the failed
+        attempt must have served at most one plan, and no other plan may need
+        the task: lineage reconstruction batches the plans that re-run a task
+        into one re-run, and a second re-run would run the task twice. A later
+        plan can still join the re-run once it is queued. Nor may the plan
+        already rebuild the task's inputs (a later failure traced through the
+        task while it ran): that rebuild supplies them all.
 
         Call before tracing the failure, which adds the plan to the task and
         its parents.
+
+        Args:
+            task_node: The failed task.
+            reconstruction_plan_ids: Every plan the failed attempt served, or
+                empty for a fresh attempt.
+
+        Returns:
+            Whether the re-run may reuse inputs.
         """
-        # Rule 1: no other plan needs the task. Reused inputs are released
-        # for one plan only, so another plan would rebuild the inputs and run
-        # the task a second time.
+        # Rule 1: the attempt served at most one plan, and no other plan needs
+        # the task. Reused inputs are released for one plan only, so another
+        # plan would rebuild the inputs and run the task a second time. The
+        # attempt's own plans must be checked here, not read off the node: an
+        # attempt that re-runs a task for the plan targeting that task drops
+        # the plan from the node when it is submitted.
+        if len(reconstruction_plan_ids) > 1:
+            return False
         other_plan_ids = (
             set(task_node.plan_to_child_block_lineages)
             | task_node.plans_with_queued_reconstruction_task
-        ) - {reconstruction_plan_id}
+        ) - set(reconstruction_plan_ids)
         if other_plan_ids:
             return False
-        plan_id = (
-            task_node.lineage_task_id
-            if reconstruction_plan_id is None
-            else reconstruction_plan_id
-        )
+        plan_id = next(iter(reconstruction_plan_ids), task_node.lineage_task_id)
         # Rule 2: the plan isn't already rebuilding the task's inputs. Its
         # parents would then withhold rebuilt copies in the slots the reused
         # ones hold, and queue outputs the plan no longer owes.

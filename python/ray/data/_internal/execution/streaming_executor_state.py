@@ -827,23 +827,27 @@ def _reconstruct_lost_object(
 
         failed_op, task_index = failed_task
         candidates = failed_op.input_reuse_candidates(task_index)
-        # A map operator has one input operator.
+        # A map operator has one input operator. Which operators lineage
+        # reconstruction supports is decided by
+        # ``streaming_executor._reconstruction_unsupported_reason``.
         (producer,) = failed_op.input_dependencies
         if candidates and isinstance(producer, ExperimentalActorPoolMapOperator):
-            reused_inputs = producer.reusable_inputs(candidates, lost_error)
-    reused_slots = frozenset(reused_inputs)
+            reused_inputs = producer.claim_reusable_inputs(candidates, lost_error)
+    reused_parent_block_dependencies = frozenset(reused_inputs)
     try:
         if failed_plan_ids:
             for failed_plan_id in sorted(failed_plan_ids):
                 seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                    lineage_task_id, failed_plan_id, reused_inputs=reused_slots
+                    lineage_task_id,
+                    failed_plan_id,
+                    reused_inputs=reused_parent_block_dependencies,
                 )
                 for seed_id in seed_ids:
                     seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
                 reconstruction_plan_ids.add(reconstruction_plan_id)
         else:
             seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                lineage_task_id, reused_inputs=reused_slots
+                lineage_task_id, reused_inputs=reused_parent_block_dependencies
             )
             for seed_id in seed_ids:
                 seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
