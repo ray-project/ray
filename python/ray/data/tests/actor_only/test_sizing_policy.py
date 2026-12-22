@@ -795,6 +795,45 @@ def test_decide_grants_free_capacity_in_priority_order():
     assert statuses.kind(below_min) is OpStatusKind.ACTIVE
 
 
+@pytest.mark.parametrize(
+    "free_cpu, expected",
+    [
+        # 6 actors fit; the step asks for 5 and gets half of the 6.
+        pytest.param(6, 3, id="half-of-what-fits"),
+        # Half of 1 rounds down to 0, but the step still takes the one.
+        pytest.param(1, 1, id="one-fits"),
+        # 20 fit; the step's 5 is under half, so the share does not cut it.
+        pytest.param(20, 5, id="step-under-the-share"),
+    ],
+)
+def test_decide_caps_a_step_upscale_at_half_of_the_free_room(free_cpu, expected):
+    """A bottleneck upscale takes at most half of the actors that fit in the
+    free room, and at least one, so the ops after it still find room."""
+    op = _op("op", current=10)
+    steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
+    policy, _ = _policy([op], steps=steps)
+    bottleneck_snapshot = _bottleneck_snapshot(
+        {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+    )
+
+    decisions = policy.decide(
+        ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot, free_cpu=free_cpu)
+    )
+
+    assert (_delta(decisions[op]), decisions[op].unmet) == (expected, 5 - expected)
+
+
+def test_decide_does_not_cap_an_upscale_to_min_size_at_the_free_share():
+    """An op below its min size is owed the whole gap, not a step, so the
+    free share does not cut it."""
+    op = _op("op", current=0, min_size=4)
+    policy, _ = _policy([op])
+
+    decisions = policy.decide(ctx=_ctx([op], free_cpu=4))
+
+    assert (decisions[op].rule, _delta(decisions[op])) == (OpRule.UPSCALE_TO_MIN, 4)
+
+
 def test_decide_adapts_the_step_only_for_a_resize_it_made():
     op = _op("op", current=10)
     steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
