@@ -8,12 +8,24 @@ one actor task only, so every other topology keeps copying.
 """
 import os
 import sys
+import time
 from typing import Any, Callable, Dict
 
+import numpy as np
 import pytest
 
 import ray
 from ray import cloudpickle
+from ray.data._internal.execution.execution_flags import (
+    actor_backend_move_consistency,
+)
+from ray.data._internal.execution.resource_bank import ResourceBank
+from ray.data._internal.experimental.execution.object_freed_recorder import (
+    OBJECT_FREED_CONCURRENCY_GROUP,
+    FreedRecordPoller,
+    start_object_freed_recorder,
+    with_object_freed_hook,
+)
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
     ExperimentalActorPoolMapOperator,
 )
@@ -40,6 +52,14 @@ class AddOne:
 class AddTen:
     def __call__(self, batch: Batch) -> Batch:
         batch["id"] = batch["id"] + 10
+        return batch
+
+
+class SlowIdentity:
+    """Keeps blocks in flight long enough for Ray Core to report frees."""
+
+    def __call__(self, batch: Batch) -> Batch:
+        time.sleep(0.2)
         return batch
 
 
@@ -77,8 +97,10 @@ def _source() -> ray.data.Dataset:
     return ray.data.range(NUM_ROWS, override_num_blocks=20)
 
 
-def _enable_move() -> None:
-    ray.data.DataContext.get_current()._actor_backend_enable_move = True
+def _enable_move(consistency: str = "eventual") -> None:
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_backend_enable_move = True
+    ctx._actor_backend_move_consistency = consistency
 
 
 def _moved_ops(ds: ray.data.Dataset) -> Dict[str, bool]:
@@ -176,13 +198,15 @@ def test_nothing_moves_when_disabled(ray_start_10_cpus_shared, restore_data_cont
         ),
     ],
 )
+@pytest.mark.parametrize("consistency", ["eventual", "strict"])
 def test_moved_pipeline_returns_every_row_once(
     ray_start_10_cpus_shared,
     restore_data_context,
     build: Callable[[ray.data.Dataset], ray.data.Dataset],
     expected_ids,
+    consistency: str,
 ):
-    _enable_move()
+    _enable_move(consistency)
     ds = build(_source())
     assert any(_moved_ops(ds).values())
     assert sorted(row["id"] for row in ds.take_all()) == expected_ids
@@ -207,7 +231,10 @@ def test_write_after_moved_pandas_blocks(
     assert ray.data.read_parquet(str(tmp_path)).count() == NUM_ROWS
 
 
-def test_moved_blocks_cross_nodes(ray_start_cluster, restore_data_context):
+@pytest.mark.parametrize("consistency", ["eventual", "strict"])
+def test_moved_blocks_cross_nodes(
+    ray_start_cluster, restore_data_context, consistency: str
+):
     """Producer and consumer actors on different nodes: Ray Core pulls each
     moved block into the consumer's node."""
     cluster = ray_start_cluster
@@ -217,7 +244,7 @@ def test_moved_blocks_cross_nodes(ray_start_cluster, restore_data_context):
     cluster.add_node(num_cpus=4, labels={"zone": "a"})
     cluster.add_node(num_cpus=4, labels={"zone": "b"})
     cluster.wait_for_nodes()
-    _enable_move()
+    _enable_move(consistency)
 
     ds = _add_ten(
         _add_one(_source(), label_selector={"zone": "a"}),
@@ -230,8 +257,9 @@ def test_moved_blocks_cross_nodes(ray_start_cluster, restore_data_context):
     ]
 
 
+@pytest.mark.parametrize("consistency", ["eventual", "strict"])
 def test_dead_consumer_rebuilds_moved_inputs(
-    shutdown_only, restore_data_context, tmp_path
+    shutdown_only, restore_data_context, tmp_path, consistency: str
 ):
     """A consumer actor that dies spends its moved inputs. Ray Data lineage
     reconstruction rebuilds them from the seed tasks instead of resubmitting
@@ -241,7 +269,7 @@ def test_dead_consumer_rebuilds_moved_inputs(
         num_cpus=4,
         job_config=JobConfig(_disable_job_level_lineage_reconstruction=True),
     )
-    _enable_move()
+    _enable_move(consistency)
     marker = str(tmp_path / "died")
 
     ds = _add_one(_source()).map_batches(
@@ -256,6 +284,150 @@ def test_dead_consumer_rebuilds_moved_inputs(
         i + 1 for i in range(NUM_ROWS)
     ]
     assert os.path.exists(marker)
+
+
+@pytest.mark.parametrize(
+    "consistency, report_freed, inputs_moved",
+    [
+        # Eventual: the consumer's pool releases each moved input at submit.
+        ("eventual", False, True),
+        # Strict: the producer's actors report each free instead.
+        ("strict", True, False),
+    ],
+)
+def test_consistency_picks_who_releases_moved_blocks(
+    ray_start_10_cpus_shared,
+    restore_data_context,
+    consistency: str,
+    report_freed: bool,
+    inputs_moved: bool,
+):
+    _enable_move(consistency)
+    physical_plan, _ = get_execution_plan(_add_ten(_add_one(_source()))._logical_plan)
+    ops = {
+        op.name: op
+        for op in physical_plan.dag.post_order_iter()
+        if isinstance(op, ExperimentalActorPoolMapOperator)
+    }
+    producer, consumer = ops["MapBatches(AddOne)"], ops["MapBatches(AddTen)"]
+
+    assert producer.report_freed_outputs is report_freed
+    assert consumer.actor_pool._inputs_moved is inputs_moved
+    # The consumer moves nothing, so it has nothing to report.
+    assert not consumer.report_freed_outputs
+
+
+def test_strict_releases_cross_node_moves_on_freed_reports(
+    ray_start_cluster, restore_data_context, monkeypatch
+):
+    """Under strict consistency a block moved to another node stays charged to
+    its producer until the producer's actor reports its copy freed. Only plasma
+    objects are reported, so the blocks here are bigger than Ray inlines."""
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=1)
+    ray.shutdown()
+    ray.init(address=cluster.address)
+    cluster.add_node(num_cpus=4, labels={"zone": "a"})
+    cluster.add_node(num_cpus=4, labels={"zone": "b"})
+    cluster.wait_for_nodes()
+    _enable_move("strict")
+
+    reported = set()
+    released_on_report = []
+    poll = FreedRecordPoller.poll
+    apply_consumed_ref = ResourceBank._apply_consumed_ref
+
+    def recording_poll(self):
+        freed = poll(self)
+        reported.update(freed)
+        return freed
+
+    def recording_apply(self, *, ref_key):
+        if ref_key in reported and ref_key in self.live_block_refs:
+            released_on_report.append(ref_key)
+        return apply_consumed_ref(self, ref_key=ref_key)
+
+    monkeypatch.setattr(FreedRecordPoller, "poll", recording_poll)
+    monkeypatch.setattr(ResourceBank, "_apply_consumed_ref", recording_apply)
+
+    # 10 rows of 5000 int64s per block: 400 KB, past Ray's inlining limit.
+    ds = (
+        ray.data.range_tensor(NUM_ROWS, shape=(5000,), override_num_blocks=20)
+        .map_batches(
+            SlowIdentity,
+            batch_size=10,
+            compute=ray.data.ActorPoolStrategy(size=2),
+            label_selector={"zone": "a"},
+        )
+        .map_batches(
+            SlowIdentity,
+            batch_size=10,
+            compute=ray.data.ActorPoolStrategy(size=3),
+            label_selector={"zone": "b"},
+        )
+    )
+
+    assert ds.count() == NUM_ROWS
+    assert released_on_report
+
+
+def test_unknown_consistency_is_rejected(restore_data_context):
+    ctx = ray.data.DataContext.get_current()
+    ctx._actor_backend_move_consistency = "sometimes"
+    with pytest.raises(ValueError, match="sometimes"):
+        actor_backend_move_consistency(ctx)
+
+
+class _Producer:
+    def produce(self, num_bytes: int) -> np.ndarray:
+        return np.zeros(num_bytes, dtype=np.uint8)
+
+
+class _Consumer:
+    def consume(self, block: np.ndarray) -> int:
+        return len(block)
+
+
+def test_hook_reports_moved_object(ray_start_10_cpus_shared):
+    """A producer wrapped by ``with_object_freed_hook`` reports its copy of a
+    moved object freed once the consumer takes it, while the driver still
+    holds the ref."""
+    recorder = start_object_freed_recorder()
+    poller = FreedRecordPoller(recorder)
+    producer = (
+        ray.remote(  # pyrefly: ignore[no-matching-overload]
+            concurrency_groups={OBJECT_FREED_CONCURRENCY_GROUP: 1}
+        )(with_object_freed_hook(_Producer, recorder))
+        .options(num_cpus=0)
+        .remote()
+    )
+
+    consumer = ray.remote(num_cpus=0)(_Consumer).remote()
+
+    ref = producer.produce.options(_consume_once=True).remote(1 << 20)
+    consumed = consumer.consume.remote(ref)  # pyrefly: ignore[missing-attribute]
+    assert ray.get(consumed) == 1 << 20
+
+    freed = []
+    deadline = time.monotonic() + 30
+    while ref.hex() not in freed and time.monotonic() < deadline:
+        freed += poller.poll()
+        time.sleep(0.05)
+    assert ref.hex() in freed
+    ray.kill(recorder)
+
+
+def test_poller_returns_nothing_after_recorder_dies(ray_start_10_cpus_shared):
+    recorder = start_object_freed_recorder()
+    poller = FreedRecordPoller(recorder)
+    ray.kill(recorder)
+
+    deadline = time.monotonic() + 30
+    while poller._in_flight is not None and time.monotonic() < deadline:
+        assert poller.poll() == []
+        time.sleep(0.05)
+    assert poller._in_flight is None
+    assert poller.poll() == []
 
 
 if __name__ == "__main__":

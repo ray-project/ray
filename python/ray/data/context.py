@@ -1439,6 +1439,12 @@ class DataContext:
     # intermediate blocks with Ray Core move semantics (``_consume_once``).
     _actor_backend_enable_move: Optional[bool] = None
 
+    # Per-dataset override of ``RAY_DATA_ACTOR_BACKEND_MOVE_CONSISTENCY``;
+    # ``None`` defers to the env var. When a producer's budget is released for a
+    # moved block: ``"eventual"`` at submit to its consumer, ``"strict"`` when Ray
+    # Core reports the producer's copy freed.
+    _actor_backend_move_consistency: Optional[str] = None
+
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list
     )
