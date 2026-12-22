@@ -1,35 +1,31 @@
 """How far one upscale or downscale moves an op after warmup.
 
-The sizer does not predict an op's right size. It steps toward it and lets
-the bottleneck snapshot say, a window later, whether to keep going: an upscale
-multiplies the op's size by ``1 + upscale step``, a downscale by
-``1 - downscale step``. Each op adapts its own steps from its last resize
-in each direction:
+The sizer doesn't predict an op's right size. It takes a step, and a window
+later the bottleneck snapshot says whether to keep going. An upscale
+multiplies the op's size by ``1 + upscale step``; a downscale multiplies it by
+``1 - downscale step``. Every step moves at least one actor.
 
-- a step in the same direction as the op's last one doubles, up to x2 for an
-  upscale and x0.5 for a downscale;
-- an upscale after one that landed fewer actors than it asked for keeps that
-  step instead;
-- a step in the other direction halves, so an op that overshoots and comes
-  back moves less each time and settles.
+Each op adapts its own steps from its last resize:
 
-A downscale keeps the fraction it actually moved, recorded at the decision,
-since draining actors serve no more tasks. An upscale keeps the step it asked
-for, recorded once its pending actors start. The ledger cuts an upscale to the
-room free that tick, which says nothing about how far the op is from its right
-size: learning the step from the actors that landed would pin an op that got
-one actor at about one actor per step for as long as room stays short.
+- Same direction as the last resize: the step doubles, up to x2 for an
+  upscale and x0.5 for a downscale.
+- Opposite direction: the step halves, so an op that overshoots settles.
 
-A cut upscale does not double its step, since the op has not yet grown by the
-last one. Doubling it would grow the ask while room stays short, and the
-ledger makes room for an ask that does not fit by downscaling blocked
-producers: an ask that keeps doubling downscales them by more than the op can
-use once their draining actors free the room, so they turn into the
-bottleneck and the two ops swing back and forth.
+Upscale: the sizer records the step the op asked for, once the op's pending
+actors start. A cut step, one that landed fewer actors than it asked for,
+keeps its size and doesn't double.
 
-Every step moves at least one actor. A change in the dataset's allocation
-resets every op to the starting steps, since the steps learned before it no
-longer fit.
+Downscale: the sizer records the fraction the op actually moved, at the
+decision.
+
+NOTE: The ledger cuts an upscale to the room free that tick, which says
+nothing about the op's right size. Learning the step from the actors that
+landed would shrink it to about one actor while room stays short. Doubling a
+cut step would grow the ask, and the ledger meets an ask that doesn't fit by
+downscaling blocked producers. They then become the bottleneck, and the two
+ops swing back and forth.
+
+A change in the dataset's allocation resets every op to the starting steps.
 """
 
 from __future__ import annotations
@@ -108,17 +104,21 @@ class StepSizes:
         before: int,
         after: int,
     ) -> None:
-        """``op`` moved from ``before`` to ``after`` actors in ``direction``,
-        so the next step doubles or halves from this one.
+        """Record a resize of ``op``, so its next step doubles or halves from
+        this one.
 
-        An upscale keeps the step it asked for, even when the upscale ceiling,
-        free capacity or expired pending actors cut it; a cut one is not
-        doubled for the next upscale. A downscale keeps the fraction it
-        actually moved, which min size or the downscale floor can cut. A move
-        of zero actors changes nothing, so the next try uses the same step.
+        An upscale records the step it asked for. If the upscale was cut, the
+        next upscale doesn't double it. A downscale records the fraction it
+        actually moved.
 
-        Call it for an upscale before deciding another step for ``op``: the
-        step it asked for is read back from the current steps.
+        NOTE: A move of zero actors records nothing, so the next try uses the
+        same step.
+
+        Args:
+            op: The operator that resized.
+            direction: Whether ``op`` scaled up or down.
+            before: ``op``'s actor count before the resize.
+            after: ``op``'s actor count after the resize.
         """
         moved = abs(after - before)
         if moved == 0:
