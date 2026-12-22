@@ -3,6 +3,8 @@
 # To use, run the script at ray/python/ray/autoscaler/local/coordinator_server.py:
 # $ python coordinator_server.py --ips <list_of_node_ips> --host <HOST> --port <PORT>
 # Copy the address from the output into the coordinator_address field.
+# With token authentication on, run `ray get-auth-token --generate` on the coordinator
+# host first, and copy its ~/.ray/auth_token to this machine.
 
 # A unique identifier for the head node and workers of this cluster.
 cluster_name: minimal-automatic
