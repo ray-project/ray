@@ -32,11 +32,19 @@
 
 ## Rule: New HTTP endpoints require the auth token
 - Look at Python changes that start a new HTTP server or add routes to one, including Prometheus metrics endpoints.
-- If a new aiohttp app isn't built with `get_token_auth_middleware`, a new metrics endpoint isn't served through `start_metrics_http_server`, `start_metrics_wsgi_server` or `get_token_auth_wsgi_app` (all in `python/ray/_private/authentication/http_token_authentication.py`), or a path is added to a server's public (unauthenticated) path list, post the following message:
+- If a new aiohttp app isn't built with `get_token_auth_middleware`, a new metrics endpoint isn't served through `start_metrics_http_server`, `start_metrics_wsgi_server` or `get_token_auth_wsgi_app` (all in `python/ray/_private/authentication/http_token_authentication.py`), or a path is added to a server's public (unauthenticated) path list (`public_exact_paths` and `public_path_prefixes` in `python/ray/dashboard/http_server_head.py`, `PUBLIC_EXACT_PATHS` in `python/ray/dashboard/http_server_agent.py`), post the following message:
 
 > ⚠️ This change adds an HTTP endpoint that may answer without Ray's auth token. With token auth on, every Ray HTTP endpoint, including metrics, must require the token. Serve aiohttp apps behind `get_token_auth_middleware`, and metrics through `start_metrics_http_server`, `start_metrics_wsgi_server` or `get_token_auth_wsgi_app`. Make a path public only if, like the existing public paths, it serves static assets, a health check, the auth mode or the login endpoint, and open metrics only with `RAY_AUTH_SKIP_METRICS=1`.
 
 - Don't post this message for the routes of user applications that Ray Serve serves. Serve's metrics endpoints are still covered.
+
+## Rule: New gRPC services require the auth token
+- Look at C++ changes that add a service or plugin to a gRPC server in `src/ray/`, or change `GrpcServer` in `src/ray/rpc/grpc_server.{h,cc}`.
+- Handlers of a Ray `GrpcService` get the token check from `ServerCallImpl` (`src/ray/rpc/server_call.h`). If the change registers a raw `grpc::Service`, a callback service or a gRPC server plugin (such as gRPC's Channelz or Server Reflection) that doesn't validate the token itself the way `src/ray/ray_syncer/ray_syncer_server.cc` does, post the following message:
+
+> ⚠️ This change adds a gRPC service that may answer without Ray's auth token. Only Ray `GrpcService` handlers get the token check from `ServerCallImpl`; a raw `grpc::Service`, a callback service or a gRPC server plugin must validate the token itself. The one exemption is gRPC's built-in `grpc.health.v1.Health`, which GCS uses to health-check raylets.
+
+- Don't post this message for `grpc.health.v1.Health`, which `GrpcServer::Init()` enables.
 
 ## Rule: Keep the auth token off command lines and out of logs
 - Look at C++ and Python changes that read the auth token (`RAY_AUTH_TOKEN`, a token file, `AuthenticationTokenLoader` and its Python binding's `get_raw_token()`) or pass it to another process.
