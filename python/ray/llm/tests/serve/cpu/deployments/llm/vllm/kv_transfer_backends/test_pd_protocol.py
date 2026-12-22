@@ -78,6 +78,7 @@ class TestConcreteBackendsProtocol:
             model="test-model",
             messages=[{"role": "user", "content": "hello"}],
             max_completion_tokens=32,
+            min_tokens=8,
             stream=True,
             stream_options={"include_usage": True},
         )
@@ -86,6 +87,7 @@ class TestConcreteBackendsProtocol:
         assert prefill.kv_transfer_params["do_remote_prefill"] is False
         assert prefill.max_tokens == 1
         assert prefill.max_completion_tokens == 1
+        assert prefill.min_tokens == 0
         assert prefill.stream is False
         assert prefill.stream_options is None
         # Original request untouched.

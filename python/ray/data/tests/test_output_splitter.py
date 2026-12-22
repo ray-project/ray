@@ -8,6 +8,7 @@ import pytest
 
 import ray
 from ray.data._internal.execution.interfaces import ExecutionOptions, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.operators import output_splitter
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.output_splitter import (
@@ -72,6 +73,53 @@ def test_split_operator(ray_start_regular_shared, equal, chunk_size):
             output_splits[i],
             expected_splits[i],
         )
+
+
+def test_split_operator_routes_reproduced_input_to_its_split(
+    ray_start_regular_shared,
+):
+    """A re-produced input goes back to the split that took the lost one. Its
+    rows were already counted for that split, so an equal split still gives
+    every split the same fresh rows."""
+    num_splits = 2
+    input_op = InputDataBuffer(
+        DataContext.get_current(), make_ref_bundles([[i] for i in range(10)])
+    )
+    op = OutputSplitter(
+        input_op, num_splits, equal=True, data_context=DataContext.get_current()
+    )
+    op.route_reconstructed_block_to_split("consumer:7", 1)
+    op.start(ExecutionOptions(), noop_counter())
+    (reproduced,) = make_ref_bundles([[100]])
+    reproduced = replace(
+        reproduced,
+        reconstruction_stamp=ReconstructionStamp("consumer:7", frozenset({"plan"})),
+    )
+
+    fresh_rows = [[] for _ in range(num_splits)]
+    reproduced_splits = []
+
+    def drain():
+        while op.has_next():
+            bundle = op.get_next()
+            rows = [row for ref in bundle.block_refs for row in ray.get(ref)["id"]]
+            if bundle.reconstruction_stamp is not None:
+                reproduced_splits.append((bundle.output_split_idx, rows))
+            else:
+                fresh_rows[bundle.output_split_idx].extend(rows)
+
+    for i in range(5):
+        op.add_input(input_op.get_next(), 0)
+    op.add_input(reproduced, 0)
+    drain()
+    while input_op.has_next():
+        op.add_input(input_op.get_next(), 0)
+    op.all_inputs_done()
+    drain()
+
+    assert reproduced_splits == [(1, [100])]
+    assert [len(rows) for rows in fresh_rows] == [5, 5]
+    assert sorted(fresh_rows[0] + fresh_rows[1]) == list(range(10))
 
 
 @pytest.mark.parametrize("equal", [False, True])

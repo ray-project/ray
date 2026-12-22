@@ -3,8 +3,12 @@
 local DIRECT_RESPONSE_HEADER = "${DIRECT_RESPONSE_HEADER}"
 local ORIGINAL_METHOD_HEADER = "${ORIGINAL_METHOD_HEADER}"
 
--- router backend -> { app, p = route prefix, local_pool, remote_pool }
+-- router backend -> { app, p = route prefix, s = session hash path, t = timeout or nil, local_pool, remote_pool }
 local ROUTERS = ${ROUTERS}
+-- HAProxy's private listener, which hashes a session to a router replica.
+local ROUTER_SOCKET = ${ROUTER_SOCKET}
+-- Set on the errors the private listener generates, e.g. when no router is up.
+local ROUTER_FAILED_HEADER = "x-serve-router-failed"
 
 -- app name -> { b = backend, p = route prefix, d = ingress deployment, r = { replica_id = server } }
 local APPS = ${APPS}
@@ -110,7 +114,7 @@ local function fail(txn, reason)
     txn:set_var("txn.router_failed", reason)
 end
 
--- use-server skips a DOWN server and load-balances, so reject it here.
+-- Requests pin only to a server that is up.
 local function server_is_up(backend_name, server_name)
     local ok, up = pcall(function()
         local status = core.backends[backend_name].servers[server_name]:get_stats()["status"]
@@ -153,28 +157,40 @@ local function route(txn, router)
         headers = headers,
         body = body,
         path = moved_path("/internal/route", "/", router.p),
+        timeout_s = router.t,
     }
 
-    local start = _rr_cursor[router.app] or 0
-    _rr_cursor[router.app] = start + 1
     local response, reason
+    local session_id = session_id_from(hdrs)
+    if router.s and session_id and session_id ~= "" then
+        -- A session's requests reach the same router replica from every proxy,
+        -- so that replica reuses what it keeps per session, e.g. the tokenized
+        -- conversation prefix. The private listener picks the replica and fails
+        -- over to another one when it's down.
+        request.path = router.s
+        request.headers = headers .. header_line("x-serve-router-session-id", session_id)
+        response, reason = call_router({host = ROUTER_SOCKET, host_header = "localhost"}, request)
+    else
+        local start = _rr_cursor[router.app] or 0
+        _rr_cursor[router.app] = start + 1
 
-    local function try_pool(pool)
-        local pool_response, pool_reason
-        for i = 0, #pool - 1 do
-            pool_response, pool_reason = call_router(pool[(start + i) % #pool + 1], request)
-            if pool_response or pool_reason ~= "router_unreachable" then
-                break
+        local function try_pool(pool)
+            local pool_response, pool_reason
+            for i = 0, #pool - 1 do
+                pool_response, pool_reason = call_router(pool[(start + i) % #pool + 1], request)
+                if pool_response or pool_reason ~= "router_unreachable" then
+                    break
+                end
             end
+            return pool_response, pool_reason
         end
-        return pool_response, pool_reason
-    end
 
-    if #router.local_pool > 0 then
-        response, reason = try_pool(router.local_pool)
-    end
-    if not response and (reason == nil or reason == "router_unreachable") and #router.remote_pool > 0 then
-        response, reason = try_pool(router.remote_pool)
+        if #router.local_pool > 0 then
+            response, reason = try_pool(router.local_pool)
+        end
+        if not response and (reason == nil or reason == "router_unreachable") and #router.remote_pool > 0 then
+            response, reason = try_pool(router.remote_pool)
+        end
     end
     if not response then
         return fail(txn, reason)
@@ -183,6 +199,10 @@ local function route(txn, router)
     local status, head, response_body = parse_response(response)
     if not status then
         return fail(txn, "malformed_decision")
+    end
+    local listener_failure = response_header(head, ROUTER_FAILED_HEADER)
+    if listener_failure then
+        return fail(txn, listener_failure)
     end
     if response_header(head, DIRECT_RESPONSE_HEADER) == "1" then
         if not reply_with(txn, status, head, response_body) then
@@ -211,17 +231,18 @@ local function route(txn, router)
         return fail(txn, "unknown_application")
     end
     txn:set_var("txn.serve_deployment", target.d)
-    local server_name = target.r[replica_id]
-    if not server_name then
-        return fail(txn, "unknown_replica_id")
-    end
-    if not server_is_up(target.b, server_name) then
-        return fail(txn, "replica_unavailable")
-    end
 
+    if not set_router_response_headers(txn, response_body) then
+        return fail(txn, "request_headers_too_large")
+    end
     txn.http:req_set_path(moved_path(txn.sf:path(), router.p, target.p))
-    txn:set_var("txn.router_server", server_name)
     txn:set_var("txn.router_backend", target.b)
+    -- A replica this proxy doesn't know yet, or one that is down, falls back to
+    -- the application's other replicas. The decision's request headers still apply.
+    local server_name = target.r[replica_id]
+    if server_name and server_is_up(target.b, server_name) then
+        txn:set_var("txn.router_server", server_name)
+    end
 end
 
 core.register_action("route_via_router_application", {"http-req"}, function(txn)

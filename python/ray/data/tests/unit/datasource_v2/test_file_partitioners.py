@@ -4,7 +4,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from ray.data._internal.datasource_v2.common.listing_utils import partition_files
+from ray.data._internal.datasource_v2.common.listing_utils import (
+    partition_files,
+    partition_files_per_task,
+)
 from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
     RoundRobinPartitioner,
 )
@@ -42,6 +45,11 @@ from ray.data.context import DataContext
         # | | | |  bucket size (1).
         # |1| |2|
         [2, False, [["1"], ["2"]]],
+        # | | | |  Spread paths round robin. Ends on the second bucket, so a reused
+        # | | | |  partitioner that kept its position would emit these swapped.
+        # |3| | |
+        # |1| |2|
+        [3, False, [["1", "3"], ["2"]]],
         # |5| | |    | | | |  Continue spreading paths because all buckets contain the
         # |3| |4| -> | | |4|  min bucket size. Once the first bucket is full, yield the
         # |1| |2|    | | |2|  paths, clear the bucket, and move to the second bucket.
@@ -85,10 +93,13 @@ def test_round_robin_partitioner_produces_correct_partitions(
     monkeypatch.setattr(
         DataContext.get_current().execution_options, "preserve_order", preserve_order
     )
-    outputs = partition_files(iter([input_table]), MagicMock(), partitioner=partitioner)
-
-    partitions = [output[PATH_COLUMN_NAME].to_pylist() for output in outputs]
-    assert partitions == expected_partitions
+    # An actor runs every listing task with one transform, and a re-listing for
+    # lineage reconstruction must repeat the first listing, so run it twice.
+    partition_task_files = partition_files_per_task(partitioner)
+    for _ in range(2):
+        outputs = partition_task_files(iter([input_table]), MagicMock())
+        partitions = [output[PATH_COLUMN_NAME].to_pylist() for output in outputs]
+        assert partitions == expected_partitions
 
 
 class _FileSizeEstimator(InMemorySizeEstimator):

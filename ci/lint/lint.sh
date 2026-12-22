@@ -125,9 +125,10 @@ api_policy_check() {
   PYTHONPATH="$(pwd)${PYTHONPATH:+:$PYTHONPATH}" python doc/source/api_autogen.py
 
   echo "--- Check API/doc consistency"
-  # Run via the image interpreter, not `bazel run`: the bazel target's @py_deps_py310
-  # (cp310) wheels can't import under the py3.11 docbuild image (e.g. rpds).
-  # TODO(elliot-barn): #64070 switch back to bazel once hermetic python 3.11 is setup
+  # Run via the image interpreter, not `bazel run`. This dates from when the bazel
+  # target's hermetic deps were cp310 wheels, which can't import under the py3.11
+  # docbuild image (e.g. rpds).
+  # TODO(elliot-barn): #64070 switch back to bazel now that hermetic python is 3.11
   PYTHONPATH="$(pwd)${PYTHONPATH:+:$PYTHONPATH}" python ci/ray_ci/doc/cmd_check_api_discrepancy.py /ray "$@"
 }
 
