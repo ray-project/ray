@@ -183,17 +183,14 @@ class CheckpointManager(abc.ABC):
 
     Subclasses passed as ``CheckpointConfig.checkpoint_manager_cls`` must have
     a constructor accepting ``(checkpoint_config=..., data_context=...)``
-    keyword arguments, and their ``load_checkpoint`` must return an
+    keyword arguments and call ``super().__init__`` with them if they
+    override it. Their ``load_checkpoint`` must return an
     ``(ObjectRef, int)`` tuple: the ref is passed opaquely to the configured
     ``CheckpointFilter`` class's constructor, and the int (size in bytes) is
     used for the per-actor memory reservation of the filter actors. Returning
     ``(None, 0)`` means there is no checkpoint data to restore from, and the
     checkpoint filter operator is not added to the plan.
     """
-
-    # Declared on the class so subclasses whose ``__init__`` doesn't call this
-    # one still have it.
-    _num_loaded_ids: Optional[int] = None
 
     def __init__(
         self,
@@ -221,6 +218,7 @@ class CheckpointManager(abc.ABC):
             checkpoint_config.checkpoint_path
         )
         self._data_context = data_context
+        self._num_loaded_ids: Optional[int] = None
 
     @property
     def num_loaded_ids(self) -> Optional[int]:
