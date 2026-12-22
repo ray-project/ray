@@ -92,6 +92,8 @@ In data processing, *shuffling* is the process of redistributing a dataset's par
 
 Ray Data provides several shuffle backends. {ref}`Shuffle v2 <shuffle-v2>` is the default and replaces the classical {ref}`hash-shuffling <hash-shuffle>` and {ref}`range-partitioning <range-partitioning-shuffle>` backends.
 
+Shuffle v2 supports all shuffling operations including aggregations, group-bys, key-based repartitioning, joins, sorts, and random shuffles. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files, described in {ref}`Disk-based shuffle <disk-based-shuffle>`.
+
 :::{warning}
 `ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64, leaving `ShuffleStrategy.SHUFFLE_V2` as the only CPU shuffle strategy.
 :::
@@ -100,14 +102,14 @@ Ray Data provides several shuffle backends. {ref}`Shuffle v2 <shuffle-v2>` is th
 
 #### Disk-based shuffle
 
-Disk-based shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default.
+Disk-based shuffle is the transport that shuffle v2 uses by default. Map tasks write partitioned data to local disk, and reduce tasks fetch it from every node.
 
 ```{image} images/disk_shuffle/ray-data-disk-shuffle.png
 :alt: Data flow of a disk-based shuffle. Fused map tasks on each worker node write one partition file per partition to local disk. A Flight server on each node serves those files, reducers fetch their partition from every node over Arrow Flight, and the driver only tracks partition locations.
 :align: center
 ```
 
-A disk-based shuffle runs in two stages.
+A disk-based shuffle runs in three stages.
 
 **Write.** The shuffle writer is an ordinary map operator, so Ray Data's fusion rules can fold it into the upstream read, `map_batches`, filter, or projection. A single task then reads a block, transforms it, partitions it, and writes it to disk without an extra trip through the object store.
 
@@ -115,9 +117,11 @@ All of the map tasks on a node append to the same file for a given partition, wh
 
 A record is a compressed frame in the Arrow Inter-Process Communication (IPC) format, the standard byte layout for sending Arrow tables between processes. See the [Arrow IPC specification](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc). Records are compressed with `lz4` by default. You can configure the codec with `DataContext.shuffle_compression`.
 
-**Reduce.** Each node runs a file server actor that serves byte ranges of that node's shuffle files over [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html). Arrow Flight is a remote procedure call (RPC) framework that moves Arrow data between processes without extra serialization.
+**Regroup.** Each writer task returns a small handle that records which partition files it appended to and how far each file grew. A driver-only operator collects those handles. It appears as `DiskHashShuffleRegroup` in the physical plan and in `ds.stats()`, or as `DiskRangeShuffleRegroup` for a sort.
 
-Each reduce task owns one partition. It opens a Flight stream to every other node's file server and reads directly from disk on the node it runs on. Fetched records land in a local staging file, and the task decodes each node's records as soon as that fetch completes instead of waiting for all of them. It then runs the operation's reduce function, a join or a group-by for example, and emits output blocks.
+Once every writer task has finished, the operator starts a file server actor on each node that wrote files. The file server serves byte ranges of that node's shuffle files over [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html). Arrow Flight is a remote procedure call (RPC) framework that moves Arrow data between processes without extra serialization. The operator then folds the handles into one bundle per partition, which lists each node's file and the byte range that belongs to the partition, and hands each bundle to a reduce task.
+
+**Reduce.** Each reduce task owns one partition. It opens a Flight stream to every other node's file server and reads directly from disk on the node it runs on. Fetched records land in a local staging file, and the task decodes each node's records as soon as that fetch completes instead of waiting for all of them. It then runs the operation's reduce function, a join or a group-by for example, and emits output blocks.
 
 Because a reducer fetches one file per node, the number of fetch locations and the amount of metadata the driver tracks grow with nodes times partitions, not map tasks times partitions. Ray Data writes the shuffle files under the node's temporary directory and deletes them when the shuffle completes.
 
@@ -155,7 +159,9 @@ There are three knobs to configure this behavior:
 
 #### Tune shuffle v2
 
-Disk-based shuffle, the default, reads two settings. `DataContext.shuffle_compression`, or the `RAY_DATA_SHUFFLE_COMPRESSION` environment variable, picks the codec for the intermediate records: `lz4` by default, `zstd` for smaller files at a higher CPU cost, or `none` to turn compression off. `DataContext.use_disk_based_hash_shuffle`, or `RAY_DATA_ENABLE_DISK_SHUFFLE`, defaults to `True`. Set it to `False` to select the deprecated object-store transport.
+The disk transport has two settings of its own. `DataContext.shuffle_compression`, or the `RAY_DATA_SHUFFLE_COMPRESSION` environment variable, picks the codec for the intermediate records: `lz4` by default, `zstd` for smaller files at a higher CPU cost, or `none` to turn compression off. `DataContext.use_disk_based_hash_shuffle`, or `RAY_DATA_ENABLE_DISK_SHUFFLE`, defaults to `True`. Set it to `False` to select the deprecated object-store transport.
+
+The partition count applies to every strategy. It sets how many reduce tasks run and how much input each one reads. Pass `num_partitions` to the operation to choose it. A group-by, aggregation, or key-based repartition without it uses `DataContext.default_hash_shuffle_parallelism`, or the `RAY_DATA_DEFAULT_MIN_PARALLELISM` environment variable, which defaults to 200. A sort without `boundaries` and a random shuffle use the estimated number of input blocks instead and fall back to that setting only when no estimate is available.
 
 (hash-shuffle)=
 
