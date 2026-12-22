@@ -397,11 +397,13 @@ def test_checkpoint_restore_recorded_for_generated_id_column(
     assert infos == [
         {
             "checkpoint_restored": False,
+            "checkpoint_num_committed_ids": 0,
             "checkpoint_num_done_read_units": 0,
             "checkpoint_num_partial_row_groups": 0,
         },
         {
             "checkpoint_restored": True,
+            "checkpoint_num_committed_ids": 10,
             "checkpoint_num_done_read_units": 1,
             "checkpoint_num_partial_row_groups": 0,
         },

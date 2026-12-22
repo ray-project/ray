@@ -21,12 +21,12 @@ from ray.data.block import Block, BlockAccessor, BlockMetadata, Schema
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_writer import PENDING_CHECKPOINT_SUFFIX
 from ray.data.checkpoint.generated_id import (
-    _COMPACTED_CHECKPOINT_SCHEMA,
+    _COMPACTED_CHECKPOINT_LOAD_SCHEMA,
     FILE_NAME_FIELD,
     PATH_PREFIX_FIELD,
     GeneratedIdCheckpoint,
     _checkpoint_from_compacted,
-    _compact_file_ids,
+    _compact_file_ids_with_counts,
 )
 from ray.data.checkpoint.util import build_pending_checkpoint_trie
 from ray.data.context import DataContext
@@ -218,14 +218,13 @@ class CheckpointManager(abc.ABC):
             checkpoint_config.checkpoint_path
         )
         self._data_context = data_context
-        self._num_loaded_ids: Optional[int] = None
+        self._num_checkpointed_ids: Optional[int] = None
 
     @property
-    def num_loaded_ids(self) -> Optional[int]:
-        """Number of IDs in the checkpoint the last ``load_checkpoint`` call
-        loaded, for usage stats. ``None`` before a load, and for managers that
-        don't record it."""
-        return self._num_loaded_ids
+    def num_checkpointed_ids(self) -> Optional[int]:
+        """Number of IDs in the checkpoint this manager loaded, for usage stats.
+        ``None`` before a load, and from managers that don't record it."""
+        return self._num_checkpointed_ids
 
     def load_checkpoint(
         self,
@@ -255,7 +254,7 @@ class CheckpointManager(abc.ABC):
         loaded = self._load_checkpoint_block(data_file_dir, data_file_filesystem)
         if loaded is None:
             return None, 0
-        block_ref, schema, self._num_loaded_ids = loaded
+        block_ref, schema, self._num_checkpointed_ids = loaded
 
         # Convert arrow-typed ids to sorted numpy-typed ids.
         # Note: the convert is very time-consuming.
@@ -469,7 +468,11 @@ def _add_file_key_columns(batch: pyarrow.Table, id_column: str) -> pyarrow.Table
 
 
 def _compact_file_group(batch: pyarrow.Table, id_column: str) -> pyarrow.Table:
-    return _compact_file_ids(batch[id_column])
+    compacted, committed_counts = _compact_file_ids_with_counts(batch[id_column])
+    return compacted.append_column(
+        "num_committed_rows",
+        pyarrow.array(committed_counts, type=pyarrow.int64()),
+    )
 
 
 @DeveloperAPI
@@ -501,9 +504,9 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
         self, schema: Schema, metadata: BlockMetadata
     ) -> None:
         if metadata.num_rows > 0:
-            assert schema == _COMPACTED_CHECKPOINT_SCHEMA, (
+            assert schema == _COMPACTED_CHECKPOINT_LOAD_SCHEMA, (
                 f"Compacted checkpoint schema {schema} != "
-                f"{_COMPACTED_CHECKPOINT_SCHEMA}"
+                f"{_COMPACTED_CHECKPOINT_LOAD_SCHEMA}"
             )
 
     def load_checkpoint(
@@ -539,7 +542,12 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
             return GeneratedIdCheckpoint()
         block_ref, _, _ = loaded
         compacted = BlockAccessor.for_block(ray.get(block_ref)).to_arrow()
-        checkpoint = _checkpoint_from_compacted(compacted)
+        self._num_checkpointed_ids = int(
+            pyarrow.compute.sum(compacted["num_committed_rows"]).as_py()
+        )
+        checkpoint = _checkpoint_from_compacted(
+            compacted.drop_columns(["num_committed_rows"])
+        )
         logger.info(
             "Generated-ID checkpoint loaded in %.2f seconds: %d done read "
             "units, %d partly done row groups.",

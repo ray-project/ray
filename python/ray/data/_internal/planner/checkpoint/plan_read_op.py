@@ -78,7 +78,9 @@ def create_checkpoint_filter_op(
         return physical_input_op
     if checkpoint_callback is not None:
         checkpoint_callback.id_checkpoint_restored = True
-        checkpoint_callback.num_checkpointed_ids = checkpoint_manager.num_loaded_ids
+        checkpoint_callback.num_checkpointed_ids = (
+            checkpoint_manager.num_checkpointed_ids
+        )
 
     map_transformer = _get_checkpoint_map_transformer(
         data_context, checkpointed_ids_ref

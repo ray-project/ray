@@ -141,9 +141,10 @@ class CheckpointInfo:
 
     # Whether this run resumed from a checkpoint with committed rows.
     checkpoint_restored: bool
-    # ``id_column`` checkpoints: number of IDs in the loaded checkpoint. ``None`` for
-    # ``generated_id_column`` checkpoints, and from a custom checkpoint manager
-    # that doesn't report it.
+    # Number of IDs in the loaded checkpoint, for both ``id_column`` and
+    # ``generated_id_column`` checkpoints. ``id_column`` counts checkpoint rows
+    # (duplicates included); ``generated_id_column`` counts distinct committed
+    # rows. ``None`` from a custom checkpoint manager that doesn't report it.
     checkpoint_num_committed_ids: Optional[int] = None
     # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of
     # files or row groups the loaded checkpoint records as fully committed. ``None``
@@ -415,8 +416,12 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
         # epochs).
         num_done = len(checkpoint.done_unit_ids) if checkpoint else 0
         num_partial = checkpoint.partial_masks.num_rows if checkpoint else 0
+        restored = num_done + num_partial > 0
         return CheckpointInfo(
-            checkpoint_restored=num_done + num_partial > 0,
+            checkpoint_restored=restored,
+            checkpoint_num_committed_ids=(
+                callback.num_checkpointed_ids if restored else 0
+            ),
             checkpoint_num_done_read_units=num_done,
             checkpoint_num_partial_row_groups=num_partial,
         )

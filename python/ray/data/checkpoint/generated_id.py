@@ -14,7 +14,7 @@ make existing checkpoints unreadable.
 
 import posixpath
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Union
+from typing import Dict, List, Mapping, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -178,6 +178,12 @@ _COMPACTED_CHECKPOINT_SCHEMA = pa.schema(
     ]
 )
 
+# Loaded compacted rows also carry each unit's committed-row count, which
+# usage stats sum. It is dropped before turning the table into a checkpoint.
+_COMPACTED_CHECKPOINT_LOAD_SCHEMA = _COMPACTED_CHECKPOINT_SCHEMA.append(
+    pa.field("num_committed_rows", pa.int64())
+)
+
 
 def _id_field(
     ids: Union[pa.Array, pa.ChunkedArray], name: str, value_type: pa.DataType
@@ -204,8 +210,20 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         A table with ``_COMPACTED_CHECKPOINT_SCHEMA``: one row per done or
         partly done read unit.
     """
+    return _compact_file_ids_with_counts(ids)[0]
+
+
+def _compact_file_ids_with_counts(
+    ids: Union[pa.Array, pa.ChunkedArray],
+) -> Tuple[pa.Table, List[int]]:
+    """Like :func:`_compact_file_ids`, also returning each unit's committed rows.
+
+    Returns:
+        The compacted table, and for each of its rows the number of distinct
+        committed IDs the unit covers.
+    """
     if len(ids) == 0:
-        return _COMPACTED_CHECKPOINT_SCHEMA.empty_table()
+        return _COMPACTED_CHECKPOINT_SCHEMA.empty_table(), []
     # All IDs passed to _compact_file_ids belong to the same file, so slicing
     # the first element is sufficient to extract the shared path_prefix,
     # file_name, and num_row_groups metadata.
@@ -231,6 +249,8 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
     done_row_groups: List[int] = []
     partial_row_groups: List[int] = []
     partial_masks: List[np.ndarray] = []
+    done_counts: List[int] = []
+    partial_counts: List[int] = []
     for start, end in zip(starts.tolist(), ends.tolist()):
         row_group = int(row_groups[start])
         size = int(row_group_sizes[start])
@@ -242,17 +262,21 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         mask[valid_ids] = True
         if len(valid_ids) >= size and mask.all():
             done_row_groups.append(row_group)
+            done_counts.append(int(mask.sum()))
         else:
             partial_row_groups.append(row_group)
             partial_masks.append(mask)
+            partial_counts.append(int(mask.sum()))
 
     if len(done_row_groups) == num_row_groups:
         unit_ids = [path]
+        unit_counts = [sum(done_counts)]
     else:
         unit_ids = [
             _row_group_unit_id(path, row_group)
             for row_group in done_row_groups + partial_row_groups
         ]
+        unit_counts = done_counts + partial_counts
     # Done units come first with a null mask. Masks stay numpy: no per-row
     # Python bools.
     num_done = len(unit_ids) - len(partial_masks)
@@ -264,9 +288,12 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
         pa.array(values, type=pa.bool_()),
         mask=pa.array([True] * num_done + [False] * len(partial_masks)),
     )
-    return pa.Table.from_arrays(
-        [pa.array(unit_ids, type=pa.string()), masks],
-        schema=_COMPACTED_CHECKPOINT_SCHEMA,
+    return (
+        pa.Table.from_arrays(
+            [pa.array(unit_ids, type=pa.string()), masks],
+            schema=_COMPACTED_CHECKPOINT_SCHEMA,
+        ),
+        unit_counts,
     )
 
 
