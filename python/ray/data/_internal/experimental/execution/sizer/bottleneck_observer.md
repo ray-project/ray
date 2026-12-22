@@ -118,15 +118,34 @@ completed), `observe` splits the producer's output-backpressured time by what
 the consumer was doing at `t1`:
 
 ```
-saturated(consumer) = idle_slots <= 0     if the consumer has slots
-                    = queued > 0          otherwise (unstaffed)
+saturated(consumer)  = idle_slots <= 0                      if the consumer has slots
+                     = queued > 0                           otherwise (unstaffed)
+queue_full(consumer) = idle_slots + free_queue_slots <= 0   if the consumer has slots
+                     = queued > 0                           otherwise (unstaffed)
 ```
+
+`free_queue_slots` counts, on actors not output-backpressured, the tasks each
+could still take queued behind busy seats before reaching the tasks-in-flight
+limit. `queue_full` implies `saturated`.
+
+The two rules serve different decisions:
+
+- `saturated` (seats) drives the arrows, bottleneck naming and severity.
+  More consumer actors drain the producer's output budget. A task queued
+  behind a busy seat doesn't: its input stays charged to the producer until
+  a worker consumes it. So a consumer with every seat busy holds its
+  producer back even with free queue positions, and is the op to grow.
+- `queue_full` (task slots) drives only `DOWNSCALE_BLOCKED` on the producer.
+  A consumer with a free queue position would take more input. Cutting the
+  producer's actors can starve it, most of all when the consumer can't grow
+  (for example, at its GPU limit).
 
 | `_EdgeSample` field | Math |
 |---|---|
 | `slot_s` | the producer's `slot_s` |
 | `blocked_s` | the producer's `obp_s` if the consumer is saturated, else 0 |
 | `self_limited_s` | the producer's `obp_s` if the consumer is not saturated, else 0 |
+| `queue_full_s` | the producer's `obp_s` if the consumer is queue-full, else 0 |
 
 So `blocked_s + self_limited_s = obp_s` (the producer's), and each interval's
 output-backpressured time goes entirely to one side. Blocked means the
@@ -141,13 +160,15 @@ and `shares()` gives:
 |---|---|
 | `producer_obp_consumer_full` | `Σ blocked_s / Σ slot_s` |
 | `producer_obp_consumer_idle` | `Σ self_limited_s / Σ slot_s` |
+| `producer_obp_consumer_queue_full` | `Σ queue_full_s / Σ slot_s` (at most `producer_obp_consumer_full`) |
 
-Both are fractions of the producer's slot time. Their sum is the producer's
+All are fractions of the producer's slot time. The first two sum to the producer's
 output-backpressured fraction over the edge's own samples, close to but not
 always equal to `OpShareBreakdown.obp`: the edge window starts once the
 consumer is active, and its `slot_s` has no unstaffed credit. Without a full window of edge
 samples, `_get_edge_share_breakdown_or_default` falls back to
-`producer_obp_consumer_full = obp` (the producer's) and `producer_obp_consumer_idle = 0`.
+`producer_obp_consumer_full = producer_obp_consumer_queue_full = obp` (the
+producer's) and `producer_obp_consumer_idle = 0`.
 
 `classify_edge_direction` then points the edge's arrow:
 
