@@ -128,11 +128,9 @@ def _sort_params_list(params_list: List[Parameter]):
     return params_list
 
 
-def _add_param_to_signature(
-    function: Callable, new_param: Parameter, *, for_actor: bool = False
-):
+def _add_param_to_signature(function: Callable, new_param: Parameter):
     """Add additional Parameter to function signature."""
-    if for_actor and sys.version_info >= (3, 14):
+    if sys.version_info >= (3, 14):
         # The signature travels with the tracing wrapper. Evaluated annotations
         # can contain ForwardRef objects whose slots differ across Python patch
         # releases (3.14.4 and 3.14.5). Argument binding only needs the shape.
@@ -148,6 +146,18 @@ def _add_param_to_signature(
     new_params = _sort_params_list(old_sig_list_repr + [new_param])
     new_sig = old_sig.replace(parameters=new_params)
     return new_sig
+
+
+def _set_string_annotations(wrapper: Callable, wrapped: Callable):
+    """Give a tracing wrapper the annotations of the wrapped function as strings.
+
+    wraps also copies the annotation provider. On Python 3.14+, cloudpickle
+    evaluates it independently of __signature__ when serializing the wrapper.
+    """
+    if sys.version_info >= (3, 14):
+        from annotationlib import Format
+
+        wrapper.__annotations__ = inspect.get_annotations(wrapped, format=Format.STRING)
 
 
 class _ImportFromStringError(Exception):
@@ -391,6 +401,7 @@ def _inject_tracing_into_function(function):
         ):
             return function(*args, **kwargs)
 
+    _set_string_annotations(_function_with_tracing, function)
     return _function_with_tracing
 
 
@@ -586,7 +597,6 @@ def _inject_tracing_into_class(_cls):
             inspect.Parameter(
                 "_ray_trace_ctx", inspect.Parameter.KEYWORD_ONLY, default=None
             ),
-            for_actor=True,
         )
 
         # If method was already wrapped by tracing (e.g., preserved through
@@ -602,14 +612,7 @@ def _inject_tracing_into_class(_cls):
         else:
             wrapped_method = wraps(method)(span_wrapper(method))
 
-        if sys.version_info >= (3, 14):
-            # wraps also copies the annotation provider. cloudpickle evaluates
-            # it independently of __signature__ when serializing the wrapper.
-            from annotationlib import Format
-
-            wrapped_method.__annotations__ = inspect.get_annotations(
-                method, format=Format.STRING
-            )
+        _set_string_annotations(wrapped_method, method)
 
         # Mark the wrapped method so we don't re-wrap it if this class
         # is processed again (e.g., after cloudpickle round-trip).

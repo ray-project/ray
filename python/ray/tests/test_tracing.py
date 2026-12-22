@@ -13,7 +13,11 @@ import pytest
 import ray
 from ray._private.test_utils import check_call_ray
 from ray.util.tracing.setup_local_tmp_tracing import setup_tracing, spans_dir
-from ray.util.tracing.tracing_helper import _enable_tracing, _inject_tracing_into_class
+from ray.util.tracing.tracing_helper import (
+    _enable_tracing,
+    _inject_tracing_into_class,
+    _inject_tracing_into_function,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,6 +39,27 @@ def test_actor_trace_signature_forward_references():
     assert isinstance(restored.method.__annotations__["items"], str)
     assert isinstance(restored.method.__annotations__["return"], str)
     bound = signature.bind(None, [], _ray_trace_ctx={})
+    bound.apply_defaults()
+    assert bound.arguments["count"] == 1
+    assert bound.arguments["_ray_trace_ctx"] == {}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="Requires deferred annotations")
+def test_remote_function_trace_signature_forward_references():
+    def func(items: List["Path"], count=1, **kwargs) -> List["Path"]:
+        return items
+
+    with patch(
+        "ray.util.tracing.tracing_helper._is_tracing_enabled", return_value=True
+    ):
+        wrapped = _inject_tracing_into_function(func)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(wrapped))
+    signature = inspect.signature(restored)
+    assert isinstance(signature.parameters["items"].annotation, str)
+    assert isinstance(signature.return_annotation, str)
+    assert isinstance(restored.__annotations__["items"], str)
+    assert isinstance(restored.__annotations__["return"], str)
+    bound = signature.bind([], _ray_trace_ctx={})
     bound.apply_defaults()
     assert bound.arguments["count"] == 1
     assert bound.arguments["_ray_trace_ctx"] == {}
