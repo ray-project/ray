@@ -88,17 +88,19 @@ class GrpcServerDebugServicesTest : public ::testing::Test {
 };
 
 // Channelz and Server Reflection answer without the auth token, so Ray's servers
-// must not serve them. Health stays: GCS health-checks raylets through it.
-TEST_F(GrpcServerDebugServicesTest, ServesHealthButNotChannelzOrReflection) {
+// must not serve them.
+TEST_F(GrpcServerDebugServicesTest, ChannelzIsNotServed) {
   EXPECT_EQ(CallChannelzGetServers(), grpc::StatusCode::UNIMPLEMENTED);
+}
+
+TEST_F(GrpcServerDebugServicesTest, ReflectionIsNotServed) {
   EXPECT_EQ(CallReflectionListServices(), grpc::StatusCode::UNIMPLEMENTED);
+}
+
+// GCS health-checks raylets through Health, so it stays and answers without a token.
+TEST_F(GrpcServerDebugServicesTest, HealthIsServedWithoutToken) {
   EXPECT_EQ(CallHealthCheck(), grpc::StatusCode::OK);
 }
 
 }  // namespace rpc
 }  // namespace ray
-
-int main(int argc, char **argv) {
-  ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
-}

@@ -57,6 +57,7 @@ ray_cc_test(
     srcs = [
         "grpc_server_debug_services_test.cc",
     ],
+    auth_token = True,
     tags = ["team:core"],
     deps = [
         ":grpc_test_common",

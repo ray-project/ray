@@ -39,7 +39,7 @@
 - Don't post this message for the routes of user applications that Ray Serve serves. Serve's metrics endpoints are still covered.
 
 ## Rule: New gRPC services require the auth token
-- Look at C++ changes that add a service or plugin to a gRPC server in `src/ray/`, or change `GrpcServer` in `src/ray/rpc/grpc_server.{h,cc}`.
+- Look at C++ changes that add a service or plugin to a gRPC server in `src/ray/`, or change `GrpcServer` in `src/ray/rpc/grpc_server.{h,cc}`. Also look at `BUILD.bazel` changes that add a dependency on `@com_github_grpc_grpc//:grpc++_reflection`, `:grpcpp_admin` or `:grpcpp_channelz`: `grpc++_reflection` turns Server Reflection on for every gRPC server in the binary just by being linked.
 - Handlers of a Ray `GrpcService` get the token check from `ServerCallImpl` (`src/ray/rpc/server_call.h`). If the change registers a raw `grpc::Service`, a callback service or a gRPC server plugin (such as gRPC's Channelz or Server Reflection) that doesn't validate the token itself the way `src/ray/ray_syncer/ray_syncer_server.cc` does, post the following message:
 
 > ⚠️ This change adds a gRPC service that may answer without Ray's auth token. Only Ray `GrpcService` handlers get the token check from `ServerCallImpl`; a raw `grpc::Service`, a callback service or a gRPC server plugin must validate the token itself. The one exemption is gRPC's built-in `grpc.health.v1.Health`, which GCS uses to health-check raylets.
