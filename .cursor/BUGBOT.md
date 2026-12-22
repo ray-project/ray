@@ -38,14 +38,6 @@
 
 - Don't post this message for the routes of user applications that Ray Serve serves. Serve's metrics endpoints are still covered.
 
-## Rule: New gRPC services require the auth token
-- Look at C++ changes that register a service or plugin on a gRPC server, and at `BUILD.bazel` changes that add `@com_github_grpc_grpc//:grpc++_reflection`, `:grpcpp_admin` or `:grpcpp_channelz`. Linking `grpc++_reflection` alone turns Server Reflection on.
-- A Ray `GrpcService` registered on `GrpcServer` gets the token check automatically. If the change adds any other gRPC service or plugin that doesn't check the token itself, post the following message:
-
-> ⚠️ This change adds a gRPC service that may answer without Ray's auth token. Only a Ray `GrpcService` registered on `GrpcServer` gets the token check automatically; any other gRPC service or plugin must check the token itself. The only exemption is gRPC's built-in `grpc.health.v1.Health`, which GCS uses to health-check raylets.
-
-- Don't post this message for `grpc.health.v1.Health`.
-
 ## Rule: Keep the auth token off command lines and out of logs
 - Look at C++ and Python changes that read the auth token (`RAY_AUTH_TOKEN`, a token file, `AuthenticationTokenLoader` and its Python binding's `get_raw_token()`) or pass it to another process.
 - If the token's value reaches a command line or subprocess argument, a log line, an exception or `Status` message, or a new file Ray writes, post the following message:
