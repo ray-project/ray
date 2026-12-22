@@ -535,6 +535,7 @@ TEST_F(LocalObjectManagerTest, TestFreedObjectPendingDeletionWhileSpilling) {
   // cleanup removes the pending deletion.
   ASSERT_TRUE(worker_pool.io_worker_client->ReplySpillObjects({BuildURL("url")}));
   ASSERT_FALSE(owner_client->ReplyUpdateObjectLocationBatch());
+  EXPECT_TRUE(manager.ObjectPendingDeletion(object_id));
   manager.ProcessSpilledObjectsDeleteQueue(/*max_batch_size=*/30);
   EXPECT_FALSE(manager.ObjectPendingDeletion(object_id));
   int deleted_urls_size = worker_pool.io_worker_client->ReplyDeleteSpilledObjects();
