@@ -52,4 +52,5 @@ For an introduction and usage guides, see {ref}`ray-core-sandboxes`.
     ray.experimental.sandbox.SandboxTimeoutError
     ray.experimental.sandbox.SandboxExecError
     ray.experimental.sandbox.SandboxNotFoundError
+    ray.experimental.sandbox.SandboxFileTooLargeError
 ```
