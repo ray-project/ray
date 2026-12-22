@@ -125,7 +125,7 @@ The process is the same whether or not you're a member of the `ray-project` orga
 - Reviewers leave comments and mark the PR as **Changes requested** if it needs more work.
 - Address their comments, push your changes, and **re-request review** so reviewers know the PR is ready for another look.
 - Repeat until the reviewers approve the PR.
-- After reviewers approve the PR, a committer adds the `go` label, which runs the full CI test suite. Enabling auto-merge also adds the `go` label.
+- After reviewers approve the PR, a committer adds the `go` label, which runs the full CI test suite.
 - If the full CI test suite fails, fix the failures. The PR merges after CI passes.
 - If nobody has reviewed your PR after a few days, ping the reviewers in a comment.
 
