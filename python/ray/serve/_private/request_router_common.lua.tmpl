@@ -52,7 +52,7 @@ end
 
 local function call_router(server, request)
     local sock = core.tcp()
-    sock:settimeout(ROUTER_REQUEST_TIMEOUT_S)
+    sock:settimeout(request.timeout_s or ROUTER_REQUEST_TIMEOUT_S)
     local connected
     if server.port then
         connected = sock:connect(server.host, server.port)
@@ -209,6 +209,25 @@ local function json_string_field(json_body, name)
         end
     end
     return nil
+end
+
+-- Returns false when a header doesn't fit in the room left in the request buffer,
+-- or its value is 1 MiB or longer, which HAProxy can't hold in one header.
+local function set_router_response_headers(txn, json_body)
+    local headers = json_body:match('"request_headers"%s*:%s*{(.-)}')
+    if not headers then
+        return true
+    end
+    for name, value in headers:gmatch('"%s*([^"]-)%s*"%s*:%s*"([^"]*)"') do
+        if name ~= "" then
+            txn.http:req_set_header(name, value)
+            -- req_set_header doesn't report a failure, so check the header is there.
+            if txn.sf:req_fhdr(name) ~= value then
+                return false
+            end
+        end
+    end
+    return true
 end
 
 local function truncated_full_length(txn, body)

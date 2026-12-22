@@ -99,6 +99,9 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.engine.protocol import EngineClient
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest as VLLMChatCompletionRequest,
+    )
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
     from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
     from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -361,7 +364,9 @@ class VLLMEngine(LLMEngine):
             init_tokenization_bypass_counter()
         # Publishes request lifecycle events to every LLMRouter.
         self._lifecycle_publisher = (
-            LifecyclePublisher() if is_kv_aware(self.llm_config) else None
+            LifecyclePublisher()
+            if is_kv_aware(self.llm_config) and try_import("dynamo.llm")
+            else None
         )
 
         # vLLM Integration points. Will be set through .start()
@@ -721,6 +726,22 @@ class VLLMEngine(LLMEngine):
             return ErrorResponse(error=ErrorInfo(**vllm_error.error.model_dump()))
         except Exception:
             raise exc  # re-raise the original so it surfaces as a 500
+
+    async def messages_to_chat_request(
+        self, payload: Dict[str, Any]
+    ) -> "VLLMChatCompletionRequest":
+        """The chat request vLLM's ``/v1/messages`` handler converts an
+        Anthropic messages body to."""
+        from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+
+        serving = self._app_state.anthropic_serving_messages
+        request = AnthropicMessagesRequest.model_validate(payload)
+        effort = await serving.disabled_thinking_effort_resolver.resolve_for(request)
+        return serving.to_chat_completion_request(
+            request,
+            merge_inline_system=serving._merge_inline_system,
+            disabled_thinking_effort=effort,
+        )
 
     async def chat(
         self,

@@ -118,11 +118,15 @@ If you're using a hosted version of Ray, contact your customer support for authe
 Anyscale manages authentication automatically for users.
 :::
 
+(token-auth-remote-vms)=
+
 ### Ray clusters on remote virtual machines
 
 `ray up` sets up token authentication with no extra steps. It uses this machine's token, found in the order described in {ref}`What token does Ray use? <what-token-does-ray-use>`, and creates `~/.ray/auth_token` if no token exists. It ships the token to the head node as a file, and the head node ships it to every worker node it launches, including worker nodes the autoscaler adds later. If your cluster YAML already uses `file_mounts` to mount a token at `~/.ray/auth_token`, `ray up` uses that token instead.
 
 Set authentication with the `auth_mode` key of the cluster YAML, not with `RAY_AUTH_MODE` in start commands or Docker `run_options`. For details and for upgrading existing clusters, see {ref}`Token authentication with the cluster launcher <vm-cluster-token-auth>`.
+
+If your cluster YAML sets `provider.coordinator_address`, the coordinator server requires the token too, so every cluster that shares a coordinator server uses the same token. Before you start the coordinator server, run `ray get-auth-token --generate` on the coordinator host as the user that runs the server. Then copy `~/.ray/auth_token` to every machine that runs `ray up` with that coordinator. If the clusters set `auth_mode: disabled`, start the coordinator server with `RAY_AUTH_MODE=disabled`.
 
 #### Step 1: Launch the Ray cluster
 

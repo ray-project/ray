@@ -324,6 +324,7 @@ def validate_byod_type(byod_type: str, python_version: str) -> None:
         "3.12",
         "3.13",
         "3.14",
+        "3.15",
     ]:
         raise Exception(
             f"Invalid Python version for BYOD type {byod_type}: {python_version}"
