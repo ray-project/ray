@@ -86,6 +86,7 @@ def create_checkpoint_filter_op(
         )
         duration_s = checkpoint_manager.checkpoint_load_duration_s
         if duration_s is not None:
+            # Each read loads the checkpoint, so the load time adds up.
             checkpoint_callback.checkpoint_load_duration_s = (
                 checkpoint_callback.checkpoint_load_duration_s or 0.0
             ) + duration_s

@@ -224,23 +224,18 @@ class CheckpointManager(abc.ABC):
 
     @property
     def num_checkpointed_ids(self) -> Optional[int]:
-        """Number of IDs in the checkpoint this manager loaded. ``None`` before
-        a load, and from managers that don't record it."""
+        """Number of IDs in the checkpoint this manager loaded."""
         return self._num_checkpointed_ids
 
     @property
     def checkpoint_committed_size_bytes(self) -> Optional[int]:
-        """On-disk size in bytes of the committed checkpoint files under
-        ``checkpoint_path``, before any partition filter. ``None`` before a
-        load, when the filesystem doesn't report sizes, and from managers that
-        don't record it."""
+        """On-disk bytes of the committed checkpoint files under
+        ``checkpoint_path``, before any partition filter."""
         return self._checkpoint_committed_size_bytes
 
     @property
     def checkpoint_load_duration_s(self) -> Optional[float]:
-        """Wall-clock seconds spent loading this manager's checkpoint on the
-        driver. ``None`` before a load, and from managers that don't record
-        it."""
+        """Wall-clock seconds the driver spent waiting on the checkpoint load."""
         return self._checkpoint_load_duration_s
 
     def load_checkpoint(

@@ -41,7 +41,7 @@ class LoadCheckpointCallback(ExecutionCallback):
         self.num_checkpointed_ids: Optional[int] = None
         # On-disk size in bytes of committed checkpoint files.
         self.checkpoint_committed_size_bytes: Optional[int] = None
-        # Wall-clock seconds spent loading the checkpoint.
+        # Wall-clock seconds the driver spent waiting on the checkpoint load.
         self.checkpoint_load_duration_s: Optional[float] = None
 
     def before_execution_starts(self, executor: StreamingExecutor):
