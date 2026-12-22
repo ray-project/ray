@@ -64,7 +64,11 @@ class LoadCheckpointCallback(ExecutionCallback):
             self.checkpoint_committed_size_bytes = (
                 manager.checkpoint_committed_size_bytes
             )
-            self.checkpoint_load_duration_s = manager.checkpoint_load_duration_s
+            load_duration_s = manager.checkpoint_load_duration_s
+            if load_duration_s is not None:
+                self.checkpoint_load_duration_s = (
+                    self.checkpoint_load_duration_s or 0.0
+                ) + load_duration_s
 
     def load_checkpoint(self) -> GeneratedIdCheckpoint:
         """Return the generated-ID checkpoint loaded when execution started."""

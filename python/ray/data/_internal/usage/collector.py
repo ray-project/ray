@@ -150,9 +150,9 @@ class CheckpointInfo:
     # ``checkpoint_path`` (before any partition filter), for both checkpoint
     # modes. ``None`` when unavailable.
     checkpoint_committed_size_bytes: Optional[int] = None
-    # Wall-clock seconds the driver spent waiting on the checkpoint load, for
-    # both modes. ``id_column`` includes pending-checkpoint cleanup;
-    # ``generated_id_column`` doesn't. Summed across reads (each loads it).
+    # Wall-clock seconds the driver spent waiting on the checkpoint load,
+    # including pending-checkpoint cleanup, for both modes. ``id_column``:
+    # summed across reads, each of which cleans up and loads it.
     # ``None`` from a custom checkpoint manager that doesn't report it.
     checkpoint_load_duration_s: Optional[float] = None
     # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of

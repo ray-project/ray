@@ -1,3 +1,4 @@
+import time
 import warnings
 from functools import partial
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Type, TypeVar
@@ -388,11 +389,15 @@ class Planner:
                 # checkpoint is loaded at execution start. The ``id_column``
                 # path does this while loading its checkpoint during planning.
                 if data_file_dir is not None:
+                    clean_start_t = time.perf_counter()
                     self._clean_pending_checkpoints(
                         checkpoint_config,
                         logical_plan.context,
                         data_file_dir,
                         data_file_fs,
+                    )
+                    checkpoint_callback.checkpoint_load_duration_s = (
+                        time.perf_counter() - clean_start_t
                     )
                 self._plan_fns_for_checkpointing = self._get_plan_fns_for_generated_id(
                     checkpoint_callback.load_checkpoint
