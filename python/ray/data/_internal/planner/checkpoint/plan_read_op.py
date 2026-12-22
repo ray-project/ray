@@ -84,6 +84,11 @@ def create_checkpoint_filter_op(
         checkpoint_callback.checkpoint_committed_size_bytes = (
             checkpoint_manager.checkpoint_committed_size_bytes
         )
+        duration_s = checkpoint_manager.checkpoint_load_duration_s
+        if duration_s is not None:
+            checkpoint_callback.checkpoint_load_duration_s = (
+                checkpoint_callback.checkpoint_load_duration_s or 0.0
+            ) + duration_s
 
     map_transformer = _get_checkpoint_map_transformer(
         data_context, checkpointed_ids_ref

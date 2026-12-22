@@ -41,6 +41,8 @@ class LoadCheckpointCallback(ExecutionCallback):
         self.num_checkpointed_ids: Optional[int] = None
         # On-disk size in bytes of committed checkpoint files.
         self.checkpoint_committed_size_bytes: Optional[int] = None
+        # Wall-clock seconds spent loading the checkpoint.
+        self.checkpoint_load_duration_s: Optional[float] = None
 
     def before_execution_starts(self, executor: StreamingExecutor):
         assert self._config is executor._data_context.checkpoint_config
@@ -62,6 +64,7 @@ class LoadCheckpointCallback(ExecutionCallback):
             self.checkpoint_committed_size_bytes = (
                 manager.checkpoint_committed_size_bytes
             )
+            self.checkpoint_load_duration_s = manager.checkpoint_load_duration_s
 
     def load_checkpoint(self) -> GeneratedIdCheckpoint:
         """Return the generated-ID checkpoint loaded when execution started."""

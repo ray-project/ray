@@ -391,18 +391,20 @@ def test_checkpoint_restore_recorded_for_id_column(
         tmp_path / "ckpt",
         id_column="id",
     )
-    assert infos == [
-        {
-            "checkpoint_restored": False,
-            "checkpoint_num_committed_ids": 0,
-            "checkpoint_committed_size_bytes": 0,
-        },
-        {
-            "checkpoint_restored": True,
-            "checkpoint_num_committed_ids": 10,
-            "checkpoint_committed_size_bytes": size_bytes,
-        },
-    ]
+    assert infos[0] == {
+        "checkpoint_restored": False,
+        "checkpoint_num_committed_ids": 0,
+        "checkpoint_committed_size_bytes": 0,
+        "checkpoint_load_duration_s": 0.0,
+    }
+    restored = infos[1]
+    duration_s = restored.pop("checkpoint_load_duration_s")
+    assert duration_s > 0
+    assert restored == {
+        "checkpoint_restored": True,
+        "checkpoint_num_committed_ids": 10,
+        "checkpoint_committed_size_bytes": size_bytes,
+    }
 
 
 def test_checkpoint_restore_recorded_for_generated_id_column(
@@ -419,22 +421,24 @@ def test_checkpoint_restore_recorded_for_generated_id_column(
         tmp_path / "ckpt",
         generated_id_column="generated_id",
     )
-    assert infos == [
-        {
-            "checkpoint_restored": False,
-            "checkpoint_num_committed_ids": 0,
-            "checkpoint_committed_size_bytes": 0,
-            "checkpoint_num_done_read_units": 0,
-            "checkpoint_num_partial_row_groups": 0,
-        },
-        {
-            "checkpoint_restored": True,
-            "checkpoint_num_committed_ids": 10,
-            "checkpoint_committed_size_bytes": size_bytes,
-            "checkpoint_num_done_read_units": 1,
-            "checkpoint_num_partial_row_groups": 0,
-        },
-    ]
+    assert infos[0] == {
+        "checkpoint_restored": False,
+        "checkpoint_num_committed_ids": 0,
+        "checkpoint_committed_size_bytes": 0,
+        "checkpoint_load_duration_s": 0.0,
+        "checkpoint_num_done_read_units": 0,
+        "checkpoint_num_partial_row_groups": 0,
+    }
+    restored = infos[1]
+    duration_s = restored.pop("checkpoint_load_duration_s")
+    assert duration_s > 0
+    assert restored == {
+        "checkpoint_restored": True,
+        "checkpoint_num_committed_ids": 10,
+        "checkpoint_committed_size_bytes": size_bytes,
+        "checkpoint_num_done_read_units": 1,
+        "checkpoint_num_partial_row_groups": 0,
+    }
 
 
 def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):

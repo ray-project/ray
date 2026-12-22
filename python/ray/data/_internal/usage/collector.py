@@ -150,6 +150,10 @@ class CheckpointInfo:
     # ``checkpoint_path`` (before any partition filter), for both checkpoint
     # modes. ``None`` when unavailable.
     checkpoint_committed_size_bytes: Optional[int] = None
+    # Wall-clock seconds spent loading the checkpoint on the driver, for both
+    # checkpoint modes. ``None`` from a custom checkpoint manager that doesn't
+    # report it.
+    checkpoint_load_duration_s: Optional[float] = None
     # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of
     # files or row groups the loaded checkpoint records as fully committed. ``None``
     # for ``id_column`` checkpoints.
@@ -429,6 +433,9 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
             checkpoint_committed_size_bytes=(
                 callback.checkpoint_committed_size_bytes if restored else 0
             ),
+            checkpoint_load_duration_s=(
+                callback.checkpoint_load_duration_s if restored else 0.0
+            ),
             checkpoint_num_done_read_units=num_done,
             checkpoint_num_partial_row_groups=num_partial,
         )
@@ -437,12 +444,14 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
             checkpoint_restored=False,
             checkpoint_num_committed_ids=0,
             checkpoint_committed_size_bytes=0,
+            checkpoint_load_duration_s=0.0,
         )
     assert callback.id_checkpoint_restored
     return CheckpointInfo(
         checkpoint_restored=True,
         checkpoint_num_committed_ids=callback.num_checkpointed_ids,
         checkpoint_committed_size_bytes=callback.checkpoint_committed_size_bytes,
+        checkpoint_load_duration_s=callback.checkpoint_load_duration_s,
     )
 
 

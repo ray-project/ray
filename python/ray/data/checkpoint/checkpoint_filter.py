@@ -220,6 +220,7 @@ class CheckpointManager(abc.ABC):
         self._data_context = data_context
         self._num_checkpointed_ids: Optional[int] = None
         self._checkpoint_committed_size_bytes: Optional[int] = None
+        self._checkpoint_load_duration_s: Optional[float] = None
 
     @property
     def num_checkpointed_ids(self) -> Optional[int]:
@@ -234,6 +235,13 @@ class CheckpointManager(abc.ABC):
         load, when the filesystem doesn't report sizes, and from managers that
         don't record it."""
         return self._checkpoint_committed_size_bytes
+
+    @property
+    def checkpoint_load_duration_s(self) -> Optional[float]:
+        """Wall-clock seconds spent loading this manager's checkpoint on the
+        driver. ``None`` before a load, and from managers that don't record
+        it."""
+        return self._checkpoint_load_duration_s
 
     def load_checkpoint(
         self,
@@ -280,10 +288,11 @@ class CheckpointManager(abc.ABC):
 
         checkpoint_size = ray.get(checkpoint_size_ref)
 
+        self._checkpoint_load_duration_s = time.perf_counter() - start_t
         logger.info(
             "Checkpoint loaded for %s in %.2f seconds. SizeBytes = %d, Schema = %s",
             type(self).__name__,
-            time.perf_counter() - start_t,
+            self._checkpoint_load_duration_s,
             checkpoint_size,
             schema.to_string(),
         )
@@ -564,10 +573,11 @@ class GeneratedIdColumnCheckpointManager(CheckpointManager):
         checkpoint = _checkpoint_from_compacted(
             compacted.drop_columns(["num_committed_rows"])
         )
+        self._checkpoint_load_duration_s = time.perf_counter() - start_t
         logger.info(
             "Generated-ID checkpoint loaded in %.2f seconds: %d done read "
             "units, %d partly done row groups.",
-            time.perf_counter() - start_t,
+            self._checkpoint_load_duration_s,
             len(checkpoint.done_unit_ids),
             checkpoint.partial_masks.num_rows,
         )
