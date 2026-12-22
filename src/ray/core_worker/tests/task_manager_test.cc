@@ -5623,6 +5623,44 @@ TEST_F(TaskManagerLineageTest, TestStreamingGeneratorDeletedBeforeReturnReported
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
 }
 
+TEST_F(TaskManagerLineageTest, TestStreamingGeneratorDeletedWithUnconsumedReturns) {
+  // Deleting the generator releases its reported but unconsumed returns, which must
+  // release the lineage of a retryable generator whether it is deleted while the
+  // task runs or after it finishes.
+  for (bool delete_before_completion : {true, false}) {
+    rpc::Address caller_address;
+    ObjectID dep = ObjectID::FromRandom();
+    TaskSpecification spec = CreateTaskHelper(
+        1, {dep}, /*dynamic_returns=*/true, /*is_streaming_generator=*/true);
+    ObjectID generator_id = spec.ReturnId(0);
+    manager_.AddPendingTask(caller_address, spec, "", /*num_retries=*/1);
+    ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/0));
+    ASSERT_TRUE(ReportPlasmaReturn(spec, /*item_index=*/1));
+
+    auto complete_task = [&]() {
+      CompletePendingStreamingTask(spec,
+                                   caller_address,
+                                   /*num_streaming_generator_returns=*/2,
+                                   /*set_in_plasma=*/true);
+    };
+    if (!delete_before_completion) {
+      complete_task();
+      ASSERT_TRUE(manager_.IsTaskSubmissible(spec.TaskId()));
+    }
+    manager_.TryDelObjectRefStream(generator_id);
+    reference_counter_->RemoveLocalReference(generator_id, nullptr);
+    if (delete_before_completion) {
+      complete_task();
+    }
+
+    ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()))
+        << "delete_before_completion=" << delete_before_completion;
+    ASSERT_FALSE(reference_counter_->HasReference(dep));
+    ASSERT_TRUE(manager_.TryDelObjectRefStream(generator_id));
+    ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+  }
+}
+
 TEST_F(TaskManagerLineageTest, TestStreamingGeneratorReturnBulkReadBeforeReport) {
   // Reports can arrive out of order, so a bulk read can consume a return before it
   // is reported. The return must still be reconstructable while the caller holds it.
