@@ -1,5 +1,6 @@
 """Unit tests for the audio DataSourceV2: reader, scanner and datasource."""
 
+import gzip
 from pathlib import Path
 
 import numpy as np
@@ -188,27 +189,114 @@ def test_reader_narrows_to_an_explicit_dtype(tmp_path):
     assert table.schema == audio_schema("int16")
 
 
-def test_read_audio_refuses_dtype_on_the_v1_reader(monkeypatch):
-    import ray
-    from ray.data.context import DataContext
+def test_reader_suggests_the_merged_dtype_not_the_files_own(tmp_path):
+    path = _write_pcm(tmp_path / "a.wav", "PCM_24")
 
-    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", False)
-
-    with pytest.raises(ValueError, match="requires the DataSourceV2 reader"):
-        ray.data.read_audio("/tmp", dtype="int16")
+    # Reading float files as int32 would truncate them; the merge is float64.
+    with pytest.raises(ValueError, match="dtype='float64'"):
+        _read(AudioReader(dtype="float32", check_dtype=True), path)
 
 
-def test_datasource_sizes_read_tasks_by_decoded_bytes(tmp_path):
-    path = _write_wav(tmp_path / "a.wav", _amplitude(2, 4000), 8000)
+@pytest.mark.parametrize(
+    "subtype, dtype, bytes_per_sample",
+    [("PCM_16", "int16", 2), ("FLOAT", "float32", 4), ("DOUBLE", "float64", 8)],
+)
+def test_size_estimate_follows_the_planned_dtype(
+    tmp_path, subtype, dtype, bytes_per_sample
+):
+    path = _write_pcm(tmp_path / "a.wav", subtype, channels=2, samples=4000)
     datasource = AudioDatasourceV2([str(tmp_path)])
+    datasource.infer_schema(manifest_of(path))
 
     (estimate,) = datasource._size_estimator().estimate_in_memory_sizes(
         manifest_of(path)
     )
 
-    # float32 samples plus the sample rate, not the file's on-disk bytes.
-    assert estimate == pytest.approx(2 * 4000 * 4, rel=0.1)
-    assert estimate != path.stat().st_size
+    assert estimate == pytest.approx(2 * 4000 * bytes_per_sample, rel=0.1)
+
+
+def test_size_estimate_honors_open_stream_args(tmp_path):
+    path = tmp_path / "a.wav"
+    plain = _write_pcm(tmp_path / "plain.wav", "FLOAT", channels=2, samples=4000)
+    path.write_bytes(gzip.compress(plain.read_bytes()))
+    datasource = AudioDatasourceV2(
+        [str(tmp_path)], open_stream_args={"compression": "gzip"}
+    )
+    datasource.infer_schema(manifest_of(path))
+
+    (estimate,) = datasource._size_estimator().estimate_in_memory_sizes(
+        manifest_of(path)
+    )
+
+    assert estimate > path.stat().st_size
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"definitely not gzip", gzip.compress(b"not audio")],
+    ids=["corrupt_gzip", "gzip_of_non_audio"],
+)
+def test_datasource_skips_a_corrupt_compressed_sample_file(tmp_path, content):
+    bad = tmp_path / "bad.wav.gz"
+    bad.write_bytes(content)
+    datasource = AudioDatasourceV2([str(tmp_path)])
+
+    assert datasource.infer_schema(manifest_of(bad)) == AUDIO_SCHEMA
+
+
+def test_read_audio_refuses_dtype_on_the_v1_reader(restore_data_context):
+    import ray
+
+    restore_data_context.use_datasource_v2 = False
+
+    with pytest.raises(ValueError, match="requires the DataSourceV2 reader"):
+        ray.data.read_audio("/tmp", dtype="int16")
+
+
+def test_read_audio_routes_to_v2_and_forwards_read_options(
+    monkeypatch, restore_data_context, tmp_path
+):
+    from unittest.mock import Mock
+
+    from ray.data import read_api
+
+    result = object()
+    captured = {}
+
+    def _read_datasource_v2(datasource, **kwargs):
+        captured["datasource"] = datasource
+        captured["kwargs"] = kwargs
+        return result
+
+    monkeypatch.setattr(read_api, "_read_datasource_v2", _read_datasource_v2)
+    restore_data_context.use_datasource_v2 = True
+    partition_filter = Mock()
+
+    actual = read_api.read_audio(
+        str(tmp_path),
+        dtype="int16",
+        partition_filter=partition_filter,
+        include_paths=True,
+        shuffle="files",
+        file_extensions=["wav"],
+        ignore_missing_paths=True,
+        concurrency=4,
+        override_num_blocks=3,
+        arrow_open_stream_args={"compression": "gzip"},
+    )
+
+    datasource = captured["datasource"]
+    assert actual is result
+    assert isinstance(datasource, AudioDatasourceV2)
+    assert datasource.paths == [str(tmp_path)]
+    assert datasource.file_extensions == ["wav"]
+    assert datasource.shuffle == "files"
+    assert datasource._dtype == "int16"
+    assert datasource._open_stream_args == {"compression": "gzip"}
+    assert datasource._ignore_missing_paths is True
+    assert datasource.infer_schema(None).names == ["amplitude", "sample_rate", "path"]
+    assert captured["kwargs"]["concurrency"] == 4
+    assert captured["kwargs"]["partition_filter"] is partition_filter
 
 
 if __name__ == "__main__":

@@ -79,6 +79,9 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
                 sampled files store, and a file that stores a wider one raises.
         """
         self._dtype = validate_dtype(dtype) if dtype is not None else None
+        # The type ``amplitude`` is planned as. Planning infers the schema, which
+        # sets this, before it asks for the partitioner that sizes read tasks.
+        self._planned_dtype = self._dtype
         _check_import(self, module="soundfile", package="soundfile")
         super().__init__(
             paths,
@@ -99,24 +102,33 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
         Compressed formats such as MP3 and FLAC decode to many times their
         encoded size. This reads one file to measure that ratio.
         """
-        return SamplingInMemorySizeEstimator(AudioReader(filesystem=self._filesystem))
+        reader = AudioReader(
+            filesystem=self._filesystem,
+            open_stream_args=self._open_stream_args,
+            dtype=self._planned_dtype or DEFAULT_DTYPE,
+        )
+        return SamplingInMemorySizeEstimator(reader)
 
     @override
     def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
-        if self._dtype is not None:
-            return audio_schema(self._dtype)
-        return audio_schema(self._infer_dtype(sample))
+        self._planned_dtype = self._dtype or self._infer_dtype(sample)
+        return audio_schema(self._planned_dtype)
 
     def _infer_dtype(self, sample: Optional[FileManifest]) -> str:
-        """Return the widest type the sampled files store, from their headers."""
+        """Return the widest type the sampled files store, from their headers.
+
+        A file that is compressed, such as ``.wav.gz``, is decompressed whole to
+        read its header. An uncompressed file is read for its header only.
+        """
         import soundfile
 
         dtypes = []
         for path in sample.paths.tolist() if sample is not None else []:
             try:
                 dtypes.append(native_dtype(self._read_subtype(soundfile, path)))
-            except soundfile.LibsndfileError:
-                # An unreadable file fails its own read, not the planning.
+            except (soundfile.LibsndfileError, OSError, pa.ArrowInvalid):
+                # An unreadable file, such as a corrupt ``.wav.gz``, fails its own
+                # read, not the planning.
                 continue
         return widest_dtype(dtypes) if dtypes else DEFAULT_DTYPE
 

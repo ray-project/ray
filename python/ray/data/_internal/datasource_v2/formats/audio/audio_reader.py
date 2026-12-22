@@ -156,10 +156,11 @@ class AudioReader(FileStreamReader):
         finally:
             buffer.seek(0)
         native = native_dtype(subtype)
-        if widest_dtype([native, self._dtype]) != self._dtype:
+        merged = widest_dtype([native, self._dtype])
+        if merged != self._dtype:
             raise ValueError(
                 f"Audio file {path!r} stores {native} samples, which don't fit in "
                 f"the {self._dtype} the other files were read as. Pass "
-                f"`dtype={native!r}` (or wider) to `read_audio` to read them all as "
+                f"`dtype={merged!r}` (or wider) to `read_audio` to read them all as "
                 "one type."
             )
