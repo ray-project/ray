@@ -44,6 +44,12 @@ from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.observability.usage_telemetry.usage import (
     push_telemetry_report_for_all_models,
 )
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
+    is_kv_aware,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.routing_log import (
+    RoutingLogMiddleware,
+)
 from ray.llm._internal.serve.utils.batcher import Batcher
 from ray.llm._internal.serve.utils.lora_serve_utils import (
     LoraModelLoader,
@@ -317,6 +323,8 @@ class LLMServer(LLMServerProtocol):
         # Native vLLM ASGI handlers bypass LLMServer's LoRA-resolving methods.
         _add_middleware_to_built_app(app, _ResolveLoRAMiddleware, server=self)
         _add_middleware_to_built_app(app, _DisconnectOnCancelMiddleware)
+        if is_kv_aware(self._llm_config):
+            _add_middleware_to_built_app(app, RoutingLogMiddleware)
         _add_openai_models_retrieve_route(app, self._llm_config)
         return app
 

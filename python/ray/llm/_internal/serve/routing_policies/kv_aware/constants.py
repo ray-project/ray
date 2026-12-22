@@ -1,5 +1,6 @@
 from ray.serve._private.constants import SERVE_INGRESS_ROUTER_HEADER_PREFIX
 from ray.serve._private.constants_utils import (
+    get_env_bool,
     get_env_float_positive,
     get_env_int_positive,
 )
@@ -20,6 +21,16 @@ KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 # It carries prefill's KV transfer params (base64 JSON), or is empty when the
 # router didn't run prefill and decode should serve the whole request.
 KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
+
+# Log one line per request with what the router predicted and what the engine
+# observed (see routing_log.py).
+RAY_SERVE_LLM_LOG_KV_ROUTING = get_env_bool("RAY_SERVE_LLM_LOG_KV_ROUTING", "0")
+# choose_replica kwarg holding a dict that KVAwareRouter fills in with its
+# prediction for the request.
+ROUTING_LOG_KWARG = "routing_log"
+# Header that carries the prediction (base64 JSON) to the selected replica, which
+# logs it once the request ends.
+KV_ROUTING_LOG_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-routing-log"
 
 # How each P/D stage's selection service costs a replica. The lowest cost wins.
 # - Prefill: queued prefill tokens plus the request's uncached tokens. The scale

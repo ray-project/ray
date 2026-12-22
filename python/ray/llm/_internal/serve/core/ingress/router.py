@@ -10,8 +10,11 @@ from ray import serve
 from ray.llm._internal.common.utils.lora_utils import get_base_model_id
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    KV_ROUTING_LOG_HEADER,
     KV_TOKEN_KEY_HEADER,
+    RAY_SERVE_LLM_LOG_KV_ROUTING,
     REQUEST_TOKEN_IDS_KWARG,
+    ROUTING_LOG_KWARG,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
     get_token_endpoint,
@@ -20,6 +23,9 @@ from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
     TokenizationBypassOutcome,
     init_tokenization_bypass_counter,
     record_tokenization_bypass,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.routing_log import (
+    encode_routing_log,
 )
 from ray.serve._private.constants import (
     RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
@@ -144,7 +150,8 @@ class LLMRouter:
             token IDs were enqueued to the selected replica's best-effort ZMQ
             side channel (text-only requests with a known API path); the engine
             falls back to tokenization when it is absent or missing at consume
-            time.
+            time. ``"x-serve-router-kv-routing-log"`` is present only with
+            ``RAY_SERVE_LLM_LOG_KV_ROUTING=1``.
         4xx/5xx FastAPI ``{"detail": str}``: informational only; HAProxy
             treats any non-200 as a routing failure. When using KV aware routing,
             a pre-routing ``/tokenize`` rejection is surfaced here.
@@ -266,11 +273,13 @@ class LLMRouter:
             multiplexed_model_id,
             session_id_from_headers(request.headers),
         )
+        routing_log = {} if RAY_SERVE_LLM_LOG_KV_ROUTING and request_token_ids else None
         try:
             host, port, replica_id, token_endpoint = await self._pick_replica(
                 handle=handle,
                 routing_payload=routing_payload,
                 request_token_ids=request_token_ids,
+                routing_log=routing_log,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -283,6 +292,8 @@ class LLMRouter:
             request_token_ids=request_token_ids,
             messages=(request_body or {}).get("messages", []),
         )
+        if routing_log:
+            request_headers[KV_ROUTING_LOG_HEADER] = encode_routing_log(routing_log)
         if request_headers:
             response[
                 RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD
@@ -409,6 +420,7 @@ class LLMRouter:
         handle: DeploymentHandle,
         routing_payload: Optional[SimpleNamespace] = None,
         request_token_ids: Optional[List[int]] = None,
+        routing_log: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, int, str, Optional[str]]:
         """Pick a backend HTTP replica via the deployment's request router.
 
@@ -425,6 +437,9 @@ class LLMRouter:
         ``request_token_ids``, when present, is forwarded as a keyword arg so a
         KV-aware request router can score replicas on prompt-prefix overlap.
 
+        ``routing_log``, when present, is a dict that ``KVAwareRouter`` fills in
+        with its prediction for the request.
+
         ``_reserve=False`` short-circuits the replica-side ``reserve_slot``
         RPC and the rejection-retry loop: the real request goes out via
         HAProxy, so Serve's capacity semaphore isn't load-bearing here, and
@@ -435,6 +450,8 @@ class LLMRouter:
         choose_replica_kwargs = {"_reserve": False}
         if request_token_ids is not None:
             choose_replica_kwargs[REQUEST_TOKEN_IDS_KWARG] = request_token_ids
+        if routing_log is not None:
+            choose_replica_kwargs[ROUTING_LOG_KWARG] = routing_log
         async with handle.choose_replica(
             *route_args, **choose_replica_kwargs
         ) as selection:

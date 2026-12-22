@@ -8,6 +8,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Container,
     Dict,
     List,
     Optional,
@@ -604,6 +605,19 @@ class KVTokenTracker:
             replica_id,
             kv_event_metadata["endpoint"],
         )
+
+    def get_worker_loads(self, worker_ids: Container[int]) -> Dict[int, Dict[str, Any]]:
+        """The load booked on each of ``worker_ids``, by worker id."""
+        if self._svc is None:
+            return {}
+        return {
+            load["worker_id"]: load
+            for model in self._svc.loads(
+                model_name=SELECTION_MODEL_NAME, routing_group=SELECTION_ROUTING_GROUP
+            )
+            for load in model["loads"]
+            if load["worker_id"] in worker_ids
+        }
 
     async def select_worker(
         self,
