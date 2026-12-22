@@ -592,7 +592,12 @@ def _topology_rules(
 ) -> Tuple[SchedulingConstraint, ...]:
     """The rules for a `topology_spread` option. A floor of 1 adds no rule."""
     return tuple(
-        MinTopologyDomainsConstraint(rule["label_key"], rule["min_domains"])
+        MinTopologyDomainsConstraint(
+            rule["label_key"],
+            rule["min_domains"],
+            required=rule.get("required", False),
+            wait_timeout_s=rule.get("wait_timeout_s"),
+        )
         for rule in topology_spread or []
         if rule["min_domains"] > 1
     )
@@ -655,6 +660,8 @@ class DeploymentScheduler:
         self._create_domain_probe_fn = create_domain_probe_fn or DomainProbe
         self._probes: Dict[DeploymentID, Any] = {}
         self._landed_probes: Dict[DeploymentID, LandedProbe] = {}
+        self._unmet_rules: Dict[DeploymentID, List[str]] = {}
+        self._rules_in_gauges: Dict[DeploymentID, Set[str]] = {}
 
         # Not checkpointed: a restarted controller reconciles first, then
         # re-detects compaction opportunities.
@@ -669,6 +676,24 @@ class DeploymentScheduler:
         self._num_compacted_nodes_counter = ray_metrics.Counter(
             "serve_num_compacted_nodes",
             description="The number of nodes that have been compacted.",
+        )
+        rule_tag_keys = ("deployment", "application", "rule")
+        self._covered_domains_gauge = ray_metrics.Gauge(
+            "serve_topology_spread_covered_domains",
+            description=(
+                "The domains a deployment's replicas cover, for each "
+                "topology_spread rule."
+            ),
+            tag_keys=rule_tag_keys,
+        )
+        self._floor_domains_gauge = ray_metrics.Gauge(
+            "serve_topology_spread_floor_domains",
+            description=(
+                "The domains each topology_spread rule asks for, capped at the "
+                "replica count and, for a best effort rule, at the domains "
+                "there are."
+            ),
+            tag_keys=rule_tag_keys,
         )
 
     def on_deployment_created(
@@ -752,6 +777,8 @@ class DeploymentScheduler:
         self._outdated_replicas.pop(deployment_id, None)
         self._held_replicas.pop(deployment_id, None)
         self._landed_probes.pop(deployment_id, None)
+        self._unmet_rules.pop(deployment_id, None)
+        self._retire_rule_gauges(deployment_id, set())
         self._stop_probe(deployment_id)
 
         del self._deployments[deployment_id]
@@ -1263,7 +1290,7 @@ class DeploymentScheduler:
             )
 
         self._schedule_pending_replicas()
-        self._update_probes()
+        self._update_rule_status()
 
         # Handle downscales
         deployment_to_replicas_to_stop = {}
@@ -1842,26 +1869,61 @@ class DeploymentScheduler:
         if probe is not None:
             probe.kill()
 
-    def _update_probes(self) -> None:
-        """Keeps one probe pending per deployment with an unmet required floor."""
+    @staticmethod
+    def _rule_gauge_tags(deployment_id: DeploymentID, rule: str) -> Dict[str, str]:
+        return {
+            "deployment": deployment_id.name,
+            "application": deployment_id.app_name,
+            "rule": rule,
+        }
+
+    def _retire_rule_gauges(self, deployment_id: DeploymentID, keep: Set[str]) -> None:
+        """Zeroes the rule gauges of rules the deployment no longer reports."""
+        for rule in self._rules_in_gauges.pop(deployment_id, set()) - keep:
+            tags = self._rule_gauge_tags(deployment_id, rule)
+            self._covered_domains_gauge.set(0, tags=tags)
+            self._floor_domains_gauge.set(0, tags=tags)
+        if keep:
+            self._rules_in_gauges[deployment_id] = keep
+
+    def get_unmet_rules(self, deployment_id: DeploymentID) -> List[str]:
+        """The deployment's unmet topology rules as of the last update."""
+        return list(self._unmet_rules.get(deployment_id, []))
+
+    def _update_rule_status(self) -> None:
+        """Records each deployment's unmet rules and keeps probes."""
         view: Optional[ClusterView] = None
         for deployment_id in sorted(self._deployments, key=str):
             info = self._deployments[deployment_id]
-            required = [
+            floors = [
                 rule
                 for rule in info.rules
-                if isinstance(rule, MinTopologyDomainsConstraint) and rule.required
+                if isinstance(rule, MinTopologyDomainsConstraint)
             ]
             placement_candidates = (
-                self._get_deployment_placement_candidates(info) if required else None
+                self._get_deployment_placement_candidates(info) if floors else None
             )
-            if not required or placement_candidates is None:
+            if not floors or placement_candidates is None:
+                self._unmet_rules.pop(deployment_id, None)
+                self._retire_rule_gauges(deployment_id, set())
                 self._stop_probe(deployment_id)
                 continue
 
             view = view or self._cluster_view()
             ctx = self._context_for(deployment_id, placement_candidates, view)
-            unmet = [rule for rule in required if not rule.is_met(ctx)]
+            self._unmet_rules[deployment_id] = [
+                rule.describe() for rule in floors if not rule.is_met(ctx)
+            ]
+            for rule in floors:
+                tags = self._rule_gauge_tags(deployment_id, rule.describe())
+                self._covered_domains_gauge.set(
+                    len(rule.covered_domains(ctx)), tags=tags
+                )
+                self._floor_domains_gauge.set(rule.effective_floor(ctx), tags=tags)
+            self._retire_rule_gauges(
+                deployment_id, {rule.describe() for rule in floors}
+            )
+            unmet = [rule for rule in floors if rule.required and not rule.is_met(ctx)]
             probe = self._probes.get(deployment_id)
             if not unmet:
                 self._landed_probes.pop(deployment_id, None)
