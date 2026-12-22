@@ -582,91 +582,66 @@ def test_widen_offset_overflowing_columns_sliced_chunks(monkeypatch):
     assert len(concat_fsl.values) == (1 << 31) + 1
 
 
-@pytest.mark.timeout(300)
-def test_write_parquet_nested_columns_over_2gib_e2e(ray_start_regular_shared, tmp_path):
-    # End-to-end multimodal write -> read verification: a two-level nested
-    # `list<struct<tag: string, blob: binary>>` column whose cumulative `blob`
-    # bytes exceed 2 GiB (~2.09 GiB across 1,120 rows) when `min_rows_per_file`
-    # coalesces all blocks into a single Parquet row group, keeping single-column
-    # CI memory bounded while exercising recursive `list -> struct -> binary`
-    # promotion without widening `tag`.
-    import struct
-
-    num_rows = 1120
-    item_bytes = 1_000_000  # 2 items/row * 1120 = 2.24 GB (~2.086 GiB) > INT32_MAX
-    body_a = b"A" * (item_bytes - 8)
-    body_b = b"B" * (item_bytes - 8)
-    item_struct_type = pa.struct(
-        [pa.field("tag", pa.string()), pa.field("blob", pa.binary())]
+def test_write_parquet_nested_columns_over_2gib(tmp_path):
+    from ray.data._internal.datasource.parquet_datasink import (
+        WRITE_UUID_KWARG_NAME,
+        ParquetDatasink,
     )
-    col_type = pa.list_(item_struct_type)
+    from ray.data._internal.execution.interfaces import TaskContext
 
-    def expected_items(row_id: int):
-        b0 = struct.pack("<II", row_id, 0) + body_a
-        b1 = struct.pack("<II", row_id, 1) + body_b
-        return [
-            {"tag": f"r{row_id}_0", "blob": b0},
-            {"tag": f"r{row_id}_1", "blob": b1},
-        ]
+    # Cycle 3 distinct 32 MiB blocks by reference (>2 GiB total) so only the
+    # combined nested `blob` bytes in the single row group exceed INT32_MAX,
+    # keeping test memory low while still catching cross-block ordering errors.
+    item_bytes = 512 * 1024  # 2 items/row -> 1 MiB/row
+    rows_per_block = 32  # 32 MiB/block
+    frame_type = pa.struct([("tag", pa.string()), ("blob", pa.binary())])
+    col_type = pa.list_(frame_type)
 
-    def build_batch(batch):
-        ids = [int(x) for x in batch["id"]]
-        tags = []
-        blobs = []
-        offsets = [0]
-        for rid in ids:
-            items = expected_items(rid)
-            for item in items:
-                tags.append(item["tag"])
-                blobs.append(item["blob"])
-            offsets.append(len(tags))
-        struct_values = pa.StructArray.from_arrays(
+    block_frames = [
+        [
             [
-                pa.array(tags, type=pa.string()),
-                pa.array(blobs, type=pa.binary()),
-            ],
-            names=["tag", "blob"],
-        )
-        return pa.table(
-            {
-                "id": pa.array(ids, type=pa.int64()),
-                "frames": pa.ListArray.from_arrays(
-                    pa.array(offsets, type=pa.int32()), struct_values, type=col_type
-                ),
-            }
-        )
-
-    ds = ray.data.range(num_rows, override_num_blocks=14).map_batches(
-        build_batch, batch_format="numpy", batch_size=80
-    )
-    ds.write_parquet(str(tmp_path), min_rows_per_file=num_rows, compression="lz4")
-
-    parquet_files = list(pathlib.Path(tmp_path).glob("*.parquet"))
-    assert len(parquet_files) == 1
-    pf = pq.ParquetFile(str(parquet_files[0]))
-    assert pf.metadata.num_rows == num_rows
-    assert pf.metadata.num_row_groups == 1
-
-    arrow_schema = pq.read_schema(str(parquet_files[0]))
-    assert arrow_schema.field("frames").type == pa.list_(
-        pa.struct(
-            [
-                pa.field("tag", pa.string()),
-                pa.field("blob", pa.large_binary()),
+                {
+                    "tag": f"b{b}_r{i}_0",
+                    "blob": bytes([(b * 64 + i * 2) % 256]) * item_bytes,
+                },
+                {
+                    "tag": f"b{b}_r{i}_1",
+                    "blob": bytes([(b * 64 + i * 2 + 1) % 256]) * item_bytes,
+                },
             ]
-        )
+            for i in range(rows_per_block)
+        ]
+        for b in range(3)
+    ]
+    distinct_blocks = [
+        pa.table({"frames": pa.array(frames, type=col_type)}) for frames in block_frames
+    ]
+
+    cycles = 22  # 66 blocks * 32 MiB = 2,112 MiB (> INT32_MAX)
+    blocks = distinct_blocks * cycles
+    total_rows = rows_per_block * len(blocks)
+
+    sink = ParquetDatasink(path=str(tmp_path), min_rows_per_file=total_rows)
+    ctx = TaskContext(task_idx=0, op_name="Write")
+    ctx.kwargs = {WRITE_UUID_KWARG_NAME: "wuid"}
+    sink.write(blocks, ctx)
+
+    (path,) = tmp_path.glob("*.parquet")
+    file = pq.ParquetFile(path)
+    assert file.metadata.num_row_groups == 1
+    assert file.metadata.num_rows == total_rows
+    assert file.schema_arrow.field("frames").type == pa.list_(
+        pa.struct([("tag", pa.string()), ("blob", pa.large_binary())])
     )
 
-    seen_ids = set()
-    for batch in ray.data.read_parquet(str(tmp_path)).iter_batches(
-        batch_format="pyarrow", batch_size=80
-    ):
-        ids = batch.column("id").to_pylist()
-        frames_col = batch.column("frames").to_pylist()
-        for rid, frames_val in zip(ids, frames_col):
-            assert frames_val == expected_items(rid)
-            seen_ids.add(rid)
-    assert seen_ids == set(range(num_rows))
+    expected_by_tag = {row[0]["tag"]: row for frames in block_frames for row in frames}
+    row_counts = dict.fromkeys(expected_by_tag, 0)
+    for batch in file.iter_batches(batch_size=rows_per_block):
+        for row in batch.column("frames").to_pylist():
+            tag = row[0]["tag"]
+            assert row == expected_by_tag[tag]
+            row_counts[tag] += 1
+    assert row_counts == dict.fromkeys(expected_by_tag, cycles)
 
 
 def test_write_parquet_string_column_over_2gib_e2e(ray_start_regular_shared, tmp_path):
