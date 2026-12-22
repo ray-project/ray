@@ -133,18 +133,22 @@ bool Worker::IsProcessAlive() const {
     return false;
   }
   if (pidfd_ >= 0) {
-    // A pidfd becomes readable once its process has exited. On a poll error, assume it is
-    // alive: the follow-up signal goes through the pidfd and cannot hit a recycled PID.
+    // A pidfd becomes readable once its process has exited. On a poll error, defer to
+    // proc_: the follow-up signal goes through the pidfd and cannot hit a recycled PID.
     pollfd pfd = {pidfd_, POLLIN, 0};
-    return poll(&pfd, 1, 0) != 1;
+    if (poll(&pfd, 1, 0) == 1) {
+      return false;
+    }
   }
 #endif
+  // proc_ may know the worker exited even while the pidfd is open (e.g. a fork server's
+  // lifetime pipe closed), so both must report the process as alive.
   return proc_->IsAlive();
 }
 
 void Worker::SignalProcess(bool force) {
 #if defined(__linux__)
-  if (process_exited_) {
+  if (!IsProcessAlive()) {
     return;
   }
   if (pidfd_ >= 0) {
