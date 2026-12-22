@@ -3010,10 +3010,30 @@ cdef CRayStatus check_signals() nogil:
     return CRayStatus.OK()
 
 
+# Python logging handlers can hold a lock needed by worker.io while shutting
+# down the driver. Keep background GC notification logs off those handlers.
+cdef extern from *:
+    """
+    #include "ray/util/logging.h"
+
+    static void LogGCNotification(double seconds) {
+        RAY_LOG(DEBUG) << "GC event triggered in " << seconds << " seconds";
+    }
+
+    static void LogGCNotificationError(PyObject *error, const char *message) {
+        RAY_LOG(ERROR) << "Error during GC notification: " << Py_TYPE(error)->tp_name
+                       << (message[0] ? ": " : "") << message;
+    }
+    """
+    void LogGCNotification(double seconds)
+    void LogGCNotificationError(object error, const char *message)
+
+
 cdef void gc_collect() nogil:
+    cdef c_bool background_gc = RayConfig.instance().start_python_gc_manager_thread()
     with gil:
         try:
-            if RayConfig.instance().start_python_gc_manager_thread():
+            if background_gc:
                 worker = ray._private.worker.global_worker
                 core_worker = getattr(worker, "core_worker", None)
                 # LocalGC can arrive after the worker announces its port to the
@@ -3024,8 +3044,7 @@ cdef void gc_collect() nogil:
                     return
                 start = time.perf_counter()
                 core_worker.trigger_gc()
-                end = time.perf_counter()
-                logger.debug("GC event triggered in {} seconds".format(end - start))
+                LogGCNotification(time.perf_counter() - start)
             else:
                 start = time.perf_counter()
                 num_freed = gc.collect()
@@ -3034,12 +3053,24 @@ cdef void gc_collect() nogil:
                     logger.debug(
                         "gc.collect() freed {} refs in {} seconds".format(
                             num_freed, end - start))
-        except BaseException:
+        except BaseException as exc:
             # This is here for defensive measure. No known path raises here.
             # This callback runs on a C++ thread with no Python caller, so any
             # escaping exception (including SystemExit and KeyboardInterrupt)
             # crashes the process.
-            logger.exception("Error during garbage collection")
+            if background_gc:
+                # Formatting a traceback can re-enter user code via exc.__str__.
+                # Only use an existing plain string from BaseException itself.
+                message = b""
+                try:
+                    args = BaseException.args.__get__(exc)
+                    if type(args) is tuple and len(args) == 1 and type(args[0]) is str:
+                        message = args[0].encode("utf-8", "replace")
+                except BaseException:
+                    pass
+                LogGCNotificationError(exc, message)
+            else:
+                logger.exception("Error during garbage collection")
 
 
 cdef c_vector[c_string] spill_objects_handler(

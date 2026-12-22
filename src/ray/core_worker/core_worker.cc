@@ -393,6 +393,7 @@ CoreWorker::CoreWorker(
     std::unique_ptr<WorkerContext> worker_context,
     instrumented_io_context &io_service,
     instrumented_io_context &object_freed_callback_service,
+    std::unique_ptr<LocalGCService> local_gc_service,
     std::shared_ptr<rpc::CoreWorkerClientPool> core_worker_client_pool,
     std::shared_ptr<rpc::RayletClientPool> raylet_client_pool,
     std::shared_ptr<PeriodicalRunnerInterface> periodical_runner,
@@ -435,6 +436,7 @@ CoreWorker::CoreWorker(
       core_worker_client_pool_(std::move(core_worker_client_pool)),
       raylet_client_pool_(std::move(raylet_client_pool)),
       periodical_runner_(std::move(periodical_runner)),
+      local_gc_service_(std::move(local_gc_service)),
       core_worker_server_(std::move(core_worker_server)),
       rpc_address_(std::move(rpc_address)),
       gcs_client_(std::move(gcs_client)),
@@ -590,14 +592,20 @@ CoreWorker::CoreWorker(
   if (event_stats_print_interval_ms != -1 && RayConfig::instance().event_stats()) {
     periodical_runner_->RunFnPeriodically(
         [this] {
-          RAY_LOG(INFO) << "Event stats:\n\n"
-                        << io_service_.stats()->StatsString() << "\n\n"
-                        << "-----------------\n"
-                        << "Task execution event stats:\n"
-                        << task_execution_service_.stats()->StatsString() << "\n\n"
-                        << "-----------------\n"
-                        << "Task Event stats:\n"
-                        << task_event_buffer_->DebugString() << "\n";
+          RAY_LOG(INFO)
+              << "Event stats:\n\n"
+              << io_service_.stats()->StatsString() << "\n\n"
+              << "-----------------\n"
+              << "Task execution event stats:\n"
+              << task_execution_service_.stats()->StatsString() << "\n\n"
+              << "-----------------\n"
+              << (local_gc_service_
+                      ? "LocalGC event stats:\n" +
+                            local_gc_service_->GetIoService().stats()->StatsString() +
+                            "\n\n-----------------\n"
+                      : "")
+              << "Task Event stats:\n"
+              << task_event_buffer_->DebugString() << "\n";
         },
         event_stats_print_interval_ms,
         "CoreWorker.PrintEventStats");
@@ -4860,13 +4868,24 @@ void CoreWorker::HandleGetCoreWorkerStats(rpc::GetCoreWorkerStatsRequest request
 void CoreWorker::HandleLocalGC(rpc::LocalGCRequest request,
                                rpc::LocalGCReply *reply,
                                rpc::SendReplyCallback send_reply_callback) {
-  if (options_.gc_collect != nullptr) {
-    options_.gc_collect();
-    send_reply_callback(Status::OK(), nullptr, nullptr);
-  } else {
+  if (!options_.gc_collect) {
     send_reply_callback(
         Status::NotImplemented("GC callback not defined"), nullptr, nullptr);
+    return;
   }
+  if (local_gc_service_) {
+    // A Python callback (e.g. a log handler) may shut down and destroy this
+    // worker. The running thread keeps its event loop alive across the call.
+    auto &service = local_gc_service_->GetIoService();
+    auto collect = options_.gc_collect;
+    collect();
+    if (service.stopped()) {
+      return;
+    }
+  } else {
+    options_.gc_collect();
+  }
+  send_reply_callback(Status::OK(), nullptr, nullptr);
 }
 
 void CoreWorker::HandleSpillObjects(rpc::SpillObjectsRequest request,

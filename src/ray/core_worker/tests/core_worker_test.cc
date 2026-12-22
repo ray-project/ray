@@ -17,9 +17,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -60,6 +62,46 @@
 
 namespace ray {
 namespace core {
+
+TEST(LocalGCServiceTest, ExecutesNotificationsInOrderOnOneThread) {
+  std::promise<std::thread::id> first;
+  std::promise<std::thread::id> second;
+  auto started = first.get_future();
+  LocalGCService service;
+  service.GetIoService().post([&] { first.set_value(std::this_thread::get_id()); },
+                              "first");
+  service.GetIoService().post(
+      [&] {
+        EXPECT_EQ(started.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        second.set_value(std::this_thread::get_id());
+      },
+      "second");
+  auto done = second.get_future();
+  ASSERT_EQ(done.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  auto id = done.get();
+  EXPECT_NE(id, std::this_thread::get_id());
+  ASSERT_EQ(started.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_EQ(started.get(), id);
+}
+
+TEST(LocalGCServiceTest, ShutdownFromHandlerKeepsLoopAliveUntilThreadExits) {
+  auto service = std::make_unique<LocalGCService>();
+  auto &loop = service->GetIoService();
+  std::promise<void> posted;
+  std::promise<bool> stopped;
+  auto exited = stopped.get_future();
+  loop.post(
+      [&] {
+        posted.get_future().wait();
+        service.reset();
+        stopped.set_value_at_thread_exit(loop.stopped());
+      },
+      "shutdown");
+  loop.post([] { ADD_FAILURE() << "Handler started after shutdown"; }, "queued");
+  posted.set_value();
+  ASSERT_EQ(exited.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_TRUE(exited.get());
+}
 
 /// FakeRayletClient that captures PinObjectIDs callbacks for test control.
 class TestRayletClient : public rpc::FakeRayletClient {
@@ -192,8 +234,10 @@ class CoreWorkerTest : public ::testing::Test {
     auto core_worker_server =
         std::make_unique<rpc::GrpcServer>(WorkerTypeString(options.worker_type), 0, true);
     core_worker_server->RegisterService(
-        std::make_unique<rpc::CoreWorkerGrpcService>(
-            io_service_, *service_handler, /*max_active_rpcs_per_handler_=*/-1),
+        std::make_unique<rpc::CoreWorkerGrpcService>(io_service_,
+                                                     *service_handler,
+                                                     /*max_active_rpcs_per_handler=*/-1,
+                                                     io_service_),
         false /* token_auth */);
     core_worker_server->Run();
 
@@ -346,6 +390,7 @@ class CoreWorkerTest : public ::testing::Test {
         std::move(worker_context),
         io_service_,
         object_freed_callback_service_,
+        /*local_gc_service=*/nullptr,
         std::move(core_worker_client_pool),
         std::move(raylet_client_pool),
         std::move(periodical_runner),

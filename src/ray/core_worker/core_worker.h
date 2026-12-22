@@ -202,6 +202,7 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       std::unique_ptr<WorkerContext> worker_context,
       instrumented_io_context &io_service,
       instrumented_io_context &object_freed_callback_service,
+      std::unique_ptr<LocalGCService> local_gc_service,
       std::shared_ptr<rpc::CoreWorkerClientPool> core_worker_client_pool,
       std::shared_ptr<rpc::RayletClientPool> raylet_client_pool,
       std::shared_ptr<PeriodicalRunnerInterface> periodical_runner,
@@ -2090,6 +2091,9 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   std::shared_ptr<rpc::RayletClientPool> raylet_client_pool_;
 
   std::shared_ptr<PeriodicalRunnerInterface> periodical_runner_;
+
+  /// The RPC server borrows this loop for Python with background GC enabled.
+  std::unique_ptr<LocalGCService> local_gc_service_;
 
   /// RPC server used to receive tasks to execute.
   std::unique_ptr<rpc::GrpcServer> core_worker_server_;
