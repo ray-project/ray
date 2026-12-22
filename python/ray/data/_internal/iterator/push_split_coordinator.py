@@ -814,11 +814,14 @@ class PushSplitCoordinator:
                 # SplitCoordinator.get() (which also blocks in get_next).
                 self._coordinator_overhead_s += time.monotonic() - t0
         except StopIteration:
-            with self._lock:
-                aborted = self._epoch_aborted or epoch_id != self._cur_epoch
             if not stop.is_set():
                 try:
-                    self._publish_completed_epoch_schema(output_iterator, aborted)
+                    with self._lock:
+                        if epoch_id != self._cur_epoch:
+                            return
+                        self._publish_completed_epoch_schema(
+                            output_iterator, self._epoch_aborted
+                        )
                 except Exception:
                     logger.warning(
                         "Failed to publish completed epoch schema.", exc_info=True

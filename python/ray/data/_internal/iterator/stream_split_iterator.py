@@ -471,10 +471,14 @@ class SplitCoordinator:
             )
         except StopIteration:
             with self._lock:
-                output_iterator = self._output_iterator
-                aborted = self._epoch_aborted
+                # A prefetched get can outlive its epoch after an early exit.
+                # Keep the check and publication atomic with start_epoch().
+                if epoch_id != self._cur_epoch:
+                    return None
+                self._publish_completed_epoch_schema(
+                    self._output_iterator, self._epoch_aborted
+                )
                 num_rows = self._num_rows_dispatched[output_split_idx]
-            self._publish_completed_epoch_schema(output_iterator, aborted)
             logger.debug(
                 f"Split {output_split_idx} epoch {epoch_id} finished, dispatched "
                 f"{num_rows} rows."
@@ -493,8 +497,9 @@ class SplitCoordinator:
             # exceptions) to avoid stale backpressure data.
             if not returned_normally:
                 with self._lock:
-                    self._client_prefetched_bytes[output_split_idx] = 0
-                    self._report_prefetched_bytes_to_executor()
+                    if epoch_id == self._cur_epoch:
+                        self._client_prefetched_bytes[output_split_idx] = 0
+                        self._report_prefetched_bytes_to_executor()
             # Track overhead time in the instance variable
             self._coordinator_overhead_s += time.perf_counter() - start_time
 

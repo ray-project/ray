@@ -1075,6 +1075,45 @@ def test_streaming_split_reports_and_clears_prefetched_bytes(
         ), f"Split {split_idx} stale bytes after 2nd epoch: {bytes_val}"
 
 
+def test_streaming_split_stale_eof_preserves_active_schema_guard(restore_data_context):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from ray.data._internal.iterator.stream_split_iterator import SplitCoordinator
+
+    # Hold a prefetched get() until the next epoch starts.
+    pending = threading.Event()
+    release = threading.Event()
+
+    def delayed_eof(split_idx):
+        pending.set()
+        assert release.wait(timeout=10)
+        raise StopIteration
+
+    dataset = Mock(context=DataContext.get_current())
+    dataset._create_executor.return_value.is_alive.return_value = False
+    old, current = Mock(), Mock()
+    old.get_next.side_effect = delayed_eof
+    current._topology = {}
+    dataset._build_bundle_iterator.side_effect = [old, current]
+    coordinator = SplitCoordinator.__ray_metadata__.modified_class(dataset, 1, None)
+    epoch = coordinator.start_epoch(0)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(coordinator.get, epoch, 0)
+        try:
+            assert pending.wait(timeout=10)
+            coordinator.notify_split_finished(epoch, 0)
+            coordinator.start_epoch(0)
+            coordinator._client_prefetched_bytes[0] = 1234
+        finally:
+            release.set()
+        assert result.result(timeout=10) is None
+
+    assert coordinator._client_prefetched_bytes[0] == 1234
+    with pytest.raises(RuntimeError, match="Cannot call schema"):
+        coordinator.get_dataset_schema()
+
+
 def test_streaming_splits_schema_access(ray_start_regular_shared_2_cpus):
     ds = ray.data.range(20, override_num_blocks=4)
 
