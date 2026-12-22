@@ -35,7 +35,7 @@ If microcheck passes, you'll see a green checkmark on your PR. If it fails, you'
 
 `microcheck` runs on every commit, but the full test suite must pass before a PR can merge. Adding the `go` label triggers the full suite, and committers require the `go` tests to have passed before adding a PR to the merge queue.
 
-If you're a committer, add the `go` label to your PR once it's ready, then merge after the full suite passes. Clicking **Enable auto-merge** does both in one step: it adds the `go` label and merges the PR automatically once the suite passes. Pushing a new commit disables auto-merge, so re-enable it afterward. When you review an external contributor's PR, add the `go` label for them, since they can't add it themselves.
+If you're a committer, add the `go` label to your PR once it's ready, then merge after the full suite passes. To merge the PR automatically once the suite passes, also click **Enable auto-merge**. Enabling auto-merge doesn't add the `go` label, so add the label yourself. Pushing a new commit disables auto-merge, so re-enable it afterward. When you review an external contributor's PR, add the `go` label for them, since they can't add it themselves.
 
 If you're an external contributor, adding the `go` label and enabling auto-merge both require write access, so a committer runs the full suite and merges when your PR is ready.
 
