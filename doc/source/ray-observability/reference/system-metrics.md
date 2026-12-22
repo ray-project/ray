@@ -16,9 +16,9 @@ Starting with Ray 2.53+, the `WorkerId` label is no longer exported by default d
 
 You can restore or adjust label behavior using the environment variable `RAY_metric_cardinality_level`:
 
-- `legacy`: Preserve all labels. (This was the default behavior before Ray 2.53.)
+- `legacy`: Preserve all labels, except `WorkerId` on the task resource usage histograms. (This was the default behavior before Ray 2.53.)
 - `recommended`: Drop high-cardinality labels. Ray internally determines specific labels; currently this includes only `WorkerId`. (This is the default behavior since Ray 2.53.)
-- `low`: Same as `recommended`, but also drops the Name label for tasks and actors.
+- `low`: Same as `recommended`, but also drops the Name label for tasks and actors, and for task resource usage with OpenTelemetry metrics, the default.
 :::
 
 :::{note}
@@ -150,6 +150,18 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
 * - `ray_tasks`
   - `Name`, `State`, `IsRetry`
   - Current number of tasks (both remote functions and actor calls) by state. The State label (e.g., RUNNING, FINISHED, FAILED) describes the state of the task. See [rpc::TaskState](https://github.com/ray-project/ray/blob/e85355b9b593742b4f5cb72cab92051980fa73d3/src/ray/protobuf/common.proto#L583) for more information. The function/method name is available as the Name label. If the task was retried due to failure or reconstruction, the IsRetry label will be set to "1", otherwise "0".
+* - `ray_task_cpu_cores_avg`
+  - `Name`
+  - Histogram of the average number of CPU cores that each successful normal task used, including child processes. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_task_cpu_cores_peak`
+  - `Name`
+  - Histogram of the average number of CPU cores over each successful normal task's busiest second, estimated from samples every 100 ms. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_task_memory_growth_bytes`
+  - `Name`
+  - Histogram of how far the worker's memory, excluding the object store, rose above its level at the start of each successful normal task. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
+* - `ray_task_memory_peak_bytes`
+  - `Name`
+  - Histogram of the worker's peak memory, excluding the object store, while each successful normal task ran. Only exported if `RAY_enable_task_resource_usage=1` is set on every node. See {ref}`task-resource-usage`.
 * - `ray_actors`
   - `Name`, `State`
   - Current number of actors in each state described in [rpc::ActorTableData::ActorState](https://github.com/ray-project/ray/blob/b3799a53dcabd8d1a4d20f22faa98e781b0059c7/src/ray/protobuf/gcs.proto#L79). ALIVE has two sub-states: ALIVE_IDLE, and ALIVE_RUNNING_TASKS. An actor is considered ALIVE_IDLE if it is not running any tasks.

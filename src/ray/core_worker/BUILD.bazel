@@ -36,12 +36,14 @@ ray_cc_library(
         ":reference_counter",
         ":shutdown_coordinator",
         ":task_event_buffer",
+        ":task_resource_usage_metrics",
         "//src/ray/asio:instrumented_io_context",
         "//src/ray/common:metrics",
         "//src/ray/common:protobuf_utils",
         "//src/ray/core_worker/actor_management:actor_handle",
         "//src/ray/core_worker/actor_management:actor_manager",
         "//src/ray/core_worker/task_execution:task_receiver",
+        "//src/ray/core_worker/task_execution:task_resource_usage_tracker",
         "//src/ray/core_worker/task_submission:normal_task_submitter",
         "//src/ray/core_worker_rpc_client:core_worker_client",
         "//src/ray/core_worker_rpc_client:core_worker_client_pool",
@@ -334,6 +336,7 @@ ray_cc_library(
         ":memory_store",
         ":task_event_buffer",
         ":task_manager_interface",
+        ":task_resource_usage_metrics",
         "//src/ray/common:buffer",
         "//src/ray/common:id",
         "//src/ray/common:protobuf_utils",
@@ -488,5 +491,19 @@ ray_cc_library(
     visibility = ["//src/ray/raylet:__pkg__"],
     deps = [
         "//src/ray/stats:stats_metric",
+    ],
+)
+
+ray_cc_library(
+    name = "task_resource_usage_metrics",
+    srcs = ["task_resource_usage_metrics.cc"],
+    hdrs = ["task_resource_usage_metrics.h"],
+    visibility = [":__subpackages__"],
+    deps = [
+        "//src/ray/observability:metric_interface",
+        "//src/ray/protobuf:common_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/synchronization",
     ],
 )

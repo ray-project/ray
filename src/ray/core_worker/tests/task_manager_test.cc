@@ -266,6 +266,7 @@ class TaskManagerTest : public ::testing::Test {
             fake_task_by_state_counter_,
             fake_total_lineage_bytes_gauge_,
             fake_task_retry_submissions_counter_,
+            &task_resource_usage_metrics_,
             /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
             /*set_direct_transport_metadata=*/
             [](const ObjectID &, const std::string &) {},
@@ -335,6 +336,15 @@ class TaskManagerTest : public ::testing::Test {
   std::shared_ptr<CoreWorkerMemoryStore> store_;
   bool node_died_ = false;
   ray::observability::FakeRayEventRecorder fake_ray_event_recorder_;
+  // Declared before manager_, which refers to them, so that they outlive it.
+  // Owned by task_resource_usage_metrics_. Kept to read what it recorded.
+  ray::observability::FakeHistogram *fake_task_avg_cpu_cores_ =
+      new ray::observability::FakeHistogram();
+  TaskResourceUsageMetrics task_resource_usage_metrics_{
+      std::unique_ptr<ray::observability::FakeHistogram>(fake_task_avg_cpu_cores_),
+      std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>(),
+      std::make_unique<ray::observability::FakeHistogram>()};
   TaskManager manager_;
   int num_retries_ = 0;
   uint32_t last_delay_ms_ = 0;
@@ -353,6 +363,120 @@ class TaskManagerLineageTest : public TaskManagerTest {
  public:
   TaskManagerLineageTest() : TaskManagerTest(true, /*max_lineage_bytes=*/10000) {}
 };
+
+TEST_F(TaskManagerTest, TestRecordsResourceUsageOfSuccessfulTasksOnly) {
+  for (const std::string outcome : {"error", "canceled", "success"}) {
+    auto spec = CreateTaskHelper(1, {});
+    manager_.AddPendingTask(addr_, spec, "");
+    manager_.MarkDependenciesResolved(spec.TaskId());
+    manager_.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+    rpc::PushTaskReply reply;
+    auto return_object = reply.add_return_objects();
+    return_object->set_object_id(spec.ReturnId(0).Binary());
+    auto data = GenerateRandomBuffer();
+    return_object->set_data(data->Data(), data->Size());
+    reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+    if (outcome == "canceled") {
+      manager_.MarkTaskCanceled(spec.TaskId());
+    }
+    manager_.CompletePendingTask(
+        spec.TaskId(), reply, addr_, /*is_application_error=*/outcome == "error");
+    manager_.RecordMetrics();
+
+    const auto values = fake_task_avg_cpu_cores_->GetTagToValue();
+    if (outcome != "success") {
+      EXPECT_TRUE(values.empty()) << outcome;
+    } else {
+      ASSERT_EQ(values.size(), 1);
+      EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
+    }
+  }
+}
+
+// A worker with resource usage enabled can run a task for an owner without it.
+TEST_F(TaskManagerTest, TestIgnoresResourceUsageWhenDisabled) {
+  // Its own, since a TaskManager sets a callback on the reference counter that must not
+  // outlive it.
+  auto reference_counter = std::make_shared<ReferenceCounter>(
+      addr_,
+      publisher_.get(),
+      subscriber_.get(),
+      /*is_node_dead=*/[](const NodeID &) { return false; },
+      /*free_object_on_nodes_async=*/
+      [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
+      *std::make_shared<ray::observability::FakeGauge>(),
+      *std::make_shared<ray::observability::FakeGauge>(),
+      lineage_pinning_enabled_);
+  auto store =
+      std::make_shared<CoreWorkerMemoryStore>(io_context_.GetIoService(), clock_);
+  ray::observability::FakeRayEventRecorder recorder;
+  TaskManager manager(
+      *store,
+      *reference_counter,
+      /*put_in_local_plasma_callback=*/
+      [](const RayObject &, const ObjectID &) { return Status::OK(); },
+      [](TaskSpecification &, uint32_t) {},
+      [](const TaskSpecification &) { return false; },
+      [](const JobID &, const std::string &, const std::string &, double) {
+        return Status::OK();
+      },
+      /*max_lineage_bytes*/ 1024 * 1024,
+      *task_event_buffer_fake_.get(),
+      recorder,
+      [](const ActorID &) -> std::shared_ptr<ray::rpc::CoreWorkerClientInterface> {
+        return nullptr;
+      },
+      fake_gcs_client_,
+      fake_task_by_state_counter_,
+      fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
+      /*task_resource_usage_metrics=*/nullptr,
+      /*free_actor_object_callback=*/[](const ObjectID &) {},
+      /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
+      /*free_stale_unconsumed_generator_objects_async=*/
+      [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
+      /*clock=*/clock_);
+  auto spec = CreateTaskHelper(1, {});
+  manager.AddPendingTask(addr_, spec, "");
+  manager.MarkDependenciesResolved(spec.TaskId());
+  manager.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+  rpc::PushTaskReply reply;
+  auto return_object = reply.add_return_objects();
+  return_object->set_object_id(spec.ReturnId(0).Binary());
+  auto data = GenerateRandomBuffer();
+  return_object->set_data(data->Data(), data->Size());
+  reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  // The owner has nothing to record the usage in, so it completes the task without it.
+  manager.CompletePendingTask(spec.TaskId(), reply, addr_, false);
+  manager.RecordMetrics();
+  EXPECT_FALSE(manager.IsTaskPending(spec.TaskId()));
+}
+
+// A worker that dies reports nothing, so the attempt after it is the task's first
+// execution and counts.
+TEST_F(TaskManagerTest, TestRecordsResourceUsageOfARetryAfterASystemFailure) {
+  auto spec = CreateTaskHelper(1, {});
+  manager_.AddPendingTask(addr_, spec, "", /*max_retries=*/1);
+  manager_.FailOrRetryPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
+  ASSERT_TRUE(manager_.IsTaskPending(spec.TaskId()));
+  ASSERT_EQ(num_retries_, 1);
+
+  rpc::PushTaskReply reply;
+  auto return_object = reply.add_return_objects();
+  return_object->set_object_id(spec.ReturnId(0).Binary());
+  auto data = GenerateRandomBuffer();
+  return_object->set_data(data->Data(), data->Size());
+  reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  manager_.CompletePendingTask(
+      spec.TaskId(), reply, addr_, /*is_application_error=*/false);
+  manager_.RecordMetrics();
+
+  const auto values = fake_task_avg_cpu_cores_->GetTagToValue();
+  ASSERT_EQ(values.size(), 1);
+  EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
+}
 
 TEST_F(TaskManagerTest, TestRecordMetrics) {
   rpc::Address caller_address;
@@ -1580,6 +1704,38 @@ TEST_F(TaskManagerLineageTest, TestResubmitTask) {
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
 }
 
+// Lineage reconstruction runs a finished task again to recover its results. The task
+// already counted, so the usage of that run must not.
+TEST_F(TaskManagerLineageTest, TestRecordsResourceUsageOfTheFirstExecutionOnly) {
+  rpc::Address caller_address;
+  auto spec = CreateTaskHelper(1, {});
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/1);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+  rpc::PushTaskReply reply;
+  auto return_object = reply.add_return_objects();
+  return_object->set_object_id(spec.ReturnId(0).Binary());
+  auto data = GenerateRandomBuffer();
+  return_object->set_data(data->Data(), data->Size());
+  return_object->set_in_plasma(true);
+  reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  manager_.CompletePendingTask(spec.TaskId(), reply, rpc::Address(), false);
+
+  std::vector<ObjectID> resubmitted_task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps), std::nullopt);
+  reply.mutable_resource_usage()->set_avg_cpu_cores(2.5);
+  manager_.CompletePendingTask(spec.TaskId(), reply, rpc::Address(), false);
+  manager_.RecordMetrics();
+
+  // The fake keeps the last value recorded.
+  const auto values = fake_task_avg_cpu_cores_->GetTagToValue();
+  ASSERT_EQ(values.size(), 1);
+  EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
+  // Lets the task manager release the task's lineage.
+  reference_counter_->RemoveLocalReference(spec.ReturnId(0), nullptr);
+}
+
 TEST_F(TaskManagerLineageTest, TestResubmitTaskWithTensorTransportFails) {
   rpc::Address caller_address;
   ObjectID dep = ObjectID::FromRandom();
@@ -1959,6 +2115,7 @@ TEST_F(TaskManagerTest, PlasmaPut_ObjectStoreFull_FailsTaskAndWritesError) {
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
       fake_task_retry_submissions_counter_,
+      &task_resource_usage_metrics_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -2034,6 +2191,7 @@ TEST_F(TaskManagerTest, PlasmaPut_TransientFull_RetriesThenSucceeds) {
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
       fake_task_retry_submissions_counter_,
+      &task_resource_usage_metrics_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -2107,6 +2265,7 @@ TEST_F(TaskManagerTest, DynamicReturn_PlasmaPutFailure_FailsTaskImmediately) {
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
       fake_task_retry_submissions_counter_,
+      &task_resource_usage_metrics_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -5855,6 +6014,7 @@ TEST_F(TaskManagerTest, TestRetryErrorMessageSentToCallback) {
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
       fake_task_retry_submissions_counter_,
+      &task_resource_usage_metrics_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -5947,6 +6107,7 @@ TEST_F(TaskManagerTest, TestErrorLogWhenPushErrorCallbackFails) {
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
       fake_task_retry_submissions_counter_,
+      &task_resource_usage_metrics_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/

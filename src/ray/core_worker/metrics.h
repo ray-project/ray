@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <cmath>
 #include <memory>
+#include <vector>
 
 #include "ray/stats/metric.h"
 #include "ray/stats/percentile_metric.h"
@@ -122,6 +124,81 @@ GetSchedulerPlacementTimePercentileMsMetric() {
       /*unit=*/"ms",
       /*max_expected_value=*/10000.0,
       /*num_buckets=*/128);
+}
+
+// The histograms of the resources that tasks use, which the task's owner records by task
+// name when RAY_enable_task_resource_usage is on. Keep their names in sync with
+// TASK_RESOURCE_USAGE_METRICS in python/ray/_private/telemetry/metric_cardinality.py, so
+// that the metrics agent merges the series of all workers on a node.
+
+/// Slightly above the usual core counts, because a task that keeps one core busy uses a
+/// bit more than one in total. With a bound at 1, it would look like it needs 1.5.
+inline std::vector<double> GetTaskCpuCoresBoundaries() {
+  return {
+      0.1, 0.25, 0.5, 0.75, 1.1, 1.5, 2.2, 3.3, 4.4, 6.6, 8.8, 13, 17.6, 26, 35, 50, 70};
+}
+
+/// 64 MiB to 512 GiB. Each is 1.41 times the previous one, which limits how far off a
+/// percentile computed from the buckets can be.
+inline std::vector<double> GetTaskMemoryBytesBoundaries() {
+  std::vector<double> boundaries;
+  for (int i = 0; i <= 26; i++) {
+    boundaries.push_back(std::round(64.0 * 1024 * 1024 * std::pow(2, i / 2.0)));
+  }
+  return boundaries;
+}
+
+inline ray::stats::Histogram GetTaskCpuCoresAvgHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"task_cpu_cores_avg",
+      /*description=*/
+      "Average number of CPU cores that a task used, including its child processes.",
+      /*unit=*/"",
+      /*boundaries=*/GetTaskCpuCoresBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetTaskCpuCoresPeakHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"task_cpu_cores_peak",
+      /*description=*/"Number of CPU cores that a task used in its busiest second.",
+      /*unit=*/"",
+      /*boundaries=*/GetTaskCpuCoresBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetTaskMemoryGrowthBytesHistogramMetric() {
+  // Many tasks grow the worker's memory by nothing or by a few MiB. Without buckets
+  // below 64 MiB, a percentile of such growth would come out near 61 MiB, because
+  // Prometheus places values evenly within a bucket.
+  std::vector<double> boundaries = {0};
+  for (int mib = 1; mib < 64; mib *= 2) {
+    boundaries.push_back(mib * 1024.0 * 1024);
+  }
+  const std::vector<double> memory_boundaries = GetTaskMemoryBytesBoundaries();
+  boundaries.insert(boundaries.end(), memory_boundaries.begin(), memory_boundaries.end());
+  return ray::stats::Histogram{
+      /*name=*/"task_memory_growth_bytes",
+      /*description=*/
+      "How far the worker's memory, excluding the object store, rose above its level "
+      "at the start of a task.",
+      /*unit=*/"bytes",
+      /*boundaries=*/boundaries,
+      /*tag_keys=*/{"Name"},
+  };
+}
+
+inline ray::stats::Histogram GetTaskMemoryPeakBytesHistogramMetric() {
+  return ray::stats::Histogram{
+      /*name=*/"task_memory_peak_bytes",
+      /*description=*/
+      "Peak memory of the worker, excluding the object store, while a task ran.",
+      /*unit=*/"bytes",
+      /*boundaries=*/GetTaskMemoryBytesBoundaries(),
+      /*tag_keys=*/{"Name"},
+  };
 }
 
 }  // namespace core
