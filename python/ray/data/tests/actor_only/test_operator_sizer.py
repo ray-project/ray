@@ -129,6 +129,8 @@ from ray.util.scheduling_strategies import (
 _NODE_ID_KEY = "ray.io/node-id"
 # An upscale ask larger than anything fits: the grant is then how many fit.
 _ALL = 1_000
+# Queued input deep enough that the upscale ceiling never cuts an upscale.
+_DEEP_BACKLOG = 10_000
 
 
 def _granted(ledger, op, want: int) -> int:
@@ -1519,7 +1521,7 @@ def test_warmup_share_survives_float_division():
     # (4.1 - 0.1) * 0.8 / 0.1 is 31.999... in floating point; truncating it
     # would leave the pool one actor short of its 32-actor share.
     op = _FakeOp("op", _FakePool(min_size=1, max_size=100, cpu=0.1, running=1))
-    sizer, topo = _bootstrapped(op, cpu=4.1, gpu=0.0)
+    sizer, topo = _bootstrapped(op, enqueued=_DEEP_BACKLOG, cpu=4.1, gpu=0.0)
     assert _tick(sizer)[op].delta == 31
 
 
@@ -1553,7 +1555,11 @@ def test_warmup_pg_ops_share_their_placement_group():
     for op in pg_ops:
         op.metrics.num_task_outputs_generated = 1
     sizer, _ = _bootstrapped(
-        *pg_ops, plain, view=view, pg_bundles_by_id=pg_bundles_by_id
+        *pg_ops,
+        plain,
+        enqueued=_DEEP_BACKLOG,
+        view=view,
+        pg_bundles_by_id=pg_bundles_by_id,
     )
     result = sizer.decide()
     # (10 GPU - 2 floors) * 0.8 / 2 = 3.2 -> target 3 -> +2 each.
@@ -1571,7 +1577,7 @@ def test_warmup_is_upscale_only_and_holds_while_pending():
 
     # A granted upscale that is still pending is not re-requested.
     op = _FakeOp("A", _FakePool(min_size=1, max_size=500, cpu=1, running=1))
-    sizer, topo = _bootstrapped(op, cpu=100.0)
+    sizer, topo = _bootstrapped(op, enqueued=_DEEP_BACKLOG, cpu=100.0)
     delta = _tick(sizer)[op].delta
     assert delta > 0
     op._pool.pending = delta
@@ -1807,10 +1813,10 @@ def test_completed_op_released_with_force():
 
 
 def test_source_op_not_released_at_startup():
-    # A source op with an empty input queue must warm up, never be treated as
-    # done and force-released.
+    # A source op that has produced nothing yet must warm up, never be
+    # treated as done and force-released.
     src = _FakeOp("ReadFiles", _FakePool(min_size=1, max_size=500, cpu=1, running=4))
-    sizer, topo = _bootstrapped(src, cpu=100.0)
+    sizer, topo = _bootstrapped(src, enqueued=_DEEP_BACKLOG, cpu=100.0)
     req = _tick(sizer)[src]
     assert req.delta > 0 and not req.force
 
