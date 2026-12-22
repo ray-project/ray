@@ -249,6 +249,8 @@ To compare what the router expected with what the engine did, set `RAY_SERVE_LLM
   "actual": {
     "active_requests": 9,
     "cached_tokens": 3968,
+    "gpu_cached_tokens": 1024,
+    "external_cached_tokens": 2944,
     "output_tokens": 256,
     "queue_ms": 412.5,
     "prefill_ms": 38.1,
@@ -272,14 +274,15 @@ The `actual` fields describe what the engine observed:
 | Field | Description |
 | --- | --- |
 | `active_requests` | Requests already running or waiting in the engine when this one arrived. |
-| `cached_tokens` | Prompt tokens the engine reused. |
+| `cached_tokens` | Prompt tokens the engine reused, from any cache. |
+| `gpu_cached_tokens`, `external_cached_tokens` | How many of those came from the replica's own prefix cache, and how many a KV connector loaded, for example from CPU memory or a shared KV store. Present only if your vLLM version reports them. |
 | `output_tokens` | Tokens the engine generated. |
 | `queue_ms`, `prefill_ms` | Time the request waited in the engine's queue, and time from its first scheduling to its first token. |
 | `ttft_ms` | Time from the request's arrival at the engine to its first token. |
 
 Use the line to find the cause of a slow request:
 
-- **Stale cache view**: `cached_tokens` is much lower in `actual` than in `predicted`.
+- **Stale cache view**: `cached_tokens` is much lower in `actual` than in `predicted`. With a shared KV store that the router doesn't track, compare `gpu_cached_tokens` with the prediction instead. The store fills in what the replica lost, so the total still looks right.
 - **Stale load view**: `active_requests` is much higher in `actual` than in `predicted`.
 - **Request sent to a busy replica**: `queue_ms` is high while `idle_replicas` is above 0. A pinned session can cause this.
 

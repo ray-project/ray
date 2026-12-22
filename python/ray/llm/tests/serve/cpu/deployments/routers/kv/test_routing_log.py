@@ -5,6 +5,7 @@ import contextlib
 import json
 import sys
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -49,6 +50,14 @@ REPLICA_IDS = ["r0", "r1"]
 SESSION_ID = "alice@example.com"
 PROMPT_LEN = 64
 ENGINE_REQUESTS = 3
+# What the engine reports for _engine_outputs.
+OBSERVED = {
+    "cached_tokens": 48,
+    "output_tokens": 3,
+    "queue_ms": 20.0,
+    "prefill_ms": 30.0,
+    "ttft_ms": 60.0,
+}
 
 
 class _Tracker(KVTokenTracker):
@@ -130,7 +139,7 @@ async def _route(llm_router: LLMRouter) -> dict:
     return await llm_router.route(request)
 
 
-def _engine_outputs(num_tokens: int):
+def _engine_outputs(num_tokens: int, cached_split: dict):
     """One output per token, with metrics that vLLM updates as it generates."""
     stats = RequestStateStats(
         queued_ts=10.0,
@@ -138,6 +147,7 @@ def _engine_outputs(num_tokens: int):
         first_token_ts=10.05,
         first_token_latency=0.06,
     )
+    vars(stats).update(cached_split)
     for i in range(num_tokens):
         stats.num_generation_tokens += 1
         yield RequestOutput(
@@ -160,11 +170,11 @@ def _engine_outputs(num_tokens: int):
         )
 
 
-async def _serve(headers: dict, **engine_kwargs) -> list:
+async def _serve(headers: dict, cached_split: Optional[dict] = None, **engine_kwargs):
     """Send a request with ``headers`` to an LLMServer's app and return the lines
-    it logs."""
+    it logs. ``cached_split`` holds stats that only some vLLM versions have."""
     engine = enable_token_tracking(MockAsyncLLM, MagicMock())(
-        _engine_outputs(num_tokens=3), **engine_kwargs
+        _engine_outputs(3, cached_split or {}), **engine_kwargs
     )
     engine.output_processor = MagicMock()
     engine.output_processor.get_num_unfinished_requests.return_value = ENGINE_REQUESTS
@@ -201,19 +211,27 @@ async def _serve(headers: dict, **engine_kwargs) -> list:
 @pytest.mark.parametrize(
     "engine_kwargs, observed",
     [
-        (
+        pytest.param(
             {},
-            {
-                "cached_tokens": 48,
-                "output_tokens": 3,
-                "queue_ms": 20.0,
-                "prefill_ms": 30.0,
-                "ttft_ms": 60.0,
-            },
+            OBSERVED,
+            id="finished",
+            marks=pytest.mark.skipif(
+                hasattr(RequestStateStats, "num_local_cached_tokens"),
+                reason="This vLLM always splits the cached tokens.",
+            ),
         ),
-        ({"error_after": 0}, {}),
+        pytest.param(
+            {
+                "cached_split": {
+                    "num_local_cached_tokens": 16,
+                    "num_external_cached_tokens": 32,
+                }
+            },
+            {**OBSERVED, "gpu_cached_tokens": 16, "external_cached_tokens": 32},
+            id="finished-with-cached-split",
+        ),
+        pytest.param({"error_after": 0}, {}, id="failed-before-first-token"),
     ],
-    ids=["finished", "failed-before-first-token"],
 )
 async def test_joins_prediction_with_observation(monkeypatch, engine_kwargs, observed):
     """The second turn of a session goes to the replica that serves the first,

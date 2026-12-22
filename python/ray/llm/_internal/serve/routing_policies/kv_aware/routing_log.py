@@ -105,13 +105,20 @@ class EngineObservation:
         observed["cached_tokens"] = self.first_output.num_cached_tokens
         stats = self.first_output.metrics
         # None when the engine runs without stats (log_engine_metrics: false).
-        if stats is not None:
+        if stats is None:
+            return observed
+        # Only some vLLM versions split the total.
+        if hasattr(stats, "num_local_cached_tokens"):
             observed.update(
-                output_tokens=stats.num_generation_tokens,
-                queue_ms=round((stats.scheduled_ts - stats.queued_ts) * 1000, 1),
-                prefill_ms=round((stats.first_token_ts - stats.scheduled_ts) * 1000, 1),
-                ttft_ms=round(stats.first_token_latency * 1000, 1),
+                gpu_cached_tokens=stats.num_local_cached_tokens,
+                external_cached_tokens=stats.num_external_cached_tokens,
             )
+        observed.update(
+            output_tokens=stats.num_generation_tokens,
+            queue_ms=round((stats.scheduled_ts - stats.queued_ts) * 1000, 1),
+            prefill_ms=round((stats.first_token_ts - stats.scheduled_ts) * 1000, 1),
+            ttft_ms=round(stats.first_token_latency * 1000, 1),
+        )
         return observed
 
 
