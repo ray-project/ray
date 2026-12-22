@@ -82,6 +82,17 @@ PER_ACTOR_INPUT_BACKPRESSURE_LIMIT: int = env_integer(
     2,  # roughly 2 * 128MiB = 256 MiB
 )
 
+# Task duration (seconds) at or above which the actor-only sizer keeps an
+# actor pool at ``max_concurrency`` tasks per actor for the whole run. Every
+# pool starts there; once the op's first task durations are in, a pool with
+# shorter tasks moves to its configured ``max_tasks_in_flight_per_actor``. A
+# task queued behind a running one can't move to an actor that becomes ready
+# later, so slow tasks don't queue. ``None`` gives every pool its configured
+# limit from the start.
+ACTOR_ONLY_SLOW_TASK_THRESHOLD_S: Optional[float] = env_float(
+    "RAY_DATA_ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", 10
+)
+
 # Seconds a PENDING actor may stay not-ready before the pool releases it,
 # kills the handle, and frees its claim for re-placement. Covers pendings that
 # can never resolve: an actor pinned (hard node affinity) to a node that went
@@ -107,11 +118,6 @@ SIZER_CADENCE_S: float = env_float("RAY_DATA_SIZER_CADENCE_S", 2.0)
 # Warmup equal-share: fraction of the allocation shared out across autoscaled
 # operators; the rest is headroom for the sizing policy to upscale into.
 SIZER_RESERVATION_RATIO: float = env_float("RAY_DATA_SIZER_RESERVATION_RATIO", 0.8)
-
-# Backlog-target utilization divisor: once every upstream op has completed,
-# an op upscales to at most its remaining backlog's actor count divided by
-# this. Matches the standard actor autoscaler's default upscaling threshold.
-SIZER_UTIL_THRESHOLD: float = env_float("RAY_DATA_SIZER_UTIL_THRESHOLD", 1.75)
 
 # Step sizes after warmup. An op's first upscale multiplies its size by
 # 1 + SIZER_UPSCALE_STEP and its first downscale by 1 - SIZER_DOWNSCALE_STEP.

@@ -22,6 +22,11 @@ rule (``OpRule``):
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
 
+Every upscale but UPSCALE_TO_MIN is cut to the op's upscale ceiling
+(``ceiling.upscale_ceiling``), in every phase: its serving actors plus the
+actors its queued tasks need. An op with nothing queued does not grow, so a
+downstream op in warmup grows as its input arrives.
+
 UPSCALE_TO_WARMUP_SHARE asks for the op's warmup share minus its committed
 size, recomputed every tick and cut to the upscale ceiling. Because the delta
 is recomputed every tick, an op that falls short keeps asking: a hold that
@@ -30,7 +35,8 @@ expired, a static-PG op (it holds no room), or an allocation that grew.
 
 Every op starts Held with its warmup share reserved
 (``OperatorSizer._reserve_for_held_ops``). On the tick an op leaves Held,
-UPSCALE_RELEASED_HOLD pays out the hold with the same request. It fires in
+UPSCALE_RELEASED_HOLD pays out the hold with the same request, cut to the
+upscale ceiling; the rest of the hold goes back to the free map. It fires in
 either phase (after warmup, only for a release after the warmup timeout),
 and it ranks right after min sizes, ahead of every other upscale: the room
 the op held is handed back to the free map that tick, and another op must
@@ -599,11 +605,12 @@ def _cap_at_ceiling(
     want: Optional[ActorPoolScalingRequest],
     ctx: DecisionContext,
 ) -> Optional[ActorPoolScalingRequest]:
-    """Cut an upscale to ``op``'s upscale ceiling, or None if it is there."""
+    """Cut an upscale to ``op``'s upscale ceiling, or None if the op is
+    already there."""
     if want is None or want.delta <= 0:
         return want
     allowed = (
-        upscale_ceiling(op=op, op_state=ctx.topology.get(op))
+        upscale_ceiling(op=op, op_state=ctx.topology[op])
         - op.actor_pool.committed_size()
     )
     if allowed <= 0:

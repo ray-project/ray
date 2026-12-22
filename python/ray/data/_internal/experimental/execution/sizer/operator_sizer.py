@@ -27,9 +27,11 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
 )
 
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.execution_flags import (
     SIZER_CADENCE_S,
     SIZER_WARMUP_TIMEOUT_S,
@@ -181,6 +183,9 @@ class OperatorSizer:
             profiles=self._profiles, clock=self._clock
         )
         self._critical_ops = critical_ops(topology)
+        # Ops whose tasks-in-flight limit is set for the rest of the run.
+        self._tasks_in_flight_decided: Set[ExperimentalActorPoolMapOperator] = set()
+        self._limit_tasks_in_flight()
 
     # --- one sizing evaluation ------------------------------------------------
 
@@ -254,8 +259,9 @@ class OperatorSizer:
         Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
     ]:
         """Reserve room, take the bottleneck snapshot, advance the phase, then
-        evict, decide, apply. Returns the evictions and every request applied,
-        evictions included."""
+        evict, decide, apply, then set the tasks-in-flight limit of each op
+        whose task durations came in. Returns the evictions and every request
+        applied, evictions included."""
         bottleneck_snapshot = self._prepare_tick(snapshot=snapshot)
         evicted = self._evict(snapshot=snapshot)
         decisions = self._decide(
@@ -264,6 +270,7 @@ class OperatorSizer:
             evicted_ops=evicted.keys(),
         )
         applied = self._apply(snapshot=snapshot, evicted=evicted, decisions=decisions)
+        self._limit_tasks_in_flight()
         return evicted, applied
 
     @timed("prepare")
@@ -369,6 +376,38 @@ class OperatorSizer:
             )
             op.actor_pool.scale(req)
         return requests
+
+    def _limit_tasks_in_flight(self) -> None:
+        """Set each pool's tasks in flight per actor, once per op.
+
+        An op starts at its ``max_concurrency`` seats per actor, so no task
+        waits behind a running one. Once ``sampled_task_duration_s`` is known,
+        an op with tasks shorter than ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``
+        moves to its configured ``max_tasks_in_flight_per_actor`` for the rest
+        of the run; an op with slower tasks stays at its seats. A queued task
+        can't move to an actor that becomes ready later, and for a slow task
+        that wait costs more than the input fetch the queue overlaps.
+
+        An op whose configured limit is no more than its seats, or any op
+        while the threshold is unset, takes its configured limit at once.
+        """
+        threshold = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+        for op in self._profiles.actor_pool_ops:
+            if op in self._tasks_in_flight_decided:
+                continue
+            pool = op.actor_pool
+            configured = pool.max_tasks_in_flight_per_actor()
+            seats = pool.slots_per_actor()
+            duration_s = op.sampled_task_duration_s()
+            if threshold is None or configured <= seats:
+                limit = configured
+            elif duration_s is None:
+                pool.cap_tasks_in_flight_per_actor(seats)
+                continue
+            else:
+                limit = configured if duration_s < threshold else seats
+            pool.cap_tasks_in_flight_per_actor(limit)
+            self._tasks_in_flight_decided.add(op)
 
     # --- phase ------------------------------------------------------------------
 
