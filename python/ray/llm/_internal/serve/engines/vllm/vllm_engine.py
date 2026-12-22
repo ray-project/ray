@@ -51,6 +51,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     TranscriptionResponse,
 )
 from ray.llm._internal.serve.core.engine.protocol import LLMEngine
+from ray.llm._internal.serve.core.ingress.middleware import get_allowed_origins
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
 from ray.llm._internal.serve.engines.vllm.model_express import (
     is_model_express,
@@ -385,11 +386,16 @@ class VLLMEngine(LLMEngine):
         if hasattr(self._engine_client, "get_supported_tasks"):
             supported_tasks = await self._engine_client.get_supported_tasks()
 
+        # vLLM answers CORS itself, so it also needs the origins that are
+        # trusted through RAY_SERVE_LLM_CORS_ALLOWED_ORIGINS.
+        args = argparse.Namespace(**vars(self._vllm_args))
+        args.allowed_origins = get_allowed_origins([self.llm_config])
+
         # Pass model_config so vLLM mounts the pooling routers (/pooling, /classify,
         # /embed, /score) on the native ASGI app to enable direct streaming for pooling
         # classify, embed, and score.
         app = build_app(
-            self._vllm_args,
+            args,
             supported_tasks=supported_tasks,
             model_config=self._engine_client.model_config,
         )
