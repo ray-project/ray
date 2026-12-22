@@ -219,12 +219,21 @@ class CheckpointManager(abc.ABC):
         )
         self._data_context = data_context
         self._num_checkpointed_ids: Optional[int] = None
+        self._checkpoint_committed_size_bytes: Optional[int] = None
 
     @property
     def num_checkpointed_ids(self) -> Optional[int]:
-        """Number of IDs in the checkpoint this manager loaded, for usage stats.
-        ``None`` before a load, and from managers that don't record it."""
+        """Number of IDs in the checkpoint this manager loaded. ``None`` before
+        a load, and from managers that don't record it."""
         return self._num_checkpointed_ids
+
+    @property
+    def checkpoint_committed_size_bytes(self) -> Optional[int]:
+        """On-disk size in bytes of the committed checkpoint files under
+        ``checkpoint_path``, before any partition filter. ``None`` before a
+        load, when the filesystem doesn't report sizes, and from managers that
+        don't record it."""
+        return self._checkpoint_committed_size_bytes
 
     def load_checkpoint(
         self,
@@ -323,15 +332,22 @@ class CheckpointManager(abc.ABC):
                 allow_not_found=True,
             )
         )
-        committed_checkpoint_paths = [
-            entry.path
+        committed_checkpoint_entries = [
+            entry
             for entry in entries
             if entry.type == FileType.File
             and entry.path.endswith(".parquet")
             and not entry.path.endswith(f"{PENDING_CHECKPOINT_SUFFIX}.parquet")
         ]
-        if not committed_checkpoint_paths:
+        if not committed_checkpoint_entries:
             return None
+        committed_checkpoint_paths = [
+            entry.path for entry in committed_checkpoint_entries
+        ]
+        sizes = [entry.size for entry in committed_checkpoint_entries]
+        self._checkpoint_committed_size_bytes = (
+            None if any(size is None for size in sizes) else sum(sizes)
+        )
 
         # Read explicit committed files so pending checkpoints can't filter rows
         # when a sink doesn't provide a data-file directory for cleanup.

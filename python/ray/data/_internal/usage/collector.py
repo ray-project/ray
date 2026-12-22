@@ -146,6 +146,10 @@ class CheckpointInfo:
     # (duplicates included); ``generated_id_column`` counts distinct committed
     # rows. ``None`` from a custom checkpoint manager that doesn't report it.
     checkpoint_num_committed_ids: Optional[int] = None
+    # On-disk size in bytes of the committed checkpoint files under
+    # ``checkpoint_path`` (before any partition filter), for both checkpoint
+    # modes. ``None`` when unavailable.
+    checkpoint_committed_size_bytes: Optional[int] = None
     # ``generated_id_column`` checkpoints (DSv2 Parquet-scanner reads): number of
     # files or row groups the loaded checkpoint records as fully committed. ``None``
     # for ``id_column`` checkpoints.
@@ -422,15 +426,23 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
             checkpoint_num_committed_ids=(
                 callback.num_checkpointed_ids if restored else 0
             ),
+            checkpoint_committed_size_bytes=(
+                callback.checkpoint_committed_size_bytes if restored else 0
+            ),
             checkpoint_num_done_read_units=num_done,
             checkpoint_num_partial_row_groups=num_partial,
         )
     if not callback.id_checkpoint_restored:
-        return CheckpointInfo(checkpoint_restored=False, checkpoint_num_committed_ids=0)
+        return CheckpointInfo(
+            checkpoint_restored=False,
+            checkpoint_num_committed_ids=0,
+            checkpoint_committed_size_bytes=0,
+        )
     assert callback.id_checkpoint_restored
     return CheckpointInfo(
         checkpoint_restored=True,
         checkpoint_num_committed_ids=callback.num_checkpointed_ids,
+        checkpoint_committed_size_bytes=callback.checkpoint_committed_size_bytes,
     )
 
 

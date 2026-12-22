@@ -178,8 +178,8 @@ _COMPACTED_CHECKPOINT_SCHEMA = pa.schema(
     ]
 )
 
-# Loaded compacted rows also carry each unit's committed-row count, which
-# usage stats sum. It is dropped before turning the table into a checkpoint.
+# Loaded compacted rows also carry each unit's committed-row count. It is
+# dropped before turning the table into a checkpoint.
 _COMPACTED_CHECKPOINT_LOAD_SCHEMA = _COMPACTED_CHECKPOINT_SCHEMA.append(
     pa.field("num_committed_rows", pa.int64())
 )

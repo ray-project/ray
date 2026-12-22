@@ -343,40 +343,65 @@ def test_checkpoint_settings_off_without_checkpointed_write(
     assert context["checkpoint_write_num_threads"] is None
 
 
-def _resume_twice(monkeypatch, mock_record, write, **config_kwargs):
+def _resume_twice(monkeypatch, mock_record, write, checkpoint_path, **config_kwargs):
     """Run ``write`` twice, the second time resuming from the first run's
-    checkpoint, and return the checkpoint info each run recorded."""
-    for _ in range(2):
+    checkpoint. Returns the checkpoint info each run recorded and the size of
+    the checkpoint files left by the first run for the second to load."""
+    size_bytes = 0
+    for run in range(2):
         # A fresh config per run, like a resumed job: a successful run turns
         # off restoring on the config it ran with.
         monkeypatch.setattr(
             ray.data.DataContext.get_current(),
             "checkpoint_config",
-            CheckpointConfig(delete_checkpoint_on_success=False, **config_kwargs),
+            CheckpointConfig(
+                delete_checkpoint_on_success=False,
+                checkpoint_path=str(checkpoint_path),
+                **config_kwargs,
+            ),
         )
         write()
+        if run == 0:
+            size_bytes = _checkpoint_committed_size_bytes(checkpoint_path)
     _, payload_json = mock_record[-1]
-    return [
+    infos = [
         e["performance"]["checkpoint"]
         for e in json.loads(payload_json)["executions"]
         if "checkpoint" in e.get("performance", {})
     ]
+    return infos, size_bytes
+
+
+def _checkpoint_committed_size_bytes(path):
+    return sum(
+        f.stat().st_size
+        for f in path.rglob("*.parquet")
+        if not f.name.endswith(".pending.parquet")
+    )
 
 
 def test_checkpoint_restore_recorded_for_id_column(
     reset_collector, mock_record, tmp_path, monkeypatch
 ):
     """The resumed run loads the 10 IDs the first run committed."""
-    infos = _resume_twice(
+    infos, size_bytes = _resume_twice(
         monkeypatch,
         mock_record,
         lambda: ray.data.range(10).write_parquet(str(tmp_path / "out")),
+        tmp_path / "ckpt",
         id_column="id",
-        checkpoint_path=str(tmp_path / "ckpt"),
     )
     assert infos == [
-        {"checkpoint_restored": False, "checkpoint_num_committed_ids": 0},
-        {"checkpoint_restored": True, "checkpoint_num_committed_ids": 10},
+        {
+            "checkpoint_restored": False,
+            "checkpoint_num_committed_ids": 0,
+            "checkpoint_committed_size_bytes": 0,
+        },
+        {
+            "checkpoint_restored": True,
+            "checkpoint_num_committed_ids": 10,
+            "checkpoint_committed_size_bytes": size_bytes,
+        },
     ]
 
 
@@ -387,23 +412,25 @@ def test_checkpoint_restore_recorded_for_generated_id_column(
     src = tmp_path / "src"
     src.mkdir()
     pq.write_table(pa.table({"x": range(10)}), src / "data.parquet")
-    infos = _resume_twice(
+    infos, size_bytes = _resume_twice(
         monkeypatch,
         mock_record,
         lambda: ray.data.read_parquet(str(src)).write_parquet(str(tmp_path / "out")),
+        tmp_path / "ckpt",
         generated_id_column="generated_id",
-        checkpoint_path=str(tmp_path / "ckpt"),
     )
     assert infos == [
         {
             "checkpoint_restored": False,
             "checkpoint_num_committed_ids": 0,
+            "checkpoint_committed_size_bytes": 0,
             "checkpoint_num_done_read_units": 0,
             "checkpoint_num_partial_row_groups": 0,
         },
         {
             "checkpoint_restored": True,
             "checkpoint_num_committed_ids": 10,
+            "checkpoint_committed_size_bytes": size_bytes,
             "checkpoint_num_done_read_units": 1,
             "checkpoint_num_partial_row_groups": 0,
         },

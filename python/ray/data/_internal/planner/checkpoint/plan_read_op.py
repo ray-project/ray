@@ -47,7 +47,7 @@ def create_checkpoint_filter_op(
         data_file_filesystem: Filesystem for data files. Defaults to the
             checkpoint filesystem if not provided.
         checkpoint_callback: The execution's checkpoint callback, on which
-            this records a loaded checkpoint for usage stats.
+            this records the loaded checkpoint.
 
     Returns:
         A ``CheckpointFilter`` ``MapOperator`` downstream of
@@ -80,6 +80,9 @@ def create_checkpoint_filter_op(
         checkpoint_callback.id_checkpoint_restored = True
         checkpoint_callback.num_checkpointed_ids = (
             checkpoint_manager.num_checkpointed_ids
+        )
+        checkpoint_callback.checkpoint_committed_size_bytes = (
+            checkpoint_manager.checkpoint_committed_size_bytes
         )
 
     map_transformer = _get_checkpoint_map_transformer(
