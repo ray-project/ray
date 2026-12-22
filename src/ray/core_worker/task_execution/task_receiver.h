@@ -62,7 +62,7 @@ class TaskReceiver {
                TaskHandler task_handler,
                ActorTaskExecutionArgWaiter &actor_task_execution_arg_waiter,
                std::function<std::function<void()>()> initialize_thread_callback,
-               TaskResourceUsageTracker *resource_usage_tracker = nullptr)
+               TaskResourceUsageTracker *resource_usage_tracker)
       : task_handler_(std::move(task_handler)),
         task_execution_service_(task_execution_service),
         task_event_buffer_(task_event_buffer),

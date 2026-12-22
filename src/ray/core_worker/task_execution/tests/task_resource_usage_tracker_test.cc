@@ -112,21 +112,25 @@ TEST_F(TaskResourceUsageTrackerTest, PeakCpuCoversExactlyOneSecond) {
 TEST_F(TaskResourceUsageTrackerTest, PeakCpuWindowCanStartBetweenReadings) {
   tracker_.StartTask();
   RunFor(absl::Milliseconds(100), /*cores=*/10, /*memory_bytes=*/100);
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 8; i++) {
     RunFor(absl::Milliseconds(100), /*cores=*/0, /*memory_bytes=*/100);
   }
-  // The last window starts halfway through the busy 100 ms, so it covers half of them.
-  Advance(absl::Milliseconds(50), /*cores=*/0, /*memory_bytes=*/100);
+  // The only whole window ends with the reading at the end, 1.05 s after the start. It
+  // starts halfway through the busy 100 ms, so it counts half of them.
+  Advance(absl::Milliseconds(150), /*cores=*/0, /*memory_bytes=*/100);
   const auto usage = tracker_.FinishTask();
   ASSERT_TRUE(usage.has_value());
-  EXPECT_NEAR(usage->peak_cpu_cores(), 1, 1e-9);
+  EXPECT_NEAR(usage->peak_cpu_cores(), 0.5, 1e-9);
 }
 
 TEST_F(TaskResourceUsageTrackerTest, PeakCpuAroundOneSecond) {
   for (const double seconds : {0.999, 1.0, 1.001}) {
     tracker_.StartTask();
     RunFor(absl::Milliseconds(100), /*cores=*/3, /*memory_bytes=*/100);
-    Advance(absl::Seconds(seconds - 0.1), /*cores=*/1, /*memory_bytes=*/100);
+    for (int i = 0; i < 8; i++) {
+      RunFor(absl::Milliseconds(100), /*cores=*/1, /*memory_bytes=*/100);
+    }
+    Advance(absl::Seconds(seconds - 0.9), /*cores=*/1, /*memory_bytes=*/100);
     const auto usage = tracker_.FinishTask();
     ASSERT_TRUE(usage.has_value());
     // Durations are in whole nanoseconds.
@@ -151,6 +155,24 @@ TEST_F(TaskResourceUsageTrackerTest, OmitsPeakCpuIfReadingsAreFarApart) {
   // A window starting between two readings would spread their CPU time evenly.
   EXPECT_FALSE(usage->has_peak_cpu_cores());
   // Close enough together to have seen the memory.
+  EXPECT_EQ(usage->peak_memory_bytes(), 100);
+}
+
+TEST_F(TaskResourceUsageTrackerTest, OmitsPeakCpuIfReadingsStopBeforeTheEnd) {
+  tracker_.StartTask();
+  // Sampled every 100 ms for 1.1 s, then not again before the task ends at 2 s. The
+  // busiest second, 4 cores from 0.6 s to 1.6 s, ends in the gap, so no window that ends
+  // with a reading covers it.
+  for (int i = 0; i < 11; i++) {
+    RunFor(absl::Milliseconds(100), /*cores=*/i >= 6 ? 4 : 0, /*memory_bytes=*/100);
+  }
+  Advance(absl::Milliseconds(500), /*cores=*/4, /*memory_bytes=*/100);
+  Advance(absl::Milliseconds(400), /*cores=*/0, /*memory_bytes=*/100);
+  const auto usage = tracker_.FinishTask();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_NEAR(usage->avg_cpu_cores(), 2, 1e-9);
+  EXPECT_FALSE(usage->has_peak_cpu_cores());
+  // A gap of less than a second still leaves the memory.
   EXPECT_EQ(usage->peak_memory_bytes(), 100);
 }
 
