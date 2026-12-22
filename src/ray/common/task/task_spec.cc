@@ -217,38 +217,21 @@ ObjectID TaskSpecification::ReturnId(size_t return_index) const {
   return ObjectID::FromIndex(TaskId(), return_index + 1);
 }
 
-uint64_t TaskSpecification::ReturnPinEpoch(size_t return_index) const {
-  if (return_index >= static_cast<size_t>(message_->return_pin_epochs_size())) {
+uint64_t TaskSpecification::ReturnPinEpochForId(const ObjectID &return_id) const {
+  if (return_id.TaskId() != TaskId()) {
     return 0;
   }
-  return message_->return_pin_epochs(static_cast<int>(return_index));
+  const auto &epochs = message_->return_pin_epochs();
+  auto it = epochs.find(return_id.ObjectIndex());
+  return it == epochs.end() ? 0 : it->second;
 }
 
-uint64_t TaskSpecification::ReturnPinEpochForId(const ObjectID &return_id) const {
-  if (return_id.TaskId() == TaskId()) {
-    const auto index = return_id.ObjectIndex();
-    if (index >= 1 && index <= NumReturns()) {
-      return ReturnPinEpoch(index - 1);
-    }
-  }
-  const auto &dynamic_epochs = message_->dynamic_return_pin_epochs();
-  auto it = dynamic_epochs.find(return_id.Hex());
-  return it == dynamic_epochs.end() ? 0 : it->second;
-}
-
-void TaskSpecification::SetReturnPinEpochs(const std::vector<uint64_t> &pin_epochs) {
-  message_->clear_return_pin_epochs();
-  for (const auto epoch : pin_epochs) {
-    message_->add_return_pin_epochs(epoch);
-  }
-}
-
-void TaskSpecification::SetDynamicReturnPinEpochs(
-    const absl::flat_hash_map<ObjectID, uint64_t> &pin_epochs) {
-  auto *map = message_->mutable_dynamic_return_pin_epochs();
+void TaskSpecification::SetReturnPinEpochs(
+    const absl::flat_hash_map<ObjectIDIndexType, uint64_t> &pin_epochs) {
+  auto *map = message_->mutable_return_pin_epochs();
   map->clear();
-  for (const auto &[object_id, epoch] : pin_epochs) {
-    (*map)[object_id.Hex()] = epoch;
+  for (const auto &[index, epoch] : pin_epochs) {
+    (*map)[index] = epoch;
   }
 }
 

@@ -14,7 +14,11 @@
 
 #include "ray/raylet_rpc_client/raylet_client.h"
 
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -23,6 +27,86 @@
 
 namespace ray {
 namespace rpc {
+
+class PinRequestService : public NodeManagerService::Service {
+ public:
+  grpc::Status PinObjectIDs(grpc::ServerContext *,
+                            const PinObjectIDsRequest *request,
+                            PinObjectIDsReply *) override {
+    received_request.set_value(*request);
+    return grpc::Status::OK;
+  }
+
+  std::promise<PinObjectIDsRequest> received_request;
+};
+
+class RayletClientTest : public ::testing::TestWithParam<std::vector<uint64_t>> {
+ protected:
+  void SetUp() override {
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+    address_.set_ip_address("127.0.0.1");
+    address_.set_port(port);
+    client_ = std::make_unique<RayletClient>(address_, call_manager_, [] {});
+    io_thread_ = std::thread([this] {
+      auto work = boost::asio::make_work_guard(io_service_);
+      io_service_.run();
+    });
+  }
+
+  void TearDown() override {
+    io_service_.stop();
+    if (io_thread_.joinable()) {
+      io_thread_.join();
+    }
+    client_.reset();
+    if (server_) {
+      server_->Shutdown();
+    }
+  }
+
+  PinRequestService service_;
+  std::unique_ptr<grpc::Server> server_;
+  instrumented_io_context io_service_;
+  ClientCallManager call_manager_{io_service_,
+                                  /*record_stats=*/false,
+                                  /*local_address=*/""};
+  Address address_;
+  std::unique_ptr<RayletClient> client_;
+  std::thread io_thread_;
+};
+
+TEST_P(RayletClientTest, SendsPinEpochsInObjectOrder) {
+  const std::vector<ObjectID> object_ids{
+      ObjectID::FromRandom(), ObjectID::FromRandom(), ObjectID::FromRandom()};
+  auto received_request = service_.received_request.get_future();
+  client_->PinObjectIDs(address_,
+                        object_ids,
+                        ObjectID::Nil(),
+                        WorkerID::Nil(),
+                        GetParam(),
+                        [](const Status &, const PinObjectIDsReply &) {});
+  ASSERT_EQ(received_request.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const auto request = received_request.get();
+  ASSERT_EQ(request.object_ids_size(), object_ids.size());
+  for (size_t i = 0; i < object_ids.size(); ++i) {
+    EXPECT_EQ(request.object_ids(i), object_ids[i].Binary());
+  }
+  ASSERT_EQ(request.pin_epochs_size(), GetParam().size());
+  for (size_t i = 0; i < GetParam().size(); ++i) {
+    EXPECT_EQ(request.pin_epochs(i), GetParam()[i]);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(PinEpochValues,
+                         RayletClientTest,
+                         ::testing::Values(std::vector<uint64_t>{},
+                                           std::vector<uint64_t>{7, 0, 19}));
 
 class RayletClientDeathTest : public ::testing::TestWithParam<size_t> {};
 
