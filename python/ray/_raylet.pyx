@@ -3021,8 +3021,10 @@ cdef extern from *:
     }
 
     static void LogGCNotificationError(PyObject *error, const char *message) {
-        RAY_LOG(ERROR) << "Error during GC notification: " << Py_TYPE(error)->tp_name
-                       << (message[0] ? ": " : "") << message;
+        const char *name = error != nullptr ? Py_TYPE(error)->tp_name : "UnknownError";
+        const char *msg = message != nullptr ? message : "";
+        RAY_LOG(ERROR) << "Error during GC notification: " << name
+                       << (msg[0] ? ": " : "") << msg;
     }
     """
     void LogGCNotification(double seconds)
