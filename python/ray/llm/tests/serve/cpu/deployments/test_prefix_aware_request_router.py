@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 
 import pytest
@@ -6,6 +7,7 @@ import pytest
 import ray
 from ray._common.test_utils import SignalActor, async_wait_for_condition
 from ray._common.utils import get_or_create_event_loop
+from ray.llm._internal.serve.core.ingress.router import _parse_routing_payload
 from ray.llm._internal.serve.routing_policies.prefix_aware.prefix_aware_router import (
     PrefixCacheAffinityRouter,
 )
@@ -287,6 +289,42 @@ class TestPrefixAwareLogic:
         for _ in range(10):
             chosen = await prefix_request_router._choose_replica_for_request(chat_req)
             assert chosen == r2
+
+    @pytest.mark.asyncio
+    async def test_anthropic_requests_sharing_system_prompt_route_together(
+        self, prefix_request_router
+    ):
+        """Anthropic requests with the same system prompt go to the replica caching it."""
+        r1 = FakeRunningReplica("r1")
+        r1.set_queue_len_response(0)
+        r2 = FakeRunningReplica("r2")
+        r2.set_queue_len_response(0)
+        prefix_request_router.update_replicas([r1, r2])
+
+        def messages_request(user_message):
+            # Direct streaming routes on the parsed body of /v1/messages.
+            body = {
+                "system": "You are a coding agent with these tools. " * 20,
+                "messages": [{"role": "user", "content": user_message}],
+            }
+            return PendingRequest(
+                args=[_parse_routing_payload(json.dumps(body).encode())],
+                kwargs={},
+                metadata=RequestMetadata(
+                    request_id=generate_request_id(),
+                    internal_request_id=generate_request_id(),
+                ),
+                created_at=time.time(),
+            )
+
+        prefix_request_router.on_request_routed(
+            messages_request("Fix the bug in foo.py"), r2.replica_id, result=None
+        )
+        # Only the system prompt matches, so this goes to r2, not to r1, the smaller tree.
+        chosen = await prefix_request_router._choose_replica_for_request(
+            messages_request("Write tests for bar.py")
+        )
+        assert chosen == r2
 
     @pytest.mark.asyncio
     async def test_low_match_rate_uses_smallest_tree(self, prefix_request_router):
