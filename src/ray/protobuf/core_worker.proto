@@ -180,6 +180,10 @@ message PushTaskReply {
   // the stream returns that replay never produced. Kept out of `return_objects`
   // so the generator's return object stays the `None` completion value.
   ReturnObject streaming_generator_completion_error = 11;
+
+  // The resources that a normal task used. Only set if
+  // RAY_enable_task_resource_usage is on and the usage could be measured.
+  TaskResourceUsage resource_usage = 12;
 }
 
 message ActorCallArgWaitCompleteRequest {

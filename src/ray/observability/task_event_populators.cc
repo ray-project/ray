@@ -117,6 +117,10 @@ void AppendTaskLifecycleUpdate(const TaskID &task_id,
     lifecycle_event_data.mutable_task_log_info()->MergeFrom(
         TaskLogInfoToLifecycleEvent(state_update->task_log_info.value()));
   }
+
+  if (state_update->resource_usage.has_value()) {
+    *lifecycle_event_data.mutable_resource_usage() = *state_update->resource_usage;
+  }
 }
 
 }  // namespace observability

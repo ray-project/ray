@@ -1,6 +1,6 @@
 import { Box, Typography } from "@mui/material";
 import React from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import {
   CodeDialogButton,
   CodeDialogButtonWithPreview,
@@ -25,10 +25,27 @@ import { StatusChip } from "../../components/StatusChip";
 import { Task } from "../../type/task";
 import { MainNavPageInfo } from "../layout/mainNavContext";
 import { useStateApiTask } from "../state/hook/useStateApi";
+import { formatResourceUsage } from "./formatResourceUsage";
+
+/**
+ * The attempt in the link, or undefined for the latest one, also if the link's
+ * attempt is empty or not a whole number of at least 0.
+ */
+const parseAttemptNumber = (attempt: string | null) => {
+  if (attempt === null || attempt.trim() === "") {
+    return undefined;
+  }
+  const attemptNumber = Number(attempt);
+  return Number.isInteger(attemptNumber) && attemptNumber >= 0
+    ? attemptNumber
+    : undefined;
+};
 
 export const TaskPage = () => {
   const { taskId } = useParams();
-  const { task, isLoading } = useStateApiTask(taskId);
+  const [searchParams] = useSearchParams();
+  const attemptNumber = parseAttemptNumber(searchParams.get("attempt"));
+  const { task, isLoading } = useStateApiTask(taskId, attemptNumber);
 
   return (
     <Box
@@ -44,7 +61,11 @@ export const TaskPage = () => {
                 id: "task",
                 title: task.task_id,
                 pageTitle: `${task.task_id} | Task`,
-                path: `tasks/${task.task_id}`,
+                // Keeps the attempt that the link asked for.
+                path:
+                  attemptNumber === undefined
+                    ? `tasks/${task.task_id}`
+                    : `tasks/${task.task_id}?attempt=${attemptNumber}`,
               }
             : {
                 id: "task",
@@ -53,19 +74,29 @@ export const TaskPage = () => {
               }
         }
       />
-      <TaskPageContents taskId={taskId} task={task} isLoading={isLoading} />
+      <TaskPageContents
+        taskId={taskId}
+        attemptNumber={attemptNumber}
+        task={task}
+        isLoading={isLoading}
+      />
     </Box>
   );
 };
 
 type TaskPageContentsProps = {
   taskId?: string;
+  /**
+   * The attempt in the link, or undefined for the latest one.
+   */
+  attemptNumber?: number;
   task?: Task;
   isLoading: boolean;
 };
 
 const TaskPageContents = ({
   taskId,
+  attemptNumber,
   task,
   isLoading,
 }: TaskPageContentsProps) => {
@@ -75,7 +106,11 @@ const TaskPageContents = ({
 
   if (!task) {
     return (
-      <Typography color="error">Task with ID "{taskId}" not found.</Typography>
+      <Typography color="error">
+        {attemptNumber === undefined
+          ? `Task with ID "${taskId}" not found.`
+          : `Attempt ${attemptNumber} of task with ID "${taskId}" not found.`}
+      </Typography>
     );
   }
 
@@ -88,6 +123,7 @@ const TaskPageContents = ({
     node_id,
     placement_group_id,
     required_resources,
+    resource_usage,
     state,
     type,
     worker_id,
@@ -114,6 +150,15 @@ const TaskPageContents = ({
             label: "Name",
             content: {
               value: name,
+            },
+          },
+          {
+            label: "Attempt",
+            content: {
+              value:
+                attemptNumber === undefined
+                  ? `${attempt_number} (latest available)`
+                  : `${attempt_number}`,
             },
           },
           {
@@ -201,6 +246,25 @@ const TaskPageContents = ({
                 }
               ),
           },
+          ...(resource_usage
+            ? [
+                {
+                  label: "Resources used",
+                  content: (
+                    <Box display="inline-flex" alignItems="center" gap={1}>
+                      <Typography variant="body2">
+                        {formatResourceUsage(resource_usage)}
+                      </Typography>
+                      <CodeDialogButton
+                        title="Resources used"
+                        buttonText="Exact values"
+                        code={JSON.stringify(resource_usage, undefined, 2)}
+                      />
+                    </Box>
+                  ),
+                },
+              ]
+            : []),
           {
             label: "Label Selector",
             content: (

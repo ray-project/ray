@@ -14,6 +14,7 @@ ray_cc_library(
         ":fiber",
         ":normal_task_execution_queue",
         ":ordered_actor_task_execution_queue",
+        ":task_resource_usage_tracker",
         ":thread_pool",
         ":unordered_actor_task_execution_queue",
         "//src/ray/asio:instrumented_io_context",
@@ -26,6 +27,22 @@ ray_cc_library(
         "//src/ray/raylet_rpc_client:raylet_client_interface",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
+ray_cc_library(
+    name = "task_resource_usage_tracker",
+    srcs = ["task_resource_usage_tracker.cc"],
+    hdrs = ["task_resource_usage_tracker.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/core_worker:__pkg__",
+    ],
+    deps = [
+        "//src/ray/protobuf:common_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
     ],
 )
 

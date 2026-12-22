@@ -135,6 +135,17 @@ def test_convert_task_lifecycle_event_copies_set_task_log_info_fields():
     assert not log_info.HasField("stderr_end")
 
 
+def test_convert_task_lifecycle_event_resource_usage():
+    event = TaskLifecycleEvent()
+    update = rec._convert_task_lifecycle_event(event).state_updates
+    assert not update.HasField("resource_usage")
+
+    event.resource_usage.avg_cpu_cores = 1.5
+    usage = rec._convert_task_lifecycle_event(event).state_updates.resource_usage
+    assert usage.avg_cpu_cores == 1.5
+    assert not usage.HasField("peak_memory_bytes")
+
+
 def test_convert_actor_task_definition_event():
     job, tid = _ids()
     event = ActorTaskDefinitionEvent(

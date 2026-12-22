@@ -218,6 +218,7 @@ const TaskTable = ({
             {list.map((task) => {
               const {
                 task_id,
+                attempt_number,
                 name,
                 job_id,
                 state,
@@ -233,13 +234,13 @@ const TaskTable = ({
                 label_selector,
               } = task;
               return (
-                <TableRow key={task_id}>
+                <TableRow key={`${task_id}-${attempt_number}`}>
                   <TableCell align="center">
                     <Tooltip title={task_id} arrow>
                       <Link
                         sx={rowStyles.idCol}
                         component={RouterLink}
-                        to={`tasks/${task_id}`}
+                        to={`tasks/${task_id}?attempt=${attempt_number}`}
                       >
                         {task_id}
                       </Link>
@@ -350,7 +351,10 @@ const TaskTableActions = ({ task }: TaskTableActionsProps) => {
 
   return (
     <React.Fragment>
-      <Link component={RouterLink} to={`tasks/${task.task_id}`}>
+      <Link
+        component={RouterLink}
+        to={`tasks/${task.task_id}?attempt=${task.attempt_number}`}
+      >
         Log
       </Link>
       {isTaskActive && (
