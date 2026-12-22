@@ -363,7 +363,9 @@ class VLLMEngine(LLMEngine):
             init_tokenization_bypass_counter()
         # Publishes request lifecycle events to every LLMRouter.
         self._lifecycle_publisher = (
-            LifecyclePublisher() if is_kv_aware(self.llm_config) else None
+            LifecyclePublisher()
+            if is_kv_aware(self.llm_config) and try_import("dynamo.llm")
+            else None
         )
 
         # vLLM Integration points. Will be set through .start()
