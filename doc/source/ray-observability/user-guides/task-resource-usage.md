@@ -60,7 +60,7 @@ ray list tasks --filter "name=<task-name>" --detail
 
 The `resource_usage` field shows what that attempt used, including the bytes that it read from and wrote to disk. Those come from Linux's accounting of block I/O, not from the disk itself: a write counts when the task changes a file's pages in memory, even if they reach the disk later or not at all. Reads that the operating system served from memory, files on `tmpfs`, and network traffic don't count.
 
-Each attempt of a task has its own entry. A link to a task in the dashboard includes its attempt, and a link without one shows the latest attempt that Ray kept.
+Each attempt of a task has its own entry. In the dashboard, open a job, expand its **Task Table**, and select a task ID. The task's page shows the attempt in the **Attempt** row, and what it used in the **Resources used** row, which you can expand with **Exact values**. The **Task Table** links to each attempt. Other links, such as the ones in a job's progress bar, show the latest attempt that Ray kept.
 
 Unlike the metrics, the field also covers a canceled task and a last attempt that failed with an exception. It's empty for an attempt that Ray retried or killed. Ray keeps the details of a limited number of tasks, so use the metrics for jobs with many tasks.
 
@@ -85,7 +85,7 @@ The following examples use this task:
 :end-before: __usage_setup_end__
 ```
 
-To get what one task used, pass its object reference to `get_task`. Ray sends the values with the task's final state, about a second after the task ends, so wait for that state:
+To get what one task used, pass its object ref to `get_task`. Ray sends the values with the task's final state, about a second after the task ends, so wait for that state:
 
 ```{literalinclude} ../doc_code/task_resource_usage.py
 :language: python
@@ -101,7 +101,7 @@ To compare many tasks, put their values in a pandas `DataFrame`:
 :end-before: __usage_refs_end__
 ```
 
-Without the object references, such as after a job ends or from another process, list the tasks with one call. Pass `detail=True`, because only the detailed output includes `resource_usage`. Each attempt of a task is a separate entry.
+Without the object refs, such as after a job ends or from another process, list the tasks with one call. Pass `detail=True`, because only the detailed output includes `resource_usage`. Each attempt of a task is a separate entry.
 
 ```{literalinclude} ../doc_code/task_resource_usage.py
 :language: python

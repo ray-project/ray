@@ -7,10 +7,7 @@ import {
 } from "../../common/CodeDialogButton";
 import { CollapsibleSection } from "../../common/CollapsibleSection";
 import { DurationText } from "../../common/DurationText";
-import {
-  formatByteAmount,
-  formatDateFromTimeMs,
-} from "../../common/formatUtils";
+import { formatDateFromTimeMs } from "../../common/formatUtils";
 import { generateActorLink, generateNodeLink } from "../../common/links";
 import {
   MultiTabLogViewer,
@@ -25,51 +22,23 @@ import { Section } from "../../common/Section";
 import Loading from "../../components/Loading";
 import { MetadataSection } from "../../components/MetadataSection";
 import { StatusChip } from "../../components/StatusChip";
-import { Task, TaskResourceUsage } from "../../type/task";
+import { Task } from "../../type/task";
 import { MainNavPageInfo } from "../layout/mainNavContext";
 import { useStateApiTask } from "../state/hook/useStateApi";
+import { formatResourceUsage } from "./formatResourceUsage";
 
 /**
- * The attempt in the link, or undefined for the latest one.
+ * The attempt in the link, or undefined for the latest one, also if the link's
+ * attempt is empty or not a whole number of at least 0.
  */
 const parseAttemptNumber = (attempt: string | null) => {
+  if (attempt === null || attempt.trim() === "") {
+    return undefined;
+  }
   const attemptNumber = Number(attempt);
-  return attempt !== null && Number.isInteger(attemptNumber)
+  return Number.isInteger(attemptNumber) && attemptNumber >= 0
     ? attemptNumber
     : undefined;
-};
-
-const formatBytes = (bytes: number) =>
-  formatByteAmount(bytes, bytes >= Math.pow(1024, 3) ? "gibibyte" : "mebibyte");
-
-const isNumber = (value?: number | null): value is number =>
-  typeof value === "number";
-
-/**
- * Describes the fields that were measured. A field that's missing wasn't measured,
- * while a zero was.
- */
-const formatResourceUsage = (usage: TaskResourceUsage) => {
-  const parts: string[] = [];
-  if (isNumber(usage.avg_cpu_cores)) {
-    parts.push(`${usage.avg_cpu_cores.toFixed(2)} CPU cores on average`);
-  }
-  if (isNumber(usage.peak_cpu_cores)) {
-    parts.push(`${usage.peak_cpu_cores.toFixed(2)} in the busiest second`);
-  }
-  if (isNumber(usage.peak_memory_bytes)) {
-    parts.push(`${formatBytes(usage.peak_memory_bytes)} peak memory`);
-  }
-  if (isNumber(usage.start_memory_bytes)) {
-    parts.push(`${formatBytes(usage.start_memory_bytes)} at the start`);
-  }
-  if (isNumber(usage.disk_read_bytes)) {
-    parts.push(`${formatBytes(usage.disk_read_bytes)} read from disk`);
-  }
-  if (isNumber(usage.disk_write_bytes)) {
-    parts.push(`${formatBytes(usage.disk_write_bytes)} written to disk`);
-  }
-  return parts.join(", ");
 };
 
 export const TaskPage = () => {
@@ -92,7 +61,11 @@ export const TaskPage = () => {
                 id: "task",
                 title: task.task_id,
                 pageTitle: `${task.task_id} | Task`,
-                path: `tasks/${task.task_id}`,
+                // Keeps the attempt that the link asked for.
+                path:
+                  attemptNumber === undefined
+                    ? `tasks/${task.task_id}`
+                    : `tasks/${task.task_id}?attempt=${attemptNumber}`,
               }
             : {
                 id: "task",

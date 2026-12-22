@@ -61,7 +61,8 @@ struct TaskStateUpdate {
   std::optional<uint32_t> pid = std::nullopt;
   /// If the task is paused by the debugger.
   std::optional<bool> is_debugger_paused = std::nullopt;
-  /// The resources the task used if it's a FINISHED or FAILED status change.
+  /// The resources that the attempt used, on its FINISHED or FAILED status change. Unset
+  /// for an attempt that the owner retries, and if the worker didn't measure it.
   std::optional<rpc::TaskResourceUsage> resource_usage = std::nullopt;
 };
 

@@ -357,8 +357,8 @@ ray.get([in_short_job.remote() for _ in range(8)])
     )
 
 
-def _task_usage(name: str, num_tasks: int = 1) -> List[Optional[dict]]:
-    """Return the usage of each task called ``name`` from the state API."""
+def _finished_tasks(name: str, num_tasks: int = 1) -> list:
+    """Wait for the state API to have the final state of the tasks called ``name``."""
     tasks = []
 
     def finished():
@@ -369,7 +369,12 @@ def _task_usage(name: str, num_tasks: int = 1) -> List[Optional[dict]]:
         )
 
     wait_for_condition(finished, timeout=30)
-    return [task.resource_usage for task in tasks]
+    return tasks
+
+
+def _task_usage(name: str, num_tasks: int = 1) -> List[Optional[dict]]:
+    """Return the usage of each task called ``name`` from the state API."""
+    return [task.resource_usage for task in _finished_tasks(name, num_tasks)]
 
 
 def test_state_api(ray_with_usage, tmp_path):
@@ -386,6 +391,12 @@ def test_state_api(ray_with_usage, tmp_path):
     def too_short():
         pass
 
+    @ray.remote
+    def canceled_while_busy(started):
+        open(started, "w").close()
+        _use_cpu(10)
+
+    ray.get([too_short.options(name="warm_up").remote() for _ in range(8)])
     ref = writes_then_maybe_fails.options(name="writes").remote(
         str(tmp_path / "ok"), False
     )
@@ -395,6 +406,13 @@ def test_state_api(ray_with_usage, tmp_path):
     ray.get([ref, *[too_short.remote() for _ in range(20)]])
     with pytest.raises(AssertionError):
         ray.get(failed)
+    started = tmp_path / "started"
+    canceled_ref = canceled_while_busy.remote(str(started))
+    wait_for_condition(started.exists)
+    time.sleep(0.5)
+    ray.cancel(canceled_ref)
+    with pytest.raises(ray.exceptions.TaskCancelledError):
+        ray.get(canceled_ref)
 
     # Unlike the metrics, the state API shows the usage of a failed task.
     for usage in _task_usage("writes") + _task_usage("fails_late"):
@@ -403,8 +421,45 @@ def test_state_api(ray_with_usage, tmp_path):
         assert usage["disk_read_bytes"] >= 0
         assert 45 * MB < usage["disk_write_bytes"] < 100 * MB
         assert all(isinstance(v, int) for k, v in usage.items() if "_bytes" in k)
-    # The first task in each worker can take longer, because it loads the function.
-    assert _task_usage("too_short", num_tasks=20).count(None) > 10
+    # And of a canceled one, which ran for about half a second.
+    (usage,) = _task_usage("canceled_while_busy")
+    assert 0.5 < usage["avg_cpu_cores"] < 1.5
+    # Ray's own work for the first task in a worker can make even an empty task last
+    # 100 ms. Only a worker that didn't run a warm-up task can report one, and once.
+    warm_workers = {task.worker_id for task in _finished_tasks("warm_up", num_tasks=8)}
+    reported = [
+        task.worker_id
+        for task in _finished_tasks("too_short", num_tasks=20)
+        if task.resource_usage is not None
+    ]
+    assert not set(reported) & warm_workers
+    assert len(reported) == len(set(reported))
+
+
+def test_state_api_retried_attempt(ray_with_usage, tmp_path):
+    """An attempt that Ray retries has no usage, and the one after it has."""
+
+    @ray.remote(max_retries=1, retry_exceptions=True)
+    def fails_once(marker):
+        _use_cpu(0.3)
+        if not os.path.exists(marker):
+            open(marker, "w").close()
+            raise ValueError("first attempt")
+
+    ray.get(fails_once.remote(str(tmp_path / "failed_once")))
+    tasks = []
+
+    def both_ended():
+        nonlocal tasks
+        tasks = list_tasks(filters=[("name", "=", "fails_once")], detail=True)
+        return len(tasks) == 2 and all(
+            task.state in ("FINISHED", "FAILED") for task in tasks
+        )
+
+    wait_for_condition(both_ended, timeout=30)
+    usage = {task.attempt_number: task.resource_usage for task in tasks}
+    assert usage[0] is None
+    assert usage[1]["avg_cpu_cores"] > 0.5
 
 
 def test_cardinality_levels(monkeypatch):
@@ -452,6 +507,7 @@ def test_off_by_default():
         wait_for_condition(tasks_finished, timeout=30)
         names = fetch_prometheus_metrics([address])
         assert not [name for name in names if "task_cpu" in name or "task_mem" in name]
+        assert _task_usage("task") == [None]
     finally:
         ray.shutdown()
 

@@ -186,6 +186,9 @@ class FakeTaskEventBuffer : public worker::TaskEventBuffer {
       bool include_task_info,
       std::optional<const worker::TaskStatusEvent::TaskStateUpdate> state_update)
       override {
+    if (state_update.has_value()) {
+      state_updates.emplace_back(status, *state_update);
+    }
     if (record_task_status_event_hook) {
       return record_task_status_event_hook(status);
     }
@@ -200,6 +203,9 @@ class FakeTaskEventBuffer : public worker::TaskEventBuffer {
 
   // Optional hook to observe status events.
   std::function<bool(rpc::TaskStatus)> record_task_status_event_hook;
+  /// Every status change that came with a state update.
+  std::vector<std::pair<rpc::TaskStatus, worker::TaskStatusEvent::TaskStateUpdate>>
+      state_updates;
 };
 
 class TaskManagerTest : public ::testing::Test {
@@ -391,6 +397,33 @@ TEST_F(TaskManagerTest, TestRecordsResourceUsageOfSuccessfulTasksOnly) {
       ASSERT_EQ(values.size(), 1);
       EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
     }
+  }
+}
+
+// The attempt's FINISHED or FAILED event carries what it used, even when the metrics
+// leave the attempt out, so that the state API shows it.
+TEST_F(TaskManagerTest, TestAddsResourceUsageToTheFinalEvent) {
+  for (const bool is_application_error : {false, true}) {
+    auto spec = CreateTaskHelper(1, {});
+    manager_.AddPendingTask(addr_, spec, "");
+    rpc::PushTaskReply reply;
+    auto return_object = reply.add_return_objects();
+    return_object->set_object_id(spec.ReturnId(0).Binary());
+    auto data = GenerateRandomBuffer();
+    return_object->set_data(data->Data(), data->Size());
+    reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+    task_event_buffer_fake_->state_updates.clear();
+    manager_.CompletePendingTask(spec.TaskId(), reply, addr_, is_application_error);
+
+    const auto final_status =
+        is_application_error ? rpc::TaskStatus::FAILED : rpc::TaskStatus::FINISHED;
+    const auto &updates = task_event_buffer_fake_->state_updates;
+    const auto it = std::find_if(updates.begin(), updates.end(), [&](const auto &update) {
+      return update.first == final_status;
+    });
+    ASSERT_NE(it, updates.end()) << is_application_error;
+    ASSERT_TRUE(it->second.resource_usage.has_value()) << is_application_error;
+    EXPECT_EQ(it->second.resource_usage->avg_cpu_cores(), 1.5);
   }
 }
 
