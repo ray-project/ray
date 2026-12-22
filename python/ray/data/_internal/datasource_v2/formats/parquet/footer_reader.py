@@ -417,7 +417,7 @@ class FooterReader:
         column_field_ids: Mapping[str, int] | None = None,
         *,
         io_retry_max_attempts: int | None = None,
-        stub_fully_matched: bool = False,
+        footer_answer_columns: frozenset[str] | None = None,
     ):
         from ray.data.context import (
             DEFAULT_IO_RETRY_MAX_ATTEMPTS,
@@ -454,7 +454,9 @@ class FooterReader:
             filter_expr,
             partition_pruner.predicate if partition_pruner is not None else None,
         )
-        self._stub_fully_matched = stub_fully_matched
+        # Set when the read needs only row counts and these folder columns; see
+        # ``_answers_from_footer``.
+        self._footer_answer_columns = footer_answer_columns
         self._partition_value_parser = (
             _PartitionValueParser(self.partitioning)
             if self.partitioning is not None
@@ -519,6 +521,17 @@ class FooterReader:
         # The last few ``_leaf_profiles``. The footer threads only ever swap in a
         # new list, so they need no lock.
         self._kept_profiles: list[_KeptProfiles] = []
+
+    def _answers_from_footer(
+        self, path: str, partition_values: Mapping[str, Any] | None
+    ) -> bool:
+        """Whether ``path``'s matched row groups are answered from the footer
+        (``FileChunk.matched_rows``): its folders supply every projected column."""
+        if self._footer_answer_columns is None:
+            return False
+        if partition_values is None:
+            partition_values = self._partition_values(path)
+        return self._footer_answer_columns <= partition_values.keys()
 
     def _partition_values(self, path: str) -> dict[str, Any]:
         """``path``'s partition values, as the read tasks parse them."""
@@ -1002,7 +1015,7 @@ class FooterReader:
             if _row_group_unit_id(path, i) not in self.excluded_read_unit_ids
         ]
         # Rows the predicate keeps in partly matched row groups the footer counted.
-        # A count read answers these from the footer too.
+        # A read the footer can answer takes these from the footer too.
         partial_counts: dict[RowGroupId, RowCount] = {}
         if len(unprocessed_rg_ids) < metadata.num_row_groups:
             # Some row groups of this file are already checkpointed. Narrow the
@@ -1093,16 +1106,20 @@ class FooterReader:
             # No physical predicate does not prove a missing path condition.
             fully_by_idx = dict.fromkeys(rg_indices, complete_filter)
 
-        # A count read answers fully matched and footer-counted row groups from
-        # metadata (see ``FileChunk.matched_rows``), so it sizes only the others.
-        stubbed_ids = (
+        # A read of row counts and folder values answers fully matched and
+        # footer-counted row groups from metadata (see ``FileChunk.matched_rows``),
+        # so it sizes only the others.
+        answered_ids = (
             {i for i in rg_indices if fully_by_idx.get(i, True) or i in partial_counts}
-            if self._stub_fully_matched
+            if self._answers_from_footer(path=path, partition_values=partition_values)
             else set()
         )
-        rg_ids = [i for i in rg_indices if i not in stubbed_ids]
+        # A count's answered rows hold no values, so only folder values need a size.
+        unsized_ids = set() if self._footer_answer_columns else answered_ids
+        rg_ids = [i for i in rg_indices if i not in unsized_ids]
         rates = _SizedRates(self.sizing_config.scaled_size_factor)
         sizes: dict[int, tuple[int, int]] = {}
+        sizing: _FileSizing | None = None
         if rg_ids:
             # One Thrift walk per file over the footer bytes ``metadata`` already
             # holds, reading only the row groups sized -- no extra IO, though
@@ -1143,9 +1160,16 @@ class FooterReader:
         per_rg: list[FileChunk] = []
         for rg_idx in rg_indices:
             row_group = metadata.row_group(rg_idx)
-            stubbed = rg_idx in stubbed_ids
+            answered = rg_idx in answered_ids
             decoded, peak = (
-                (0, 0) if stubbed else (sizes.get(rg_idx) or rates.sizes(row_group))
+                (0, 0)
+                if rg_idx in unsized_ids
+                else (sizes.get(rg_idx) or rates.sizes(row_group))
+            )
+            uncompressed = (
+                None
+                if sizing is None or answered
+                else _row_group_uncompressed_size(row_group, sizing.leaf_indices)
             )
             per_rg.append(
                 FileChunk(
@@ -1156,9 +1180,10 @@ class FooterReader:
                     fully_matched=fully_by_idx.get(rg_idx, True),
                     matched_rows=(
                         partial_counts.get(rg_idx, row_group.num_rows)
-                        if stubbed
+                        if answered
                         else None
                     ),
+                    uncompressed_size_bytes=uncompressed,
                 )
             )
         # Coalesce contiguous row groups into ~coalesce_bytes chunks (no-op when

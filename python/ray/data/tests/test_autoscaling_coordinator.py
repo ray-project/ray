@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 import ray
+import ray.exceptions
 from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray.actor import _ActorClassMethodMetadata
 from ray.cluster_utils import Cluster
@@ -1601,6 +1602,59 @@ def test_requester_with_several_placement_groups():
     # An empty set unregisters pg_b too.
     coordinator.set_placement_groups(requester_id="data_a", placement_group_ids=[])
     assert coordinator._placement_group_ids == {}
+
+
+def test_recompute_does_not_block_and_replaces_the_cache(monkeypatch):
+    """A recompute is requested without waiting. It replaces the regular
+    poll in flight, so that poll's older answer can't overwrite it. Until it
+    arrives, reads return the old cache marked ``recompute_inflight`` and send
+    no regular poll."""
+    actor = Mock()
+    coordinator = DefaultAutoscalingCoordinator(
+        "test", autoscaling_coordinator_actor=actor
+    )
+    stale = ReservedResourcesBreakdown({"dead-node": {"CPU": 2}}, {})
+    fresh = ReservedResourcesBreakdown({"new-node": {"CPU": 2}}, {})
+    coordinator._pending_reserved_resources = Mock()
+    coordinator._cached_reserved_resources = stale
+    recompute_ref = Mock()
+    actor.get_reserved_resources.remote.return_value = recompute_ref
+    ready: list = []
+    monkeypatch.setattr(ray, "wait", lambda refs, timeout: (ready, refs))
+    monkeypatch.setattr(ray, "get", Mock(return_value=fresh))
+
+    requested = coordinator.get_reserved_resources(recompute=True)
+    # Only one recompute is in flight.
+    pending = coordinator.get_reserved_resources(recompute=True)
+    replaced_poll = coordinator._pending_reserved_resources is recompute_ref
+    ready.append(recompute_ref)
+    arrived = coordinator.get_reserved_resources()
+
+    actor.get_reserved_resources.remote.assert_any_call("test", recompute=True)
+    assert actor.get_reserved_resources.remote.call_count == 2  # + one new poll
+    assert (requested, pending, replaced_poll, arrived) == (
+        stale._replace(recompute_inflight=True),
+        stale._replace(recompute_inflight=True),
+        True,
+        fresh,
+    )
+
+
+def test_failed_recompute_keeps_the_cache_and_stops_pending(monkeypatch):
+    """A failed recompute falls back to the cache like a failed poll, and is
+    no longer pending, so callers stop holding off for it."""
+    coordinator = DefaultAutoscalingCoordinator(
+        "test", autoscaling_coordinator_actor=Mock()
+    )
+    cached = ReservedResourcesBreakdown({"n1": {"CPU": 2}}, {})
+    coordinator._cached_reserved_resources = cached
+    monkeypatch.setattr(ray, "wait", lambda refs, timeout: (refs, []))
+    monkeypatch.setattr(
+        ray, "get", Mock(side_effect=ray.exceptions.RayError("recompute failed"))
+    )
+    coordinator.get_reserved_resources(recompute=True)
+
+    assert coordinator.get_reserved_resources() == cached
 
 
 if __name__ == "__main__":
