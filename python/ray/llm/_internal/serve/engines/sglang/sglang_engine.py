@@ -359,7 +359,7 @@ class SGLangServer:
         total_tokens = prompt_tokens + completion_tokens
 
         return {
-            "text": text.strip(),
+            "text": text,
             "id": meta.get("id", f"sglang-gen-{uuid.uuid4().hex}"),
             "created": int(time.time()),
             "finish_reason": finish_reason,
