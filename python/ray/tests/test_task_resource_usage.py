@@ -341,10 +341,13 @@ ray.get([in_short_job.remote() for _ in range(8)])
 
 
 def test_cardinality_levels(monkeypatch):
-    for level, labels, max_series in [
-        (MetricCardinality.LEGACY, [], None),
-        (MetricCardinality.RECOMMENDED, ["WorkerId"], 500),
-        (MetricCardinality.LOW, ["WorkerId", "Name"], 500),
+    """At every level, the histograms drop WorkerId and keep a limited number of
+    names, because every process that submits tasks would otherwise add series that
+    never expire. The low level drops the names too."""
+    for level, labels in [
+        (MetricCardinality.LEGACY, ["WorkerId"]),
+        (MetricCardinality.RECOMMENDED, ["WorkerId"]),
+        (MetricCardinality.LOW, ["WorkerId", "Name"]),
     ]:
         monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", level)
         monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
@@ -352,7 +355,13 @@ def test_cardinality_levels(monkeypatch):
             assert (
                 MetricCardinality.get_high_cardinality_labels_to_drop(metric) == labels
             )
-            assert MetricCardinality.get_max_histogram_series(metric) == max_series
+            assert MetricCardinality.get_max_histogram_series(metric) == 500
+    # Ray's other metrics keep every label at the legacy level.
+    monkeypatch.setattr(
+        metric_cardinality, "_CARDINALITY_LEVEL", MetricCardinality.LEGACY
+    )
+    monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
+    assert MetricCardinality.get_high_cardinality_labels_to_drop("tasks") == []
 
 
 def test_off_by_default():

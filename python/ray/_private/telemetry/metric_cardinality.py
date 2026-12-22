@@ -46,6 +46,8 @@ class MetricCardinality(str, Enum):
     of thousands of workers and millions of tasks.
 
     - LEGACY: Keep all labels. This was the default behavior before `recommended`.
+    The task resource usage histograms still drop WorkerId: they're newer than this
+    level, and every process that submits tasks would add series that never expire.
     - RECOMMENDED: Drop high cardinality labels. The set of high cardinality labels
     is determined internally by Ray and not exposed to users. This is the default
     behavior. Currently, this includes the following labels: WorkerId
@@ -108,9 +110,9 @@ class MetricCardinality(str, Enum):
             return _HIGH_CARDINALITY_LABELS[metric_name]
 
         cardinality_level = MetricCardinality.get_cardinality_level()
-        if (
+        if metric_name not in MetricCardinality.get_high_cardinality_metrics() or (
             cardinality_level == MetricCardinality.LEGACY
-            or metric_name not in MetricCardinality.get_high_cardinality_metrics()
+            and metric_name not in TASK_RESOURCE_USAGE_METRICS
         ):
             _HIGH_CARDINALITY_LABELS[metric_name] = []
             return []
@@ -129,11 +131,6 @@ class MetricCardinality(str, Enum):
     def get_max_histogram_series(metric_name: str) -> Optional[int]:
         """Get the number of label sets of a histogram that the metrics agent keeps,
         including the one for overflow. None means no limit."""
-        # At the legacy level, every worker has its own series, so a limit would group
-        # the workers of the same task name.
-        if (
-            metric_name in TASK_RESOURCE_USAGE_METRICS
-            and MetricCardinality.get_cardinality_level() != MetricCardinality.LEGACY
-        ):
+        if metric_name in TASK_RESOURCE_USAGE_METRICS:
             return MAX_TASK_RESOURCE_USAGE_SERIES
         return None
