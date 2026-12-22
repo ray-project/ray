@@ -418,12 +418,11 @@ def infer_schema_from_files(
         return pa.schema([])
 
     per_file_schemas: List[pa.Schema] = []
+    guarded_read_schema = with_caller_unpickling_guard(read_schema)
     with ThreadPoolExecutor(max_workers=min(len(paths), 16)) as executor:
         for start in range(0, len(paths), _SCHEMA_READ_BATCH_SIZE):
             batch = paths[start : start + _SCHEMA_READ_BATCH_SIZE]
-            per_file_schemas.extend(
-                executor.map(with_caller_unpickling_guard(read_schema), batch)
-            )
+            per_file_schemas.extend(executor.map(guarded_read_schema, batch))
     return _merge_file_schemas(
         paths, per_file_schemas, format_name, transform_schema=transform_schema
     )

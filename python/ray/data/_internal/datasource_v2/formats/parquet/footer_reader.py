@@ -1223,9 +1223,10 @@ class FooterReader:
         yield of a footer that landed behind a slower one, never the read itself.
         """
         partition_values = partition_values or {}
+        read_and_chunk = with_caller_unpickling_guard(self._read_and_chunk)
         futures = [
             self.pool.submit(
-                with_caller_unpickling_guard(self._read_and_chunk),
+                read_and_chunk,
                 file,
                 partition_values.get(file.path),
             )
