@@ -154,10 +154,17 @@ class ConstraintAwareCapacityLedger:
     def _num_actors_in_free_share(
         self, op: ExperimentalActorPoolMapOperator, share_fraction: float
     ) -> Optional[int]:
-        """Count how many of ``op``'s actors fit on its nodes' free room, and
-        return ``share_fraction`` of that count, at least one. Return None
-        when ``op``'s actors request no resources: free room does not limit
-        them."""
+        """Count the whole actors of ``op`` that fit in each schedulable
+        node's free resources, summed over the nodes.
+
+        Args:
+            op: The operator whose actors to count.
+            share_fraction: The fraction of the count to return.
+
+        Returns:
+            ``share_fraction`` of the count, at least one. None when ``op``'s
+            actors request no resources, since free room doesn't limit them.
+        """
         per_actor = op.actor_pool.per_actor_resource_usage()
         fits = sum(
             max_placeable_actors(self.free[node_id], per_actor)
@@ -191,22 +198,26 @@ class ConstraintAwareCapacityLedger:
         *,
         free_share_fraction: Optional[float] = None,
     ) -> Optional[ScaleUpRequest]:
-        """Grant as many of the upscale ``request``'s actors as fit, as a
-        request that says where they go, or None if none fit. Debits the grant
-        so later decisions see less room. The rest is ``op``'s shortfall, which
-        ``make_room`` makes room for.
+        """Grant as many of ``request``'s actors as fit, and debit them so
+        later grants see less room.
 
-        Reclaimable draining actors come first and use no free capacity. The
-        new actors beyond them are taken from the op's unknown PG headroom,
-        packed into its PG bundles or slots, or placed on nodes, and the grant
-        is cut to the ones that fit. A non-PG op's request names the nodes; a
-        PG op's is untargeted, since its placement group picks.
+        Reclaimed draining actors come first and use no free room. New actors
+        then come from the op's PG headroom, PG bundles or slots, or, for a
+        non-PG op, free room on its nodes. The actors that don't fit are
+        ``op``'s shortfall, which ``make_room`` makes room for.
 
-        ``free_share_fraction`` caps the new actors a non-PG op places on
-        nodes at that fraction of the free room left on its nodes
-        (``_num_actors_in_free_share``), so one upscale does not take all of
-        it. The actors it cuts count in the shortfall. ``make_room`` fits them in free room first, so it
-        removes no actors for them while free room is left.
+        NOTE: ``free_share_fraction`` caps only a non-PG op's new actors.
+
+        Args:
+            op: The operator to grant actors to.
+            request: The upscale to grant.
+            free_share_fraction: The most of ``op``'s fitting actors one
+                grant may take (``_num_actors_in_free_share``). None takes
+                every actor that fits.
+
+        Returns:
+            The granted actors, on named nodes for a non-PG op. None when no
+            actor fits.
         """
         assert not self._upscales_done, "upscale granted after room making began"
         want = request.delta
