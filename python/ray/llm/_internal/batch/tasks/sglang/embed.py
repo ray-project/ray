@@ -70,15 +70,9 @@ class _SGLangEmbedTask(_SGLangTask):
     def prepare_request(
         self, row: Dict[str, Any], params: Optional[Dict[str, Any]]
     ) -> SGLangEmbedRequest:
-        # Arrow stores ints as numpy scalars, and fills fields a row doesn't
-        # set with None.
-        params = {
-            key: value.item() if isinstance(value, np.generic) else value
-            for key, value in (params or {}).items()
-        }
         return SGLangEmbedRequest(
             prompt=row.pop("prompt"),
-            params=SGLangEmbedParams(**params).model_dump(exclude_none=True),
+            params=SGLangEmbedParams(**(params or {})).model_dump(exclude_none=True),
         )
 
     async def run(self, engine: Any, request: SGLangEmbedRequest) -> Dict[str, Any]:

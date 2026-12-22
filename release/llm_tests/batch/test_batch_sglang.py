@@ -1,3 +1,4 @@
+import json
 import sys
 
 import numpy as np
@@ -316,10 +317,18 @@ def test_sglang_score_extraction(score_tokenizer, label_token_ids, enable_mis):
 
 EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 EMBED_PROMPTS = ["What is the capital of France?", "Ray scales Python.", "Hi"]
-# Qwen3-Embedding supports Matryoshka dimensions.
 EMBED_DIMENSIONS = 256
-# Leave room for the reference engine, which starts right after the processor's.
-EMBED_ENGINE_KWARGS = dict(context_length=2048, mem_fraction_static=0.4)
+EMBED_ENGINE_KWARGS = dict(
+    context_length=2048,
+    # Leave room for the reference engine, which starts right after the
+    # processor's.
+    mem_fraction_static=0.4,
+    # Qwen3-Embedding supports Matryoshka dimensions, but its HF config doesn't
+    # say so, and SGLang rejects `dimensions` without it.
+    json_model_override_args=json.dumps(
+        {"is_matryoshka": True, "matryoshka_dimensions": [EMBED_DIMENSIONS]}
+    ),
+)
 
 
 @ray.remote(num_gpus=1)

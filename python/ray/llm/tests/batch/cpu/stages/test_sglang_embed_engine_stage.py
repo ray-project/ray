@@ -39,8 +39,9 @@ def _embed_wrapper():
     "embed_params,expected_kwargs",
     [
         (None, {}),
-        # Arrow stores ints as numpy scalars and fills unset fields with None.
-        ({"dimensions": np.int64(2), "lora_path": None}, {"dimensions": 2}),
+        # When only some rows set `dimensions`, Arrow reads it back as a float
+        # and fills unset fields with None.
+        ({"dimensions": 2.0, "lora_path": None}, {"dimensions": 2}),
     ],
 )
 async def test_embed_wrapper(embed_engine, embed_params, expected_kwargs):
