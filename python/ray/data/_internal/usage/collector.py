@@ -427,6 +427,7 @@ def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[Checkpoin
         )
     if not callback.id_checkpoint_restored:
         return CheckpointInfo(checkpoint_restored=False, checkpoint_num_committed_ids=0)
+    assert callback.id_checkpoint_restored
     return CheckpointInfo(
         checkpoint_restored=True,
         checkpoint_num_committed_ids=callback.num_checkpointed_ids,
