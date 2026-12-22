@@ -866,7 +866,7 @@ NODE_TPU_UTILIZATION_PANELS = [
 _TASK_RESOURCE_USAGE_NOTE = (
     "Covers the successful normal tasks, not actor methods, that the cluster's nodes "
     "submitted so far. Only available if RAY_enable_task_resource_usage=1 is set on every "
-    "node. "
+    "node, and for drivers that you start yourself. "
     "https://docs.ray.io/en/master/ray-observability/user-guides/task-resource-usage.html"
 )
 
@@ -922,7 +922,7 @@ TASK_RESOURCE_USAGE_PANELS = [
     Panel(
         id=74,
         title="Task Memory Used",
-        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Tasks Killed by the OOM Killer. Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
+        description="The memory of the worker process while it ran each task, excluding the object store, by task name. The peak includes memory that earlier tasks left behind in the same worker. The growth doesn't, so a task needs an amount between the two. Tasks killed for using too much memory aren't included, see Ray OOM Kills (Tasks). Percentiles are estimated from histogram buckets, and a 95th percentile above 512 GiB isn't shown. "
         + _TASK_RESOURCE_USAGE_NOTE,
         unit="bytes",
         targets=[
@@ -944,7 +944,7 @@ TASK_RESOURCE_USAGE_PANELS = [
     ),
     Panel(
         id=75,
-        title="Tasks Killed by the OOM Killer",
+        title="Ray OOM Kills (Tasks)",
         description="The number of tasks that the Ray Out of Memory killer killed, by the task name that the worker was started for. Their memory isn't part of Task Memory Used. When Ray reuses a worker for tasks with other names, a kill can show up under one of those, so treat this as a hint.",
         unit="tasks",
         targets=[

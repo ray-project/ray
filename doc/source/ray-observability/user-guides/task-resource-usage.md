@@ -21,13 +21,15 @@ export RAY_enable_task_resource_usage=1
 ray start --head
 ```
 
-Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard shows them by task name.
+Workers inherit the variable from their node, and so do drivers that `ray job submit` starts. A driver that you start yourself, such as from a notebook or another shell, reads its own environment, so set the variable there too. Without it, the driver doesn't record the metrics of its tasks, although the state API still shows what each task used.
+
+Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard, which starts collapsed, shows them by task name.
 
 Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it, or about 13 µs if the worker has 100 threads, because Linux adds up the CPU time of every thread. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time.
 
 ## Choose resource requests
 
-Ray reports CPU and memory as a range, because a single number can mislead.
+Ray reports CPU and memory as a range, because a single number can mislead. The following metrics give the two ends of each range:
 
 | Metric | What it tells you |
 | --- | --- |
@@ -52,15 +54,15 @@ histogram_quantile(0.95, sum by (Name, le) (ray_task_memory_peak_bytes_bucket))
 
 Keep the following in mind:
 
-- **The CPU metrics show what a task got, not what it could use.** Ray sets `OMP_NUM_THREADS` to `num_cpus`, so a NumPy task with `num_cpus=1` uses about one core even if it would run faster with eight. If usage is close to the request, try a larger request and compare. See {ref}`the note on OMP_NUM_THREADS <omp-num-thread-note>`.
-- **Tasks that run out of memory aren't included.** Ray can't measure a task that it kills. Before you lower `memory`, check `ray_memory_manager_worker_eviction_total` for the same task name. It counts kills by the name of the task that a worker was started for, so when Ray reuses a worker for a task with another name, the kill can show up under the first name.
-- **Tasks are grouped by name.** Two functions with the same name share their time series, and so does one function that runs with different `num_cpus`, or in different jobs on the same cluster. To size a task, give it a name of its own or measure it on a cluster of its own.
-- **Percentiles are estimates.** Prometheus estimates them from the histogram's buckets, so they can be off by up to the width of a bucket. The lowest memory bucket ends at 64 MiB, and each one above it ends 1.4 times higher than the one below. Growth also has buckets that end at 0 and at 1, 2, 4, 8, 16 and 32 MiB. Each CPU bucket ends up to 2.5 times higher than the one below it. The dashboard doesn't show a 95th percentile above the highest bucket, which is 512 GiB or 70 cores. Means come from the sums of the values, so the buckets don't affect them.
-- **Memory is sampled every 100 ms.** Shorter spikes can be missed.
-- **The CPU metrics include Ray's work for the task.** Besides the function itself, they count reading its arguments and storing its results. Storing a large result uses several threads for a moment, and more on the first run in a worker. For example, a task that keeps one core busy for a second and returns 256 MiB can show about 1.2 cores on average, and 3 cores on average with 5 in its busiest second on its first run in a worker.
-- **Loading the function doesn't count.** A worker loads a function once, which runs the imports at the top of its module, so Ray starts measuring after that. The memory that those imports use still counts toward the peak. Imports inside the function run while Ray measures, on the first run in each worker, so put large imports at the top of the module. Ray's own work for the first task in a worker still counts: in a test, a task that sleeps for a second used about 0.1 s of CPU and 6 MiB of memory more on its first run in a new worker than on its second.
-- **Background threads count.** If a task leaves a thread running, Ray counts that thread's usage toward the next task in the same worker.
-- **Detached processes don't count.** Ray can't see the usage of a process that a task detaches from the worker, such as a daemon.
+- The CPU metrics show what a task got, not what it could use. Ray sets `OMP_NUM_THREADS` to `num_cpus`, so a NumPy task with `num_cpus=1` uses about one core even if it would run faster with eight. If usage is close to the request, try a larger request and compare. See {ref}`the note on OMP_NUM_THREADS <omp-num-thread-note>`.
+- Tasks that run out of memory aren't included. Ray can't measure a task that it kills. Before you lower `memory`, check `ray_memory_manager_worker_eviction_total` for the same task name. It counts kills by the name of the task that a worker was started for, so when Ray reuses a worker for a task with another name, the kill can show up under the first name.
+- Tasks are grouped by name. Two functions with the same name share their time series, and so does one function that runs with different `num_cpus`, or in different jobs on the same cluster. To size a task, give it a name of its own or measure it on a cluster of its own.
+- Percentiles are estimates. Prometheus estimates them from the histogram's buckets, so they can be off by up to the width of a bucket. The lowest memory bucket ends at 64 MiB, and each one above it ends 1.4 times higher than the one below. Growth also has buckets that end at 0 and at 1, 2, 4, 8, 16, and 32 MiB. Each CPU bucket ends up to 2.5 times higher than the one below it. The dashboard doesn't show a 95th percentile above the highest bucket, which is 512 GiB or 70 cores. Means come from the sums of the values, so the buckets don't affect them.
+- Memory is sampled every 100 ms. Shorter spikes can be missed.
+- The CPU metrics include Ray's work for the task. Besides the function itself, they count reading its arguments and storing its results. Storing a large result uses several threads for a moment, and more on the first run in a worker. For example, a task that keeps one core busy for a second and returns 256 MiB can show about 1.2 cores on average, and 3 cores on average with 5 in its busiest second on its first run in a worker.
+- Loading the function doesn't count. A worker loads a function once, which runs the imports at the top of its module, so Ray starts measuring after that. The memory that those imports use still counts toward the peak. Imports inside the function run while Ray measures, on the first run in each worker, so put large imports at the top of the module. Ray's own work for the first task in a worker still counts: in a test, a task that sleeps for a second used about 0.1 s of CPU and 6 MiB of memory more on its first run in a new worker than on its second.
+- Background threads count. If a task leaves a thread running, Ray counts that thread's usage toward the next task in the same worker.
+- Detached processes don't count. Ray can't see the usage of a process that a task detaches from the worker, such as a daemon.
 
 Ray reports nothing when it can't measure a task correctly:
 
@@ -80,4 +82,6 @@ The task's owner, which is the process that called `.remote()`, records the metr
 
 If you give tasks individual names with `.options(name=...)`, each process keeps the first 100 names and records the rest under `(other)`. The metrics agent on each node keeps the first 499 names that it receives and adds the others to `(other)` too, so no measurement is lost. At that limit, the node exports about 50,000 of these time series. A task that you name `(other)` is counted with them. If many nodes submit tasks and there are too many time series, set `RAY_metric_cardinality_level=low` to combine all names.
 
-The limit on each node applies to Ray's default OpenTelemetry metrics at the default cardinality level. With `RAY_enable_open_telemetry=0` or `RAY_metric_cardinality_level=legacy`, only the limit on each process applies.
+The agent keeps its names until it restarts, for every job on the node. On a cluster that runs many jobs, the names of later jobs can end up under `(other)`, and the agent logs a warning when that starts.
+
+The limit on each node applies to Ray's default OpenTelemetry metrics, at every cardinality level. With `RAY_enable_open_telemetry=0`, only the limit on each process applies: each process that submits tasks exports series of its own, and `RAY_metric_cardinality_level=low` doesn't combine the names.

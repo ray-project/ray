@@ -448,10 +448,34 @@ TEST_F(TaskManagerTest, TestIgnoresResourceUsageWhenDisabled) {
   auto data = GenerateRandomBuffer();
   return_object->set_data(data->Data(), data->Size());
   reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  // The owner has nothing to record the usage in, so it completes the task without it.
   manager.CompletePendingTask(spec.TaskId(), reply, addr_, false);
   manager.RecordMetrics();
   EXPECT_FALSE(manager.IsTaskPending(spec.TaskId()));
-  EXPECT_TRUE(fake_task_avg_cpu_cores_->GetTagToValue().empty());
+}
+
+// A worker that dies reports nothing, so the attempt after it is the task's first
+// execution and counts.
+TEST_F(TaskManagerTest, TestRecordsResourceUsageOfARetryAfterASystemFailure) {
+  auto spec = CreateTaskHelper(1, {});
+  manager_.AddPendingTask(addr_, spec, "", /*max_retries=*/1);
+  manager_.FailOrRetryPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
+  ASSERT_TRUE(manager_.IsTaskPending(spec.TaskId()));
+  ASSERT_EQ(num_retries_, 1);
+
+  rpc::PushTaskReply reply;
+  auto return_object = reply.add_return_objects();
+  return_object->set_object_id(spec.ReturnId(0).Binary());
+  auto data = GenerateRandomBuffer();
+  return_object->set_data(data->Data(), data->Size());
+  reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
+  manager_.CompletePendingTask(
+      spec.TaskId(), reply, addr_, /*is_application_error=*/false);
+  manager_.RecordMetrics();
+
+  const auto values = fake_task_avg_cpu_cores_->GetTagToValue();
+  ASSERT_EQ(values.size(), 1);
+  EXPECT_EQ(values.at({{"Name", spec.GetName()}}), 1.5);
 }
 
 TEST_F(TaskManagerTest, TestRecordMetrics) {
