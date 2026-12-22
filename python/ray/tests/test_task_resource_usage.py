@@ -266,7 +266,7 @@ def test_child_processes(ray_with_usage):
 def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
     @ray.remote
     def short():
-        pass
+        return os.getpid()
 
     @ray.remote(max_retries=0)
     def fails():
@@ -283,7 +283,7 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
         def method(self):
             time.sleep(0.3)
 
-    ray.get([short.remote() for _ in range(20)])
+    first_workers = set(ray.get([short.remote() for _ in range(20)]))
     with pytest.raises(ValueError):
         ray.get(fails.remote())
     started = tmp_path / "started"
@@ -299,8 +299,16 @@ def test_reports_nothing_for_other_tasks(ray_with_usage, tmp_path):
     names = set(_samples("count")["count"]["task_cpu_cores_avg"])
     assert not {name for name in names if "Actor" in name}
     assert not names & {"fails", "canceled", "method"}
-    # The first task in each worker can take longer, because it loads the function.
-    assert _samples("count")["count"]["task_cpu_cores_avg"].get("short", 0) < 10
+    # Ray's own work for the first task in a worker can make even an empty task last
+    # 100 ms. In a second round, only a worker that the first round didn't use, which
+    # Ray may have started since, can report one.
+    first_round = _samples("count")["count"]["task_cpu_cores_avg"].get("short", 0)
+    second_workers = set(ray.get([short.remote() for _ in range(20)]))
+    _wait_until_exported()
+    second_round = (
+        _samples("count")["count"]["task_cpu_cores_avg"].get("short", 0) - first_round
+    )
+    assert second_round <= len(second_workers - first_workers)
 
 
 def test_generator_and_single_use_worker(ray_with_usage):
@@ -314,10 +322,18 @@ def test_generator_and_single_use_worker(ray_with_usage):
     def single_use():
         time.sleep(0.3)
 
+    # The metrics don't depend on task events.
+    @ray.remote(enable_task_events=False)
+    def without_events():
+        time.sleep(0.3)
+
     assert [ray.get(ref) for ref in generator.remote()] == [0, 1, 2]
     ray.get([single_use.remote() for _ in range(3)])
+    ray.get([without_events.remote() for _ in range(2)])
     assert None not in _usage("generator").values()
-    assert _samples("count")["count"]["task_cpu_cores_avg"]["single_use"] == 3
+    counts = _samples("count")["count"]["task_cpu_cores_avg"]
+    assert counts["single_use"] == 3
+    assert counts["without_events"] == 2
 
 
 def test_keeps_usage_of_a_driver_that_exits_right_away(ray_with_usage):
@@ -392,10 +408,13 @@ def test_state_api(ray_with_usage, tmp_path):
 
 
 def test_cardinality_levels(monkeypatch):
-    for level, labels, max_series in [
-        (MetricCardinality.LEGACY, [], None),
-        (MetricCardinality.RECOMMENDED, ["WorkerId"], 500),
-        (MetricCardinality.LOW, ["WorkerId", "Name"], 500),
+    """At every level, the histograms drop WorkerId and keep a limited number of
+    names, because every process that submits tasks would otherwise add series that
+    never expire. The low level drops the names too."""
+    for level, labels in [
+        (MetricCardinality.LEGACY, ["WorkerId"]),
+        (MetricCardinality.RECOMMENDED, ["WorkerId"]),
+        (MetricCardinality.LOW, ["WorkerId", "Name"]),
     ]:
         monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", level)
         monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
@@ -403,7 +422,13 @@ def test_cardinality_levels(monkeypatch):
             assert (
                 MetricCardinality.get_high_cardinality_labels_to_drop(metric) == labels
             )
-            assert MetricCardinality.get_max_histogram_series(metric) == max_series
+            assert MetricCardinality.get_max_histogram_series(metric) == 500
+    # Ray's other metrics keep every label at the legacy level.
+    monkeypatch.setattr(
+        metric_cardinality, "_CARDINALITY_LEVEL", MetricCardinality.LEGACY
+    )
+    monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
+    assert MetricCardinality.get_high_cardinality_labels_to_drop("tasks") == []
 
 
 def test_off_by_default():

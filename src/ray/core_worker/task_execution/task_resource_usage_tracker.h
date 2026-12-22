@@ -51,7 +51,8 @@ struct ProcessUsage {
 /**
   Read the usage of the current process.
 
-  \return nullopt if the platform doesn't provide it. Only Linux does.
+  \return nullopt if the platform doesn't provide it, which only Linux does, or if a read
+  fails.
 */
 std::optional<ProcessUsage> ReadProcessUsage();
 
@@ -59,8 +60,9 @@ std::optional<ProcessUsage> ReadProcessUsage();
   Measures the CPU, memory and disk that a normal task uses.
 
   Usage is only available for the whole worker process. That's the task's usage because
-  a worker runs one normal task at a time. Anything that can't be attributed to the task
-  is left out, so that a reported value is never a misleading one.
+  a worker runs one normal task at a time, but what other threads of the process use
+  while the task runs counts too. A value that the readings can't measure correctly, such
+  as the memory of child processes, is left out rather than reported too low.
 
   Thread-safe. The thread that runs the task calls StartTask and FinishTask while another
   thread calls Sample every kSampleIntervalMs.
@@ -86,14 +88,19 @@ class TaskResourceUsageTracker {
     Stop tracking the task.
 
     \return The task's usage. Nullopt if it ran for less than kSampleIntervalMs, if no
-    sample was taken while it ran, or if child processes were running when it started or
-    finished. Without the peaks and memory if the task ran child processes, which the
-    samples don't cover. Without the CPU peak if readings were too far apart to compute
-    it, and without the memory if a peak could have been missed between them.
+    sample was taken while it ran, if the usage couldn't be read, or if child processes
+    were running when it started or finished. Without the peaks and memory if the task
+    ran child processes, which the samples don't cover. Without the CPU peak if two
+    readings were more than 250 ms apart, and without the memory if more than a second
+    apart, because a peak could have been missed between them.
   */
   std::optional<rpc::TaskResourceUsage> FinishTask() ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  /// Start measuring a task from this reading.
+  void Reset(const std::optional<ProcessUsage> &start)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   void AddReading(const ProcessUsage &usage) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   const std::function<std::optional<ProcessUsage>()> read_usage_;
@@ -107,8 +114,6 @@ class TaskResourceUsageTracker {
   int64_t peak_memory_bytes_ ABSL_GUARDED_BY(mutex_) = 0;
   /// The highest average over a second that ended with a reading.
   double peak_cpu_cores_ ABSL_GUARDED_BY(mutex_) = 0;
-  /// Whether readings were too far apart to compute a window's average.
-  bool cpu_window_too_coarse_ ABSL_GUARDED_BY(mutex_) = false;
   /// Whether a sample saw a child process that the readings don't account for.
   bool saw_children_ ABSL_GUARDED_BY(mutex_) = false;
   /// The longest time between two consecutive readings.

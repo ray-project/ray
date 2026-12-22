@@ -16,9 +16,9 @@ Starting with Ray 2.53+, the `WorkerId` label is no longer exported by default d
 
 You can restore or adjust label behavior using the environment variable `RAY_metric_cardinality_level`:
 
-- `legacy`: Preserve all labels. (This was the default behavior before Ray 2.53.)
+- `legacy`: Preserve all labels, except `WorkerId` on the task resource usage histograms. (This was the default behavior before Ray 2.53.)
 - `recommended`: Drop high-cardinality labels. Ray internally determines specific labels; currently this includes only `WorkerId`. (This is the default behavior since Ray 2.53.)
-- `low`: Same as `recommended`, but also drops the Name label for tasks, actors, and task resource usage.
+- `low`: Same as `recommended`, but also drops the Name label for tasks and actors, and for task resource usage with OpenTelemetry metrics, the default.
 :::
 
 :::{note}

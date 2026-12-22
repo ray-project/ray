@@ -519,6 +519,19 @@ CoreWorker::CoreWorker(
               << "WaitForActorCallArgs IPC failed unexpectedly";
         });
     if (RayConfig::instance().enable_task_resource_usage()) {
+      // Otherwise every task would come back without usage, with nothing to say why.
+      if (!ReadProcessUsage().has_value()) {
+        RAY_LOG(WARNING) << "RAY_enable_task_resource_usage is set, but this worker "
+                            "can't read its resource usage, which only works on Linux. "
+                            "Its tasks won't report any.";
+      } else if (RayConfig::instance()
+                     .kill_child_processes_on_worker_exit_with_raylet_subreaper()) {
+        RAY_LOG(WARNING)
+            << "RAY_enable_task_resource_usage is set, but with "
+               "RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper "
+               "the worker can't tell whether a task's child processes are "
+               "running, so its tasks won't report resource usage.";
+      }
       task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
       periodical_runner_->RunFnPeriodically(
           [this] { task_resource_usage_tracker_->Sample(); },

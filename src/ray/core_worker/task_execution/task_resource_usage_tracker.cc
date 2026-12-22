@@ -42,8 +42,10 @@ constexpr absl::Duration kCpuWindow = absl::Seconds(1);
 /// a memory peak could have been missed.
 constexpr absl::Duration kMaxSampleGap = absl::Seconds(1);
 
-/// A window that starts between two readings counts the CPU time between them as if it
-/// were spread evenly. Readings further apart than this make that too rough a guess.
+/// The busiest second is found among the windows that end with a reading, and a window
+/// that starts between two readings counts the CPU time between them as if it were spread
+/// evenly. Readings further apart than this could hide the busiest second, or make that
+/// guess too rough.
 constexpr absl::Duration kMaxCpuWindowGap = absl::Milliseconds(250);
 
 }  // namespace
@@ -128,27 +130,28 @@ std::optional<ProcessUsage> ReadProcessUsage() { return std::nullopt; }
 void TaskResourceUsageTracker::StartTask() {
   const auto usage = read_usage_();
   absl::MutexLock lock(&mutex_);
-  start_ = usage;
+  Reset(usage);
+}
+
+void TaskResourceUsageTracker::RestartTask() {
+  const auto usage = read_usage_();
+  absl::MutexLock lock(&mutex_);
+  if (start_.has_value()) {
+    Reset(usage);
+  }
+}
+
+void TaskResourceUsageTracker::Reset(const std::optional<ProcessUsage> &start) {
+  start_ = start;
   recent_.clear();
   num_samples_ = 0;
   peak_memory_bytes_ = 0;
   peak_cpu_cores_ = 0;
-  cpu_window_too_coarse_ = false;
   saw_children_ = false;
   longest_gap_ = absl::ZeroDuration();
-  if (usage.has_value()) {
-    AddReading(*usage);
+  if (start.has_value()) {
+    AddReading(*start);
   }
-}
-
-void TaskResourceUsageTracker::RestartTask() {
-  {
-    absl::MutexLock lock(&mutex_);
-    if (!start_.has_value()) {
-      return;
-    }
-  }
-  StartTask();
 }
 
 void TaskResourceUsageTracker::Sample() {
@@ -200,7 +203,7 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   if (duration < kCpuWindow) {
     // No whole window, so the average is the only value.
     result.set_peak_cpu_cores(avg_cpu_cores);
-  } else if (!cpu_window_too_coarse_) {
+  } else if (longest_gap_ <= kMaxCpuWindowGap) {
     result.set_peak_cpu_cores(peak_cpu_cores_);
   }
   if (longest_gap_ <= kMaxSampleGap) {
@@ -229,8 +232,7 @@ void TaskResourceUsageTracker::AddReading(const ProcessUsage &usage) {
   const ProcessUsage &before = recent_[0];
   const ProcessUsage &after = recent_[1];
   if (after.time - before.time > kMaxCpuWindowGap) {
-    cpu_window_too_coarse_ = true;
-    return;
+    return;  // FinishTask leaves out the peak then.
   }
   const absl::Duration cpu_at_window_start =
       before.cpu +

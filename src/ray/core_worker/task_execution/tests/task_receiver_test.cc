@@ -17,10 +17,12 @@
 #include <string>
 #include <vector>
 
+#include "absl/time/time.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/task/task_spec.h"
 #include "ray/common/test_utils.h"
+#include "ray/core_worker/task_execution/task_resource_usage_tracker.h"
 #include "ray/core_worker_rpc_client/core_worker_client_interface.h"
 #include "ray/observability/fake_ray_event_recorder.h"
 #include "ray/util/time.h"
@@ -145,7 +147,8 @@ class TaskReceiverTest : public ::testing::Test {
         ray_task_event_recorder_,
         execute_task,
         *actor_task_execution_arg_waiter_,
-        /* initialize_thread_callback= */ []() { return []() { return; }; });
+        /* initialize_thread_callback= */ []() { return []() { return; }; },
+        /*resource_usage_tracker=*/nullptr);
   }
 
   Status FakeExecuteTask(

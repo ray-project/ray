@@ -183,7 +183,7 @@ message PushTaskReply {
 
   // The resources that a normal task used. Only set if
   // RAY_enable_task_resource_usage is on and the usage could be measured.
-  optional TaskResourceUsage resource_usage = 12;
+  TaskResourceUsage resource_usage = 12;
 }
 
 message ActorCallArgWaitCompleteRequest {

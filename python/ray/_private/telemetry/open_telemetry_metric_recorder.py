@@ -96,6 +96,7 @@ class OpenTelemetryMetricRecorder:
         # Label sets with a series of their own in the histograms that limit them. The
         # histograms share it, so that each records the same task names on their own.
         self._admitted_histogram_tag_keys: Set[TagKey] = set()
+        self._histogram_overflow_warned = False
         self._histogram_bucket_mismatch_warned = set()
         self._gauge_metric_ttl_s = self._resolve_gauge_ttl_seconds(
             gauge_metric_ttl_seconds
@@ -496,6 +497,14 @@ class OpenTelemetryMetricRecorder:
         if len(self._admitted_histogram_tag_keys) < max_series - 1:
             self._admitted_histogram_tag_keys.add(tag_key)
             return tag_key
+        if not self._histogram_overflow_warned:
+            self._histogram_overflow_warned = True
+            logger.warning(
+                f"This node's metrics agent already records the resource usage of "
+                f"{max_series - 1} task names, its limit until it restarts, so it "
+                f'records new names as "{TASK_RESOURCE_USAGE_OVERFLOW_NAME}". Set '
+                "RAY_metric_cardinality_level=low to combine all names instead."
+            )
         return frozenset(
             (
                 k,
