@@ -590,7 +590,8 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
         if self.get_common_sub_exprs():
             temp_names = {expr.name for expr in self.get_common_sub_exprs()}
             fields = [field for field in fields if field.name not in temp_names]
-        return pa.schema(fields)
+        # Project rebuilds Arrow columns as nullable at runtime.
+        return pa.schema([field.with_nullable(True) for field in fields])
 
 
 @dataclass(frozen=True, repr=False, eq=False)

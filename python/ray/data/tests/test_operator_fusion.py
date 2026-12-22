@@ -29,7 +29,7 @@ from ray.data._internal.stats import DatasetStats
 from ray.data._internal.util import rows_same
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.dataset import Dataset
-from ray.data.expressions import col, star
+from ray.data.expressions import col, lit, star
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.test_util import _check_usage_record, get_parquet_read_logical_op
 from ray.data.tests.util import column_udf, extract_values
@@ -859,6 +859,11 @@ def _check_write_schema(ds, expected_schema, expected_num_rows):
             lambda ds: ds.with_column("added", col("id") + 1),
             "Project->Write:",
             id="project",
+        ),
+        pytest.param(
+            lambda ds: ds.with_column("added", lit(1)),
+            "Project->Write:",
+            id="project_literal",
         ),
         pytest.param(
             lambda ds: ds.with_column("added", col("id") + 1).filter(
