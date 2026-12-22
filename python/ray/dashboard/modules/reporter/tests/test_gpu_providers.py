@@ -767,6 +767,11 @@ class TestNvidiaGpuProvider(unittest.TestCase):
         self.assertTrue(
             any("GPU 1 is reporting GPU metrics again" in line for line in logs.output)
         )
+        # Both failed cycles are counted, even though the warning is logged once.
+        self.assertEqual(
+            self.provider.drain_collection_errors(),
+            {("gpu_usage", mock_pynvml.NVMLError.__name__): 2},
+        )
 
     @patch("ray._private.thirdparty.pynvml", create=True)
     def test_get_gpu_utilization_with_errors(self, mock_pynvml):

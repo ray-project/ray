@@ -326,6 +326,7 @@ class NvidiaGpuProvider(GpuProvider):
                 except self._pynvml.NVMLError as e:
                     # A GPU that NVML cannot query, for example one that has
                     # fallen off the bus, must not hide the GPUs after it.
+                    self._count_collection_error("gpu_usage", e)
                     if i not in self._unqueryable_gpu_indices:
                         logger.warning(
                             "Skipping NVIDIA GPU %d in GPU metrics: cannot get "
