@@ -1499,6 +1499,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self.begin_draining(actor, reason=reason)
         return True
 
+    def serving_actor_ids_on_node(self, node_id: NodeIdStr) -> List[ActorId]:
+        """Serving (IDLE or ACTIVE) actors on ``node_id``, by actor id."""
+        return sorted(
+            state.actor_id
+            for state in self._node_to_actor_states.get(node_id, {}).values()
+            if state.status in (ActorStatus.IDLE, ActorStatus.ACTIVE)
+        )
+
     def has_actor(self, actor_id: ActorId) -> bool:
         """Whether the pool still holds a running actor with this logical id.
 

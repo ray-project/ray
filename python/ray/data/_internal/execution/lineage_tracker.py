@@ -1,7 +1,16 @@
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from ray.data._internal.execution.interfaces.common import OperatorId, TaskIndex
 from ray.data._internal.logging import TRACE
@@ -170,7 +179,12 @@ class TaskNode:
 
     # Reconstruction plans whose input for this task is queued, while the
     # reconstruction task that consumes it is not submitted yet. That reconstruction
-    # task re-produces every output the plan needs from this task.
+    # task re-produces every output the plan needs from this task. A failed task
+    # whose re-run waits on inputs it reuses (see ``register_task_failed``'s
+    # ``reused_inputs``) is added when it fails, so a later trace of the plan
+    # through it stops there instead of re-running the parents of those inputs.
+    # The entry does not mean the task can be dispatched: its input set is
+    # complete only once the parent operator releases it.
     plans_with_queued_reconstruction_task: Set[ReconstructionPlanId] = field(
         default_factory=set
     )
@@ -618,6 +632,7 @@ class LineageTracker:
         self,
         lineage_task_id: LineageTaskId,
         reconstruction_plan_id: Optional[ReconstructionPlanId] = None,
+        reused_inputs: AbstractSet[ParentBlockOutput] = frozenset(),
     ) -> Tuple[List[LineageTaskId], ReconstructionPlanId]:
         """Mark a task as failed and begin reconstruction of it and its lineage.
 
@@ -626,6 +641,14 @@ class LineageTracker:
             reconstruction_plan_id: The reconstruction plan ID of the failed task if the task was a
                 re-execution attempt. If not provided, the task is assumed to be
                 the target of reconstruction from a fresh attempt.
+            reused_inputs: Inputs of the failed task that the caller hands to
+                the parent operator to withhold for the task's retry, as if
+                re-produced. Only allowed where
+                ``ordered_parent_block_dependencies_if_reuse_allowed`` returns
+                the task's inputs, so only for a failed attempt that served at
+                most this one plan. The plan still owes every input of
+                the task, but a parent all of whose outputs to the task are
+                reused is not re-run.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -633,11 +656,13 @@ class LineageTracker:
             ID associated with this reconstruction attempt. The caller must
             resubmit every returned seed task for the plan. The seed task list is
             empty when queued reconstruction tasks of the plan already
-            re-produce every output the failed task needs.
+            re-produce every output the failed task needs, or when every input
+            of the task is reused.
 
         Raises:
             ValueError: If the task, or a child of a task along the failed path,
-                is not registered.
+                is not registered, or if ``reused_inputs`` is not allowed or
+                holds a block that is not an input of the task.
                 Invariant: the task must always be registered before a terminal
                 state is reached.
         """
@@ -647,6 +672,26 @@ class LineageTracker:
                 f"Expected task {lineage_task_id} to be registered before getting "
                 "a failure status but was not."
             )
+        if reused_inputs:
+            if not self._may_reuse_inputs(
+                task_node,
+                frozenset()
+                if reconstruction_plan_id is None
+                else frozenset({reconstruction_plan_id}),
+            ):
+                raise ValueError(
+                    f"Task {lineage_task_id} may not reuse inputs for plan "
+                    f"{reconstruction_plan_id}: another plan needs the task, or "
+                    "the plan already rebuilds its inputs."
+                )
+            unknown_inputs = set(reused_inputs) - set(
+                task_node.ordered_parent_block_dependencies
+            )
+            if unknown_inputs:
+                raise ValueError(
+                    f"Task {lineage_task_id} does not consume the reused inputs "
+                    f"{sorted(unknown_inputs, key=lambda slot: (slot.parent_lineage_task_id, slot.output_index))}."
+                )
         logger.debug(
             "Registering failed task for task %s with reconstruction plan id %s",
             lineage_task_id,
@@ -717,6 +762,18 @@ class LineageTracker:
                         reconstruction_plan_id_to_attach,
                     )
                     return
+                # The failed task reuses every input it takes from this task,
+                # and the parent operator withholds them for its re-run. The
+                # outputs are owed above, so releasing them to the task is
+                # recorded like a re-produced output, but nothing re-runs here.
+                if child_node is task_node and all(
+                    ParentBlockOutput(node.lineage_task_id, output_index)
+                    in reused_inputs
+                    for output_index in node.child_task_block_dependencies[
+                        child_node.lineage_task_id
+                    ]
+                ):
+                    return
             if logger.isEnabledFor(TRACE):
                 logger.log(
                     TRACE,
@@ -733,6 +790,13 @@ class LineageTracker:
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
+        if reused_inputs:
+            # The task's re-run waits on the reused inputs and the rebuilt ones,
+            # so a later trace of this plan through it must stop here, as at a
+            # queued reconstruction task. Its submission clears this.
+            task_node.plans_with_queued_reconstruction_task.add(
+                reconstruction_plan_id_to_attach
+            )
         # The caller resubmits every returned seed task for the plan, so each one now
         # has a queued reconstruction task.
         for seed_task_id in seed_task_ids:
@@ -743,6 +807,81 @@ class LineageTracker:
             )
         # Sort to keep the order of the seed task IDs deterministic.
         return sorted(seed_task_ids), reconstruction_plan_id_to_attach
+
+    def ordered_parent_block_dependencies_if_reuse_allowed(
+        self,
+        lineage_task_id: LineageTaskId,
+        reconstruction_plan_ids: AbstractSet[ReconstructionPlanId] = frozenset(),
+    ) -> Optional[List[ParentBlockOutput]]:
+        """The inputs of a failed task, in its first attempt's order, if lineage
+        allows its retry to reuse some of them (see ``_may_reuse_inputs``), or
+        None if it must rebuild them all. Whether each input is still alive is
+        for the caller to check. Call before ``register_task_failed``.
+
+        Args:
+            lineage_task_id: The ID of the failed data task.
+            reconstruction_plan_ids: Every plan the failed attempt served, or
+                empty for a fresh attempt.
+
+        Returns:
+            The parent outputs the task consumes, in its input order, or None.
+        """
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is None or not self._may_reuse_inputs(
+            task_node, reconstruction_plan_ids
+        ):
+            return None
+        return list(task_node.ordered_parent_block_dependencies)
+
+    def _may_reuse_inputs(
+        self,
+        task_node: TaskNode,
+        reconstruction_plan_ids: AbstractSet[ReconstructionPlanId],
+    ) -> bool:
+        """Whether a failed task's re-run may reuse some of its inputs.
+
+        Reusing inputs plans the re-run for exactly one plan. So the failed
+        attempt must have served at most one plan, and no other plan may need
+        the task: lineage reconstruction batches the plans that re-run a task
+        into one re-run, and a second re-run would run the task twice. A later
+        plan can still join the re-run once it is queued. Nor may the plan
+        already rebuild the task's inputs (a later failure traced through the
+        task while it ran): that rebuild supplies them all.
+
+        Call before tracing the failure, which adds the plan to the task and
+        its parents.
+
+        Args:
+            task_node: The failed task.
+            reconstruction_plan_ids: Every plan the failed attempt served, or
+                empty for a fresh attempt.
+
+        Returns:
+            Whether the re-run may reuse inputs.
+        """
+        # Rule 1: the attempt served at most one plan, and no other plan needs
+        # the task. Reused inputs are released for one plan only, so another
+        # plan would rebuild the inputs and run the task a second time. The
+        # attempt's own plans must be checked here, not read off the node: an
+        # attempt that re-runs a task for the plan targeting that task drops
+        # the plan from the node when it is submitted.
+        if len(reconstruction_plan_ids) > 1:
+            return False
+        other_plan_ids = (
+            set(task_node.plan_to_child_block_lineages)
+            | task_node.plans_with_queued_reconstruction_task
+        ) - set(reconstruction_plan_ids)
+        if other_plan_ids:
+            return False
+        plan_id = next(iter(reconstruction_plan_ids), task_node.lineage_task_id)
+        # Rule 2: the plan isn't already rebuilding the task's inputs. Its
+        # parents would then withhold rebuilt copies in the slots the reused
+        # ones hold, and queue outputs the plan no longer owes.
+        return not any(
+            owed.child_lineage_task_id == task_node.lineage_task_id
+            for parent_task_node in task_node.parent_tasks
+            for owed in parent_task_node.plan_to_child_block_lineages.get(plan_id, ())
+        )
 
     def register_seed_input(
         self, seed_task_id: LineageTaskId, seed_input: "RefBundle"
