@@ -251,7 +251,9 @@ def set_num_threads_env_vars_if_unset() -> List[str]:
         if os.environ.get(name) is None
     ]
     if not unset_env_vars:
-        # No ops if they're all set
+        # Still sync this thread's OpenMP runtime in forked workers if OMP_NUM_THREADS
+        # was already set (e.g., actor __init__ running on a concurrency-group thread).
+        sync_omp_num_threads_for_current_thread()
         return []
 
     # If unset, try setting the correct CPU count assigned.
@@ -284,10 +286,13 @@ def set_num_threads_env_vars_if_unset() -> List[str]:
         # If modules like torch or numpy/OpenBLAS were pre-imported before fork(), their
         # internal thread pool is already initialized and ignores subsequent env updates.
         set_thread_pool_module_threads(num_threads_int, unset_env_vars)
+    else:
+        sync_omp_num_threads_for_current_thread()
     return unset_env_vars
 
 
 _cached_native_thread_pool_setters: Optional[List[Tuple[str, Any, Any]]] = None
+_omp_synced_thread_local = threading.local()
 
 _NATIVE_THREAD_POOL_PREFIXES = (
     "libopenblas",
@@ -365,6 +370,28 @@ def resize_native_thread_pools(omp: int, openblas: int, mkl: int) -> None:
                 fn(count)
             except Exception:
                 pass
+    if omp > 0:
+        _omp_synced_thread_local.synced = True
+
+
+def sync_omp_num_threads_for_current_thread() -> None:
+    """Apply OMP_NUM_THREADS to the calling thread's cached OpenMP runtime once.
+
+    omp_set_num_threads() updates a per-thread OpenMP limit, so threads spawned
+    after fork() (such as async actor event loops and concurrency-group threads)
+    inherit the pre-fork single-thread default unless synced once.
+    """
+    if not _cached_native_thread_pool_setters or getattr(
+        _omp_synced_thread_local, "synced", False
+    ):
+        return
+    _omp_synced_thread_local.synced = True
+    try:
+        omp_threads = int(os.environ.get("OMP_NUM_THREADS") or 0)
+    except ValueError:
+        omp_threads = 0
+    if omp_threads > 0:
+        resize_native_thread_pools(omp_threads, 0, 0)
 
 
 def set_thread_pool_module_threads(

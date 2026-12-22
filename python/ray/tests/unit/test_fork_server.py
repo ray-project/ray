@@ -2,6 +2,7 @@ import json
 import os
 import select
 import signal
+import site
 import socket
 import stat
 import sys
@@ -18,8 +19,10 @@ from ray._common.test_utils import wait_for_condition
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.workers.fork_server import (
     ForkServerProcess,
+    _collect_site_pth_dirs,
     _preload_modules,
     _prepare_child_environment,
+    _split_server_pythonpath,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -269,6 +272,123 @@ def test_prepare_child_environment_pythonpath_working_dir_server(
     expected = [plugin_dir, user_dir, cluster_dir]
     assert os.environ["PYTHONPATH"] == os.pathsep.join(expected)
     assert sys.path[1:4] == expected
+
+
+@pytest.mark.parametrize("leading", [True, False])
+def test_prepare_child_environment_pythonpath_empty_segment_strips_cwd(
+    monkeypatch, tmp_path, leading
+):
+    """Leading or trailing separator in server PYTHONPATH removes startup cwd on override."""
+    cluster_dir = str(tmp_path / "cluster")
+    user_dir = str(tmp_path / "user")
+    startup_cwd = str(tmp_path / "cwd")
+    os.makedirs(startup_cwd)
+    monkeypatch.chdir(startup_cwd)
+    parent_pp = (
+        f"{os.pathsep}{cluster_dir}" if leading else f"{cluster_dir}{os.pathsep}"
+    )
+    monkeypatch.setenv("PYTHONPATH", parent_pp)
+    monkeypatch.setattr(sys, "path", ["", startup_cwd, cluster_dir, "/other"])
+    monkeypatch.setattr(sys, "argv", ["fork_server.py"])
+
+    _prepare_child_environment(
+        {},
+        {},
+        [],
+        {"PYTHONPATH": user_dir},
+        cluster_py_dirs=(cluster_dir,),
+        protected_py_dirs=(),
+    )
+
+    assert os.environ["PYTHONPATH"] == user_dir
+    assert sys.path == ["", user_dir, "/other"]
+
+
+def test_prepare_child_environment_preserves_editable_pth_outside_prefix(
+    monkeypatch, tmp_path
+):
+    """Editable .pth directories outside sys.prefix survive child PYTHONPATH overrides."""
+    editable_dir = tmp_path / "editable_repo"
+    editable_dir.mkdir()
+    cluster_dir = str(tmp_path / "cluster")
+    user_dir = str(tmp_path / "user")
+    fake_site = tmp_path / "site_pkgs"
+    fake_site.mkdir()
+    (fake_site / "editable.pth").write_text(
+        f"# comment\nimport sys\n{editable_dir}\nnonexistent_dir\n"
+    )
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(fake_site)])
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
+    assert _collect_site_pth_dirs() == (str(editable_dir),)
+
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(editable_dir), cluster_dir]))
+    monkeypatch.setattr(sys, "path", ["", str(editable_dir), cluster_dir, "/other"])
+    monkeypatch.setattr(sys, "argv", ["fork_server.py"])
+
+    _prepare_child_environment(
+        {},
+        {},
+        [],
+        {"PYTHONPATH": user_dir},
+        cluster_py_dirs=(cluster_dir,),
+    )
+
+    assert os.environ["PYTHONPATH"] == user_dir
+    assert sys.path == ["", user_dir, str(editable_dir), "/other"]
+
+
+@pytest.mark.parametrize(
+    "has_plugin,runtime_env_pp,expected_keys",
+    [
+        (False, "${PYTHONPATH}:tail", ["cluster", "tail"]),
+        (False, "user:${PYTHONPATH}", ["user", "cluster", "tail"]),
+        (True, "user", ["plugin", "user", "cluster", "tail"]),
+        (True, "user:${PYTHONPATH}", ["plugin", "user", "cluster", "tail"]),
+    ],
+)
+def test_prepare_child_environment_pythonpath_tail_order(
+    monkeypatch, tmp_path, has_plugin, runtime_env_pp, expected_keys
+):
+    """Server context `${PYTHONPATH}:/tail` keeps tail dirs after cluster paths."""
+    plugin_dir = str(tmp_path / "working_dir")
+    cluster_dir = str(tmp_path / "cluster")
+    tail_dir = str(tmp_path / "tail")
+    user_dir = str(tmp_path / "user")
+    server_dirs = ([plugin_dir] if has_plugin else []) + [cluster_dir, tail_dir]
+    server_pp = os.pathsep.join(server_dirs)
+    plugin_py_dirs, suffix_py_dirs = _split_server_pythonpath(server_pp, (cluster_dir,))
+    assert plugin_py_dirs == ((plugin_dir,) if has_plugin else ())
+    assert suffix_py_dirs == (tail_dir,)
+
+    monkeypatch.setenv("PYTHONPATH", server_pp)
+    monkeypatch.setattr(sys, "path", ["", *server_dirs, "/other"])
+    monkeypatch.setattr(sys, "argv", ["fork_server.py"])
+    expanded_input = (
+        runtime_env_pp.replace("user", user_dir)
+        .replace("tail", tail_dir)
+        .replace(":", os.pathsep)
+    )
+
+    _prepare_child_environment(
+        {},
+        {},
+        [],
+        {"PYTHONPATH": expanded_input},
+        plugin_py_dirs=plugin_py_dirs,
+        cluster_py_dirs=(cluster_dir,),
+        suffix_py_dirs=suffix_py_dirs,
+        protected_py_dirs=(),
+    )
+
+    name_to_dir = {
+        "plugin": plugin_dir,
+        "user": user_dir,
+        "cluster": cluster_dir,
+        "tail": tail_dir,
+    }
+    expected = [name_to_dir[k] for k in expected_keys]
+    assert os.environ["PYTHONPATH"] == os.pathsep.join(expected)
+    assert sys.path[1 : 1 + len(expected)] == expected
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ForkServer is Linux-only.")

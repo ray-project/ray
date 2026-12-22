@@ -40,6 +40,7 @@
 #include "ray/common/runtime_env_manager.h"
 #include "ray/common/status.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
+#include "ray/raylet/fork_server_client.h"
 #include "ray/raylet/metrics.h"
 #include "ray/raylet/runtime_env_agent_client.h"
 #include "ray/raylet/worker_interface.h"
@@ -559,11 +560,15 @@ class WorkerPool : public WorkerPoolInterface {
   std::list<IdleWorkerEntry> idle_of_all_languages_;
 
  private:
-  struct UnhealthyForkServerSocket {
-    int64_t until_ms = 0;
-    uint64_t st_dev = 0;
-    uint64_t st_ino = 0;
+  struct PythonForkServerCommandInfo {
+    bool eligible = false;
+    bool has_setup_worker = false;
+    size_t args_start_index = 0;
+    std::string default_socket_path;
   };
+
+  static PythonForkServerCommandInfo ParsePythonForkServerCommand(
+      const std::vector<std::string> &worker_command, const NodeID &node_id);
 
   /// A helper function that returns the reference of the pool state
   /// for a given language.
@@ -696,11 +701,7 @@ class WorkerPool : public WorkerPoolInterface {
 
   void RemoveWorkerProcess(State &state, const WorkerID &worker_id);
 
-  using ForkServerStartResult = StatusSetOr<std::unique_ptr<ProcessInterface>,
-                                            StatusT::NotFound,
-                                            StatusT::InvalidArgument,
-                                            StatusT::IOError,
-                                            StatusT::TimedOut>;
+  using ForkServerStartResult = ForkServerClient::ForkResult;
 
   /// Requests a forked Python worker from a running ForkServer socket on Linux.
   /// Returns NotFound/InvalidArgument when bypassed before touching the socket, or
@@ -791,10 +792,11 @@ class WorkerPool : public WorkerPoolInterface {
   /// Set of jobs whose drivers have exited.
   absl::flat_hash_set<JobID> finished_jobs_;
 
-  /// Failed or timed-out fork server sockets keyed by path and inode;
-  /// replacing a socket changes its inode and clears cooldown immediately.
-  absl::flat_hash_map<std::string, UnhealthyForkServerSocket>
-      unhealthy_fork_server_sockets_;
+  /// Client for launching Python workers via a local fork server socket.
+  ForkServerClient fork_server_client_;
+
+  /// Cached eligibility and default socket path parsed from the Python worker command.
+  PythonForkServerCommandInfo python_fork_server_info_;
 
   /// A map of idle workers that are pending exit.
   absl::flat_hash_map<WorkerID, std::shared_ptr<WorkerInterface>>
