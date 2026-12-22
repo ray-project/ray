@@ -234,7 +234,7 @@ helm repo update
 
 for ctx in kind-primary kind-member-1 kind-member-2; do
   kubectl --context $ctx create namespace ray-system
-  helm install kuberay-operator kuberay/kuberay-operator --version 1.7.0 -n ray-system --kube-context $ctx
+  helm install kuberay-operator kuberay/kuberay-operator --version 1.8.0 -n ray-system --kube-context $ctx
 done
 ```
 
