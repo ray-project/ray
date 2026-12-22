@@ -333,7 +333,7 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
         exprs=new_exprs,
         input_dependencies=[upstream_project.input_dependencies[0]],
         compute=fused_compute,
-        ray_remote_args=downstream_project.ray_remote_args,
+        ray_remote_args=upstream_project.ray_remote_args.copy(),
     )
 
 
