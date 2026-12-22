@@ -1398,7 +1398,7 @@ py-deviceid==0.1.1
     # via azure-cli-core
 py-partiql-parser==0.6.3
     # via moto
-py-spy==0.4.2
+py-spy==0.4.4
     # via -r python/requirements.txt
 py4j==0.10.9.7
     # via pyspark
