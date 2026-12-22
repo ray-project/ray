@@ -1426,7 +1426,9 @@ class RequestRouter(ABC):
     def _finish_routing_task(self):
         """Retire the current routing task and start replacements if routing work
         remains, e.g. requests that arrived while this task was finishing."""
-        self._routing_tasks.remove(asyncio.current_task(loop=self._event_loop))
+        routing_task = asyncio.current_task(loop=self._event_loop)
+        assert routing_task is not None
+        self._routing_tasks.remove(routing_task)
         self.num_routing_tasks_gauge.set(self.curr_num_routing_tasks)
         if self._pending_requests_to_route:
             self._maybe_start_routing_tasks()
