@@ -44,6 +44,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    cast,
 )
 
 from typing_extensions import override
@@ -542,6 +543,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
+        if self._consume_outputs_once:
+            logger.info(
+                "%s moves its outputs into %s",
+                self.name,
+                self.output_dependencies[0].name,
+            )
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
@@ -551,6 +558,21 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Whether this op's outputs are moved into its consumer by Ray Core
         (produced with ``_consume_once=True``)."""
         return self._consume_outputs_once
+
+    def _moves_outputs_now(self) -> bool:
+        """Whether a task submitted now produces moved outputs.
+
+        A consumer with an ``on_start`` hook (a ``Datasink`` write) may probe
+        its first input's schema in a normal task, which Ray Core refuses for a
+        moved block. So this op copies its outputs until that hook has run,
+        then moves them.
+        """
+        if not self._consume_outputs_once:
+            return False
+        # The planner only sets the flag when the one consumer is an actor op.
+        (consumer,) = self.output_dependencies
+        consumer = cast("ExperimentalActorPoolMapOperator", consumer)
+        return consumer._on_start is None or consumer._on_start_called
 
     def set_consume_outputs_once(self, consume_outputs_once: bool) -> None:
         """Set whether this op produces its outputs with ``_consume_once=True``.
@@ -1178,7 +1200,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
-        if self._consume_outputs_once:
+        if self._moves_outputs_now():
             # Only when on: Ray Client doesn't accept the option at all.
             actor_task_args["_consume_once"] = True
         return actor.submit.options(

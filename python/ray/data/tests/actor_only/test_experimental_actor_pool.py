@@ -1814,6 +1814,33 @@ def _make_actor_op(
     )
 
 
+@pytest.mark.parametrize(
+    "on_start, on_start_called, consume_once",
+    [
+        pytest.param(None, False, True, id="no-hook-moves"),
+        pytest.param(lambda schema: None, False, False, id="before-hook-copies"),
+        pytest.param(lambda schema: None, True, True, id="after-hook-moves"),
+    ],
+)
+def test_moves_into_a_write_only_after_its_on_start(
+    on_start, on_start_called, consume_once
+):
+    """A write's ``on_start`` may probe its first input in a normal task, which
+    can't take a moved block, so the producer copies until the hook has run."""
+    op = _make_actor_op({"num_cpus": 1})
+    op.set_consume_outputs_once(True)
+    op._output_dependencies = [
+        cast(Any, SimpleNamespace(_on_start=on_start, _on_start_called=on_start_called))
+    ]
+    op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
+    actor = mock.Mock()
+
+    op._submit_to_actor(actor, _make_bundle(100), mock.Mock())
+
+    options = actor.submit.options.call_args.kwargs
+    assert options.get("_consume_once", False) is consume_once
+
+
 @pytest.mark.parametrize("uses_fn", [False, True])
 def test_only_a_ray_remote_args_fn_mints_a_pg_per_actor(uses_fn):
     """An op mints a PG per actor only when it has a ``ray_remote_args_fn``;

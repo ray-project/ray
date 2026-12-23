@@ -76,9 +76,10 @@ def _can_move_outputs(op: ExperimentalActorPoolMapOperator) -> bool:
     - Neither ``op`` nor its consumer is a streaming repartition. A strict
       repartition slices a block across two bundles, so its inputs can't move,
       and its outputs are usually handed outside Ray Data (e.g. to Train).
-    - The consumer has no ``on_start`` hook (a ``Datasink`` write). The hook may
-      probe the first input's schema in a normal task, which can't take a
-      moved block.
+
+    A consumer with an ``on_start`` hook (a ``Datasink`` write) is allowed: the
+    op copies its outputs until the hook has run on the first input
+    (``ExperimentalActorPoolMapOperator._moves_outputs_now``).
 
     Ray Data lineage reconstruction stays correct: it rebuilds a failed task's
     inputs from the seed tasks rather than resubmitting them, and seed inputs
@@ -91,7 +92,6 @@ def _can_move_outputs(op: ExperimentalActorPoolMapOperator) -> bool:
         isinstance(consumer, ExperimentalActorPoolMapOperator)
         and not _is_streaming_repartition(op)
         and not _is_streaming_repartition(consumer)
-        and consumer._on_start is None
     )
 
 

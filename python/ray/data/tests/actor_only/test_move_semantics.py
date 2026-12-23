@@ -192,7 +192,7 @@ def test_write_after_moved_pandas_blocks(
     ray_start_10_cpus_shared, restore_data_context, tmp_path
 ):
     """A Datasink write may probe its first input's schema in a normal task,
-    which can't take a moved block, so blocks aren't moved into it."""
+    which can't take a moved block, so blocks move into it only after that."""
     _enable_move()
     ray.data.DataContext.get_current().batch_to_block_arrow_format = False
     ds = _source().map_batches(
