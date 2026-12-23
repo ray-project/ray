@@ -31,7 +31,10 @@ from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
 from ray.data._internal.datasource_v2.common.size_estimators import (
     OnDiskSizeEstimator,
 )
-from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
+from ray.data._internal.datasource_v2.common.synthesized_columns import (
+    PathColumn,
+    _add_synthesized_columns_to_schema,
+)
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
     FileDataSourceV2,
@@ -203,13 +206,7 @@ class FileStreamDatasourceV2(FileDataSourceV2):
                 for name in partition_names:
                     schema = schema.append(partition_schema.field(name))
 
-        for column in self._synthesized_columns:
-            index = schema.get_field_index(column.name)
-            field = pa.field(column.name, column.type)
-            if index == -1:
-                schema = schema.append(field)
-            elif schema.field(index).type != column.type:
-                schema = schema.set(index, field)
+        schema = _add_synthesized_columns_to_schema(schema, self._synthesized_columns)
 
         return schema
 
