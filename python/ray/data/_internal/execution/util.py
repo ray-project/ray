@@ -1,4 +1,3 @@
-import atexit
 import enum
 import logging
 import pickle
@@ -194,8 +193,8 @@ class FireAndForgetRunner:
     so the caller doesn't wait for them.
 
     The thread starts on the first ``submit`` and stops on ``shutdown``, which
-    also runs at interpreter exit. ``shutdown`` is final: the thread runs the
-    calls already queued and stops, and a later ``submit`` drops its call.
+    the owner must call. ``shutdown`` is final: the thread runs the calls already
+    queued and stops, and a later ``submit`` drops its call.
 
     NOTE:
         - Head-of-line blocking can be an issue, however, it is made simple for now.
@@ -204,9 +203,6 @@ class FireAndForgetRunner:
         block.
         - A call that raises is logged and dropped.
     """
-
-    # How long the exit hook waits for queued calls to finish.
-    _EXIT_TIMEOUT_S = 5.0
 
     def __init__(self, name: str) -> None:
         """Create a runner; its thread starts on the first ``submit``.
@@ -239,7 +235,6 @@ class FireAndForgetRunner:
                     target=self._run, name=self._name, daemon=True
                 )
                 self._thread.start()
-                atexit.register(self._shutdown_at_exit)
             # Queue under the lock so a concurrent shutdown can't put the stop
             # marker ahead of this call.
             self._queue.put(fn)
@@ -262,7 +257,6 @@ class FireAndForgetRunner:
             if thread is None:
                 return
             self._queue.put(_Stop.STOP)
-            atexit.unregister(self._shutdown_at_exit)
         thread.join(timeout)
         if thread.is_alive():
             logger.warning(
@@ -270,12 +264,6 @@ class FireAndForgetRunner:
                 self._name,
                 timeout,
             )
-
-    def _shutdown_at_exit(self) -> None:
-        # Python joins non-daemon threads before it runs atexit hooks, so the
-        # thread must be a daemon for this hook to run at all. Bound the wait
-        # so a stuck call can't hang exit.
-        self.shutdown(timeout=self._EXIT_TIMEOUT_S)
 
     def _run(self) -> None:
         while True:

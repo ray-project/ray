@@ -28,6 +28,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     CompletedTasks,
     Topology,
 )
+from ray.data._internal.execution.util import FireAndForgetRunner
 from ray.data._internal.experimental.execution import (
     streaming_executor as executor_mod,
     streaming_executor_state as state_mod,
@@ -79,6 +80,26 @@ def test_shutdown_flushes_metrics_after_the_loop_stops():
     executor.shutdown(force=False)
 
     assert calls == ["base_shutdown", "flush", "finalize"]
+
+
+def test_shutdown_runs_queued_actor_kills():
+    """Kills queued by the scheduling loop, up to its last step, run before
+    shutdown returns, and the killer thread stops with the execution."""
+    killed = []
+    killer = FireAndForgetRunner(name="test-actor-killer")
+    executor = _bare_executor(
+        base_shutdown=lambda force, exception=None: killer.submit(
+            lambda: killed.append("actor")
+        ),
+        resource_bank=MagicMock(),
+        metrics=MagicMock(),
+    )
+    executor._actor_killer = killer
+
+    executor.shutdown(force=False)
+
+    assert killed == ["actor"]
+    assert killer._thread is not None and not killer._thread.is_alive()
 
 
 def test_progress_resources_use_logical_usage_under_actor_only():

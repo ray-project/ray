@@ -614,6 +614,56 @@ class TestExperimentalActorPool(unittest.TestCase):
             pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
+    def test_releasing_withheld_outputs_resyncs_idle_producer(self):
+        """Releasing a withheld output makes it count toward its producer's
+        backpressure. An idle producer must be re-synced right away, because
+        ``refresh_actor_state`` skips idle actors."""
+        for path in ("released", "enqueued"):
+            with self.subTest(path=path):
+                pool = self._create_pool()
+                actor = self._add_ready_actor(pool)
+                actor_id = pool.get_actor_logical_id(actor)
+                bundle = _make_bundle(1000)
+                ref = cast(Any, bundle.block_refs[0])
+                bank = cast(Any, pool.resource_bank)
+                # The withheld output alone uses up the actor's budget.
+                withheld = LiveObjStore(
+                    num_pulled_output_bytes=2**62,
+                    num_pulled_output_blocks=1,
+                    num_withheld_output_bytes=2**62,
+                    num_withheld_output_blocks=1,
+                )
+                bank.live_by_actor[actor_id] = withheld
+
+                def release(*, ref):
+                    bank.live_by_actor[actor_id] = replace(
+                        withheld,
+                        num_withheld_output_bytes=0,
+                        num_withheld_output_blocks=0,
+                    )
+
+                bank.on_output_released = release
+                op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+                op._actor_pool = pool
+                op._resource_bank = bank
+                op._reconstruction_outputs = {}
+                op._withheld_producer = {ref.hex(): actor_id}
+                pool.on_output_budget_changed(actor_id)
+                assert pool.is_output_backpressured(actor_id)
+                assert not pool.is_output_backpressured(actor_id, count_withheld=False)
+
+                if path == "released":
+                    op._on_withheld_outputs_released([ref])
+                else:
+                    # Only the re-sync matters here, not the output queue.
+                    with mock.patch.object(
+                        op_mod.ActorPoolMapOperator, "_enqueue_reconstruction_output"
+                    ):
+                        op._enqueue_reconstruction_output(bundle, 0)
+
+                assert pool.is_output_backpressured(actor_id, count_withheld=False)
+                assert op._withheld_producer == {}
+
     def test_status_counts_by_node_follow_registration_status_and_release(self):
         """The per-node status histogram is kept as actors join, change status
         and leave, and a node drops out with its last actor."""

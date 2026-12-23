@@ -115,10 +115,6 @@ from ray.util.scheduling_strategies import (
 logger = logging.getLogger(__name__)
 
 
-# Kills drained actors off the scheduling loop, since `ray.kill` can be blocking
-_ACTOR_KILLER = FireAndForgetRunner(name="ray-data-actor-killer")
-
-
 class _ExperimentalActorPool(AutoscalingActorPool):
     """A pool of actors for map task execution.
 
@@ -165,6 +161,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._metrics: Optional[_ActorOnlyOpMetrics] = None
         self._metrics_op_tag: Optional[str] = None
         self._resource_bank: Optional[ResourceBankBase] = None
+        # Kills drained actors off the scheduling loop. The executor owns it and
+        # injects it via ``set_actor_killer``.
+        self._actor_killer: Optional[FireAndForgetRunner] = None
         self._create_actor_fn = create_actor_fn
         self._map_worker_cls_name = map_worker_cls_name
         self._debounce_period_s = debounce_period_s
@@ -287,6 +286,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Inject the actor-only metrics the pool records drain outcomes on."""
         self._metrics = metrics
         self._metrics_op_tag = op_tag
+
+    def set_actor_killer(self, actor_killer: FireAndForgetRunner) -> None:
+        """Set the background runner that kills this pool's drained actors.
+
+        NOTE: Without a runner, the pool kills drained actors inline.
+
+        Args:
+            actor_killer: The runner. The caller owns it and shuts it down.
+        """
+        self._actor_killer = actor_killer
 
     @property
     def _op_tag(self) -> str:
@@ -474,8 +483,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def on_output_budget_changed(self, actor_id: ActorId) -> None:
         """Re-sync ``actor_id``'s place in the scheduling heaps after its
-        output budget changed: an output was pulled (budget down) or consumed
-        (budget up). Ignores actors this pool does not run."""
+        output budget changed: an output was pulled (budget down), consumed
+        (budget up), or withheld or released by lineage reconstruction. Ignores
+        actors this pool does not run."""
         actor = self._id_to_actor.get(actor_id)
         if actor is None:
             return
@@ -1343,8 +1353,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         handed out, so an actor pinned there could never schedule. Killing is
         safe here: nothing is in flight and every output has been consumed.
 
-        The kill runs on a background thread (``_ACTOR_KILLER``), because
-        ``ray.kill`` can stall the scheduling loop (see ``_ACTOR_KILLER``).
+        The kill runs on the executor's background thread (see
+        ``set_actor_killer``), because ``ray.kill`` can stall the scheduling loop.
         Deferring it is safe: the release above already drops the actor's
         usage and indexes, so no decision waits on the kill, and the pool never
         hands the actor another task. The only effect is that the actor holds
@@ -1356,7 +1366,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
                 self._op_tag, info.reason.value, time.time() - info.since
             )
         self._release_running_actor(actor, force=False)
-        _ACTOR_KILLER.submit(functools.partial(ray.kill, actor))
+        if self._actor_killer is not None:
+            self._actor_killer.submit(functools.partial(ray.kill, actor))
+        else:
+            ray.kill(actor)
 
     def begin_draining(self, actor: ActorHandle, *, reason: DrainReason) -> None:
         """Mark an actor for draining. While draining, no new tasks can be

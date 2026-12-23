@@ -751,9 +751,25 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def _on_withheld_outputs_released(self, refs: List["BlockRef"]) -> None:
         # Still charged (the queued child input holds them), just no longer
         # withheld: the child's consumption uncharges them later.
+        self._clear_withheld_marks(refs)
+
+    def _clear_withheld_marks(self, refs: List["BlockRef"]) -> None:
+        """Clear the withheld mark of each block, then re-sync the actors that
+        produced them.
+
+        Args:
+            refs: The blocks that lineage reconstruction no longer withholds.
+        """
+        producers: Set[ActorId] = set()
         for ref in refs:
             self.resource_bank.on_output_released(ref=ref)
-            self._withheld_producer.pop(_ref_hex(ref), None)
+            producer = self._withheld_producer.pop(_ref_hex(ref), None)
+            if producer is not None:
+                producers.add(producer)
+        # The pool caches whether an actor is backpressured without its withheld
+        # outputs, and these blocks now count toward that.
+        for producer in producers:
+            self.actor_pool.on_output_budget_changed(producer)
 
     @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -764,11 +780,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for held in self._iter_reconstruction_outputs()
             for ref in held.block_refs
         }
-        for entry in bundle.blocks:
-            if _ref_hex(entry.ref) in still_withheld:
-                continue
-            self.resource_bank.on_output_released(ref=entry.ref)
-            self._withheld_producer.pop(_ref_hex(entry.ref), None)
+        self._clear_withheld_marks(
+            [ref for ref in bundle.block_refs if _ref_hex(ref) not in still_withheld]
+        )
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override

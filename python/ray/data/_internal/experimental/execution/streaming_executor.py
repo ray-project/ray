@@ -47,6 +47,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     OpState,
     Topology,
 )
+from ray.data._internal.execution.util import FireAndForgetRunner
 from ray.data._internal.experimental.execution.actor_only_metrics import (
     ActorOnlyMetrics,
 )
@@ -81,11 +82,15 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # step. ``_launch_tasks`` can run long on a large backlog, so it also
     # refreshes from inside at this cadence to keep the display moving.
     PROGRESS_REFRESH_INTERVAL_S: float = 1.0
+    # How long shutdown waits for the queued kills of drained actors.
+    ACTOR_KILLER_SHUTDOWN_TIMEOUT_S: float = 5.0
 
     # Handles actor pool sizing and placement
     _sizer: Optional[OperatorSizer] = None
     _resource_reporter: Optional[ActorOnlyResourceReporter] = None
     _actor_only_metrics: Optional[ActorOnlyMetrics] = None
+    # Kills drained actors off the scheduling loop, since ``ray.kill`` can block.
+    _actor_killer: Optional[FireAndForgetRunner] = None
     # Used to ensure shutting down the executor is thread-safe
     _finalized: bool = False
     # Whether this step's escape hatch raised an output limit.
@@ -133,7 +138,10 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._sizer = OperatorSizer(dataset_id=self._dataset_id)
         self._sizer.bootstrap(topology=self._topology)
 
-        # 3. Metrics
+        # 3. Metrics and the actor killer
+        self._actor_killer = FireAndForgetRunner(
+            name=f"ray-data-actor-killer-{self._dataset_id}"
+        )
         self._actor_only_metrics = ActorOnlyMetrics(
             dataset_id=self._dataset_id,
             update_interval=self.UPDATE_METRICS_INTERVAL_S,
@@ -141,6 +149,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         for op, op_state in self._topology.items():
             if isinstance(op, ExperimentalActorPoolMapOperator):
                 op.set_actor_only_metrics(self._actor_only_metrics, op_state.op_tag())
+                op.actor_pool.set_actor_killer(self._actor_killer)
 
     @override
     def _scheduling_loop_step(self, topology: Topology) -> bool:
@@ -414,6 +423,12 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                         )
                 finally:
                     self._resource_bank.finalize_dataset(ops=set(self._topology.keys()))
+                    # Runs after the base shutdown has stopped the scheduling
+                    # loop, which submits the kills.
+                    if self._actor_killer is not None:
+                        self._actor_killer.shutdown(
+                            timeout=self.ACTOR_KILLER_SHUTDOWN_TIMEOUT_S
+                        )
             # The base shutdown cancels the coordinator allocation through the
             # cluster autoscaler; the sizer holds no coordinator lifecycle.
             self._sizer = None
