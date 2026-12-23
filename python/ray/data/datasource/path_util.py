@@ -514,21 +514,22 @@ def _is_http_filesystem(fs: "pyarrow.fs.FileSystem") -> bool:
     """Return whether ``fs`` is a PyFileSystem handled by a fsspec HTTPFileSystem."""
     from pyarrow.fs import FSSpecHandler, PyFileSystem
 
-    # Try to import HTTPFileSystem
-    try:
-        from fsspec.implementations.http import HTTPFileSystem
-    except ModuleNotFoundError:
-        return False
-
     if isinstance(fs, RetryingPyFileSystem):
         fs = fs.unwrap()
 
-    if not isinstance(fs, PyFileSystem):
+    if not isinstance(fs, PyFileSystem) or not isinstance(fs.handler, FSSpecHandler):
         return False
 
-    return isinstance(fs.handler, FSSpecHandler) and isinstance(
-        fs.handler.fs, HTTPFileSystem
-    )
+    # fsspec's HTTP module imports aiohttp at import time, and ``ray[data]``
+    # doesn't install aiohttp. Catch ``ImportError``, not only
+    # ``ModuleNotFoundError``: when several threads import the module at once,
+    # the failure can surface as "cannot import name 'HTTPFileSystem'".
+    try:
+        from fsspec.implementations.http import HTTPFileSystem
+    except ImportError:
+        return False
+
+    return isinstance(fs.handler.fs, HTTPFileSystem)
 
 
 def _unwrap_protocol(path: str) -> str:
