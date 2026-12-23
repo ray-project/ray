@@ -184,5 +184,24 @@ def test_iter_torch_batches_device_with_non_tensor_collate_output(
     assert sorted(t for batch in batches for t in batch) == list(range(8))
 
 
+@pytest.mark.parametrize("device", ["auto", "cpu"])
+def test_iter_torch_batches_without_ray_train(
+    ray_start_regular_shared, monkeypatch, device
+):
+    """`iter_torch_batches` works when Ray Train can't be imported, for example
+    when pydantic isn't installed (`pip install "ray[data]"` doesn't install it).
+    """
+    # A `None` entry in `sys.modules` makes importing that module raise
+    # ImportError.
+    monkeypatch.setitem(sys.modules, "ray.train.torch", None)
+    monkeypatch.setitem(sys.modules, "ray.train.utils", None)
+
+    ds = ray.data.range(4)
+    batches = list(ds.iter_torch_batches(batch_size=2, device=device))
+
+    assert all(batch["id"].device.type == "cpu" for batch in batches)
+    assert sorted(t.item() for batch in batches for t in batch["id"]) == [0, 1, 2, 3]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
