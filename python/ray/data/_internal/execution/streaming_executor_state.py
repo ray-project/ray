@@ -540,7 +540,6 @@ class OpState:
         self.output_queue.append(ref)
         self.num_completed_tasks += 1
 
-        self.refresh_actor_metrics()
         # Near zero under the actor-only backend, which moves inputs into the
         # operator as soon as they arrive.
         for next_op in self.op.output_dependencies:
@@ -1282,10 +1281,15 @@ def process_completed_tasks(
         num_errored_blocks=num_errored_blocks,
     )
 
-    # Pull any operator outputs into the streaming op state.
+    # Pull any operator outputs into the streaming op state. Refresh the actor
+    # counts once per operator, not per output: each refresh reads the whole
+    # actor pool.
     for op, op_state in topology.items():
+        if not op.has_next():
+            continue
         while op.has_next():
             op_state.add_output(op.get_next())
+        op_state.refresh_actor_metrics()
 
     return CompletedTasks(
         num_errored_blocks, idle=not waitables and num_bytes_read == 0
