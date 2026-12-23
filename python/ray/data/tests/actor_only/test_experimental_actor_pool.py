@@ -2395,6 +2395,7 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
     pool.alive_actor_states_by_node = lambda: {"node1": states}
     pool.max_actor_concurrency = lambda: 2
+    pool.tasks_in_flight_limit = lambda: 4
     pool.busy_slot_seconds = lambda: 42.0
     pool.slot_seconds = lambda: 50.0
     pool.is_output_backpressured = lambda actor_id, count_withheld=True: (
@@ -2410,6 +2411,9 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     assert usage.busy_slots == 4
     # Only idle's 2 slots can start a task.
     assert usage.idle_slots == 2
+    # busy and idle each have 2 queue positions past their 2 seats; the
+    # output-backpressured actors have none.
+    assert usage.free_queue_slots == 4
     assert usage.busy_slot_seconds == 42.0
     assert usage.slot_seconds == 50.0
 
@@ -2430,6 +2434,7 @@ def test_slot_usage_leaves_out_actors_blocked_only_by_withheld_outputs():
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
     pool.alive_actor_states_by_node = lambda: {"node1": states}
     pool.max_actor_concurrency = lambda: 1
+    pool.tasks_in_flight_limit = lambda: 1
     pool.busy_slot_seconds = lambda: 0.0
     pool.slot_seconds = lambda: 0.0
     pool.is_output_backpressured = lambda actor_id, count_withheld=True: (

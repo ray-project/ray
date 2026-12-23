@@ -767,7 +767,40 @@ def test_wanted_change_keeps_a_blocked_op_that_feeds_a_starving_op(
         {producer: (0.1, 0.85, 0.05), consumer: (0.5, 0, consumer_starved)},
         edge_shares={
             (producer, consumer): EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=0.85, producer_obp_consumer_idle=0
+                producer_obp_consumer_full=0.85,
+                producer_obp_consumer_idle=0,
+                producer_obp_consumer_queue_full=0.85,
+            )
+        },
+    )
+    decision = policy.wanted_change(
+        op=producer,
+        ctx=_ctx([producer, consumer], bottleneck_snapshot=bottleneck_snapshot),
+    )
+    assert (decision.rule is OpRule.DOWNSCALE_BLOCKED) == downscales
+
+
+@pytest.mark.parametrize(
+    "queue_full, downscales",
+    [
+        pytest.param(0.85, True, id="consumer-queue-full"),
+        # Every consumer seat was busy, but it had free queue positions: it
+        # would take more input, so the producer keeps its actors.
+        pytest.param(0.0, False, id="consumer-has-free-queue-positions"),
+    ],
+)
+def test_wanted_change_downscales_a_blocked_op_only_if_its_consumer_queue_is_full(
+    queue_full, downscales
+):
+    producer, consumer = _op("producer"), _op("consumer")
+    policy, _ = _policy([producer, consumer], next_ops={producer: [consumer]})
+    bottleneck_snapshot = _bottleneck_snapshot(
+        {producer: (0.1, 0.85, 0.05), consumer: (0.5, 0, 0)},
+        edge_shares={
+            (producer, consumer): EdgeOBPShareBreakdown(
+                producer_obp_consumer_full=0.85,
+                producer_obp_consumer_idle=0,
+                producer_obp_consumer_queue_full=queue_full,
             )
         },
     )
