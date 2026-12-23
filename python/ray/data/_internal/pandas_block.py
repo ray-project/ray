@@ -557,22 +557,6 @@ class PandasBlockBuilder(TableBlockBuilder):
         return BlockType.PANDAS
 
 
-def _pandas_dtype_to_arrow_type(
-    dtype: Union[np.dtype, pd.api.extensions.ExtensionDtype],
-) -> "pyarrow.DataType":
-    """Convert a pandas column dtype without inspecting any values."""
-    import pyarrow as pa
-    from pandas.core.dtypes.dtypes import BaseMaskedDtype
-
-    if isinstance(dtype, pd.ArrowDtype):
-        return dtype.pyarrow_dtype
-    if isinstance(dtype, pd.StringDtype):
-        return pa.string()
-    if isinstance(dtype, BaseMaskedDtype):
-        dtype = dtype.numpy_dtype
-    return pa.from_numpy_dtype(dtype)
-
-
 # NOTE: This has to be compatible with Pyarrow ``Schema``
 @dataclass(frozen=True, init=False)
 class PandasBlockSchema:

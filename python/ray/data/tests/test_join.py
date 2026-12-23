@@ -2638,6 +2638,14 @@ def test_join_condition_requires_keys(ray_start_regular_shared_2_cpus):
     [
         pytest.param(pa.table, ray.data.from_arrow, id="arrow"),
         pytest.param(pd.DataFrame, ray.data.from_pandas, id="pandas"),
+        # An object column doesn't stop score from being restored.
+        pytest.param(
+            lambda data: pd.DataFrame(data).assign(
+                note=pd.Series(["x"] * len(data["k"]), dtype=object)
+            ),
+            ray.data.from_pandas,
+            id="pandas_object_column",
+        ),
     ],
 )
 def test_join_missing_payload_keeps_suffixes(
@@ -2655,6 +2663,10 @@ def test_join_missing_payload_keeps_suffixes(
         left_suffix="_l",
         right_suffix="_r",
     ).take_all()
+    result = [
+        {name: v for name, v in row.items() if not name.startswith("note")}
+        for row in result
+    ]
     expected = [
         {"k": k, "score_l": 7 if k == 1 else None, "score_r": 9} for k in range(1, 6)
     ]

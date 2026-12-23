@@ -53,41 +53,60 @@ _JOIN_TYPE_TO_POLARS_JOIN_TYPE_MAP = {
 logger = logging.getLogger(__name__)
 
 
-def _declared_arrow_schema(
+@dataclass(frozen=True)
+class _JoinInputSchema:
+    """Columns a join input declares, resolved once at planning time."""
+
+    # Columns that can be restored when a partition lacks them.
+    restorable: "pa.Schema"
+    # Every declared column in order, including those that can't be restored.
+    column_names: Tuple[str, ...]
+
+
+def _resolve_join_input_schema(
     schema: Optional[Schema], key_columns: Tuple[str, ...]
-) -> Optional["pa.Schema"]:
-    """Resolve a join input's schema once at planning time, without reading data."""
+) -> Optional[_JoinInputSchema]:
+    """Resolve a join input's schema without reading data.
+
+    Skips pandas payload columns whose Arrow type isn't known or isn't a scalar
+    that Polars handles directly. Returns ``None`` if a key column can't be
+    resolved: V2 takes an empty side's key types from the other side only when
+    this side has no schema at all.
+    """
+    import pandas as pd
     import pyarrow as pa
 
-    from ray.data._internal.pandas_block import (
-        PandasBlockSchema,
-        _pandas_dtype_to_arrow_type,
-    )
+    from ray.data._internal.pandas_block import PandasBlockSchema
 
     if isinstance(schema, pa.Schema):
-        return schema
+        return _JoinInputSchema(schema, tuple(schema.names))
     if not isinstance(schema, PandasBlockSchema):
         return None
-    if not set(key_columns).issubset(schema.names):
-        return None
 
-    # A pandas object column needs actual values to infer its type. A NullType
-    # placeholder would change how the join handles keys and name collisions.
-    try:
-        types = [_pandas_dtype_to_arrow_type(dtype) for dtype in schema.types]
-    except (TypeError, ValueError, NotImplementedError):
+    fields = []
+    for name, dtype in zip(schema.names, schema.types):
+        try:
+            arrow_type = pa.array(pd.array([], dtype=dtype)).type
+        except Exception:
+            # Extension dtypes can raise anything here.
+            logger.debug(f"Can't convert dtype {dtype} of column {name!r} to Arrow.")
+            continue
+        # An object column converts to null, because its type depends on its values.
+        if _is_pa_extension_type(arrow_type) or JoinOperator._is_pa_join_not_supported(
+            arrow_type
+        ):
+            continue
+        fields.append(pa.field(name, arrow_type))
+
+    if not set(key_columns).issubset(field.name for field in fields):
         return None
-    # Keep pandas restoration to scalar columns handled directly by Polars.
-    if any(
-        _is_pa_extension_type(dtype) or JoinOperator._is_pa_join_not_supported(dtype)
-        for dtype in types
-    ):
-        return None
-    return pa.schema(zip(schema.names, types))
+    return _JoinInputSchema(pa.schema(fields), tuple(schema.names))
 
 
 def _conform_join_input(
-    table: "pa.Table", schema: Optional[Schema], key_columns: Tuple[str, ...]
+    table: "pa.Table",
+    schema: Optional[_JoinInputSchema],
+    key_columns: Tuple[str, ...],
 ) -> "pa.Table":
     """Restore declared columns absent from an empty or sparse partition.
 
@@ -97,12 +116,12 @@ def _conform_join_input(
     """
     import pyarrow as pa
 
-    if not isinstance(schema, pa.Schema) or table.schema.equals(schema):
+    if schema is None or table.schema.equals(schema.restorable):
         return table
     if table.num_rows == 0 and table.num_columns == 0:
-        return _create_empty_table(schema)
+        return _create_empty_table(schema.restorable)
     actual_names = set(table.column_names)
-    missing = [field for field in schema if field.name not in actual_names]
+    missing = [field for field in schema.restorable if field.name not in actual_names]
     if table.num_rows and any(field.name in key_columns for field in missing):
         missing_keys = [field.name for field in missing if field.name in key_columns]
         raise ValueError(f"Join input is missing key columns: {missing_keys}")
@@ -110,7 +129,8 @@ def _conform_join_input(
         if table.num_rows:
             field = field.with_nullable(True)
         table = table.append_column(field, pa.nulls(table.num_rows, type=field.type))
-    names = [field.name for field in schema]
+    available_names = set(table.column_names)
+    names = [name for name in schema.column_names if name in available_names]
     declared_names = set(names)
     names.extend(name for name in table.column_names if name not in declared_names)
     return table.select(names)
@@ -136,8 +156,8 @@ class JoiningAggregation(ShuffleAggregation):
         right_columns_suffix: Optional[str] = None,
         left_condition_key_col_names: Tuple[str, ...] = (),
         right_condition_key_col_names: Tuple[str, ...] = (),
-        left_schema: Optional[Schema] = None,
-        right_schema: Optional[Schema] = None,
+        left_schema: Optional[_JoinInputSchema] = None,
+        right_schema: Optional[_JoinInputSchema] = None,
         data_context: DataContext,
     ):
         assert (
@@ -206,25 +226,25 @@ def _make_join_reduce_fn(
     right_columns_suffix: Optional[str] = None,
     left_condition_key_col_names: Tuple[str, ...] = (),
     right_condition_key_col_names: Tuple[str, ...] = (),
-    left_schema: Optional[Schema] = None,
-    right_schema: Optional[Schema] = None,
+    left_schema: Optional[_JoinInputSchema] = None,
+    right_schema: Optional[_JoinInputSchema] = None,
 ) -> ReduceFn:
     """Build a V2-shuffle reduce fn that joins two co-partitioned inputs."""
-    import pyarrow as pa
-
     left_match_col_names = left_key_col_names + left_condition_key_col_names
     right_match_col_names = right_key_col_names + right_condition_key_col_names
 
     def _side_table(
-        tables: List[Block], schema: Optional[Schema], keys: Tuple[str, ...]
+        tables: List[Block],
+        schema: Optional[_JoinInputSchema],
+        keys: Tuple[str, ...],
     ) -> Optional["pa.Table"]:
         if tables:
             table = _combine(tables)
             if table.num_columns or table.num_rows:
                 # An unknown empty peer may need this side's restored keys.
                 return _conform_join_input(table, schema, keys)
-        if isinstance(schema, pa.Schema):
-            return _create_empty_table(schema)
+        if schema is not None:
+            return _create_empty_table(schema.restorable)
         return None
 
     def _empty_table_with_key_schema(
@@ -787,8 +807,8 @@ class JoinOperator(HashShufflingOperatorBase):
         shuffle_aggregation_type: Optional[Type[ShuffleAggregation]] = None,
         left_condition_key_columns: Tuple[str, ...] = (),
         right_condition_key_columns: Tuple[str, ...] = (),
-        left_schema: Optional[Schema] = None,
-        right_schema: Optional[Schema] = None,
+        left_schema: Optional[_JoinInputSchema] = None,
+        right_schema: Optional[_JoinInputSchema] = None,
     ):
         # Use new stateless JoiningAggregation factory
         def _create_joining_aggregation() -> JoiningAggregation:

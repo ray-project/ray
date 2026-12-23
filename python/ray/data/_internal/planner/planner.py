@@ -21,8 +21,9 @@ from ray.data._internal.execution.operators.input_data_buffer import (
 )
 from ray.data._internal.execution.operators.join import (
     JoinOperator,
-    _declared_arrow_schema,
+    _JoinInputSchema,
     _make_join_reduce_fn,
+    _resolve_join_input_schema,
 )
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.mix_operator import MixOperator
@@ -189,8 +190,8 @@ def _plan_join_shuffle_v2(
     logical_op: Join,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
-    left_schema: Optional["pyarrow.Schema"],
-    right_schema: Optional["pyarrow.Schema"],
+    left_schema: Optional[_JoinInputSchema],
+    right_schema: Optional[_JoinInputSchema],
 ) -> PhysicalOperator:
     # Hash on the condition keys too; only the reduce tells them apart.
     left_keys = list(
@@ -282,11 +283,11 @@ def plan_join_op(
     assert len(physical_children) == 2
     if logical_op.condition is not None:
         raise _unsupported_join_condition_error(logical_op)
-    left_schema = _declared_arrow_schema(
+    left_schema = _resolve_join_input_schema(
         logical_op.input_dependencies[0].infer_schema(),
         logical_op.left_key_columns + logical_op.left_condition_key_columns,
     )
-    right_schema = _declared_arrow_schema(
+    right_schema = _resolve_join_input_schema(
         logical_op.input_dependencies[1].infer_schema(),
         logical_op.right_key_columns + logical_op.right_condition_key_columns,
     )

@@ -3723,10 +3723,11 @@ class Dataset:
         Joins require the ``polars`` package.
 
         Before joining, Ray Data fills missing non-key columns in each shuffle
-        partition with nulls of their declared types. This applies to known
-        Arrow schemas and pandas schemas that declare the join keys and map
-        entirely to supported scalar Arrow types. Ray skips this step for a
-        pandas input with an ``object`` column or an unknown column type.
+        partition with nulls of their declared types. This applies to inputs with
+        a known Arrow schema, and to pandas inputs whose join keys have a known
+        scalar type. For pandas inputs, Ray Data doesn't fill columns with the
+        ``object`` dtype, or with a nested, extension, or unknown type. If a join
+        key has one of these types, it doesn't fill any column of that input.
 
         .. tip::
 
@@ -8977,14 +8978,27 @@ class Schema:
 
         For non-Arrow compatible types, we return "object".
         """
+        import pandas as pd
         import pyarrow as pa
+        from pandas.core.dtypes.dtypes import BaseMaskedDtype
 
         from ray.data._internal.arrow_block import _is_user_visible_column
-        from ray.data._internal.pandas_block import _pandas_dtype_to_arrow_type
         from ray.data._internal.tensor_extensions.arrow import (
             create_arrow_fixed_shape_tensor_type,
         )
         from ray.data.extensions import TensorDtype
+
+        def _convert_to_pa_type(
+            dtype: Union[np.dtype, pd.ArrowDtype, BaseMaskedDtype],
+        ) -> pa.DataType:
+            if isinstance(dtype, pd.ArrowDtype):
+                return dtype.pyarrow_dtype
+            elif isinstance(dtype, pd.StringDtype):
+                # StringDtype is not a BaseMaskedDtype, handle separately
+                return pa.string()
+            elif isinstance(dtype, BaseMaskedDtype):
+                dtype = dtype.numpy_dtype
+            return pa.from_numpy_dtype(dtype)
 
         if isinstance(self.base_schema, pa.lib.Schema):
             return [
@@ -8998,7 +9012,7 @@ class Schema:
             if not _is_user_visible_column(name):
                 continue
             if isinstance(dtype, TensorDtype):
-                pa_dtype = _pandas_dtype_to_arrow_type(dtype._dtype)
+                pa_dtype = _convert_to_pa_type(dtype._dtype)
                 if any(dim is None for dim in dtype._shape):
                     tensor_type = ArrowVariableShapedTensorType(
                         pa_dtype, len(dtype._shape)
@@ -9011,7 +9025,7 @@ class Schema:
 
             else:
                 try:
-                    arrow_types.append(_pandas_dtype_to_arrow_type(dtype))
+                    arrow_types.append(_convert_to_pa_type(dtype))
                 except pa.ArrowNotImplementedError:
                     arrow_types.append(object)
                 except Exception:
