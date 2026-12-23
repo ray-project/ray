@@ -205,7 +205,8 @@ class FakeTaskEventBuffer : public worker::TaskEventBuffer {
 class TaskManagerTest : public ::testing::Test {
  public:
   explicit TaskManagerTest(bool lineage_pinning_enabled = false,
-                           int64_t max_lineage_bytes = 1024 * 1024 * 1024)
+                           int64_t max_lineage_bytes = 1024 * 1024 * 1024,
+                           bool record_resource_usage = true)
       : lineage_pinning_enabled_(lineage_pinning_enabled),
         addr_(GetRandomWorkerAddr()),
         publisher_(std::make_shared<pubsub::FakePublisher>()),
@@ -266,7 +267,7 @@ class TaskManagerTest : public ::testing::Test {
             fake_task_by_state_counter_,
             fake_total_lineage_bytes_gauge_,
             fake_task_retry_submissions_counter_,
-            &task_resource_usage_metrics_,
+            record_resource_usage ? &task_resource_usage_metrics_ : nullptr,
             /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
             /*set_direct_transport_metadata=*/
             [](const ObjectID &, const std::string &) {},
@@ -394,53 +395,20 @@ TEST_F(TaskManagerTest, TestRecordsResourceUsageOfSuccessfulTasksOnly) {
   }
 }
 
+class TaskManagerWithoutResourceUsageTest : public TaskManagerTest {
+ public:
+  TaskManagerWithoutResourceUsageTest()
+      : TaskManagerTest(/*lineage_pinning_enabled=*/false,
+                        /*max_lineage_bytes=*/1024 * 1024 * 1024,
+                        /*record_resource_usage=*/false) {}
+};
+
 // A worker with resource usage enabled can run a task for an owner without it.
-TEST_F(TaskManagerTest, TestIgnoresResourceUsageWhenDisabled) {
-  // Its own, since a TaskManager sets a callback on the reference counter that must not
-  // outlive it.
-  auto reference_counter = std::make_shared<ReferenceCounter>(
-      addr_,
-      publisher_.get(),
-      subscriber_.get(),
-      /*is_node_dead=*/[](const NodeID &) { return false; },
-      /*free_object_on_nodes_async=*/
-      [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
-      *std::make_shared<ray::observability::FakeGauge>(),
-      *std::make_shared<ray::observability::FakeGauge>(),
-      lineage_pinning_enabled_);
-  auto store =
-      std::make_shared<CoreWorkerMemoryStore>(io_context_.GetIoService(), clock_);
-  ray::observability::FakeRayEventRecorder recorder;
-  TaskManager manager(
-      *store,
-      *reference_counter,
-      /*put_in_local_plasma_callback=*/
-      [](const RayObject &, const ObjectID &) { return Status::OK(); },
-      [](TaskSpecification &, uint32_t) {},
-      [](const TaskSpecification &) { return false; },
-      [](const JobID &, const std::string &, const std::string &, double) {
-        return Status::OK();
-      },
-      /*max_lineage_bytes*/ 1024 * 1024,
-      *task_event_buffer_fake_.get(),
-      recorder,
-      [](const ActorID &) -> std::shared_ptr<ray::rpc::CoreWorkerClientInterface> {
-        return nullptr;
-      },
-      fake_gcs_client_,
-      fake_task_by_state_counter_,
-      fake_total_lineage_bytes_gauge_,
-      fake_task_retry_submissions_counter_,
-      /*task_resource_usage_metrics=*/nullptr,
-      /*free_actor_object_callback=*/[](const ObjectID &) {},
-      /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
-      /*free_stale_unconsumed_generator_objects_async=*/
-      [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
-      /*clock=*/clock_);
+TEST_F(TaskManagerWithoutResourceUsageTest, TestIgnoresResourceUsage) {
   auto spec = CreateTaskHelper(1, {});
-  manager.AddPendingTask(addr_, spec, "");
-  manager.MarkDependenciesResolved(spec.TaskId());
-  manager.MarkTaskWaitingForExecution(
+  manager_.AddPendingTask(addr_, spec, "");
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
       spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
   rpc::PushTaskReply reply;
   auto return_object = reply.add_return_objects();
@@ -449,9 +417,9 @@ TEST_F(TaskManagerTest, TestIgnoresResourceUsageWhenDisabled) {
   return_object->set_data(data->Data(), data->Size());
   reply.mutable_resource_usage()->set_avg_cpu_cores(1.5);
   // The owner has nothing to record the usage in, so it completes the task without it.
-  manager.CompletePendingTask(spec.TaskId(), reply, addr_, false);
-  manager.RecordMetrics();
-  EXPECT_FALSE(manager.IsTaskPending(spec.TaskId()));
+  manager_.CompletePendingTask(spec.TaskId(), reply, addr_, false);
+  manager_.RecordMetrics();
+  EXPECT_FALSE(manager_.IsTaskPending(spec.TaskId()));
 }
 
 // A worker that dies reports nothing, so the attempt after it is the task's first

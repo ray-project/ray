@@ -39,7 +39,7 @@ ray_cc_library(
         "//src/ray/core_worker:__pkg__",
     ],
     deps = [
-        "//src/ray/protobuf:common_cc_proto",
+        "//src/ray/protobuf/public:task_resource_usage_cc_proto",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",

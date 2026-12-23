@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List
 
 from ray._private.ray_constants import RAY_METRIC_CARDINALITY_LEVEL
 from ray._private.telemetry.metric_types import MetricType
@@ -27,9 +27,9 @@ TASK_RESOURCE_USAGE_METRICS: List[str] = [
     "task_memory_growth_bytes",
     "task_memory_peak_bytes",
 ]
-# How many label sets the metrics agent keeps for these metrics, including the one for
-# overflow. Every process that submits tasks can report names of its own, so a node could
-# collect any number.
+# How many label sets the metrics agent keeps for each of these metrics, at every
+# level, including the one for overflow. Every process that submits tasks can report
+# names of its own, so a node could collect any number.
 MAX_TASK_RESOURCE_USAGE_SERIES = 500
 # The task name of the series that names beyond the limit are recorded under. Owners use
 # the same name, see kOtherName in src/ray/core_worker/task_resource_usage_metrics.h.
@@ -126,11 +126,3 @@ class MetricCardinality(str, Enum):
         ]:
             _HIGH_CARDINALITY_LABELS[metric_name].append(TASK_OR_ACTOR_NAME_TAG_KEY)
         return _HIGH_CARDINALITY_LABELS[metric_name]
-
-    @staticmethod
-    def get_max_histogram_series(metric_name: str) -> Optional[int]:
-        """Get the number of label sets of a histogram that the metrics agent keeps,
-        including the one for overflow. None means no limit."""
-        if metric_name in TASK_RESOURCE_USAGE_METRICS:
-            return MAX_TASK_RESOURCE_USAGE_SERIES
-        return None

@@ -20,7 +20,9 @@ from ray._private.telemetry.aggregated_histogram import (
     _PrometheusMetricReader,
 )
 from ray._private.telemetry.metric_cardinality import (
+    MAX_TASK_RESOURCE_USAGE_SERIES,
     TASK_OR_ACTOR_NAME_TAG_KEY,
+    TASK_RESOURCE_USAGE_METRICS,
     TASK_RESOURCE_USAGE_OVERFLOW_NAME,
     MetricCardinality,
 )
@@ -93,9 +95,9 @@ class OpenTelemetryMetricRecorder:
         self._counter_observations_by_name = defaultdict(dict)
         self._sum_observations_by_name = defaultdict(dict)
         self._aggregated_histograms: Dict[str, _AggregatedHistogram] = {}
-        # Label sets with a series of their own in the histograms that limit them. The
-        # histograms share it, so that each records the same task names on their own.
-        self._admitted_histogram_tag_keys: Set[TagKey] = set()
+        # Label sets with a series of their own in the task resource usage histograms.
+        # The histograms share it, so that they all give the same names a series.
+        self._admitted_task_usage_tag_keys: Set[TagKey] = set()
         self._histogram_overflow_warned = False
         self._histogram_bucket_mismatch_warned = set()
         self._gauge_metric_ttl_s = self._resolve_gauge_ttl_seconds(
@@ -454,7 +456,7 @@ class OpenTelemetryMetricRecorder:
             high_cardinality_labels = (
                 MetricCardinality.get_high_cardinality_labels_to_drop(name)
             )
-            max_series = MetricCardinality.get_max_histogram_series(name)
+            limit_series = name in TASK_RESOURCE_USAGE_METRICS
             for dp in data_points:
                 if not histogram.accepts(dp["explicit_bounds"], dp["bucket_counts"]):
                     if name not in self._histogram_bucket_mismatch_warned:
@@ -476,33 +478,36 @@ class OpenTelemetryMetricRecorder:
                     for k, v in dp["tags"].items()
                     if k not in high_cardinality_labels and v != ""
                 )
-                if max_series is not None:
-                    tag_key = self._admit_histogram_tag_key(tag_key, max_series)
+                if limit_series:
+                    tag_key = self._admit_task_usage_tag_key(tag_key)
                 histogram.add(tag_key, dp["bucket_counts"], dp["sum"])
 
-    def _admit_histogram_tag_key(self, tag_key: TagKey, max_series: int) -> TagKey:
-        """Returns the label set to add a data point of a limited histogram to.
+    def _admit_task_usage_tag_key(self, tag_key: TagKey) -> TagKey:
+        """Returns the label set to add a data point of a task resource usage
+        histogram to.
 
-        The first max_series - 1 label sets keep a series of their own. Later ones are
-        added to a series whose task name is TASK_RESOURCE_USAGE_OVERFLOW_NAME, so the
-        histograms never drop or reset a series, which would make Prometheus see
-        cumulative counts go back. Must be called with _lock held.
+        The first MAX_TASK_RESOURCE_USAGE_SERIES - 1 label sets keep a series of their
+        own. Later ones are added to a series whose task name is
+        TASK_RESOURCE_USAGE_OVERFLOW_NAME, so the histograms never drop or reset a
+        series, which would make Prometheus see cumulative counts go back. Must be
+        called with _lock held.
         """
         if (
-            tag_key in self._admitted_histogram_tag_keys
+            tag_key in self._admitted_task_usage_tag_keys
             or dict(tag_key).get(TASK_OR_ACTOR_NAME_TAG_KEY)
             == TASK_RESOURCE_USAGE_OVERFLOW_NAME
         ):
             return tag_key
-        if len(self._admitted_histogram_tag_keys) < max_series - 1:
-            self._admitted_histogram_tag_keys.add(tag_key)
+        if len(self._admitted_task_usage_tag_keys) < MAX_TASK_RESOURCE_USAGE_SERIES - 1:
+            self._admitted_task_usage_tag_keys.add(tag_key)
             return tag_key
         if not self._histogram_overflow_warned:
             self._histogram_overflow_warned = True
             logger.warning(
                 f"This node's metrics agent already records the resource usage of "
-                f"{max_series - 1} task names, its limit until it restarts, so it "
-                f'records new names as "{TASK_RESOURCE_USAGE_OVERFLOW_NAME}". Set '
+                f"{MAX_TASK_RESOURCE_USAGE_SERIES - 1} task names, its limit until it "
+                "restarts, so it records new names as "
+                f'"{TASK_RESOURCE_USAGE_OVERFLOW_NAME}". Set '
                 "RAY_metric_cardinality_level=low to combine all names instead."
             )
         return frozenset(

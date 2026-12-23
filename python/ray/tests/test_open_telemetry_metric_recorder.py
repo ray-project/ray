@@ -22,7 +22,7 @@ from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from prometheus_client.core import REGISTRY
 
 from ray._private.metrics_agent import Gauge, Record
-from ray._private.telemetry import open_telemetry_metric_recorder
+from ray._private.telemetry import metric_cardinality, open_telemetry_metric_recorder
 from ray._private.telemetry.aggregated_histogram import _PrometheusMetricReader
 from ray._private.telemetry.metric_cardinality import (
     MAX_TASK_RESOURCE_USAGE_SERIES,
@@ -460,24 +460,29 @@ def test_record_histogram_aggregated_batch_mixed_label_sets(
         )
 
 
+@pytest.mark.parametrize(
+    "level", [MetricCardinality.LEGACY, MetricCardinality.RECOMMENDED]
+)
 @patch("opentelemetry.metrics.set_meter_provider")
 @patch("opentelemetry.metrics.get_meter")
 def test_record_histogram_aggregated_batch_max_series(
-    mock_get_meter, mock_set_meter_provider, monkeypatch
+    mock_get_meter, mock_set_meter_provider, monkeypatch, level
 ):
-    """Limited histograms share which task names keep a series of their own, and add
-    the rest to the overflow series without dropping a count."""
+    """The task resource usage histograms share which task names keep a series of
+    their own, at every level that keeps names, and add the rest to the overflow series
+    without dropping a count."""
+    monkeypatch.setattr(metric_cardinality, "_CARDINALITY_LEVEL", level)
+    monkeypatch.setattr(metric_cardinality, "_HIGH_CARDINALITY_LABELS", {})
     monkeypatch.setattr(
-        MetricCardinality,
-        "get_max_histogram_series",
-        lambda name: 3 if name.startswith("limited") else None,
+        open_telemetry_metric_recorder, "MAX_TASK_RESOURCE_USAGE_SERIES", 3
     )
     recorder = OpenTelemetryMetricRecorder()
-    # An owner's own overflow doesn't use up a name. "c" comes too late in limited_a,
-    # so limited_b records it under the overflow name too, although it comes first.
+    # An owner's own overflow doesn't use up a name. "c" comes too late in
+    # task_cpu_cores_avg, so task_cpu_cores_peak records it under the overflow name too,
+    # although it comes first there.
     for name, tasks in [
-        ("limited_a", ["(other)", "a", "b", "c", "a", "b"]),
-        ("limited_b", ["c", "d", "a", "b"]),
+        ("task_cpu_cores_avg", ["(other)", "a", "b", "c", "a", "b"]),
+        ("task_cpu_cores_peak", ["c", "d", "a", "b"]),
         ("unlimited", ["a", "b", "c", "d"]),
     ]:
         for task in tasks:
@@ -490,8 +495,8 @@ def test_record_histogram_aggregated_batch_max_series(
         for metric in scope_metrics.metrics
     }
     assert counts == {
-        "ray_limited_a": {"a": 2, "b": 2, "(other)": 2},
-        "ray_limited_b": {"a": 1, "b": 1, "(other)": 2},
+        "ray_task_cpu_cores_avg": {"a": 2, "b": 2, "(other)": 2},
+        "ray_task_cpu_cores_peak": {"a": 1, "b": 1, "(other)": 2},
         "ray_unlimited": {"a": 1, "b": 1, "c": 1, "d": 1},
     }
 
@@ -530,11 +535,15 @@ def test_record_histogram_aggregated_batch_warns_once_on_overflow(
     mock_get_meter, mock_set_meter_provider, mock_logger_warning, monkeypatch
 ):
     """The first name beyond the limit logs a warning, and later ones don't."""
-    monkeypatch.setattr(MetricCardinality, "get_max_histogram_series", lambda name: 3)
+    monkeypatch.setattr(
+        open_telemetry_metric_recorder, "MAX_TASK_RESOURCE_USAGE_SERIES", 3
+    )
     recorder = OpenTelemetryMetricRecorder()
     for task in ["a", "b", "a", "c", "d"]:
         recorder.record_histogram_aggregated_batch(
-            "limited", "", [_histogram_dp({"Name": task}, [1, 0, 0, 0], 0.5)]
+            "task_cpu_cores_avg",
+            "",
+            [_histogram_dp({"Name": task}, [1, 0, 0, 0], 0.5)],
         )
         if task in ("a", "b"):
             mock_logger_warning.assert_not_called()
