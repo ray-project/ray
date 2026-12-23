@@ -969,26 +969,21 @@ class ForkServerManager:
                             self._logger.warning(
                                 "Default fork server failed readiness: %s", e
                             )
-                elif server.is_alive() and os.path.exists(server.socket_path):
+                elif server.is_alive():
                     self._refresh_healthy_uptime(None, server)
                     await asyncio.sleep(self._monitor_interval_s)
                     continue
                 elif not server.stopped:
                     self._refresh_healthy_uptime(None, server)
-                    reason = (
-                        f"socket {server.socket_path} is missing"
-                        if server.is_alive()
-                        else f"exited unexpectedly with code {server.process.returncode}"
-                    )
                     self._logger.warning(
-                        "Default fork server (pid=%s) %s; restarting.",
+                        "Default fork server (pid=%s) exited unexpectedly with code %s.",
                         server.process.pid,
-                        reason,
+                        server.process.returncode,
                     )
-                was_stopped = server.stopped
-                self._schedule_stop(server)
                 if self._default_server is server:
                     self._default_server = None
+                was_stopped = server.stopped
+                self._schedule_stop(server)
                 if not was_stopped:
                     self._record_failure(None)
 

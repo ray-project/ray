@@ -1377,37 +1377,6 @@ def test_main_app_runner_shutdown_runs_before_reap_cancellation(
     assert disabled_mgr._shutting_down is True
 
 
-def test_default_server_missing_socket_stops_old_and_respawns(
-    monkeypatch, short_tmp_dir
-):
-    """Alive fs_0 with a missing socket is stopped and replaced by the supervisor."""
-
-    async def _body(_loop):
-        mgr, created = _make_manager(
-            monkeypatch, short_tmp_dir, monitor_interval_s=0.01, backoff_base_s=0.01
-        )
-        try:
-            deadline = time.monotonic() + 2.0
-            while created[0].ready_at is None and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            srv1 = created[0]
-            assert os.path.exists(srv1.socket_path)
-            os.unlink(srv1.socket_path)
-            deadline = time.monotonic() + 2.0
-            while (
-                len(created) < 2 or created[1].ready_at is None
-            ) and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            assert srv1.stopped is True and srv1.stop_calls == 1
-            assert len(created) == 2
-            assert mgr._default_server is created[1]
-            assert os.path.exists(created[1].socket_path)
-        finally:
-            mgr.shutdown()
-
-    _run_in_new_loop(_body)
-
-
 def test_disabled_manager_ref_tracking_is_noop(monkeypatch, short_tmp_dir):
     """Disabled manager ignores raylet ref add/remove without writing _raylet_env_refs."""
     mgr, created = _make_manager(monkeypatch, short_tmp_dir, disable_fork_server=True)
