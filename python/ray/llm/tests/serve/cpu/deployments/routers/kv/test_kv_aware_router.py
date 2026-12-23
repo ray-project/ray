@@ -16,6 +16,7 @@ from ray.llm._internal.serve.core.ingress.builder import (
     build_openai_app,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
     REQUEST_TOKEN_IDS_KWARG,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
@@ -261,8 +262,12 @@ class _SelectWorkerStub:
 
 
 class _KVTokenTrackerStub:
-    def __init__(self, worker_id: int):
+    def __init__(self, worker_id: int, prefill_tokens=None):
         self.select_worker = _SelectWorkerStub(worker_id)
+        self._prefill_tokens = prefill_tokens or {}
+
+    def prefill_tokens_by_worker(self):
+        return self._prefill_tokens
 
 
 class _StubKVAwareRouter(KVAwareRouter):
@@ -274,8 +279,20 @@ class _StubKVAwareRouter(KVAwareRouter):
         self._kv_token_tracker = kv_token_tracker
 
 
-def _build_kv_aware_router(worker_id: int, **initialize_state_kwargs) -> KVAwareRouter:
-    return _StubKVAwareRouter(_KVTokenTrackerStub(worker_id), **initialize_state_kwargs)
+def _build_kv_aware_router(
+    worker_id: int, prefill_tokens=None, **initialize_state_kwargs
+) -> KVAwareRouter:
+    return _StubKVAwareRouter(
+        _KVTokenTrackerStub(worker_id, prefill_tokens), **initialize_state_kwargs
+    )
+
+
+def _pending_request(token_ids) -> PendingRequest:
+    return PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: token_ids},
+        metadata=RequestMetadata(request_id="req", internal_request_id="int"),
+    )
 
 
 @pytest.mark.asyncio
@@ -478,6 +495,67 @@ async def test_no_pending_request_picks_random_replica():
     assert len(groups) == 1 and len(groups[0]) == 1
     assert groups[0][0] in replicas
     assert router._kv_token_tracker.select_worker.token_ids is None
+
+
+@pytest.mark.asyncio
+async def test_prefill_cap_excludes_replicas_at_cap():
+    """Only replicas under max_prefill_tokens_per_replica are scored."""
+    replicas = [_StubReplica("r1"), _StubReplica("r2")]
+    full, free = get_worker_id("r1"), get_worker_id("r2")
+    router = _build_kv_aware_router(
+        free,
+        prefill_tokens={full: 100, free: 99},
+        max_prefill_tokens_per_replica=100,
+    )
+
+    groups = await router.choose_replicas(replicas, _pending_request([1, 2]))
+
+    assert groups == [[replicas[1]]]
+    assert router._kv_token_tracker.select_worker.allowed == [free]
+
+
+@pytest.mark.asyncio
+async def test_prefill_cap_queues_when_every_replica_is_at_cap():
+    """With every replica at its cap, the request backs off in the handle's queue
+    without booking load, so max_queued_requests can reject the excess."""
+    replicas = [_StubReplica("r1"), _StubReplica("r2")]
+    router = _build_kv_aware_router(
+        get_worker_id("r1"),
+        prefill_tokens={get_worker_id("r1"): 100, get_worker_id("r2"): 200},
+        max_prefill_tokens_per_replica=100,
+    )
+    pending = _pending_request([1, 2])
+
+    assert await router.choose_replicas(replicas, pending) == []
+    assert pending.routing_context.should_backoff
+    assert router._kv_token_tracker.select_worker.token_ids is None
+
+
+@pytest.mark.parametrize("cap", [0, -1, 1.5, True, "100"])
+def test_prefill_cap_rejects_invalid_values(cap):
+    with pytest.raises(ValueError, match="max_prefill_tokens_per_replica"):
+        _build_kv_aware_router(get_worker_id("r1"), max_prefill_tokens_per_replica=cap)
+
+
+def test_prefill_tokens_by_worker_sums_each_worker_load():
+    """Per-worker prefill tokens sum the selection service's loads, such as one
+    per data-parallel rank, and the autoscaling snapshot totals them."""
+    tracker = KVTokenTracker.__new__(KVTokenTracker)
+    tracker._svc = mock.Mock()
+    tracker._svc.loads.return_value = [
+        {
+            "loads": [
+                {"worker_id": 1, "potential_prefill_tokens": 10},
+                {"worker_id": 1, "potential_prefill_tokens": 5},
+                {"worker_id": 2, "potential_prefill_tokens": 7},
+            ]
+        }
+    ]
+
+    assert tracker.prefill_tokens_by_worker() == {1: 15, 2: 7}
+    assert tracker._get_autoscaling_snapshot() == {
+        OUTSTANDING_EFFECTIVE_PREFILL_TOKENS: 22
+    }
 
 
 if __name__ == "__main__":
