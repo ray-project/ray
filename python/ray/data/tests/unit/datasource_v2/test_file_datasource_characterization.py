@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyarrow import orc
 from pyarrow.fs import FileInfo, FileType, LocalFileSystem
@@ -22,8 +23,14 @@ from ray.data._internal.datasource_v2.common.line_chunkable_datasource_v2 import
 from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
     OrcDatasourceV2,
 )
+from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
+    ParquetDatasourceV2,
+)
 from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
     TextDatasourceV2,
+)
+from ray.data._internal.datasource_v2.formats.webdataset.webdataset_datasource_v2 import (
+    WebDatasetDatasourceV2,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import FileDataSourceV2
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -76,6 +83,12 @@ def _write_orc(path: Path, table: pa.Table) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with pa.OSFile(str(path), "wb") as sink:
         orc.write_table(table, sink)
+    return path
+
+
+def _write_parquet(path: Path, table: pa.Table) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
     return path
 
 
@@ -493,3 +506,146 @@ def test_text_indexer_keeps_empty_files_and_handles_missing_paths(tmp_path):
         (str(normal), 4),
         (str(empty), 0),
     ]
+
+
+def test_parquet_paths_and_properties(tmp_path):
+    uri = f"file://{tmp_path}"
+    datasource = ParquetDatasourceV2(
+        [uri],
+        partitioning=_hive(tmp_path, field_types={"year": int}),
+        file_extensions=["pq"],
+        shuffle="files",
+    )
+
+    assert datasource.paths == [str(tmp_path)]
+    assert datasource.source_paths == [uri]
+    assert isinstance(datasource.filesystem, RetryingPyFileSystem)
+    assert isinstance(datasource.filesystem.unwrap(), LocalFileSystem)
+    assert datasource.file_extensions == ["pq"]
+    assert datasource.shuffle == "files"
+    assert datasource.schema_needs_file_sample is True
+    assert datasource.partitioning.style == PartitionStyle.HIVE
+    assert datasource.partitioning.base_dir == str(tmp_path)
+    assert datasource.partitioning.field_types == {"year": int}
+    assert datasource.supports_distributed_reads is True
+
+    defaults = ParquetDatasourceV2([str(tmp_path)])
+    assert defaults.paths == [str(tmp_path)]
+    assert defaults.source_paths == [str(tmp_path)]
+    assert defaults.file_extensions == ["parquet"]
+    assert defaults.shuffle is None
+    assert defaults.schema_needs_file_sample is True
+
+
+def test_parquet_resolve_partitioning(tmp_path):
+    file_path = _write_parquet(
+        tmp_path / "year=2024" / "data.parquet", pa.table({"a": [1]})
+    )
+    partitioning = _hive(tmp_path, field_types={"year": int})
+    datasource = ParquetDatasourceV2([str(tmp_path)], partitioning=partitioning)
+
+    resolved = datasource.resolve_partitioning(_manifest(file_path))
+    assert resolved is not None
+    assert resolved is not partitioning
+    assert resolved.field_names == ["year"]
+    assert resolved.field_types == {"year": int}
+
+    explicit = ParquetDatasourceV2(
+        [str(tmp_path)],
+        partitioning=Partitioning(
+            PartitionStyle.HIVE,
+            field_names=["region"],
+            field_types={"region": int},
+        ),
+    )
+    resolved_explicit = explicit.resolve_partitioning(_manifest(file_path))
+    assert resolved_explicit is not None
+    assert resolved_explicit.field_names == ["region"]
+    assert resolved_explicit.field_types == {"region": int}
+
+    with pytest.raises(AssertionError) as exc_info:
+        datasource.resolve_partitioning(None)
+    assert str(exc_info.value) == "Parquet always receives a sample"
+
+
+def test_parquet_infer_schema_adds_partition_and_synthesized_columns(tmp_path):
+    file_path = _write_parquet(
+        tmp_path / "year=2024" / "data.parquet", pa.table({"a": [1]})
+    )
+    datasource = ParquetDatasourceV2(
+        [str(tmp_path)],
+        partitioning=_hive(tmp_path, field_types={"year": int}),
+        include_paths=True,
+    )
+
+    schema = datasource.infer_schema(_manifest(file_path))
+
+    assert schema == pa.schema(
+        [("a", pa.int64()), ("year", pa.int64()), ("path", pa.string())]
+    )
+
+
+def test_parquet_infer_schema_with_explicit_partition_field_names(tmp_path):
+    file_path = _write_parquet(tmp_path / "data.parquet", pa.table({"a": [1]}))
+    datasource = ParquetDatasourceV2(
+        [str(tmp_path)],
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+    )
+
+    schema = datasource.infer_schema(_manifest(file_path))
+
+    assert schema == pa.schema([("a", pa.int64()), ("year", pa.string())])
+
+
+def test_parquet_infer_schema_reappends_existing_synthesized_column(tmp_path):
+    file_path = _write_parquet(tmp_path / "data.parquet", pa.table({"a": [1]}))
+
+    same_type = ParquetDatasourceV2(
+        [str(tmp_path)],
+        include_paths=True,
+        schema=pa.schema([("path", pa.string()), ("a", pa.int64())]),
+    )
+    other_type = ParquetDatasourceV2(
+        [str(tmp_path)],
+        include_paths=True,
+        schema=pa.schema([("path", pa.int64()), ("a", pa.int64())]),
+    )
+
+    expected = pa.schema([("a", pa.int64()), ("path", pa.string())])
+    assert same_type.infer_schema(_manifest(file_path)) == expected
+    assert other_type.infer_schema(_manifest(file_path)) == expected
+
+
+def test_webdataset_paths_and_properties(tmp_path):
+    uri = f"file://{tmp_path}"
+    datasource = WebDatasetDatasourceV2([uri], file_extensions=["tar"], shuffle="files")
+
+    assert datasource.paths == [str(tmp_path)]
+    assert datasource.source_paths == [uri]
+    assert isinstance(datasource.filesystem, RetryingPyFileSystem)
+    assert isinstance(datasource.filesystem.unwrap(), LocalFileSystem)
+    assert datasource.file_extensions == ["tar"]
+    assert datasource.shuffle == "files"
+    assert datasource.schema_needs_file_sample is True
+    assert datasource.supports_distributed_reads is True
+
+    defaults = WebDatasetDatasourceV2([str(tmp_path)])
+    assert defaults.paths == [str(tmp_path)]
+    assert defaults.source_paths == [str(tmp_path)]
+    assert defaults.file_extensions is None
+    assert defaults.shuffle is None
+    assert defaults.schema_needs_file_sample is True
+
+
+def test_webdataset_resolve_partitioning_and_infer_schema(tmp_path):
+    file_path = _write_text(tmp_path / "year=2024" / "data.tar", "")
+    datasource = WebDatasetDatasourceV2([str(tmp_path)], include_paths=True)
+
+    assert datasource.resolve_partitioning(None) is None
+    assert datasource.resolve_partitioning(_manifest(file_path)) is None
+    assert datasource.infer_schema(_manifest(file_path)) is None
+
+
+def test_parquet_and_webdataset_inherit_from_file_datasource():
+    assert issubclass(ParquetDatasourceV2, FileDataSourceV2)
+    assert issubclass(WebDatasetDatasourceV2, FileDataSourceV2)
