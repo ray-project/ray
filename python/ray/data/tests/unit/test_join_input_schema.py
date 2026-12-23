@@ -3,6 +3,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
+from ray.data._internal.arrow_ops.transform_pyarrow import unify_schemas
 from ray.data._internal.execution.operators.join import (
     JoiningAggregation,
     _conform_join_input,
@@ -10,7 +11,7 @@ from ray.data._internal.execution.operators.join import (
     _resolve_join_input_schema,
 )
 from ray.data._internal.logical.operators import JoinType
-from ray.data._internal.pandas_block import PandasBlockSchema
+from ray.data._internal.pandas_block import PandasBlockAccessor, PandasBlockSchema
 from ray.data.context import DataContext
 from ray.data.extensions import ArrowTensorTypeV2, TensorDtype
 
@@ -86,6 +87,10 @@ def test_resolve_schema_returns_none_without_key_types(schema):
     assert _resolve_join_input_schema(schema, ("k",)) is None
 
 
+def test_resolve_schema_treats_zero_column_arrow_schema_as_unknown():
+    assert _resolve_join_input_schema(pa.schema([]), ("k",)) is None
+
+
 def _run_join(version, left, right, left_schema, right_schema, join_type):
     suffixed = "semi" not in join_type.value and "anti" not in join_type.value
     options = dict(
@@ -145,6 +150,27 @@ def test_v2_object_key_still_borrows_key_type_for_empty_side():
     assert result.to_pylist() == [{"k": "a", "score": 7}]
 
 
+@pytest.mark.parametrize("join_type", list(JoinType))
+def test_v2_borrows_key_type_for_zero_column_arrow_side(join_type):
+    left = pa.table({"k": [1], "score": [7]})
+    left_schema = _resolve_join_input_schema(left.schema, ("k",))
+    empty = pa.table({})
+    result = _run_join(
+        "v2",
+        left,
+        empty,
+        left_schema,
+        _resolve_join_input_schema(empty.schema, ("k",)),
+        join_type,
+    )
+    keeps_left = join_type in (
+        JoinType.LEFT_OUTER,
+        JoinType.FULL_OUTER,
+        JoinType.LEFT_ANTI,
+    )
+    assert result.num_rows == (1 if keeps_left else 0)
+
+
 @pytest.fixture(params=["v1", "v2"])
 def join_partition(request):
     left = pa.table({"k": [1], "score": [7]})
@@ -168,6 +194,11 @@ def join_partition(request):
             [{"k": 1, "score_l": 7, "score_r": None}],
             id="nonempty_missing_payload",
         ),
+        pytest.param(
+            pa.table({"k": [1], "score": pa.nulls(1)}),
+            [{"k": 1, "score_l": 7, "score_r": None}],
+            id="null_typed_payload",
+        ),
     ],
 )
 def test_join_partition_uses_declared_payload_columns(join_partition, right, expected):
@@ -176,6 +207,42 @@ def test_join_partition_uses_declared_payload_columns(join_partition, right, exp
     assert result.schema == pa.schema(
         [("k", pa.int64()), ("score_l", pa.int64()), ("score_r", pa.int64())]
     )
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "keys,condition_keys",
+    [
+        pytest.param(("b",), (), id="single"),
+        pytest.param(("k", "b"), (), id="composite"),
+        pytest.param(("k",), ("b",), id="condition"),
+    ],
+)
+def test_join_on_all_null_pandas_key(version, keys, condition_keys):
+    left = pa.table({"k": [1], "b": [1.0]})
+    right = pd.DataFrame({"k": [1], "b": [np.nan]})
+    right_table = PandasBlockAccessor(right).to_arrow()
+    assert right_table.schema.field("b").type == pa.null()
+
+    match_keys = keys + condition_keys
+    options = dict(
+        join_type=JoinType.LEFT_ANTI,
+        left_key_col_names=keys,
+        right_key_col_names=keys,
+        left_condition_key_col_names=condition_keys,
+        right_condition_key_col_names=condition_keys,
+        left_schema=_resolve_join_input_schema(left.schema, match_keys),
+        right_schema=_resolve_join_input_schema(
+            PandasBlockSchema(list(right.columns), list(right.dtypes)), match_keys
+        ),
+    )
+    if version == "v1":
+        agg = JoiningAggregation(data_context=DataContext.get_current(), **options)
+        blocks = agg.finalize({0: [left], 1: [right_table]})
+    else:
+        blocks = _make_join_reduce_fn(**options)(0, [[left], [right_table]])
+    # A null key matches nothing, so the anti join keeps the left row.
+    assert pa.concat_tables(list(blocks)).equals(left)
 
 
 def test_v2_restores_declared_keys_before_typing_unknown_empty_side():
@@ -202,6 +269,87 @@ def test_join_schema_alignment_keeps_extra_columns_and_existing_types():
     declared = pa.schema([("k", pa.int64()), ("value", pa.int64())])
     result = _conform(table, declared)
     assert result.equals(table.select(["k", "value", "extra"]))
+
+
+def test_null_typed_columns_take_declared_arrow_types_in_place():
+    declared = pa.schema(
+        [
+            pa.field("k", pa.int64()),
+            pa.field("value", pa.list_(pa.int64()), nullable=False),
+            pa.field("unknown", pa.null()),
+        ]
+    )
+    table = pa.table({"k": [1, 2], "value": pa.nulls(2), "unknown": pa.nulls(2)})
+    result = _conform(table, declared)
+    assert result.schema.equals(
+        declared.set(1, declared.field("value").with_nullable(True))
+    )
+    assert result.to_pylist() == table.to_pylist()
+
+
+def test_null_typed_pandas_payload_stays_null():
+    # The first block's all-NaN note looks like float64, but later blocks can hold
+    # strings. Casting to float64 would conflict with their partitions.
+    first = pd.DataFrame({"k": [1], "note": [np.nan]})
+    schema = PandasBlockSchema(list(first.columns), list(first.dtypes))
+    all_null = _conform(PandasBlockAccessor(first).to_arrow(), schema)
+    strings = _conform(pa.table({"k": [2], "note": ["x"]}), schema)
+    assert all_null.schema.field("note").type == pa.null()
+    unified = unify_schemas([all_null.schema, strings.schema])
+    assert unified.field("note").type == pa.string()
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("join_type", [JoinType.INNER, JoinType.LEFT_OUTER])
+@pytest.mark.parametrize(
+    "nested",
+    [
+        pytest.param(pa.list_(pa.int64()), id="list"),
+        pytest.param(pa.struct([("x", pa.int64())]), id="struct"),
+    ],
+)
+def test_restored_nested_column_keeps_suffixes(version, join_type, nested):
+    left = pa.table({"k": [1], "score": [7]})
+    right_schema = pa.schema([("k", pa.int64()), ("score", nested)])
+    result = _run_join(
+        version,
+        left,
+        pa.table({"k": [1]}),
+        _resolve_join_input_schema(left.schema, ("k",)),
+        _resolve_join_input_schema(right_schema, ("k",)),
+        join_type,
+    )
+    assert result.schema.names == ["k", "score_l", "score_r"]
+    assert result.schema.field("score_r").type == nested
+    assert result.to_pylist() == [{"k": 1, "score_l": 7, "score_r": None}]
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "sparse", [pa.table({"k": [1]}), pa.table({})], ids=["sparse", "empty"]
+)
+def test_restored_pandas_columns_match_full_partition(version, sparse):
+    # Put the restored side on the left, where a column that lost its type would
+    # also move behind the right side's columns.
+    full = pd.DataFrame(
+        {"k": [1], "score": [1.5], "ts": pd.to_datetime(["2024-01-01"]), "qty": [5]}
+    )
+    right = pa.table({"k": [1], "score": [9]})
+    left_schema = _resolve_join_input_schema(
+        PandasBlockSchema(list(full.columns), list(full.dtypes)), ("k",)
+    )
+    right_schema = _resolve_join_input_schema(right.schema, ("k",))
+
+    def join(left):
+        return _run_join(
+            version, left, right, left_schema, right_schema, JoinType.RIGHT_OUTER
+        )
+
+    expected = join(PandasBlockAccessor(full).to_arrow())
+    result = join(sparse)
+    assert result.num_rows == expected.num_rows == 1
+    assert result.schema.names == expected.schema.names
+    assert result.schema.types == expected.schema.types
 
 
 def test_join_missing_required_field_only_becomes_nullable_with_rows():

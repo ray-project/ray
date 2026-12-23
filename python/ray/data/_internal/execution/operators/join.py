@@ -61,6 +61,9 @@ class _JoinInputSchema:
     restorable: "pa.Schema"
     # Every declared column in order, including those that can't be restored.
     column_names: Tuple[str, ...]
+    # Whether the types account for every block. A pandas schema comes from the
+    # first block only, where an all-NaN column of any type can look like float64.
+    is_unified: bool
 
 
 def _resolve_join_input_schema(
@@ -69,9 +72,9 @@ def _resolve_join_input_schema(
     """Resolve a join input's schema without reading data.
 
     Skips pandas payload columns whose Arrow type isn't known or isn't a scalar
-    that Polars handles directly. Returns ``None`` if a key column can't be
-    resolved: V2 takes an empty side's key types from the other side only when
-    this side has no schema at all.
+    that Polars handles directly. Returns ``None`` if the schema has no columns
+    or a key column can't be resolved: V2 takes an empty side's key types from the
+    other side only when this side has no schema at all.
     """
     import pandas as pd
     import pyarrow as pa
@@ -79,7 +82,9 @@ def _resolve_join_input_schema(
     from ray.data._internal.pandas_block import PandasBlockSchema
 
     if isinstance(schema, pa.Schema):
-        return _JoinInputSchema(schema, tuple(schema.names))
+        if len(schema) == 0:
+            return None
+        return _JoinInputSchema(schema, tuple(schema.names), is_unified=True)
     if not isinstance(schema, PandasBlockSchema):
         return None
 
@@ -100,7 +105,7 @@ def _resolve_join_input_schema(
 
     if not set(key_columns).issubset(field.name for field in fields):
         return None
-    return _JoinInputSchema(pa.schema(fields), tuple(schema.names))
+    return _JoinInputSchema(pa.schema(fields), tuple(schema.names), is_unified=False)
 
 
 def _conform_join_input(
@@ -111,8 +116,10 @@ def _conform_join_input(
     """Restore declared columns absent from an empty or sparse partition.
 
     Put declared columns in schema order, followed by extra columns in their
-    original order. Preserve existing types. Only empty partitions can recover
-    missing keys from the declared schema.
+    original order. Preserve existing types, except that null-typed columns take
+    their declared type: always for keys, which can't be joined on otherwise, and
+    for payload only if the declared types account for every block. Only empty
+    partitions can recover missing keys from the declared schema.
     """
     import pyarrow as pa
 
@@ -129,6 +136,21 @@ def _conform_join_input(
         if table.num_rows:
             field = field.with_nullable(True)
         table = table.append_column(field, pa.nulls(table.num_rows, type=field.type))
+    for field in schema.restorable:
+        if field.name not in key_columns and not schema.is_unified:
+            continue
+        index = table.schema.get_field_index(field.name)
+        if (
+            index < 0
+            or not pa.types.is_null(table.schema.field(index).type)
+            or pa.types.is_null(field.type)
+        ):
+            continue
+        if table.num_rows:
+            field = field.with_nullable(True)
+        table = table.set_column(
+            index, field, pa.nulls(table.num_rows, type=field.type)
+        )
     available_names = set(table.column_names)
     names = [name for name in schema.column_names if name in available_names]
     declared_names = set(names)
