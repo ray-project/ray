@@ -16,6 +16,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    Union,
     cast,
 )
 
@@ -991,7 +992,7 @@ class gRPCProxy(GenericProxy):
             timeout_s=self.request_timeout_s,
         )
         status = None
-        exc = None
+        exc: Optional[BaseException] = None
         try:
             async for context, result in response_generator:
                 context._set_on_grpc_context(proxy_request.context)
@@ -1020,7 +1021,7 @@ class gRPCProxy(GenericProxy):
         internal_request_id: str,
         handle: DeploymentHandle,
         proxy_request: "gRPCProxyRequest",
-    ) -> ResponseGenerator:
+    ) -> AsyncGenerator[Union[Any, ResponseStatus], None]:
         """Handle sending a streaming request (client/bidi) to replica.
 
         For client streaming (stream_unary), we create a streaming session that
@@ -1041,7 +1042,7 @@ class gRPCProxy(GenericProxy):
         )
 
         status = None
-        exc = None
+        exc: Optional[BaseException] = None
         try:
             # Get the proxy actor name for callback
             proxy_actor_name = ray.get_runtime_context().get_actor_name()
@@ -1404,7 +1405,7 @@ class HTTPProxy(GenericProxy):
         status: Optional[ResponseStatus] = None
         response_started = False
         expecting_trailers = False
-        exc = None
+        exc: Optional[BaseException] = None
         status_code = None
         try:
             async for asgi_message_batch in response_generator:
@@ -1444,6 +1445,7 @@ class HTTPProxy(GenericProxy):
                         "websocket.disconnect",
                     ]:
                         status = _terminal_status_from_asgi_message(asgi_message)
+                        assert status is not None
                         status_code = status.code
                         response_generator.stop_checking_for_disconnect()
 
