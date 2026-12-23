@@ -578,6 +578,43 @@ TEST_F(LocalLeaseManagerTest, FractionalCpuAllocationMatchesPrestartedWorkerLimi
       WorkerResourceLimitsEqual(pool_.last_worker_resource_limits, prestart_limits));
 }
 
+TEST_F(LocalLeaseManagerTest, BlockedWorkerReleasesAndReacquiresExactFractionalCpu) {
+  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
+  auto schedule = [this](const RayLease &lease) {
+    auto worker =
+        std::make_shared<MockWorker>(WorkerID::FromRandom(),
+                                     0,
+                                     clock_,
+                                     lease.GetLeaseSpecification().GetRuntimeEnvHash());
+    pool_.PushWorker(worker);
+    local_lease_manager_->QueueAndScheduleLease(std::make_shared<internal::Work>(
+        lease, false, false, std::vector<internal::ReplyCallback>{}));
+    pool_.TriggerCallbacks();
+    return worker;
+  };
+
+  const auto &resources = scheduler_->GetLocalResourceManager();
+  const auto initial = resources.GetLocalResources();
+  auto parent = schedule(CreateLease({{kCPU_ResourceLabel, 1.001}},
+                                     "parent",
+                                     {},
+                                     R"({"image_uri":"podman://ray:latest"})"));
+  ASSERT_NE(parent->GetAllocatedInstances(), nullptr);
+  const auto running = resources.GetLocalResources();
+
+  // Losing even one FixedPoint unit would prevent this child from running.
+  ASSERT_TRUE(local_lease_manager_->ReleaseCpuResourcesFromBlockedWorker(parent));
+  ASSERT_EQ(resources.GetLocalResources(), initial);
+  auto child = schedule(CreateLease({{kCPU_ResourceLabel, 3}}, "child"));
+  ASSERT_NE(child->GetAllocatedInstances(), nullptr);
+  local_lease_manager_->CleanupLease(child);
+
+  ASSERT_TRUE(local_lease_manager_->ReturnCpuResourcesToUnblockedWorker(parent));
+  ASSERT_EQ(resources.GetLocalResources(), running);
+  local_lease_manager_->CleanupLease(parent);
+  EXPECT_EQ(resources.GetLocalResources(), initial);
+}
+
 TEST_F(LocalLeaseManagerTest, SkipsLimitsForDisabledAndNonContainerLeases) {
   auto schedule = [this](const std::string &env) {
     auto lease = CreateLease({{kCPU_ResourceLabel, 0.5}}, "worker", {}, env);

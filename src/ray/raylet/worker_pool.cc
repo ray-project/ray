@@ -141,6 +141,20 @@ auto PrestartKeyFor(const LeaseSpecification &lease_spec,
       limits.memory_bytes());
 }
 
+boost::posix_time::seconds WorkerRegistrationTimeout(
+    const rpc::WorkerResourceLimits &limits) {
+  const int64_t timeout = RayConfig::instance().worker_register_timeout_seconds();
+  const int64_t period = limits.cpu_period_us();
+  const int64_t quota = limits.cpu_quota_us();
+  if (timeout <= 0 || quota <= 0 || quota >= period) {
+    return boost::posix_time::seconds(timeout);
+  }
+  // Allow for throttling during one CPU-second of startup work. Cap the
+  // extra wait at one registration window so failed workers can be retried.
+  const int64_t extra_seconds = std::min(timeout, (period - 1) / quota);
+  return boost::posix_time::seconds(timeout + extra_seconds);
+}
+
 #ifdef __linux__
 class ScopedFd {
  public:
@@ -860,7 +874,7 @@ std::tuple<const ProcessInterface &, WorkerID> WorkerPool::StartWorkerProcess(
   if (!IsIOWorkerType(worker_type)) {
     AdjustWorkerOomScore(proc->GetId());
   }
-  MonitorStartingWorkerProcess(worker_id, language, worker_type);
+  MonitorStartingWorkerProcess(worker_id, language, worker_type, worker_resource_limits);
   const ProcessInterface &stored_proc =
       AddWorkerProcess(state,
                        worker_id,
@@ -937,13 +951,13 @@ void WorkerPool::AdjustWorkerOomScore(pid_t pid) const {
 #endif
 }
 
-void WorkerPool::MonitorStartingWorkerProcess(const WorkerID &worker_id,
-                                              const Language &language,
-                                              const rpc::WorkerType worker_type) {
+void WorkerPool::MonitorStartingWorkerProcess(
+    const WorkerID &worker_id,
+    const Language &language,
+    const rpc::WorkerType worker_type,
+    const rpc::WorkerResourceLimits &worker_resource_limits) {
   auto timer = std::make_shared<boost::asio::deadline_timer>(
-      *io_service_,
-      boost::posix_time::seconds(
-          RayConfig::instance().worker_register_timeout_seconds()));
+      *io_service_, WorkerRegistrationTimeout(worker_resource_limits));
   // Capture timer in lambda to copy it once, so that it can avoid destructing timer.
   timer->async_wait([timer, language, worker_id, worker_type, this](
                         const boost::system::error_code e) mutable {
@@ -988,8 +1002,7 @@ void WorkerPool::MonitorPopWorkerRequestForRegistration(
     std::shared_ptr<PopWorkerRequest> pop_worker_request) {
   auto timer = std::make_shared<boost::asio::deadline_timer>(
       *io_service_,
-      boost::posix_time::seconds(
-          RayConfig::instance().worker_register_timeout_seconds()));
+      WorkerRegistrationTimeout(pop_worker_request->worker_resource_limits_));
   // Capture timer in lambda to copy it once, so that it can avoid destructing timer.
   timer->async_wait([timer, pop_worker_request = std::move(pop_worker_request), this](
                         const boost::system::error_code e) mutable {
@@ -2177,12 +2190,14 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
            (!limited || info.runtime_env_info.serialized_runtime_env() ==
                             lease_spec.SerializedRuntimeEnv());
   };
+  bool has_matching_idle_worker = false;
   if (!check_limits) {
     num_usable_workers += state.idle.size();
   } else {
     for (const auto &worker : state.idle) {
       const auto it = state.worker_processes.find(worker->WorkerId());
       if (it == state.worker_processes.end() ? !limited : matches(it->second)) {
+        has_matching_idle_worker = true;
         ++num_usable_workers;
       }
     }
@@ -2206,6 +2221,12 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
     // is preparing their runtime envs and no process has been started yet.
     num_needed =
         std::min(num_needed, maximum_startup_concurrency_ - num_starting_workers);
+    // The submitter includes this lease in its queue size. PopWorker can use
+    // an idle worker, but cannot adopt an in-flight prestart. Reserve one
+    // startup slot for the current lease when it needs a new container.
+    if (limited && !has_matching_idle_worker) {
+      --num_needed;
+    }
   }
   if (num_needed > 0) {
     RAY_LOG(DEBUG) << "Prestarting " << num_needed << " workers given lease backlog size "

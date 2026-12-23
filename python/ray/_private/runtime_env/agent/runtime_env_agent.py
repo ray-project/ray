@@ -7,7 +7,7 @@ import traceback
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 import ray
 import ray._private.runtime_env.agent.runtime_env_consts as runtime_env_consts
@@ -63,6 +63,7 @@ class CreatedEnvResult:
     result: str
     # The time to create a runtime env in ms.
     creation_time_ms: int
+    checked_controllers: FrozenSet[str] = frozenset()
 
 
 def _apply_worker_resource_limits(request, serialized_context: str) -> str:
@@ -538,11 +539,11 @@ class RuntimeEnvAgent:
             else:
                 delete_runtime_env()
 
-    async def _validate_worker_limits(self, limits) -> None:
+    async def _validate_worker_limits(self, limits, timeout) -> FrozenSet[str]:
         if limits.validation_error:
             raise ValueError(limits.validation_error)
         if not (limits.cpu_period_us or limits.cpu_quota_us or limits.memory_bytes):
-            return
+            return frozenset()
         validate_worker_resource_limits(
             limits.cpu_period_us, limits.cpu_quota_us, limits.memory_bytes
         )
@@ -561,7 +562,15 @@ class RuntimeEnvAgent:
             self._podman_checks[key] = check
             check.add_done_callback(forget_failure)
         # One cancelled request must not cancel the probe for other workers.
-        await asyncio.shield(check)
+        try:
+            await asyncio.wait_for(asyncio.shield(check), timeout)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Podman check exceeded setup_timeout_seconds={timeout}."
+            ) from exc
+        return frozenset(
+            name for name, needed in (("cpu", cpu), ("memory", memory)) if needed
+        )
 
     async def GetOrCreateRuntimeEnv(self, request):
         # Log only this copy: the serialized env carries `env_vars` values.
@@ -575,19 +584,10 @@ class RuntimeEnvAgent:
         is_raylet_worker_request = request.source_process == "raylet"
         request_start = time.monotonic()
 
-        def _get_setup_timeout_seconds(
-            runtime_env_config: RuntimeEnvConfig,
-        ) -> Optional[int]:
-            return (
-                None
-                if runtime_env_config["setup_timeout_seconds"] == -1
-                else runtime_env_config["setup_timeout_seconds"]
-            )
-
         async def _attach_fork_server_socket(
             base_context_str: str,
             budget_start: float,
-            timeout_seconds: Optional[int],
+            timeout_seconds: Optional[float],
         ) -> str:
             if not (is_raylet_worker_request and self._fork_server_manager.enabled):
                 return base_context_str
@@ -670,6 +670,8 @@ class RuntimeEnvAgent:
                         plugin_setup_context
                     ) in self._plugin_manager.sorted_plugin_setup_contexts():
                         plugin = plugin_setup_context.class_instance
+                        if controllers and plugin is self._image_uri_plugin:
+                            plugin = plugin.with_limit_checks(controllers)
                         if plugin.name != WorkingDirPlugin.name:
                             uri_cache = plugin_setup_context.uri_cache
                             await create_for_plugin_if_needed(
@@ -680,7 +682,7 @@ class RuntimeEnvAgent:
 
         async def _create_runtime_env_with_retry(
             runtime_env: RuntimeEnv,
-            setup_timeout_seconds: Optional[int],
+            setup_timeout_seconds: Optional[float],
             runtime_env_config: RuntimeEnvConfig,
         ) -> Tuple[bool, Optional[str], Optional[str], float]:
             """Create runtime env with retry times. This function won't raise exceptions."""
@@ -762,7 +764,12 @@ class RuntimeEnvAgent:
         # A bad worker request must not trigger an image pull or cache a failure
         # for other workers sharing this runtime env.
         try:
-            await self._validate_worker_limits(request.worker_resource_limits)
+            runtime_env_config = RuntimeEnvConfig.from_proto(request.runtime_env_config)
+            timeout = runtime_env_config["setup_timeout_seconds"]
+            setup_timeout_seconds = None if timeout == -1 else timeout
+            controllers = await self._validate_worker_limits(
+                request.worker_resource_limits, setup_timeout_seconds
+            )
         except (ValueError, RuntimeError) as e:
             return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                 status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
@@ -784,14 +791,15 @@ class RuntimeEnvAgent:
 
         try:
             async with self._env_locks[serialized_env]:
-                if serialized_env in self._env_cache:
-                    result = self._env_cache[serialized_env]
+                result = self._env_cache.get(serialized_env)
+                # Eager installation may have discovered the image without
+                # exercising the controllers needed by this worker.
+                if result and (
+                    not result.success or controllers <= result.checked_controllers
+                ):
                     if result.success:
                         base_serialized_context = result.result
                         budget_start = request_start
-                        setup_timeout_seconds = _get_setup_timeout_seconds(
-                            RuntimeEnvConfig.from_proto(request.runtime_env_config)
-                        )
                         from_cache = True
                     else:
                         error_message = result.result
@@ -810,14 +818,13 @@ class RuntimeEnvAgent:
                         self._logger.info(f"Sleeping for {SLEEP_FOR_TESTING_S}s.")
                         time.sleep(int(SLEEP_FOR_TESTING_S))
 
-                    runtime_env_config = RuntimeEnvConfig.from_proto(
-                        request.runtime_env_config
-                    )
-                    # According to `asyncio.wait_for`, None disables timeout logic.
-                    setup_timeout_seconds = _get_setup_timeout_seconds(
-                        runtime_env_config
-                    )
-
+                    # Deduct Podman validation from the per-attempt budget
+                    # without changing the normal runtime env retry policy.
+                    if controllers and setup_timeout_seconds is not None:
+                        setup_timeout_seconds = max(
+                            0,
+                            setup_timeout_seconds - (time.monotonic() - request_start),
+                        )
                     start = time.perf_counter()
                     (
                         successful,
@@ -834,12 +841,17 @@ class RuntimeEnvAgent:
                     )
                     if not successful:
                         _recover_failed_ref()
-                    # Add the base (source-agnostic) context to env cache.
-                    self._env_cache[serialized_env] = CreatedEnvResult(
-                        successful,
-                        base_serialized_context if successful else error_message,
-                        creation_time_ms,
-                    )
+                    # A cgroup failure must not poison the unlimited base env.
+                    if successful and result:
+                        result.checked_controllers |= controllers
+                        base_serialized_context = result.result
+                    elif successful or not controllers:
+                        self._env_cache[serialized_env] = CreatedEnvResult(
+                            successful,
+                            base_serialized_context if successful else error_message,
+                            creation_time_ms,
+                            controllers,
+                        )
                     if not successful:
                         return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                             status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,

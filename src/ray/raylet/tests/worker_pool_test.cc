@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -841,7 +842,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithResourceLimits)
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   const auto lease_spec = ImageLeaseSpec(0.5, kMemoryBytes);
 
-  worker_pool_->PrestartWorkers(lease_spec, 1);
+  worker_pool_->PrestartWorkers(lease_spec, 2);
 
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
   EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.cpu_period_us(),
@@ -851,16 +852,36 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithResourceLimits)
             kMemoryBytes);
 }
 
+TEST_F(WorkerPoolDriverRegisteredTest, SingleLeaseStartsOnlyOneContainerPerProfile) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  for (int cpus : {1, 2}) {
+    const auto processes_before = worker_pool_->GetProcessSize();
+    const auto lease = ImageLeaseSpec(cpus, kMemoryBytes);
+    rpc::WorkerResourceLimits limits;
+    limits.set_cpu_period_us(100000);
+    limits.set_cpu_quota_us(cpus * 100000);
+    limits.set_memory_bytes(kMemoryBytes);
+
+    // Mirror HandleRequestWorkerLease on a cold pool and after a profile change.
+    worker_pool_->PrestartWorkers(lease, /*backlog_size=*/1);
+    ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
+    auto worker = worker_pool_->PopWorkerWithResourceLimitsSync(lease, limits);
+    ASSERT_NE(worker, nullptr);
+    ASSERT_EQ(worker_pool_->GetProcessSize(), processes_before + 1);
+    worker_pool_->PushWorker(worker);
+  }
+}
+
 TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
   const auto one_cpu = ImageLeaseSpec(1, kMemoryBytes);
 
   // While registration is pending, each CPU quota needs its own worker.
-  worker_pool_->PrestartWorkers(half_cpu, 1);
-  worker_pool_->PrestartWorkers(one_cpu, 1);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  worker_pool_->PrestartWorkers(one_cpu, 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
-  worker_pool_->PrestartWorkers(half_cpu, 1);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
 
   // Once idle, neither worker can satisfy the larger memory request.
@@ -868,36 +889,40 @@ TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits)
   ASSERT_EQ(worker_pool_->GetIdleWorkerSize(), 2);
   worker_pool_->PrestartWorkers(one_cpu, 1);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 2 * kMemoryBytes), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 2 * kMemoryBytes), 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  // A matching idle worker can serve the current lease, leaving one prestart.
+  worker_pool_->PrestartWorkers(one_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, PendingRuntimeEnvPrestartsMatchResourceLimits) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
   hold_runtime_env_replies = true;
-  worker_pool_->PrestartWorkers(half_cpu, 1);
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 1);
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 2 * kMemoryBytes), 1);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 2);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 2 * kMemoryBytes), 2);
   ASSERT_EQ(num_held_runtime_env_requests, 3);
-  worker_pool_->PrestartWorkers(half_cpu, 1);
+  worker_pool_->PrestartWorkers(half_cpu, 2);
   ASSERT_EQ(num_held_runtime_env_requests, 3);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, LimitedPrestartsShareStartupConcurrency) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
   hold_runtime_env_replies = true;
   for (int i = 1; i <= MAXIMUM_STARTUP_CONCURRENCY; ++i) {
-    worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, i * kMemoryBytes), 1);
+    worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, i * kMemoryBytes), 2);
   }
-  EXPECT_EQ(num_held_runtime_env_requests, MAXIMUM_STARTUP_CONCURRENCY - 1);
+  // One process is starting and one slot is reserved for the current lease.
+  EXPECT_EQ(num_held_runtime_env_requests, MAXIMUM_STARTUP_CONCURRENCY - 2);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, InvalidLimitsDoNotPrestartWorkers) {
   hold_runtime_env_replies = true;
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0005, 0), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0005, 0), 2);
   EXPECT_EQ(num_held_runtime_env_requests, 0);
   EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
 }
@@ -2570,6 +2595,32 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
   // The request should be erased.
   ASSERT_EQ(worker_pool_->NumPendingRegistrationRequests(), 0);
   worker_pool_->ClearProcesses();
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, CpuQuotaExtendsProcessAndRequestRegistration) {
+  rpc::WorkerResourceLimits limits;
+  limits.set_cpu_period_us(1000000);
+  limits.set_cpu_quota_us(1000);
+  auto done = std::make_shared<std::promise<PopWorkerStatus>>();
+  auto result = done->get_future();
+  worker_pool_->PopWorker(
+      ImageLeaseSpec(0.001, 0),
+      limits,
+      [done](const auto &, PopWorkerStatus status, const std::string &) {
+        done->set_value(status);
+        return false;
+      });
+
+  // Let a later unrestricted request time out. Both the throttled process
+  // and its lease should still be waiting for registration at that point.
+  PopWorkerStatus status;
+  ASSERT_EQ(worker_pool_->PopWorkerSync(ExampleLeaseSpec(), false, &status), nullptr);
+  ASSERT_EQ(status, PopWorkerStatus::WorkerPendingRegistration);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  EXPECT_EQ(worker_pool_->NumPendingRegistrationRequests(), 1);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(result.get(), PopWorkerStatus::WorkerPendingRegistration);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, TestIOWorkerFailureAndSpawn) {

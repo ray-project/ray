@@ -98,7 +98,7 @@ TEST_F(WorkerResourceLimitsTest, LeavesNonImageRuntimeEnvUnchanged) {
   const ResourceSet resources(
       absl::flat_hash_map<std::string, double>{{"CPU", 1}, {"memory", 1024}});
 
-  for (const std::string &runtime_env : {
+  for (const char *runtime_env : {
            R"({"env_vars":{"KEY":"value"}})",
            "{}",
            "null",

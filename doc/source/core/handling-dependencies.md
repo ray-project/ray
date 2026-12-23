@@ -576,7 +576,7 @@ The `runtime_env` is a Python dictionary or a {class}`ray.runtime_env.RuntimeEnv
 
   - Example: `{"stop-on-exit": "true", "t": "cuda,cublas,cudnn", "ftrace": ""}`
 
-- `image_uri` (str): Requires a given Docker image. The worker process runs in a container with this image.
+- `image_uri` (str): Requires a given Docker image. The worker process runs in a container with this image. On Linux, you can opt in to {ref}`CPU and memory limits for worker containers <worker-container-resource-limits>`.
 
   - Example: `{"image_uri": "anyscale/ray:2.53.0-py310-cpu"}`
 
@@ -595,7 +595,7 @@ The `runtime_env` is a Python dictionary or a {class}`ray.runtime_env.RuntimeEnv
 
 - `config` (dict | {class}`ray.runtime_env.RuntimeEnvConfig <ray.runtime_env.RuntimeEnvConfig>`): Configuration for the runtime environment, as either a dict or a `RuntimeEnvConfig`. It supports the following fields:
 
-  1. `setup_timeout_seconds`: The timeout for runtime environment creation, in seconds.
+  1. `setup_timeout_seconds`: The timeout for runtime environment creation, in seconds. This includes the time Ray spends checking Podman support for worker container limits.
 
      - Example: `{"setup_timeout_seconds": 10}`
 

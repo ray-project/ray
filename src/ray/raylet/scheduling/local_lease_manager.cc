@@ -1140,12 +1140,11 @@ bool LocalLeaseManager::ReleaseCpuResourcesFromBlockedWorker(
   }
 
   bool cpu_resources_released = false;
-  if (worker->GetAllocatedInstances() != nullptr) {
-    for (const auto &resource_id : worker->GetAllocatedInstances()->ResourceIds()) {
+  if (const auto allocated_instances = worker->GetAllocatedInstances()) {
+    for (const auto &resource_id : allocated_instances->ResourceIds()) {
       if (IsCPUOrPlacementGroupCPUResource(resource_id)) {
-        auto cpu_instances = worker->GetAllocatedInstances()->GetDouble(resource_id);
         cluster_resource_scheduler_.GetLocalResourceManager().AddResourceInstances(
-            resource_id, cpu_instances);
+            resource_id, allocated_instances->Get(resource_id));
         cpu_resources_released = true;
 
         // Cannot break since we need to release
@@ -1169,15 +1168,16 @@ bool LocalLeaseManager::ReturnCpuResourcesToUnblockedWorker(
   }
 
   bool cpu_resources_returned = false;
-  if (worker->GetAllocatedInstances() != nullptr) {
-    for (const auto &resource_id : worker->GetAllocatedInstances()->ResourceIds()) {
+  if (const auto allocated_instances = worker->GetAllocatedInstances()) {
+    for (const auto &resource_id : allocated_instances->ResourceIds()) {
       if (IsCPUOrPlacementGroupCPUResource(resource_id)) {
-        auto cpu_instances = worker->GetAllocatedInstances()->GetDouble(resource_id);
         // Important: we allow going negative here, since otherwise you can use infinite
         // CPU resources by repeatedly blocking / unblocking a task. By allowing it to go
         // negative, at most one task can "borrow" this worker's resources.
         cluster_resource_scheduler_.GetLocalResourceManager().SubtractResourceInstances(
-            resource_id, cpu_instances, /*allow_going_negative=*/true);
+            resource_id,
+            allocated_instances->Get(resource_id),
+            /*allow_going_negative=*/true);
         cpu_resources_returned = true;
 
         // Cannot break since we need to return

@@ -163,6 +163,7 @@ def test_concurrent_worker_limits_share_only_the_base_context(agent, monkeypatch
     replies = asyncio.run(run())
     image_uri._create_impl.assert_awaited_once()
     probe.assert_awaited_once_with(cpu=True, memory=False)
+    assert image_uri._create_impl.await_args.args[2] == {"cpu"}
     for reply, quota in zip(replies, quotas):
         assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
         ctx = RuntimeEnvContext.deserialize(reply.serialized_runtime_env_context)
@@ -172,6 +173,91 @@ def test_concurrent_worker_limits_share_only_the_base_context(agent, monkeypatch
         ]
     cached = RuntimeEnvContext.deserialize(agent._env_cache[env].result)
     assert cached.container["run_options"] == []
+
+
+def test_timeout_does_not_cancel_shared_podman_check(agent, monkeypatch):
+    async def run():
+        finish = asyncio.Event()
+
+        async def wait_for_probe(**kwargs):
+            await finish.wait()
+
+        check = AsyncMock(side_effect=wait_for_probe)
+        monkeypatch.setattr(
+            runtime_env_agent, "validate_worker_resource_limits_support", check
+        )
+        first = _request(memory_bytes=256 << 20)
+        first.runtime_env_config.setup_timeout_seconds = 1
+        second = _request(memory_bytes=512 << 20)
+        second.runtime_env_config.setup_timeout_seconds = -1
+        long = asyncio.create_task(agent.GetOrCreateRuntimeEnv(second))
+        reply = await asyncio.wait_for(agent.GetOrCreateRuntimeEnv(first), 3)
+        assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+        assert "setup_timeout_seconds=1" in reply.error_message
+        assert not long.done()
+        finish.set()
+        reply = await asyncio.wait_for(long, 3)
+        assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+        check.assert_awaited_once()
+        image_uri._create_impl.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_podman_probe_and_setup_share_timeout(agent, monkeypatch):
+    async def slow_step(*args, **kwargs):
+        await asyncio.sleep(0.6)
+        return "/container/default_worker.py"
+
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", slow_step
+    )
+    monkeypatch.setattr(
+        runtime_env_agent.runtime_env_consts, "RUNTIME_ENV_RETRY_TIMES", 1
+    )
+    image_uri._create_impl.side_effect = slow_step
+    request = _request(cpu_period_us=100000, cpu_quota_us=50000)
+    request.runtime_env_config.setup_timeout_seconds = 1
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(request))
+    assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+    assert "timeout" in reply.error_message
+    assert request.serialized_runtime_env not in agent._env_cache
+    assert request.serialized_runtime_env not in agent._reference_table.runtime_env_refs
+    image_uri._create_impl.assert_awaited_once()
+
+
+def test_eager_env_checks_missing_controllers_once(agent, monkeypatch):
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", AsyncMock()
+    )
+    monkeypatch.setattr(
+        runtime_env_agent.runtime_env_consts, "RUNTIME_ENV_RETRY_TIMES", 1
+    )
+
+    async def run():
+        eager = _request()
+        eager.source_process = "raylet_eager_install"
+        env = eager.serialized_runtime_env
+        reply = await agent.GetOrCreateRuntimeEnv(eager)
+        assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+        image_uri._create_impl.reset_mock()
+        image_uri._create_impl.side_effect = [
+            RuntimeError("cgroupfs denied"),
+            "/container/default_worker.py",
+        ]
+        request = _request(memory_bytes=256 << 20)
+        reply = await agent.GetOrCreateRuntimeEnv(request)
+        assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+        assert "cgroupfs denied" in reply.error_message
+        assert agent._env_cache[env].success
+        assert agent._reference_table.runtime_env_refs[env] == 1
+        for _ in range(2):
+            reply = await agent.GetOrCreateRuntimeEnv(request)
+            assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+        assert image_uri._create_impl.await_count == 2
+        assert image_uri._create_impl.await_args.args[2] == {"memory"}
+
+    asyncio.run(run())
 
 
 def test_worker_resource_limits_reject_kernel_invalid_cfs_quota():
@@ -222,7 +308,13 @@ def test_podman_resource_controllers(
             asyncio.run(check)
     else:
         asyncio.run(check)
-    assert run.call_args.args[0] == ["podman", "info", "--format", "json"]
+    assert run.call_args.args[0] == [
+        "podman",
+        "--cgroup-manager=cgroupfs",
+        "info",
+        "--format",
+        "json",
+    ]
 
 
 @pytest.mark.parametrize(

@@ -347,7 +347,7 @@ class WorkerPool : public WorkerPoolInterface {
   /// then it means it takes a long time to scale up.
   ///
   /// \param lease_spec The returned worker must be able to execute this lease.
-  /// \param backlog_size The number of leases in the client backlog of this shape.
+  /// \param backlog_size The client queue size for this shape, including this lease.
   /// We aim to prestart 1 worker per CPU, up to the backlog size.
   void PrestartWorkers(const LeaseSpecification &lease_spec,
                        int64_t backlog_size) override;
@@ -532,8 +532,7 @@ class WorkerPool : public WorkerPoolInterface {
     /// same with worker process PID, except worker process in container.
     absl::flat_hash_map<WorkerID, WorkerProcessInfo> worker_processes;
     /// FIFO queue of pending requests with workers STARTED but pending registration.
-    /// If a request stays in this status for >= worker_register_timeout_seconds, we'll
-    /// fail the request and kill the worker process.
+    /// The request and its worker process share a CPU-adjusted registration timeout.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_registration_requests;
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
@@ -582,9 +581,11 @@ class WorkerPool : public WorkerPoolInterface {
   /// (due to worker process crash or any other reasons), remove them
   /// from `worker_processes`. Otherwise if we'll mistakenly
   /// think there are unregistered workers, and won't start new workers.
-  void MonitorStartingWorkerProcess(const WorkerID &worker_id,
-                                    const Language &language,
-                                    rpc::WorkerType worker_type);
+  void MonitorStartingWorkerProcess(
+      const WorkerID &worker_id,
+      const Language &language,
+      rpc::WorkerType worker_type,
+      const rpc::WorkerResourceLimits &worker_resource_limits);
 
   /// Start a timer to monitor the starting worker process.
   /// Called when a worker process is started and waiting for registration for the

@@ -179,7 +179,7 @@ Out-of-memory issues from a host, are due to RSS usage from each worker. Calcula
 
 Most out-of-memory errors come from oversubscribing memory on a node. By default, tasks and actors have no memory requirements, so the scheduler is unaware of their memory footprint and may schedule too many memory-hungry tasks or actors onto a single node.
 
-To prevent this oversubscription and eliminate OOM issues, pass a `memory` resource request to tasks or actors to reserve memory for them. See {ref}`resource requirements <resource-requirements>` for more details. This request doesn't impose any limit on memory usage; it's used for scheduling only. As shown in the example OOM log above, the log includes the resource request for each active worker. If the worker memory usage exceeds the requested memory at the time of OOM, adjust the resource request accordingly.
+To prevent this oversubscription and eliminate OOM issues, pass a `memory` resource request to tasks or actors to reserve memory for them. See {ref}`resource requirements <resource-requirements>` for more details. By default, Ray uses this request only for scheduling. As shown in the example OOM log above, the log includes the resource request for each active worker. If the worker memory usage exceeds the requested memory at the time of OOM, adjust the resource request accordingly.
 
 (troubleshooting-out-of-memory-head)=
 

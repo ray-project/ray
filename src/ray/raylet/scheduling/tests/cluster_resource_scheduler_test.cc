@@ -1086,7 +1086,7 @@ TEST_F(ClusterResourceSchedulerTest, TaskResourceInstancesTest2) {
     NodeResourceInstances old_local_resources =
         resource_scheduler.GetLocalResourceManager().GetLocalResources();
     ASSERT_EQ(success, true);
-    std::vector<double> cpu_instances = task_allocation->GetDouble(ResourceID::CPU());
+    const auto &cpu_instances = task_allocation->Get(ResourceID::CPU());
     resource_scheduler.GetLocalResourceManager().AddResourceInstances(ResourceID::CPU(),
                                                                       cpu_instances);
     resource_scheduler.GetLocalResourceManager().SubtractResourceInstances(
@@ -1149,7 +1149,7 @@ TEST_F(ClusterResourceSchedulerTest, TaskGPUResourceInstancesTest) {
                                                 fake_gauge_,
                                                 clock_);
 
-    std::vector<double> allocate_gpu_instances{0.5, 0.5, 0.5, 0.5};
+    std::vector<FixedPoint> allocate_gpu_instances{0.5, 0.5, 0.5, 0.5};
     resource_scheduler.GetLocalResourceManager().SubtractResourceInstances(
         ResourceID::GPU(), allocate_gpu_instances);
     std::vector<double> available_gpu_instances =
@@ -1181,15 +1181,14 @@ TEST_F(ClusterResourceSchedulerTest, TaskGPUResourceInstancesTest) {
         resource_scheduler.GetLocalResourceManager().GetResourceIdleTime().has_value());
 
     allocate_gpu_instances = {1.5, 1.5, .5, 1.5};
-    std::vector<double> underflow =
+    const auto underflow =
         resource_scheduler.GetLocalResourceManager().SubtractResourceInstances(
             ResourceID::GPU(), allocate_gpu_instances);
     ASSERT_FALSE(
         resource_scheduler.GetLocalResourceManager().GetResourceIdleTime().has_value());
 
-    std::vector<double> expected_underflow{.5, .5, 0., .5};
-    ASSERT_TRUE(
-        std::equal(underflow.begin(), underflow.end(), expected_underflow.begin()));
+    const std::vector<FixedPoint> expected_underflow{.5, .5, 0., .5};
+    ASSERT_EQ(underflow, expected_underflow);
     available_gpu_instances =
         FixedPointVectorToDouble(resource_scheduler.GetLocalResourceManager()
                                      .GetLocalResources()
@@ -1233,7 +1232,7 @@ TEST_F(ClusterResourceSchedulerTest,
                                                 clock_);
 
     {
-      std::vector<double> allocate_gpu_instances{0.5, 0.5, 2, 0.5};
+      std::vector<FixedPoint> allocate_gpu_instances{0.5, 0.5, 2, 0.5};
       // SubtractGPUResourceInstances() calls
       // UpdateLocalAvailableResourcesFromResourceInstances() under the hood.
       resource_scheduler.GetLocalResourceManager().SubtractResourceInstances(
@@ -1255,7 +1254,7 @@ TEST_F(ClusterResourceSchedulerTest,
     }
 
     {
-      std::vector<double> allocate_gpu_instances{0.5, 0.5, 1, 0.3};
+      std::vector<FixedPoint> allocate_gpu_instances{0.5, 0.5, 1, 0.3};
       // SubtractGPUResourceInstances() calls
       // UpdateLocalAvailableResourcesFromResourceInstances() under the hood.
       resource_scheduler.GetLocalResourceManager().AddResourceInstances(
