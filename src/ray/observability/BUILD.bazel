@@ -228,6 +228,7 @@ ray_cc_library(
         "//src/ray/common:id",
         "//src/ray/protobuf:common_cc_proto",
         "//src/ray/protobuf:gcs_cc_proto",
+        "//src/ray/protobuf/public:task_resource_usage_cc_proto",
     ],
 )
 

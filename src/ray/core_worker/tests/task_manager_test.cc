@@ -423,7 +423,7 @@ TEST_F(TaskManagerTest, TestAddsResourceUsageToTheFinalEvent) {
       return update.first == final_status;
     });
     ASSERT_NE(it, updates.end()) << is_application_error;
-    ASSERT_TRUE(it->second.resource_usage.has_value()) << is_application_error;
+    ASSERT_NE(it->second.resource_usage, nullptr) << is_application_error;
     EXPECT_EQ(it->second.resource_usage->avg_cpu_cores(), 1.5);
   }
 }

@@ -1468,7 +1468,8 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
           rpc::ErrorType::TASK_EXECUTION_EXCEPTION, reply.task_execution_error());
     }
     if (reply.has_resource_usage()) {
-      state_update.resource_usage = reply.resource_usage();
+      state_update.resource_usage =
+          std::make_shared<const rpc::TaskResourceUsage>(reply.resource_usage());
     }
     SetTaskStatus(
         it->second,

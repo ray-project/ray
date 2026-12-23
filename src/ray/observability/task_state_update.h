@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "ray/common/id.h"
 #include "src/ray/protobuf/common.pb.h"
 #include "src/ray/protobuf/gcs.pb.h"
+#include "src/ray/protobuf/public/task_resource_usage.pb.h"
 
 namespace ray {
 namespace observability {
@@ -61,9 +63,10 @@ struct TaskStateUpdate {
   std::optional<uint32_t> pid = std::nullopt;
   /// If the task is paused by the debugger.
   std::optional<bool> is_debugger_paused = std::nullopt;
-  /// The resources that the attempt used, on its FINISHED or FAILED status change. Unset
-  /// for an attempt that the owner retries, and if the worker didn't measure it.
-  std::optional<rpc::TaskResourceUsage> resource_usage = std::nullopt;
+  /// The resources that the attempt used, on its FINISHED or FAILED status change. Null
+  /// for an attempt that the owner retries, and if the worker didn't measure it. Not held
+  /// inline, which would make every status event of every task about 100 bytes larger.
+  std::shared_ptr<const rpc::TaskResourceUsage> resource_usage;
 };
 
 }  // namespace observability

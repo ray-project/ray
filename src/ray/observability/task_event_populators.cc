@@ -118,7 +118,7 @@ void AppendTaskLifecycleUpdate(const TaskID &task_id,
         TaskLogInfoToLifecycleEvent(state_update->task_log_info.value()));
   }
 
-  if (state_update->resource_usage.has_value()) {
+  if (state_update->resource_usage != nullptr) {
     *lifecycle_event_data.mutable_resource_usage() = *state_update->resource_usage;
   }
 }

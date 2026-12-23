@@ -999,8 +999,10 @@ TEST_F(TaskEventBufferTest, TestTaskLogInfoInLifecycleEvent) {
 }
 
 TEST_F(TaskEventBufferTest, TestResourceUsageInBothEventFormats) {
+  rpc::TaskResourceUsage measured;
+  measured.set_avg_cpu_cores(1.5);
   TaskStatusEvent::TaskStateUpdate state_update;
-  state_update.resource_usage.emplace().set_avg_cpu_cores(1.5);
+  state_update.resource_usage = std::make_shared<const rpc::TaskResourceUsage>(measured);
   auto task_event = GenStatusTaskEvent(RandomTaskId(), 0, 1, state_update);
 
   rpc::TaskEvents task_events;
