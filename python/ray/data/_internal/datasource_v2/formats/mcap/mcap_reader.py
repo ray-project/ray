@@ -77,7 +77,11 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import iterate_with_retry
-from ray.data.datasource.partitioning import Partitioning, PathPartitionParser
+from ray.data.datasource.partitioning import (
+    Partitioning,
+    PathPartitionParser,
+    _broadcast_partition_value,
+)
 from ray.util.annotations import DeveloperAPI
 from ray.util.debug import log_once
 
@@ -498,13 +502,7 @@ class MCAPReader(Reader[FileManifest]):
 
     def _partition_value_array(self, name: str, value: Any, num_rows: int) -> pa.Array:
         """Broadcast one path-derived partition value, typed by the schema if known."""
-        as_str = None if value is None else str(value)
-        array = pa.repeat(pa.scalar(as_str, type=pa.string()), num_rows)
-        if self._schema is not None:
-            idx = self._schema.get_field_index(name)
-            if idx != -1 and self._schema.field(idx).type != pa.string():
-                array = array.cast(self._schema.field(idx).type)
-        return array
+        return _broadcast_partition_value(name, value, num_rows, self._schema)
 
 
 @dataclass(frozen=True)

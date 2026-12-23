@@ -16,7 +16,10 @@ from ray._common.utils import env_float, env_integer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.execution.util import merge_label_selector
 from ray.data._internal.remote_fn import cached_remote_fn
-from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
+from ray.data._internal.untrusted_unpickling import (
+    allow_unsafe_unpickling,
+    with_caller_unpickling_guard,
+)
 from ray.data._internal.util import unify_schemas_with_validation
 from ray.data.context import DataContext
 from ray.util.scheduling_strategies import (
@@ -160,7 +163,7 @@ def _read_schema_batch(
         return output.getvalue().to_pybytes()
 
     with ThreadPoolExecutor(max_workers=min(io_concurrency, len(paths))) as executor:
-        values = executor.map(read_file, enumerate(paths))
+        values = executor.map(with_caller_unpickling_guard(read_file), enumerate(paths))
         unique: Dict[bytes, Tuple[int, bytes, bool]] = {}
         total_rows: Optional[int] = 0 if read_metadata is not None else None
         for index, (schema, value, metadata, parquet_metadata) in enumerate(values):
@@ -415,10 +418,11 @@ def infer_schema_from_files(
         return pa.schema([])
 
     per_file_schemas: List[pa.Schema] = []
+    guarded_read_schema = with_caller_unpickling_guard(read_schema)
     with ThreadPoolExecutor(max_workers=min(len(paths), 16)) as executor:
         for start in range(0, len(paths), _SCHEMA_READ_BATCH_SIZE):
             batch = paths[start : start + _SCHEMA_READ_BATCH_SIZE]
-            per_file_schemas.extend(executor.map(read_schema, batch))
+            per_file_schemas.extend(executor.map(guarded_read_schema, batch))
     return _merge_file_schemas(
         paths, per_file_schemas, format_name, transform_schema=transform_schema
     )

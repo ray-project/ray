@@ -22,11 +22,17 @@ opt-in.
 
 Threat model: the attacker controls bytes, not code. The flag is a context
 variable: it covers the thread that set it, not helper threads a library starts.
+Work Ray hands to its own thread pools that parses file bytes (Parquet footers,
+for example) is wrapped in :func:`with_caller_unpickling_guard`, which carries
+the submitting thread's flag into the pool thread. Parsing a schema rebuilds its
+types, so a footer alone can bring ``ArrowPythonObjectType`` into a read's
+schema.
 
 ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` turns the guard off for the job.
 """
 
 import contextvars
+import functools
 import os
 import sys
 import threading
@@ -113,6 +119,26 @@ def forbid_untrusted_unpickling(hint: str = OPT_IN_HINT):
         yield
     finally:
         _forbid_flag.reset(token)
+
+
+def with_caller_unpickling_guard(fn: Callable[..., T]) -> Callable[..., T]:
+    """Wrap ``fn`` so each call runs with the calling thread's forbid flag.
+
+    Call this on the thread that submits ``fn`` to a thread pool: the flag is a
+    context variable and doesn't reach pool threads on its own. Unlike copying
+    the whole context, the wrapper can run on many threads at once.
+    """
+    hint = _forbid_flag.get()
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs) -> T:
+        token = _forbid_flag.set(hint)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _forbid_flag.reset(token)
+
+    return wrapper
 
 
 @contextmanager

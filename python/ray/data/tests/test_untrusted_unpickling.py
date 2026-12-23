@@ -8,6 +8,7 @@ turns the guard off for a job. Unit-level coverage lives in
 
 import pickle
 import sys
+import urllib.parse
 
 import numpy as np
 import pyarrow as pa
@@ -183,6 +184,30 @@ def test_from_arrow_ipc_bytes_pickled_column_refused(
 
     # Plain IPC bytes still work.
     assert build(_ipc_bytes(pa.table({"x": [7]}))).take_all() == [{"x": 7}]
+
+
+def test_partition_value_is_never_unpickled(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    # The pickle lives in a directory name, not in a file. A zero-row file gives
+    # the partition key the pickled-object type, and a file with no such column
+    # sits under ``obj=<pickle>/``. Reading must not cast the path to that type
+    # and unpickle it on access.
+    # A pickle with no PROTO header and only ASCII bytes, so the URL-decoded
+    # directory name is valid UTF-8, as a real payload must be. It loads as
+    # "pwned"; returning it would show that path bytes reached ``pickle.load``.
+    payload = b"X\x05\x00\x00\x00pwned."
+    carrier_dir = tmp_path / "obj=a"
+    carrier_dir.mkdir()
+    schema = pa.schema([("id", pa.int64()), ("obj", ArrowPythonObjectType())])
+    with pq.ParquetWriter(carrier_dir / "part-0.parquet", schema):
+        pass
+    data_dir = tmp_path / f"obj={urllib.parse.quote(payload.decode())}"
+    data_dir.mkdir()
+    pq.write_table(pa.table({"id": [1]}), data_dir / "part-1.parquet")
+
+    with pytest.raises(Exception, match="arrow_pickled_object|extension type"):
+        ray.data.read_parquet(str(tmp_path)).take_all()
 
 
 def test_autoload_env_var_disables_guard_end_to_end(

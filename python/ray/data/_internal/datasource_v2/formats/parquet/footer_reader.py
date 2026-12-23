@@ -76,6 +76,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
     get_column_references,
 )
+from ray.data._internal.untrusted_unpickling import with_caller_unpickling_guard
 from ray.data._internal.util import call_with_retry, filesystem_for_sized_opens
 from ray.data.checkpoint.generated_id import GENERATED_ID_COLUMN_TYPE
 from ray.data.datasource.partitioning import Partitioning, _broadcast_partition_value
@@ -1222,9 +1223,12 @@ class FooterReader:
         yield of a footer that landed behind a slower one, never the read itself.
         """
         partition_values = partition_values or {}
+        read_and_chunk = with_caller_unpickling_guard(self._read_and_chunk)
         futures = [
             self.pool.submit(
-                self._read_and_chunk, file, partition_values.get(file.path)
+                read_and_chunk,
+                file,
+                partition_values.get(file.path),
             )
             for file in files
         ]

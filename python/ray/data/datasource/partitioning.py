@@ -683,8 +683,58 @@ def _broadcast_partition_value(
     if schema is not None:
         idx = schema.get_field_index(name)
         if idx != -1 and schema.field(idx).type != pa.string():
-            arr = arr.cast(schema.field(idx).type)
+            target_type = schema.field(idx).type
+            _check_partition_value_target_type(name, target_type)
+            arr = arr.cast(target_type)
     return arr
+
+
+def _check_partition_value_target_type(
+    name: str, target_type: "pyarrow.DataType"
+) -> None:
+    """Raise if a path-derived partition value can't be cast to ``target_type``.
+
+    This applies only when a partition key is also stored as a column inside
+    the files (for example, ``year=2024/`` plus a ``year`` column in the
+    file). Most writers leave partition keys out of the files, so this is
+    rare. In that case the partition value, which is parsed from the
+    directory name as a string, is cast to the file column's type. Plain
+    types such as ``int64`` or ``date32`` work as usual.
+
+    Extension types are refused. Casting a directory name to one would make
+    path bytes the storage of a type whose values may be decoded in unsafe
+    ways (Ray's pickled-object type, for example). Every extension type is
+    refused, not only known-unsafe ones, since none has a meaningful cast
+    from a path string.
+
+    Args:
+        name: Partition field name.
+        target_type: Type the value would be cast to.
+
+    Raises:
+        ValueError: ``target_type`` is or contains an Arrow extension type.
+    """
+    if _contains_extension_type(target_type):
+        raise ValueError(
+            f"Partition field {name!r} has type {target_type} in the data's "
+            f"schema. A value parsed from a path can't be cast to an extension "
+            f"type. Rename the column in the files, or read the data without "
+            f"path partitioning."
+        )
+
+
+def _contains_extension_type(dtype: "pyarrow.DataType") -> bool:
+    """Return whether ``dtype`` is, or nests, an Arrow extension type."""
+    import pyarrow as pa
+
+    if isinstance(dtype, pa.ExtensionType):
+        return True
+    # Dictionary types report ``num_fields == 0``, so recurse explicitly.
+    if pa.types.is_dictionary(dtype):
+        return _contains_extension_type(dtype.value_type)
+    return any(
+        _contains_extension_type(dtype.field(i).type) for i in range(dtype.num_fields)
+    )
 
 
 def _partition_field_types_to_pa_schema(

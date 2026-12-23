@@ -110,11 +110,18 @@ reader has to keep it.
 
 - A read never unpickles untrusted bytes. Arrow data from external input can
   carry `ray.data.arrow_pickled_object` columns that execute code on access.
-  Check against whatever guard is in `master`: today that's a
-  `raise_on_pickle_object_columns(table)` call on each table before it is
-  yielded or materialized; this is being centralized, so once that lands the
-  per-call check is no longer the thing to look for. Either way, a read path
-  that lets such a column reach a block is a remote code execution bug.
+  Datasource code runs under the unpickling guard
+  (`_internal/untrusted_unpickling.py`); a read path that lets such a column
+  reach a block is a remote code execution bug. The guard is per thread:
+  work a reader submits to a thread pool that opens files (footers and
+  schemas included) is wrapped in `with_caller_unpickling_guard`. Parsing a footer
+  rebuilds its column types, so an unguarded footer read can bring a
+  pickled-object column into the read's schema.
+- A partition value parsed from a path is cast through
+  `_broadcast_partition_value` (or after `_check_partition_value_target_type`),
+  never with a bare `.cast()` to a type a file's schema supplies. Casting path
+  bytes to an extension type turns the directory name into data that may be
+  unpickled on access.
 - Credentials and connection details never appear in logs or exception
   messages; filesystems and connection factories pickled into tasks are
   serializable and carry no secret in their `repr`.

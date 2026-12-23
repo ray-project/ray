@@ -16,6 +16,7 @@ import pickle
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict
 
 import numpy as np
@@ -33,6 +34,7 @@ from ray.data._internal.untrusted_unpickling import (
     forbid_untrusted_unpickling,
     guard_iterator,
     is_unpickling_forbidden,
+    with_caller_unpickling_guard,
 )
 from ray.data.datasource import Datasource
 from ray.data.datasource.datasource import Reader
@@ -169,6 +171,23 @@ def test_helper_thread_is_not_covered():
         t.start()
         t.join()
     assert result["value"] == 1
+
+
+def test_with_caller_unpickling_guard_carries_flag_to_pool_threads():
+    # Ray's own pools that parse file bytes wrap their work so the submitting
+    # thread's flag applies; a caller that isn't guarded stays unguarded.
+    def unpickle():
+        try:
+            return pickle.loads(CLASS_PICKLE).value
+        except UntrustedUnpicklingError:
+            return "blocked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with forbid_untrusted_unpickling():
+            guarded = with_caller_unpickling_guard(unpickle)
+        unguarded = with_caller_unpickling_guard(unpickle)
+        results = [pool.submit(fn).result() for fn in (guarded, unguarded)]
+    assert results == ["blocked", 1]
 
 
 def _child_unpickles(blob):
