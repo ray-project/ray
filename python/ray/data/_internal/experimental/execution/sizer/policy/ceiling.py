@@ -1,12 +1,18 @@
-"""How far an op may upscale: its pool's max size, or the actors its
-remaining work can use once every upstream op has completed."""
+"""The upscale ceiling: the most actors an op may upscale to.
+
+The ceiling is the op's serving actors plus the actors its queued tasks need.
+An op with nothing queued doesn't grow.
+
+NOTE: Tasks in flight don't count, since a task queued behind a running one
+can't move to a new actor. Slow ops stay at their seats
+(``OperatorSizer._limit_tasks_in_flight``), so their tasks never wait at an
+actor.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional
-
-from ray.data._internal.execution.execution_flags import SIZER_UTIL_THRESHOLD
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.streaming_executor_state import OpState
@@ -16,48 +22,38 @@ if TYPE_CHECKING:
 
 
 def upscale_ceiling(
-    *, op: "ExperimentalActorPoolMapOperator", op_state: Optional["OpState"]
-) -> int:
-    """Most actors ``op`` may upscale to: its pool's bounded max size, or
-    fewer once every upstream op has completed and its remaining work needs
-    fewer. Every upscale stays within it. Without an ``op_state`` only the
-    pool bounds it."""
-    ceiling = op.actor_pool.bounded_max_size()
-    remaining = (
-        None if op_state is None else remaining_work_cap(op=op, op_state=op_state)
-    )
-    return ceiling if remaining is None else min(ceiling, remaining)
-
-
-def remaining_work_cap(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
-) -> Optional[int]:
-    """Most actors ``op`` can still use, or None while more input can come.
+) -> int:
+    """Return the most actors ``op`` may upscale to.
 
-    Once every upstream op has completed, the op's backlog (queued plus
-    in-flight inputs) is all the work it has left.
+    Args:
+        op: The operator to bound.
+        op_state: ``op``'s execution state, which holds its queued input.
+
+    Returns:
+        ``op``'s serving actors plus the new actors its queued tasks need
+        (``backlog_actor_target``), kept between the pool's min size and its
+        bounded max size.
     """
-    upstream = op.input_dependencies
-    if not upstream or not all(dep.has_completed() for dep in upstream):
-        return None
-    return max(op.actor_pool.min_size(), backlog_actor_target(op=op, op_state=op_state))
+    pool = op.actor_pool
+    want = pool.num_serving_actors() + backlog_actor_target(op=op, op_state=op_state)
+    return min(pool.bounded_max_size(), max(pool.min_size(), want))
 
 
 def backlog_actor_target(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
 ) -> int:
-    """Actors needed to work through what this op currently has.
+    """Return the new actors ``op``'s queued tasks need.
 
-    Counts in-flight tasks as well as the queue: a well-sized steady-state
-    pool has a shallow queue but deep in-flight work, and demand that
-    collapsed the moment the queue drained would sawtooth. Divided by what
-    one actor can run concurrently at the target utilization.
+    Args:
+        op: The operator whose queued tasks to count.
+        op_state: ``op``'s execution state, which holds its queued input.
+
+    Returns:
+        How many new actors it takes to give every queued task a place, when
+        each new actor takes up to ``tasks_in_flight_limit`` tasks.
     """
     pool = op.actor_pool
     avg = op.metrics.average_num_inputs_per_task or 1
-    enqueued = op_state.total_enqueued_input_blocks()
-    expected = math.ceil(enqueued / avg)
-    total_tasks = pool.num_tasks_in_flight() + expected
-    return math.ceil(
-        total_tasks / (pool.max_actor_concurrency() * SIZER_UTIL_THRESHOLD)
-    )
+    queued = math.ceil(op_state.total_enqueued_input_blocks() / avg)
+    return math.ceil(queued / max(1, pool.tasks_in_flight_limit()))

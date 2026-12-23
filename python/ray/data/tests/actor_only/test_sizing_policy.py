@@ -99,6 +99,12 @@ class _Pool:
     def max_actor_concurrency(self):
         return 1
 
+    def num_serving_actors(self):
+        return self.current
+
+    def tasks_in_flight_limit(self):
+        return 1
+
 
 class _Op:
     def __init__(
@@ -122,6 +128,7 @@ class _Op:
         self.input_dependencies = []
         # Actors per node, as ``actor_counts_by_node`` reports them.
         self.actors_by_node: Dict[str, int] = {}
+        self.metrics = SimpleNamespace(average_num_inputs_per_task=None)
 
     @property
     def actor_pool(self):
@@ -211,11 +218,20 @@ def _profiles(ops, next_ops=None):
     )
 
 
+# Queued input deep enough that the upscale ceiling never cuts an upscale.
+_DEEP_BACKLOG = 10_000
+
+
+def _op_state(queued: int) -> Any:
+    """An op state with ``queued`` input blocks."""
+    return SimpleNamespace(total_enqueued_input_blocks=lambda: queued)
+
+
 def _decision_ctx(
     ops, snapshot: ClusterStateSnapshot, *, bottleneck_snapshot, phase
 ) -> DecisionContext:
     return DecisionContext(
-        topology=cast(Any, {op: SimpleNamespace() for op in ops}),
+        topology=cast(Any, {op: _op_state(_DEEP_BACKLOG) for op in ops}),
         phase=phase,
         capacity=first_fit_ledger(snapshot),
         apmo_profiles=cast(Any, _profiles(ops)),
@@ -680,6 +696,32 @@ def test_wanted_change_steps_an_active_op_from_its_window(
     decision = policy.wanted_change(
         op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
     )
+    assert (decision.rule, _delta(decision)) == expected
+
+
+@pytest.mark.parametrize(
+    "queued, expected",
+    [
+        # 4 actors at 1 task each: 2 queued tasks want 2 more actors, so the
+        # whole step of 2 fits.
+        pytest.param(2, (OpRule.UPSCALE_BOTTLENECK, 2), id="queued-tasks-step-up"),
+        # Nothing queued, so the ceiling is the 4 serving actors.
+        pytest.param(0, (OpRule.NONE, 0), id="nothing-queued-no-step"),
+    ],
+)
+def test_wanted_change_caps_a_step_at_the_queued_tasks(queued, expected):
+    """A step upscale grows an op only as far as its serving actors plus the
+    actors its queued tasks need."""
+    op = _op("op")
+    policy, _ = _policy([op])
+    ctx = _ctx(
+        [op],
+        bottleneck_snapshot=_bottleneck_snapshot(
+            {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+        ),
+    )
+    ctx.topology = cast(Any, {op: _op_state(queued)})
+    decision = policy.wanted_change(op=op, ctx=ctx)
     assert (decision.rule, _delta(decision)) == expected
 
 

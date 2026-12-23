@@ -27,9 +27,11 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
 )
 
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.execution_flags import (
     SIZER_CADENCE_S,
     SIZER_WARMUP_TIMEOUT_S,
@@ -181,6 +183,8 @@ class OperatorSizer:
             profiles=self._profiles, clock=self._clock
         )
         self._critical_ops = critical_ops(topology)
+        # Ops whose tasks-in-flight limit is set for the rest of the run.
+        self._tasks_in_flight_decided: Set[ExperimentalActorPoolMapOperator] = set()
 
     # --- one sizing evaluation ------------------------------------------------
 
@@ -254,7 +258,8 @@ class OperatorSizer:
         Dict[ExperimentalActorPoolMapOperator, PlacedScalingRequest],
     ]:
         """Reserve room, take the bottleneck snapshot, advance the phase, then
-        evict, decide, apply. Returns the evictions and every request applied,
+        evict, decide, apply. After warmup, also set each op's tasks in flight
+        per actor once. Returns the evictions and every request applied,
         evictions included."""
         bottleneck_snapshot = self._prepare_tick(snapshot=snapshot)
         evicted = self._evict(snapshot=snapshot)
@@ -264,6 +269,7 @@ class OperatorSizer:
             evicted_ops=evicted.keys(),
         )
         applied = self._apply(snapshot=snapshot, evicted=evicted, decisions=decisions)
+        self._limit_tasks_in_flight()
         return evicted, applied
 
     @timed("prepare")
@@ -369,6 +375,30 @@ class OperatorSizer:
             )
             op.actor_pool.scale(req)
         return requests
+
+    def _limit_tasks_in_flight(self) -> None:
+        """Set each op's tasks in flight per actor once, after warmup.
+
+        Once warmup ends and an op has finished a task, the sizer reads the
+        op's ``average_task_completion_time_excl_backpressure_s``. If the
+        average is under ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``, the sizer calls
+        ``lift_tasks_in_flight_cap``. Otherwise the pool stays at its seats.
+
+        NOTE: Each pool starts at its seats, so no task waits at an actor
+        before the sizer decides. The average then holds no queue wait.
+        """
+        if self.phase is SizerPhase.WARMUP:
+            return
+        threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+        for op in self._profiles.actor_pool_ops:
+            if op in self._tasks_in_flight_decided:
+                continue
+            duration_s = op.metrics.average_task_completion_time_excl_backpressure_s
+            if duration_s is None:
+                continue
+            if duration_s < threshold_s:
+                op.actor_pool.lift_tasks_in_flight_cap()
+            self._tasks_in_flight_decided.add(op)
 
     # --- phase ------------------------------------------------------------------
 

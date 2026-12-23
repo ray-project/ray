@@ -263,7 +263,10 @@ class TestExperimentalActorPool(unittest.TestCase):
         per_actor_resource_usage=None,
         node_resources=None,
         slot_clock: Callable[[], float] = time.monotonic,
+        lift_tasks_in_flight_cap: bool = True,
     ) -> _ExperimentalActorPool:
+        """A pool of 1-seat actors. ``lift_tasks_in_flight_cap`` lifts the
+        pool to ``max_tasks_in_flight``, as the sizer does for fast tasks."""
         config = AutoscalingActorConfig(
             min_size=min_size,
             max_size=max_size,
@@ -281,6 +284,8 @@ class TestExperimentalActorPool(unittest.TestCase):
             slot_clock=slot_clock,
         )
         pool.set_resource_bank(_RecordingResourceBank(node_resources))
+        if lift_tasks_in_flight_cap:
+            pool.lift_tasks_in_flight_cap()
         return pool
 
     def _create_pool_with_metrics(
@@ -635,6 +640,44 @@ class TestExperimentalActorPool(unittest.TestCase):
                 pool.num_output_backpressured_active_actors(),
                 pool.num_active_actors(),
             ) == (0, 1, 1)
+
+    def test_tasks_in_flight_limit_holds_extra_slot_for_next_actor(self):
+        """Before the lift, a busy actor takes no second task, so the second
+        task goes to the actor that becomes ready rather than queueing behind
+        the first task."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor1 = self._add_ready_actor(pool, node_id="node1")
+        pending, ready_ref = self._add_pending_actor(pool, node_id="node2")
+
+        b1, b2 = _make_bundle(1000), _make_bundle(1000)
+        assert self._select_and_submit(pool, b1) == actor1
+        assert pool.select_actors(bundle=b2) is None
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._select_and_submit(pool, b2) == pending
+
+    def test_lifting_tasks_in_flight_cap_reopens_slot_at_once(self):
+        """Lifting the cap re-syncs the scheduling heaps, so a busy actor
+        takes its extra task without waiting for a refresh."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor = self._add_ready_actor(pool)
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+        pool.lift_tasks_in_flight_cap()
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_tasks_in_flight_limit_survives_refresh(self):
+        """The heaps rebuilt on refresh honor the limit."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor = self._add_ready_actor(pool)
+        pool.refresh_actor_state()
+
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        pool.refresh_actor_state()
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     # ---- scheduling priority tests ----
 

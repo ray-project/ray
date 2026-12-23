@@ -22,6 +22,10 @@ rule (``OpRule``):
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
 
+The policy cuts every upscale except UPSCALE_TO_MIN to the op's upscale
+ceiling (``ceiling.upscale_ceiling``), in every phase. An op with nothing
+queued doesn't grow, so a downstream op in warmup grows as its input arrives.
+
 UPSCALE_TO_WARMUP_SHARE asks for the op's warmup share minus its committed
 size, recomputed every tick and cut to the upscale ceiling. Because the delta
 is recomputed every tick, an op that falls short keeps asking: a hold that
@@ -30,7 +34,8 @@ expired, a static-PG op (it holds no room), or an allocation that grew.
 
 Every op starts Held with its warmup share reserved
 (``OperatorSizer._reserve_for_held_ops``). On the tick an op leaves Held,
-UPSCALE_RELEASED_HOLD pays out the hold with the same request. It fires in
+UPSCALE_RELEASED_HOLD pays out the hold with the same request, cut to the
+upscale ceiling. The rest of the hold goes back to the free map. It fires in
 either phase (after warmup, only for a release after the warmup timeout),
 and it ranks right after min sizes, ahead of every other upscale: the room
 the op held is handed back to the free map that tick, and another op must
@@ -616,11 +621,23 @@ def _cap_at_ceiling(
     want: Optional[ActorPoolScalingRequest],
     ctx: DecisionContext,
 ) -> Optional[ActorPoolScalingRequest]:
-    """Cut an upscale to ``op``'s upscale ceiling, or None if it is there."""
+    """Cut ``want`` to ``op``'s upscale ceiling.
+
+    NOTE: Returns ``want`` unchanged when it isn't an upscale.
+
+    Args:
+        op: The operator to upscale.
+        want: The upscale to cut.
+        ctx: The tick's decision context, which holds ``op``'s state.
+
+    Returns:
+        ``want``, cut to the ceiling. None when ``op`` is already at the
+        ceiling.
+    """
     if want is None or want.delta <= 0:
         return want
     allowed = (
-        upscale_ceiling(op=op, op_state=ctx.topology.get(op))
+        upscale_ceiling(op=op, op_state=ctx.topology[op])
         - op.actor_pool.committed_size()
     )
     if allowed <= 0:

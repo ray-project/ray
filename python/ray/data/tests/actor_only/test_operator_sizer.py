@@ -17,6 +17,7 @@ from ray.data._internal.actor_autoscaler import (
     ActorPoolScalingRequest,
     AutoscalingActorPool,
 )
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.execution_flags import SIZER_CADENCE_S
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorStatus
@@ -128,6 +129,8 @@ from ray.util.scheduling_strategies import (
 _NODE_ID_KEY = "ray.io/node-id"
 # An upscale ask larger than anything fits: the grant is then how many fit.
 _ALL = 1_000
+# Queued input deep enough that the upscale ceiling never cuts an upscale.
+_DEEP_BACKLOG = 10_000
 
 
 def _granted(ledger, op, want: int) -> int:
@@ -164,6 +167,8 @@ class _FakeMetrics:
         self.num_tasks_finished = 0
         # Inputs consumed per task; the demand target divides enqueued by this.
         self.average_num_inputs_per_task = 1
+        # None until a task finishes.
+        self.average_task_completion_time_excl_backpressure_s: Optional[float] = None
 
 
 class _FakeNonPoolOp(PhysicalOperator):
@@ -220,6 +225,7 @@ class _FakePool:
         pending=0,
         in_flight=0,
         concurrency=1,
+        max_tasks_in_flight=2,
     ):
         self._min = min_size
         self._max = max_size
@@ -228,6 +234,9 @@ class _FakePool:
         self.pending = pending
         self.in_flight = in_flight
         self.concurrency = concurrency
+        self.max_tasks_in_flight = max_tasks_in_flight
+        # Whether the sizer called lift_tasks_in_flight_cap.
+        self.lifted = False
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -302,6 +311,20 @@ class _FakePool:
 
     def max_actor_concurrency(self):
         return self.concurrency
+
+    def max_tasks_in_flight_per_actor(self):
+        return self.max_tasks_in_flight
+
+    def slots_per_actor(self):
+        return max(1, self.concurrency)
+
+    def tasks_in_flight_limit(self):
+        if self.lifted:
+            return self.max_tasks_in_flight
+        return min(self.slots_per_actor(), self.max_tasks_in_flight)
+
+    def lift_tasks_in_flight_cap(self):
+        self.lifted = True
 
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
@@ -713,13 +736,26 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
     assert _tick(sizer)[write].delta >= 1
 
 
-def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
+@pytest.mark.parametrize(
+    "queued, payout",
+    [
+        # No task has finished, so tasks count as slow: one actor per waiting
+        # task. 20 waiting tasks want 20 actors, more than the share, so the
+        # whole share pays out.
+        pytest.param(20, 5, id="backlog-takes-the-whole-share"),
+        # 2 waiting tasks want 2 actors. The rest of the hold goes back to the
+        # free map instead of starting idle actors.
+        pytest.param(2, 2, id="small-first-input-takes-what-it-can-use"),
+    ],
+)
+def test_op_awaiting_first_input_has_its_share_held_until_it_arrives(queued, payout):
     # An op held at zero actors until its first input arrives must still find
     # room when it does. Without a hold, upstream ops can take every node's space
     # first and the op (e.g. a Write sink) can then never grow past its first
     # actor. Its warmup share stays out of the tick's free capacity, with
     # memory held as well as CPU, so every phase sizes and places around it;
-    # once its input arrives it grows straight to that share.
+    # once its input arrives it grows into that share, as far as its backlog
+    # can use.
     read = _FakeOp(
         "read", _FakePool(min_size=1, max_size=10, cpu=1, memory=1, running=1)
     )
@@ -733,7 +769,7 @@ def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
         reserved_by_node={"node0": ExecutionResources(cpu=16, memory=20)},
         labels_by_node={"node0": {}},
     )
-    sizer, _ = _bootstrapped(read, write, view=view)
+    sizer, topo = _bootstrapped(read, write, view=view)
     # Write's share: (16 - 2 floors) x 0.8 / 2 = 5.6 -> 5; memory allows 8.
     target = 5
 
@@ -746,13 +782,12 @@ def test_op_awaiting_first_input_has_its_share_held_until_it_arrives():
     # becomes active and grows into the room held for it, in one step.
     read.metrics.num_task_outputs_generated = 1
     write.pending_first_input = False
+    topo[write]._enqueued = queued
     request = _tick(sizer)
     assert (request[write].delta, request[write].reason) == (
-        target,
+        payout,
         "room held until its first input",
     )
-    write._pool.pending = target
-    assert write not in _tick(sizer)
 
 
 def _memory_bound_gpu_pipeline():
@@ -845,7 +880,7 @@ def test_ops_awaiting_first_input_each_reserve_their_share():
     ops, view = _memory_bound_gpu_pipeline()
     for name in ("resize", "features", "write"):
         ops[name].pending_first_input = True
-    sizer, _ = _bootstrapped(*ops.values(), view=view)
+    sizer, topo = _bootstrapped(*ops.values(), view=view)
 
     _snapshot_of(sizer)
     held = sizer.statuses.ops_in(kind=OpStatusKind.HELD)
@@ -853,9 +888,11 @@ def test_ops_awaiting_first_input_each_reserve_their_share():
     assert _held(sizer, ops["features"]).reserved == 5
     resize_reserved = _held(sizer, ops["resize"]).reserved
 
-    # resize's first input arrives, so read has produced output.
+    # resize's first input arrives, so read has produced output; its backlog
+    # can use more than its share.
     ops["read"].metrics.num_task_outputs_generated = 1
     ops["resize"].pending_first_input = False
+    topo[ops["resize"]]._enqueued = 100
     request = _tick(sizer)
     # resize becomes active and upscales into the room held for it (it
     # already has 1 actor); the others stay held.
@@ -909,6 +946,79 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
         "warmup timed out" in r.getMessage() and ops["infer"].name in r.getMessage()
         for r in caplog.records
     )
+
+
+_SLOW_TASK_THRESHOLD_S = 10.0
+# Task durations on either side of the default slow-task threshold.
+_SLOW_TASK_S = 60.0
+_FAST_TASK_S = 0.1
+
+
+@pytest.mark.parametrize(
+    "duration_s, expected_limit",
+    [
+        # No task finished yet: the pool stays at its 1 seat per actor.
+        pytest.param(None, 1, id="unmeasured"),
+        pytest.param(_FAST_TASK_S, 2, id="fast"),
+        pytest.param(_SLOW_TASK_THRESHOLD_S, 1, id="at-threshold"),
+        pytest.param(_SLOW_TASK_S, 1, id="slow"),
+    ],
+)
+def test_tick_sets_tasks_in_flight_after_warmup(
+    monkeypatch, duration_s, expected_limit
+):
+    """After warmup, the sizer lifts a pool with fast tasks to its configured
+    limit, and leaves any other pool at its seats."""
+    monkeypatch.setattr(
+        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
+    )
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
+    op = _FakeOp("op", pool)
+    sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.average_task_completion_time_excl_backpressure_s = duration_s
+
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_limit() == expected_limit
+
+
+def test_tick_leaves_tasks_in_flight_at_the_seats_during_warmup(monkeypatch):
+    monkeypatch.setattr(
+        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
+    )
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
+    op = _FakeOp("op", pool)
+    sizer, _ = _bootstrapped(op)
+    op.metrics.average_task_completion_time_excl_backpressure_s = _FAST_TASK_S
+
+    sizer._limit_tasks_in_flight()
+
+    assert (sizer.phase, pool.tasks_in_flight_limit()) == (SizerPhase.WARMUP, 1)
+
+
+@pytest.mark.parametrize(
+    "first_s, then_s, expected_limit",
+    [
+        pytest.param(_FAST_TASK_S, _SLOW_TASK_S, 2, id="fast-stays-fast"),
+        pytest.param(_SLOW_TASK_S, _FAST_TASK_S, 1, id="slow-stays-slow"),
+    ],
+)
+def test_tick_sets_tasks_in_flight_once(monkeypatch, first_s, then_s, expected_limit):
+    """The first average the sizer reads sets the limit for the rest of the
+    run."""
+    monkeypatch.setattr(
+        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
+    )
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
+    op = _FakeOp("op", pool)
+    sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.average_task_completion_time_excl_backpressure_s = first_s
+    sizer._limit_tasks_in_flight()
+
+    op.metrics.average_task_completion_time_excl_backpressure_s = then_s
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_limit() == expected_limit
 
 
 @pytest.mark.parametrize(
@@ -1339,6 +1449,9 @@ def test_sizer_measures_core_placed_caps(pg, uses_fn, pool_kwargs, expected_cap)
 
 def test_warmup_equal_share_targets():
     ops, topo = _linear_pipeline(running=1)
+    # Enough waiting tasks that the upscale ceiling does not cut the shares.
+    for key in ("a", "b", "write"):
+        topo[ops[key]]._enqueued = 100
     sizer = _make_sizer(topo, cpu=100.0, gpu=4.0)
     result = _tick(sizer)
     # min_reserved_cpu = 3 (a, b, write at min 1 x 1 cpu); 3 autoscaled cpu
@@ -1349,9 +1462,9 @@ def test_warmup_equal_share_targets():
     assert ops["infer"] not in result
 
 
-def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
-    """No more input can arrive: ceil(40 / 1.75) = 23 actors cover the
-    backlog, so the op grows by 3, not to its full share of
+def test_warmup_upscale_is_capped_at_the_backlog():
+    """4 waiting tasks, slow (none has finished), want 4 more actors than the
+    20 serving. So the op grows by 4, not to its full share of
     (100 - 1) x 0.8 = 79."""
     upstream = _FakeOp(
         "ListFiles",
@@ -1365,51 +1478,41 @@ def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
         _FakePool(min_size=1, max_size=500, cpu=1, running=20),
         inputs=(upstream,),
     )
-    sizer, _ = _bootstrapped(upstream, op, enqueued=40, cpu=100.0, gpu=0.0)
+    sizer, _ = _bootstrapped(upstream, op, enqueued=4, cpu=100.0, gpu=0.0)
 
-    assert _tick(sizer)[op].delta == 3
+    assert _tick(sizer)[op].delta == 4
 
 
 @pytest.mark.parametrize(
-    "upstream_completed,max_size,expected",
+    "lifted, enqueued, max_size, expected",
     [
-        pytest.param(False, 500, 500, id="more-input-can-come"),
-        # ceil(40 / 1.75) actors cover the backlog.
-        pytest.param(True, 500, 23, id="backlog-bounds-it"),
-        pytest.param(True, 10, 10, id="pool-max-is-lower"),
+        pytest.param(False, 0, 500, 20, id="nothing-queued"),
+        # At the 1 seat per actor: each queued task wants a new actor.
+        pytest.param(False, 3, 500, 23, id="one-task-per-actor"),
+        # Lifted to 2 tasks per actor: each new actor takes 2 queued tasks.
+        pytest.param(True, 10, 500, 25, id="two-tasks-per-actor"),
+        pytest.param(False, 40, 30, 30, id="pool-max-is-lower"),
     ],
 )
-def test_upscale_ceiling_is_the_lower_of_pool_max_and_remaining_work(
-    upstream_completed, max_size, expected
+def test_upscale_ceiling_is_serving_actors_plus_queued_tasks(
+    lifted, enqueued, max_size, expected
 ):
-    """One ceiling bounds every upscale, bottleneck or per-op."""
-    upstream = _FakeOp(
-        "ListFiles",
-        _FakePool(min_size=1, max_size=200, cpu=1, running=1),
-        completed=upstream_completed,
-        execution_finished=upstream_completed,
-    )
-    op = _FakeOp(
-        "Map",
-        _FakePool(min_size=1, max_size=max_size, cpu=1, running=20),
-        inputs=(upstream,),
-    )
-    topo = _topology(upstream, op, enqueued=40)
-    assert upscale_ceiling(op=op, op_state=topo[op]) == expected
-
-
-def test_upscale_ceiling_without_op_state_is_the_pool_max():
+    """The ceiling adds the actors the op's queued tasks need, at its
+    tasks-in-flight limit per actor, to its serving actors. Tasks in flight
+    don't count."""
     upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
-    upstream.completed = True
-    op = _FakeOp("Map", _FakePool(min_size=1, max_size=500, cpu=1), inputs=(upstream,))
-    assert upscale_ceiling(op=op, op_state=None) == 500
+    pool = _FakePool(min_size=1, max_size=max_size, cpu=1, running=20, in_flight=40)
+    pool.lifted = lifted
+    op = _FakeOp("Map", pool, inputs=(upstream,))
+    topo = _topology(upstream, op, enqueued=enqueued)
+    assert upscale_ceiling(op=op, op_state=topo[op]) == expected
 
 
 def test_warmup_share_survives_float_division():
     # (4.1 - 0.1) * 0.8 / 0.1 is 31.999... in floating point; truncating it
     # would leave the pool one actor short of its 32-actor share.
     op = _FakeOp("op", _FakePool(min_size=1, max_size=100, cpu=0.1, running=1))
-    sizer, topo = _bootstrapped(op, cpu=4.1, gpu=0.0)
+    sizer, topo = _bootstrapped(op, enqueued=_DEEP_BACKLOG, cpu=4.1, gpu=0.0)
     assert _tick(sizer)[op].delta == 31
 
 
@@ -1443,7 +1546,11 @@ def test_warmup_pg_ops_share_their_placement_group():
     for op in pg_ops:
         op.metrics.num_task_outputs_generated = 1
     sizer, _ = _bootstrapped(
-        *pg_ops, plain, view=view, pg_bundles_by_id=pg_bundles_by_id
+        *pg_ops,
+        plain,
+        enqueued=_DEEP_BACKLOG,
+        view=view,
+        pg_bundles_by_id=pg_bundles_by_id,
     )
     result = sizer.decide()
     # (10 GPU - 2 floors) * 0.8 / 2 = 3.2 -> target 3 -> +2 each.
@@ -1461,7 +1568,7 @@ def test_warmup_is_upscale_only_and_holds_while_pending():
 
     # A granted upscale that is still pending is not re-requested.
     op = _FakeOp("A", _FakePool(min_size=1, max_size=500, cpu=1, running=1))
-    sizer, topo = _bootstrapped(op, cpu=100.0)
+    sizer, topo = _bootstrapped(op, enqueued=_DEEP_BACKLOG, cpu=100.0)
     delta = _tick(sizer)[op].delta
     assert delta > 0
     op._pool.pending = delta
@@ -1697,10 +1804,10 @@ def test_completed_op_released_with_force():
 
 
 def test_source_op_not_released_at_startup():
-    # A source op with an empty input queue must warm up, never be treated as
-    # done and force-released.
+    # A source op that has produced nothing yet must warm up, never be
+    # treated as done and force-released.
     src = _FakeOp("ReadFiles", _FakePool(min_size=1, max_size=500, cpu=1, running=4))
-    sizer, topo = _bootstrapped(src, cpu=100.0)
+    sizer, topo = _bootstrapped(src, enqueued=_DEEP_BACKLOG, cpu=100.0)
     req = _tick(sizer)[src]
     assert req.delta > 0 and not req.force
 
@@ -1709,13 +1816,15 @@ def test_source_op_not_released_at_startup():
 
 
 def test_backlog_actor_target_formula():
-    # ceil((in_flight + ceil(enqueued/avg)) / (max_concurrency * 1.75)).
+    # ceil(ceil(enqueued / avg) / tasks-in-flight limit).
     op = _FakeOp(
         "A", _FakePool(min_size=1, max_size=500, cpu=1, running=10, in_flight=20)
     )
     op._fake_metrics.average_num_inputs_per_task = 2
-    topo = _topology(op, enqueued=40)  # 20 tasks; total 40
-    assert backlog_actor_target(op=op, op_state=topo[op]) == 23
+    op.actor_pool.lifted = True
+    # 41 blocks at 2 per task: 21 queued tasks, at 2 per new actor.
+    topo = _topology(op, enqueued=41)
+    assert backlog_actor_target(op=op, op_state=topo[op]) == 11
 
 
 def test_label_aware_caps_constrained_op_to_its_eligible_nodes():
