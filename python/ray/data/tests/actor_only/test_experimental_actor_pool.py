@@ -570,6 +570,25 @@ class TestExperimentalActorPool(unittest.TestCase):
                 expected = list(remote.block_refs) if inputs_moved else []
                 assert bank.consumed == expected
 
+    def test_moved_inputs_bound_an_actors_input_bytes(self):
+        """With moved inputs, nothing else charges the inputs an actor holds,
+        so it takes another task only while those are under its per-actor
+        budget. It always takes a first task, however big."""
+        for inputs_moved in (False, True):
+            with self.subTest(inputs_moved=inputs_moved):
+                pool = self._create_pool(max_tasks_in_flight=3)
+                pool.set_inputs_moved(inputs_moved)
+                actor = self._add_ready_actor(pool)
+                budget = pool._running_actors[actor].default_max_num_output_bytes
+
+                big = _make_bundle(int(budget))
+                assert self._select_and_submit(pool, big) == actor
+                second = self._select_and_submit(pool, _make_bundle(100))
+                assert (second is None) is inputs_moved
+
+                pool.on_task_completed(actor, big)
+                assert self._select_and_submit(pool, _make_bundle(100)) == actor
+
     # ---- max_tasks_in_flight tests ----
 
     def test_cap_blocks_actor_at_max_tasks_in_flight(self):

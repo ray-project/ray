@@ -358,7 +358,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
         is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
-        flight.
+        flight and, when its inputs are moved, while the input bytes it already
+        holds are under its per-actor budget. A moved input is released from
+        its producer's budget at submit (``on_task_submitted``), so nothing
+        else bounds what the actor holds. An actor with nothing in flight is
+        always admitted, so one oversized bundle can't stall it.
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled, and when they are
@@ -370,7 +374,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return False
         if self.is_output_backpressured(state.actor_id):
             return False
-        return state.num_tasks_in_flight < state.max_tasks_in_flight
+        if state.num_tasks_in_flight >= state.max_tasks_in_flight:
+            return False
+        if self._inputs_moved and state.num_tasks_in_flight > 0:
+            return state.num_input_bytes_in_flight < state.default_max_num_output_bytes
+        return True
 
     def output_pull_budget(
         self, actor_id: ActorId, *, count_withheld: bool = True
