@@ -448,50 +448,26 @@ def test_short_tasks_between_samples_count_as_busy():
 
 
 @pytest.mark.parametrize(
-    "named, self_limited, op, expected",
+    "named, op, expected",
     [
         # C became the most severe bottleneck while B was still named. B's
         # input is empty, so more B actors would not help.
         pytest.param(
             [("C", 0.92), ("B", 0.45)],
-            0.0,
             "B",
             "a more severe bottleneck is upstream",
             id="upstream-more-severe",
         ),
-        pytest.param(
-            [("C", 0.92), ("B", 0.45)], 0.0, "C", None, id="most-severe-upstream"
-        ),
-        # The producer feeding C turns self-limited, so new C actors would
-        # starve.
-        pytest.param(
-            [("C", 0.97)],
-            0.12,
-            "C",
-            "input self-limited (0.12)",
-            id="input-self-limited",
-        ),
-        pytest.param([("C", 0.97)], 0.05, "C", None, id="self-below-margin"),
+        pytest.param([("C", 0.92), ("B", 0.45)], "C", None, id="most-severe-upstream"),
     ],
 )
-def test_why_should_not_upscale_bottleneck(named, self_limited, op, expected):
+def test_why_should_not_upscale_bottleneck(named, op, expected):
     """A named bottleneck can use more actors only with no more severe named
-    op feeding it and no self-limited producer feeding it."""
+    op feeding it."""
     _, next_ops = _chain("R", "C", "B", "W")
-    edge = Edge(
-        producer="R",
-        consumer="C",
-        shares=EdgeOBPShareBreakdown(
-            producer_obp_consumer_full=1.0 - self_limited,
-            producer_obp_consumer_idle=self_limited,
-        ),
-        arrow=Arrow.DOWNSTREAM,
-    )
-    snapshot = Snapshot(shares={}, edges=(edge,), bottlenecks=tuple(named))
+    snapshot = Snapshot(shares={}, edges=(), bottlenecks=tuple(named))
     assert (
-        why_should_not_upscale_bottleneck(
-            op=op, snapshot=snapshot, next_ops=next_ops, margin=ARROW_MARGIN
-        )
+        why_should_not_upscale_bottleneck(op=op, snapshot=snapshot, next_ops=next_ops)
         == expected
     )
 
