@@ -11,7 +11,11 @@ from abc import ABC, abstractmethod
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version as package_version
+from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from urllib.error import URLError
 from urllib.parse import urljoin, urlparse, urlsplit
 
 from packaging.version import parse as parse_version
@@ -52,6 +56,7 @@ _AZURE_STORAGE_SAS_TOKEN_OPTION = "azure_storage_sas_token"
 
 # PyIceberg introduced Basic and noop REST auth managers in 0.10.0.
 _GRAVITINO_PYICEBERG_VERSION_MIN = "0.10.0"
+_GRAVITINO_SDK_VERSION = "2.0.0"
 
 
 def _parse_azure_url(url: str) -> Tuple[str, str, str]:
@@ -532,20 +537,24 @@ class GravitinoCatalog(Catalog):
 
     This adapter maps Gravitino table names to Ray Data reader/writer
     configuration. Iceberg uses an explicitly configured PyIceberg REST catalog.
-    It performs no metadata requests and does not require the Gravitino Python
-    SDK.
+    Delta resolves registered external tables through the Gravitino main API
+    using the optional ``apache-gravitino`` Python client.
 
-    Resolving tables requires PyIceberg 0.10.0 or later for REST authentication,
+    Resolving Iceberg tables requires PyIceberg 0.10.0 or later for REST authentication,
     including the default ``noop`` authentication manager. Install it with
     ``pip install -U "pyiceberg>=0.10.0"``.
 
+    For Delta reads, install the client on the driver with
+    ``pip install "apache-gravitino==2.0.0"`` and install ``deltalake`` for the
+    reader. The adapter uses the error types from the validated client version
+    2.0.0. See :func:`ray.data.read_delta` for supported table features.
+
     Args:
         uri: Gravitino main API base URI, for example
-            ``"http://gravitino:8090"``. Reserved for future format-specific
-            resolution; Iceberg does not contact this endpoint.
-        metalake: Non-empty metalake name retained for future format-specific
-            resolution. The Iceberg REST endpoint must serve this metalake;
-            this adapter does not verify that binding.
+            ``"http://gravitino:8090"``. Iceberg does not contact this endpoint.
+        metalake: Non-empty metalake name for Delta resolution. The Iceberg REST
+            endpoint must serve this metalake; this adapter does not verify that
+            binding.
         iceberg_rest_uri: Explicit Iceberg REST endpoint, for example
             ``"http://gravitino:9001/iceberg/"``. Required when resolving Iceberg
             tables; endpoint discovery is not implemented.
@@ -562,6 +571,10 @@ class GravitinoCatalog(Catalog):
             follow PyIceberg's configuration merging rules; this is not general
             configuration isolation. Don't rely on configuration files or
             environment variables to supply authentication settings.
+        main_api_headers: Optional HTTP headers for the Gravitino main API, such
+            as an ``Authorization`` header. Used only for Delta resolution.
+            Use the final HTTPS URL of a trusted endpoint when sending these
+            headers. The client can forward them when following redirects.
 
     Example:
         >>> import ray
@@ -574,10 +587,22 @@ class GravitinoCatalog(Catalog):
         ...     table_identifier="iceberg_catalog.sales.orders", catalog=catalog
         ... )
 
+        Read a registered external Delta table by name.
+
+        >>> delta_catalog = ray.data.GravitinoCatalog(  # doctest: +SKIP
+        ...     uri="https://gravitino.example.com", metalake="lakehouse"
+        ... )
+        >>> ds = ray.data.read_delta(  # doctest: +SKIP
+        ...     "delta_catalog.sales.orders", catalog=delta_catalog
+        ... )
+
     Note:
-        The initial scope is existing-table reads and same-schema append writes.
+        Iceberg supports existing-table reads and same-schema append writes.
         Other native Iceberg write modes have not been validated through this
-        provider. Delta and Parquet access are unsupported.
+        provider. Delta supports reads of registered external tables in a
+        Generic Lakehouse catalog. Delta writes and Parquet are unsupported.
+        The caller supplies the storage identity needed to read the Delta log
+        and data files; Gravitino metadata access does not grant storage access.
         The REST service's dynamic catalog configuration binds the metalake;
         the catalog component of ``catalog.schema.table`` selects its warehouse.
         Table existence is checked during actual REST operations. Catalog
@@ -588,7 +613,8 @@ class GravitinoCatalog(Catalog):
         authorization.
         The default representation hides authentication properties, but this
         object is not a credential-free serialization boundary. Ray execution
-        state may carry the configuration needed by PyIceberg tasks.
+        state may carry the configuration needed by PyIceberg tasks. Serialized
+        catalog objects can also contain ``main_api_headers``.
     """
 
     _: KW_ONLY
@@ -596,6 +622,9 @@ class GravitinoCatalog(Catalog):
     metalake: str
     iceberg_rest_uri: Optional[str] = None
     iceberg_rest_catalog_kwargs: Optional[Dict[str, Any]] = field(
+        default=None, repr=False, compare=False
+    )
+    main_api_headers: Optional[Dict[str, str]] = field(
         default=None, repr=False, compare=False
     )
 
@@ -618,6 +647,15 @@ class GravitinoCatalog(Catalog):
             "iceberg_rest_catalog_kwargs",
             dict(self.iceberg_rest_catalog_kwargs or {}),
         )
+        if self.main_api_headers is not None and (
+            not isinstance(self.main_api_headers, dict)
+            or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in self.main_api_headers.items()
+            )
+        ):
+            raise ValueError("main_api_headers must be a dictionary of strings.")
+        object.__setattr__(self, "main_api_headers", dict(self.main_api_headers or {}))
 
     @staticmethod
     def _normalize_http_uri(uri: str, name: str) -> str:
@@ -658,20 +696,24 @@ class GravitinoCatalog(Catalog):
         reader: ReaderFormat,
         mode: CatalogAccessMode = CatalogAccessMode.READ,
     ) -> ResolvedSource:
-        """Resolve a Gravitino table to an Iceberg REST configuration.
+        """Resolve a Gravitino table for the requested format.
 
         Args:
             table: Three-part ``catalog.schema.table`` identifier.
-            reader: Requested table format; only Iceberg is supported.
+            reader: Requested table format; Iceberg and Delta are supported.
             mode: Requested read or write access mode.
 
         Returns:
-            The PyIceberg catalog configuration and table identifier.
+            The PyIceberg configuration or external Delta table location.
         """
         if not isinstance(reader, ReaderFormat):
             raise ValueError("reader must be a ReaderFormat value.")
         if not isinstance(mode, CatalogAccessMode):
             raise ValueError("mode must be a CatalogAccessMode value.")
+        if reader is ReaderFormat.DELTA:
+            if mode is not CatalogAccessMode.READ:
+                raise ValueError("GravitinoCatalog does not support Delta writes.")
+            return self._resolve_delta(table)
         if reader is not ReaderFormat.ICEBERG:
             raise ValueError(
                 f"GravitinoCatalog does not support format={reader.value!r}."
@@ -724,3 +766,100 @@ class GravitinoCatalog(Catalog):
             table_identifier=f"{schema_name}.{table_name}",
             data_format=ReaderFormat.ICEBERG,
         )
+
+    def _resolve_delta(self, table: str) -> ResolvedSource:
+        catalog, schema, name = self._split_table_identifier(table)
+        components = (self.metalake, catalog, schema, name)
+        if any(part in (".", "..") for part in components):
+            raise ValueError(
+                "Gravitino identifier components must not be dot segments."
+            )
+        requirement = f"apache-gravitino=={_GRAVITINO_SDK_VERSION}"
+        install_hint = f'Install it with `pip install "{requirement}"`.'
+        try:
+            installed_version = package_version("apache-gravitino")
+        except PackageNotFoundError:
+            raise ImportError(
+                "Gravitino Delta resolution requires the Gravitino Python client. "
+                f"{install_hint}"
+            ) from None
+        if installed_version != _GRAVITINO_SDK_VERSION:
+            raise ImportError(
+                f"Gravitino Delta resolution requires {requirement}, "
+                f"but {installed_version} is installed. {install_hint}"
+            )
+        sdk = import_module("gravitino")
+        errors = import_module("gravitino.exceptions.base")
+        # Let the SDK set the Gravitino protocol's Accept header.
+        headers = {}
+        for key, value in (self.main_api_headers or {}).items():
+            if key.lower() == "accept":
+                continue
+            if any(char in key or char in value for char in "\r\n"):
+                raise ValueError("main_api_headers must not contain CR or LF.")
+            headers[key] = value
+        try:
+            client = sdk.GravitinoClient(
+                self.uri, self.metalake, request_headers=headers
+            )
+            try:
+                catalog_info = client.load_catalog(catalog)
+                if catalog_info.provider() != "lakehouse-generic":
+                    raise ValueError(
+                        "Gravitino Delta requires a lakehouse-generic catalog."
+                    )
+                properties = (
+                    catalog_info.as_table_catalog()
+                    .load_table(sdk.NameIdentifier.of(schema, name))
+                    .properties()
+                )
+            finally:
+                client.close()
+        except (errors.UnauthorizedException, errors.ForbiddenException):
+            raise PermissionError("Gravitino main API denied access.") from None
+        except errors.NotFoundException:
+            raise FileNotFoundError(
+                "Gravitino catalog or table was not found."
+            ) from None
+        except errors.HTTPResponseException as exc:
+            if exc.status_code in (401, 403):
+                raise PermissionError("Gravitino main API denied access.") from None
+            if exc.status_code == 404:
+                raise FileNotFoundError(
+                    "Gravitino catalog or table was not found."
+                ) from None
+            raise RuntimeError(
+                f"Gravitino main API request failed (HTTP {exc.status_code})."
+            ) from None
+        except TimeoutError:
+            raise TimeoutError("Gravitino main API request timed out.") from None
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise TimeoutError("Gravitino main API request timed out.") from None
+            raise RuntimeError("Gravitino main API request failed.") from None
+        except JSONDecodeError:
+            raise ValueError("Gravitino main API returned invalid JSON.") from None
+        except (AttributeError, KeyError, TypeError):
+            raise ValueError(
+                "Gravitino main API returned an invalid response."
+            ) from None
+        except (
+            errors.GravitinoRuntimeException,
+            errors.RESTException,
+            errors.UnknownError,
+            OSError,
+        ):
+            raise RuntimeError("Gravitino main API request failed.") from None
+
+        if not isinstance(properties, dict):
+            raise ValueError("Gravitino Delta table properties are missing or invalid.")
+        table_format = properties.get("format")
+        external = properties.get("external")
+        location = properties.get("location")
+        if not isinstance(table_format, str) or table_format.lower() != "delta":
+            raise ValueError("Gravitino table format must be delta.")
+        if not isinstance(external, str) or external.lower() != "true":
+            raise ValueError("Gravitino Delta table must be external.")
+        if not isinstance(location, str) or not location.strip():
+            raise ValueError("Gravitino Delta table location is missing or invalid.")
+        return ResolvedSource(path=location, data_format=ReaderFormat.DELTA)
