@@ -243,6 +243,7 @@ TEST(RuntimeEnvAgentClientTest, GetOrCreateRuntimeEnvOK) {
         ASSERT_EQ(req.worker_resource_limits().cpu_quota_us(), 50000);
         ASSERT_EQ(req.worker_resource_limits().memory_bytes(), 256 * 1024 * 1024);
         ASSERT_EQ(req.worker_resource_limits().validation_error(), "validation error");
+        ASSERT_EQ(req.source_process(), "raylet_no_fork_server");
         ASSERT_EQ(request.find(http::field::authorization), request.end());
 
         rpc::GetOrCreateRuntimeEnvReply reply;
@@ -290,7 +291,8 @@ TEST(RuntimeEnvAgentClientTest, GetOrCreateRuntimeEnvOK) {
                                 serialized_runtime_env,
                                 runtime_env_config,
                                 worker_resource_limits,
-                                callback);
+                                callback,
+                                "raylet_no_fork_server");
 
   ioc.run();
   ASSERT_EQ(called_times, 1);

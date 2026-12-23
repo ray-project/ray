@@ -55,9 +55,11 @@ def report(
     Ray Train attaches the ``metrics`` to the checkpoint, uses them to decide
     which checkpoints to keep, and returns them in :class:`~ray.train.Result`.
     See :class:`~ray.train.CheckpointConfig`. Ray Train doesn't persist metrics
-    reported without a checkpoint. To track metrics over the course of training,
-    log them from the workers to an experiment tracking tool instead. See
-    :ref:`train-experiment-tracking-native`.
+    reported without a checkpoint, so they don't appear in
+    :class:`~ray.train.Result`. ``Result.latest_checkpoint_metrics`` holds the
+    metrics of the latest checkpoint, not the metrics of the last call. To track metrics
+    over the course of training, log them from the workers to an experiment
+    tracking tool instead. See :ref:`train-experiment-tracking-native`.
 
     If this is called in multiple distributed training workers:
 
@@ -132,7 +134,8 @@ def report(
             utility for copying to the destination `storage_path`.
         validation: [Alpha] If True, triggers validation with default kwargs from validation_config.
             If a ValidationTaskConfig, validation is run using fn_kwargs merged with validation_config
-            defaults, with fn_kwargs taking precedence on conflicts. If False, no validation.
+            defaults, with fn_kwargs taking precedence on conflicts, and with its timeout_s,
+            if set, replacing the default timeout. If False, no validation.
     """
     if validation and not checkpoint:
         raise ValueError("Validation requires a checkpoint to be provided.")
@@ -426,7 +429,8 @@ def annotate(
     try:
         train_context = get_train_context()
     except Exception:
-        # No worker train context (e.g. local mode), not an annotation failure
+        # No worker train context (called outside a Train worker), not an
+        # annotation failure
         return
 
     if rank_zero_only and train_context.get_world_rank() != 0:

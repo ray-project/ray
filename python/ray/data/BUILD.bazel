@@ -48,6 +48,10 @@ py_test_module_list(
 
 py_test_module_list(
     size = "medium",
+    extra_srcs = [
+        "tests/parquet_test_utils.py",
+        "tests/schema_planning_utils.py",
+    ],
     files = glob(["tests/datasource_v2/test_*.py"]),
     tags = [
         "exclusive",
@@ -114,10 +118,11 @@ py_test_module_list(
 
 # Tests for the actor-only backend (RAY_DATA_ACTOR_ONLY_BACKEND=1).
 py_test_module_list(
-    size = "small",
+    size = "medium",
     env = {
         "RAY_DATA_ACTOR_ONLY_BACKEND": "1",
     },
+    extra_srcs = ["tests/actor_only/actor_only_test_utils.py"],
     files = glob(["tests/actor_only/test_*.py"]),
     tags = [
         "exclusive",
@@ -222,7 +227,11 @@ py_test(
 py_test(
     name = "test_hive",
     size = "small",
-    srcs = ["tests/datasource/test_hive.py"],
+    srcs = [
+        "tests/datasource/test_hive.py",
+        "tests/unit/datasource_v2/test_hive_hs2.py",
+    ],
+    main = "tests/datasource/test_hive.py",
     tags = [
         "exclusive",
         "team:data",
@@ -278,12 +287,45 @@ py_test(
 )
 
 py_test(
+    name = "test_hive_direct_integration",
+    size = "medium",
+    srcs = [
+        "tests/datasource/test_hive_direct_integration.py",
+        "tests/datasource/test_hive_integration.py",
+    ],
+    main = "tests/datasource/test_hive_direct_integration.py",
+    tags = [
+        "exclusive",
+        "manual",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_snowflake",
     size = "small",
     srcs = ["tests/datasource/test_snowflake.py"],
     tags = [
         "exclusive",
         "needs_credentials",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_snowflake_unit",
+    size = "small",
+    srcs = ["tests/datasource/test_snowflake_unit.py"],
+    tags = [
+        "exclusive",
         "team:data",
     ],
     deps = [
@@ -949,34 +991,6 @@ py_test(
 )
 
 py_test(
-    name = "test_hash_shuffle_disk_smoke",
-    size = "medium",
-    srcs = ["tests/test_hash_shuffle_disk_smoke.py"],
-    tags = [
-        "exclusive",
-        "team:data",
-    ],
-    deps = [
-        ":conftest",
-        "//:ray_lib",
-    ],
-)
-
-py_test(
-    name = "test_hash_shuffle_disk_repartition",
-    size = "medium",
-    srcs = ["tests/test_hash_shuffle_disk_repartition.py"],
-    tags = [
-        "exclusive",
-        "team:data",
-    ],
-    deps = [
-        ":conftest",
-        "//:ray_lib",
-    ],
-)
-
-py_test(
     name = "test_hudi",
     size = "small",
     srcs = ["tests/datasource/test_hudi.py"],
@@ -1287,7 +1301,7 @@ py_test(
 
 py_test(
     name = "test_projection_fusion",
-    size = "medium",
+    size = "large",
     srcs = ["tests/test_projection_fusion.py"],
     tags = [
         "exclusive",
@@ -1687,6 +1701,20 @@ py_test(
 )
 
 py_test(
+    name = "test_iceberg_catalog_e2e",
+    size = "medium",
+    srcs = ["tests/datasource/test_iceberg_catalog_e2e.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_kafka",
     size = "medium",
     srcs = ["tests/datasource/test_kafka.py"],
@@ -1972,9 +2000,65 @@ py_test(
 )
 
 py_test(
+    name = "test_random_shuffle_v2",
+    size = "medium",
+    srcs = ["tests/test_random_shuffle_v2.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_sort_shuffle_v2",
     size = "medium",
     srcs = ["tests/test_sort_shuffle_v2.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_top_n_execution",
+    size = "medium",
+    srcs = ["tests/test_top_n_execution.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_top_n_operator",
+    size = "medium",
+    srcs = ["tests/test_top_n_operator.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_top_n_rewrite",
+    size = "medium",
+    srcs = ["tests/test_top_n_rewrite.py"],
     tags = [
         "exclusive",
         "team:data",
@@ -2272,6 +2356,20 @@ py_test(
     name = "test_usage_integration",
     size = "medium",
     srcs = ["tests/test_usage_integration.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_untrusted_unpickling",
+    size = "small",
+    srcs = ["tests/test_untrusted_unpickling.py"],
     tags = [
         "exclusive",
         "team:data",
@@ -2676,8 +2774,22 @@ py_test(
 
 py_test(
     name = "test_delta",
-    size = "small",
+    size = "medium",
     srcs = ["tests/datasource/test_delta.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_delta_v2",
+    size = "medium",
+    srcs = ["tests/datasource/test_delta_v2.py"],
     tags = [
         "exclusive",
         "team:data",
@@ -2765,6 +2877,20 @@ py_test(
     name = "test_preserve_hash_shuffle_blocks",
     size = "medium",
     srcs = ["tests/test_preserve_hash_shuffle_blocks.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_shuffle_elimination",
+    size = "large",
+    srcs = ["tests/test_shuffle_elimination.py"],
     tags = [
         "exclusive",
         "team:data",
@@ -2876,7 +3002,7 @@ py_test(
 
 py_test(
     name = "test_random_api",
-    size = "small",
+    size = "medium",
     srcs = ["tests/test_random_api.py"],
     tags = [
         "exclusive",

@@ -1,10 +1,14 @@
 name: "ray-core-py$PYTHON_VERSION$ARCH_SUFFIX"
-froms: ["rayproject/manylinux2014:$MANYLINUX_VERSION-jdk-$HOSTTYPE"]
+froms:
+  - "rayproject/manylinux2014:$MANYLINUX_VERSION-jdk-$HOSTTYPE"
+  - "cr.ray.io/rayproject/bazel-glibc217-$HOSTTYPE"
 dockerfile: ci/docker/ray-core.Dockerfile
 srcs:
   - .bazelversion
   - .bazelrc
   - WORKSPACE
+  # WORKSPACE loads the Trivy pin from here.
+  - ci/ray_ci/automation/trivy/pin/
   - BUILD.bazel
   - bazel/
   - thirdparty/
@@ -18,7 +22,7 @@ srcs:
   - java/BUILD.bazel
   - java/dependencies.bzl
   - release/BUILD.bazel
-  - release/requirements_py310.txt
+  - release/requirements_py311.txt
   - ci/build/container_resource_utils.py
 build_args:
   - PYTHON_VERSION

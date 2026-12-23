@@ -1,5 +1,8 @@
+import contextlib
+import itertools
 import sys
 from typing import Dict, List, Optional
+from unittest.mock import patch
 
 import pytest
 from vllm.distributed.kv_events import (
@@ -9,14 +12,18 @@ from vllm.distributed.kv_events import (
     ZmqEventPublisher,
 )
 
+from ray import serve
 from ray._common.test_utils import async_wait_for_condition
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DECODE_SELECTION_SVC_ENV,
+    PREFILL_SELECTION_SVC_ENV,
     REQUEST_TOKEN_IDS_KWARG,
+    SELECTION_MODEL_NAME,
+    SELECTION_ROUTING_GROUP,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
-    _MODEL_NAME,
-    _ROUTING_GROUP,
     KVTokenTracker,
+    get_selection_svc_env,
     get_worker_id,
 )
 from ray.serve._private.common import (
@@ -51,7 +58,7 @@ class _TestKVTokenTracker(KVTokenTracker):
         if self._svc is None:
             return []
         workers = self._svc.list_workers(
-            model_name=_MODEL_NAME, routing_group=_ROUTING_GROUP
+            model_name=SELECTION_MODEL_NAME, routing_group=SELECTION_ROUTING_GROUP
         )
         return sorted(
             w["worker_id"] for w in workers if w["lifecycle"] == "schedulable"
@@ -81,8 +88,8 @@ class _TestKVTokenTracker(KVTokenTracker):
             return {}
         scores = await self._svc.overlap_scores(
             {
-                "model_name": _MODEL_NAME,
-                "routing_group": _ROUTING_GROUP,
+                "model_name": SELECTION_MODEL_NAME,
+                "routing_group": SELECTION_ROUTING_GROUP,
                 "token_ids": list(token_ids),
                 "lora_name": lora_name,
             }
@@ -95,8 +102,8 @@ class _TestKVTokenTracker(KVTokenTracker):
             return {}
         loads = await self._svc.potential_loads(
             {
-                "model_name": _MODEL_NAME,
-                "routing_group": _ROUTING_GROUP,
+                "model_name": SELECTION_MODEL_NAME,
+                "routing_group": SELECTION_ROUTING_GROUP,
                 "token_ids": list(token_ids),
             }
         )
@@ -107,7 +114,7 @@ class _TestKVTokenTracker(KVTokenTracker):
         if self._svc is None:
             return {}
         model_loads = self._svc.loads(
-            model_name=_MODEL_NAME, routing_group=_ROUTING_GROUP
+            model_name=SELECTION_MODEL_NAME, routing_group=SELECTION_ROUTING_GROUP
         )
         if not model_loads:
             return {}
@@ -118,6 +125,14 @@ class _LocalKVTokenTracker(_TestKVTokenTracker):
     """The real KVTokenTracker with Serve LongPoll tracking disabled as there is
     no Serve controller in these tests; tests drive _on_deployment_targets
     directly with synthetic replica snapshots."""
+
+    def __init__(self, selection_svc_env: Optional[Dict[str, str]] = None):
+        with patch.object(serve, "get_replica_context") as get_context:
+            get_context.return_value.replica_id = ReplicaID(
+                unique_id="local-router",
+                deployment_id=DeploymentID(name="LLMRouter", app_name="app"),
+            )
+            super().__init__(selection_svc_env=selection_svc_env)
 
     def _start_replica_tracking(self) -> None:
         pass
@@ -149,7 +164,12 @@ class FakeReplica:
         return f"tcp://127.0.0.1:{self._replay_port}"
 
     def publish_stored(
-        self, block_hashes, token_ids, medium="GPU", lora_name=None
+        self,
+        block_hashes,
+        token_ids,
+        medium="GPU",
+        lora_name=None,
+        parent_block_hash=None,
     ) -> None:
         self._pub.publish(
             KVEventBatch(
@@ -157,7 +177,7 @@ class FakeReplica:
                 events=[
                     BlockStored(
                         block_hashes=list(block_hashes),
-                        parent_block_hash=None,
+                        parent_block_hash=parent_block_hash,
                         token_ids=list(token_ids),
                         block_size=BLOCK_SIZE,
                         lora_id=None,
@@ -268,22 +288,60 @@ async def book_uncached_load(tracker, worker_id, count, base):
     return reservation_ids
 
 
-async def book_decode_load(
-    tracker,
-    worker_id,
-    reservation_id,
-    token_ids,
-    output_tokens,
-    expected_output_tokens=None,
-):
-    """Book a request, move it to decode, and add output blocks."""
-    selection = await tracker.select_worker(
-        reservation_id, token_ids, [worker_id], expected_output_tokens
-    )
+async def book_decode_load(tracker, worker_id, reservation_id, token_ids):
+    """Book a request and mark its prefill complete, so its blocks count as
+    decode load."""
+    selection = await tracker.select_worker(reservation_id, token_ids, [worker_id])
     assert selection["worker_id"] == worker_id
-    await tracker.on_prefill_complete(reservation_id)
-    await tracker.on_decode_progress(reservation_id, output_tokens)
+    await tracker._svc.prefill_complete(reservation_id)
     return reservation_id
+
+
+@contextlib.asynccontextmanager
+async def two_replicas(selection_svc_env, port):
+    """A tracker with ``selection_svc_env`` and two registered replicas, A and
+    B. Yields the tracker and each replica with its worker id."""
+    tracker = _LocalKVTokenTracker(selection_svc_env)
+    a, b = FakeReplica(port), FakeReplica(port + 1)
+    worker_a, worker_b = get_worker_id("replica-A"), get_worker_id("replica-B")
+    try:
+        tracker._on_deployment_targets(
+            targets(
+                running_replica("replica-A", a.endpoint(), a.replay_endpoint()),
+                running_replica("replica-B", b.endpoint(), b.replay_endpoint()),
+            )
+        )
+        await wait_registered(tracker, [worker_a, worker_b])
+        yield tracker, (a, worker_a), (b, worker_b)
+    finally:
+        a.close()
+        b.close()
+
+
+async def cache_prefix(tracker, replica, token_ids, num_blocks):
+    """Store the first ``num_blocks`` blocks of ``token_ids`` on ``replica``."""
+    replica, worker_id = replica
+    prefix = token_ids[: num_blocks * BLOCK_SIZE]
+    await wait_for_overlap(
+        tracker,
+        prefix,
+        lambda overlap: overlap.get(worker_id) == num_blocks,
+        publish=lambda: replica.publish_stored(range(1, num_blocks + 1), prefix),
+    )
+
+
+# First token of each booked request's prompt, so no two prompts share a block.
+_BOOKED_PROMPT_STARTS = itertools.count(10**6, 10**4)
+
+
+async def book_blocks(tracker, worker_id, request_id, num_blocks, prefill_done):
+    """Book a request of ``num_blocks`` uncached blocks on ``worker_id``."""
+    start = next(_BOOKED_PROMPT_STARTS)
+    token_ids = list(range(start, start + num_blocks * BLOCK_SIZE))
+    selection = await tracker.select_worker(request_id, token_ids, [worker_id])
+    assert selection["worker_id"] == worker_id
+    if prefill_done:
+        await tracker._svc.prefill_complete(request_id)
 
 
 class TestKvEventIngestion:
@@ -548,9 +606,14 @@ class TestKvEventIngestion:
                 "cpu-tiebreak", token_ids, [worker_a, worker_b]
             )
             assert cpu_selection["worker_id"] == worker_a
-            await tracker.on_request_completed("cpu-tiebreak")
+            await tracker._svc.free_reservation("cpu-tiebreak")
 
-            b.publish_stored(block_hashes, token_ids)
+            # Like an engine, B stores only the blocks it doesn't hold yet.
+            b.publish_stored(
+                block_hashes[1:],
+                token_ids[BLOCK_SIZE:],
+                parent_block_hash=block_hashes[0],
+            )
             await wait_for_overlap_scores(
                 tracker,
                 token_ids,
@@ -565,7 +628,7 @@ class TestKvEventIngestion:
             )
             assert gpu_selection["worker_id"] == worker_b
             assert gpu_selection["effective_prefill_tokens"] == 0
-            await tracker.on_request_completed("gpu-hit")
+            await tracker._svc.free_reservation("gpu-hit")
 
             b.publish_removed(block_hashes)
             await wait_for_overlap(
@@ -633,7 +696,7 @@ class TestKvEventIngestion:
 
             # Free A and load B instead: the choice flips to A.
             for reservation_id in load_a:
-                await tracker.on_request_completed(reservation_id)
+                await tracker._svc.free_reservation(reservation_id)
             await book_uncached_load(tracker, worker_b, count=8, base=500_000)
             loads = await tracker.get_potential_loads(token_ids)
             assert (
@@ -649,9 +712,53 @@ class TestKvEventIngestion:
             b.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "selection_svc_env,cached_replica_wins",
+        [({}, True), ({"DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0"}, False)],
+    )
+    async def test_selection_svc_env_reaches_selection_service(
+        self, selection_svc_env, cached_replica_wins
+    ):
+        """The tracker's selection_svc_env sets its selection service's router
+        config. A caches the prompt but already has a request booked. With the
+        default overlap credit, A's cache outweighs that load. With no credit,
+        the idle replica B wins."""
+        tracker = _LocalKVTokenTracker(selection_svc_env)
+        a = FakeReplica(23927)
+        b = FakeReplica(23928)
+        worker_a = get_worker_id("replica-A")
+        worker_b = get_worker_id("replica-B")
+        try:
+            tracker._on_deployment_targets(
+                targets(
+                    running_replica("replica-A", a.endpoint(), a.replay_endpoint()),
+                    running_replica("replica-B", b.endpoint(), b.replay_endpoint()),
+                )
+            )
+            await wait_registered(tracker, [worker_a, worker_b])
+
+            token_ids = list(range(16 * BLOCK_SIZE))
+            await wait_for_overlap(
+                tracker,
+                token_ids,
+                lambda overlap: overlap.get(worker_a) == 16,
+                publish=lambda: a.publish_stored(range(801, 817), token_ids),
+            )
+            await book_uncached_load(tracker, worker_a, count=1, base=900_000)
+
+            selection = await tracker.select_worker(
+                "probe", token_ids, [worker_a, worker_b]
+            )
+            expected = worker_a if cached_replica_wins else worker_b
+            assert selection["worker_id"] == expected
+        finally:
+            a.close()
+            b.close()
+
+    @pytest.mark.asyncio
     async def test_select_worker_prefers_lower_decode_load(self):
-        """With equal KV overlap and no active prefill, a long decode on one
-        worker makes the selector choose the lower decode-load worker."""
+        """With equal KV overlap and no active prefill, a decoding request on
+        one worker makes the selector choose the lower decode-load worker."""
         tracker = _LocalKVTokenTracker()
         a = FakeReplica(23909)
         b = FakeReplica(23910)
@@ -680,13 +787,9 @@ class TestKvEventIngestion:
                 publish=lambda: b.publish_stored([701, 702], token_ids),
             )
 
-            await book_decode_load(
-                tracker,
-                worker_a,
-                "decode-load-a",
-                token_ids,
-                output_tokens=8 * BLOCK_SIZE,
-            )
+            # Blocks the probe doesn't share, so they add to A's decode load.
+            decode_token_ids = list(range(10_000, 10_000 + 8 * BLOCK_SIZE))
+            await book_decode_load(tracker, worker_a, "decode-load-a", decode_token_ids)
 
             loads = await tracker.get_potential_loads(token_ids)
             assert (
@@ -702,71 +805,6 @@ class TestKvEventIngestion:
                 "probe-decode", token_ids, [worker_a, worker_b]
             )
             assert selection["worker_id"] == worker_b
-        finally:
-            a.close()
-            b.close()
-
-    @pytest.mark.asyncio
-    async def test_decode_load_uses_expected_output_decay(self):
-        """Expected output length decays decode load as generation nears the
-        estimate, so the selector prefers the lower remaining-load worker."""
-        tracker = _LocalKVTokenTracker()
-        a = FakeReplica(23911)
-        b = FakeReplica(23912)
-        worker_a = get_worker_id("replica-A")
-        worker_b = get_worker_id("replica-B")
-        try:
-            tracker._on_deployment_targets(
-                targets(
-                    running_replica("replica-A", a.endpoint(), a.replay_endpoint()),
-                    running_replica("replica-B", b.endpoint(), b.replay_endpoint()),
-                )
-            )
-            await wait_registered(tracker, [worker_a, worker_b])
-
-            token_ids = list(range(2 * BLOCK_SIZE))
-            await wait_for_overlap(
-                tracker,
-                token_ids,
-                lambda overlap: overlap.get(worker_a) == 2,
-                publish=lambda: a.publish_stored([801, 802], token_ids),
-            )
-            await wait_for_overlap(
-                tracker,
-                token_ids,
-                lambda overlap: overlap.get(worker_b) == 2,
-                publish=lambda: b.publish_stored([801, 802], token_ids),
-            )
-
-            output_tokens = 4 * BLOCK_SIZE - 1
-            await book_decode_load(
-                tracker,
-                worker_a,
-                "decayed-decode-a",
-                token_ids,
-                output_tokens=output_tokens,
-                expected_output_tokens=4 * BLOCK_SIZE,
-            )
-            await book_decode_load(
-                tracker,
-                worker_b,
-                "full-decode-b",
-                token_ids,
-                output_tokens=output_tokens,
-            )
-
-            active_loads = tracker.get_loads()
-            assert active_loads[worker_a]["potential_prefill_tokens"] == 0
-            assert active_loads[worker_b]["potential_prefill_tokens"] == 0
-            assert (
-                active_loads[worker_a]["potential_decode_blocks"]
-                < active_loads[worker_b]["potential_decode_blocks"]
-            )
-
-            selection = await tracker.select_worker(
-                "probe-decay", token_ids, [worker_a, worker_b]
-            )
-            assert selection["worker_id"] == worker_a
         finally:
             a.close()
             b.close()
@@ -834,6 +872,109 @@ async def route(router, request_id, adapter, token_ids) -> str:
     )
     ranks = await router.choose_replicas(router._replicas_list, pending)
     return ranks[0][0].replica_id.unique_id
+
+
+class TestPDStageScoring:
+    """Each P/D stage's scoring, with the selection service settings the P/D
+    router gives that stage and the scoring weights of its
+    request_router_kwargs."""
+
+    PROMPT = list(range(16 * BLOCK_SIZE))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("busy", [0, 1])
+    async def test_prefill_equal_overlap_lower_queue_wins(self, busy):
+        """Both P replicas hold the whole prompt. The one with prefill queued
+        loses."""
+        async with two_replicas(PREFILL_SELECTION_SVC_ENV, 23940) as (
+            tracker,
+            *replicas,
+        ):
+            for replica in replicas:
+                await cache_prefix(tracker, replica, self.PROMPT, 16)
+            busy_worker = replicas[busy][1]
+            await book_blocks(tracker, busy_worker, "queued", 4, prefill_done=False)
+            selection = await tracker.select_worker(
+                "probe", self.PROMPT, [worker for _, worker in replicas]
+            )
+            assert selection["worker_id"] == replicas[1 - busy][1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("warmer", [0, 1])
+    async def test_prefill_equal_queue_more_overlap_wins(self, warmer):
+        """Both P replicas have the same prefill queued. The one holding more
+        of the prompt has fewer tokens to prefill and wins."""
+        async with two_replicas(PREFILL_SELECTION_SVC_ENV, 23940) as (
+            tracker,
+            *replicas,
+        ):
+            await cache_prefix(tracker, replicas[warmer], self.PROMPT, 16)
+            await cache_prefix(tracker, replicas[1 - warmer], self.PROMPT, 8)
+            for i, (_, worker) in enumerate(replicas):
+                await book_blocks(tracker, worker, f"queued-{i}", 4, prefill_done=False)
+            selection = await tracker.select_worker(
+                "probe", self.PROMPT, [worker for _, worker in replicas]
+            )
+            assert selection["worker_id"] == replicas[warmer][1]
+
+    @pytest.mark.asyncio
+    async def test_decode_ignores_prefill_state(self):
+        """A D replica's load is its KV blocks, whether its requests still wait
+        for their KV cache or already decode. A has a 32-block request waiting
+        and B a 40-block request decoding, so A wins. Counting A's request as
+        prefill work too would send the probe to B."""
+        async with two_replicas(DECODE_SELECTION_SVC_ENV, 23940) as (
+            tracker,
+            (_, worker_a),
+            (_, worker_b),
+        ):
+            await book_blocks(tracker, worker_a, "waiting", 32, prefill_done=False)
+            await book_blocks(tracker, worker_b, "decoding", 40, prefill_done=True)
+            selection = await tracker.select_worker(
+                "probe", self.PROMPT[: 8 * BLOCK_SIZE], [worker_a, worker_b]
+            )
+            assert selection["worker_id"] == worker_a
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("credit,cached_replica_wins", [(None, False), (1, True)])
+    async def test_decode_overlap_credit(self, credit, cached_replica_wins):
+        """A holds the prompt and serves a 4-block request, and B is idle. By
+        default, the cache earns no credit, so A's load sends the probe to B. A
+        credit of 1 makes A's 16 cached blocks outweigh that load."""
+        env = get_selection_svc_env(
+            {"kv_overlap_score_credit": credit}, DECODE_SELECTION_SVC_ENV
+        )
+        async with two_replicas(env, 23940) as (tracker, a, (_, worker_b)):
+            await cache_prefix(tracker, a, self.PROMPT, 16)
+            await book_blocks(tracker, a[1], "decoding", 4, prefill_done=True)
+            selection = await tracker.select_worker(
+                "probe", self.PROMPT, [a[1], worker_b]
+            )
+            assert selection["worker_id"] == (a[1] if cached_replica_wins else worker_b)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("weight,fewer_requests_win", [(None, False), (4, True)])
+    async def test_decode_active_request_weight(self, weight, fewer_requests_win):
+        """A serves one 40-block request and B four 8-block ones. By default, B
+        has fewer blocks and wins. Charging 4 blocks per request makes B's
+        requests cost more than A's extra blocks."""
+        env = get_selection_svc_env(
+            {"active_request_weight": weight}, DECODE_SELECTION_SVC_ENV
+        )
+        async with two_replicas(env, 23940) as (
+            tracker,
+            (_, worker_a),
+            (_, worker_b),
+        ):
+            await book_blocks(tracker, worker_a, "long", 40, prefill_done=True)
+            for i in range(4):
+                await book_blocks(tracker, worker_b, f"short-{i}", 8, prefill_done=True)
+            selection = await tracker.select_worker(
+                "probe", self.PROMPT[: 8 * BLOCK_SIZE], [worker_a, worker_b]
+            )
+            assert selection["worker_id"] == (
+                worker_a if fewer_requests_win else worker_b
+            )
 
 
 class TestLoraRouting:

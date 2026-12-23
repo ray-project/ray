@@ -1,13 +1,16 @@
+import fcntl
 import io
 import json
-import logging
 import os
 import sys
 import tarfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ray.experimental.sandbox import image_manager as image_manager_mod
 from ray.experimental.sandbox._internal import cdi_lib, overlayfs
 from ray.experimental.sandbox._internal.image_utils import (
     DEFAULT_IMAGES_DIR,
@@ -30,17 +33,6 @@ def _build_images_with_fake_mkfs(fake_mkfs_erofs):
     yield
 
 
-# The real check, which _without_rootfs_overlays replaces for every test.
-_can_mount_rootfs_overlay = overlayfs.can_mount_rootfs_overlay
-
-
-@pytest.fixture(autouse=True)
-def _without_rootfs_overlays(monkeypatch):
-    """Specs here are built without probing whether this worker can mount an
-    overlayfs rootfs, as if it can't. Tests of that path say otherwise."""
-    monkeypatch.setattr(overlayfs, "can_mount_rootfs_overlay", lambda: False)
-
-
 def test_image_manager_init(tmp_path):
     mgr_default = ImageManager()
     assert mgr_default.images_dir == DEFAULT_IMAGES_DIR
@@ -57,6 +49,244 @@ def test_get_default_oci_spec():
     assert "process" in spec
     assert "root" in spec
     assert "mounts" in spec
+
+
+def test_default_oci_spec_is_cached_per_runsc_binary(tmp_path, monkeypatch):
+    """`runsc spec` runs once per runsc binary, and each caller gets a copy."""
+    runsc = tmp_path / "runsc"
+    runsc.write_text("")
+    monkeypatch.setattr(image_manager_mod.shutil, "which", lambda name: str(runsc))
+    monkeypatch.setattr(image_manager_mod, "_default_spec_cache", {})
+    calls = []
+
+    def fake_run(args, cwd, check, **kwargs):
+        calls.append(args)
+        with open(os.path.join(cwd, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"ociVersion": "1.0.2", "process": {"env": []}}, f)
+
+    monkeypatch.setattr(image_manager_mod.subprocess, "run", fake_run)
+    first = get_default_oci_spec()
+    first["process"]["env"].append("LEAKED=1")
+    assert get_default_oci_spec() == {"ociVersion": "1.0.2", "process": {"env": []}}
+    assert len(calls) == 1
+    # Another runsc binary (here: a new mtime) runs `runsc spec` again.
+    os.utime(runsc, ns=(0, 10**9))
+    get_default_oci_spec()
+    assert len(calls) == 2
+
+
+def test_only_a_pull_scans_the_cache_for_eviction(tmp_path, monkeypatch):
+    """A cache hit, which every create after an image's first one is, skips
+    the eviction scan while the disk is above the free-space floor; a pull,
+    which grows the cache, makes room."""
+    from ray.experimental.sandbox._internal import image_utils
+
+    scans = []
+    monkeypatch.setattr(image_utils, "image_cache_max_bytes", lambda _: 1 << 40)
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "12345")
+    monkeypatch.setattr(image_utils, "_free_bytes", lambda path: 1 << 50)
+    monkeypatch.setattr(
+        image_utils,
+        "evict_least_recently_used_images",
+        lambda *args, **kwargs: scans.append(kwargs),
+    )
+    mgr = ImageManager(images_dir=str(tmp_path / "images"))
+    local_tar = _hello_tar(tmp_path)
+
+    image_dir = mgr.pull_image(str(local_tar), instance_id="sb-1")
+    # The pull makes room under both the size cap and the free-space floor,
+    # before it starts and again once its own image counts.
+    assert [(s["keep"], s["min_free_bytes"]) for s in scans] == [
+        (os.path.basename(image_dir), 12345)
+    ] * 2
+    assert mgr.pull_image(str(local_tar), instance_id="sb-2") == image_dir
+    assert len(scans) == 2
+    # A hit still registers its sandbox as a user of the image.
+    assert sorted(os.listdir(os.path.join(image_dir, ".users"))) == ["sb-1", "sb-2"]
+
+
+def test_a_pull_that_takes_the_cache_over_its_size_cap_evicts_at_once(
+    tmp_path, monkeypatch
+):
+    """The scan before a pull can't count the image being pulled, and cache
+    hits don't check the size cap. Without a scan after the pull, the cache
+    would stay over its cap until the next pull."""
+    mgr = ImageManager(images_dir=str(tmp_path / "images"))
+    first = mgr.pull_image(str(_hello_tar(tmp_path, "first.tar")))
+    size = sum(
+        os.path.getsize(os.path.join(root, name))
+        for root, _, names in os.walk(first)
+        for name in names
+    )
+    # Room for one image and a half.
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", str(size * 3 // 2))
+    second = mgr.pull_image(str(_hello_tar(tmp_path, "second.tar")))
+    assert os.path.isdir(second)
+    assert not os.path.exists(first)
+
+
+def test_pull_enforces_the_free_space_floor_without_a_size_cap(tmp_path, monkeypatch):
+    from ray.experimental.sandbox._internal import image_utils
+
+    images = tmp_path / "images"
+    mgr = ImageManager(images_dir=str(images))
+    first = mgr.pull_image(str(_hello_tar(tmp_path, "first.tar")))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", "0")
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "1000")
+
+    def free_bytes(_):
+        # Only the second image takes free space below the floor.
+        return 500 if len(list(images.glob("*/.extracted"))) > 1 else 2000
+
+    monkeypatch.setattr(image_utils, "_free_bytes", free_bytes)
+    second = mgr.pull_image(str(_hello_tar(tmp_path, "second.tar")))
+    assert os.path.isdir(second)
+    assert not os.path.exists(first)
+
+
+def test_repull_reclaims_the_old_copy_before_checking_free_space(tmp_path, monkeypatch):
+    from ray.experimental.sandbox._internal import image_utils
+
+    images = tmp_path / "images"
+    mgr = ImageManager(images_dir=str(images))
+    first = mgr.pull_image(str(_hello_tar(tmp_path, "first.tar")))
+    tar = _hello_tar(tmp_path, "second.tar")
+    second = mgr.pull_image(str(tar))
+    os.utime(os.path.join(second, ".extracted"), (0, 0))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES", str(1 << 40))
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "1000")
+    monkeypatch.setattr(
+        image_utils,
+        "_free_bytes",
+        lambda _: 500 if list(images.glob(".deleting.*")) else 2000,
+    )
+    assert mgr.pull_image(str(tar), instance_id="sb-1") == second
+    assert os.path.isdir(first)
+    assert not list(images.glob(".deleting.*"))
+    assert os.listdir(os.path.join(second, ".users")) == ["sb-1"]
+
+
+def test_a_cache_hit_leaves_a_deletion_in_progress_to_its_owner(tmp_path):
+    """A deletion holds a lock on the directory it deletes. A cache hit
+    finishes the deletions that killed workers left, but not one that
+    another process is running: the hit would wait for it."""
+    mgr = ImageManager(images_dir=str(tmp_path / "images"))
+    local_tar = _hello_tar(tmp_path)
+    mgr.pull_image(str(local_tar))
+    moved_aside = tmp_path / "images" / ".deleting.0123456789ab"
+    (moved_aside / "rootfs").mkdir(parents=True)
+    deleting = os.open(moved_aside, os.O_RDONLY)
+    try:
+        fcntl.flock(deleting, fcntl.LOCK_EX)
+        mgr.pull_image(str(local_tar))
+        assert moved_aside.exists()
+    finally:
+        # As when the process that was deleting it dies.
+        os.close(deleting)
+    mgr.pull_image(str(local_tar))
+    assert not moved_aside.exists()
+
+
+def test_a_cache_hit_leaves_an_image_just_moved_aside_to_its_owner(
+    tmp_path, monkeypatch
+):
+    """A re-pull moves the old image aside under the image's lock, and
+    deletes it once that lock is free. The deletion's lock is taken before
+    the move, so a cache hit in between leaves the old image to the pull."""
+    from ray.experimental.sandbox._internal import image_utils
+
+    images_dir = tmp_path / "images"
+    mgr = ImageManager(images_dir=str(images_dir))
+    local_tar = _hello_tar(tmp_path)
+    other_tar = _hello_tar(tmp_path, "other.tar")
+    image_dir = mgr.pull_image(str(local_tar))
+    mgr.pull_image(str(other_tar))
+    # Force a re-pull.
+    stale = os.path.getmtime(local_tar) - 10
+    os.utime(os.path.join(image_dir, ".extracted"), (stale, stale))
+
+    def moved_aside():
+        return [n for n in os.listdir(images_dir) if n.startswith(".deleting.")]
+
+    seen = []
+    delete = image_utils._delete_renamed
+
+    def hit_another_image(renamed, lock_fd):
+        mgr.pull_image(str(other_tar))
+        seen.append(len(moved_aside()))
+        delete(renamed, lock_fd)
+
+    monkeypatch.setattr(image_utils, "_delete_renamed", hit_another_image)
+    mgr.pull_image(str(local_tar))
+    assert seen == [1]
+    # The pull deleted the old image itself, after it released the lock.
+    assert moved_aside() == []
+
+
+def test_a_burst_of_first_creates_runs_runsc_spec_once(tmp_path, monkeypatch):
+    runsc = tmp_path / "runsc"
+    runsc.write_text("")
+    monkeypatch.setattr(image_manager_mod.shutil, "which", lambda name: str(runsc))
+    monkeypatch.setattr(image_manager_mod, "_default_spec_cache", {})
+    calls = []
+
+    def slow_run(args, cwd, check, **kwargs):
+        calls.append(args)
+        time.sleep(0.05)
+        with open(os.path.join(cwd, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"ociVersion": "1.0.2"}, f)
+
+    monkeypatch.setattr(image_manager_mod.subprocess, "run", slow_run)
+    with ThreadPoolExecutor(8) as pool:
+        specs = list(pool.map(lambda _: get_default_oci_spec(), range(8)))
+    assert specs == [{"ociVersion": "1.0.2"}] * 8
+    # With the runsc that the cache is keyed on, not another one on PATH.
+    assert calls == [[str(runsc), "spec"]]
+
+
+def test_a_cache_hit_below_the_free_space_floor_evicts(tmp_path, monkeypatch):
+    """Running sandboxes' overlays can fill the disk without any pull, so a
+    cache hit below the free-space floor still evicts unused images."""
+    from ray.experimental.sandbox._internal import image_utils
+
+    mgr = ImageManager(images_dir=str(tmp_path / "images"))
+    unused = mgr.pull_image(str(_hello_tar(tmp_path, "old.tar")))
+    image = str(_hello_tar(tmp_path))
+    image_dir = mgr.pull_image(image, instance_id="sb-1")
+    # The disk is below the floor until the unused image goes.
+    monkeypatch.setenv("RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES", "1000")
+    monkeypatch.setattr(
+        image_utils,
+        "_free_bytes",
+        lambda path: 0 if os.path.exists(unused) else 1 << 50,
+    )
+
+    assert mgr.pull_image(image, instance_id="sb-2") == image_dir
+    assert not os.path.exists(unused)
+    assert sorted(os.listdir(os.path.join(image_dir, ".users"))) == ["sb-1", "sb-2"]
+
+
+def test_cache_hits_share_the_image_lock(tmp_path):
+    """A cache hit registers its sandbox under a shared lock, so creates of
+    one image don't queue on each other."""
+    mgr = ImageManager(images_dir=str(tmp_path / "images"))
+    local_tar = _hello_tar(tmp_path)
+    image_dir = mgr.pull_image(str(local_tar), instance_id="sb-1")
+
+    with ThreadPoolExecutor(1) as pool, open(f"{image_dir}.lock") as held:
+        # Another create of the image, still registering under the lock.
+        fcntl.flock(held, fcntl.LOCK_SH)
+        hit = pool.submit(mgr.pull_image, str(local_tar), instance_id="sb-2")
+        assert hit.result(timeout=10) == image_dir
+
+
+def _hello_tar(tmp_path, name="app.tar"):
+    local_tar = tmp_path / name
+    with tarfile.open(str(local_tar), "w") as tar:
+        ti = tarfile.TarInfo("hello.txt")
+        ti.size = 2
+        tar.addfile(ti, io.BytesIO(b"hi"))
+    return local_tar
 
 
 def test_image_manager_pull_and_paths(tmp_path):
@@ -170,17 +400,12 @@ def test_image_manager_create_oci_spec(tmp_path):
             f,
         )
 
-    host_workdir = str(tmp_path / "workspace")
-    os.makedirs(host_workdir, exist_ok=True)
-
     spec = mgr.create_oci_spec(
         image=str(local_tar),
         container_cwd="/workspace",
-        workdir_path=host_workdir,
         env_dict={"VAR2": "override2", "VAR3": "new3"},
         cpu=2.5,
         memory="1Gi",
-        readonly=True,
         _oci_spec_transform_fn=lambda s: {**s, "customField": "customValue"},
     )
 
@@ -191,9 +416,7 @@ def test_image_manager_create_oci_spec(tmp_path):
     )
     assert spec["annotations"]["dev.gvisor.spec.rootfs.type"] == "erofs"
     assert spec["root"]["path"] == os.path.join(extracted_dir, "root")
-    # readonly=True with an explicit workdir, which needs a mount point, on a
-    # worker that can't mount an overlayfs rootfs, runs on a private writable
-    # overlay (runsc drops the rootfs overlay for read-only roots).
+    # Every sandbox writes to a private overlay over the image.
     assert spec["root"]["readonly"] is False
     assert spec["annotations"]["dev.gvisor.spec.rootfs.overlay"] == "self"
     assert spec["process"]["cwd"] == "/workspace"
@@ -206,9 +429,10 @@ def test_image_manager_create_oci_spec(tmp_path):
     assert "VAR2=default2" not in env_list
     assert "VAR3=new3" in env_list
 
-    # Verify mounts
+    # The workdir is only the cwd: it lives in the overlay, not in a mount.
     mount_dests = [m["destination"] for m in spec["mounts"]]
-    assert "/workspace" in mount_dests
+    assert "/workspace" not in mount_dests
+    assert "/tmp" not in mount_dests
 
     # Verify cpu and memory limits
     assert spec["linux"]["resources"]["cpu"]["quota"] == 250000
@@ -236,7 +460,6 @@ def _prepare_gpu_bundle(tmp_path, cdi_spec, **kwargs):
     ):
         return mgr.prepare_oci_bundle(
             root_dir=str(tmp_path / "bundle"),
-            workdir_path=None,
             container_cwd="/",
             image=str(local_tar),
             gpu_ids=["0"],
@@ -340,18 +563,14 @@ def test_image_manager_prepare_oci_bundle(tmp_path):
         tar.addfile(ti, io.BytesIO(b"bundle"))
 
     bundle_dir = str(tmp_path / "bundle")
-    workdir_path = str(tmp_path / "workdir")
-    os.makedirs(workdir_path, exist_ok=True)
 
     config_json_path = mgr.prepare_oci_bundle(
         root_dir=bundle_dir,
-        workdir_path=workdir_path,
         container_cwd="/workdir",
         image=str(local_tar),
         env_dict={"TEST_ENV": "123"},
         cpu=1.0,
         memory="256Mi",
-        readonly=False,
     )
 
     assert os.path.exists(config_json_path)
@@ -446,60 +665,25 @@ def test_custom_image_manager_subclass(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "readonly, disk, options",
+    "disk, options",
     [
-        (False, "64Mi", "size=67108864"),
-        (False, 1 << 30, "size=1073741824"),
+        ("64Mi", "size=67108864"),
+        (1 << 30, "size=1073741824"),
         # Floats and fractional sizes come out as whole bytes.
-        (False, float(1 << 30), "size=1073741824"),
-        (False, "1.5Gi", "size=1610612736"),
-        (False, 0, None),
-        (False, None, None),
-        # A read-only rootfs gets no overlay, so there's nothing to cap.
-        (True, "64Mi", None),
+        (float(1 << 30), "size=1073741824"),
+        ("1.5Gi", "size=1610612736"),
+        (0, None),
+        (None, None),
     ],
 )
-def test_create_oci_spec_caps_the_writable_overlay(tmp_path, readonly, disk, options):
+def test_create_oci_spec_caps_the_overlay(tmp_path, disk, options):
     mgr = _StubImageManager(tmp_path)
     spec = mgr.create_oci_spec(
         image="fake:latest",
-        readonly=readonly,
         disk=disk,
         base_spec=_sample_base_spec(),
     )
     assert spec["annotations"].get("dev.gvisor.spec.rootfs.options") == options
-
-
-@pytest.mark.parametrize("can_mount", [True, False])
-def test_create_oci_spec_keeps_a_readonly_sandboxs_capped_workdir(
-    tmp_path, monkeypatch, can_mount
-):
-    """A readonly sandbox stays read-only with a cap, and its workdir stays a
-    bind-mounted host directory, which the backend's overlay caps. A worker
-    that can't mount an overlayfs rootfs runs the sandbox on a private
-    writable overlay, which the cap bounds too."""
-    monkeypatch.setattr(overlayfs, "can_mount_rootfs_overlay", lambda: can_mount)
-    mgr = _StubImageManager(tmp_path)
-    workdir_path = str(tmp_path / "scratch")
-    os.makedirs(workdir_path)
-
-    spec = mgr.create_oci_spec(
-        image="fake:latest",
-        base_spec=_sample_base_spec(),
-        container_cwd="/workspace",
-        workdir_path=workdir_path,
-        readonly=True,
-        disk="64Mi",
-    )
-    (workdir,) = [m for m in spec["mounts"] if m["destination"] == "/workspace"]
-    assert workdir["type"] == "bind"
-    assert workdir["source"] == workdir_path
-    assert spec["root"]["readonly"] is can_mount
-    if can_mount:
-        assert spec.get("annotations", {}) == {}
-    else:
-        options = spec["annotations"]["dev.gvisor.spec.rootfs.options"]
-        assert options == "size=67108864"
 
 
 class _StubImageManager(ImageManager):
@@ -628,29 +812,19 @@ def test_create_oci_spec_tolerates_non_dict_namespace_entries(tmp_path):
     assert spec["linux"]["namespaces"] == ["pid", None]
 
 
-def test_create_oci_spec_workdir_path_drives_the_scratch_mount(tmp_path):
-    """The scratch bind exists iff a workdir_path is given; the process cwd
-    is independent of it."""
+def test_create_oci_spec_workdir_is_the_cwd_and_never_a_mount(tmp_path):
+    """The workdir is the process cwd. Nothing on the host backs it: runsc
+    creates it in the sandbox's overlay, where a disk cap covers it too."""
     mgr = _StubImageManager(tmp_path)
-    workdir_path = str(tmp_path / "scratch")
-    os.makedirs(workdir_path, exist_ok=True)
-
-    mounted = mgr.create_oci_spec(
+    spec = mgr.create_oci_spec(
         image="fake:latest",
         base_spec=_sample_base_spec(),
         container_cwd="/app",
-        workdir_path=workdir_path,
+        disk="64Mi",
     )
-    assert any(m["destination"] == "/app" for m in mounted["mounts"])
-
-    unmounted = mgr.create_oci_spec(
-        image="fake:latest",
-        base_spec=_sample_base_spec(),
-        container_cwd="/app",
-        workdir_path=None,
-    )
-    assert not any(m["destination"] == "/app" for m in unmounted["mounts"])
-    assert unmounted["process"]["cwd"] == "/app"
+    assert spec["process"]["cwd"] == "/app"
+    assert not any(m["destination"] == "/app" for m in spec["mounts"])
+    assert spec["annotations"]["dev.gvisor.spec.rootfs.options"] == "size=67108864"
 
 
 def test_create_oci_spec_tolerates_null_sections_in_base_spec(tmp_path):
@@ -695,7 +869,6 @@ class _SpecCapturingManager(_StubImageManager):
 def _prepare(mgr, root_dir, **kwargs):
     mgr.prepare_oci_bundle(
         root_dir=str(root_dir),
-        workdir_path=str(root_dir),
         container_cwd="/",
         image="fake:latest",
         **kwargs,
@@ -703,12 +876,28 @@ def _prepare(mgr, root_dir, **kwargs):
     return mgr.spec_kwargs["resolv_conf_source"]
 
 
-def test_prepare_oci_bundle_public_generates_default_resolv(tmp_path):
+def test_prepare_oci_bundle_public_generates_default_resolv(tmp_path, monkeypatch):
+    # The built-in resolvers, whatever this node sets.
+    monkeypatch.delenv("RAY_SANDBOX_DEFAULT_DNS", raising=False)
     mgr = _SpecCapturingManager(tmp_path)
     source = _prepare(mgr, tmp_path, network="public")
     assert source == os.path.join(str(tmp_path), "resolv.conf")
     content = open(source, encoding="utf-8").read()
     assert content == "nameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+
+
+def test_prepare_oci_bundle_public_uses_the_node_default_resolvers(
+    tmp_path, monkeypatch
+):
+    """RAY_SANDBOX_DEFAULT_DNS replaces the public resolvers on networks that
+    block them; a sandbox's own dns still wins."""
+    monkeypatch.setenv("RAY_SANDBOX_DEFAULT_DNS", " 103.247.36.36, 10.0.0.2 ")
+    mgr = _SpecCapturingManager(tmp_path)
+    source = _prepare(mgr, tmp_path, network="public")
+    content = open(source, encoding="utf-8").read()
+    assert content == "nameserver 103.247.36.36\nnameserver 10.0.0.2\n"
+    source = _prepare(mgr, tmp_path, network="public", dns=["10.0.0.9"])
+    assert open(source, encoding="utf-8").read() == "nameserver 10.0.0.9\n"
 
 
 def test_prepare_oci_bundle_dns_overrides_for_public_and_host(tmp_path):
@@ -914,7 +1103,6 @@ def test_create_oci_spec_erofs_image(tmp_path):
     spec = mgr.create_oci_spec(
         image="fake:latest",
         base_spec=_sample_base_spec(),
-        readonly=False,
         root_path=str(root_path),
     )
     assert spec["annotations"] == {
@@ -927,94 +1115,11 @@ def test_create_oci_spec_erofs_image(tmp_path):
     assert not (tmp_path / "rootfs").exists()
 
 
-@pytest.mark.parametrize("can_mount", [True, False])
-def test_create_oci_spec_readonly_workdir(
-    tmp_path, monkeypatch, sandbox_log, can_mount
-):
-    """A readonly sandbox with an explicit workdir stays readonly on a kernel
-    overlay, where runsc can create the workdir's mount point. A worker that
-    can't mount one runs it on a private writable overlay instead, and warns
-    about it."""
-    monkeypatch.setattr(overlayfs, "can_mount_rootfs_overlay", lambda: can_mount)
-    mgr = _StubImageManager(tmp_path)
-    workdir_path = tmp_path / "work"
-    workdir_path.mkdir()
-    with sandbox_log.at_level(logging.WARNING):
-        spec = mgr.create_oci_spec(
-            image="fake:latest",
-            base_spec=_sample_base_spec(),
-            container_cwd="/work",
-            workdir_path=str(workdir_path),
-            readonly=True,
-        )
-    assert spec["root"]["readonly"] is can_mount
-    if can_mount:
-        assert spec.get("annotations", {}) == {}
-        assert sandbox_log.text == ""
-    else:
-        assert spec["annotations"]["dev.gvisor.spec.rootfs.overlay"] == "self"
-        assert "private writable overlay" in sandbox_log.text
-
-
-def test_create_oci_spec_with_hooks_never_falls_back_to_a_writable_root(
-    tmp_path, monkeypatch, sandbox_log
-):
-    """A readonly sandbox with hooks that need a kernel overlay fails to boot
-    where the worker can't mount one, so it keeps its read-only root rather
-    than warning that it runs on a writable one."""
-    monkeypatch.setattr(overlayfs, "can_mount_rootfs_overlay", lambda: False)
-
-    def add_hook_and_mount(spec):
-        spec.setdefault("hooks", {})["createContainer"] = [{"path": "/bin/true"}]
-        spec["mounts"].append(
-            {"destination": "/missing", "type": "bind", "source": str(tmp_path)}
-        )
-        return spec
-
-    mgr = _StubImageManager(tmp_path)
-    with sandbox_log.at_level(logging.WARNING):
-        spec = mgr.create_oci_spec(
-            image="fake:latest",
-            base_spec=_sample_base_spec(),
-            readonly=True,
-            _oci_spec_transform_fn=add_hook_and_mount,
-        )
-    assert spec["root"]["readonly"] is True
-    assert sandbox_log.text == ""
-
-
-def test_create_oci_spec_raises_when_the_overlay_probe_times_out(tmp_path, monkeypatch):
-    """A probe timeout says nothing about whether the worker can mount a
-    kernel overlay, so a readonly sandbox with a workdir fails rather than
-    silently getting a writable root."""
-    monkeypatch.setattr(
-        overlayfs, "can_mount_rootfs_overlay", _can_mount_rootfs_overlay
-    )
-
-    def times_out():
-        raise overlayfs._ProbeTimeoutError("Timed out checking")
-
-    monkeypatch.setattr(overlayfs.UserNamespaceType, "detect", times_out)
-    mgr = _StubImageManager(tmp_path)
-    workdir_path = tmp_path / "work"
-    workdir_path.mkdir()
-    with pytest.raises(SandboxCreationError, match="Timed out"):
-        mgr.create_oci_spec(
-            image="fake:latest",
-            base_spec=_sample_base_spec(),
-            container_cwd="/work",
-            workdir_path=str(workdir_path),
-            readonly=True,
-        )
-
-
-def test_create_oci_spec_mounts_from_the_transform_need_an_overlay(
-    tmp_path, monkeypatch
-):
-    """A mount the transform adds, such as a library a CDI spec mounts, needs
-    a mount point too, so a readonly sandbox with one boots from a kernel
-    overlay."""
-    monkeypatch.setattr(overlayfs, "can_mount_rootfs_overlay", lambda: True)
+def test_create_oci_spec_mounts_from_the_transform_need_no_overlay(tmp_path):
+    """A mount the transform adds, such as a library a CDI spec mounts, may
+    land where the image has nothing. runsc creates its mount point in the
+    sandbox's own overlay, so the sandbox still boots straight from the
+    EROFS image."""
 
     def add_library(spec):
         spec["mounts"].append(
@@ -1031,11 +1136,11 @@ def test_create_oci_spec_mounts_from_the_transform_need_an_overlay(
     spec = mgr.create_oci_spec(
         image="fake:latest",
         base_spec=_sample_base_spec(),
-        readonly=True,
         _oci_spec_transform_fn=add_library,
     )
-    assert spec["root"]["readonly"] is True
-    assert spec.get("annotations", {}) == {}
+    assert spec["root"]["readonly"] is False
+    assert spec["annotations"]["dev.gvisor.spec.rootfs.type"] == "erofs"
+    assert spec["annotations"]["dev.gvisor.spec.rootfs.overlay"] == "self"
 
 
 def _with_prestart_hook(spec):
@@ -1044,8 +1149,7 @@ def _with_prestart_hook(spec):
     return spec
 
 
-@pytest.mark.parametrize("readonly", [True, False])
-def test_create_oci_spec_overlayfs(tmp_path, monkeypatch, readonly):
+def test_create_oci_spec_overlayfs(tmp_path, monkeypatch):
     """A spec that needs a kernel overlay gets no gVisor rootfs annotations.
     Its root.path is where the backend mounts the sandbox's overlay."""
     monkeypatch.setattr(overlayfs, "needs_rootfs_overlay", lambda spec: True)
@@ -1054,15 +1158,13 @@ def test_create_oci_spec_overlayfs(tmp_path, monkeypatch, readonly):
     spec = mgr.create_oci_spec(
         image="fake:latest",
         base_spec=_sample_base_spec(),
-        readonly=readonly,
         root_path=str(root_path),
     )
     assert spec.get("annotations", {}) == {}
-    assert spec["root"] == {"path": str(root_path), "readonly": readonly}
+    assert spec["root"] == {"path": str(root_path), "readonly": False}
 
 
-@pytest.mark.parametrize("readonly", [True, False])
-def test_create_oci_spec_prestart_hooks_need_an_overlay(tmp_path, readonly):
+def test_create_oci_spec_prestart_hooks_need_an_overlay(tmp_path):
     """Hooks that run on the host before the sandbox starts can write to its
     rootfs, so a spec with them, even ones the transform added, gets no
     gVisor rootfs annotations. Its root.path is where the backend mounts the
@@ -1072,36 +1174,27 @@ def test_create_oci_spec_prestart_hooks_need_an_overlay(tmp_path, readonly):
     spec = mgr.create_oci_spec(
         image="fake:latest",
         base_spec=_sample_base_spec(),
-        readonly=readonly,
         root_path=str(root_path),
         _oci_spec_transform_fn=_with_prestart_hook,
     )
     assert spec.get("annotations", {}) == {}
-    assert spec["root"] == {"path": str(root_path), "readonly": readonly}
+    assert spec["root"] == {"path": str(root_path), "readonly": False}
 
 
-def test_create_oci_spec_annotates_the_transformed_spec(tmp_path):
-    """The gVisor rootfs annotations follow the final spec, so a transform
-    that makes the root writable also gets it a private overlay."""
-
-    def make_writable(spec):
-        spec["root"]["readonly"] = False
-        return spec
-
+def test_create_oci_spec_makes_a_readonly_base_spec_writable(tmp_path):
+    """``runsc spec``'s default spec has a read-only root. Every sandbox gets
+    a writable one, with a private overlay to hold its writes."""
+    base_spec = _sample_base_spec()
+    base_spec["root"]["readonly"] = True
     mgr = _StubImageManager(tmp_path)
-    spec = mgr.create_oci_spec(
-        image="fake:latest",
-        base_spec=_sample_base_spec(),
-        readonly=True,
-        _oci_spec_transform_fn=make_writable,
-    )
+    spec = mgr.create_oci_spec(image="fake:latest", base_spec=base_spec)
+    assert spec["root"]["readonly"] is False
     assert spec["annotations"]["dev.gvisor.spec.rootfs.overlay"] == "self"
 
 
 def test_oci_spec_docker_parity_hosts_and_tmp(tmp_path):
     """/etc/hosts is a per-sandbox read-write bind (localhost must resolve),
-    and /tmp stays on the rootfs, seeded into the image at build time
-    (readonly sandboxes get an explicit tmpfs so it remains writable)."""
+    and /tmp stays on the rootfs, seeded into the image at build time."""
     mgr = _StubImageManager(tmp_path)
     hosts = tmp_path / "hosts"
     hosts.write_text("127.0.0.1\tlocalhost\n")
@@ -1110,23 +1203,14 @@ def test_oci_spec_docker_parity_hosts_and_tmp(tmp_path):
         image="fake:latest",
         base_spec=_sample_base_spec(),
         hosts_source=str(hosts),
-        readonly=True,
     )
     mounts = {m["destination"]: m for m in spec["mounts"]}
     assert mounts["/etc/hosts"]["source"] == str(hosts)
     assert "rw" in mounts["/etc/hosts"]["options"]
-    assert mounts["/tmp"]["type"] == "tmpfs"
+    # /tmp is plain rootfs, on the same device as the rest: no tmpfs mount.
+    assert "/tmp" not in mounts
     # Nothing is seeded on the host: the image carries /tmp already.
     assert not (tmp_path / "rootfs").exists()
-
-    spec = mgr.create_oci_spec(
-        image="fake:latest",
-        base_spec=_sample_base_spec(),
-        readonly=False,
-    )
-    dests = {m["destination"] for m in spec["mounts"]}
-    # Writable rootfs: /tmp is plain rootfs, same device — no tmpfs mount.
-    assert "/tmp" not in dests
 
 
 def test_prepare_oci_bundle_writes_hosts_file(tmp_path, monkeypatch):
@@ -1140,7 +1224,6 @@ def test_prepare_oci_bundle_writes_hosts_file(tmp_path, monkeypatch):
     bundle.mkdir()
     mgr.prepare_oci_bundle(
         root_dir=str(bundle),
-        workdir_path=None,
         container_cwd="/",
         image="fake:latest",
     )
@@ -1208,6 +1291,63 @@ def test_extract_tar_layer_defers_restrictive_directory_modes(tmp_path):
     assert stat.S_IMODE(os.stat(dest / "locked").st_mode) == 0o500
     # Restore writability so pytest can clean the tmp dir up.
     os.chmod(dest / "locked", 0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_read_only_directory_stays_writable_until_the_last_layer(tmp_path):
+    """A later layer can add and delete entries in a directory an earlier
+    layer ships read-only, as a commit split mid-directory does; the archived
+    mode lands once every layer is extracted."""
+    import io
+    import stat
+    import tarfile
+
+    from ray.experimental.sandbox._internal.image_utils import (
+        apply_dir_attrs,
+        extract_tar_layer,
+    )
+
+    def layer(*members) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for name, mode, data in members:
+                info = tarfile.TarInfo(name)
+                info.mode = mode
+                if data is None:
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                else:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    dest = tmp_path / "rootfs"
+    dest.mkdir()
+    dir_attrs = {}
+    layers = [
+        layer(
+            ("gomod", 0o555, None),
+            ("gomod/big0.bin", 0o444, b"0"),
+            ("gomod/stale", 0o444, b"s"),
+            ("gone", 0o555, None),
+        ),
+        layer(
+            ("gomod/big1.bin", 0o444, b"1"),
+            ("gomod/.wh.stale", 0o644, b""),
+            ("gone", 0o644, b"now a file"),
+        ),
+    ]
+    for data in layers:
+        extract_tar_layer(data, str(dest), dir_attrs=dir_attrs)
+    apply_dir_attrs(str(dest), dir_attrs)
+
+    try:
+        assert sorted(os.listdir(dest / "gomod")) == ["big0.bin", "big1.bin"]
+        assert stat.S_IMODE(os.stat(dest / "gomod").st_mode) == 0o555
+        # The replaced directory's mode is not applied to the file.
+        assert stat.S_IMODE(os.stat(dest / "gone").st_mode) == 0o644
+    finally:
+        os.chmod(dest / "gomod", 0o755)
 
 
 if __name__ == "__main__":

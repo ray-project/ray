@@ -67,36 +67,48 @@ class RuntimeEnvAgentClient {
   /// \param[in] job_id The job id which the runtime env belongs to.
   /// \param[in] serialized_runtime_env The runtime
   /// environment serialized in JSON as from `RuntimeEnv::Serialize` method.
+  /// \param[in] runtime_env_config Runtime environment setup configuration.
+  /// \param[in] worker_resource_limits Per-worker limits applied only to the returned
+  /// context, leaving the cached base context intact.
   /// \param[in] callback The callback function.
-  virtual void GetOrCreateRuntimeEnv(const JobID &job_id,
-                                     const std::string &serialized_runtime_env,
-                                     const rpc::RuntimeEnvConfig &runtime_env_config,
-                                     GetOrCreateRuntimeEnvCallback callback) = 0;
-
-  /**
-   * @brief Request a runtime environment context with per-worker resource limits.
-   * Limits apply to the returned context without modifying the cached base context.
-   * @param job_id Job to which the runtime environment belongs.
-   * @param serialized_runtime_env JSON-serialized runtime environment.
-   * @param runtime_env_config Runtime environment setup configuration.
-   * @param worker_resource_limits Limits to apply to this worker's context.
-   * @param callback Callback invoked with the setup result.
-   */
+  /// \param[in] source_process The caller identifier (e.g., "raylet" or
+  /// "raylet_eager_install").
   virtual void GetOrCreateRuntimeEnv(
       const JobID &job_id,
       const std::string &serialized_runtime_env,
       const rpc::RuntimeEnvConfig &runtime_env_config,
       const rpc::WorkerResourceLimits &worker_resource_limits,
-      GetOrCreateRuntimeEnvCallback callback) = 0;
+      GetOrCreateRuntimeEnvCallback callback,
+      const std::string &source_process) = 0;
+
+  void GetOrCreateRuntimeEnv(const JobID &job_id,
+                             const std::string &serialized_runtime_env,
+                             const rpc::RuntimeEnvConfig &runtime_env_config,
+                             GetOrCreateRuntimeEnvCallback callback,
+                             const std::string &source_process = "raylet") {
+    GetOrCreateRuntimeEnv(job_id,
+                          serialized_runtime_env,
+                          runtime_env_config,
+                          rpc::WorkerResourceLimits(),
+                          std::move(callback),
+                          source_process);
+  }
 
   /// Request agent to decrease the runtime env reference. This API is not idempotent. The
   /// client automatically retries on network errors.
   /// \param[in] serialized_runtime_env The runtime environment serialized in JSON as from
   /// `RuntimeEnv::Serialize` method.
   /// \param[in] callback The callback function.
-  virtual void DeleteRuntimeEnvIfPossible(
-      const std::string &serialized_runtime_env,
-      DeleteRuntimeEnvIfPossibleCallback callback) = 0;
+  /// \param[in] source_process The caller identifier (e.g., "raylet" or
+  /// "raylet_eager_install").
+  virtual void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                          DeleteRuntimeEnvIfPossibleCallback callback,
+                                          const std::string &source_process) = 0;
+
+  void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                  DeleteRuntimeEnvIfPossibleCallback callback) {
+    DeleteRuntimeEnvIfPossible(serialized_runtime_env, std::move(callback), "raylet");
+  }
 
   // NOTE: The service has another method `GetRuntimeEnvsInfo` but nobody in raylet uses
   // it.
