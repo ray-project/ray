@@ -256,7 +256,7 @@ class DataClient:
     def _data_main(self) -> None:
         reconnecting = False
         try:
-            while not self.client_worker._in_shutdown:
+            while not self.client_worker._in_shutdown and not self._in_shutdown:
                 stub = ray_client_pb2_grpc.RayletDataStreamerStub(
                     self.client_worker.channel
                 )
@@ -408,6 +408,8 @@ class DataClient:
 
         # Recreate the request queue, and resend outstanding requests
         with self.lock:
+            if self._in_shutdown or self.client_worker._in_shutdown:
+                return
             self.request_queue = self._create_queue()
             for request in self.outstanding_requests.values():
                 # Resend outstanding requests
@@ -444,6 +446,8 @@ class DataClient:
     ) -> ray_client_pb2.DataResponse:
         with self.lock:
             self._check_shutdown()
+            if self._in_shutdown:
+                return None
             req_id = self._next_id()
             req.req_id = req_id
             self.request_queue.put(req)
@@ -451,6 +455,8 @@ class DataClient:
 
             self.cv.wait_for(lambda: req_id in self.ready_data or self._in_shutdown)
             self._check_shutdown()
+            if self._in_shutdown:
+                return None
 
             data = self.ready_data[req_id]
             del self.ready_data[req_id]
@@ -466,6 +472,8 @@ class DataClient:
     ) -> None:
         with self.lock:
             self._check_shutdown()
+            if self._in_shutdown:
+                return
             req_id = self._next_id()
             req.req_id = req_id
             self.asyncio_waiting_data[req_id] = callback
@@ -478,18 +486,18 @@ class DataClient:
         if not self._in_shutdown:
             return
 
-        self.lock.release()
-
         # Do not try disconnect() or throw exceptions in self.data_thread.
         # Otherwise deadlock can occur.
         if threading.current_thread().ident == self.data_thread.ident:
             return
 
-        from ray.util import disconnect
+        self.lock.release()
+        try:
+            from ray.util import disconnect
 
-        disconnect()
-
-        self.lock.acquire()
+            disconnect()
+        finally:
+            self.lock.acquire()
 
         if isinstance(self._last_exception, AuthenticationError):
             raise self._last_exception
