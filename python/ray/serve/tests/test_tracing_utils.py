@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -13,12 +14,14 @@ import grpc
 import httpx
 import pytest
 import starlette
+from fastapi import FastAPI, WebSocket
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
+from websockets.sync.client import connect
 
 import ray
 from ray import serve
-from ray._common.test_utils import SignalActor
+from ray._common.test_utils import SignalActor, wait_for_condition
 from ray.serve._private.common import ServeComponentType
 from ray.serve._private.constants import (
     DEFAULT_TRACING_EXPORTER_IMPORT_PATH,
@@ -1353,6 +1356,90 @@ def test_grpc_streaming_tracing_attributes(serve_and_ray_shutdown, method_name):
     assert grpc_proxy_span["status"]["status_code"] == "OK"
 
     safe_remove(spans_dir)
+
+
+@pytest.mark.skipif(
+    RAY_SERVE_ENABLE_DIRECT_INGRESS,
+    reason="Direct ingress bypasses the Python proxy that records these spans.",
+)
+@pytest.mark.parametrize("protocol", ["websocket", "grpc", "grpc_bidi"])
+def test_proxy_span_records_client_disconnect(serve_and_ray_shutdown, protocol: str):
+    """Test that a disconnect while the proxy is sending is recorded on its span."""
+    streamed_signal = SignalActor.remote()
+    app = FastAPI()
+
+    @serve.deployment
+    @serve.ingress(app)
+    class Streamer:
+        @app.websocket("/")
+        async def ws(self, ws: WebSocket):
+            await ws.accept()
+            for _ in range(2000):
+                await ws.send_text("data")
+                await asyncio.sleep(0.001)
+
+        async def Streaming(self, request):
+            for _ in range(200):
+                yield serve_pb2.UserDefinedResponse(greeting="x" * 100_000)
+            await streamed_signal.send.remote()
+            await asyncio.sleep(10)
+
+        async def BidiStreaming(self, request_stream: gRPCInputStream):
+            async for response in self.Streaming(None):
+                yield response
+
+    serve.start(
+        http_options=HTTPOptions(host="0.0.0.0"),
+        grpc_options=gRPCOptions(
+            port=9000,
+            grpc_servicer_functions=[
+                "ray.serve.generated.serve_pb2_grpc.add_UserDefinedServiceServicer_to_server",
+            ],
+        ),
+    )
+    serve.run(Streamer.bind())
+
+    if protocol == "websocket":
+        with connect(f"{get_application_url(is_websocket=True)}/") as client:
+            for _ in range(5):
+                client.recv()
+            client.socket.close()
+        span_prefix = "proxy_websocket_request"
+        code_key, code = "http.status_code", 1006
+    else:
+        with grpc.insecure_channel(get_application_url("gRPC")) as channel:
+            stub = serve_pb2_grpc.UserDefinedServiceStub(channel)
+            request = serve_pb2.UserDefinedMessage(name="foo", num=1, foo="bar")
+            call = (
+                stub.Streaming(request)
+                if protocol == "grpc"
+                else stub.BidiStreaming(iter([request]))
+            )
+            next(call)
+            ray.get(streamed_signal.wait.remote(), timeout=10)
+            call.cancel()
+        span_prefix = "proxy_grpc_request"
+        code_key, code = "rpc.grpc.status_code", grpc.StatusCode.CANCELLED.name
+
+    spans_dir = os.path.join(get_serve_logs_dir(), "spans")
+
+    def span_recorded() -> bool:
+        spans = [
+            span
+            for file in os.listdir(spans_dir)
+            if file.startswith("proxy")
+            for span in load_spans(os.path.join(spans_dir, file))
+            if span["name"].startswith(span_prefix)
+        ]
+        assert len(spans) == 1, spans
+        assert spans[0]["attributes"].get(code_key) == code, spans
+        assert spans[0]["status"]["status_code"] == "ERROR", spans
+        assert [e["attributes"]["exception.type"] for e in spans[0]["events"]] == [
+            "GeneratorExit"
+        ], spans
+        return True
+
+    wait_for_condition(span_recorded, timeout=20)
 
 
 if __name__ == "__main__":

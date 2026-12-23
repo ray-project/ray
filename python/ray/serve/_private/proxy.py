@@ -6,6 +6,7 @@ import os
 import pickle
 import time
 from abc import ABC, abstractmethod
+from contextlib import aclosing
 from typing import (
     Any,
     AsyncGenerator,
@@ -968,13 +969,17 @@ class gRPCProxy(GenericProxy):
             isinstance(proxy_request, gRPCProxyRequest)
             and proxy_request.has_input_stream
         ):
-            async for message in self._send_streaming_request_to_replica(
-                request_id=request_id,
-                internal_request_id=internal_request_id,
-                handle=handle,
-                proxy_request=proxy_request,
-            ):
-                yield message
+            # Close the inner generator here so it finalizes before the span ends.
+            async with aclosing(
+                self._send_streaming_request_to_replica(
+                    request_id=request_id,
+                    internal_request_id=internal_request_id,
+                    handle=handle,
+                    proxy_request=proxy_request,
+                )
+            ) as messages:
+                async for message in messages:
+                    yield message
             return
 
         # Standard server-unary/server-streaming path
@@ -1444,10 +1449,12 @@ class HTTPProxy(GenericProxy):
 
                     yield asgi_message
                     response_started = True
-        except GeneratorExit:
+        except GeneratorExit as e:
             # Re-raise: an async generator must not yield while handling GeneratorExit.
-            if status is None and proxy_request.request_type != "websocket":
-                status = ResponseStatus(code="499", is_error=True)
+            # A started HTTP response is still a disconnect, not its start status.
+            if status is None or proxy_request.request_type != "websocket":
+                status = _client_disconnect_status(proxy_request.request_type)
+            exc = e
             raise
         except BaseException as e:
             error_status = get_http_response_status(e, request_timeout_s, request_id)
