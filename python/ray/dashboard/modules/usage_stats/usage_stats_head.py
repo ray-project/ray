@@ -226,9 +226,13 @@ class UsageStatsHead(dashboard_utils.DashboardHeadModule):
         else:
             logger.info("Usage reporting is enabled.")
             # Collecting the cluster config can query cloud instance metadata
-            # endpoints, so only collect it when usage reporting is enabled.
-            self.cluster_config_to_report = ray_usage_lib.get_cluster_config_to_report(
-                os.path.expanduser("~/ray_bootstrap_config.yaml")
+            # endpoints, so only collect it when usage reporting is enabled, and
+            # off the event loop because those requests block.
+            loop = get_or_create_event_loop()
+            self.cluster_config_to_report = await loop.run_in_executor(
+                None,
+                ray_usage_lib.get_cluster_config_to_report,
+                os.path.expanduser("~/ray_bootstrap_config.yaml"),
             )
             # Wait for 1 minutes to send the first report
             # so autoscaler has the chance to set DEBUG_AUTOSCALING_STATUS.
