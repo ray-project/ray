@@ -6,13 +6,19 @@ thread reads the devices when the task starts and ends, and a thread of this mod
 them about once a second in between.
 """
 
-import logging
 import statistics
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
 
-logger = logging.getLogger(__name__)
+import ray
+from ray._private.accelerators import (
+    NvidiaGPUAcceleratorManager,
+    get_accelerator_manager_for_resource,
+)
+from ray._private.accelerators.nvidia_gpu import NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR
+from ray._private.ray_constants import env_bool
+from ray.dashboard.modules.reporter.gpu_providers import NvidiaGpuProvider
 
 # How often the thread reads the devices while a task runs. The driver keeps several
 # seconds of utilization samples, so no sample is lost between two reads.
@@ -42,15 +48,13 @@ class TaskGpuSampler:
     the devices in between.
     """
 
-    def __init__(self, make_reader: Callable[[], DeviceReader]):
+    def __init__(self, read_devices: DeviceReader):
         """Create a sampler, whose thread starts with the first task.
 
         Args:
-            make_reader: Creates the function that reads devices, when the first task
-                starts.
+            read_devices: Reads the devices, and returns None if it can't.
         """
-        self._make_reader = make_reader
-        self._read_devices: Optional[DeviceReader] = None
+        self._read_devices = read_devices
         self._cond = threading.Condition()
         self._thread: Optional[threading.Thread] = None
         # The devices of the running task, or None if no task is being measured.
@@ -81,7 +85,7 @@ class TaskGpuSampler:
             False if the devices can't be read, so the task isn't measured.
         """
         with self._cond:
-            readings = self._read(device_ids)
+            readings = self._read_devices(device_ids)
             if readings is None:
                 return False
             self._device_ids = device_ids
@@ -117,7 +121,7 @@ class TaskGpuSampler:
         with self._cond:
             read_while_running = self._num_reads > 0
             if self._device_ids is not None and read_while_running and not self._failed:
-                self._add(self._read(self._device_ids))
+                self._add(self._read_devices(self._device_ids))
             counts = self._num_utilization_samples
             measured = (
                 read_while_running
@@ -137,15 +141,6 @@ class TaskGpuSampler:
                 self._start_memory,
                 self._peak_memory,
             )
-
-    def _read(self, device_ids: List[str]) -> Optional[DeviceReadings]:
-        if self._read_devices is None:
-            try:
-                self._read_devices = self._make_reader()
-            except Exception as e:
-                logger.debug(f"Failed to start reading GPUs: {e}")
-                self._read_devices = lambda device_ids: None
-        return self._read_devices(device_ids)
 
     def _add(self, readings: Optional[DeviceReadings]):
         now = time.monotonic()
@@ -188,19 +183,13 @@ class TaskGpuSampler:
                     and self._task_count == task_count
                     and not self._failed
                 ):
-                    self._add(self._read(self._device_ids))
+                    self._add(self._read_devices(self._device_ids))
 
 
-def _make_nvidia_reader() -> DeviceReader:
-    from ray.dashboard.modules.reporter.gpu_providers import NvidiaGpuProvider
-
-    # The provider remembers the devices that it couldn't read, so that later tasks on
-    # them give up at once.
-    return NvidiaGpuProvider().read_devices
-
-
-_sampler: Optional[TaskGpuSampler] = None
-_sampler_lock = threading.Lock()
+# A worker runs one normal task at a time, so its tasks share one sampler. The provider
+# remembers the devices that it couldn't read, so that later tasks on them give up at
+# once.
+_sampler = TaskGpuSampler(NvidiaGpuProvider().read_devices)
 
 
 def start_task(num_gpus: int) -> Optional[TaskGpuSampler]:
@@ -215,26 +204,13 @@ def start_task(num_gpus: int) -> Optional[TaskGpuSampler]:
         The sampler to call finish on when the task ends, or None if the task's GPUs
         can't be measured.
     """
-    global _sampler
-    try:
-        import ray
-        from ray._private.accelerators.nvidia_gpu import (
-            NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR,
-        )
-        from ray._private.ray_constants import env_bool
-
-        if env_bool(NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR, False):
-            # The task can use any GPU, so its usage might not be on the ones it got.
-            return None
-        device_ids = ray.get_runtime_context().get_accelerator_ids().get("GPU", [])
-        if len(device_ids) != num_gpus:
-            return None
-        with _sampler_lock:
-            if _sampler is None:
-                _sampler = TaskGpuSampler(_make_nvidia_reader)
-        if _sampler.start([str(d) for d in device_ids]):
-            return _sampler
-    except Exception as e:
-        # Never fail a task because its GPUs couldn't be measured.
-        logger.debug(f"Failed to measure the GPUs of a task: {e}")
-    return None
+    if env_bool(NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR, False):
+        # The task can use any GPU, so its usage might not be on the ones it got.
+        return None
+    if get_accelerator_manager_for_resource("GPU") is not NvidiaGPUAcceleratorManager:
+        # The IDs are another vendor's, which NVML would take for other devices.
+        return None
+    device_ids = ray.get_gpu_ids()
+    if len(device_ids) != num_gpus or not _sampler.start([str(d) for d in device_ids]):
+        return None
+    return _sampler

@@ -10,6 +10,10 @@ import pytest
 import ray
 from ray._common.test_utils import wait_for_condition
 from ray._private import task_gpu_usage
+from ray._private.accelerators import (
+    AMDGPUAcceleratorManager,
+    NvidiaGPUAcceleratorManager,
+)
 from ray._private.task_gpu_usage import TaskGpuSampler
 
 # The time between two utilization samples of the fake devices, in microseconds.
@@ -62,14 +66,14 @@ def _wait_for_reads(devices, num_reads):
 
 def test_reports_nothing_without_a_read_while_the_task_ran():
     devices = FakeDevices(d0=(100, 50))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert sampler.start(["d0"])
     assert sampler.finish() is None
 
 
 def test_keeps_the_start_and_peak_memory_and_averages_samples(fast_sampling):
     devices = FakeDevices(d0=(100, 0))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert sampler.start(["d0"])
     devices.set(d0=(500, 80))
     _wait_for_reads(devices, 2)
@@ -104,24 +108,14 @@ def _scripted(readings):
 
 def test_averages_each_device_then_the_devices(fast_sampling):
     # The first read is at the start, so its samples are from before the task.
-    readings = iter(
+    read, read_all = _scripted(
         [
             [(100, [(100, 0), (200, 0)]), (300, [(100, 0)])],
             [(100, [(300, 20), (400, 40)]), (300, [(300, 60)])],
             [(100, [(500, 80)]), (300, [])],
         ]
     )
-    no_new_samples = [(100, []), (300, [])]
-    read_all = threading.Event()
-
-    def read(device_ids):
-        reading = next(readings, None)
-        if reading is None:
-            read_all.set()
-            return no_new_samples
-        return reading
-
-    sampler = TaskGpuSampler(lambda: read)
+    sampler = TaskGpuSampler(read)
     assert sampler.start(["d0", "d1"])
     assert read_all.wait(10)
     # d0 took 3 samples and d1 one, and each device counts the same.
@@ -135,7 +129,7 @@ def test_reports_nothing_if_a_device_took_no_sample(fast_sampling):
             [(100, [(200, 50), (300, 50)]), (300, [])],
         ]
     )
-    sampler = TaskGpuSampler(lambda: read)
+    sampler = TaskGpuSampler(read)
     assert sampler.start(["d0", "d1"])
     assert read_all.wait(10)
     assert sampler.finish() is None
@@ -151,7 +145,7 @@ def test_a_sample_taken_early_doesnt_look_like_dropped_samples(fast_sampling):
             [(100, [(600, 30), (700, 30)])],
         ]
     )
-    sampler = TaskGpuSampler(lambda: read)
+    sampler = TaskGpuSampler(read)
     assert sampler.start(["d0"])
     assert read_all.wait(10)
     assert sampler.finish() == (18, 100, 100)
@@ -164,7 +158,7 @@ def test_reports_nothing_without_a_utilization_sample(fast_sampling):
         reads.append(1)
         return [(100, [])]
 
-    sampler = TaskGpuSampler(lambda: read)
+    sampler = TaskGpuSampler(read)
     assert sampler.start(["d0"])
     wait_for_condition(lambda: len(reads) >= 3, timeout=10)
     assert sampler.finish() is None
@@ -172,7 +166,7 @@ def test_reports_nothing_without_a_utilization_sample(fast_sampling):
 
 def test_reports_nothing_if_a_read_fails(fast_sampling):
     devices = FakeDevices(d0=(100, 20))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert sampler.start(["d0"])
     _wait_for_reads(devices, 1)
     devices.fail = True
@@ -188,7 +182,7 @@ def test_reports_nothing_if_a_read_fails(fast_sampling):
 
 def test_reports_nothing_if_the_driver_dropped_samples(fast_sampling):
     devices = FakeDevices(d0=(100, 20))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert sampler.start(["d0"])
     _wait_for_reads(devices, 1)
     devices.drop_samples()
@@ -200,19 +194,10 @@ def test_reports_nothing_if_the_driver_dropped_samples(fast_sampling):
 def test_doesnt_start_if_the_devices_cant_be_read():
     devices = FakeDevices(d0=(100, 20))
     devices.fail = True
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert not sampler.start(["d0"])
     # No thread is started for devices that can't be read.
     assert sampler._thread is None
-
-
-def test_doesnt_start_if_the_reader_cant_be_created():
-    def make_reader():
-        raise ImportError("no NVML")
-
-    sampler = TaskGpuSampler(make_reader)
-    assert not sampler.start(["d0"])
-    assert not sampler.start(["d0"])
 
 
 def test_a_short_task_right_after_another_one_isnt_read(monkeypatch):
@@ -220,7 +205,7 @@ def test_a_short_task_right_after_another_one_isnt_read(monkeypatch):
     one, which would let a task shorter than SAMPLE_INTERVAL_S report values."""
     monkeypatch.setattr(task_gpu_usage, "SAMPLE_INTERVAL_S", 0.5)
     devices = FakeDevices(d0=(100, 20))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     for _ in range(3):
         assert sampler.start(["d0"])
         _wait_for_reads(devices, 1)
@@ -238,7 +223,7 @@ def test_reports_nothing_if_reads_were_far_apart(monkeypatch):
     )
     monkeypatch.setattr(task_gpu_usage, "SAMPLE_INTERVAL_S", 1000)
     devices = FakeDevices(d0=(100, 20))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
 
     def run(gap_s):
         assert sampler.start(["d0"])
@@ -254,7 +239,7 @@ def test_reports_nothing_if_reads_were_far_apart(monkeypatch):
 
 def test_reads_only_while_a_task_runs(fast_sampling):
     devices = FakeDevices(d0=(100, 20))
-    sampler = TaskGpuSampler(lambda: devices)
+    sampler = TaskGpuSampler(devices)
     assert sampler.start(["d0"])
     _wait_for_reads(devices, 1)
     sampler.finish()
@@ -263,14 +248,16 @@ def test_reads_only_while_a_task_runs(fast_sampling):
     assert devices.num_reads == num_reads
 
 
-def _assign_gpus(monkeypatch, device_ids):
-    context = SimpleNamespace(get_accelerator_ids=lambda: {"GPU": device_ids})
-    monkeypatch.setattr(ray, "get_runtime_context", lambda: context)
+def _assign_gpus(monkeypatch, device_ids, manager=NvidiaGPUAcceleratorManager):
+    monkeypatch.setattr(ray, "get_gpu_ids", lambda: device_ids)
+    monkeypatch.setattr(
+        task_gpu_usage, "get_accelerator_manager_for_resource", lambda name: manager
+    )
 
 
 def test_start_task_needs_the_gpus_that_the_task_requested(monkeypatch):
     devices = FakeDevices(**{"0": (100, 20), "1": (100, 20)})
-    monkeypatch.setattr(task_gpu_usage, "_sampler", TaskGpuSampler(lambda: devices))
+    monkeypatch.setattr(task_gpu_usage, "_sampler", TaskGpuSampler(devices))
     _assign_gpus(monkeypatch, ["0"])
     assert task_gpu_usage.start_task(2) is None
     _assign_gpus(monkeypatch, ["0", "1"])
@@ -281,26 +268,19 @@ def test_start_task_needs_the_gpus_that_the_task_requested(monkeypatch):
 
 def test_start_task_measures_nothing_if_tasks_can_use_any_gpu(monkeypatch):
     devices = FakeDevices(**{"0": (100, 20)})
-    monkeypatch.setattr(task_gpu_usage, "_sampler", TaskGpuSampler(lambda: devices))
+    monkeypatch.setattr(task_gpu_usage, "_sampler", TaskGpuSampler(devices))
     monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
     _assign_gpus(monkeypatch, ["0"])
     assert task_gpu_usage.start_task(1) is None
     assert devices.num_reads == 0
 
 
-def test_start_task_creates_the_reader_once(monkeypatch):
-    created = []
-
-    def make_reader():
-        created.append(1)
-        return lambda device_ids: None
-
-    monkeypatch.setattr(task_gpu_usage, "_make_nvidia_reader", make_reader)
-    monkeypatch.setattr(task_gpu_usage, "_sampler", None)
-    _assign_gpus(monkeypatch, ["0"])
+def test_start_task_measures_nothing_on_other_vendors_gpus(monkeypatch):
+    devices = FakeDevices(**{"0": (100, 20)})
+    monkeypatch.setattr(task_gpu_usage, "_sampler", TaskGpuSampler(devices))
+    _assign_gpus(monkeypatch, ["0"], manager=AMDGPUAcceleratorManager)
     assert task_gpu_usage.start_task(1) is None
-    assert task_gpu_usage.start_task(1) is None
-    assert len(created) == 1
+    assert devices.num_reads == 0
 
 
 if __name__ == "__main__":

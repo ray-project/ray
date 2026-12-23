@@ -253,9 +253,6 @@ class TestNvidiaGpuProvider(unittest.TestCase):
         )
         self.assertIsNone(provider.read_devices(["0"]))
 
-    def test_other_providers_dont_read_devices(self):
-        self.assertIsNone(AmdGpuProvider().read_devices(["0"]))
-
     @patch("ray._private.thirdparty.pynvml", create=True)
     def test_is_available_success(self, mock_pynvml):
         """Test is_available when NVIDIA GPU is available."""

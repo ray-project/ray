@@ -116,26 +116,6 @@ class GpuProvider(abc.ABC):
         """Get GPU utilization information for all available GPUs."""
         pass
 
-    def read_devices(
-        self, device_ids: List[str]
-    ) -> Optional[List[Tuple[Bytes, List[Tuple[int, Percentage]]]]]:
-        """Read the memory in use and the utilization of the given devices.
-
-        Unlike get_gpu_utilization, this is meant to be called often for the same
-        devices, so a provider keeps what it needs open between calls.
-
-        Args:
-            device_ids: The IDs that the accelerator runtime uses for the devices, such
-                as the values of CUDA_VISIBLE_DEVICES.
-
-        Returns:
-            For each device, the memory in use, in bytes, and the utilization samples
-            that the device took since the previous call for it, oldest first, as
-            (timestamp in microseconds, percent). None if a device can't be identified
-            or read with certainty, or if the provider doesn't support this.
-        """
-        return None
-
     @staticmethod
     def _decode(b: Union[str, bytes]) -> str:
         """Decode bytes to string for Python 3 compatibility."""

@@ -175,7 +175,7 @@ Ray reports nothing when it can't measure a task correctly:
 - A task that starts child processes and waits for them has no memory or busiest-second values, because Ray doesn't sample child processes. Libraries can start them too: importing PyTorch 2.16 runs `ldconfig`. Ray starts measuring after it loads the task's function, so this only matters if the task imports such a library inside the function.
 - A task longer than a second has no busiest-second value if Ray's samples were more than 250 ms apart, and no memory values if they were more than a second apart, because a peak could fall between them.
 - A task that starts or ends while child processes are running has no CPU, memory, or disk values. Its GPU values, which cover whole devices anyway, remain.
-- If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has values, because Ray can't tell whether child processes are running.
+- If you set the deprecated `RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper` option, no task has CPU, memory, or disk values, because Ray can't tell whether child processes are running. GPU values remain.
 
 To see how many tasks each value is based on, see the **Tasks Measured** panel, or query `ray_task_cpu_cores_avg_count`, and `ray_task_gpu_utilization_percent_count` for GPUs.
 

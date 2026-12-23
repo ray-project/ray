@@ -143,7 +143,7 @@ void TaskResourceUsageTracker::RestartTask() {
 
 void TaskResourceUsageTracker::Reset(const std::optional<ProcessUsage> &start) {
   start_ = start;
-  gpu_usage_.reset();
+  gpu_usage_.Clear();
   recent_.clear();
   num_samples_ = 0;
   peak_memory_bytes_ = 0;
@@ -173,14 +173,17 @@ void TaskResourceUsageTracker::SetGpuUsage(double utilization_percent,
                                            int64_t peak_memory_bytes) {
   absl::MutexLock lock(&mutex_);
   if (start_.has_value()) {
-    gpu_usage_ = GpuUsage{utilization_percent, start_memory_bytes, peak_memory_bytes};
+    gpu_usage_.set_gpu_utilization_percent(utilization_percent);
+    gpu_usage_.set_start_gpu_memory_bytes(start_memory_bytes);
+    gpu_usage_.set_peak_gpu_memory_bytes(peak_memory_bytes);
   }
 }
 
 std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   absl::MutexLock lock(&mutex_);
   const auto start = std::exchange(start_, std::nullopt);
-  const auto gpu_usage = std::exchange(gpu_usage_, std::nullopt);
+  // Starts with the GPU usage, if SetGpuUsage was called.
+  rpc::TaskResourceUsage result = std::exchange(gpu_usage_, rpc::TaskResourceUsage());
   if (!start.has_value() || num_samples_ == 0) {
     return std::nullopt;
   }
@@ -188,11 +191,9 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   if (!end.has_value() || start->has_unaccounted_children ||
       end->has_unaccounted_children) {
     // The GPU readings cover whole devices, so child processes don't affect them.
-    if (!gpu_usage.has_value()) {
+    if (!result.has_gpu_utilization_percent()) {
       return std::nullopt;
     }
-    rpc::TaskResourceUsage result;
-    SetGpuUsageFields(*gpu_usage, result);
     return result;
   }
   // A sample can land in a shorter task by chance. Reporting those would favor the
@@ -203,16 +204,12 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
   }
   AddReading(*end);
 
-  rpc::TaskResourceUsage result;
   const double avg_cpu_cores = absl::FDivDuration(
       end->cpu - start->cpu + end->exited_children_cpu - start->exited_children_cpu,
       duration);
   result.set_avg_cpu_cores(avg_cpu_cores);
   result.set_disk_read_bytes(end->disk_read_bytes - start->disk_read_bytes);
   result.set_disk_write_bytes(end->disk_write_bytes - start->disk_write_bytes);
-  if (gpu_usage.has_value()) {
-    SetGpuUsageFields(*gpu_usage, result);
-  }
 
   // The samples don't cover child processes, so the peaks would be too low.
   if (saw_children_ ||
@@ -231,13 +228,6 @@ std::optional<rpc::TaskResourceUsage> TaskResourceUsageTracker::FinishTask() {
     result.set_peak_memory_bytes(peak_memory_bytes_);
   }
   return result;
-}
-
-void TaskResourceUsageTracker::SetGpuUsageFields(const GpuUsage &gpu_usage,
-                                                 rpc::TaskResourceUsage &result) {
-  result.set_gpu_utilization_percent(gpu_usage.utilization_percent);
-  result.set_start_gpu_memory_bytes(gpu_usage.start_memory_bytes);
-  result.set_peak_gpu_memory_bytes(gpu_usage.peak_memory_bytes);
 }
 
 void TaskResourceUsageTracker::AddReading(const ProcessUsage &usage) {

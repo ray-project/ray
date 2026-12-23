@@ -531,7 +531,7 @@ CoreWorker::CoreWorker(
               << "RAY_enable_task_resource_usage is set, but with "
                  "RAY_kill_child_processes_on_worker_exit_with_raylet_subreaper "
                  "the worker can't tell whether a task's child processes are "
-                 "running, so its tasks won't report resource usage.";
+                 "running, so its tasks won't report CPU, memory or disk usage.";
         }
         task_resource_usage_tracker_ = std::make_unique<TaskResourceUsageTracker>();
         periodical_runner_->RunFnPeriodically(
