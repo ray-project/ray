@@ -42,6 +42,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     TaskPullRequest,
     Waitable,
     is_data_lineage_recoverable_error,
+    is_out_of_memory_kill,
 )
 from ray.data._internal.execution.lineage_tracker import (
     LineageTaskId,
@@ -64,7 +65,12 @@ from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
+from ray.exceptions import (
+    ObjectLostError,
+    OutOfMemoryError,
+    RayActorError,
+    UserCodeException,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.external_consumer_tasks import (
@@ -962,7 +968,11 @@ def recover_or_count_lost_output(
     actor died), else count ``error`` against ``max_errored_blocks``.
 
     Reconstruction applies only to a still-live, lineage-tracked task and a
-    recoverable error (see ``is_data_lineage_recoverable_error``). Returns the
+    recoverable error (see ``is_data_lineage_recoverable_error``). A task killed
+    for running out of memory is re-run up to
+    ``lineage_reconstruction_max_consecutive_oom_retries`` times in a row; the
+    next kill aborts it and counts it instead. A completed attempt, or one that fails with any
+    other recoverable error, resets the count. Returns the
     updated errored-block count and whether a reconstruction started.
     """
     if (
@@ -970,12 +980,33 @@ def recover_or_count_lost_output(
         or not isinstance(task, DataOpTask)
         or not task.is_lineage_tracked
         or task.has_finished
-        or not is_data_lineage_recoverable_error(error)
+        or not is_data_lineage_recoverable_error(
+            error, recovers_out_of_memory=task.recovers_out_of_memory
+        )
     ):
         num_errored_blocks = _handle_data_op_task_exception(
             error, state.op.name, max_errored_blocks, num_errored_blocks
         )
         return num_errored_blocks, False
+    # Only actor-only tasks recover from out-of-memory kills, so only they count
+    # them.
+    if task.recovers_out_of_memory:
+        if is_out_of_memory_kill(error):
+            reattempts_exhausted_error = _count_out_of_memory_failure(
+                lineage_tracker=lineage_tracker, state=state, task=task, error=error
+            )
+            if reattempts_exhausted_error is not None:
+                task.mark_aborted(reattempts_exhausted_error)
+                num_errored_blocks = _handle_data_op_task_exception(
+                    reattempts_exhausted_error,
+                    state.op.name,
+                    max_errored_blocks,
+                    num_errored_blocks,
+                )
+                return num_errored_blocks, False
+        else:
+            # Any other failure breaks the task's run of out-of-memory kills.
+            lineage_tracker.reset_task_out_of_memory(task.lineage_task_id)
     logger.info(
         "[lineage-reconstruction] Detected %s on task %s of operator %r; "
         "attempting lineage reconstruction.",
@@ -1005,6 +1036,57 @@ def recover_or_count_lost_output(
         )
         return num_errored_blocks, False
     return num_errored_blocks, True
+
+
+def _count_out_of_memory_failure(
+    *,
+    lineage_tracker: "LineageTracker",
+    state: "OpState",
+    task: DataOpTask,
+    error: OutOfMemoryError,
+) -> Optional[LineageReconstructionError]:
+    """Count an out-of-memory kill of ``task`` against its operator's limit.
+
+    Args:
+        lineage_tracker: The tracker that counts the task's kills.
+        state: The state of the task's operator, whose data context sets the limit.
+        task: The killed task.
+        error: The error the task failed with.
+
+    Returns:
+        The error to fail the task with if it has no re-runs left, else
+        ``None``, and the task is re-run.
+    """
+    max_retries = (
+        state.op.data_context.lineage_reconstruction_max_consecutive_oom_retries
+    )
+    try:
+        num_ooms = lineage_tracker.register_task_out_of_memory(task.lineage_task_id)
+    except ValueError as err:
+        return LineageReconstructionError(
+            error,
+            f"task {task.lineage_task_id} is not registered with the lineage "
+            f"graph ({err}).",
+        )
+    if num_ooms > max_retries:
+        return LineageReconstructionError(
+            error,
+            f"task {task.task_index()} of operator {state.op.name!r} was killed "
+            f"for running out of memory {num_ooms} times in a row, so it is not "
+            "re-run again. Reduce the memory each task uses, for example with a "
+            "smaller batch_size, or reserve more with the `memory` argument. To "
+            "allow more re-runs, raise "
+            "DataContext.lineage_reconstruction_max_consecutive_oom_retries.",
+        )
+    logger.warning(
+        "Task %s of operator %r was killed for running out of memory; re-running "
+        "it (re-run %d of %d allowed in a row).",
+        task.task_index(),
+        state.op.name,
+        num_ooms,
+        max_retries,
+    )
+    return None
 
 
 def recover_or_count_fetch_failures(

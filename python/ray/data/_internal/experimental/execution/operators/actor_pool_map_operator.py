@@ -90,7 +90,10 @@ from ray.data._internal.execution.interfaces.common import (
     ActorStatus,
     PlacementGroupIdStr,
 )
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskPullRequest,
+    is_out_of_memory_kill,
+)
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
 )
@@ -472,6 +475,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             return
         super()._on_actor_init_death(error)
+
+    @override
+    def _lineage_recovers_out_of_memory(self) -> bool:
+        """On unless ``lineage_reconstruction_max_consecutive_oom_retries`` is
+        0: these actors are never restarted, so an out-of-memory kill is the
+        death of the task's actor, and lineage reconstruction re-runs the task
+        as it does for any other actor death."""
+        return self.data_context.lineage_reconstruction_max_consecutive_oom_retries > 0
 
     @override
     def extra_resource_usage(self) -> ExecutionResources:
@@ -1268,8 +1279,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # Reconstruction couldn't start and aborted the task with this
             # wrapper; the actor's death is the wrapped error.
             exception = exception.lost_error
-        if isinstance(exception, RayActorError) and not isinstance(
-            exception, ActorUnavailableError
+        # An actor task's out-of-memory kill is its actor's death. Core also
+        # reports a failed put of a task's return object into a full object
+        # store as ``OutOfMemoryError``, with the actor alive; Data's streaming
+        # tasks return only a small end-of-stream marker, so that's rare.
+        if is_out_of_memory_kill(exception) or (
+            isinstance(exception, RayActorError)
+            and not isinstance(exception, ActorUnavailableError)
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)

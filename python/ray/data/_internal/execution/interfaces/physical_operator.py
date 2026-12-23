@@ -46,7 +46,13 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
+from ray.exceptions import (
+    ActorUnavailableError,
+    ObjectLostError,
+    OutOfMemoryError,
+    RayActorError,
+    RayTaskError,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -216,16 +222,62 @@ class TaskGeneratorState(Enum):
     FINISHED = auto()
 
 
-def is_data_lineage_recoverable_error(error: BaseException) -> bool:
+def is_data_lineage_recoverable_error(
+    error: BaseException, *, recovers_out_of_memory: bool = False
+) -> bool:
     """Whether Ray Data lineage reconstruction can recover from ``error``: a
     lost object, or the death of the actor that was producing it (actors are
     never restarted by Ray core under Data reconstruction). A temporarily
     unavailable actor is neither: with ``max_task_retries=-1`` (the actor-only
     default) core retries the task, and fails it with ``ActorDiedError`` once
-    the actor is declared dead, so a real death still lands here."""
+    the actor is declared dead, so a real death still lands here.
+
+    Args:
+        error: The error the task failed with.
+        recovers_out_of_memory: Whether the task is re-run when its worker is
+            killed for running out of memory (see ``is_out_of_memory_kill``).
+            Only actor-only tasks are: on the task backend, Ray Core retries
+            them itself.
+
+    Returns:
+        Whether lineage reconstruction can recover the task from ``error``.
+    """
+    if recovers_out_of_memory and is_out_of_memory_kill(error):
+        return True
     if isinstance(error, ActorUnavailableError):
         return False
     return isinstance(error, (ObjectLostError, RayActorError))
+
+
+def is_out_of_memory_kill(error: Optional[BaseException]) -> bool:
+    """Whether ``error`` reports that Ray killed the task's worker because its
+    node ran out of memory.
+
+    Ray Core reports such a kill as a plain ``OutOfMemoryError``: the dead
+    actor's death cause carries an OOM context, which Core maps to the
+    ``OUT_OF_MEMORY`` error type for the actor's tasks.
+
+    A task's inputs can't produce this error. The driver only hands an
+    operator blocks that a finished task produced, so a lost input surfaces as
+    ``ObjectLostError`` instead. The task's own code can, though: a UDF that
+    calls ``ray.get`` on a nested task that ran out of its OOM retries raises
+    ``OutOfMemoryError``. Ray Data normally wraps UDF errors in
+    ``UserCodeException``, but with
+    ``DataContext.raise_original_map_exception`` or the Ray debugger on, it
+    re-raises the original, which reaches the driver as a ``RayTaskError``
+    that is also an ``OutOfMemoryError`` (see
+    ``RayTaskError.as_instanceof_cause``). That is a user error, not a kill of
+    this task's worker: re-running the task wouldn't help, and its actor is
+    still alive, so it's excluded here and fails the task like any other
+    error from user code.
+
+    Args:
+        error: The error the task failed with, or ``None`` if it didn't fail.
+
+    Returns:
+        Whether ``error`` is an out-of-memory kill of the task's worker.
+    """
+    return isinstance(error, OutOfMemoryError) and not isinstance(error, RayTaskError)
 
 
 class DataOpTask(OpTask):
@@ -253,6 +305,7 @@ class DataOpTask(OpTask):
         operator_name: str = "Unknown",
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
+        recovers_out_of_memory: bool = False,
     ):
         """Create a DataOpTask
         Args:
@@ -281,6 +334,10 @@ class DataOpTask(OpTask):
             reconstruction_plan_ids: The reconstruction plans this attempt serves; empty
                 for a fresh attempt. Carried here because the output and completion
                 callbacks need them after submission.
+            recovers_out_of_memory: Whether lineage reconstruction re-runs this
+                task when its worker is killed for running out of memory. Only
+                the actor-only backend sets it: its actors are never restarted,
+                so the kill is the death of the task's actor.
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
@@ -298,6 +355,7 @@ class DataOpTask(OpTask):
         self._producer_id: str = producer_id
         self._lineage_task_id = lineage_task_id
         self._reconstruction_plan_ids: FrozenSet[str] = reconstruction_plan_ids
+        self._recovers_out_of_memory = recovers_out_of_memory
 
         # If the generator hasn't produced block metadata yet, or if the block metadata
         # object isn't available after we get a reference, we need store the pending
@@ -451,7 +509,10 @@ class DataOpTask(OpTask):
                         # its outputs already in flight still land.
                         if (
                             self.is_lineage_tracked
-                            and is_data_lineage_recoverable_error(ex)
+                            and is_data_lineage_recoverable_error(
+                                ex,
+                                recovers_out_of_memory=self._recovers_out_of_memory,
+                            )
                         ):
                             raise
                         self._task_error = ex
@@ -540,6 +601,12 @@ class DataOpTask(OpTask):
         derived from the id rather than stored separately.
         """
         return self._lineage_task_id is not None
+
+    @property
+    def recovers_out_of_memory(self) -> bool:
+        """Whether lineage reconstruction re-runs this task when its worker is
+        killed for running out of memory. Only actor-only tasks do."""
+        return self._recovers_out_of_memory
 
     @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:

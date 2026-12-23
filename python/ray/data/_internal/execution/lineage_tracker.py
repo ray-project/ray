@@ -175,6 +175,10 @@ class TaskNode:
         default_factory=set
     )
 
+    # Attempts killed for running out of memory in a row. A completed attempt,
+    # or one that fails for another reason, resets it.
+    num_consecutive_out_of_memory_failures: int = 0
+
     def __repr__(self) -> str:
         parent_ids = [task.lineage_task_id for task in self.parent_tasks]
         child_ids = [task.lineage_task_id for task in self.child_tasks]
@@ -575,10 +579,51 @@ class LineageTracker:
             )
         logger.debug("Registering task complete for task %s", lineage_task_id)
         self._finish_attempt(task_node)
+        task_node.num_consecutive_out_of_memory_failures = 0
         # A re-execution splits its output the same way as the first attempt,
         # but keep the largest count seen to stay conservative.
         task_node.num_outputs = max(task_node.num_outputs or 0, num_outputs)
         self._collect(task_node)
+
+    def register_task_out_of_memory(self, lineage_task_id: LineageTaskId) -> int:
+        """Count an attempt of the task that was killed for running out of memory.
+
+        Call this before ``register_task_failed`` for the same attempt. The count
+        resets when an attempt of the task completes, or fails for another
+        reason (see ``reset_task_out_of_memory``).
+
+        Args:
+            lineage_task_id: The ID of the data task whose attempt was killed.
+
+        Returns:
+            How many attempts of the task in a row were killed for running out
+            of memory, this one included.
+
+        Raises:
+            ValueError: If the task is not registered.
+        """
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is None:
+            raise ValueError(
+                f"Expected task {lineage_task_id} to be registered before "
+                "running out of memory but was not."
+            )
+        task_node.num_consecutive_out_of_memory_failures += 1
+        return task_node.num_consecutive_out_of_memory_failures
+
+    def reset_task_out_of_memory(self, lineage_task_id: LineageTaskId) -> None:
+        """Reset the task's count of out-of-memory kills in a row.
+
+        Call this when an attempt of the task fails for a reason other than
+        running out of memory. A no-op for an unregistered task:
+        ``register_task_failed`` reports that one.
+
+        Args:
+            lineage_task_id: The ID of the data task whose attempt failed.
+        """
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is not None:
+            task_node.num_consecutive_out_of_memory_failures = 0
 
     def try_garbage_collect_lineage(self, lineage_task_id: LineageTaskId) -> bool:
         """Mark a task's outputs as durable and garbage collect its lineage.

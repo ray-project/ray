@@ -7,7 +7,10 @@ from unittest.mock import MagicMock
 import pytest
 
 import ray
-from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
+from ray.data._internal.execution.interfaces.physical_operator import (
+    DataOpTask,
+    is_data_lineage_recoverable_error,
+)
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
     LineageTracker,
@@ -19,7 +22,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     recover_or_count_lost_output,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError
+from ray.exceptions import ObjectLostError, OutOfMemoryError, RayTaskError
 
 
 def _lost_error() -> ObjectLostError:
@@ -259,6 +262,98 @@ def test_reconstruction_error_wraps_object_lost_error():
     unpickled_error = pickle.loads(pickle.dumps(reconstruction_error))
     assert type(unpickled_error.lost_error) is type(object_lost_error)
     assert str(unpickled_error) == str(reconstruction_error)
+
+
+# ---------------------------------------------------------------------------
+# Out-of-memory kills (actor-only backend)
+# ---------------------------------------------------------------------------
+
+
+def _oom_error() -> OutOfMemoryError:
+    return OutOfMemoryError("injected by test")
+
+
+@pytest.mark.parametrize(
+    "error, recovers_out_of_memory, expected",
+    [
+        # Only a task that recovers from out-of-memory kills re-runs on one.
+        (_oom_error(), True, True),
+        (_oom_error(), False, False),
+        # One raised by the task's own code isn't a kill of its worker.
+        (
+            RayTaskError("udf", "traceback", _oom_error()).as_instanceof_cause(),
+            True,
+            False,
+        ),
+        # A lost object is recoverable either way.
+        (_lost_error(), False, True),
+        (_lost_error(), True, True),
+    ],
+)
+def test_is_data_lineage_recoverable_error(error, recovers_out_of_memory, expected):
+    assert (
+        is_data_lineage_recoverable_error(
+            error, recovers_out_of_memory=recovers_out_of_memory
+        )
+        is expected
+    )
+
+
+def test_out_of_memory_count_resets_on_any_other_outcome():
+    """Kills add up across attempts until one completes or fails for another
+    reason."""
+    tracker = LineageTracker()
+    tracker.register_task_submission("seed:0", [])
+    assert tracker.register_task_out_of_memory("seed:0") == 1
+    tracker.register_task_submission("seed:0", [])
+    assert tracker.register_task_out_of_memory("seed:0") == 2
+
+    tracker.register_task_complete("seed:0", num_outputs=1)
+    assert tracker.register_task_out_of_memory("seed:0") == 1
+
+    tracker.reset_task_out_of_memory("seed:0")
+    assert tracker.register_task_out_of_memory("seed:0") == 1
+
+    with pytest.raises(ValueError, match="to be registered"):
+        tracker.register_task_out_of_memory("unknown:0")
+    # Resetting an unregistered task is a no-op.
+    tracker.reset_task_out_of_memory("unknown:0")
+
+
+@pytest.mark.parametrize("recovers_out_of_memory", [True, False])
+def test_other_recoverable_failure_resets_the_out_of_memory_count(
+    recovers_out_of_memory,
+):
+    """A lost object breaks an actor-only task's run of out-of-memory kills.
+    A task-backend task keeps no count, so nothing is reset."""
+    task = DataOpTask(
+        0,
+        MagicMock(),  # streaming_gen
+        MagicMock(),  # block_ref_counter
+        "test_op",
+        lineage_task_id="seed:0",
+        recovers_out_of_memory=recovers_out_of_memory,
+    )
+    tracker = MagicMock()
+    tracker.num_object_reconstruction_attempts = 0
+    tracker.register_task_failed.return_value = (set(), "plan_a")
+
+    _, started = recover_or_count_lost_output(
+        topology={},
+        lineage_tracker=tracker,
+        state=MagicMock(),
+        task=task,
+        error=_lost_error(),
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
+
+    assert started
+    if recovers_out_of_memory:
+        tracker.reset_task_out_of_memory.assert_called_once_with("seed:0")
+    else:
+        tracker.reset_task_out_of_memory.assert_not_called()
+    tracker.register_task_out_of_memory.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
