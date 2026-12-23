@@ -134,7 +134,9 @@ class TaskContext:
     # and ``_map_task`` its own part for each attempt.
     rerun_policy: RerunPolicy = field(default_factory=RerunPolicy)
 
-    # Additional keyword arguments passed to the task.
+    # Additional keyword arguments passed to the task. Transforms also keep their
+    # state for the task here. Each attempt of ``_map_task`` starts with a copy
+    # that holds the arguments alone.
     kwargs: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod

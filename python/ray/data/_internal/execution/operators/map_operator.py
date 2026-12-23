@@ -1102,6 +1102,7 @@ def _map_task(
     )
 
     ctx.kwargs.update(kwargs)
+    initial_kwargs = ctx.kwargs
 
     with DataContext.current(data_context), TaskContext.current(ctx):
         map_transformer.override_target_max_block_size(
@@ -1145,6 +1146,11 @@ def _map_task(
             ctx.rerun_policy = ctx.rerun_policy.with_map_retries(
                 max_attempts - attempts_started, to_match
             )
+            # Transforms keep state such as random generators and row counters in
+            # ``ctx.kwargs``. Start each attempt without it, or a retry goes on
+            # from where the failed attempt stopped and yields other rows than
+            # the ones it has to replay.
+            ctx.kwargs = initial_kwargs.copy()
             # Clear any per-task custom stats before each attempt (the reporter
             # is reused across retries of this task), so a prior attempt's stats
             # can't leak into this one. A producing transform repopulates it
