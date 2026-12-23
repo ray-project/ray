@@ -12,6 +12,9 @@ import numpy as np
 import pyarrow as pa
 
 from ray._common.utils import env_bool
+from ray.data._internal.datasource_v2.common.file_datasource_base import (
+    _FileDatasourceBase,
+)
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
 )
@@ -25,10 +28,7 @@ from ray.data._internal.datasource_v2.formats.webdataset.webdataset_scanner impo
 from ray.data._internal.datasource_v2.formats.webdataset.webdataset_utils import (
     ALLOW_UNSAFE_DESERIALIZATION_ENV_VAR,
 )
-from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
-    DatasourceCategory,
-    FileDataSourceV2,
-)
+from ray.data._internal.datasource_v2.interfaces.datasource_v2 import DataSourceV2
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
@@ -37,13 +37,7 @@ from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
-from ray.data._internal.util import (
-    RetryingPyFileSystem,
-    _is_local_scheme,
-    _normalize_paths_to_strings,
-)
 from ray.data.context import DataContext
-from ray.data.datasource.path_util import _resolve_paths_and_filesystem
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -71,7 +65,7 @@ class WebDatasetInMemorySizeEstimator(InMemorySizeEstimator):
 
 
 @DeveloperAPI
-class WebDatasetDatasourceV2(FileDataSourceV2):
+class WebDatasetDatasourceV2(_FileDatasourceBase):
     """V2 datasource that lists tar shards and reads them with WebDatasetScanner.
 
     RoundRobinPartitioner groups shards into read tasks by estimated
@@ -94,20 +88,7 @@ class WebDatasetDatasourceV2(FileDataSourceV2):
         shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]] = None,
         open_stream_args: Optional[Dict[str, Any]] = None,
     ):
-        super().__init__(name="WebDatasetV2", category=DatasourceCategory.FILE_BASED)
-        # Check ``local://`` against the original paths.
-        self._supports_distributed_reads = not _is_local_scheme(paths)
-        resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
-            paths, filesystem
-        )
-        self._paths: List[str] = resolved_paths
-        # The resolved paths above lose their URI scheme; lineage tracking
-        # reads the caller's paths through ``source_paths``.
-        self._source_paths: List[str] = _normalize_paths_to_strings(paths)
-        self._filesystem = RetryingPyFileSystem.wrap(
-            resolved_filesystem,
-            retryable_errors=DataContext.get_current().retried_io_errors,
-        )
+        super().__init__(paths, filesystem, name="WebDatasetV2")
         self._decoder = decoder
         self._fileselect = fileselect
         self._filerename = filerename
@@ -125,29 +106,12 @@ class WebDatasetDatasourceV2(FileDataSourceV2):
             synthesized_columns.append(PathColumn())
         self._synthesized_columns = tuple(synthesized_columns)
 
-    @property
-    def paths(self) -> List[str]:
-        return self._paths
-
-    @property
-    def source_paths(self) -> List[str]:
-        return self._source_paths
-
-    @property
-    def filesystem(self) -> "FileSystem":
-        return self._filesystem
-
-    @property
-    def file_extensions(self) -> Optional[List[str]]:
-        return self._file_extensions
-
-    @property
-    def shuffle(self) -> Optional[Union[Literal["files"], "FileShuffleConfig"]]:
-        return self._shuffle
-
     def _get_file_indexer(self) -> FileIndexer:
         # One listing row per tar file, or shard.
         return NonSamplingFileIndexer(ignore_missing_paths=False)
+
+    # No partitioning option: keep the interface default, which returns None.
+    resolve_partitioning = DataSourceV2.resolve_partitioning
 
     def get_file_partitioner(
         self, *, hints: Optional["PartitionHints"] = None
@@ -162,10 +126,6 @@ class WebDatasetDatasourceV2(FileDataSourceV2):
         return RoundRobinPartitioner(
             WebDatasetInMemorySizeEstimator(encoding_ratio), hints=hints
         )
-
-    @property
-    def schema_needs_file_sample(self) -> bool:
-        return True
 
     def infer_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
         """Return ``None`` so the schema is resolved from the first read block.

@@ -19,6 +19,9 @@ from typing_extensions import override
 
 from ray._common.utils import env_bool, env_integer
 from ray.data._internal.arrow_block import _is_user_visible_column
+from ray.data._internal.datasource_v2.common.file_datasource_base import (
+    _FileDatasourceBase,
+)
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     resolve_partitioning,
 )
@@ -41,10 +44,6 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     check_for_legacy_tensor_type,
 )
-from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
-    DatasourceCategory,
-    FileDataSourceV2,
-)
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
@@ -52,9 +51,6 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 )
 from ray.data._internal.util import (
     MiB,
-    RetryingPyFileSystem,
-    _is_local_scheme,
-    _normalize_paths_to_strings,
     call_with_retry,
     filesystem_for_sized_opens,
 )
@@ -68,6 +64,7 @@ from ray.data.datasource.path_util import _resolve_paths_and_filesystem
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
+    import pyarrow.parquet
     from pyarrow.fs import FileSystem
 
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
@@ -87,7 +84,7 @@ def _read_parquet_metadata(
     size: Optional[int],
     *,
     context: Optional[DataContext] = None,
-):
+) -> "pyarrow.parquet.FileMetaData":
     import pyarrow.dataset as pds
     import pyarrow.parquet as pq
 
@@ -107,7 +104,9 @@ def _read_parquet_metadata(
     )
 
 
-def _read_parquet_schema(path: str, filesystem: "FileSystem", size: Optional[int]):
+def _read_parquet_schema(
+    path: str, filesystem: "FileSystem", size: Optional[int]
+) -> pa.Schema:
     if filesystem is None:
         import pyarrow.parquet as pq
 
@@ -124,7 +123,7 @@ def _read_parquet_schema_metadata(
 
 
 @DeveloperAPI
-class ParquetDatasourceV2(FileDataSourceV2):
+class ParquetDatasourceV2(_FileDatasourceBase):
     """V2 Parquet datasource.
 
     Listing is delegated to :class:`NonSamplingFileIndexer` driven by the
@@ -166,29 +165,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[dict] = None,
     ):
-        super().__init__(name="ParquetV2", category=DatasourceCategory.FILE_BASED)
-        # Capture the ``local://`` check against the *original* paths;
-        # ``_resolve_paths_and_filesystem`` below strips the scheme, so
-        # introspecting ``self._paths`` after construction can't tell a
-        # plain local path from a ``local://`` one. ``_supports_distributed_reads``
-        # is exposed by the base-class ``supports_distributed_reads``
-        # property and consumed by ``_read_datasource_v2``.
-        self._supports_distributed_reads = not _is_local_scheme(paths)
-        resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
-            paths, filesystem
-        )
-        self._paths: List[str] = resolved_paths
-        # The resolved paths above lose their URI scheme; lineage tracking
-        # reads the caller's paths through ``source_paths``.
-        self._source_paths: List[str] = _normalize_paths_to_strings(paths)
-        # Retry ``DataContext.retried_io_errors`` on every filesystem call --
-        # listing, schema inference and reads -- as V1's ``ParquetDatasource``
-        # does. Without this, the driver-side listing and footer reads fail on
-        # the first transient error.
-        self._filesystem = RetryingPyFileSystem.wrap(
-            resolved_filesystem,
-            retryable_errors=DataContext.get_current().retried_io_errors,
-        )
+        super().__init__(paths, filesystem, name="ParquetV2")
         self._partitioning = partitioning
         self._file_extensions = (
             list(file_extensions) if file_extensions is not None else None
@@ -254,24 +231,8 @@ class ParquetDatasourceV2(FileDataSourceV2):
         self._user_schema = schema
 
     @property
-    def paths(self) -> List[str]:
-        return self._paths
-
-    @property
-    def source_paths(self) -> List[str]:
-        return self._source_paths
-
-    @property
-    def filesystem(self) -> "FileSystem":
-        return self._filesystem
-
-    @property
     def partitioning(self) -> Optional[Partitioning]:
         return self._partitioning
-
-    @property
-    def file_extensions(self) -> Optional[List[str]]:
-        return self._file_extensions
 
     @property
     def ignore_missing_paths(self) -> bool:
@@ -280,10 +241,6 @@ class ParquetDatasourceV2(FileDataSourceV2):
     @property
     def skip_paths(self) -> "frozenset[str]":
         return self._skip_paths
-
-    @property
-    def shuffle(self) -> Optional[Union[Literal["files"], "FileShuffleConfig"]]:
-        return self._shuffle
 
     def _get_file_indexer(self) -> FileIndexer:
         # Parquet V2 reads always use the footer-based indexer: it reads each
@@ -333,11 +290,6 @@ class ParquetDatasourceV2(FileDataSourceV2):
         # not list additional files or enlarge the sample.
         assert sample is not None, "Parquet always receives a sample"
         return resolve_partitioning(self._partitioning, sample.paths.tolist())
-
-    @property
-    @override
-    def schema_needs_file_sample(self) -> bool:
-        return True
 
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         """Read Parquet footers from the sample manifest; unify and augment.
