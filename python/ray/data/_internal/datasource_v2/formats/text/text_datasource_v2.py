@@ -8,11 +8,11 @@ import numpy as np
 import pyarrow as pa
 from typing_extensions import override
 
+from ray.data._internal.datasource_v2.common.file_datasource_base import (
+    _FileDatasourceBase,
+)
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
-)
-from ray.data._internal.datasource_v2.common.partitioning_utils import (
-    resolve_partitioning,
 )
 from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
     RoundRobinPartitioner,
@@ -23,10 +23,6 @@ from ray.data._internal.datasource_v2.formats.text.text_reader import (
     _raise_on_text_partition_field,
 )
 from ray.data._internal.datasource_v2.formats.text.text_scanner import TextScanner
-from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
-    DatasourceCategory,
-    FileDataSourceV2,
-)
 from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileIndexer,
     FileInfo,
@@ -40,19 +36,8 @@ from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
-from ray.data._internal.util import (
-    RetryingPyFileSystem,
-    _is_local_scheme,
-    _normalize_paths_to_strings,
-)
-from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
-from ray.data.datasource.partitioning import (
-    Partitioning,
-    PathPartitionParser,
-    _partition_field_types_to_pa_schema,
-)
-from ray.data.datasource.path_util import _resolve_paths_and_filesystem
+from ray.data.datasource.partitioning import Partitioning
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -109,7 +94,7 @@ class _OnDiskSizeEstimator(InMemorySizeEstimator):
 
 
 @DeveloperAPI
-class TextDatasourceV2(FileDataSourceV2):
+class TextDatasourceV2(_FileDatasourceBase):
     """V2 datasource that lists text files and reads them with ``TextScanner``.
 
     Each file is one read unit, read whole. The schema is fixed: ``text``, the
@@ -130,53 +115,15 @@ class TextDatasourceV2(FileDataSourceV2):
         shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
         open_stream_args: Optional[Dict[str, Any]] = None,
     ):
-        super().__init__(name="TextV2", category=DatasourceCategory.FILE_BASED)
-        self._supports_distributed_reads = not _is_local_scheme(paths)
-        resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
-            paths, filesystem
-        )
-        self._paths = resolved_paths
-        # The resolved paths above lose their URI scheme; lineage tracking
-        # reads the caller's paths through ``source_paths``.
-        self._source_paths = _normalize_paths_to_strings(paths)
-        self._filesystem = RetryingPyFileSystem.wrap(
-            resolved_filesystem,
-            retryable_errors=DataContext.get_current().retried_io_errors,
-        )
+        super().__init__(paths, filesystem, name="TextV2")
+        self._open_stream_args = dict(open_stream_args or {})
         self._encoding = encoding
         self._drop_empty_lines = drop_empty_lines
         self._partitioning = partitioning
         self._file_extensions = file_extensions
         self._ignore_missing_paths = ignore_missing_paths
         self._shuffle = shuffle
-        self._open_stream_args = dict(open_stream_args or {})
         self._synthesized_columns = (PathColumn(),) if include_paths else ()
-
-    @property
-    @override
-    def paths(self) -> List[str]:
-        return self._paths
-
-    @property
-    @override
-    def source_paths(self) -> List[str]:
-        """Override when :attr:`paths` is resolved and loses URI schemes."""
-        return self._source_paths
-
-    @property
-    @override
-    def filesystem(self) -> "FileSystem":
-        return self._filesystem
-
-    @property
-    @override
-    def file_extensions(self) -> Optional[List[str]]:
-        return self._file_extensions
-
-    @property
-    @override
-    def shuffle(self) -> Optional[Union[Literal["files"], FileShuffleConfig]]:
-        return self._shuffle
 
     @override
     def _get_file_indexer(self) -> FileIndexer:
@@ -190,51 +137,16 @@ class TextDatasourceV2(FileDataSourceV2):
             return None
         return RoundRobinPartitioner(_OnDiskSizeEstimator(), hints=hints)
 
-    @property
-    @override
-    def schema_needs_file_sample(self) -> bool:
-        # Sampled paths decide the partition columns and report "no files found".
-        return True
-
     @override
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         schema = pa.schema([pa.field(TEXT_COLUMN_NAME, pa.string())])
-        sample_paths: List[str] = sample.paths.tolist() if sample is not None else []
-
-        resolved_partitioning = self.resolve_partitioning(sample)
-        if resolved_partitioning is not None:
-            parser = PathPartitionParser(resolved_partitioning)
-            partition_names = list(
-                dict.fromkeys(
-                    name for path in sample_paths for name in parser(path).keys()
-                )
-            )
-            _raise_on_text_partition_field(partition_names)
-            if partition_names:
-                partition_schema = _partition_field_types_to_pa_schema(
-                    field_names=partition_names,
-                    field_types=resolved_partitioning.field_types or {},
-                )
-                for name in partition_names:
-                    if schema.get_field_index(name) == -1:
-                        schema = schema.append(partition_schema.field(name))
-
-        for column in self._synthesized_columns:
-            index = schema.get_field_index(column.name)
-            field = pa.field(column.name, column.type)
-            if index == -1:
-                schema = schema.append(field)
-            elif schema.field(index).type != column.type:
-                schema = schema.set(index, field)
-
-        return schema
+        return self._augment_schema_with_partitions(schema, sample)
 
     @override
-    def resolve_partitioning(
-        self, sample: Optional[FileManifest]
-    ) -> Optional[Partitioning]:
-        paths = sample.paths.tolist() if sample is not None else []
-        return resolve_partitioning(self._partitioning, paths)
+    def _check_partition_field_clash(
+        self, partition_names: List[str], column_names: List[str]
+    ) -> None:
+        _raise_on_text_partition_field(partition_names)
 
     @override
     def create_scanner(
