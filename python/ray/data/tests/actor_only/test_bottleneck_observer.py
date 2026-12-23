@@ -448,7 +448,7 @@ def test_short_tasks_between_samples_count_as_busy():
 
 
 @pytest.mark.parametrize(
-    "named, self_limited, op, expected",
+    "named, self_limited, op, cannot_grow, expected",
     [
         # C became the most severe bottleneck while B was still named. B's
         # input is empty, so more B actors would not help.
@@ -456,11 +456,26 @@ def test_short_tasks_between_samples_count_as_busy():
             [("C", 0.92), ("B", 0.45)],
             0.0,
             "B",
+            frozenset(),
             "a more severe bottleneck is upstream",
             id="upstream-more-severe",
         ),
+        # C can't get new actors this tick, so only more B actors help.
         pytest.param(
-            [("C", 0.92), ("B", 0.45)], 0.0, "C", None, id="most-severe-upstream"
+            [("C", 0.92), ("B", 0.45)],
+            0.0,
+            "B",
+            frozenset({"C"}),
+            None,
+            id="upstream-more-severe-cannot-grow",
+        ),
+        pytest.param(
+            [("C", 0.92), ("B", 0.45)],
+            0.0,
+            "C",
+            frozenset(),
+            None,
+            id="most-severe-upstream",
         ),
         # The producer feeding C turns self-limited, so new C actors would
         # starve.
@@ -468,13 +483,18 @@ def test_short_tasks_between_samples_count_as_busy():
             [("C", 0.97)],
             0.12,
             "C",
+            frozenset(),
             "input self-limited (0.12)",
             id="input-self-limited",
         ),
-        pytest.param([("C", 0.97)], 0.05, "C", None, id="self-below-margin"),
+        pytest.param(
+            [("C", 0.97)], 0.05, "C", frozenset(), None, id="self-below-margin"
+        ),
     ],
 )
-def test_why_should_not_upscale_bottleneck(named, self_limited, op, expected):
+def test_why_should_not_upscale_bottleneck(
+    named, self_limited, op, cannot_grow, expected
+):
     """A named bottleneck can use more actors only with no more severe named
     op feeding it and no self-limited producer feeding it."""
     _, next_ops = _chain("R", "C", "B", "W")
@@ -490,7 +510,11 @@ def test_why_should_not_upscale_bottleneck(named, self_limited, op, expected):
     snapshot = Snapshot(shares={}, edges=(edge,), bottlenecks=tuple(named))
     assert (
         why_should_not_upscale_bottleneck(
-            op=op, snapshot=snapshot, next_ops=next_ops, margin=ARROW_MARGIN
+            op=op,
+            snapshot=snapshot,
+            next_ops=next_ops,
+            margin=ARROW_MARGIN,
+            cannot_grow=cannot_grow,
         )
         == expected
     )
