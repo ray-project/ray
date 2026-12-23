@@ -6,15 +6,19 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.Objects;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.SystemUtils;
@@ -25,7 +29,7 @@ public class BinaryFileUtil {
 
   /**
    * Extract a platform-native resource file to <code>destDir</code>. Note that this a process-safe
-   * operation. If multi processes extract the file to same directory concurrently, this operation
+   * operation. If multi processes extract the file to same directory concurrently, the extraction
    * will be protected by a file lock.
    *
    * <p>A file that's already in <code>destDir</code> is reused only if it's what this process would
@@ -46,16 +50,15 @@ public class BinaryFileUtil {
         throw new RuntimeException("Couldn't make directory: " + dir.getAbsolutePath(), e);
       }
     }
-    String lockFilePath = destDir + File.separator + "file_lock";
-    try (FileLock ignored = new RandomAccessFile(lockFilePath, "rw").getChannel().lock()) {
-      String resourceDir;
-      if (SystemUtils.IS_OS_MAC) {
-        resourceDir = "native/darwin/";
-      } else if (SystemUtils.IS_OS_LINUX) {
-        resourceDir = "native/linux/";
-      } else {
-        throw new UnsupportedOperationException("Unsupported os " + SystemUtils.OS_NAME);
-      }
+    String resourceDir;
+    if (SystemUtils.IS_OS_MAC) {
+      resourceDir = "native/darwin/";
+    } else if (SystemUtils.IS_OS_LINUX) {
+      resourceDir = "native/linux/";
+    } else {
+      throw new UnsupportedOperationException("Unsupported os " + SystemUtils.OS_NAME);
+    }
+    try {
       return extractResource("/" + resourceDir + fileName, dir.toPath().resolve(fileName)).toFile();
     } catch (IOException e) {
       throw new RuntimeException(e);
@@ -74,16 +77,42 @@ public class BinaryFileUtil {
     final Path tempFile =
         Files.createTempFile(destFile.getParent(), destFile.getFileName().toString(), ".tmp");
     try {
-      if (canReuse(destFile, resourcePath, Files.getOwner(tempFile))) {
-        return destFile;
+      final UserPrincipal currentUser = Files.getOwner(tempFile);
+      while (true) {
+        // Checking a large file is slow, so don't hold the lock meanwhile. Otherwise, workers that
+        // start together would wait for each other.
+        final Object checkedFileKey = getFileKey(destFile);
+        if (checkedFileKey != null && canReuse(destFile, resourcePath, currentUser)) {
+          return destFile;
+        }
+        try (FileChannel lockFile =
+                FileChannel.open(
+                    destFile.resolveSibling("file_lock"),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE);
+            FileLock ignored = lockFile.lock()) {
+          // If another process extracted the file in the meantime, check that one instead.
+          if (Objects.equals(getFileKey(destFile), checkedFileKey)) {
+            try (InputStream is = openResource(resourcePath);
+                OutputStream os = Files.newOutputStream(tempFile)) {
+              IOUtils.copy(is, os);
+            }
+            return Files.move(tempFile, destFile, StandardCopyOption.ATOMIC_MOVE);
+          }
+        }
       }
-      try (InputStream is = openResource(resourcePath);
-          OutputStream os = Files.newOutputStream(tempFile)) {
-        IOUtils.copy(is, os);
-      }
-      return Files.move(tempFile, destFile, StandardCopyOption.ATOMIC_MOVE);
     } finally {
       Files.deleteIfExists(tempFile);
+    }
+  }
+
+  /** Get an object that identifies the file at <code>path</code>, or null if there's none. */
+  private static Object getFileKey(Path path) throws IOException {
+    try {
+      return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+          .fileKey();
+    } catch (NoSuchFileException e) {
+      return null;
     }
   }
 
@@ -93,9 +122,6 @@ public class BinaryFileUtil {
    */
   private static boolean canReuse(Path file, String resourcePath, UserPrincipal currentUser)
       throws IOException {
-    if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
-      return false;
-    }
     PosixFileAttributes attributes =
         Files.readAttributes(file, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     if (!attributes.isRegularFile()

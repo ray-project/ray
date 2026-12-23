@@ -98,9 +98,9 @@ class RuntimeEnvContext:
                 local_java_jars.append(f"{java_jar}/*")
                 local_java_jars.append(java_jar)
 
-            # An empty classpath entry, such as after a trailing ":", means the current
-            # directory, which other users may be able to write to.
-            class_path_args = ["-cp", ":".join([ray_jars] + local_java_jars)]
+            # An empty classpath entry, such as after a trailing separator, means the
+            # current directory, which other users may be able to write to.
+            class_path_args = ["-cp", os.pathsep.join([ray_jars] + local_java_jars)]
             passthrough_args = class_path_args + passthrough_args
         elif sys.platform == "win32":
             executable = []

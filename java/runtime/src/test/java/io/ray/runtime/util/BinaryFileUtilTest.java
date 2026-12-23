@@ -46,7 +46,7 @@ public class BinaryFileUtilTest {
     Assert.assertEquals(
         PosixFilePermissions.toString(Files.getPosixFilePermissions(destFile)), "rw-------");
     // No temp files are left behind.
-    Assert.assertEquals(dir.toFile().list(), new String[] {"lib.so"});
+    Assert.assertEqualsNoOrder(dir.toFile().list(), new String[] {"lib.so", "file_lock"});
   }
 
   @Test
