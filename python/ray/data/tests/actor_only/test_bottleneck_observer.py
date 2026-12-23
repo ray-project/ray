@@ -225,6 +225,9 @@ class _Op:
         # Slots busy right now, for the joint edge signal: by default every
         # slot not output-backpressured is busy while busy_slots > 0.
         self.busy_now = (serving - obp_actors) * conc if busy_slots > 0 else 0
+        # Free queue positions behind busy slots. None by default, as if the
+        # limit on tasks in flight were ``conc``.
+        self.free_queue_positions = 0
         self.completed = False
         # Set by ``_observer``: the op's queue, which says whether a bundle
         # is ready to dispatch.
@@ -246,6 +249,7 @@ class _Op:
             obp_busy_slots=0,
             busy_slots=self.busy_now,
             busy_slot_seconds=self.busy_slot_seconds,
+            free_queue_positions=self.free_queue_positions,
         )
 
 
@@ -360,7 +364,9 @@ def test_format_snapshot():
                 producer="P",
                 consumer="C",
                 shares=EdgeOBPShareBreakdown(
-                    producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
+                    producer_obp_consumer_full=1.0,
+                    producer_obp_consumer_idle=0.0,
+                    producer_obp_consumer_queue_full=1.0,
                 ),
                 arrow=Arrow.DOWNSTREAM,
             ),
@@ -372,43 +378,64 @@ def test_format_snapshot():
         snapshot=snapshot, names={"P": "Read", "C": "Write"}, sizes={"P": 4, "C": 0}
     ) == (
         "bottlenecks=[Write(sev=1.00, n=0)] | "
-        "edges=[Read->Write blocked=1.00/self=0.00/starved=0.00 [->]] | "
+        "edges=[Read->Write blocked=1.00/qfull=1.00/self=0.00/starved=0.00 [->]] | "
         "ops=[Read busy=0.00 obp=1.00 starved=0.00 n=4, "
         "Write busy=1.00 obp=0.00 starved=0.00 n=0 unstaffed=1.00]"
     )
 
 
 @pytest.mark.parametrize(
-    "consumer_busy_now, expected_edge, expected",
+    "consumer_busy_now, consumer_free_queue, expected_edge, expected",
     [
         pytest.param(
             2,
+            0,
             EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
+                producer_obp_consumer_full=1.0,
+                producer_obp_consumer_idle=0.0,
+                producer_obp_consumer_queue_full=1.0,
             ),
             "C",
             id="consumer-saturated",
         ),
         pytest.param(
             1,
+            0,
             EdgeOBPShareBreakdown(
-                producer_obp_consumer_full=0.0, producer_obp_consumer_idle=1.0
+                producer_obp_consumer_full=0.0,
+                producer_obp_consumer_idle=1.0,
+                producer_obp_consumer_queue_full=0.0,
             ),
             "P",
             id="consumer-has-an-idle-slot",
         ),
+        # Every slot is busy, but each actor has a free queue position. C
+        # still holds P back, so C is named, but its queue is not full.
+        pytest.param(
+            2,
+            2,
+            EdgeOBPShareBreakdown(
+                producer_obp_consumer_full=1.0,
+                producer_obp_consumer_idle=0.0,
+                producer_obp_consumer_queue_full=0.0,
+            ),
+            "C",
+            id="consumer-accepts-a-queued-task",
+        ),
     ],
 )
 def test_observer_attributes_output_backpressure_by_consumer_state(
-    consumer_busy_now, expected_edge, expected
+    consumer_busy_now, consumer_free_queue, expected_edge, expected
 ):
-    """P's one actor is output-backpressured every step. If C has no idle slot
-    at those moments, C holds P back. If C has an idle slot (and, with its
-    queue empty, is starved), P's own output budget holds it back, so P is
-    named: more P actors means more blocks in flight."""
+    """P's one actor is output-backpressured every step. If C has no idle
+    slot at those moments, C holds P back, so C is named; the queue-full
+    share also counts the moments C had no free queue position. If C has an
+    idle slot (and its queue is empty), P's own output budget holds it back,
+    so P is named: more P actors means more blocks in flight."""
     producer = _Op("P", serving=1, obp_actors=1)
     consumer = _Op("C", serving=2, busy_slots=float(consumer_busy_now))
     consumer.busy_now = consumer_busy_now
+    consumer.free_queue_positions = consumer_free_queue
     observer, _, step = _observer(producer, consumer, queued=(0, 0))
 
     step(5)

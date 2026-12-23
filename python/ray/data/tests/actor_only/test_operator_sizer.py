@@ -490,6 +490,7 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
             obp_busy_slots=0,
             busy_slots=0,
             busy_slot_seconds=0.0,
+            free_queue_positions=0,
         )
 
     def min_max_resource_requirements(self):

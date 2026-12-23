@@ -420,11 +420,15 @@ class SizingPolicy:
                 reason=f"busy {shares.busy:.2f} with no bottleneck named",
                 ctx=ctx,
             )
+        # Count only the time the consumer had no open position: a consumer
+        # with a free queue position would take more input, so it still
+        # needs this op's actors.
         blocked = blocked_by_consumer_share(
             op=op,
             shares=bottleneck_snapshot.shares,
             next_ops=next_ops,
             edge_shares=bottleneck_snapshot.edge_shares,
+            consumer_queue_full=True,
         )
         is_blocked = blocked >= _WASTED_SHARE_MIN
         # While the allocation still changes, the cluster may be adding
