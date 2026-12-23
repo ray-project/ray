@@ -267,9 +267,10 @@ TEST_F(RaySyncerTest, NodeStateConsumeMalformedMessage) {
 struct FakeReactor {
   void StartRead(RaySyncMessageBatch *) { ++read_count; }
 
-  void StartWrite(const RaySyncMessageBatch *,
+  void StartWrite(const RaySyncMessageBatch *batch,
                   grpc::WriteOptions opts = grpc::WriteOptions()) {
     ++write_count;
+    last_write = *batch;
   }
 
   virtual void OnWriteDone(bool ok) {}
@@ -277,6 +278,7 @@ struct FakeReactor {
 
   size_t read_count = 0;
   size_t write_count = 0;
+  RaySyncMessageBatch last_write;
 };
 
 TEST_F(RaySyncerTest, RaySyncerBidiReactorBase) {
@@ -388,6 +390,121 @@ TEST_F(RaySyncerTest, RaySyncerBidiReactorBaseReadsAreNotGatedByProcessing) {
   ASSERT_EQ(1, batches[1].size());
   ASSERT_EQ(3, batches[1][0]->version());
   ASSERT_EQ(2, completions);
+}
+
+// Tests that a stream held for a RESOURCE_VIEW subscription sends other types right
+// away, and RESOURCE_VIEW only from the subscription on, starting with the snapshot.
+TEST_F(RaySyncerTest, RaySyncerBidiReactorBaseHoldsTypeUntilSubscribed) {
+  FakeRaySyncerBidiReactorBase<FakeReactor> sync_reactor(
+      /* io_context */ io_context_,
+      /* remote_node_id */ NodeID::FromRandom().Binary(),
+      /* message_processor */
+      [](std::vector<std::shared_ptr<const RaySyncMessage>>) {},
+      /* max_batch_size */ 1,
+      /* max_batch_delay_ms */ 0);
+  sync_reactor.SetSelfRef(std::shared_ptr<FakeRaySyncerBidiReactorBase<FakeReactor>>(
+      &sync_reactor, [](auto *) {}));
+  sync_reactor.HoldUntilSubscribed(MessageType::RESOURCE_VIEW);
+  auto wait_for_write_done = [this, &sync_reactor]() {
+    sync_reactor.OnWriteDone(true);
+    std::promise<void> reached;
+    io_context_.post([&reached]() { reached.set_value(); }, "TEST");
+    reached.get_future().wait();
+  };
+
+  auto node_a = NodeID::FromRandom();
+  auto node_b = NodeID::FromRandom();
+  auto view_a = std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 1, node_a));
+  ASSERT_FALSE(sync_reactor.PushToSendingQueue(view_a));
+  ASSERT_EQ(0, sync_reactor.write_count);
+
+  ASSERT_TRUE(sync_reactor.PushToSendingQueue(
+      std::make_shared<RaySyncMessage>(MakeMessage(MessageType::COMMANDS, 1, node_a))));
+  ASSERT_EQ(1, sync_reactor.write_count);
+  ASSERT_EQ(MessageType::COMMANDS, sync_reactor.last_write.messages(0).message_type());
+  ASSERT_EQ(0, sync_reactor.last_write.subscribe_done_size());
+  wait_for_write_done();
+
+  auto view_b = std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 1, node_b));
+  sync_reactor.StartSending(MessageType::RESOURCE_VIEW, {view_a, view_b});
+  ASSERT_EQ(2, sync_reactor.write_count);
+  ASSERT_EQ(view_a->node_id(), sync_reactor.last_write.messages(0).node_id());
+  ASSERT_EQ(0, sync_reactor.last_write.subscribe_done_size());
+
+  // The rest of the snapshot and its marker go out after the batch in flight.
+  wait_for_write_done();
+  ASSERT_EQ(3, sync_reactor.write_count);
+  ASSERT_EQ(1, sync_reactor.last_write.messages_size());
+  ASSERT_EQ(view_b->node_id(), sync_reactor.last_write.messages(0).node_id());
+  ASSERT_EQ(1, sync_reactor.last_write.subscribe_done_size());
+  ASSERT_EQ(MessageType::RESOURCE_VIEW, sync_reactor.last_write.subscribe_done(0));
+  ASSERT_EQ(0, sync_reactor.last_write.subscribe_size());
+  wait_for_write_done();
+
+  ASSERT_TRUE(sync_reactor.PushToSendingQueue(std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 2, node_a))));
+  ASSERT_EQ(4, sync_reactor.write_count);
+  ASSERT_EQ(0, sync_reactor.last_write.subscribe_done_size());
+
+  // A subscription goes out as a batch of its own when nothing else is pending.
+  wait_for_write_done();
+  sync_reactor.SendSubscription(MessageType::RESOURCE_VIEW);
+  ASSERT_EQ(5, sync_reactor.write_count);
+  ASSERT_EQ(0, sync_reactor.last_write.messages_size());
+  ASSERT_EQ(1, sync_reactor.last_write.subscribe_size());
+  ASSERT_EQ(MessageType::RESOURCE_VIEW, sync_reactor.last_write.subscribe(0));
+}
+
+// Tests that subscription control read from the stream is handled after the messages
+// that came with it, that a batch carrying only control isn't dropped as empty, and that
+// unknown types in control are skipped.
+TEST_F(RaySyncerTest, RaySyncerBidiReactorBaseSubscriptionControlFollowsMessages) {
+  std::vector<std::string> events;
+  FakeRaySyncerBidiReactorBase<FakeReactor> sync_reactor(
+      /* io_context */ io_context_,
+      /* remote_node_id */ NodeID::FromRandom().Binary(),
+      /* message_processor */
+      [&events](std::vector<std::shared_ptr<const RaySyncMessage>> messages) {
+        events.push_back("messages:" + std::to_string(messages.size()));
+      },
+      /* max_batch_size */ 1,
+      /* max_batch_delay_ms */ 0,
+      /* on_subscribe */
+      [&events](RaySyncerBidiReactor *, MessageType message_type) {
+        events.push_back("subscribe:" + std::to_string(message_type));
+      },
+      /* on_subscribe_done */
+      [&events](RaySyncerBidiReactor *, MessageType message_type) {
+        events.push_back("subscribe_done:" + std::to_string(message_type));
+      });
+  sync_reactor.SetSelfRef(std::shared_ptr<FakeRaySyncerBidiReactorBase<FakeReactor>>(
+      &sync_reactor, [](auto *) {}));
+  auto wait_for_io_context = [this]() {
+    std::promise<void> reached;
+    io_context_.post([&reached]() { reached.set_value(); }, "TEST");
+    reached.get_future().wait();
+  };
+
+  sync_reactor.StartPull();
+  sync_reactor.receiving_message_batch_.add_subscribe(MessageType::RESOURCE_VIEW);
+  sync_reactor.receiving_message_batch_.add_subscribe(
+      static_cast<MessageType>(kComponentArraySize));
+  sync_reactor.OnReadDone(true);
+  wait_for_io_context();
+  ASSERT_EQ(std::vector<std::string>({"subscribe:0"}), events);
+  ASSERT_EQ(2, sync_reactor.read_count);
+
+  events.clear();
+  *sync_reactor.receiving_message_batch_.add_messages() =
+      MakeMessage(MessageType::RESOURCE_VIEW, 1, NodeID::FromRandom());
+  *sync_reactor.receiving_message_batch_.add_messages() =
+      MakeMessage(MessageType::RESOURCE_VIEW, 1, NodeID::FromRandom());
+  sync_reactor.receiving_message_batch_.add_subscribe_done(MessageType::RESOURCE_VIEW);
+  sync_reactor.OnReadDone(true);
+  wait_for_io_context();
+  ASSERT_EQ(std::vector<std::string>({"messages:2", "subscribe_done:0"}), events);
 }
 
 TEST_F(RaySyncerTest, RaySyncerBidiReactorBaseBatchSizeTriggerSend) {
@@ -541,7 +658,10 @@ struct SyncerServerTest {
 
   SyncerServerTest(std::string port,
                    NodeID node_id,
-                   MessagesReceivedCallback on_messages_received)
+                   MessagesReceivedCallback on_messages_received,
+                   std::vector<MessageType> lazy_message_types = {},
+                   size_t max_batch_size = 1,
+                   uint64_t max_batch_delay_ms = 0)
       : work_guard(io_context.get_executor()) {
     this->server_port = port;
     // Setup io context
@@ -552,9 +672,10 @@ struct SyncerServerTest {
     syncer = std::make_unique<RaySyncer>(io_context,
                                          PeriodicalRunner::Create(io_context),
                                          node_id.Binary(),
-                                         1,
-                                         0,
-                                         std::move(on_messages_received));
+                                         max_batch_size,
+                                         max_batch_delay_ms,
+                                         std::move(on_messages_received),
+                                         std::move(lazy_message_types));
     thread = std::make_unique<std::thread>([this] { io_context.run(); });
 
     auto server_address = BuildAddress("0.0.0.0", port);
@@ -778,6 +899,15 @@ class SyncerTest : public ::testing::Test {
     return *servers.back();
   }
 
+  SyncerServerTest &MakeLazyResourceViewServer(std::string port) {
+    servers.emplace_back(std::make_unique<SyncerServerTest>(
+        port,
+        NodeID::FromRandom(),
+        /*on_messages_received=*/MessagesReceivedCallback{},
+        /*lazy_message_types=*/std::vector<MessageType>{MessageType::RESOURCE_VIEW}));
+    return *servers.back();
+  }
+
  protected:
   void TearDown() override {
     for (auto &s : servers) {
@@ -941,6 +1071,95 @@ TEST_F(SyncerTest, Reconnect) {
         return s2.received_versions[node_id][0] == 1;
       },
       5));
+}
+
+// Tests lazy RESOURCE_VIEW fan-out through a hub, the way raylets connect to the GCS:
+// the hub gets every node's view, but forwards views to a node only after it
+// subscribes, and the subscription survives a reconnect.
+TEST_F(SyncerTest, LazyResourceViewSubscription) {
+  auto &hub = MakeServer("19990");
+  auto &a = MakeLazyResourceViewServer("19991");
+  auto &b = MakeLazyResourceViewServer("19992");
+  const auto hub_id = hub.syncer->GetLocalNodeID();
+  const auto a_id = a.syncer->GetLocalNodeID();
+  const auto b_id = b.syncer->GetLocalNodeID();
+  a.syncer->Connect(hub_id, MakeChannel("19990"));
+  b.syncer->Connect(hub_id, MakeChannel("19990"));
+
+  a.local_versions[0] = 1;
+  b.local_versions[0] = 1;
+  ASSERT_TRUE(hub.WaitUntil(
+      [&]() {
+        return hub.GetReceivedVersions(a_id)[0] == 1 &&
+               hub.GetReceivedVersions(b_id)[0] == 1;
+      },
+      5));
+  // The hub dropped the views for a and b when it received them, since neither had
+  // subscribed.
+  ASSERT_TRUE(a.WaitUntil([&]() { return a.GetReceivedVersions(b_id)[0] == -1; }, 0));
+  ASSERT_TRUE(b.WaitUntil([&]() { return b.GetReceivedVersions(a_id)[0] == -1; }, 0));
+
+  std::atomic<int> snapshots_done = 0;
+  std::atomic<int64_t> view_of_b_at_done = -1;
+  a.syncer->Subscribe(MessageType::RESOURCE_VIEW, [&]() {
+    view_of_b_at_done = a.GetReceivedVersions(b_id)[0].load();
+    ++snapshots_done;
+  });
+  ASSERT_TRUE(a.WaitUntil([&]() { return snapshots_done == 1; }, 5));
+  ASSERT_EQ(1, view_of_b_at_done);
+
+  b.local_versions[0] = 2;
+  ASSERT_TRUE(a.WaitUntil([&]() { return a.GetReceivedVersions(b_id)[0] == 2; }, 5));
+
+  // A reconnect subscribes again without being asked.
+  a.syncer->Disconnect(hub_id);
+  a.syncer->Connect(hub_id, MakeChannel("19990"));
+  ASSERT_TRUE(a.WaitUntil([&]() { return snapshots_done == 2; }, 5));
+  b.local_versions[0] = 3;
+  ASSERT_TRUE(a.WaitUntil([&]() { return a.GetReceivedVersions(b_id)[0] == 3; }, 5));
+
+  // b never subscribed.
+  a.local_versions[0] = 2;
+  ASSERT_TRUE(hub.WaitUntil([&]() { return hub.GetReceivedVersions(a_id)[0] == 2; }, 5));
+  ASSERT_TRUE(b.WaitUntil([&]() { return b.GetReceivedVersions(a_id)[0] == -1; }, 0));
+}
+
+// Tests that the snapshot is applied before its subscribe_done is handled even when
+// instrumented_io_context::dispatch posts instead of running inline, which it does
+// without event stats. The hub batches, so the snapshot and its marker arrive in one
+// batch.
+TEST_F(SyncerTest, LazySubscriptionAppliesSnapshotBeforeDoneWithoutEventStats) {
+  struct RestoreEventStats {
+    ~RestoreEventStats() { RayConfig::instance().event_stats() = event_stats; }
+    const bool event_stats = RayConfig::instance().event_stats();
+  } restore;
+  RayConfig::instance().event_stats() = false;
+  servers.emplace_back(std::make_unique<SyncerServerTest>(
+      "19990",
+      NodeID::FromRandom(),
+      /*on_messages_received=*/MessagesReceivedCallback{},
+      /*lazy_message_types=*/std::vector<MessageType>{},
+      /*max_batch_size=*/100,
+      /*max_batch_delay_ms=*/100));
+  auto &hub = *servers.back();
+  auto &a = MakeLazyResourceViewServer("19991");
+  auto &b = MakeServer("19992");
+  const auto hub_id = hub.syncer->GetLocalNodeID();
+  const auto b_id = b.syncer->GetLocalNodeID();
+  a.syncer->Connect(hub_id, MakeChannel("19990"));
+  b.syncer->Connect(hub_id, MakeChannel("19990"));
+
+  b.local_versions[0] = 1;
+  ASSERT_TRUE(hub.WaitUntil([&]() { return hub.GetReceivedVersions(b_id)[0] == 1; }, 5));
+
+  std::atomic<int> snapshots_done = 0;
+  std::atomic<int64_t> view_of_b_at_done = -1;
+  a.syncer->Subscribe(MessageType::RESOURCE_VIEW, [&]() {
+    view_of_b_at_done = a.GetReceivedVersions(b_id)[0].load();
+    ++snapshots_done;
+  });
+  ASSERT_TRUE(a.WaitUntil([&]() { return snapshots_done == 1; }, 5));
+  ASSERT_EQ(1, view_of_b_at_done);
 }
 
 TEST_F(SyncerTest, Broadcast) {

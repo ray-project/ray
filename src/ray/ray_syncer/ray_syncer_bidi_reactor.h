@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ray/ray_syncer/common.h"
 #include "src/ray/protobuf/ray_syncer.grpc.pb.h"
@@ -103,6 +104,19 @@ class RaySyncerBidiReactor {
     RAY_CHECK(!on_messages_received_);
     on_messages_received_ = std::move(on_messages_received);
   }
+
+  /// Ask the remote to start sending `message_type` on this stream. A no-op unless this
+  /// is a client that opened the stream lazy for `message_type`.
+  virtual void Subscribe(MessageType message_type) {}
+
+  /// Reply to the remote's subscription to `message_type`: send the type from now on,
+  /// starting with `snapshot`, and mark the end of the snapshot.
+  ///
+  /// \param message_type The type the remote subscribed to.
+  /// \param snapshot Every message of `message_type` this node has.
+  virtual void StartSending(
+      MessageType message_type,
+      const std::vector<std::shared_ptr<const RaySyncMessage>> &snapshot) = 0;
 
   /// Return true if it's disconnected.
   std::shared_ptr<bool> IsDisconnected() const { return disconnected_; }

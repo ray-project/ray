@@ -14,6 +14,7 @@
 
 #include "ray/ray_syncer/ray_syncer.h"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -33,14 +34,16 @@ RaySyncer::RaySyncer(instrumented_io_context &io_context,
                      const std::string &local_node_id,
                      size_t max_batch_size,
                      uint64_t max_batch_delay_ms,
-                     MessagesReceivedCallback on_messages_received)
+                     MessagesReceivedCallback on_messages_received,
+                     std::vector<MessageType> lazy_message_types)
     : io_context_(io_context),
       local_node_id_(local_node_id),
       node_state_(std::make_unique<NodeState>()),
       periodical_runner_(std::move(periodical_runner)),
       max_batch_size_(max_batch_size),
       max_batch_delay_ms_(max_batch_delay_ms),
-      on_messages_received_(std::move(on_messages_received)) {
+      on_messages_received_(std::move(on_messages_received)),
+      lazy_message_types_(std::move(lazy_message_types)) {
   stopped_ = std::make_shared<bool>(false);
 }
 
@@ -94,7 +97,7 @@ void RaySyncer::Connect(const std::string &node_id,
             /* local_node_id */ GetLocalNodeID(),
             /* io_context */ io_context_,
             /* message_processor */
-            [this](auto messages) { BroadcastMessages(std::move(messages)); },
+            [this](auto messages) { ConsumeAndBroadcastMessages(std::move(messages)); },
             /* cleanup_cb */
             [this, channel](RaySyncerBidiReactor *bidi_reactor, bool restart) {
               const std::string &remote_node_id = bidi_reactor->GetRemoteNodeID();
@@ -121,9 +124,22 @@ void RaySyncer::Connect(const std::string &node_id,
             },
             /* stub */ std::move(stub),
             /* max_batch_size */ max_batch_size_,
-            /* max_batch_delay_ms */ max_batch_delay_ms_);
+            /* max_batch_delay_ms */ max_batch_delay_ms_,
+            /* lazy_message_types */ lazy_message_types_,
+            /* on_subscribe_done */
+            [this](RaySyncerBidiReactor *, MessageType message_type) {
+              if (on_subscribe_done_[message_type]) {
+                on_subscribe_done_[message_type]();
+              }
+            });
         reactor->SetSelfRef(reactor);
         Connect(reactor);
+        // Subscriptions outlive the connection, so a reconnect subscribes again.
+        for (MessageType message_type : lazy_message_types_) {
+          if (on_subscribe_done_[message_type]) {
+            reactor->Subscribe(message_type);
+          }
+        }
         reactor->StartCall();
       }))
       .get();
@@ -215,14 +231,57 @@ void RaySyncer::BroadcastMessages(
     std::vector<std::shared_ptr<const RaySyncMessage>> messages) {
   io_context_.dispatch(
       [this, messages = std::move(messages)]() mutable {
-        for (const auto &accepted :
-             node_state_->ConsumeSyncMessages(std::move(messages))) {
-          for (auto &reactor : sync_reactors_) {
-            reactor.second->PushToSendingQueue(accepted);
-          }
-        }
+        ConsumeAndBroadcastMessages(std::move(messages));
       },
       "RaySyncer.BroadcastMessages");
+}
+
+void RaySyncer::ConsumeAndBroadcastMessages(
+    std::vector<std::shared_ptr<const RaySyncMessage>> messages) {
+  for (const auto &accepted : node_state_->ConsumeSyncMessages(std::move(messages))) {
+    for (auto &reactor : sync_reactors_) {
+      reactor.second->PushToSendingQueue(accepted);
+    }
+  }
+}
+
+void RaySyncer::Subscribe(MessageType message_type,
+                          std::function<void()> on_subscribe_done) {
+  RAY_CHECK(on_subscribe_done);
+  RAY_CHECK(std::find(lazy_message_types_.begin(),
+                      lazy_message_types_.end(),
+                      message_type) != lazy_message_types_.end())
+      << "Message type " << message_type << " is not lazy.";
+  io_context_.dispatch(
+      [this, message_type, on_subscribe_done = std::move(on_subscribe_done)]() mutable {
+        if (on_subscribe_done_[message_type]) {
+          return;
+        }
+        on_subscribe_done_[message_type] = std::move(on_subscribe_done);
+        for (auto &[_, reactor] : sync_reactors_) {
+          reactor->Subscribe(message_type);
+        }
+      },
+      "RaySyncer.Subscribe");
+}
+
+void RaySyncer::HandleSubscribe(RaySyncerBidiReactor *reactor, MessageType message_type) {
+  RAY_LOG(DEBUG).WithField(NodeID::FromBinary(reactor->GetRemoteNodeID()))
+      << "Node subscribed to message type " << message_type << ".";
+  reactor->StartSending(message_type, GetSnapshot(message_type));
+}
+
+std::vector<std::shared_ptr<const RaySyncMessage>> RaySyncer::GetSnapshot(
+    MessageType message_type) const {
+  std::vector<std::shared_ptr<const RaySyncMessage>> snapshot;
+  const auto &view = node_state_->GetClusterView();
+  snapshot.reserve(view.size());
+  for (const auto &[_, messages] : view) {
+    if (const auto &message = messages[message_type]) {
+      snapshot.push_back(message);
+    }
+  }
+  return snapshot;
 }
 
 SyncStreamReactor *RaySyncerService::StartSync(grpc::CallbackServerContext *context) {
@@ -231,7 +290,9 @@ SyncStreamReactor *RaySyncerService::StartSync(grpc::CallbackServerContext *cont
       syncer_.GetIOContext(),
       syncer_.GetLocalNodeID(),
       /*message_processor=*/
-      [this](auto messages) mutable { syncer_.BroadcastMessages(std::move(messages)); },
+      [this](auto messages) mutable {
+        syncer_.ConsumeAndBroadcastMessages(std::move(messages));
+      },
       /*cleanup_cb=*/
       [this](RaySyncerBidiReactor *bidi_reactor, bool reconnect) mutable {
         // No need to reconnect for server side.
@@ -258,7 +319,11 @@ SyncStreamReactor *RaySyncerService::StartSync(grpc::CallbackServerContext *cont
       /*auth_token=*/auth_token_,
       /*auth_token_validator=*/auth_token_validator_,
       /*max_batch_size=*/syncer_.max_batch_size_,
-      /*max_batch_delay_ms=*/syncer_.max_batch_delay_ms_);
+      /*max_batch_delay_ms=*/syncer_.max_batch_delay_ms_,
+      /*on_subscribe=*/
+      [this](RaySyncerBidiReactor *bidi_reactor, MessageType message_type) {
+        syncer_.HandleSubscribe(bidi_reactor, message_type);
+      });
   RAY_LOG(DEBUG).WithField(NodeID::FromBinary(reactor->GetRemoteNodeID()))
       << "Get connection";
 
