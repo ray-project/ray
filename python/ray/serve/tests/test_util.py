@@ -116,6 +116,11 @@ def test_numpy_encoding():
     assert json.loads(
         json.dumps(jsonable_encoder(large_uints, custom_encoder=serve_encoders))
     ) == [2**63, 2**64 - 1]
+    # The scalar encoder must keep them exact too.
+    for large_uint in (np.uint64(2**63), np.uint64(2**64 - 1)):
+        assert json.loads(
+            json.dumps(jsonable_encoder(large_uint, custom_encoder=serve_encoders))
+        ) == int(large_uint)
 
 
 @serve.deployment
