@@ -552,5 +552,75 @@ class TestGracefulShutdownIsIdempotent:
         assert finished == [True]
 
 
+class TestShutdownHealthAndRecoveryConsistency:
+    """Shutting-down/quiescing replicas must fail health checks and report
+    shutdown state during controller recovery without re-running health checks."""
+
+    @pytest.mark.asyncio
+    async def test_check_health_fails_when_shutting_down_or_quiescing(self):
+        fake = MagicMock()
+        fake._shutting_down = True
+        fake._quiescing = False
+        fake._healthy = True
+        fake._is_shutting_down = lambda: Replica._is_shutting_down(fake)
+
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await Replica.check_health(fake)
+        assert fake._healthy is False
+        fake._user_callable_wrapper.call_user_health_check.assert_not_called()
+
+        fake._shutting_down = False
+        fake._quiescing = True
+        fake._healthy = True
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await Replica.check_health(fake)
+        assert fake._healthy is False
+
+    @pytest.mark.asyncio
+    async def test_check_health_does_not_flip_healthy_when_shutdown_races(self):
+        """If shutdown begins while user check_health() is awaiting, _healthy
+        must stay False and check_health() must fail."""
+        fake = MagicMock()
+        fake._shutting_down = False
+        fake._quiescing = False
+        fake._healthy = True
+        fake._is_shutting_down = lambda: Replica._is_shutting_down(fake)
+
+        async def user_health_check():
+            fake._shutting_down = True
+
+        fake._user_callable_wrapper.call_user_health_check = user_health_check
+
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await Replica.check_health(fake)
+        assert fake._healthy is False
+
+    @pytest.mark.asyncio
+    async def test_perform_graceful_shutdown_marks_shutting_down_synchronously(self):
+        """perform_graceful_shutdown sets _shutting_down=True and _healthy=False
+        before yielding to the event loop."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def body():
+            started.set()
+            await release.wait()
+
+        fake = MagicMock()
+        fake._shutting_down = False
+        fake._healthy = True
+        fake._graceful_shutdown_task = None
+        fake._event_loop = asyncio.get_running_loop()
+        fake._perform_graceful_shutdown = body
+
+        task = asyncio.create_task(Replica.perform_graceful_shutdown(fake))
+        # Before body() even runs (first yield only starts perform_graceful_shutdown)
+        await asyncio.sleep(0)
+        assert fake._shutting_down is True
+        assert fake._healthy is False
+        release.set()
+        await task
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-s", __file__]))

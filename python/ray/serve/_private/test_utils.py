@@ -115,6 +115,10 @@ dead_replicas_context: Set[ReplicaID] = set()
 # the controller during recovery, simulating the case where a previous
 # controller crashed before the actor finished its initial setup.
 uninitialized_replicas_context: Set[ReplicaID] = set()
+# Replicas registered in this set will report `is_shutting_down=True` during
+# controller recovery, simulating actors that were already draining or waiting
+# at the gang shutdown barrier when the previous controller restarted.
+shutting_down_replicas_context: Set[ReplicaID] = set()
 replica_rank_context: Dict[str, Optional[ReplicaRank]] = {}
 
 
@@ -780,6 +784,9 @@ class MockReplicaActorWrapper:
         # observed asynchronously in `check_ready()`. Tests register
         # uninitialized replicas via `uninitialized_replicas_context`.
         self._unrecoverable = self.replica_id in uninitialized_replicas_context
+        self._is_shutting_down_on_recover = (
+            self.replica_id in shutting_down_replicas_context
+        )
         return True
 
     def check_ready(self) -> Tuple[ReplicaStartupStatus, Optional[str]]:
@@ -799,6 +806,8 @@ class MockReplicaActorWrapper:
             self.recovering = False
             self.started = True
             self.version = self.version_to_be_fetched_from_actor
+            if self._is_shutting_down_on_recover:
+                return ReplicaStartupStatus.SHUTTING_DOWN, None
         return ready, None
 
     def resource_requirements(self) -> Tuple[str, str]:
