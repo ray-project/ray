@@ -3,10 +3,12 @@ import pickle
 import sys
 import threading
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, Optional, Tuple
 
 import pytest
 from fastapi import FastAPI
+from packaging.version import Version
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
@@ -851,6 +853,10 @@ async def test_user_loop_watchdog_started_when_sync_in_threadpool(monkeypatch):
     assert w._user_loop_probe_task is None
 
 
+@pytest.mark.skipif(
+    Version(package_version("anyio")) < Version("4.16.0"),
+    reason="Older versions of anyio can lose threads, so Serve doesn't reuse them.",
+)
 @pytest.mark.asyncio
 async def test_sync_methods_reuse_threads():
     class NativeThreadID:

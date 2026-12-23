@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
+from importlib.metadata import version as package_version
 from typing import (
     Any,
     AsyncGenerator,
@@ -42,6 +43,7 @@ import grpc
 import starlette.responses
 from anyio import to_thread
 from fastapi import Request
+from packaging.version import Version
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ray
@@ -3761,6 +3763,12 @@ class UserCallableWrapper:
                 # The monitor is always set on this (separate-thread) branch.
                 # pyrefly: ignore[missing-attribute]
                 self._user_code_loop_monitor.start(self._user_code_event_loop)
+                if Version(package_version("anyio")) < Version("4.16.0"):
+                    # These versions never reuse a thread whose call was cancelled before
+                    # it started (https://github.com/agronholm/anyio/issues/1352). So let
+                    # every thread end with the request that started it.
+                    self._user_code_event_loop.run_forever()
+                    return
                 # Run a main task that never ends, instead of using `run_forever`.
                 # anyio keeps its threads for reuse until the main task ends. Without
                 # one, each thread is stopped when the request that started it ends.
