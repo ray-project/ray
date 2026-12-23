@@ -923,9 +923,9 @@ def test_decide_caps_a_step_upscale_at_half_of_the_free_room(free_cpu, expected)
     assert (_delta(decisions[op]), decisions[op].unmet) == (expected, 5 - expected)
 
 
-def test_decide_does_not_cap_an_upscale_to_min_size_at_the_free_share():
+def test_decide_does_not_cap_an_upscale_to_min_size():
     """An op below its min size is owed the whole gap, not a step, so the
-    free share does not cut it."""
+    step upscale cap does not cut it."""
     op = _op("op", current=0, min_size=4)
     policy, _ = _policy([op])
 

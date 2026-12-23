@@ -1,7 +1,7 @@
 ---
 paths:
-  - "src/ray/**/*.h"
-  - "src/ray/**/*.cc"
+  - "**/*.h"
+  - "**/*.cc"
 ---
 <!-- C++ core code style — derived from docs.ray.io/en/master/ray-contribute/getting-involved.html -->
 <!-- Source of truth: Google C++ style guide + project-specific conventions -->

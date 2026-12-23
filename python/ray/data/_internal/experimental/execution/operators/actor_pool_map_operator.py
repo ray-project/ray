@@ -761,9 +761,25 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def _on_withheld_outputs_released(self, refs: List["BlockRef"]) -> None:
         # Still charged (the queued child input holds them), just no longer
         # withheld: the child's consumption uncharges them later.
+        self._clear_withheld_marks(refs)
+
+    def _clear_withheld_marks(self, refs: List["BlockRef"]) -> None:
+        """Clear the withheld mark of each block, then re-sync the actors that
+        produced them.
+
+        Args:
+            refs: The blocks that lineage reconstruction no longer withholds.
+        """
+        producers: Set[ActorId] = set()
         for ref in refs:
             self.resource_bank.on_output_released(ref=ref)
-            self._withheld_producer.pop(_ref_hex(ref), None)
+            producer = self._withheld_producer.pop(_ref_hex(ref), None)
+            if producer is not None:
+                producers.add(producer)
+        # The pool caches whether an actor is backpressured without its withheld
+        # outputs, and these blocks now count toward that.
+        for producer in producers:
+            self.actor_pool.on_output_budget_changed(producer)
 
     @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -774,11 +790,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for held in self._iter_reconstruction_outputs()
             for ref in held.block_refs
         }
-        for entry in bundle.blocks:
-            if _ref_hex(entry.ref) in still_withheld:
-                continue
-            self.resource_bank.on_output_released(ref=entry.ref)
-            self._withheld_producer.pop(_ref_hex(entry.ref), None)
+        self._clear_withheld_marks(
+            [ref for ref in bundle.block_refs if _ref_hex(ref) not in still_withheld]
+        )
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override
@@ -810,12 +824,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Breakdown of actor counts per node, pendings included (at their
         target node). Part of the ResourceBank's ``ActorPoolOperator``
         protocol."""
-        counts = {
-            node_id: Counter(status_counts)
-            for node_id, status_counts in (
-                self.actor_pool.running_actor_status_counts_by_node().items()
-            )
-        }
+        # Already a copy, so the pendings can be added to it.
+        counts = self.actor_pool.running_actor_status_counts_by_node()
         for (
             node_id,
             pending_ids,
@@ -1612,16 +1622,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 return True
         return False
 
-    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
-        """Return how many bytes to pull from streaming generators."""
+    def task_actor_id(self, task_idx: int) -> ActorId:
+        """The actor running the task ``task_idx``."""
         ray_task_id = self._task_ray_id.get(task_idx)
         actor_id = self.resource_bank.get_actor_id_from_task_id(
             op=self, task_id=ray_task_id
         )
         assert actor_id is not None
+        return actor_id
+
+    def task_pull_request(self, task_idx: int) -> TaskPullRequest:
+        """Return how many bytes to pull from streaming generators."""
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self.actor_pool.output_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(self.task_actor_id(task_idx))
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their
@@ -1684,7 +1698,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Output backpressure here leaves out outputs that lineage
         reconstruction withholds: they wait for the plan's other tasks, not
         for this op's consumers, so holding the op's size doesn't free them.
-        Task dispatch still counts them.
+        Task dispatch still counts them. Reads the pool's cached answer rather
+        than recomputing every actor's pull budget.
         """
         conc = self.actor_pool.slots_per_actor()
         limit = self.actor_pool.tasks_in_flight_limit()

@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
@@ -41,7 +42,11 @@ from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
     MapTransformer,
 )
-from ray.data._internal.execution.resource_bank import LiveObjStore, ResourceBankBase
+from ray.data._internal.execution.resource_bank import (
+    ActorOutputCounts,
+    LiveObjStore,
+    ResourceBankBase,
+)
 from ray.data._internal.experimental.execution.operators import (
     actor_pool as pool_mod,
     actor_pool_map_operator as op_mod,
@@ -602,9 +607,13 @@ class TestExperimentalActorPool(unittest.TestCase):
         actor_id = pool.get_actor_logical_id(actor)
         backpressured = {"value": True}
         with mock.patch.object(
-            pool, "is_output_backpressured", lambda _id: backpressured["value"]
+            pool,
+            "_recompute_output_backpressure",
+            lambda _id: (backpressured["value"], backpressured["value"]),
         ):
-            pool.refresh_actor_state()
+            # An idle actor's budget changes only through its outputs, which
+            # report it; ``refresh_actor_state`` re-syncs only busy actors.
+            pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
             # Its output is consumed: budget freed.
@@ -617,6 +626,79 @@ class TestExperimentalActorPool(unittest.TestCase):
             pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
+    def test_releasing_withheld_outputs_resyncs_idle_producer(self):
+        """Releasing a withheld output makes it count toward its producer's
+        backpressure. An idle producer must be re-synced right away, because
+        ``refresh_actor_state`` skips idle actors."""
+        for path in ("released", "enqueued"):
+            with self.subTest(path=path):
+                pool = self._create_pool()
+                actor = self._add_ready_actor(pool)
+                actor_id = pool.get_actor_logical_id(actor)
+                bundle = _make_bundle(1000)
+                ref = cast(Any, bundle.block_refs[0])
+                bank = cast(Any, pool.resource_bank)
+                # The withheld output alone uses up the actor's budget.
+                withheld = LiveObjStore(
+                    num_pulled_output_bytes=2**62,
+                    num_pulled_output_blocks=1,
+                    num_withheld_output_bytes=2**62,
+                    num_withheld_output_blocks=1,
+                )
+                bank.live_by_actor[actor_id] = withheld
+
+                def release(*, ref):
+                    bank.live_by_actor[actor_id] = replace(
+                        withheld,
+                        num_withheld_output_bytes=0,
+                        num_withheld_output_blocks=0,
+                    )
+
+                bank.on_output_released = release
+                op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+                op._actor_pool = pool
+                op._resource_bank = bank
+                op._reconstruction_outputs = {}
+                op._withheld_producer = {ref.hex(): actor_id}
+                pool.on_output_budget_changed(actor_id)
+                assert pool.is_output_backpressured(actor_id)
+                assert not pool.is_output_backpressured(actor_id, count_withheld=False)
+
+                if path == "released":
+                    op._on_withheld_outputs_released([ref])
+                else:
+                    # Only the re-sync matters here, not the output queue.
+                    with mock.patch.object(
+                        op_mod.ActorPoolMapOperator, "_enqueue_reconstruction_output"
+                    ):
+                        op._enqueue_reconstruction_output(bundle, 0)
+
+                assert pool.is_output_backpressured(actor_id, count_withheld=False)
+                assert op._withheld_producer == {}
+
+    def test_status_counts_by_node_follow_registration_status_and_release(self):
+        """The per-node status histogram is kept as actors join, change status
+        and leave, and a node drops out with its last actor."""
+        pool = self._create_pool(max_tasks_in_flight=2, max_size=3)
+        self._add_ready_actor(pool, "node1")
+        busy = self._add_ready_actor(pool, "node1")
+        self._add_ready_actor(pool, "node2")
+        pool.on_task_submitted(busy, _make_bundle(100))
+        assert pool.running_actor_status_counts_by_node() == {
+            "node1": Counter({ActorStatus.IDLE: 1, ActorStatus.ACTIVE: 1}),
+            "node2": Counter({ActorStatus.IDLE: 1}),
+        }
+
+        # Draining node2's idle actor, then tearing it down, removes node2.
+        pool.scale(ScaleDownRequest.on_nodes(("node2",), force=True, reason="test"))
+        assert pool.running_actor_status_counts_by_node()["node2"] == Counter(
+            {ActorStatus.DRAINING: 1}
+        )
+        pool.refresh_actor_state()
+        assert pool.running_actor_status_counts_by_node() == {
+            "node1": Counter({ActorStatus.IDLE: 1, ActorStatus.ACTIVE: 1}),
+        }
+
     def test_output_backpressured_counts_follow_status_and_tasks(self):
         """The serving count covers IDLE / ACTIVE actors; the active count
         covers actors with tasks in flight, DRAINING ones included, since
@@ -626,7 +708,9 @@ class TestExperimentalActorPool(unittest.TestCase):
         busy = self._add_ready_actor(pool)
         busy_id = pool.get_actor_logical_id(busy)
         with mock.patch.object(
-            pool, "is_output_backpressured", lambda actor_id: actor_id == busy_id
+            pool,
+            "_recompute_output_backpressure",
+            lambda actor_id: (actor_id == busy_id, actor_id == busy_id),
         ):
             pool.on_task_submitted(busy, _make_bundle(100))
             pool.refresh_actor_state()
@@ -2260,12 +2344,13 @@ def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
         op._on_actor_init_death(ray.exceptions.RuntimeEnvSetupError("bad pip"))
 
 
-def test_data_default_scheduling_strategy_never_reaches_actors():
-    """Under the actor-only backend the sizer owns placement, so a default
-    ``scheduling_strategy`` string ("SPREAD") must never reach ``ray.remote``
-    -- neither on a sizer-targeted creation nor on an untargeted one.
+def test_default_scheduling_strategy_never_reaches_actors():
+    """Under the actor-only backend the sizer owns placement, so an op with no
+    ``scheduling_strategy`` gets none from Ray Data's default either: an
+    untargeted creation passes none to ``ray.remote``, and a sizer-targeted
+    one passes the sizer's placement.
     """
-    op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": "SPREAD"})
+    op = _make_actor_op({"num_cpus": 1})
     assert "scheduling_strategy" not in op._ray_remote_args
     # Untargeted creation: nothing leaks through.
     assert "scheduling_strategy" not in op._merge_ray_remote_args()
@@ -2480,22 +2565,23 @@ def test_slot_usage_leaves_out_actors_blocked_only_by_withheld_outputs():
 def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, expected):
     """Withheld outputs count as pulled; leaving them out gives back their
     bytes and blocks."""
-    live = SimpleNamespace(
+    live = LiveObjStore(
         num_pulled_output_bytes=100,
         num_pulled_output_blocks=4,
-        num_prebuffered_output_bytes=0,
-        num_prebuffered_output_blocks=0,
         num_withheld_output_bytes=60,
         num_withheld_output_blocks=3,
     )
     pool = cast(Any, object.__new__(_ExperimentalActorPool))
-    pool._resource_bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    pool._resource_bank = SimpleNamespace(
+        get_actor_output_counts=lambda actor_id: ActorOutputCounts.from_live(live)
+    )
     pool.output_bytes_limit = lambda actor_id: 100
     pool.output_count_limit = lambda actor_id: 4
 
     budget = pool.output_pull_budget("a", count_withheld=count_withheld)
     assert (budget.bytes_to_read, budget.blocks_to_read) == expected
-    assert pool.is_output_backpressured("a", count_withheld=count_withheld) is (
+    backpressured, without_withheld = pool._recompute_output_backpressure("a")
+    assert (backpressured if count_withheld else without_withheld) is (
         expected == (0, 0)
     )
 

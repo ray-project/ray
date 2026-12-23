@@ -66,7 +66,7 @@ class _OpSteps:
     # Whether an upscale step has landed since the steps started.
     has_upscaled: bool = False
     # Whether the last upscale landed fewer actors than its step asked for.
-    last_upscale_cut: bool = False
+    last_upscale_incomplete: bool = False
 
 
 class StepSizes:
@@ -135,7 +135,7 @@ class StepSizes:
                 steps.upscale_fraction = self._next_step_fraction(
                     op=op, direction=Direction.UP
                 )
-                steps.last_upscale_cut = moved < asked
+                steps.last_upscale_incomplete = moved < asked
                 steps.has_upscaled = True
             case Direction.DOWN:
                 assert before > 0
@@ -162,7 +162,7 @@ class StepSizes:
         if steps.last is None:
             return step
         if steps.last is direction:
-            if direction is Direction.UP and steps.last_upscale_cut:
+            if direction is Direction.UP and steps.last_upscale_incomplete:
                 return step
             return min(step * 2, most)
         if direction is Direction.UP and not steps.has_upscaled:

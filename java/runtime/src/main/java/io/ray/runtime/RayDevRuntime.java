@@ -40,7 +40,9 @@ public class RayDevRuntime extends AbstractRayRuntime {
     }
 
     updateSessionDir(rayConfig);
-    JniUtils.loadLibrary(rayConfig.sessionDir, BinaryFileUtil.CORE_WORKER_JAVA_LIBRARY, true);
+    // Load from a private temp dir. The session dir has a predictable name under the world-writable
+    // /tmp/ray, so other local users could plant a library there.
+    JniUtils.loadLibrary(BinaryFileUtil.CORE_WORKER_JAVA_LIBRARY, true);
 
     taskExecutor = new LocalModeTaskExecutor(this);
     workerContext = new LocalModeWorkerContext(rayConfig.getJobId());

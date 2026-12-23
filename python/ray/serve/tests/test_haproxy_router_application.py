@@ -635,6 +635,7 @@ async def test_forwards_cors_preflight_headers(router_cluster):
         f"{url}/v1/chat/completions",
         headers={
             "Origin": "https://example.com",
+            "Sec-Fetch-Site": "cross-site",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "authorization,content-type",
         },
@@ -645,6 +646,9 @@ async def test_forwards_cors_preflight_headers(router_cluster):
     assert resp.headers["access-control-allow-origin"] == "https://example.com"
     call_headers = router.calls[-1]["headers"]
     assert call_headers["origin"] == "https://example.com"
+    # The router can't tell same-origin from cross-site requests without these.
+    assert call_headers["sec-fetch-site"] == "cross-site"
+    assert call_headers["x-forwarded-host"] == url.removeprefix("http://")
     assert call_headers["access-control-request-method"] == "POST"
     assert (
         call_headers["access-control-request-headers"] == "authorization,content-type"

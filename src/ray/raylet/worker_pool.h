@@ -674,14 +674,28 @@ class WorkerPool : public WorkerPoolInterface {
   /// Note: "DisconnectWorker * 3" means that three workers are disconnected. And we
   /// assume that the worker process has tree worker instances totally.
 
-  /// Create runtime env asynchronously by runtime env agent.
+  /// Create runtime env asynchronously via the runtime env agent and increment its ref.
+  ///
+  /// \param serialized_runtime_env JSON-serialized runtime env specification.
+  /// \param runtime_env_config Setup configuration (such as timeouts and eager install).
+  /// \param job_id ID of the job requesting the runtime env.
+  /// \param callback Invoked on completion with success flag, serialized context, and
+  ///     error message.
+  /// \param source_process Caller tag used for reference tracking and fork server gating
+  ///     (e.g., "raylet", "raylet_eager_install", or "raylet_no_fork_server").
   void GetOrCreateRuntimeEnv(const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
                              const JobID &job_id,
-                             const GetOrCreateRuntimeEnvCallback &callback);
+                             const GetOrCreateRuntimeEnvCallback &callback,
+                             const std::string &source_process = "raylet");
 
-  /// Delete runtime env asynchronously by runtime env agent.
-  void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env);
+  /// Delete runtime env asynchronously via the runtime env agent by dropping one ref.
+  ///
+  /// \param serialized_runtime_env JSON-serialized runtime env specification.
+  /// \param source_process Caller tag matching the corresponding GetOrCreateRuntimeEnv
+  ///     call.
+  void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
+                                  const std::string &source_process = "raylet");
 
   const ProcessInterface &AddWorkerProcess(
       State &state,
