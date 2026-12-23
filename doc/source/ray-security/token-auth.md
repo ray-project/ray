@@ -57,7 +57,9 @@ Ray transmits the authentication token as an HTTP header, which is transmitted i
 Don't expose Ray clusters directly to the internet without encryption. Tokens alone don't protect against network eavesdropping.
 :::
 
+:::{warning}
 Token authentication doesn't cover the {ref}`Ray Distributed Debugger <ray-distributed-debugger>`. When a task pauses in the debugger, its worker opens a debugger port on the node's IP address without authentication, and anyone who can reach that address can run code in the worker. The legacy debugger behaves the same way when you start a node with `ray start --ray-debugger-external`. Use the debugger only on clusters whose nodes are reachable by trusted users alone.
+:::
 
 Tokens have the following properties:
 
