@@ -8,3 +8,4 @@ paths:
 - Use @pytest.mark.parametrize to cover multiple cases in a single test function, reducing duplication
 - Extract common test setup/teardown into reusable helper functions
 - Use @classmethod setUpClass/tearDownClass to reuse Ray clusters across test suites (avoids ~4.4s startup per test)
+- In a `tests/` directory that has a `unit/` subdirectory, put tests of pure Python logic in `tests/unit/`, and only those. A test there must not use a `ray_start_*` fixture, call `ray.*` APIs that need a cluster (`ray.init()`, `ray.put()`, `ray.get()`), depend on heavy external resources such as large downloads or network access, or use `time.sleep()` or other nondeterminism.
