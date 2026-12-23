@@ -51,6 +51,17 @@ def mock_autoscaling_coordinator(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def mock_free_resources(monkeypatch):
+    """By default no node's usage is known, so the reserved resources are used as is."""
+    mock = MagicMock(return_value=None)
+    monkeypatch.setattr(
+        "ray.train.v2._internal.execution.scaling_policy.elastic._get_free_resources_per_node",
+        mock,
+    )
+    return mock
+
+
+@pytest.fixture(autouse=True)
 def patch_ray_get():
     with patch(
         "ray.get",
@@ -177,6 +188,78 @@ def test_min_workers_zero_does_not_resize_to_zero_workers():
         worker_group_status=_get_mock_worker_group_status(2),
     )
     assert isinstance(decision, NoopDecision)
+
+
+def _make_policy(min_workers: int = 1, max_workers: int = 4):
+    scaling_config = ScalingConfig(
+        num_workers=(min_workers, max_workers),
+        resources_per_worker={"CPU": 1},
+        elastic_resize_monitor_interval_s=0.0,
+    )
+    policy = ElasticScalingPolicy(scaling_config)
+    _start_scaling_policy(policy)
+    return policy
+
+
+@patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
+def test_non_running_decision_uses_free_resources(mock_free_resources):
+    """Resources that other workloads use are not counted: the coordinator reserves
+    2 CPUs on a node, but only 1 is unused."""
+    policy = _make_policy(min_workers=1, max_workers=4)
+    policy._autoscaling_coordinator._reserved_resources = {"n0": {"CPU": 2}}
+
+    mock_free_resources.return_value = {"n0": {"CPU": 1}}
+    decision = policy.make_decision_for_non_running_worker_group()
+    assert isinstance(decision, ResizeDecision)
+    assert decision.num_workers == 1
+
+    # The other workload released its resources.
+    mock_free_resources.return_value = {"n0": {"CPU": 2}}
+    decision = policy.make_decision_for_non_running_worker_group()
+    assert decision.num_workers == 2
+
+
+@patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
+def test_non_running_decision_waits_when_min_workers_do_not_fit(mock_free_resources):
+    policy = _make_policy(min_workers=2, max_workers=4)
+    policy._autoscaling_coordinator._reserved_resources = {"n0": {"CPU": 4}}
+    mock_free_resources.return_value = {"n0": {"CPU": 1}}
+
+    decision = policy.make_decision_for_non_running_worker_group()
+    assert isinstance(decision, NoopDecision)
+
+
+@patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
+def test_non_running_decision_ignores_nodes_without_free_resources(
+    mock_free_resources,
+):
+    """A node missing from the free resources (e.g. it just died) has none."""
+    policy = _make_policy(min_workers=1, max_workers=4)
+    policy._autoscaling_coordinator._reserved_resources = {
+        "n0": {"CPU": 2},
+        "n1": {"CPU": 2},
+    }
+    mock_free_resources.return_value = {"n1": {"CPU": 2}}
+
+    decision = policy.make_decision_for_non_running_worker_group()
+    assert decision.num_workers == 2
+
+
+@patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
+def test_running_decision_does_not_use_free_resources(mock_free_resources):
+    """The running workers use resources themselves, so the free resources would
+    undercount what the group can have."""
+    policy = _make_policy(min_workers=1, max_workers=4)
+    policy._autoscaling_coordinator._reserved_resources = {"n0": {"CPU": 3}}
+    mock_free_resources.return_value = {"n0": {"CPU": 0}}
+
+    decision = policy.make_decision_for_running_worker_group(
+        worker_group_state=_get_mock_worker_group_state(1, time_monotonic()),
+        worker_group_status=_get_mock_worker_group_status(1),
+    )
+    assert isinstance(decision, ResizeDecision)
+    assert decision.num_workers == 3
+    mock_free_resources.assert_not_called()
 
 
 def test_before_controller_abort():
