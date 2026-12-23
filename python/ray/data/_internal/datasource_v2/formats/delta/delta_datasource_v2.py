@@ -57,6 +57,8 @@ from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DataSourceWithMetadata,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_schema
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import (
@@ -200,8 +202,15 @@ def check_delta_table_is_readable(
         RuntimeError: If the table declares deletion vectors.
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
+        UntrustedUnpicklingError: If the schema declares a pickled-object
+            column, top-level or nested.
     """
     check_column_mapping(metadata.configuration)
+    # The read schema comes from the log, which no footer check sees. A
+    # pickled-object type declared there would make the files' plain bytes
+    # unpickle on access.
+    with forbid_untrusted_unpickling():
+        raise_on_pickle_object_schema(schema)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
         raise deletion_vectors_error(

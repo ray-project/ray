@@ -1,5 +1,10 @@
 # Bugbot Rules
 
+## Rule: Read schemas from table metadata
+- If a change makes a reader take its read schema from table metadata (a Delta log, a catalog or a manifest) rather than from file footers, and doesn't call `raise_on_pickle_object_schema` on that schema inside `forbid_untrusted_unpickling()` where it's converted to Arrow, post:
+
+> ⚠️ This schema doesn't come from file footers, so the unpickling guard never parses it. If it declares `ray.data.arrow_pickled_object` (also nested in a struct or list), the reader casts the files' plain bytes to that type and reading a row unpickles them. Check the schema with `raise_on_pickle_object_schema` inside `forbid_untrusted_unpickling()` where it's converted.
+
 ## Rule: Unpickling in Ray Data readers
 - If Ray Data code calls a datasource's or reader's `get_read_tasks` or `estimate_inmemory_data_size` directly instead of `guarded_get_read_tasks` / `guarded_estimate_inmemory_data_size`, post:
 
