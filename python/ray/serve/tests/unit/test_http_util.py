@@ -217,10 +217,11 @@ class TestASGIResponseQueue:
         [
             END,
             {"type": "http.response.body", "body": b"more_body defaults to False"},
+            {"type": "http.response.body", "body": None},
             {"type": "http.response.trailers", "headers": []},
             chunk(b"x" * ASGIResponseQueue.MAX_GATHERED_BYTES),
         ],
-        ids=["end", "end_by_default", "trailers", "large_chunk"],
+        ids=["end", "end_by_default", "none_body", "trailers", "large_chunk"],
     )
     async def test_gathers_chunks_after_the_first(self, threadsafe: bool, last: dict):
         queue = ASGIResponseQueue(
@@ -485,6 +486,31 @@ class TestASGIResponseQueue:
             queue.put(message)
         queue.put(END)
         assert await next_batch(batches) == [chunk(b"b"), chunk(b"c"), END]
+
+    @pytest.mark.parametrize("as_view", [False, True], ids=["bytearray", "memoryview"])
+    async def test_app_may_refill_a_buffer(self, threadsafe: bool, as_view: bool):
+        queue = ASGIResponseQueue(
+            batching=ResponseBatching(NEVER_S), threadsafe=threadsafe
+        )
+        batches = queue.batches(asyncio.get_running_loop().create_future())
+
+        buffer = bytearray(1)
+        message = chunk(memoryview(buffer) if as_view else buffer)
+
+        def put(body: bytes):
+            buffer[:] = body
+            queue.put(message)
+            buffer[:] = b"x"
+
+        put(b"a")
+        received = await next_batch(batches)
+        put(b"b")
+        put(b"c")
+        queue.put(END)
+        received += await next_batch(batches)
+        # The replica pickles each batch, and pickle can't take a memoryview.
+        received = pickle.loads(pickle.dumps(received))
+        assert received == [chunk(b"a"), chunk(b"b"), chunk(b"c"), END]
 
 
 @pytest.mark.asyncio

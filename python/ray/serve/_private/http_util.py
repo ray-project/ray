@@ -413,10 +413,14 @@ class ASGIResponseQueue:
 
         Args:
             message: An ASGI response message. The app may reuse the dict
-                after this call returns.
+                and its body's buffer after this call returns.
         """
         message = dict(message)
-        size = len(message.get("body", b""))
+        body = message.get("body")
+        if isinstance(body, (bytearray, memoryview)):
+            # The app may refill its buffer, and pickle can't take a memoryview.
+            body = message["body"] = bytes(body)
+        size = len(body or b"")
         more_body = _has_more_body(message)
         with self._lock:
             self._messages.append(message)
