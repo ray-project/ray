@@ -1,6 +1,7 @@
 import ctypes
 import logging
 import os
+import re
 import sys
 from typing import List, Optional, Tuple
 
@@ -145,6 +146,19 @@ def _get_gpu_names() -> List[str]:
         return []
 
 
+# Arc Pro names end in "Graphics" (e.g. "Intel(R) Arc(TM) Pro B50 Graphics"), so
+# the model number is not one of the last two words.
+_ARC_PRO_NAME_PATTERN = re.compile(r"Arc(?:\(TM\))?\s+Pro\s+(B\d+)", re.IGNORECASE)
+
+
+def _accelerator_type_from_device_name(device_name: str) -> str:
+    """Map a SYCL / Level Zero device name to a Ray accelerator type."""
+    arc_pro = _ARC_PRO_NAME_PATTERN.search(device_name)
+    if arc_pro:
+        return f"Intel-GPU-Arc-Pro-{arc_pro.group(1).upper()}"
+    return "Intel-GPU-" + "-".join(device_name.split(" ")[-2:])
+
+
 class IntelGPUAcceleratorManager(AcceleratorManager):
     """Intel GPU accelerators."""
 
@@ -188,13 +202,15 @@ class IntelGPUAcceleratorManager(AcceleratorManager):
         Example:
             name: 'Intel(R) Data Center GPU Max 1550'
             return name: 'Intel-GPU-Max-1550'
+            name: 'Intel(R) Arc(TM) Pro B50 Graphics'
+            return name: 'Intel-GPU-Arc-Pro-B50'
         Returns:
             A string representing the name of Intel GPU type.
         """
         names = _get_gpu_names()
         if not names:
             return None
-        return "Intel-GPU-" + "-".join(names[0].split(" ")[-2:])
+        return _accelerator_type_from_device_name(names[0])
 
     @staticmethod
     def validate_resource_request_quantity(
