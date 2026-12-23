@@ -26,6 +26,19 @@ INCLUDE_PATHS_COLUMN_NAME = "path"
 ROW_HASH_COLUMN_NAME = "row_hash"
 
 
+def _add_synthesized_columns_to_schema(
+    schema: pa.Schema, synthesized_columns
+) -> pa.Schema:
+    for column in synthesized_columns:
+        index = schema.get_field_index(column.name)
+        field = pa.field(column.name, column.type)
+        if index == -1:
+            schema = schema.append(field)
+        elif schema.field(index).type != column.type:
+            schema = schema.set(index, field)
+    return schema
+
+
 def _compute_row_hashes(file_path: str, start_row: int, num_rows: int) -> np.ndarray:
     """Compute deterministic uint64 hashes from file path and output row position.
 
