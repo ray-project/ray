@@ -116,6 +116,21 @@ def test_join_tables_right_outer_keeps_coalesced_key_when_left_shares_name(paylo
     )
 
 
+def test_join_tables_full_outer_with_one_row_per_side_and_asymmetric_keys():
+    """Polars 1.38 to 1.44 returns no rows for this full join."""
+    joined = join_tables(
+        pa.table({"id": [1], "lval": [10]}),
+        pa.table({"rid": [2], "rval": [20]}),
+        join_type=JoinType.FULL_OUTER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+    )
+    assert joined.to_pylist() == [
+        {"id": 1, "lval": 10, "rval": None},
+        {"id": 2, "lval": None, "rval": 20},
+    ]
+
+
 @pytest.fixture
 def nested_join_tables():
     return (
