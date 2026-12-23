@@ -8,7 +8,12 @@ from typing import Dict, List, Optional, Tuple, Union
 from unittest.mock import MagicMock
 
 import pytest
+from google.protobuf.json_format import MessageToDict
 
+from ray.core.generated.events_health_event_pb2 import (
+    HealthCheckerStopped,
+    HealthFinding,
+)
 from ray.train.health import (
     Diagnose,
     HealthState,
@@ -26,7 +31,7 @@ from ray.train.health.nccl_ras.constants import (
     RAS_HISTORY_MARGIN_POLLS,
     NCCLHangDetectorState,
 )
-from ray.train.health.nccl_ras.evaluators import ConfirmedHangEvaluator
+from ray.train.health.nccl_ras.evaluators import ConfirmedHangEvaluator, _to_uri
 from ray.train.health.nccl_ras.probe_utils import RASQueryError
 from ray.train.health.nccl_ras.utils import RASReport, parse_ras_schema
 from ray.train.v2._internal.constants import (
@@ -38,6 +43,8 @@ from ray.train.v2._internal.constants import (
     NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR,
     TORCH_FR_BUFFER_SIZE_ENV_VAR,
 )
+from ray.train.v2._internal.health import event_exporter
+from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 from ray.train.v2._internal.metrics import base as metrics_base
 
 HEALTHY_RAS_JSON = """{
@@ -605,6 +612,7 @@ def make_detector(
     first_suspicion_polls: int = 1,
     periodic_warn_every_polls: int = 2,
     workers: Optional[List[MagicMock]] = None,
+    event_exporter: Optional[HealthEventExporter] = None,
 ) -> Detector:
     """Build the check, configured by its env vars.
 
@@ -620,6 +628,7 @@ def make_detector(
         periodic_warn_every_polls: Frozen polls between reminders (120s in
             production).
         workers: The worker group's workers.
+        event_exporter: Exports the detector's HealthEvents.
 
     Returns:
         The detector.
@@ -639,7 +648,7 @@ def make_detector(
     worker_group.get_workers.return_value = (
         _DEFAULT_WORKERS if workers is None else workers
     )
-    check = nccl_hang_check(make_run_context(), lambda: worker_group)
+    check = nccl_hang_check(make_run_context(), lambda: worker_group, event_exporter)
     detector = Detector(check, worker_group)
     assert detector.evaluator._confirm_poll_counts == confirm_count
     return detector
@@ -1779,6 +1788,377 @@ def test_describing_ranks_never_raises(monkeypatch):
     report = create_single_comm_report({0: 5, 1: 4})
 
     assert detector.evaluator.describe_stalled_comms(report, [_COMM_A]) == ""
+
+
+# ---------------------------------------------------------------------------
+# HealthEvents
+# ---------------------------------------------------------------------------
+
+State = HealthFinding.State
+
+# Comm ranks 1 and 2 run in the processes of train ranks 0 and 1.
+_FROZEN_WITH_PROCESSES = create_report(
+    comms={_COMM_A: {1: 5, 2: 4}},
+    processes={_COMM_A: {1: ("10.0.0.1", 100), 2: ("10.0.0.1", 101)}},
+)
+
+
+@pytest.fixture
+def health_events(monkeypatch):
+    """A ``HealthEventExporter``, and the HealthEvents it exports with their
+    timestamps in seconds."""
+    sent = []
+    monkeypatch.setattr(event_exporter, "is_python_ray_event_enabled", lambda _: True)
+    monkeypatch.setattr(
+        HealthEventExporter,
+        "_emit_to_recorder",
+        lambda self, e, ts: sent.append((e, ts / 1e9)),
+    )
+    exporter = HealthEventExporter(run_id="test-run-id")
+    exporter.start_attempt("attempt-1")
+    return exporter, sent
+
+
+def _bodies(sent):
+    return [
+        (e.WhichOneof("body"), e.finding.state if e.HasField("finding") else None)
+        for e, _ in sent
+    ]
+
+
+def test_hang_finding_lifecycle(monkeypatch, uploads, health_events):
+    # One finding follows the hang from its first suspicion, through its
+    # confirmation and diagnostics, until the communicator resumes.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=3, event_exporter=exporter
+    )
+    detector.evaluator.on_reset()
+    detector.tick(_FROZEN_WITH_PROCESSES)  # t=1, baseline
+    detector.tick(_FROZEN_WITH_PROCESSES)  # t=2, suspected
+    detector.tick(_FROZEN_WITH_PROCESSES)  # t=3, unchanged: no event
+    detector.tick(_FROZEN_WITH_PROCESSES)  # t=4, confirmed, then diagnosed
+    detector.tick(_RESUMED)  # t=5, resolved
+
+    assert _bodies(sent) == [
+        ("checker_started", None),
+        ("finding", State.OPEN),
+        ("finding", State.OPEN),
+        ("finding", State.OPEN),
+        ("finding", State.RESOLVED),
+    ]
+    started, suspected, confirmed, diagnosed, resolved = (e for e, _ in sent)
+    assert started.checker_started.config.schema == "ray.train.nccl_hang_config/v1"
+    assert MessageToDict(started.checker_started.config.data) == {
+        "poll_interval_s": 1.0,
+        "suspect_after_s": 1.0,
+        "confirm_duration_s": 3.0,
+        "action": NCCL_RAS_ACTION_OBSERVE,
+    }
+    # Stamped with when each report was taken. The diagnostics event is
+    # stamped with when they were uploaded instead.
+    assert [ts for _, ts in sent[1:3]] + [sent[4][1]] == [2.0, 4.0, 5.0]
+    assert all(e.source.checker_name == "nccl_hang_detector" for e, _ in sent)
+    assert len({e.finding.finding_id for e, _ in sent[1:]}) == 1
+
+    finding = suspected.finding
+    assert finding.kind == "nccl_hang"
+    assert finding.summary == "1 NCCL communicator(s) stalled."
+    # The stall began after the last report in which the communicator could
+    # still have progressed.
+    assert finding.started_at.ToNanoseconds() == 1 * 10**9
+    assert [(s.kind, s.id, s.state) for s in finding.subjects] == [
+        ("nccl_communicator", _COMM_A, "SUSPECTED")
+    ]
+    assert finding.subjects[0].since.ToNanoseconds() == 1 * 10**9
+    assert finding.details.schema == "ray.train.nccl_hang/v1"
+    assert MessageToDict(finding.details.data) == {
+        "communicators": [
+            {
+                "id": _COMM_A,
+                "comm_ranks": [1.0, 2.0],
+                "train_ranks": [0.0, 1.0],
+                "launch_counts": [
+                    {
+                        "op": "AllReduce",
+                        "count": 5.0,
+                        "comm_ranks": [1.0],
+                        "train_ranks": [0.0],
+                    },
+                    {
+                        "op": "AllReduce",
+                        "count": 4.0,
+                        "comm_ranks": [2.0],
+                        "train_ranks": [1.0],
+                    },
+                ],
+            }
+        ]
+    }
+
+    assert (
+        confirmed.finding.summary == "1 NCCL communicator(s) stalled, 1 confirmed hung."
+    )
+    assert [s.state for s in confirmed.finding.subjects] == ["CONFIRMED"]
+    # The confirmation keeps when the communicator stalled.
+    assert confirmed.finding.subjects[0].since.ToNanoseconds() == 1 * 10**9
+    assert not confirmed.finding.artifacts
+    # The confirmed hang's diagnostics, attached once uploaded.
+    assert [(a.name, a.uri, a.content_type) for a in diagnosed.finding.artifacts] == [
+        (tool, f"/exp/{HANG_DETECTOR_DIRNAME}/{tool}", "inode/directory")
+        for tool in sorted(_ALL_DIAGNOSTICS)
+    ]
+    assert not resolved.finding.subjects
+    assert not resolved.finding.artifacts
+
+
+def test_hang_finding_follows_each_communicator(monkeypatch, health_events):
+    # A second communicator stalling, and the first recovering, update the
+    # finding; it resolves once neither is stalled.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=5, event_exporter=exporter
+    )
+    both_frozen = create_report({_COMM_A: {0: 5, 1: 4}, _COMM_B: {0: 7, 1: 6}})
+    a_resumed = create_report({_COMM_A: {0: 6, 1: 5}, _COMM_B: {0: 7, 1: 6}})
+    detector.tick(create_report({_COMM_A: {0: 5, 1: 4}, _COMM_B: {0: 6, 1: 5}}))
+    detector.tick(both_frozen)  # A suspected; B progressed
+    detector.tick(both_frozen)  # B suspected too
+    detector.tick(a_resumed)  # A resumed
+    detector.tick(create_healthy_report())
+
+    subjects = [[(s.id, s.state) for s in e.finding.subjects] for e, _ in sent]
+    assert subjects == [
+        [(_COMM_A, "SUSPECTED")],
+        [(_COMM_A, "SUSPECTED"), (_COMM_B, "SUSPECTED")],
+        [(_COMM_B, "SUSPECTED")],
+        [],
+    ]
+    assert [e.finding.state for e, _ in sent] == [State.OPEN] * 3 + [State.RESOLVED]
+    # B stalled after the second report.
+    assert sent[1][0].finding.subjects[1].since.ToNanoseconds() == 2 * 10**9
+
+
+def test_a_new_attempt_starts_a_new_finding(monkeypatch, health_events):
+    # The HealthManager starts each attempt in the exporter, which STOPs the
+    # previous attempt's finding, then resets the evaluator.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=5, event_exporter=exporter
+    )
+    detector.evaluator.on_reset()
+    detector.tick(_FROZEN)
+    detector.tick(_FROZEN)
+    exporter.start_attempt("attempt-2")
+    detector.evaluator.on_reset()
+    detector.tick(_FROZEN)
+    detector.tick(_FROZEN)
+
+    # checker_started is exported once for the run.
+    assert _bodies(sent) == [
+        ("checker_started", None),
+        ("finding", State.OPEN),
+        ("finding", State.STOPPED),
+        ("finding", State.OPEN),
+    ]
+    first, stopped, second = (e for e, _ in sent[1:])
+    assert first.finding.finding_id == stopped.finding.finding_id
+    assert second.finding.finding_id != first.finding.finding_id
+    assert second.source.labels["ray.train.attempt_id"] == "attempt-2"
+
+
+@pytest.mark.parametrize(
+    "cause, reason",
+    [
+        ("fatal_poll_result", HealthCheckerStopped.Reason.DEPENDENCY_UNAVAILABLE),
+        ("unexpected_error", HealthCheckerStopped.Reason.INTERNAL_ERROR),
+    ],
+)
+def test_a_degraded_detector_stops_its_checker(
+    monkeypatch, health_events, cause, reason
+):
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_FAIL, confirm_count=3, event_exporter=exporter
+    )
+    evaluator = detector.evaluator
+    evaluator.on_reset()
+    detector.tick(_FROZEN)
+    detector.tick(_FROZEN)  # suspected
+
+    if cause == "unexpected_error":
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("detector bug")
+
+        evaluator.next_result = boom
+        detector.tick(_FROZEN)
+        del evaluator.next_result
+    else:
+        detector.tick(RASQueryError("binary_not_found", "no ncclras", fatal=True))
+    # A later attempt exports nothing more.
+    exporter.start_attempt("attempt-2")
+    evaluator.on_reset()
+    detector.tick(_FROZEN)
+
+    assert _bodies(sent) == [
+        ("checker_started", None),
+        ("finding", State.OPEN),
+        ("finding", State.STOPPED),
+        ("checker_stopped", None),
+    ]
+    stopped = sent[-1][0].checker_stopped
+    assert stopped.reason == reason
+    assert stopped.detail in ("detector bug", "no ncclras")
+
+
+def test_a_failed_export_does_not_affect_detection(monkeypatch, uploads, health_events):
+    exporter, _ = health_events
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("export failed")
+
+    for method in ("emit_new_finding", "emit_updated_finding", "emit_checker_started"):
+        monkeypatch.setattr(exporter, method, boom)
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_FAIL, confirm_count=2, event_exporter=exporter
+    )
+    detector.evaluator.on_reset()
+
+    assert isinstance(confirm_hang(detector), Reattempt)
+    assert detector.evaluator._is_ras_degraded is False
+
+
+def _poll(detector: Detector, report: RASReport):
+    """One poll answered with ``report``, without running the ``Diagnose``
+    the evaluator returns.
+
+    Args:
+        detector: The detector to poll.
+        report: The report ``NCCLRASProbe`` answers with.
+
+    Returns:
+        The evaluator's decision.
+    """
+    detector._time_s += 1
+    result = ProbeResult(detail=to_ras_json(report), timestamp_s=detector._time_s)
+    return detector.evaluator.evaluate(
+        HealthState(probe_results={"NCCLRASProbe": {_NODE: result}})
+    )
+
+
+def test_a_hang_that_resumes_while_diagnosed_resolves_with_its_diagnostics(
+    monkeypatch, uploads, health_events
+):
+    # The finding stays open while the confirmed hang's diagnostics run, so
+    # they're attached to it, then it resolves with them.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=2, event_exporter=exporter
+    )
+    detector.evaluator.on_reset()
+    _poll(detector, _FROZEN)
+    _poll(detector, _FROZEN)  # suspected
+    diagnose = _poll(detector, _FROZEN)  # confirmed
+    (check,) = diagnose.checks
+    probes = check.probe_creator()
+    (diagnostics,) = check.evaluator_creator()  # the HealthManager starts it
+    _poll(detector, _RESUMED)
+    diagnostics.evaluate(
+        HealthState(
+            probe_results={
+                probe.probe_name(): detector.result_of(probe.probe_name())
+                for probe in probes
+            }
+        )
+    )
+
+    assert _bodies(sent) == [
+        ("checker_started", None),
+        ("finding", State.OPEN),
+        ("finding", State.OPEN),
+        ("finding", State.OPEN),
+        ("finding", State.RESOLVED),
+    ]
+    waiting, resolved = sent[3][0].finding, sent[4][0].finding
+    assert not waiting.subjects
+    assert waiting.summary.endswith("Waiting for the hang's diagnostics.")
+    assert not resolved.subjects
+    assert [a.name for a in resolved.artifacts] == sorted(_ALL_DIAGNOSTICS)
+    assert exporter.open_finding_ids() == []
+
+
+def test_a_hang_that_resumes_before_its_diagnosis_starts_resolves_at_once(
+    monkeypatch, health_events
+):
+    # A Diagnose the HealthManager dropped never runs, so the finding doesn't
+    # wait for it.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=2, event_exporter=exporter
+    )
+    _poll(detector, _FROZEN)
+    _poll(detector, _FROZEN)
+    _poll(detector, _FROZEN)  # confirmed; its Diagnose is dropped
+    _poll(detector, _RESUMED)
+
+    assert _bodies(sent)[-1] == ("finding", State.RESOLVED)
+    assert not sent[-1][0].finding.artifacts
+    assert exporter.open_finding_ids() == []
+
+
+def test_a_hang_that_stalls_again_while_diagnosed_stays_open(
+    monkeypatch, uploads, health_events
+):
+    # A communicator that stalls again before the diagnostics are back keeps
+    # the same finding open; it then gets the diagnostics without resolving.
+    exporter, sent = health_events
+    detector = make_detector(
+        monkeypatch, NCCL_RAS_ACTION_OBSERVE, confirm_count=2, event_exporter=exporter
+    )
+    _poll(detector, _FROZEN)
+    _poll(detector, _FROZEN)
+    diagnose = _poll(detector, _FROZEN)
+    (check,) = diagnose.checks
+    probes = check.probe_creator()
+    (diagnostics,) = check.evaluator_creator()
+    _poll(detector, _RESUMED)  # resumed: waits for the diagnostics
+    _poll(detector, _RESUMED)  # stalled again: suspected
+    _poll(detector, _RESUMED)  # confirmed again
+    diagnostics.evaluate(
+        HealthState(
+            probe_results={
+                probe.probe_name(): detector.result_of(probe.probe_name())
+                for probe in probes
+            }
+        )
+    )
+
+    assert [e.finding.state for e, _ in sent] == [State.OPEN] * 6
+    assert len({e.finding.finding_id for e, _ in sent}) == 1
+    assert [[s.state for s in e.finding.subjects] for e, _ in sent] == [
+        ["SUSPECTED"],
+        ["CONFIRMED"],
+        [],
+        ["SUSPECTED"],
+        ["CONFIRMED"],
+        ["CONFIRMED"],
+    ]
+    assert [a.name for a in sent[-1][0].finding.artifacts] == sorted(_ALL_DIAGNOSTICS)
+    assert exporter.open_finding_ids() == [sent[0][0].finding.finding_id]
+
+
+@pytest.mark.parametrize(
+    "type_name, fs_path, uri",
+    [
+        ("local", "/exp/hang_detector", "file:///exp/hang_detector"),
+        ("s3", "bucket/exp/hang_detector", "s3://bucket/exp/hang_detector"),
+        ("gcs", "bucket/exp/hang_detector", "gs://bucket/exp/hang_detector"),
+        ("py::fsspec+abfs", "c/exp/hang_detector", "c/exp/hang_detector"),
+    ],
+)
+def test_to_uri(type_name, fs_path, uri):
+    assert _to_uri(MagicMock(type_name=type_name), fs_path) == uri
 
 
 if __name__ == "__main__":

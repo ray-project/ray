@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from unittest import mock
 
 import pytest
+from google.protobuf.json_format import MessageToDict
 
 import ray
 from ray.train.health import (
@@ -31,6 +32,8 @@ from ray.train.health._internal.node_monitor import NodeMonitorStatus
 from ray.train.health._internal.node_monitor_group import NodeMonitorGroupPollStatus
 from ray.train.health._internal.probe_utils import ScheduledProbe, merge_probes
 from ray.train.v2._internal.execution.worker_group import WorkerStatus
+from ray.train.v2._internal.health import event_exporter
+from ray.train.v2._internal.health.event_exporter import HealthEventExporter
 
 
 class Temp(NodeProbe):
@@ -621,6 +624,105 @@ def test_on_demand_checks_poll_their_probes_once_on_each_node(ray_start_4_cpus):
         assert isinstance(state.probe_errors["Broken"], RuntimeError)
     finally:
         manager.shutdown()
+
+
+@pytest.fixture
+def health_events(monkeypatch):
+    """A ``HealthEventExporter`` for run ``run-1``, and the HealthEvents it
+    exports."""
+    sent = []
+    monkeypatch.setattr(event_exporter, "is_python_ray_event_enabled", lambda _: True)
+    monkeypatch.setattr(
+        HealthEventExporter, "_emit_to_recorder", lambda self, e, ts: sent.append(e)
+    )
+    return HealthEventExporter(run_id="run-1"), sent
+
+
+def test_carried_out_decisions_are_exported(fake_node_id, health_events):
+    exporter, sent = health_events
+    evaluator = Always(Noop())
+    manager = HealthManager([_check(evaluators=[evaluator])], event_exporter=exporter)
+    _fake_temps(manager, [ProbeResult()] * 4)
+    manager.reset([], attempt_id="attempt-1")
+
+    manager.evaluate(timeout=0)
+    evaluator.decision = Evict(reason="hot", target_nodes=["n2", "n1"])
+    manager.evaluate(timeout=0)
+    evaluator.decision = Reattempt(reason="hang")
+    manager.evaluate(timeout=0)
+    evaluator.decision = Diagnose(
+        reason="slow",
+        checks=[HealthCheck(probe_creator=lambda: [Pid(), Temp()])],
+    )
+    manager.evaluate(timeout=0)
+
+    # A Noop isn't exported.
+    decisions = [e.decision for e in sent]
+    assert [(d.action, d.reason) for d in decisions] == [
+        ("EVICT", "hot"),
+        ("REATTEMPT", "hang"),
+        ("DIAGNOSE", "slow"),
+    ]
+    assert [(t.kind, t.id) for t in decisions[0].targets] == [
+        ("node", "n1"),
+        ("node", "n2"),
+    ]
+    assert decisions[2].details.schema == "ray.train.health_diagnose/v1"
+    assert MessageToDict(decisions[2].details.data) == {
+        "probes": ["Pid", "Temp"],
+        "requires_idle_workers": False,
+    }
+    assert all(e.source.labels["ray.train.attempt_id"] == "attempt-1" for e in sent)
+
+
+def test_a_preflight_decision_is_exported(health_events):
+    exporter, sent = health_events
+    manager = HealthManager([], event_exporter=exporter)
+    manager.start_on_demand_checks = lambda checks: None
+    manager.evaluate_on_demand_checks = lambda: Reattempt(reason="bad gpu")
+
+    manager.start_and_evaluate_on_demand_checks([])
+
+    assert [(e.decision.action, e.decision.reason) for e in sent] == [
+        ("REATTEMPT", "bad gpu")
+    ]
+
+
+def test_an_attempt_stops_its_open_findings(fake_node_id, health_events):
+    exporter, sent = health_events
+    manager = HealthManager([], event_exporter=exporter)
+    manager._node_monitor_group = mock.Mock()
+    manager.reset([], attempt_id="attempt-1")
+    finding_id = exporter.emit_new_finding(
+        "probe", kind="k", summary="s", started_at=0.0
+    )
+
+    manager.shutdown()
+    manager.reset([], attempt_id="attempt-2")
+
+    assert [(e.finding.finding_id, e.finding.state) for e in sent] == [
+        (finding_id, 1),  # OPEN
+        (finding_id, 3),  # STOPPED
+    ]
+    assert sent[1].source.labels["ray.train.attempt_id"] == "attempt-1"
+
+
+def test_a_failed_decision_export_does_not_fail_the_manager(
+    fake_node_id, health_events, monkeypatch
+):
+    exporter, _ = health_events
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(exporter, "emit_decision", boom)
+    manager = HealthManager(
+        [_check(evaluators=[Always(Reattempt(reason="hang"))])],
+        event_exporter=exporter,
+    )
+    _fake_temps(manager, [ProbeResult()])
+
+    assert manager.evaluate(timeout=0) == Reattempt(reason="hang")
 
 
 if __name__ == "__main__":
