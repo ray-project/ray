@@ -25,7 +25,7 @@ Workers inherit the variable from their node, and so do drivers that `ray job su
 
 Ray exports the results as Prometheus histograms, so you also need to {ref}`collect Ray's metrics <collect-metrics>`. The **Task Resource Usage** row of the default Grafana dashboard, which starts collapsed, shows them by task name.
 
-Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it, or about 13 µs if the worker has 100 threads, because Linux adds up the CPU time of every thread. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time.
+Measuring adds a little CPU time to each task. The worker that runs a task spends about 5 µs on it. That grows with the worker's threads, because Linux adds up the CPU time of every thread: about 13 µs with 100 threads, and about 90 µs with 1,000, which matters only for tasks that take a millisecond or less. The task's owner, usually the driver, spends about 8 µs more per task to record the metrics. In a benchmark of 150 ms tasks, that added about 1.5% to the driver's CPU time.
 
 ## Choose resource requests
 
