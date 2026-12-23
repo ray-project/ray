@@ -1095,14 +1095,21 @@ RAY_CONFIG(std::string, TLS_SERVER_CERT, "")
 RAY_CONFIG(std::string, TLS_SERVER_KEY, "")
 RAY_CONFIG(std::string, TLS_CA_CERT, "")
 
-/// Location of Redis TLS credentials
-/// https://github.com/redis/hiredis/blob/c78d0926bf169670d15cfc1214e4f5d21673396b/README.md#hiredis-openssl-wrappers
+/// Location of Redis TLS credentials. The server certificate must chain to
+/// REDIS_CA_CERT or a CA in REDIS_CA_PATH, or to the system CAs when neither is set.
 RAY_CONFIG(std::string, REDIS_CA_CERT, "")
 RAY_CONFIG(std::string, REDIS_CA_PATH, "")
 
 RAY_CONFIG(std::string, REDIS_CLIENT_CERT, "")
 RAY_CONFIG(std::string, REDIS_CLIENT_KEY, "")
+/// The name, or IP address, that every Redis server's certificate must be
+/// valid for, also sent as SNI. When empty, it's the host being connected to.
+/// For an IP address that a Sentinel or a MOVED reply gives, it's the host in
+/// the Redis address, if that is a name.
 RAY_CONFIG(std::string, REDIS_SERVER_NAME, "")
+/// Whether to check each Redis server's certificate against the name above.
+/// The certificate must chain to a trusted CA either way.
+RAY_CONFIG(bool, REDIS_VERIFY_SERVER_NAME, true)
 
 /// grpc delay testing flags
 ///  To use this,
@@ -1351,3 +1358,8 @@ RAY_CONFIG(bool, enable_worker_fork_server, false)
 /// Timeout in milliseconds for a fork server socket request before falling back to
 /// starting a fresh worker process.
 RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 100)
+
+/// Maximum number of active fork server processes (including the default server) that
+/// RuntimeEnvAgent keeps running on a single node before new environments fall back to
+/// spawning workers via execvpe.
+RAY_CONFIG(int64_t, max_active_fork_servers, 32)

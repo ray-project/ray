@@ -110,20 +110,23 @@ def _new(cls, *args):
     return obj
 
 
-def _llm_configs(model_apps=MODEL_APPS, api_keys=None):
+def _llm_configs(model_apps=MODEL_APPS, api_keys=None, allowed_origins=None):
     api_keys = api_keys or {}
     return [
         LLMConfig(
             model_loading_config=ModelLoadingConfig(model_id=model_id),
-            engine_kwargs=(
-                {"api_key": api_keys[model_id]} if model_id in api_keys else {}
-            ),
+            engine_kwargs={
+                **({"api_key": api_keys[model_id]} if model_id in api_keys else {}),
+                **({"allowed_origins": allowed_origins} if allowed_origins else {}),
+            },
         )
         for model_id in model_apps
     ]
 
 
-def _new_router(model_apps=MODEL_APPS, missing_apps=None, api_keys=None):
+def _new_router(
+    model_apps=MODEL_APPS, missing_apps=None, api_keys=None, allowed_origins=None
+):
     handles = {}
     missing_apps = set(missing_apps or [])
 
@@ -137,7 +140,11 @@ def _new_router(model_apps=MODEL_APPS, missing_apps=None, api_keys=None):
         router_application_module.serve, "get_app_handle", get_app_handle
     )
     patcher.start()
-    router = _new(RouterApplication, model_apps, _llm_configs(model_apps, api_keys))
+    router = _new(
+        RouterApplication,
+        model_apps,
+        _llm_configs(model_apps, api_keys, allowed_origins),
+    )
     return router, handles, patcher
 
 
@@ -181,7 +188,7 @@ async def _chat(router, body, headers=None):
 class TestModels:
     @pytest.mark.asyncio
     async def test_cors_preflight_is_direct_response(self):
-        router, handles, patcher = _new_router()
+        router, handles, patcher = _new_router(allowed_origins=["https://example.com"])
         try:
             response = await _route(
                 router,
@@ -205,6 +212,78 @@ class TestModels:
                 "authorization,content-type"
             )
             assert handles == {}
+        finally:
+            patcher.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method,path,headers",
+        [
+            (
+                "OPTIONS",
+                "/v1/chat/completions",
+                {
+                    "origin": "https://attacker.example",
+                    "sec-fetch-site": "cross-site",
+                    "access-control-request-method": "POST",
+                },
+            ),
+            (
+                "POST",
+                "/v1/audio/transcriptions",
+                {"origin": "https://attacker.example", "sec-fetch-site": "cross-site"},
+            ),
+            # Cross-site navigations carry no Origin.
+            ("GET", "/v1/models", {"sec-fetch-site": "cross-site"}),
+            # Browsers without Sec-Fetch-Site.
+            ("GET", "/v1/models", {"origin": "https://attacker.example"}),
+            ("GET", "/v1/models", {"origin": "not an origin"}),
+        ],
+    )
+    async def test_cross_origin_request_is_rejected(self, method, path, headers):
+        router, handles, patcher = _new_router(allowed_origins=["https://example.com"])
+        try:
+            response = await _route(
+                router,
+                method,
+                path,
+                # As HAProxy forwards them: Host is the router's own address.
+                headers={"host": "router", "x-forwarded-host": "llm.test", **headers},
+            )
+
+            assert response.status_code == 403
+            _assert_direct(response)
+            assert _body(response)["error"]["type"] == "PermissionDeniedError"
+            assert "access-control-allow-origin" not in response.headers
+            assert handles == {}
+        finally:
+            patcher.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers,allow_origin",
+        [
+            ({"origin": "http://llm.test", "sec-fetch-site": "same-origin"}, None),
+            # Browsers without Sec-Fetch-Site.
+            ({"origin": "http://llm.test"}, None),
+            (
+                {"origin": "https://example.com", "sec-fetch-site": "cross-site"},
+                "https://example.com",
+            ),
+        ],
+    )
+    async def test_trusted_browser_request_is_served(self, headers, allow_origin):
+        router, _, patcher = _new_router(allowed_origins=["https://example.com"])
+        try:
+            response = await _route(
+                router,
+                "GET",
+                "/v1/models",
+                headers={"host": "router", "x-forwarded-host": "llm.test", **headers},
+            )
+
+            assert response.status_code == 200
+            assert response.headers.get("access-control-allow-origin") == allow_origin
         finally:
             patcher.stop()
 
