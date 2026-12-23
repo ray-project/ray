@@ -668,10 +668,6 @@ def _plan_drop_duplicates(
     input_physical_op: PhysicalOperator,
 ) -> PhysicalOperator:
     subset = logical_op.subset
-    if subset is None:
-        input_schema = logical_op.infer_schema()
-        if isinstance(input_schema, pa.Schema) and input_schema.names:
-            subset = sorted(input_schema.names)
     num_partitions = data_context.default_hash_shuffle_parallelism
     map_cls, reduce_cls, prefix = _select_shuffle_v2_op_classes(data_context)
     shuffle_map = map_cls(
