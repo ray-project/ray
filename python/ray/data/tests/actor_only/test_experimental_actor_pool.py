@@ -589,6 +589,22 @@ class TestExperimentalActorPool(unittest.TestCase):
                 pool.on_task_completed(actor, big)
                 assert self._select_and_submit(pool, _make_bundle(100)) == actor
 
+    def test_submit_keeps_remote_reconstruction_inputs_charged(self):
+        """Reconstruction tasks copy their outputs, so a remote input in a
+        reconstruction bundle stays charged to its producer until the task
+        completes, even when the pool's inputs are moved."""
+        pool = self._create_pool()
+        pool.set_inputs_moved(True)
+        self._add_ready_actor(pool, node_id="node1")
+        remote = replace(
+            _make_bundle(100, node_id="node2"),
+            reconstruction_stamp=ReconstructionStamp("task:1", frozenset({"plan"})),
+        )
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+
+        assert self._select_and_submit(pool, remote) is not None
+        assert bank.consumed == []
+
     # ---- max_tasks_in_flight tests ----
 
     def test_cap_blocks_actor_at_max_tasks_in_flight(self):
@@ -2626,6 +2642,7 @@ def test_only_fresh_tasks_move_their_outputs(stamp, consume_once):
     actor task on a moved block."""
     op = _make_actor_op({"num_cpus": 1})
     op.set_consume_outputs_once(True)
+    op._output_dependencies = [cast(Any, SimpleNamespace(_on_start=None))]
     op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
     actor = mock.Mock()
 

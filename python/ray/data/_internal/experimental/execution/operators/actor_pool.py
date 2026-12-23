@@ -633,10 +633,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # producer's budget is released at submit time, ahead of the actual
         # free. The bank is eventually consistent with the object store here;
         # the window is the cross-node pull, which grows while the consumer
-        # node's object store is full.
+        # node's object store is full. A reconstruction bundle's blocks come
+        # from reconstruction tasks, which copy their outputs rather than move
+        # them, so they stay charged until the task completes.
         target_node_id = state.actor_location
+        moved = self._inputs_moved and input_bundle.reconstruction_stamp is None
         for entry in input_bundle.blocks:
-            if self._inputs_moved or not is_cross_node_transfer(
+            if moved or not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
             ):
                 self.resource_bank.on_block_consumed(input_ref=entry.ref)
