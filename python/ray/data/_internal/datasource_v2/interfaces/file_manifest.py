@@ -57,9 +57,19 @@ class FileChunk:
     # Per-unit ``fully_matched`` in ``unit_ids`` order, only when the packer
     # merges runs that differ in it; otherwise ``fully_matched`` covers each unit.
     unit_fully_matched: Tuple[bool, ...] = ()
+    # The bytes the read's columns take uncompressed in the file, summed over
+    # the run, or ``None`` when unknown. Parquet records it from the footer.
+    uncompressed_size_bytes: Optional[int] = None
+    # Per-unit breakdown of ``uncompressed_size_bytes``, like ``unit_sizes``.
+    unit_uncompressed_sizes: Tuple[int, ...] = ()
 
     def __post_init__(self):
-        for name in ("unit_sizes", "unit_rows", "unit_fully_matched"):
+        for name in (
+            "unit_sizes",
+            "unit_rows",
+            "unit_fully_matched",
+            "unit_uncompressed_sizes",
+        ):
             breakdown = getattr(self, name)
             assert not breakdown or len(breakdown) == len(self.unit_ids), (
                 f"{name} has {len(breakdown)} entries for {len(self.unit_ids)} "
@@ -104,6 +114,12 @@ class FileChunk:
             unit_fully_matched=tuple(
                 bool(flag) for flag in metadata["unit_fully_matched"]
             ),
+            uncompressed_size_bytes=(
+                None
+                if metadata["uncompressed_size_bytes"] is None
+                else int(metadata["uncompressed_size_bytes"])
+            ),
+            unit_uncompressed_sizes=tuple(metadata["unit_uncompressed_sizes"]),
         )
 
 
@@ -115,6 +131,17 @@ def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
         if chunk.peak_decoded_memory_bytes is None:
             return None
         total += chunk.peak_decoded_memory_bytes
+    return total
+
+
+def sum_uncompressed_size_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``uncompressed_size_bytes`` summed; ``None`` unless every one
+    has it."""
+    total = 0
+    for chunk in chunks:
+        if chunk.uncompressed_size_bytes is None:
+            return None
+        total += chunk.uncompressed_size_bytes
     return total
 
 

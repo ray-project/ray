@@ -12,6 +12,7 @@ from ray import serve
 from ray._common.test_utils import async_wait_for_condition
 
 from utils import (
+    BLOCK_SIZE,
     MODEL_ID,
     _TestKVAwareRouter,
     build_kv_app,
@@ -23,7 +24,6 @@ APP_NAME = "lifecycle_tracking_gpu_test"
 # Token tracking reports Serve's canonical request id, matching the id used for
 # routing, even if vLLM derives a separate engine-level id internally.
 REQUEST_ID = "gpu-req-1"
-BLOCK_SIZE = 16
 # Long enough, with ignore_eos, to observe the request while it decodes.
 MAX_TOKENS = 512
 # A multi-block prompt so the engine caches retrievable KV blocks.

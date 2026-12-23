@@ -691,8 +691,13 @@ def test_replica_config_metadata_fields_round_trip():
     assert cfgs["tpu-mh"].replica_config == WorkerReplicaConfig(
         4, "ray.io/tpu-slice-name", "ray.io/tpu-worker-id", ("TPU-v6e-16-head",)
     )
+    assert cfgs["tpu-mh"].domain_label_key == "ray.io/tpu-slice-name"
+    assert cfgs["tpu-mh"].is_head_node_type is False
+    assert cfgs["head"].is_head_node_type is True
     assert cfgs["explicit-nulls"].replica_config == WorkerReplicaConfig(1)
+    assert cfgs["explicit-nulls"].domain_label_key is None
     assert cfgs["defaults-only"].replica_config is None
+    assert cfgs["defaults-only"].domain_label_key is None
     assert cfgs["static-overlap"].labels == {
         "ray.io/tpu-slice-name": "static-slice-a",
         "topology.kubernetes.io/zone": "us-central1-a",

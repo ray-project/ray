@@ -1,4 +1,5 @@
 import math
+import time
 from typing import TYPE_CHECKING, Dict, Optional
 
 from ray.data._internal.execution.execution_callback import ExecutionCallback
@@ -14,10 +15,15 @@ class ResourceAllocatorPrometheusCallback(ExecutionCallback):
 
     This callback monitors the StreamingExecutor and updates Prometheus
     Gauges for CPU, GPU, memory, and object store memory budgets for each
-    operator at every execution step.
+    operator. Steps update them at most once per
+    ``StreamingExecutor.UPDATE_METRICS_INTERVAL_S``; the end of an execution
+    always does.
     """
 
     def __init__(self):
+        # When ``on_execution_step`` last updated the gauges; None until the
+        # first step.
+        self._last_updated_s: Optional[float] = None
         self._cpu_budget_gauge: Gauge = Gauge(
             "data_cpu_budget",
             "Budget (CPU) per operator",
@@ -45,7 +51,29 @@ class ResourceAllocatorPrometheusCallback(ExecutionCallback):
         )
 
     def on_execution_step(self, executor: "StreamingExecutor") -> None:
-        """Called by the executor after every scheduling loop step."""
+        """Called by the executor after every scheduling loop step. Updates
+        the gauges at most once per ``UPDATE_METRICS_INTERVAL_S``"""
+        now = time.monotonic()
+        if (
+            self._last_updated_s is not None
+            and now - self._last_updated_s < executor.UPDATE_METRICS_INTERVAL_S
+        ):
+            return
+        self._last_updated_s = now
+        self._update_metrics(executor)
+
+    def after_execution_succeeds(self, executor: "StreamingExecutor") -> None:
+        """Updates metrics upon successful execution to ensure final states are captured."""
+        self._update_metrics(executor)
+
+    def after_execution_fails(
+        self, executor: "StreamingExecutor", error: Exception
+    ) -> None:
+        """Updates metrics upon execution failure to ensure final states are captured."""
+        self._update_metrics(executor)
+
+    def _update_metrics(self, executor: "StreamingExecutor") -> None:
+        """Set every operator's budget gauges from the executor's state."""
         topology = executor._topology
         resource_manager = executor._resource_manager
         dataset_id = executor._dataset_id
@@ -70,16 +98,6 @@ class ResourceAllocatorPrometheusCallback(ExecutionCallback):
                     else None
                 )
             self._update_max_bytes_to_read_metric(output_budget, tags)
-
-    def after_execution_succeeds(self, executor: "StreamingExecutor") -> None:
-        """Updates metrics upon successful execution to ensure final states are captured."""
-        self.on_execution_step(executor)
-
-    def after_execution_fails(
-        self, executor: "StreamingExecutor", error: Exception
-    ) -> None:
-        """Updates metrics upon execution failure to ensure final states are captured."""
-        self.on_execution_step(executor)
 
     def _update_budget_metrics(
         self,

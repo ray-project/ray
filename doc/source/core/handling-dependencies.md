@@ -871,6 +871,8 @@ Remote URIs support `.zip`, `.tar.gz`, `.tgz`, and `.tar.xz` archive formats. Su
 The `smart_open`, `boto3`, `google-cloud-storage`, `azure-storage-blob`, and `azure-identity` packages aren't installed by default, and specifying them in the `pip` section of your `runtime_env` isn't sufficient. The relevant packages must already be installed on all nodes of the cluster when Ray starts.
 :::
 
+For private HTTP or HTTPS packages, see {ref}`Kerberos authentication <runtime-env-kerberos>` and {ref}`other authentication methods <runtime-env-auth>`.
+
 ## Hosting a dependency on a remote Git provider: Step-by-step guide
 
 You can store your dependencies in repositories on a remote Git provider, such as GitHub, Bitbucket, or GitLab, and periodically push changes to keep them updated. This section describes how to store a dependency on GitHub and use it in your runtime environment.

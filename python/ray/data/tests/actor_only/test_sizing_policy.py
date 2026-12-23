@@ -428,13 +428,15 @@ def test_step_sizes_settle_when_an_op_keeps_turning_around():
 @pytest.mark.parametrize(
     "after, next_delta",
     [
-        # Cut from +5 to +2 (0.2 moved): the next step doubles that, to 0.4.
-        pytest.param(12, 4, id="part-landed"),
+        # All +5 landed: the step doubles, to x2.
+        pytest.param(15, 10, id="all-landed"),
+        # Cut from +5 to +1: the next upscale keeps the 0.5 step it asked for.
+        pytest.param(11, 5, id="one-landed"),
         # Nothing landed: the next try uses the same step.
         pytest.param(10, 5, id="nothing-landed"),
     ],
 )
-def test_step_sizes_adapt_to_what_landed(after, next_delta):
+def test_upscale_keeps_the_step_it_asked_for(after, next_delta):
     op = _op("op")
     steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
     steps.record(op=op, direction=Direction.UP, before=10, after=after)
@@ -793,6 +795,45 @@ def test_decide_grants_free_capacity_in_priority_order():
     assert statuses.kind(below_min) is OpStatusKind.ACTIVE
 
 
+@pytest.mark.parametrize(
+    "free_cpu, expected",
+    [
+        # 6 actors fit; the step asks for 5 and gets half of the 6.
+        pytest.param(6, 3, id="half-of-what-fits"),
+        # Half of 1 rounds down to 0, but the step still takes the one.
+        pytest.param(1, 1, id="one-fits"),
+        # 20 fit; the step's 5 is under half, so the share does not cut it.
+        pytest.param(20, 5, id="step-under-the-share"),
+    ],
+)
+def test_decide_caps_a_step_upscale_at_half_of_the_free_room(free_cpu, expected):
+    """A bottleneck upscale takes at most half of the actors that fit in the
+    free room, and at least one, so the ops after it still find room."""
+    op = _op("op", current=10)
+    steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
+    policy, _ = _policy([op], steps=steps)
+    bottleneck_snapshot = _bottleneck_snapshot(
+        {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+    )
+
+    decisions = policy.decide(
+        ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot, free_cpu=free_cpu)
+    )
+
+    assert (_delta(decisions[op]), decisions[op].unmet) == (expected, 5 - expected)
+
+
+def test_decide_does_not_cap_an_upscale_to_min_size():
+    """An op below its min size is owed the whole gap, not a step, so the
+    step upscale cap does not cut it."""
+    op = _op("op", current=0, min_size=4)
+    policy, _ = _policy([op])
+
+    decisions = policy.decide(ctx=_ctx([op], free_cpu=4))
+
+    assert (decisions[op].rule, _delta(decisions[op])) == (OpRule.UPSCALE_TO_MIN, 4)
+
+
 def test_decide_adapts_the_step_only_for_a_resize_it_made():
     op = _op("op", current=10)
     steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
@@ -811,10 +852,10 @@ def test_decide_adapts_the_step_only_for_a_resize_it_made():
     # The step adapts once the actors land, not at the decision.
     assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
-    # 3 of the 5 actors started: 0.3 moved, so the next step is 0.6.
+    # 3 of the 5 actors started: the cut upscale keeps its 0.5 step.
     op.actor_pool.current = 13
     policy.record_landed_upscales(landed=statuses.on_tick(now=1.0))
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 6
+    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
 
 
 def test_decide_records_a_downscale_at_the_decision():

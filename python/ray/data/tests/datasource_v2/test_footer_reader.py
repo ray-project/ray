@@ -482,6 +482,35 @@ class TestReadAndChunk:
         assert filtered == union
         assert all(a > b for a, b in zip(filtered, projection_only))
 
+    def test_records_the_read_columns_uncompressed_size(self, four_row_groups):
+        # ``uncompressed_size_bytes`` is the footer's uncompressed bytes of the
+        # columns the read decodes: the projection's and the predicate's.
+        path, size = four_row_groups
+        metadata = pq.read_metadata(path)
+
+        def footer(leaves):
+            return [
+                sum(
+                    metadata.row_group(i).column(j).total_uncompressed_size
+                    for j in leaves
+                )
+                for i in range(metadata.num_row_groups)
+            ]
+
+        def recorded(**kwargs):
+            chunked = _reader(**kwargs)._read_and_chunk(FileInfo(path, size))
+            return [rg.uncompressed_size_bytes for rg in chunked.row_groups]
+
+        assert recorded() == footer([0, 1])
+        assert recorded(projected_cols=["id"]) == footer([0])
+        predicate = col("pad") != "y"
+        assert recorded(projected_cols=["id"], filter_expr=predicate) == footer([0, 1])
+        # A count answers row groups 2 and 3 from the footer, so they're never read.
+        answered = recorded(
+            filter_expr=col("id") >= 30, footer_answer_columns=frozenset()
+        )
+        assert answered == [footer([0, 1])[1], None, None]
+
     def test_coalescing_merges_contiguous_groups(self, four_row_groups):
         path, size = four_row_groups
 
