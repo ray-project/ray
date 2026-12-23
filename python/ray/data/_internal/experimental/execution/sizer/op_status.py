@@ -23,7 +23,9 @@ Statuses (``OpStatus``; each carries an ``OpStatusKind`` tag)
                           still pending, and ``upscale_from`` is the size
                           before the upscale. A downscale cools from the
                           decision: draining actors are not measured, so the
-                          window describes the new size at once.
+                          window describes the new size at once. The op may
+                          then upscale, but ``may_downscale`` holds back the
+                          next downscale until the draining actors are gone.
     Completed             Launches no more tasks. Derived from
                           ``op.will_launch_no_more_tasks()``; in-flight
                           tasks may still be running.
@@ -169,6 +171,9 @@ class OpStatusMachine:
         for op in ops:
             if op.awaiting_first_input():
                 self._status[op] = Held()
+        # Ops that may not downscale again yet, with the time their last
+        # downscale's actors were gone, or None while some still drain.
+        self._drained_at: Dict["ExperimentalActorPoolMapOperator", Optional[float]] = {}
 
     # --- queries ----------------------------------------------------------
 
@@ -196,6 +201,16 @@ class OpStatusMachine:
         as actors' worth. Valid until the next tick."""
         return self._released_holds
 
+    def may_downscale(self, op: "ExperimentalActorPoolMapOperator") -> bool:
+        """Whether ``op`` may take another downscale step: the actors its last
+        one removed are gone, and one cooldown has passed since.
+
+        A removed actor holds its resources until its tasks finish. Before
+        that, no other op can use the room, so the bottleneck looks the same
+        and says nothing about whether the last downscale was enough.
+        """
+        return op not in self._drained_at
+
     # --- events -----------------------------------------------------------
 
     def on_tick(self, *, now: float) -> LandedUpscales:
@@ -205,7 +220,9 @@ class OpStatusMachine:
         - a held op whose first input has arrived becomes active, and the room
           it held is recorded for ``released_holds``;
         - a cooling op whose upscale has landed (no actor pending) starts its
-          cooldown, and one whose cooldown has passed becomes active.
+          cooldown, and one whose cooldown has passed becomes active;
+        - an op whose last downscale's actors are gone may downscale again
+          after one cooldown (``may_downscale``).
 
         Returns each upscale that landed this tick, as op -> ``SizeChange``.
         Pending actors can expire without starting, so ``after`` can be
@@ -235,6 +252,14 @@ class OpStatusMachine:
                         )
                 elif now >= status.until:
                     self._transition(op=op, to=_ACTIVE)
+        for op, drained_at in list(self._drained_at.items()):
+            if op.will_launch_no_more_tasks():
+                del self._drained_at[op]
+            elif drained_at is None:
+                if op.actor_pool.num_draining_actors() == 0:
+                    self._drained_at[op] = now
+            elif now >= drained_at + self._cooldown_s:
+                del self._drained_at[op]
         return landed
 
     def set_reserved(
@@ -257,8 +282,9 @@ class OpStatusMachine:
     ) -> None:
         """UPSCALED when ``upscale_from`` is set: wait until no actor is
         pending, then for one cooldown. DOWNSCALED otherwise: one cooldown
-        from ``now``."""
+        from ``now``, and no further downscale until ``may_downscale``."""
         if upscale_from is None:
+            self._drained_at[op] = None
             self._transition(op=op, to=Cooling(until=now + self._cooldown_s))
         else:
             self._transition(op=op, to=Cooling(upscale_from=upscale_from))

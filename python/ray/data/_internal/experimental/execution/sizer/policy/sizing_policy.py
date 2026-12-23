@@ -485,7 +485,9 @@ class SizingPolicy:
         floor: int = 0,
     ) -> OpDecision:
         """One step of ``op`` in ``rule``'s direction, kept within [min size,
-        upscale ceiling]. A downscale also keeps at least ``floor`` actors."""
+        upscale ceiling]. A downscale also keeps at least ``floor`` actors, and
+        waits until the last one's actors are gone
+        (``OpStatusMachine.may_downscale``)."""
         assert rule in STEP_RULE_DIRECTION, (
             f"Invalid Rule passed into the step function: {rule}."
             f"Must be a one of {STEP_RULE_DIRECTION.keys()}"
@@ -510,6 +512,8 @@ class SizingPolicy:
                     else OpDecision(OpRule.NONE)
                 )
             case Direction.DOWN:
+                if not self._statuses.may_downscale(op):
+                    return OpDecision(OpRule.NONE)
                 delta = max(delta, pool.min_size() - cur_size, floor - cur_size)
                 if delta >= 0:
                     return OpDecision(OpRule.NONE)
