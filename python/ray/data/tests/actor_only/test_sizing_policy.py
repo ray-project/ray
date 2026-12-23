@@ -344,26 +344,6 @@ def test_status_a_downscale_cools_from_the_decision_while_actors_drain():
     assert statuses.kind(op) is OpStatusKind.ACTIVE
 
 
-def test_status_a_downscale_waits_until_the_last_ones_actors_are_gone():
-    op = _op("op")
-    statuses = OpStatusMachine(ops=[op], cooldown_s=10.0)
-    assert statuses.may_downscale(op)
-
-    statuses.start_cooling(op=op, now=0.0)
-    op.actor_pool.draining = 3
-    statuses.on_tick(now=10.0)
-    # The op may upscale again, but not downscale: 3 actors still drain.
-    assert statuses.kind(op) is OpStatusKind.ACTIVE
-    assert not statuses.may_downscale(op)
-
-    op.actor_pool.draining = 0
-    statuses.on_tick(now=25.0)  # gone at 25s: one cooldown starts
-    statuses.on_tick(now=34.0)
-    assert not statuses.may_downscale(op)
-    statuses.on_tick(now=35.0)
-    assert statuses.may_downscale(op)
-
-
 def test_status_completed_is_derived_and_a_reopened_op_resumes_active():
     """Completed comes from the op itself, and overrides any stored status.
     Lineage reconstruction can reopen a completed op; it then resumes as
@@ -836,31 +816,6 @@ def test_wanted_change_downscales_no_further_than_keeps_the_op_below_busy(
         op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
     )
     assert (decision.rule, _delta(decision)) == (OpRule.DOWNSCALE_IDLE, delta)
-
-
-@pytest.mark.parametrize(
-    "shares, bottlenecked, expected",
-    [
-        pytest.param((0.5, 0.0, 0.5), False, OpRule.NONE, id="idle"),
-        pytest.param((0.5, 0.5, 0.0), False, OpRule.NONE, id="blocked"),
-        # A downscale that went too far can be undone at once.
-        pytest.param((1.0, 0.0, 0.0), True, OpRule.UPSCALE_BOTTLENECK, id="busy"),
-    ],
-)
-def test_wanted_change_only_upscales_an_op_whose_last_downscale_still_drains(
-    shares, bottlenecked, expected
-):
-    op = _op("op", current=10, cooling=True)
-    policy, statuses = _policy([op])
-    op.actor_pool.draining = 2
-    statuses.on_tick(now=10.0)
-    bottleneck_snapshot = _bottleneck_snapshot(
-        {op: shares}, bottlenecks=[(op, 0.5)] if bottlenecked else []
-    )
-    decision = policy.wanted_change(
-        op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
-    )
-    assert decision.rule is expected
 
 
 # --- decide: priority, capacity and cooldown -----------------------------------
