@@ -28,6 +28,7 @@ import pyarrow as pa
 
 import ray
 from ray._common.utils import env_integer, get_or_create_event_loop
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.compute import ActorPoolStrategy, ComputeStrategy, get_compute
 from ray.data._internal.execution.bundle_queue import ExactMultipleSize, RebundleQueue
 from ray.data._internal.execution.interfaces import PhysicalOperator
@@ -53,6 +54,9 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.numpy_support import _is_valid_column_values
 from ray.data._internal.output_buffer import OutputBlockSizeOption
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 from ray.data._internal.util import _truncated_repr
 from ray.data.block import (
     Block,
@@ -251,6 +255,51 @@ def plan_streaming_repartition_op(
     return operator
 
 
+def _fill_missing_filter_columns(
+    block: Block,
+    fields: Tuple[pa.Field, ...],
+    schema_names: Tuple[str, ...] = (),
+) -> Block:
+    """Treat declared predicate columns absent from a block as typed nulls.
+
+    Pandas blocks get the columns Ray's own Arrow-to-pandas conversion builds
+    for these nulls, so their dtypes match other pandas blocks. When the
+    filled block has exactly the declared columns, they follow the declared
+    order; otherwise the filled columns go last.
+    """
+    if not fields:
+        return block
+    accessor = BlockAccessor.for_block(block)
+    names = accessor.column_names()
+    present = set(names)
+    missing = [field for field in fields if field.name not in present]
+    if not missing:
+        return block
+    nulls = pa.Table.from_arrays(
+        [pa.nulls(accessor.num_rows(), type=field.type) for field in missing],
+        schema=pa.schema(missing),
+    )
+    filled_names = [*names, *nulls.column_names]
+    reorder = (
+        len(schema_names) == len(filled_names)
+        and set(schema_names) == set(filled_names)
+        and list(schema_names) != filled_names
+    )
+    if isinstance(block, pa.Table):
+        for field, column in zip(missing, nulls.columns):
+            block = block.append_column(field, column)
+        return block.select(list(schema_names)) if reorder else block
+    if isinstance(block, pd.DataFrame):
+        filled = ArrowBlockAccessor(nulls).to_pandas()
+        block = block.copy(deep=False)
+        for name in nulls.column_names:
+            # Assign the array, not the Series, so values line up by position
+            # with any index the block has.
+            block[name] = filled[name].array
+        return block[list(schema_names)] if reorder else block
+    return block
+
+
 def plan_filter_op(
     op: Filter,
     physical_children: List[PhysicalOperator],
@@ -266,11 +315,21 @@ def plan_filter_op(
     predicate_expr = op.predicate_expr
     compute = get_compute(op.compute)
     if predicate_expr is not None:
+        # Resolve against the final input, after all column substitutions. This
+        # avoids carrying stale schemas through logical filter rewrites.
+        schema = op.input_dependencies[0].infer_schema()
+        predicate_columns = get_column_references(predicate_expr)
+        if isinstance(schema, pa.Schema):
+            fields = tuple(field for field in schema if field.name in predicate_columns)
+            schema_names = tuple(schema.names)
+        else:
+            fields, schema_names = (), ()
 
         def filter_block_fn(
             blocks: Iterable[Block], ctx: TaskContext
         ) -> Iterable[Block]:
             for block in blocks:
+                block = _fill_missing_filter_columns(block, fields, schema_names)
                 block_accessor = BlockAccessor.for_block(block)
                 filtered_block = block_accessor.filter(predicate_expr)
                 yield filtered_block

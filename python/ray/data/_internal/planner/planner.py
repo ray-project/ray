@@ -21,6 +21,7 @@ from ray.data._internal.execution.operators.input_data_buffer import (
 )
 from ray.data._internal.execution.operators.join import (
     JoinOperator,
+    _declared_arrow_schema,
     _make_join_reduce_fn,
 )
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
@@ -188,6 +189,8 @@ def _plan_join_shuffle_v2(
     logical_op: Join,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
+    left_schema: Optional["pyarrow.Schema"],
+    right_schema: Optional["pyarrow.Schema"],
 ) -> PhysicalOperator:
     # Hash on the condition keys too; only the reduce tells them apart.
     left_keys = list(
@@ -230,8 +233,8 @@ def _plan_join_shuffle_v2(
         right_columns_suffix=logical_op.right_columns_suffix,
         left_condition_key_col_names=logical_op.left_condition_key_columns,
         right_condition_key_col_names=logical_op.right_condition_key_columns,
-        left_schema=logical_op.input_dependencies[0].infer_schema(),
-        right_schema=logical_op.input_dependencies[1].infer_schema(),
+        left_schema=left_schema,
+        right_schema=right_schema,
     )
     return reduce_cls(
         [left_map, right_map],
@@ -279,11 +282,21 @@ def plan_join_op(
     assert len(physical_children) == 2
     if logical_op.condition is not None:
         raise _unsupported_join_condition_error(logical_op)
+    left_schema = _declared_arrow_schema(
+        logical_op.input_dependencies[0].infer_schema(),
+        logical_op.left_key_columns + logical_op.left_condition_key_columns,
+    )
+    right_schema = _declared_arrow_schema(
+        logical_op.input_dependencies[1].infer_schema(),
+        logical_op.right_key_columns + logical_op.right_condition_key_columns,
+    )
     if data_context.shuffle_strategy in (
         ShuffleStrategy.SHUFFLE_V2,
         ShuffleStrategy.GPU_SHUFFLE,
     ):
-        return _plan_join_shuffle_v2(logical_op, physical_children, data_context)
+        return _plan_join_shuffle_v2(
+            logical_op, physical_children, data_context, left_schema, right_schema
+        )
     warn_shuffle_v1_deprecated(data_context, LEGACY_HASH_SHUFFLE_PATH)
     return JoinOperator(
         data_context=data_context,
@@ -299,6 +312,8 @@ def plan_join_op(
         num_partitions=logical_op.num_outputs,
         partition_size_hint=logical_op.partition_size_hint,
         aggregator_ray_remote_args_override=logical_op.aggregator_ray_remote_args,
+        left_schema=left_schema,
+        right_schema=right_schema,
     )
 
 

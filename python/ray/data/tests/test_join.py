@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import ray
@@ -856,105 +857,390 @@ def test_join_with_unjoinable_non_key_columns(
         )
 
 
+@pytest.fixture
+def outer_join_simplification(hash_shuffle_version):
+    DataContext.get_current().enable_outer_join_simplification = True
+
+
+@pytest.mark.usefixtures("outer_join_simplification")
 @pytest.mark.parametrize(
-    "join_type,filter_side,should_push",
+    "join_type,side,column,expected_type",
     [
-        ("inner", "left", True),
-        ("inner", "right", True),
-        ("left_outer", "left", True),
-        ("left_outer", "right", False),
+        pytest.param("inner", 0, "left_val", JoinType.INNER, id="inner_left"),
+        pytest.param("inner", 1, "right_val", JoinType.INNER, id="inner_right"),
+        pytest.param("left_outer", 0, "left_val", JoinType.LEFT_OUTER, id="outer_left"),
+        pytest.param("left_outer", 1, "right_val", JoinType.INNER, id="outer_right"),
     ],
-    ids=["inner_left", "inner_right", "left_outer_left", "left_outer_right"],
 )
 def test_join_with_predicate_pushdown(
-    ray_start_regular_shared_2_cpus, join_type, filter_side, should_push
+    ray_start_regular_shared_2_cpus, join_type, side, column, expected_type
 ):
-    """Test that predicate pushdown works correctly with different join types.
+    left, right = _unique_key_join_inputs()
+    ds = left.join(
+        right, join_type, 2, on=("id",), aggregator_ray_remote_args={"num_cpus": 0.01}
+    )
+    predicate = col(column) < 150
+    filtered = ds.filter(expr=predicate)
+    join = _optimized_plan(filtered).dag
+    assert join.join_type is expected_type
+    _assert_filter_with(join.input_dependencies[side], predicate)
 
-    Filters on single-side predicates should push past the join when appropriate:
-    - Inner join: can push to either side
-    - Left outer: can push to left (preserved) side only
-    - Right outer: can push to right (preserved) side only
-    """
-    from ray.data._internal.logical.optimizers import LogicalOptimizer
-    from ray.data._internal.util import MiB
-    from ray.data.expressions import col
+    how = "left" if join_type == "left_outer" else "inner"
+    expected = left.to_pandas().merge(right.to_pandas(), on="id", how=how)
+    assert rows_same(filtered.to_pandas(), expected[expected[column] < 150])
 
-    DataContext.get_current().target_max_block_size = 1 * MiB
 
-    # Create datasets directly without map to allow filter pushdown through join
-    # Both have ids 0-31 with different value columns
-    left_data = [{"id": i, "left_val": i * 10} for i in range(32)]
-    right_data = [{"id": i, "right_val": i * 100} for i in range(32)]
+@pytest.fixture
+def outer_join_scores(ray_start_regular_shared_2_cpus, outer_join_simplification):
+    import pyarrow as pa
 
-    left_ds = ray.data.from_items(left_data)
-    right_ds = ray.data.from_items(right_data)
-
-    # Join then filter
-    joined = left_ds.join(
-        right_ds,
-        join_type=join_type,
-        num_partitions=4,
-        on=("id",),
+    left = ray.data.from_arrow(pa.table({"k": [1, 1, 2, 3], "score": [0] * 4}))
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "k": [1, 1, 1, 1, 2],
+                "score": pa.array([5, 5, -1, None, -1], type=pa.int8()),
+            }
+        )
+    )
+    return left.join(
+        right,
+        "left_outer",
+        2,
+        on=("k",),
+        right_suffix="_r",
         aggregator_ray_remote_args={"num_cpus": 0.01},
     )
 
-    # Filter on column from specified side
-    if filter_side == "left":
-        filtered_ds = joined.filter(expr=col("left_val") < 100)
-    else:
-        filtered_ds = joined.filter(expr=col("right_val") < 1000)
 
-    left_pd = left_ds.to_pandas()
-    right_pd = right_ds.to_pandas()
+@pytest.mark.parametrize(
+    "threshold,expected_count",
+    [
+        pytest.param(0, 4, id="duplicate_matches"),
+        pytest.param(5, 0, id="all_scores_filtered"),
+    ],
+)
+def test_outer_join_filters_right_payload(outer_join_scores, threshold, expected_count):
+    from ray.data.expressions import lit
 
-    # Compute expected join result
-    if join_type == "inner":
-        expected_pd = left_pd.merge(right_pd, on="id", how="inner")
-    elif join_type == "left_outer":
-        expected_pd = left_pd.merge(right_pd, on="id", how="left")
-    else:
-        raise ValueError(f"Unsupported join type for this test: {join_type}")
+    filtered = outer_join_scores.filter(expr=lit(threshold) < col("score_r"))
+    join = _optimized_plan(filtered).dag
+    assert join.join_type is JoinType.INNER
+    _assert_filter_with(join.input_dependencies[1], lit(threshold) < col("score"))
+    assert filtered.take_all() == [{"k": 1, "score": 0, "score_r": 5}] * expected_count
+    assert filtered.schema() == outer_join_scores.schema()
+    assert outer_join_scores.count() == 10
 
-    # Apply filter (must match what we filtered in Ray Data)
-    if filter_side == "left":
-        # For left-side filter, use notna() to include NaN rows from outer joins
-        expected_pd = expected_pd[expected_pd["left_val"] < 100]
-    else:
-        # For right-side filter in outer joins, NaN values fail the comparison
-        # and are filtered out (matching Ray Data behavior)
-        expected_pd = expected_pd[expected_pd["right_val"] < 1000]
 
-    actual_df = filtered_ds.to_pandas()
-    expected_df = expected_pd.reset_index(drop=True)
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(col("score_r") > col("score"), id="cross_side"),
+        pytest.param(col("score_r") < 128, id="outside_int8_range"),
+        pytest.param(col("score_r") > 1.5, id="float_literal"),
+        pytest.param(col("score_r").is_not_null(), id="is_not_null"),
+    ],
+)
+def test_outer_join_simplifies_general_predicates(outer_join_scores, predicate):
+    import pyarrow as pa
 
-    assert rows_same(actual_df, expected_df), (
-        f"Results don't match for {join_type} join with {filter_side} filter:\n"
-        f"Actual:\n{actual_df}\n\nExpected:\n{expected_df}"
+    from ray.data._internal.planner.plan_expression.expression_evaluator import (
+        eval_expr,
     )
+    from ray.data.tests.test_util import get_operators_of_type
 
-    # Check plan to verify pushdown behavior
-    logical_plan = filtered_ds._logical_plan
-    optimized_plan = LogicalOptimizer().optimize(logical_plan)
-    plan_str = optimized_plan.dag.dag_str
+    baseline = pa.Table.from_pandas(outer_join_scores.to_pandas(), preserve_index=False)
+    expected = baseline.filter(eval_expr(predicate, baseline)).to_pandas()
+    selected = outer_join_scores.filter(expr=predicate)
+    (join,) = get_operators_of_type(_optimized_plan(selected), Join)
+    assert join.join_type is JoinType.INNER
+    assert rows_same(selected.to_pandas(), expected)
+    assert selected.schema() == outer_join_scores.schema()
 
-    join_idx = plan_str.find("Join[Join]")
-    filter_idx = plan_str.find("Filter[Filter(")
 
-    if should_push:
-        # Filter should be pushed before join
-        assert filter_idx != -1, f"Filter should exist in plan: {plan_str}"
-        assert filter_idx < join_idx, (
-            f"Filter should be pushed before Join for {join_type} with {filter_side} "
-            f"predicate. Plan: {plan_str}"
+@pytest.mark.usefixtures("outer_join_simplification")
+def test_outer_join_keeps_batch_dependent_udf(ray_start_regular_shared_2_cpus):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from ray.data.datatype import DataType
+    from ray.data.expressions import udf
+    from ray.data.tests.test_util import get_operators_of_type
+
+    @udf(return_dtype=DataType.from_arrow(pa.bool_()))
+    def batch_mean_is_high(values):
+        return pa.repeat(pc.greater(pc.mean(values), 5), len(values))
+
+    left = ray.data.from_arrow(pa.table({"k": [1, 1, 2]}))
+    right = ray.data.from_arrow(pa.table({"k": [1, 2], "score": [1, 10]}))
+    query = left.join(right, "left_outer", 1, on=("k",)).filter(
+        expr=(col("score") > 0) & batch_mean_is_high(col("score"))
+    )
+    (join,) = get_operators_of_type(_optimized_plan(query), Join)
+    assert join.join_type is JoinType.LEFT_OUTER
+    assert query.take_all() == []
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.usefixtures("outer_join_simplification")
+@pytest.mark.parametrize(
+    "threshold,expected",
+    [
+        pytest.param(
+            128, [{"k": 1, "score": 5}, {"k": 2, "score": -1}], id="outside_int8"
+        ),
+        pytest.param(0, [{"k": 2, "score": -1}], id="inside_int8"),
+    ],
+)
+def test_outer_join_narrow_parquet_comparison(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2, threshold, expected
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data.tests.test_util import get_operators_of_type
+
+    path = tmp_path / "scores.parquet"
+    pq.write_table(
+        pa.table({"k": [1, 2], "score": pa.array([5, -1], type=pa.int8())}), path
+    )
+    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3]}))
+    right = ray.data.read_parquet(str(path))
+    query = left.join(right, "left_outer", 2, on=("k",)).filter(
+        expr=col("score") < threshold
+    )
+    (join,) = get_operators_of_type(_optimized_plan(query), Join)
+    assert join.join_type is JoinType.INNER
+    assert sorted(query.take_all(), key=lambda row: row["k"]) == expected
+
+
+def test_outer_join_filter_after_top_one(outer_join_scores):
+    from ray.data.tests.test_util import get_operators_of_type
+
+    # k=3 is unmatched. Dropping it before the top-1 changes which row wins.
+    selected = outer_join_scores.sort("k", descending=True).limit(1)
+    filtered = selected.filter(expr=col("score_r") > 0)
+    (join,) = get_operators_of_type(_optimized_plan(filtered), Join)
+    assert join.join_type is JoinType.LEFT_OUTER
+    assert filtered.take_all() == []
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.usefixtures("outer_join_simplification")
+@pytest.mark.parametrize("threshold", [0, 10], ids=["keeps_one", "prunes_all"])
+def test_outer_join_pushes_score_into_parquet(
+    ray_start_regular_shared_2_cpus,
+    tmp_path,
+    datasource_v2,
+    hash_shuffle_version,
+    threshold,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data._internal.logical.operators import ReadFiles
+    from ray.data.tests.test_util import get_operators_of_type
+
+    table = pa.table({"k": [1, 2], "score": [5, -1]})
+    pq.write_table(table, tmp_path / "with_score.parquet")
+    pq.write_table(pa.table({"k": [3]}), tmp_path / "without_score.parquet")
+    left = ray.data.from_items([{"k": 1}, {"k": 2}, {"k": 3}])
+    scores = ray.data.read_parquet(
+        str(tmp_path), schema=table.schema, partitioning=None
+    )
+    filtered = left.join(
+        scores,
+        "left_outer",
+        2,
+        on=("k",),
+        aggregator_ray_remote_args={"num_cpus": 0.01},
+    ).filter(expr=col("score") > threshold)
+    plan = _optimized_plan(filtered)
+    (join,) = get_operators_of_type(plan, Join)
+    (read,) = get_operators_of_type(plan, ReadFiles)
+    assert join.join_type is JoinType.INNER
+    assert read.scanner.pushed_predicate().structurally_equals(col("score") > threshold)
+    materialized = filtered.materialize()
+    assert materialized.take_all() == ([{"k": 1, "score": 5}] if threshold == 0 else [])
+    assert materialized.columns() == ["k", "score"]
+
+
+@pytest.mark.usefixtures("outer_join_simplification")
+@pytest.mark.parametrize("materialize", [False, True])
+def test_outer_join_score_missing_from_one_block(
+    ray_start_regular_shared_2_cpus, materialize
+):
+    import pyarrow as pa
+
+    from ray.data.tests.test_util import get_operators_of_type
+
+    left = ray.data.from_items([{"k": 1}, {"k": 2}])
+    scores = ray.data.from_arrow(
+        [pa.table({"k": [1], "score": [5]}), pa.table({"k": [2]})]
+    )
+    if materialize:
+        scores = scores.materialize()
+    # The physical Filter fills the missing declared payload before evaluation.
+    selected = left.join(
+        scores,
+        "left_outer",
+        1,
+        on=("k",),
+        aggregator_ray_remote_args={"num_cpus": 0.01},
+    ).filter(expr=col("score") > 0)
+    (join,) = get_operators_of_type(_optimized_plan(selected), Join)
+    assert join.join_type is JoinType.INNER
+    assert selected.take_all() == [{"k": 1, "score": 5}]
+
+
+@pytest.mark.usefixtures("outer_join_simplification")
+@pytest.mark.parametrize("empty_side", [None, "left", "right"])
+def test_outer_join_filter_with_nullable_keys(
+    ray_start_regular_shared_2_cpus, empty_side
+):
+    import pyarrow as pa
+
+    left = pa.table({"k": [None, 1, 2]})
+    right = pa.table({"rk": [None, 1], "score": [10, 5]})
+    if empty_side == "left":
+        left = left.slice(0, 0)
+    elif empty_side == "right":
+        right = right.slice(0, 0)
+    joined = ray.data.from_arrow(left).join(
+        ray.data.from_arrow(right),
+        "left_outer",
+        1,
+        on=("k",),
+        right_on=("rk",),
+        aggregator_ray_remote_args={"num_cpus": 0.01},
+    )
+    filtered = joined.filter(expr=col("score") >= 5)
+    assert _optimized_plan(filtered).dag.join_type is JoinType.INNER
+    assert filtered.take_all() == ([{"k": 1, "score": 5}] if empty_side is None else [])
+    assert filtered.schema() == joined.schema()
+
+
+@pytest.mark.usefixtures("outer_join_simplification")
+def test_outer_join_parquet_pipeline_composes(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data.tests.test_util import get_operators_of_type
+
+    pq.write_table(
+        pa.table({"k": [1, 2, 3], "keep": [1, 1, 0], "unused": [1, 2, 3]}),
+        tmp_path / "left.parquet",
+    )
+    pq.write_table(
+        pa.table({"k": [1, 2], "score": [5, -1], "payload": ["a", "b"]}),
+        tmp_path / "right.parquet",
+    )
+    left = ray.data.read_parquet(str(tmp_path / "left.parquet")).filter(
+        expr=col("keep") > 0
+    )
+    right = ray.data.read_parquet(str(tmp_path / "right.parquet"))
+    query = (
+        left.join(right, "left_outer", 2, on=("k",))
+        .filter(expr=(col("keep") > 0) & (col("score") > 0))
+        .select_columns(["k", "score"])
+    )
+    (join,) = get_operators_of_type(_optimized_plan(query), Join)
+    assert join.join_type is JoinType.INNER
+    assert query.take_all() == [{"k": 1, "score": 5}]
+    assert query.schema().names == ["k", "score"]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.usefixtures("outer_join_simplification")
+def test_outer_join_parquet_preserves_row_hash(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "scores.parquet"
+    table = pa.table({"k": [1, 2], "score": [-1, 5]})
+    pq.write_table(table, path, row_group_size=2)
+    scores = ray.data.read_parquet(
+        str(path), schema=table.schema, partitioning=None, include_row_hash=True
+    )
+    match = next(row for row in scores.take_all() if row["k"] == 2)
+    left = ray.data.from_arrow(
+        pa.table({"row_hash": pa.array([match["row_hash"]], type=pa.uint64())})
+    )
+    result = left.join(scores, "left_outer", 1, on=("row_hash",)).filter(
+        expr=col("score") > 0
+    )
+    assert result.take_all() == [match]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.usefixtures("outer_join_simplification")
+def test_outer_join_parquet_preserves_partition_column_order(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ray.data.datasource.partitioning import Partitioning
+
+    DataContext.get_current().execution_options.preserve_order = True
+    root_file = tmp_path / "00.parquet"
+    partition = tmp_path / "score=9"
+    partition.mkdir()
+    partition_file = partition / "99.parquet"
+    table = pa.table({"k": [1], "score": [-1], "tail": [8]})
+    pq.write_table(table, root_file)
+    pq.write_table(pa.table({"k": [3], "tail": [8]}), partition_file)
+    scores = ray.data.read_parquet(
+        [str(root_file), str(partition_file)],
+        schema=table.schema,
+        partitioning=Partitioning(
+            "hive",
+            base_dir=str(tmp_path),
+            field_names=["score"],
+            field_types={"score": int},
+        ),
+        override_num_blocks=1,
+    )
+    left = ray.data.from_arrow(pa.table({"k": [1, 3]}))
+    result = left.join(scores, "left_outer", 1, on=("k",)).filter(expr=col("score") > 0)
+    materialized = result.materialize()
+    assert materialized.take_all() == [{"k": 3, "score": 9, "tail": 8}]
+    assert materialized.columns() == ["k", "score", "tail"]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.usefixtures("outer_join_simplification")
+def test_outer_join_disk_shuffle_preserves_schema_if_both_scans_could_be_empty(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2, hash_shuffle_version
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if hash_shuffle_version != ShuffleStrategy.SHUFFLE_V2 or not (
+        DataContext.get_current().use_disk_based_hash_shuffle
+    ):
+        pytest.skip(
+            "The disk reducer preserves the empty schema when one side has data."
         )
-    else:
-        # Filter should remain after join
-        if filter_idx != -1:
-            assert filter_idx > join_idx, (
-                f"Filter should stay after Join for {join_type} with {filter_side} "
-                f"predicate. Plan: {plan_str}"
-            )
+    left_path, right_path = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    left_table = pa.table({"k": [1], "keep": [0]})
+    right_table = pa.table({"k": [1], "score": [-1]})
+    pq.write_table(left_table, left_path)
+    pq.write_table(right_table, right_path)
+    left = ray.data.read_parquet(
+        str(left_path), schema=left_table.schema, partitioning=None
+    ).filter(expr=col("keep") > 0)
+    right = ray.data.read_parquet(
+        str(right_path), schema=right_table.schema, partitioning=None
+    )
+    result = left.join(right, "left_outer", 1, on=("k",)).filter(expr=col("score") > 0)
+    materialized = result.materialize()
+    assert materialized.take_all() == []
+    assert materialized.columns() == ["k", "keep", "score"]
 
 
 def test_join_cross_side_column_comparison_no_pushdown(ray_start_regular_shared_2_cpus):
@@ -2630,6 +2916,85 @@ def test_join_condition_requires_keys(ray_start_regular_shared_2_cpus):
 
     with pytest.raises(ValueError, match="Expected an `Expr` as `condition`"):
         left.join(right, "inner", num_partitions=4, on=("k",), condition="a == b")
+
+
+@pytest.mark.parametrize(
+    "table,from_tables",
+    [
+        pytest.param(pa.table, ray.data.from_arrow, id="arrow"),
+        pytest.param(pd.DataFrame, ray.data.from_pandas, id="pandas"),
+    ],
+)
+def test_join_missing_payload_keeps_suffixes(
+    ray_start_regular_shared_2_cpus, table, from_tables
+):
+    # Only the first block declares score. With four partitions, some keys
+    # hash away from k=1 and their partition can lack the entire column.
+    left = from_tables([table({"k": [1], "score": [7]}), table({"k": [2, 3, 4, 5]})])
+    right = from_tables(table({"k": [1, 2, 3, 4, 5], "score": [9] * 5}))
+    result = left.join(
+        right,
+        join_type="inner",
+        on=("k",),
+        num_partitions=4,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).take_all()
+    expected = [
+        {"k": k, "score_l": 7 if k == 1 else None, "score_r": 9} for k in range(1, 6)
+    ]
+    assert sorted(result, key=lambda row: row["k"]) == expected
+
+
+def test_join_filter_missing_payload_after_rename(ray_start_regular_shared_2_cpus):
+    import pyarrow as pa
+
+    left = ray.data.from_arrow(pa.table({"k": [1, 2]}))
+    right = ray.data.from_arrow(
+        [pa.table({"k": [1], "score": [5]}), pa.table({"k": [2]})]
+    ).rename_columns({"score": "renamed"})
+    result = left.join(right, join_type="inner", on=("k",), num_partitions=2).filter(
+        expr=col("renamed").is_null()
+    )
+    assert result.take_all() == [{"k": 2, "renamed": None}]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_join_scan_filter_prunes_entire_input(
+    ray_start_regular_shared_2_cpus, tmp_path, datasource_v2
+):
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"k": [1]}), tmp_path / "left.parquet")
+    pq.write_table(pa.table({"k": [1], "score": [5]}), tmp_path / "right.parquet")
+    left = ray.data.read_parquet(str(tmp_path / "left.parquet"))
+    right = ray.data.read_parquet(str(tmp_path / "right.parquet"))
+    result = left.join(right, join_type="inner", on=("k",), num_partitions=2).filter(
+        expr=col("score") > 10
+    )
+    assert result.take_all() == []
+    assert result.schema().names == ["k", "score"]
+
+
+def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus):
+    left = ray.data.from_arrow(pa.table({"k": [1, 2, 3, 4, 5], "score": [7] * 5}))
+    # V1 broadcasts the first block's schema, so put the sparse block first.
+    right = ray.data.from_arrow(
+        [pa.table({"k": [2]}), pa.table({"k": [1], "score": [9]})]
+    )
+    rows = left.join(
+        right,
+        join_type="left_outer",
+        on=("k",),
+        num_partitions=4,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).take_all()
+
+    # k=2 matches a sparse row and k=3..5 have no match.
+    assert sorted(rows, key=lambda row: row["k"]) == [
+        {"k": k, "score_l": 7, "score_r": 9 if k == 1 else None} for k in range(1, 6)
+    ]
 
 
 if __name__ == "__main__":

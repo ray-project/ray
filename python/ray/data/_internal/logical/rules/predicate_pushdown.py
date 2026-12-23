@@ -1,7 +1,9 @@
 import copy
 from dataclasses import dataclass, is_dataclass, replace
+from functools import partial
 from typing import Dict, List, Optional, Tuple
 
+from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     derive_implied_predicate,
@@ -21,6 +23,7 @@ from ray.data._internal.logical.operators import (
     Filter,
     Join,
     JoinSide,
+    JoinType,
     Limit,
     Project,
     RandomShuffle,
@@ -81,7 +84,12 @@ class PredicatePushdown(Rule):
         """Apply predicate pushdown optimization to the logical plan."""
         dag = plan.dag
         new_dag = dag._apply_transform(self._try_fuse_filters)
-        new_dag = new_dag._apply_transform(self._try_push_down_predicate)
+        new_dag = new_dag._apply_transform(
+            partial(
+                self._try_push_down_predicate,
+                enable_outer_join_simplification=plan.context.enable_outer_join_simplification,
+            )
+        )
         return LogicalPlan(new_dag, plan.context) if dag is not new_dag else plan
 
     @classmethod
@@ -255,7 +263,12 @@ class PredicatePushdown(Rule):
         )
 
     @classmethod
-    def _try_push_down_predicate(cls, op: LogicalOperator) -> LogicalOperator:
+    def _try_push_down_predicate(
+        cls,
+        op: LogicalOperator,
+        *,
+        enable_outer_join_simplification: bool = False,
+    ) -> LogicalOperator:
         """Push Filter down through the operator tree."""
         if not cls._is_valid_filter_operator(op):
             return op
@@ -343,7 +356,10 @@ class PredicatePushdown(Rule):
                     predicate_expr=predicate_expr,
                     input_dependencies=[input_op.input_dependencies[0]],
                 )
-                pushed_filter = cls._try_push_down_predicate(new_filter)
+                pushed_filter = cls._try_push_down_predicate(
+                    new_filter,
+                    enable_outer_join_simplification=enable_outer_join_simplification,
+                )
 
                 # Return input_op with the pushed filter as its input
                 return cls._clone_op_with_new_inputs(input_op, [pushed_filter])
@@ -356,7 +372,10 @@ class PredicatePushdown(Rule):
                     branch_filter = Filter(
                         predicate_expr=predicate_expr, input_dependencies=[branch_op]
                     )
-                    pushed_branch = cls._try_push_down_predicate(branch_filter)
+                    pushed_branch = cls._try_push_down_predicate(
+                        branch_filter,
+                        enable_outer_join_simplification=enable_outer_join_simplification,
+                    )
                     new_inputs.append(pushed_branch)
 
                 # Return operator with filtered branches
@@ -364,7 +383,11 @@ class PredicatePushdown(Rule):
 
             elif behavior == PredicatePassThroughBehavior.CONDITIONAL:
                 # Handle conditional pushdown (e.g., Join)
-                return cls._push_filter_through_conditionally(filter_op, input_op)
+                return cls._push_filter_through_conditionally(
+                    filter_op,
+                    input_op,
+                    enable_outer_join_simplification=enable_outer_join_simplification,
+                )
 
         return filter_op
 
@@ -373,6 +396,8 @@ class PredicatePushdown(Rule):
         cls,
         filter_op: Filter,
         conditional_op: LogicalOperator,
+        *,
+        enable_outer_join_simplification: bool = False,
     ) -> LogicalOperator:
         """Push each ``AND`` conjunct of ``filter_op`` to the join side that accepts it
         (rebound to that input's column names); the rest stays as a residual Filter.
@@ -383,6 +408,21 @@ class PredicatePushdown(Rule):
         output_to_input_by_side = conditional_op.output_to_input_columns()
         if output_to_input_by_side is None:
             return filter_op
+
+        if enable_outer_join_simplification:
+            inner = cls._simplify_left_outer_join_type(
+                filter_op, conditional_op, output_to_input_by_side
+            )
+            if inner is not conditional_op:
+                conditional_op = inner
+                # Outer-join analysis may have declined implications that an
+                # inner join accepts. Revisit them, and keep the rewrite even
+                # when no conjunct can move to a single input.
+                filter_op = replace(
+                    filter_op,
+                    input_dependencies=[inner],
+                    processed_join_conjuncts=(),
+                )
 
         inputs = conditional_op.input_dependencies
         pushed: List[List[Expr]] = [[] for _ in inputs]
@@ -442,7 +482,10 @@ class PredicatePushdown(Rule):
                 processed_join_conjuncts=(),
             )
             branch_filter = cls._try_fuse_filters(branch_filter)
-            new_inputs[branch_idx] = cls._try_push_down_predicate(branch_filter)
+            new_inputs[branch_idx] = cls._try_push_down_predicate(
+                branch_filter,
+                enable_outer_join_simplification=enable_outer_join_simplification,
+            )
 
         # Step 4: Rebuild the join; the residual stays above it, marked as
         # processed so no later pass derives from it again.
@@ -456,6 +499,55 @@ class PredicatePushdown(Rule):
             input_dependencies=[new_op],
             processed_join_conjuncts=tuple(residual),
         )
+
+    @classmethod
+    def _simplify_left_outer_join_type(
+        cls,
+        filter_op: Filter,
+        join: Join,
+        output_to_input: Tuple[Dict[str, str], Dict[str, str]],
+    ) -> Join:
+        """Remove null extension when the retained filter rejects every such row."""
+        if (
+            join.join_type is not JoinType.LEFT_OUTER
+            or join.condition is not None
+            or filter_op.per_block_limit is not None
+            or filter_op.compute != TaskPoolStrategy()
+            or filter_op.ray_remote_args
+            or filter_op.ray_remote_args_fn is not None
+        ):
+            return join
+        left_columns, right_columns = output_to_input
+        right_keys = join.right_key_columns + join.right_condition_key_columns
+        null_columns = {
+            output
+            for output, source in right_columns.items()
+            if output not in left_columns and source not in right_keys
+        }
+        if not filter_op.predicate_expr._is_null_rejecting(null_columns):
+            return join
+        schema = join.infer_schema()
+        if schema is None:
+            return join
+        import pyarrow as pa
+
+        if filter_op.predicate_expr.get_type(schema) != pa.bool_():
+            return join
+        # Generic batch UDFs can depend on the number or multiplicity of rows
+        # in their batch. Null rejection doesn't prove they can move before a
+        # join, even though the existing idempotency analysis accepts UDFs.
+        if not filter_op.predicate_expr._is_pyarrow_convertible(schema):
+            return join
+        inner = replace(
+            join,
+            left_input_op=join.input_dependencies[0],
+            right_input_op=join.input_dependencies[1],
+            join_type=JoinType.INNER,
+        )
+        inner_schema = inner.infer_schema()
+        if inner_schema is None or not schema.equals(inner_schema, check_metadata=True):
+            return join
+        return inner
 
     @classmethod
     def _can_push_to_side(
