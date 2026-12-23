@@ -16,6 +16,7 @@
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/address.hpp>
@@ -26,13 +27,13 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 #include <chrono>
-#include <cstring>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/strip.h"
 #include "nlohmann/json.hpp"
 #include "ray/rpc/authentication/k8s_constants.h"
 #include "ray/util/logging.h"
@@ -147,10 +148,16 @@ static Status ConnectToK8sApiServer(net::io_context &ioc,
   beast::error_code address_ec;
   net::ip::make_address(k8s_host, address_ec);
   const bool host_is_ip = !address_ec;
+  // A DNS name can end in a dot, which tells the resolver not to try search domains. The
+  // dot isn't part of the name in a certificate or in SNI.
+  const std::string server_name(absl::StripSuffix(k8s_host, "."));
+  // Without this flag, BoringSSL compares a DNS name with the subject's Common Name when
+  // the certificate has no subject alternative names.
+  X509_VERIFY_PARAM_set_hostflags(verify_param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
   const int expected_name_set =
-      host_is_ip
-          ? X509_VERIFY_PARAM_set1_ip_asc(verify_param, k8s_host)
-          : X509_VERIFY_PARAM_set1_host(verify_param, k8s_host, std::strlen(k8s_host));
+      host_is_ip ? X509_VERIFY_PARAM_set1_ip_asc(verify_param, server_name.c_str())
+                 : X509_VERIFY_PARAM_set1_host(
+                       verify_param, server_name.data(), server_name.size());
   if (expected_name_set != 1) {
     return Status::IOError(absl::StrCat(
         "Failed to set the expected Kubernetes API server name: ", k8s_host));
@@ -159,7 +166,8 @@ static Status ConnectToK8sApiServer(net::io_context &ioc,
   beast::get_lowest_layer(*stream).expires_at(deadline);
 
   // SNI can't carry an IP address (RFC 6066, section 3), so send it only for a DNS name.
-  if (!host_is_ip && !SSL_set_tlsext_host_name(stream->native_handle(), k8s_host)) {
+  if (!host_is_ip &&
+      !SSL_set_tlsext_host_name(stream->native_handle(), server_name.c_str())) {
     ec = beast::error_code{static_cast<int>(::ERR_get_error()),
                            net::error::get_ssl_category()};
     return Status::IOError(absl::StrCat("Failed to set SNI hostname: ", ec.message()));
@@ -181,18 +189,21 @@ static Status ConnectToK8sApiServer(net::io_context &ioc,
   if (ec) {
     std::string reason = ec.message();
     const long verify_result = SSL_get_verify_result(stream->native_handle());
-    if (verify_result != X509_V_OK) {
+    // X509_V_ERR_INVALID_CALL means the handshake failed before the certificate was
+    // checked, for example because the server closed the connection.
+    if (verify_result != X509_V_OK && verify_result != X509_V_ERR_INVALID_CALL) {
       absl::StrAppend(&reason,
                       " (",
                       X509_verify_cert_error_string(verify_result),
                       "). The API server certificate must be signed by the CA in ",
                       GetServiceAccountPaths().ca_cert,
                       " and name ",
-                      k8s_host,
-                      ", the value of ",
+                      server_name,
+                      ", from ",
                       kK8sServiceHostEnvVar);
     }
-    return Status::IOError(absl::StrCat("SSL handshake failed: ", reason));
+    return Status::IOError(absl::StrCat(
+        "SSL handshake failed with ", k8s_host, " port ", k8s_port, ": ", reason));
   }
 
   return Status::OK();

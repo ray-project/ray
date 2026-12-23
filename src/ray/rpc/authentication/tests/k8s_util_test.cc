@@ -57,6 +57,7 @@ using tcp = net::ip::tcp;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Not;
 
 constexpr char kServiceAccountToken[] = "test-service-account-token";
 
@@ -150,11 +151,14 @@ class TestClusterCa {
 
   std::string CertPem() const { return ToPem(cert_.get(), key_.get()).cert; }
 
-  // Issues a server certificate for `subject_alt_name`.
-  PemCertificate IssueServerCertificate(const std::string &subject_alt_name) const {
+  // Issues a server certificate for `subject_alt_name`, or without subject alternative
+  // names if it's empty.
+  PemCertificate IssueServerCertificate(
+      const std::string &subject_alt_name,
+      const std::string &common_name = "kube-apiserver") const {
     bssl::UniquePtr<EVP_PKEY> key = GenerateKey();
     bssl::UniquePtr<X509> cert = MakeCertificate(key.get(),
-                                                 "kube-apiserver",
+                                                 common_name,
                                                  subject_alt_name,
                                                  /*is_ca=*/false,
                                                  cert_.get(),
@@ -296,16 +300,17 @@ class K8sApiClientTlsTest : public ::testing::Test {
     SetServiceAccountPaths(kK8sCaCertPath, kK8sSaTokenPath);
     UnsetEnv(kK8sServiceHostEnvVar);
     UnsetEnv(kK8sServicePortEnvVar);
+    k8s_client_initialized = false;
+    // With the variables unset, this clears the client's host and port.
+    InitK8sClientConfig();
     std::filesystem::remove_all(dir_);
   }
 
-  // Points the client at `server`, which it reaches as `host`, the value of
+  // Points the client at the server on `port`, which it reaches as `host`, the value of
   // KUBERNETES_SERVICE_HOST. Call it inside ASSERT_NO_FATAL_FAILURE.
-  void UseApiServer(const FakeApiServer &server, const std::string &host) {
+  void UseApiServer(int port, const std::string &host) {
     SetEnv(kK8sServiceHostEnvVar, host);
-    SetEnv(kK8sServicePortEnvVar, std::to_string(server.port()));
-    // InitK8sClientConfig sets the flag only on success, so clear it from earlier tests.
-    k8s_client_initialized = false;
+    SetEnv(kK8sServicePortEnvVar, std::to_string(port));
     InitK8sClientConfig();
     ASSERT_TRUE(k8s_client_initialized) << "InitK8sClientConfig failed for " << host;
   }
@@ -316,7 +321,7 @@ class K8sApiClientTlsTest : public ::testing::Test {
 
 TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceIp) {
   FakeApiServer server(cluster_ca_.IssueServerCertificate("IP:127.0.0.1"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "127.0.0.1"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "127.0.0.1"));
 
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
@@ -330,7 +335,23 @@ TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceIp) {
 
 TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceDnsName) {
   FakeApiServer server(cluster_ca_.IssueServerCertificate("DNS:localhost"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "localhost"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "localhost"));
+
+  nlohmann::json response;
+  Status status = K8sApiGet("/api/v1/namespaces", response);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  EXPECT_THAT(server.ReceivedServerNames(), ElementsAre("localhost"));
+}
+
+TEST_F(K8sApiClientTlsTest, AcceptsServiceDnsNameWithTrailingDot) {
+  net::io_context io_context;
+  beast::error_code resolve_ec;
+  tcp::resolver(io_context).resolve("localhost.", "443", resolve_ec);
+  if (resolve_ec) {
+    GTEST_SKIP() << "The resolver doesn't know \"localhost.\": " << resolve_ec.message();
+  }
+  FakeApiServer server(cluster_ca_.IssueServerCertificate("DNS:localhost"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "localhost."));
 
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
@@ -340,7 +361,7 @@ TEST_F(K8sApiClientTlsTest, AcceptsCertificateIssuedToServiceDnsName) {
 
 TEST_F(K8sApiClientTlsTest, RejectsSelfSignedCertificate) {
   FakeApiServer server(MakeSelfSignedCertificate("IP:127.0.0.1"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "127.0.0.1"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "127.0.0.1"));
 
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
@@ -351,35 +372,69 @@ TEST_F(K8sApiClientTlsTest, RejectsSelfSignedCertificate) {
 
 TEST_F(K8sApiClientTlsTest, RejectsCaSignedCertificateIssuedToAnotherIp) {
   FakeApiServer server(cluster_ca_.IssueServerCertificate("IP:127.0.0.2"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "127.0.0.1"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "127.0.0.1"));
 
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
   EXPECT_TRUE(status.IsIOError()) << status.ToString();
   EXPECT_THAT(status.message(), HasSubstr("SSL handshake failed"));
   // The error names the expected host and where it comes from.
-  EXPECT_THAT(status.message(), HasSubstr("127.0.0.1"));
-  EXPECT_THAT(status.message(), HasSubstr(kK8sServiceHostEnvVar));
+  EXPECT_THAT(status.message(),
+              HasSubstr(absl::StrCat("name 127.0.0.1, from ", kK8sServiceHostEnvVar)));
   EXPECT_THAT(server.ReceivedAuthorizationHeaders(), IsEmpty());
 }
 
 TEST_F(K8sApiClientTlsTest, RejectsCaSignedCertificateIssuedToAnotherDnsName) {
   FakeApiServer server(
       cluster_ca_.IssueServerCertificate("DNS:not-the-api-server.example"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "localhost"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "localhost"));
 
   nlohmann::json response;
   Status status = K8sApiGet("/api/v1/namespaces", response);
   EXPECT_TRUE(status.IsIOError()) << status.ToString();
   EXPECT_THAT(status.message(), HasSubstr("SSL handshake failed"));
-  EXPECT_THAT(status.message(), HasSubstr("localhost"));
-  EXPECT_THAT(status.message(), HasSubstr(kK8sServiceHostEnvVar));
+  EXPECT_THAT(status.message(),
+              HasSubstr(absl::StrCat("name localhost, from ", kK8sServiceHostEnvVar)));
   EXPECT_THAT(server.ReceivedAuthorizationHeaders(), IsEmpty());
+}
+
+TEST_F(K8sApiClientTlsTest, RejectsCaSignedCertificateThatNamesTheHostOnlyAsCommonName) {
+  FakeApiServer server(cluster_ca_.IssueServerCertificate(
+      /*subject_alt_name=*/"", /*common_name=*/"localhost"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "localhost"));
+
+  nlohmann::json response;
+  Status status = K8sApiGet("/api/v1/namespaces", response);
+  EXPECT_TRUE(status.IsIOError()) << status.ToString();
+  EXPECT_THAT(status.message(), HasSubstr("SSL handshake failed"));
+  EXPECT_THAT(server.ReceivedAuthorizationHeaders(), IsEmpty());
+}
+
+TEST_F(K8sApiClientTlsTest, ConnectionClosedDuringHandshakeDoesNotBlameCertificate) {
+  net::io_context io_context;
+  tcp::acceptor acceptor(io_context,
+                         tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+  const int port = acceptor.local_endpoint().port();
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(port, "127.0.0.1"));
+  // Returning from the handler destroys the socket, which closes the connection.
+  acceptor.async_accept([](beast::error_code, tcp::socket) {});
+  std::thread server_thread([&io_context] { io_context.run(); });
+
+  nlohmann::json response;
+  Status status = K8sApiGet("/api/v1/namespaces", response);
+  io_context.stop();
+  server_thread.join();
+
+  EXPECT_TRUE(status.IsIOError()) << status.ToString();
+  EXPECT_THAT(status.message(),
+              HasSubstr(absl::StrCat("SSL handshake failed with 127.0.0.1 port ", port)));
+  // The client never saw a certificate, so the error doesn't mention one.
+  EXPECT_THAT(status.message(), Not(HasSubstr("certificate")));
 }
 
 TEST_F(K8sApiClientTlsTest, PostAndPutRejectSelfSignedCertificate) {
   FakeApiServer server(MakeSelfSignedCertificate("IP:127.0.0.1"));
-  ASSERT_NO_FATAL_FAILURE(UseApiServer(server, "127.0.0.1"));
+  ASSERT_NO_FATAL_FAILURE(UseApiServer(server.port(), "127.0.0.1"));
 
   const nlohmann::json body = {{"kind", "Lease"}};
   nlohmann::json response;
