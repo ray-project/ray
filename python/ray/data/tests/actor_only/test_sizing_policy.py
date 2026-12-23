@@ -389,29 +389,9 @@ def test_status_a_held_op_cannot_cool():
             id="down-capped-at-x0.5",
         ),
         # Turning around halves the step: x0.9 after an upscale, x1.25 after
-        # an upscale then a downscale.
+        # a downscale.
         pytest.param((Direction.UP,), 10, {Direction.DOWN: -1}, id="turn-down"),
-        pytest.param(
-            (Direction.UP, Direction.DOWN), 8, {Direction.UP: 2}, id="turn-up"
-        ),
-        # Downscales before the first upscale corrected warmup's size, not an
-        # upscale step, so the first upscale takes the starting x1.5.
-        pytest.param(
-            (Direction.DOWN,), 8, {Direction.UP: 4}, id="first-upscale-after-down"
-        ),
-        pytest.param(
-            (Direction.DOWN, Direction.DOWN),
-            8,
-            {Direction.UP: 4},
-            id="first-upscale-after-two-downs",
-        ),
-        # The steps after that first upscale adapt as usual.
-        pytest.param(
-            (Direction.DOWN, Direction.UP),
-            8,
-            {Direction.UP: 8, Direction.DOWN: -1},
-            id="after-first-upscale",
-        ),
+        pytest.param((Direction.DOWN,), 8, {Direction.UP: 2}, id="turn-up"),
         # Every step moves at least one actor.
         pytest.param(
             (), 1, {Direction.UP: 1, Direction.DOWN: -1}, id="one-actor-minimum"

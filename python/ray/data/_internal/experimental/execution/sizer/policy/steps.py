@@ -9,10 +9,7 @@ Each op adapts its own steps from its last resize:
 
 - Same direction as the last resize: the step doubles, up to x2 for an
   upscale and x0.5 for a downscale.
-- Opposite direction: the step halves, so an op that overshoots settles. An
-  op's first upscale after warmup takes the starting step instead, even after
-  a downscale. That downscale corrected the size warmup gave the op, not an
-  upscale step, so it doesn't show that the step is too large.
+- Opposite direction: the step halves, so an op that overshoots settles.
 
 Upscale: the sizer records the step the op asked for, once the op's pending
 actors start. A cut step, one that landed fewer actors than it asked for,
@@ -63,8 +60,6 @@ class _OpSteps:
     upscale_fraction: float
     downscale_fraction: float
     last: Optional[Direction] = None
-    # Whether an upscale step has landed since the steps started.
-    has_upscaled: bool = False
     # Whether the last upscale landed fewer actors than its step asked for.
     last_upscale_incomplete: bool = False
 
@@ -136,7 +131,6 @@ class StepSizes:
                     op=op, direction=Direction.UP
                 )
                 steps.last_upscale_incomplete = moved < asked
-                steps.has_upscaled = True
             case Direction.DOWN:
                 assert before > 0
                 steps.downscale_fraction = min(moved / before, DOWNSCALE_STEP_MAX)
@@ -165,8 +159,6 @@ class StepSizes:
             if direction is Direction.UP and steps.last_upscale_incomplete:
                 return step
             return min(step * 2, most)
-        if direction is Direction.UP and not steps.has_upscaled:
-            return step
         return step / 2
 
     def _step_fractions(self, op: "ExperimentalActorPoolMapOperator") -> _OpSteps:
