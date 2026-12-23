@@ -1,10 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
-from pathlib import Path
 from typing import List, Optional
 
 from ray._private.authentication.authentication_token_setup import (
@@ -20,17 +21,69 @@ from ray._private.runtime_env.plugin import RuntimeEnvPlugin
 default_logger = logging.getLogger(__name__)
 
 
-def validate_worker_resource_limits_support() -> None:
-    """Fail early for the Podman configuration known not to support cgroup limits."""
+async def validate_worker_resource_limits_support(*, cpu: bool, memory: bool) -> None:
+    """Check the requested controllers using the same Podman wrapper as the worker."""
+    if not cpu and not memory:
+        return
     if sys.platform != "linux":
         raise RuntimeError(
             "Per-worker container CPU and memory limits are supported only on Linux."
         )
-    if os.geteuid() != 0 and not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+
+    # The agent may be unprivileged even when the podman wrapper runs as root.
+    # Keep stderr (including Podman warnings) separate from the JSON output.
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["podman", "info", "--format", "json"],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(
+            f"Failed to check cgroup support with podman info: {e}"
+        ) from e
+
+    try:
+        host = json.loads(result.stdout)["host"]
+        rootless = host["security"]["rootless"]
+        version = host["cgroupVersion"]
+        controllers = host["cgroupControllers"]
+        if (
+            not isinstance(rootless, bool)
+            or version not in ("v1", "v2")
+            or not isinstance(controllers, list)
+        ):
+            raise ValueError("unexpected cgroup information")
+    except (KeyError, TypeError, ValueError) as e:
+        raise RuntimeError(f"Invalid cgroup information from podman info: {e}") from e
+
+    if rootless and version == "v1":
         raise RuntimeError(
             "Per-worker container CPU and memory limits require cgroup v2 when "
             "Podman runs rootless. Use cgroup v2 or run Podman as root."
         )
+    for name, required in (("cpu", cpu), ("memory", memory)):
+        if required and name not in controllers:
+            raise RuntimeError(
+                f"Podman reports no {name} controller for cgroup {version}. "
+                f"Enable or delegate the {name} controller to Podman."
+            )
+
+
+def validate_worker_resource_limits(
+    cpu_period_us: int, cpu_quota_us: int, memory_bytes: int
+) -> None:
+    """Reject invalid CFS or memory limits before setting up a runtime environment."""
+    if (cpu_period_us == 0) != (cpu_quota_us == 0):
+        raise ValueError("CPU period and quota must either both be set or both be zero")
+    if cpu_period_us < 0 or cpu_quota_us < 0 or memory_bytes < 0:
+        raise ValueError("Worker resource limits cannot be negative")
+    if cpu_period_us > 0 and not 1000 <= cpu_period_us <= 1_000_000:
+        raise ValueError("CPU period must be between 1000 and 1000000 microseconds")
+    if 0 < cpu_quota_us < 1000:
+        raise ValueError("CPU quota must be at least 1000 microseconds")
 
 
 def apply_worker_resource_limits(
@@ -40,14 +93,7 @@ def apply_worker_resource_limits(
     memory_bytes: int,
 ) -> None:
     """Add one worker's normalized cgroup limits to its Podman command."""
-    if (cpu_period_us == 0) != (cpu_quota_us == 0):
-        raise ValueError("CPU period and quota must either both be set or both be zero")
-    if cpu_period_us < 0 or cpu_quota_us < 0 or memory_bytes < 0:
-        raise ValueError("Worker resource limits cannot be negative")
-    if cpu_period_us > 0 and not 1000 <= cpu_period_us <= 1_000_000:
-        raise ValueError("CPU period must be between 1000 and 1000000 microseconds")
-    if 0 < cpu_quota_us < 1000:
-        raise ValueError("CPU quota must be at least 1000 microseconds")
+    validate_worker_resource_limits(cpu_period_us, cpu_quota_us, memory_bytes)
     if cpu_period_us == 0 and memory_bytes == 0:
         return
 

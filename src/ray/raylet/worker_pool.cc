@@ -132,6 +132,15 @@ std::string RuntimeEnvSourceProcess(Language language,
              : "raylet_no_fork_server";
 }
 
+auto PrestartKeyFor(const LeaseSpecification &lease_spec,
+                    const rpc::WorkerResourceLimits &limits) {
+  return std::make_tuple(
+      HasWorkerResourceLimits(limits) ? lease_spec.GetRuntimeEnvHash() : 0,
+      limits.cpu_period_us(),
+      limits.cpu_quota_us(),
+      limits.memory_bytes());
+}
+
 #ifdef __linux__
 class ScopedFd {
  public:
@@ -469,7 +478,7 @@ void WorkerPool::Start() {
     rpc_lease_spec.mutable_runtime_env_info()->set_serialized_runtime_env("{}");
 
     LeaseSpecification lease_spec{std::move(rpc_lease_spec)};
-    PrestartWorkersInternal(lease_spec, num_prestart_python_workers);
+    PrestartWorkersInternal(lease_spec, num_prestart_python_workers, {});
   }
 }
 
@@ -1540,7 +1549,7 @@ Status WorkerPool::RegisterDriver(const std::shared_ptr<WorkerInterface> &driver
       rpc_lease_spec.mutable_runtime_env_info()->set_serialized_runtime_env("{}");
 
       LeaseSpecification lease_spec{std::move(rpc_lease_spec)};
-      PrestartWorkersInternal(lease_spec, num_prestart_python_workers);
+      PrestartWorkersInternal(lease_spec, num_prestart_python_workers, {});
     }
 
     // Invoke the `send_reply_callback` later to only finish driver
@@ -1931,12 +1940,18 @@ WorkerUnfitForLeaseReason WorkerPool::WorkerFitForLease(
   if (worker.GetRuntimeEnvHash() != pop_worker_request.runtime_env_hash_) {
     return WorkerUnfitForLeaseReason::RUNTIME_ENV_MISMATCH;
   }
-  // Skip if the dynamic_options doesn't match.
-  if (LookupWorkerDynamicOptions(worker.WorkerId()) !=
-      pop_worker_request.dynamic_options_) {
+  // Both startup options and limits belong to the same worker process.
+  const auto &processes = states_by_lang_.at(worker.GetLanguage()).worker_processes;
+  const auto it = processes.find(worker.WorkerId());
+  if (it == processes.end()
+          ? !pop_worker_request.dynamic_options_.empty()
+          : it->second.dynamic_options != pop_worker_request.dynamic_options_) {
     return WorkerUnfitForLeaseReason::DYNAMIC_OPTIONS_MISMATCH;
   }
-  if (!WorkerResourceLimitsEqual(LookupWorkerResourceLimits(worker.WorkerId()),
+  if (RayConfig::instance().worker_resource_limits_enabled() &&
+      !WorkerResourceLimitsEqual(it == processes.end()
+                                     ? rpc::WorkerResourceLimits::default_instance()
+                                     : it->second.worker_resource_limits,
                                  pop_worker_request.worker_resource_limits_)) {
     return WorkerUnfitForLeaseReason::RUNTIME_ENV_MISMATCH;
   }
@@ -2126,6 +2141,9 @@ void WorkerPool::PopWorker(std::shared_ptr<PopWorkerRequest> pop_worker_request)
 void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
                                  int64_t backlog_size) {
   int64_t num_available_cpus = get_num_cpus_available_();
+  if (backlog_size <= 0 || num_available_cpus <= 0) {
+    return;
+  }
   // Code path of lease that needs a dedicated worker.
   RAY_LOG(DEBUG) << "PrestartWorkers, num_available_cpus " << num_available_cpus
                  << " backlog_size " << backlog_size << " lease spec "
@@ -2136,33 +2154,74 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
     return;  // Not handled.
   }
 
-  auto &state = GetStateForLanguage(lease_spec.GetLanguage());
-  // The number of available workers that can be used for this lease spec, including
-  // prestarts whose runtime env is still being created.
-  int64_t num_usable_workers =
-      static_cast<int64_t>(state.idle.size()) + state.num_prestarts_pending_runtime_env;
-  for (auto &entry : state.worker_processes) {
-    num_usable_workers += entry.second.is_pending_registration ? 1 : 0;
+  const auto limits = BuildWorkerResourceLimits(lease_spec.SerializedRuntimeEnv(),
+                                                lease_spec.GetRequiredResources());
+  if (!limits.validation_error().empty()) {
+    // The actual lease will report the error. Don't start speculative workers.
+    return;
+  }
+  const auto &state = GetStateForLanguage(lease_spec.GetLanguage());
+  const auto key = PrestartKeyFor(lease_spec, limits);
+  int64_t num_usable_workers = 0;
+  int64_t num_starting_workers = 0;
+  for (const auto &[pending_key, count] : state.pending_prestarts) {
+    num_starting_workers += count;
+    if (pending_key == key) {
+      num_usable_workers += count;
+    }
+  }
+  const bool check_limits = RayConfig::instance().worker_resource_limits_enabled();
+  const bool limited = HasWorkerResourceLimits(limits);
+  const auto matches = [&](const WorkerProcessInfo &info) {
+    return WorkerResourceLimitsEqual(info.worker_resource_limits, limits) &&
+           (!limited || info.runtime_env_info.serialized_runtime_env() ==
+                            lease_spec.SerializedRuntimeEnv());
+  };
+  if (!check_limits) {
+    num_usable_workers += state.idle.size();
+  } else {
+    for (const auto &worker : state.idle) {
+      const auto it = state.worker_processes.find(worker->WorkerId());
+      if (it == state.worker_processes.end() ? !limited : matches(it->second)) {
+        ++num_usable_workers;
+      }
+    }
+  }
+  for (const auto &[_, info] : state.worker_processes) {
+    if (!info.is_pending_registration) {
+      continue;
+    }
+    if (info.worker_type == rpc::WorkerType::WORKER) {
+      ++num_starting_workers;
+    }
+    if (!check_limits || matches(info)) {
+      ++num_usable_workers;
+    }
   }
   // Some existing workers may be holding less than 1 CPU each, so we should
   // start as many workers as needed to fill up the remaining CPUs.
-  auto desired_usable_workers = std::min<int64_t>(num_available_cpus, backlog_size);
-  if (num_usable_workers < desired_usable_workers) {
-    // Account for workers that are idle or already starting.
-    int64_t num_needed = desired_usable_workers - num_usable_workers;
+  int64_t num_needed = std::min(num_available_cpus, backlog_size) - num_usable_workers;
+  if (check_limits) {
+    // Different profiles must share the startup budget even while the agent
+    // is preparing their runtime envs and no process has been started yet.
+    num_needed =
+        std::min(num_needed, maximum_startup_concurrency_ - num_starting_workers);
+  }
+  if (num_needed > 0) {
     RAY_LOG(DEBUG) << "Prestarting " << num_needed << " workers given lease backlog size "
                    << backlog_size << " and available CPUs " << num_available_cpus
                    << " num idle workers " << state.idle.size()
                    << " num registered workers " << state.registered_workers.size();
-    PrestartWorkersInternal(lease_spec, num_needed);
+    PrestartWorkersInternal(lease_spec, num_needed, limits);
   }
 }
 
-void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
-                                         int64_t num_needed) {
+void WorkerPool::PrestartWorkersInternal(
+    const LeaseSpecification &lease_spec,
+    int64_t num_needed,
+    const rpc::WorkerResourceLimits &worker_resource_limits) {
   RAY_LOG(DEBUG) << "PrestartWorkers " << num_needed;
-  const auto worker_resource_limits = BuildWorkerResourceLimits(
-      lease_spec.SerializedRuntimeEnv(), lease_spec.GetRequiredResources());
+  const auto key = PrestartKeyFor(lease_spec, worker_resource_limits);
   for (int ii = 0; ii < num_needed; ++ii) {
     // Prestart worker with no runtime env.
     if (IsRuntimeEnvEmpty(lease_spec.SerializedRuntimeEnv())) {
@@ -2174,7 +2233,7 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
 
     // Prestart worker with runtime env. Count it until the agent replies, so that
     // PrestartWorkers doesn't prestart it again for the next lease request.
-    GetStateForLanguage(lease_spec.GetLanguage()).num_prestarts_pending_runtime_env++;
+    ++GetStateForLanguage(lease_spec.GetLanguage()).pending_prestarts[key];
     const std::string source_process =
         RuntimeEnvSourceProcess(lease_spec.GetLanguage(), /*dynamic_options=*/{});
     GetOrCreateRuntimeEnv(
@@ -2182,12 +2241,14 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
         lease_spec.RuntimeEnvConfig(),
         lease_spec.JobId(),
         worker_resource_limits,
-        [this, lease_spec = lease_spec, source_process, worker_resource_limits](
+        [this, lease_spec = lease_spec, source_process, worker_resource_limits, key](
             bool successful,
             const std::string &serialized_runtime_env_context,
             const std::string &setup_error_message) {
-          GetStateForLanguage(lease_spec.GetLanguage())
-              .num_prestarts_pending_runtime_env--;
+          auto &pending = GetStateForLanguage(lease_spec.GetLanguage()).pending_prestarts;
+          if (--pending.at(key) == 0) {
+            pending.erase(key);
+          }
           if (!successful) {
             RAY_LOG(ERROR) << "Fails to create or get runtime env "
                            << setup_error_message;
@@ -2522,30 +2583,6 @@ void WorkerPool::DeleteRuntimeEnvIfPossible(const std::string &serialized_runtim
         },
         source_process);
   }
-}
-
-const std::vector<std::string> &WorkerPool::LookupWorkerDynamicOptions(
-    const WorkerID &worker_id) const {
-  for (const auto &[lang, state] : states_by_lang_) {
-    auto it = state.worker_processes.find(worker_id);
-    if (it != state.worker_processes.end()) {
-      return it->second.dynamic_options;
-    }
-  }
-  static std::vector<std::string> kNoDynamicOptions;
-  return kNoDynamicOptions;
-}
-
-const rpc::WorkerResourceLimits &WorkerPool::LookupWorkerResourceLimits(
-    const WorkerID &worker_id) const {
-  for (const auto &[lang, state] : states_by_lang_) {
-    auto it = state.worker_processes.find(worker_id);
-    if (it != state.worker_processes.end()) {
-      return it->second.worker_resource_limits;
-    }
-  }
-  static rpc::WorkerResourceLimits kNoWorkerResourceLimits;
-  return kNoWorkerResourceLimits;
 }
 
 const NodeID &WorkerPool::GetNodeID() const { return node_id_; }

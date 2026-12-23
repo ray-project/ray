@@ -1,21 +1,35 @@
+import asyncio
+import json
+import logging
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from ray._private.runtime_env import image_uri
 from ray._private.runtime_env.agent import runtime_env_agent
 from ray._private.runtime_env.context import RuntimeEnvContext
+from ray.core.generated import runtime_env_agent_pb2 as rpc
+from ray.runtime_env import RuntimeEnv
+
+
+def _request(**limits):
+    env = RuntimeEnv(image_uri="rayproject/ray:latest")
+    return rpc.GetOrCreateRuntimeEnvRequest(
+        serialized_runtime_env=env.serialize(),
+        source_process="raylet",
+        job_id=b"01000000",
+        worker_resource_limits=rpc.WorkerResourceLimits(**limits),
+    )
 
 
 @pytest.mark.parametrize("cpu_quota_us", [50000, 100000, 150000])
 def test_worker_resource_limits_do_not_contaminate_cached_context(
     monkeypatch, cpu_quota_us
 ):
-    monkeypatch.setattr(
-        runtime_env_agent, "validate_worker_resource_limits_support", lambda: None
-    )
     base_context = RuntimeEnvContext(
         container={
             "command": ["podman", "run", "--network=host"],
@@ -25,12 +39,8 @@ def test_worker_resource_limits_do_not_contaminate_cached_context(
             "env_vars": {},
         }
     ).serialize()
-    request = SimpleNamespace(
-        worker_resource_limits=SimpleNamespace(
-            cpu_period_us=100000,
-            cpu_quota_us=cpu_quota_us,
-            memory_bytes=256 * 1024 * 1024,
-        )
+    request = _request(
+        cpu_period_us=100000, cpu_quota_us=cpu_quota_us, memory_bytes=256 * 1024 * 1024
     )
 
     serialized_context = runtime_env_agent._apply_worker_resource_limits(
@@ -65,31 +75,103 @@ def test_worker_resource_limits_do_not_contaminate_cached_context(
     ]
 
 
-def test_worker_resource_limits_reject_rootless_cgroup_v1(monkeypatch):
-    monkeypatch.setattr(image_uri.sys, "platform", "linux")
-    monkeypatch.setattr(image_uri.os, "geteuid", lambda: 1000, raising=False)
+@pytest.fixture
+def agent(monkeypatch, tmp_path):
+    monkeypatch.setattr("ray.util.get_node_ip_address", lambda: "127.0.0.1")
+    # Keep the agent from replacing global logging handlers in the test process.
     monkeypatch.setattr(
-        image_uri, "Path", lambda _: SimpleNamespace(exists=lambda: False)
+        runtime_env_agent,
+        "setup_component_logger",
+        lambda **_: logging.Logger(__name__),
     )
-
-    with pytest.raises(RuntimeError, match="require cgroup v2"):
-        image_uri.validate_worker_resource_limits_support()
-
-
-def test_worker_resource_limits_reject_unrepresentable_cpu():
-    request = SimpleNamespace(
-        worker_resource_limits=SimpleNamespace(
-            cpu_period_us=0,
-            cpu_quota_us=0,
-            memory_bytes=0,
-            validation_error=(
-                "Per-worker container CPU limits below 0.001 CPU cannot be represented"
-            ),
-        )
+    monkeypatch.setattr(
+        image_uri,
+        "_create_impl",
+        AsyncMock(return_value="/container/default_worker.py"),
     )
+    agent = runtime_env_agent.RuntimeEnvAgent(
+        runtime_env_dir=str(tmp_path / "runtime_resources"),
+        logging_params={
+            "logging_level": "INFO",
+            "logging_format": "%(message)s",
+            "log_dir": str(tmp_path),
+            "filename": "agent.log",
+            "max_bytes": 1024 * 1024,
+            "backup_count": 1,
+        },
+        gcs_client=SimpleNamespace(),
+        temp_dir=str(tmp_path),
+        address="127.0.0.1",
+        runtime_env_agent_port=12345,
+        disable_worker_fork_server=True,
+    )
+    try:
+        yield agent
+    finally:
+        agent._fork_server_manager.shutdown()
 
-    with pytest.raises(ValueError, match="below 0.001 CPU"):
-        runtime_env_agent._apply_worker_resource_limits(request, "")
+
+@pytest.mark.parametrize(
+    "limits, error",
+    [
+        ({"validation_error": "below 0.001 CPU"}, "below 0.001 CPU"),
+        ({"cpu_period_us": 100000, "cpu_quota_us": 999}, "quota must be at least"),
+        ({"memory_bytes": 256 * 1024 * 1024}, "memory controller unavailable"),
+    ],
+)
+def test_invalid_limits_skip_runtime_env_setup(agent, monkeypatch, limits, error):
+    probe = AsyncMock(side_effect=RuntimeError("memory controller unavailable"))
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", probe
+    )
+    request = _request(**limits)
+    env = request.serialized_runtime_env
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(request))
+
+    assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+    assert error in reply.error_message
+    if "memory_bytes" in limits:
+        probe.assert_awaited_once_with(cpu=False, memory=True)
+    else:
+        probe.assert_not_awaited()
+    image_uri._create_impl.assert_not_awaited()
+    assert env not in agent._env_cache
+    assert env not in agent._env_locks
+    assert env not in agent._reference_table.runtime_env_refs
+    assert env not in agent._fork_server_manager._raylet_env_refs
+
+    # A subsequent unlimited request for the same image needs no Podman probe.
+    probe.reset_mock()
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(_request()))
+    assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+    probe.assert_not_awaited()
+    image_uri._create_impl.assert_awaited_once()
+
+
+def test_concurrent_worker_limits_share_only_the_base_context(agent, monkeypatch):
+    probe = AsyncMock()
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", probe
+    )
+    quotas = [50000, 100000]
+    requests = [_request(cpu_period_us=100000, cpu_quota_us=q) for q in quotas]
+    env = requests[0].serialized_runtime_env
+
+    async def run():
+        return await asyncio.gather(*(agent.GetOrCreateRuntimeEnv(r) for r in requests))
+
+    replies = asyncio.run(run())
+    image_uri._create_impl.assert_awaited_once()
+    probe.assert_awaited_once_with(cpu=True, memory=False)
+    for reply, quota in zip(replies, quotas):
+        assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+        ctx = RuntimeEnvContext.deserialize(reply.serialized_runtime_env_context)
+        assert ctx.container["run_options"] == [
+            "--cpu-period=100000",
+            f"--cpu-quota={quota}",
+        ]
+    cached = RuntimeEnvContext.deserialize(agent._env_cache[env].result)
+    assert cached.container["run_options"] == []
 
 
 def test_worker_resource_limits_reject_kernel_invalid_cfs_quota():
@@ -104,6 +186,71 @@ def test_worker_resource_limits_reject_kernel_invalid_cfs_quota():
             cpu_quota_us=999,
             memory_bytes=0,
         )
+
+
+def _podman_info(version, rootless, controllers):
+    host = {
+        "cgroupVersion": version,
+        "security": {"rootless": rootless},
+        "cgroupControllers": controllers,
+    }
+    return SimpleNamespace(stdout=json.dumps({"host": host}).encode())
+
+
+@pytest.mark.parametrize(
+    "version, rootless, controllers, cpu, memory, error",
+    [
+        ("v1", False, ["cpu", "memory"], True, True, None),
+        ("v1", True, [], True, False, "require cgroup v2"),
+        ("v2", True, ["cpu"], True, False, None),
+        ("v2", True, ["memory"], False, True, None),
+        ("v2", True, ["memory"], True, True, "no cpu controller"),
+        ("v2", False, ["cpu"], True, True, "no memory controller"),
+    ],
+)
+def test_podman_resource_controllers(
+    monkeypatch, version, rootless, controllers, cpu, memory, error
+):
+    monkeypatch.setattr(image_uri.sys, "platform", "linux")
+    # A non-root agent can run a rootful Podman through a wrapper.
+    monkeypatch.setattr(image_uri.os, "geteuid", lambda: 1000, raising=False)
+    run = Mock(return_value=_podman_info(version, rootless, controllers))
+    monkeypatch.setattr(image_uri.subprocess, "run", run)
+    check = image_uri.validate_worker_resource_limits_support(cpu=cpu, memory=memory)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            asyncio.run(check)
+    else:
+        asyncio.run(check)
+    assert run.call_args.args[0] == ["podman", "info", "--format", "json"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [FileNotFoundError(), subprocess.TimeoutExpired("podman info", 10), None],
+)
+def test_podman_probe_failure_is_retryable(agent, monkeypatch, failure):
+    monkeypatch.setattr(image_uri.sys, "platform", "linux")
+    run = Mock(side_effect=failure, return_value=SimpleNamespace(stdout=b"{}"))
+    monkeypatch.setattr(image_uri.subprocess, "run", run)
+    request = _request(cpu_period_us=100000, cpu_quota_us=50000)
+
+    async def concurrent_requests():
+        return await asyncio.gather(
+            agent.GetOrCreateRuntimeEnv(request), agent.GetOrCreateRuntimeEnv(request)
+        )
+
+    for reply in asyncio.run(concurrent_requests()):
+        assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+        assert "podman info" in reply.error_message
+    run.assert_called_once()
+    image_uri._create_impl.assert_not_awaited()
+
+    run.side_effect = None
+    run.return_value = _podman_info("v2", False, ["cpu"])
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(request))
+    assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+    assert run.call_count == 2
 
 
 if __name__ == "__main__":

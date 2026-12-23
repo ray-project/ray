@@ -35,6 +35,7 @@
 #include "ray/observability/fake_metric.h"
 #include "ray/raylet/scheduling/cluster_resource_scheduler.h"
 #include "ray/raylet/tests/util.h"
+#include "ray/raylet/worker_resource_limits.h"
 #include "ray/util/clock.h"
 
 namespace ray::raylet {
@@ -553,6 +554,41 @@ TEST_F(LocalLeaseManagerTest, PassesAllocatedResourcesAsWorkerLimits) {
   EXPECT_EQ(pool_.last_worker_resource_limits.cpu_period_us(), 100000);
   EXPECT_EQ(pool_.last_worker_resource_limits.cpu_quota_us(), 50000);
   EXPECT_EQ(pool_.last_worker_resource_limits.memory_bytes(), 0);
+}
+
+TEST_F(LocalLeaseManagerTest, FractionalCpuAllocationMatchesPrestartedWorkerLimits) {
+  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
+  // This quantity loses another FixedPoint unit if converted through a double map.
+  auto lease = CreateLease({{kCPU_ResourceLabel, 1.001}},
+                           "fractional_worker",
+                           {},
+                           R"({"image_uri":"podman://ray:latest"})");
+  const auto &spec = lease.GetLeaseSpecification();
+  const auto prestart_limits =
+      BuildWorkerResourceLimits(spec.SerializedRuntimeEnv(), spec.GetRequiredResources());
+  ASSERT_GT(prestart_limits.cpu_quota_us(), 0);
+  auto work = std::make_shared<internal::Work>(
+      lease, false, false, std::vector<internal::ReplyCallback>{});
+  local_lease_manager_->QueueAndScheduleLease(work);
+
+  ASSERT_EQ(pool_.num_pops, 1);
+  ASSERT_NE(work->allocated_instances_, nullptr);
+  EXPECT_EQ(work->allocated_instances_->ToResourceSet(), spec.GetRequiredResources());
+  EXPECT_TRUE(
+      WorkerResourceLimitsEqual(pool_.last_worker_resource_limits, prestart_limits));
+}
+
+TEST_F(LocalLeaseManagerTest, SkipsLimitsForDisabledAndNonContainerLeases) {
+  auto schedule = [this](const std::string &env) {
+    auto lease = CreateLease({{kCPU_ResourceLabel, 0.5}}, "worker", {}, env);
+    local_lease_manager_->QueueAndScheduleLease(std::make_shared<internal::Work>(
+        lease, false, false, std::vector<internal::ReplyCallback>{}));
+    EXPECT_FALSE(HasWorkerResourceLimits(pool_.last_worker_resource_limits));
+  };
+  schedule(R"({"image_uri":"podman://ray:latest"})");
+  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
+  schedule(R"({"env_vars":{"KEY":"value"}})");
+  ASSERT_EQ(pool_.num_pops, 2);
 }
 
 TEST_F(LocalLeaseManagerTest, TestNoLeakOnImpossibleInfeasibleLease) {

@@ -22,6 +22,13 @@
 namespace ray {
 namespace raylet {
 
+/// Whether worker limits are enabled for this serialized runtime environment.
+bool ShouldApplyWorkerResourceLimits(const std::string &serialized_runtime_env);
+
+/// Normalize the allocated resources of a lease that passed
+/// ShouldApplyWorkerResourceLimits, deduplicating placement group aliases.
+rpc::WorkerResourceLimits BuildWorkerResourceLimits(const ResourceSet &resources);
+
 /**
  * @brief Build a normalized per-worker limit profile, deduplicating placement group
  * aliases.

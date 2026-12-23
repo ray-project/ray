@@ -367,11 +367,18 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
       // Keep a non-null allocation locally while scheduling and building worker limits.
       // Allocation and cancellation handlers cannot reset this shared_ptr.
       const auto allocated_instances = std::make_shared<TaskResourceInstances>();
-      bool schedulable =
-          !cluster_resource_scheduler_.GetLocalResourceManager().IsLocalNodeDraining() &&
-          cluster_resource_scheduler_.GetLocalResourceManager()
-              .AllocateLocalTaskResources(spec.GetRequiredResources().GetResourceMap(),
-                                          allocated_instances);
+      auto &resource_manager = cluster_resource_scheduler_.GetLocalResourceManager();
+      const auto &required = spec.GetRequiredResources();
+      const bool apply_limits =
+          ShouldApplyWorkerResourceLimits(spec.SerializedRuntimeEnv());
+      // Prestarts use the lease's FixedPoint quantities. Converting them through a
+      // double map can truncate fractional CPUs a second time during allocation.
+      const bool schedulable =
+          !resource_manager.IsLocalNodeDraining() &&
+          (apply_limits ? resource_manager.AllocateLocalTaskResources(
+                              ResourceRequest(required.Resources()), allocated_instances)
+                        : resource_manager.AllocateLocalTaskResources(
+                              required.GetResourceMap(), allocated_instances));
       if (!schedulable) {
         ReleaseLeaseArgs(lease_id);
         // The local node currently does not have the resources to grant the lease, so we
@@ -404,8 +411,8 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         // task might be hanging.
         worker_pool_.PopWorker(
             spec,
-            BuildWorkerResourceLimits(spec.SerializedRuntimeEnv(),
-                                      allocated_instances->ToResourceSet()),
+            apply_limits ? BuildWorkerResourceLimits(allocated_instances->ToResourceSet())
+                         : rpc::WorkerResourceLimits(),
             [this, lease_id, scheduling_class, work, is_detached_actor, owner_address](
                 const std::shared_ptr<WorkerInterface> worker,
                 PopWorkerStatus status,

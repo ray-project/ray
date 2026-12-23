@@ -23,6 +23,7 @@ from ray._private.runtime_env.default_impl import get_image_uri_plugin_cls
 from ray._private.runtime_env.image_uri import (
     ContainerPlugin,
     apply_worker_resource_limits,
+    validate_worker_resource_limits,
     validate_worker_resource_limits_support,
 )
 from ray._private.runtime_env.java_jars import JavaJarsPlugin
@@ -66,9 +67,6 @@ class CreatedEnvResult:
 
 def _apply_worker_resource_limits(request, serialized_context: str) -> str:
     limits = request.worker_resource_limits
-    validation_error = getattr(limits, "validation_error", "")
-    if validation_error:
-        raise ValueError(validation_error)
     if (
         limits.cpu_period_us == 0
         and limits.cpu_quota_us == 0
@@ -76,7 +74,6 @@ def _apply_worker_resource_limits(request, serialized_context: str) -> str:
     ):
         return serialized_context
 
-    validate_worker_resource_limits_support()
     context = RuntimeEnvContext.deserialize(serialized_context)
     apply_worker_resource_limits(
         context,
@@ -426,6 +423,8 @@ class RuntimeEnvAgent:
         # Maps a serialized runtime env to a lock that is used
         # to prevent multiple concurrent installs of the same env.
         self._env_locks: Dict[str, asyncio.Lock] = dict()
+        # Share pending and successful checks for CPU, memory, or both.
+        self._podman_checks: Dict[Tuple[bool, bool], asyncio.Task] = {}
         self._gcs_client = gcs_client
 
         self._pip_plugin = PipPlugin(self._runtime_env_dir)
@@ -538,6 +537,31 @@ class RuntimeEnvAgent:
                 )
             else:
                 delete_runtime_env()
+
+    async def _validate_worker_limits(self, limits) -> None:
+        if limits.validation_error:
+            raise ValueError(limits.validation_error)
+        if not (limits.cpu_period_us or limits.cpu_quota_us or limits.memory_bytes):
+            return
+        validate_worker_resource_limits(
+            limits.cpu_period_us, limits.cpu_quota_us, limits.memory_bytes
+        )
+        cpu, memory = bool(limits.cpu_quota_us), bool(limits.memory_bytes)
+        key = (cpu, memory)
+        check = self._podman_checks.get(key)
+        if check is None:
+
+            def forget_failure(task):
+                if task.cancelled() or task.exception() is not None:
+                    del self._podman_checks[key]
+
+            check = asyncio.create_task(
+                validate_worker_resource_limits_support(cpu=cpu, memory=memory)
+            )
+            self._podman_checks[key] = check
+            check.add_done_callback(forget_failure)
+        # One cancelled request must not cancel the probe for other workers.
+        await asyncio.shield(check)
 
     async def GetOrCreateRuntimeEnv(self, request):
         # Log only this copy: the serialized env carries `env_vars` values.
@@ -733,6 +757,16 @@ class RuntimeEnvAgent:
             return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                 status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
                 error_message=f"{self._node_prefix}{error_message}",
+            )
+
+        # A bad worker request must not trigger an image pull or cache a failure
+        # for other workers sharing this runtime env.
+        try:
+            await self._validate_worker_limits(request.worker_resource_limits)
+        except (ValueError, RuntimeError) as e:
+            return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
+                status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
+                error_message=f"{self._node_prefix}{e}",
             )
 
         # Increase reference

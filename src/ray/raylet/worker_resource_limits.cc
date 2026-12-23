@@ -35,20 +35,6 @@ constexpr int64_t kMinCpuQuotaUs = 1000;
 constexpr double kMinRepresentableCpus =
     static_cast<double>(kMinCpuQuotaUs) / kMaxCpuPeriodUs;
 
-bool IsImageUriRuntimeEnv(const std::string &serialized_runtime_env) {
-  try {
-    const auto runtime_env = nlohmann::json::parse(serialized_runtime_env);
-    if (!runtime_env.is_object()) {
-      return false;
-    }
-    const auto image_uri = runtime_env.find("image_uri");
-    return image_uri != runtime_env.end() && image_uri->is_string() &&
-           !image_uri->get_ref<const std::string &>().empty();
-  } catch (const nlohmann::json::exception &) {
-    return false;
-  }
-}
-
 double GetNormalizedResourceQuantity(const ResourceSet &resources,
                                      const scheduling::ResourceID &target) {
   double quantity = 0;
@@ -72,14 +58,31 @@ double GetNormalizedResourceQuantity(const ResourceSet &resources,
 
 }  // namespace
 
+bool ShouldApplyWorkerResourceLimits(const std::string &serialized_runtime_env) {
+  if (!RayConfig::instance().worker_resource_limits_enabled() ||
+      serialized_runtime_env.empty()) {
+    return false;
+  }
+  const auto runtime_env = nlohmann::json::parse(
+      serialized_runtime_env, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  if (!runtime_env.is_object()) {
+    return false;
+  }
+  const auto image_uri = runtime_env.find("image_uri");
+  return image_uri != runtime_env.end() && image_uri->is_string() &&
+         !image_uri->get_ref<const std::string &>().empty();
+}
+
 rpc::WorkerResourceLimits BuildWorkerResourceLimits(
     const std::string &serialized_runtime_env, const ResourceSet &resources) {
-  rpc::WorkerResourceLimits limits;
-  if (!RayConfig::instance().worker_resource_limits_enabled() ||
-      !IsImageUriRuntimeEnv(serialized_runtime_env)) {
-    return limits;
+  if (!ShouldApplyWorkerResourceLimits(serialized_runtime_env)) {
+    return {};
   }
+  return BuildWorkerResourceLimits(resources);
+}
 
+rpc::WorkerResourceLimits BuildWorkerResourceLimits(const ResourceSet &resources) {
+  rpc::WorkerResourceLimits limits;
   const double cpus =
       GetNormalizedResourceQuantity(resources, scheduling::ResourceID::CPU());
   if (cpus > 0) {

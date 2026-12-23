@@ -352,7 +352,9 @@ class WorkerPool : public WorkerPoolInterface {
   void PrestartWorkers(const LeaseSpecification &lease_spec,
                        int64_t backlog_size) override;
 
-  void PrestartWorkersInternal(const LeaseSpecification &lease_spec, int64_t num_needed);
+  void PrestartWorkersInternal(const LeaseSpecification &lease_spec,
+                               int64_t num_needed,
+                               const rpc::WorkerResourceLimits &worker_resource_limits);
 
   /// Return the current size of the worker pool for the requested language. Counts only
   /// idle workers.
@@ -474,19 +476,6 @@ class WorkerPool : public WorkerPoolInterface {
                                  std::shared_ptr<WorkerInterface> worker,
                                  PopWorkerStatus status);
 
-  /// Look up worker's dynamic options by worker ID.
-  /// TODO(scv119): replace dynamic options by runtime_env.
-  const std::vector<std::string> &LookupWorkerDynamicOptions(
-      const WorkerID &worker_id) const;
-
-  /**
-   * @brief Look up the resource limit profile recorded for a worker process.
-   * @param worker_id ID of the worker process to look up.
-   * @return The recorded profile, or an empty profile if the process is unknown.
-   */
-  const rpc::WorkerResourceLimits &LookupWorkerResourceLimits(
-      const WorkerID &worker_id) const;
-
   struct IOWorkerState {
     /// The pool of idle I/O workers.
     std::unordered_set<std::shared_ptr<WorkerInterface>> idle_io_workers;
@@ -549,11 +538,10 @@ class WorkerPool : public WorkerPoolInterface {
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_start_requests;
-    /// Number of prestarted workers still waiting for the runtime env agent to
-    /// create their runtime env. They have no process yet, so `PrestartWorkers` counts
-    /// them separately; otherwise every lease request that arrives before the agent
-    /// replies would prestart the same workers again.
-    int64_t num_prestarts_pending_runtime_env = 0;
+    /// Prestarts waiting for the agent have no process yet. Count them by runtime
+    /// env hash, CPU period, quota and memory. Unlimited workers share one bucket.
+    using PrestartKey = std::tuple<int, int64_t, int64_t, uint64_t>;
+    absl::flat_hash_map<PrestartKey, int64_t> pending_prestarts;
     /// We'll push a warning to the user every time a multiple of this many
     /// worker processes has been started.
     int multiple_for_warning;

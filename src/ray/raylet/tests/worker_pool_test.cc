@@ -802,7 +802,8 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithRuntimeEnv) {
   ASSERT_EQ(GetReferenceCount(serialized_env), POOL_SIZE_SOFT_LIMIT);
   // Rate-limited prestarts exceeding MAXIMUM_STARTUP_CONCURRENCY must release their
   // runtime_env references instead of leaking pins in RuntimeEnvAgent.
-  worker_pool_->PrestartWorkersInternal(lease_spec, MAXIMUM_STARTUP_CONCURRENCY + 3);
+  worker_pool_->PrestartWorkersInternal(
+      lease_spec, MAXIMUM_STARTUP_CONCURRENCY + 3, /*worker_resource_limits=*/{});
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), MAXIMUM_STARTUP_CONCURRENCY);
   ASSERT_EQ(GetReferenceCount(serialized_env), MAXIMUM_STARTUP_CONCURRENCY);
 }
@@ -825,18 +826,20 @@ TEST_F(WorkerPoolDriverRegisteredTest,
   ASSERT_EQ(num_held_runtime_env_requests, 3);
 }
 
+static LeaseSpecification ImageLeaseSpec(double cpus, double memory_bytes) {
+  return ExampleLeaseSpec(
+      ActorID::Nil(),
+      Language::PYTHON,
+      JOB_ID,
+      {},
+      LeaseID::Nil(),
+      ExampleRuntimeEnvInfoFromString(R"({"image_uri":"podman://ray:latest"})"),
+      {{"CPU", cpus}, {"memory", memory_bytes}});
+}
+
 TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithResourceLimits) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
-  auto runtime_env_info =
-      ExampleRuntimeEnvInfoFromString(R"({"image_uri":"podman://ray:latest"})");
-  LeaseSpecification lease_spec =
-      ExampleLeaseSpec(ActorID::Nil(),
-                       Language::PYTHON,
-                       JOB_ID,
-                       {},
-                       LeaseID::Nil(),
-                       runtime_env_info,
-                       {{"CPU", 0.5}, {"memory", kMemoryBytes}});
+  const auto lease_spec = ImageLeaseSpec(0.5, kMemoryBytes);
 
   worker_pool_->PrestartWorkers(lease_spec, 1);
 
@@ -846,6 +849,64 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithResourceLimits)
   EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.cpu_quota_us(), 50000);
   EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.memory_bytes(),
             kMemoryBytes);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
+  const auto one_cpu = ImageLeaseSpec(1, kMemoryBytes);
+
+  // While registration is pending, each CPU quota needs its own worker.
+  worker_pool_->PrestartWorkers(half_cpu, 1);
+  worker_pool_->PrestartWorkers(one_cpu, 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
+  worker_pool_->PrestartWorkers(half_cpu, 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
+
+  // Once idle, neither worker can satisfy the larger memory request.
+  worker_pool_->PushWorkers(/*timeout_worker_number=*/0, JOB_ID);
+  ASSERT_EQ(worker_pool_->GetIdleWorkerSize(), 2);
+  worker_pool_->PrestartWorkers(one_cpu, 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 2 * kMemoryBytes), 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, PendingRuntimeEnvPrestartsMatchResourceLimits) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
+  hold_runtime_env_replies = true;
+  worker_pool_->PrestartWorkers(half_cpu, 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 2 * kMemoryBytes), 1);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
+  worker_pool_->PrestartWorkers(half_cpu, 1);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, LimitedPrestartsShareStartupConcurrency) {
+  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  hold_runtime_env_replies = true;
+  for (int i = 1; i <= MAXIMUM_STARTUP_CONCURRENCY; ++i) {
+    worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, i * kMemoryBytes), 1);
+  }
+  EXPECT_EQ(num_held_runtime_env_requests, MAXIMUM_STARTUP_CONCURRENCY - 1);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, InvalidLimitsDoNotPrestartWorkers) {
+  hold_runtime_env_replies = true;
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0005, 0), 1);
+  EXPECT_EQ(num_held_runtime_env_requests, 0);
+  EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, PrestartsShareWorkersWhenLimitsDisabled) {
+  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": false})");
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 256 * 1024 * 1024), 1);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 512 * 1024 * 1024), 1);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, HandleWorkerPushPop) {
@@ -2619,7 +2680,8 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestIOWorkerFailureAndSpawn) {
 
 TEST_F(WorkerPoolDriverRegisteredTest, WorkerReuseForPrestartedWorker) {
   const LeaseSpecification lease_spec = ExampleLeaseSpec();
-  worker_pool_->PrestartWorkersInternal(lease_spec, /*num_needed=*/1);
+  worker_pool_->PrestartWorkersInternal(
+      lease_spec, /*num_needed=*/1, /*worker_resource_limits=*/{});
   worker_pool_->PushWorkers(0, lease_spec.JobId());
   // One worker process has been prestarted.
   ASSERT_EQ(worker_pool_->GetProcessSize(), 1);
