@@ -80,6 +80,16 @@ def test_sglang_engine_processor():
 
 
 class TestSGLangEngineProcessorConfig:
+    def test_engine_kwargs_not_mutated(self):
+        engine_kwargs = {"context_length": 2048}
+        config = SGLangEngineProcessorConfig(
+            model_source="Qwen/Qwen3.5-0.8B",
+            engine_kwargs=engine_kwargs,
+        )
+
+        assert engine_kwargs == {"context_length": 2048}
+        assert config.engine_kwargs["task"] == SGLangTaskType.GENERATE
+
     def test_build_processor_autoconfig_failure_with_trust_remote_code(self):
         config = SGLangEngineProcessorConfig(
             model_source="nonexistent-org/nonexistent-model",

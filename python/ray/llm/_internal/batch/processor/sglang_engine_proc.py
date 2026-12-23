@@ -63,7 +63,8 @@ class SGLangEngineProcessorConfig(OfflineProcessorConfig):
         if task_type not in SGLangTaskType.values():
             raise ValueError(f"Invalid task type: {task_type}")
 
-        engine_kwargs = values.get("engine_kwargs", {})
+        # Copy so setting "task" below doesn't modify the caller's dict.
+        engine_kwargs = dict(values.get("engine_kwargs") or {})
         engine_kwargs_task = engine_kwargs.get("task", "")
         if engine_kwargs_task != task_type:
             logger.warning(
