@@ -487,7 +487,9 @@ def mock_lance_write(monkeypatch):
         captured["datasink"] = datasink
         captured["write_kwargs"] = kwargs
 
-    monkeypatch.setattr(ray.data.dataset, "LanceDatasink", _FakeLanceDatasink)
+    monkeypatch.setattr(
+        ray.data.dataset.write_tables, "LanceDatasink", _FakeLanceDatasink
+    )
     monkeypatch.setattr(ray.data.Dataset, "write_datasink", _fake_write_datasink)
 
     return captured, _FakeLanceDatasink

@@ -421,5 +421,21 @@ def test_find_duplicate_doc_apis():
     assert API.find_duplicate_doc_apis(api_in_docs, {canonical_w00t}) == []
 
 
+def test_find_duplicate_doc_apis_allowlist_by_any_import_path():
+    # mock_function is re-exported by the mock package, the way a mixin's method
+    # is reached through the class that inherits it. An allowlist entry that uses
+    # the re-exported path suppresses the report of the canonical name.
+    api_in_docs = [
+        _doc_api(f"{_MOCK}.mock_function"),
+        _doc_api(f"{_MOCK}.mock_function"),
+    ]
+
+    assert API.find_duplicate_doc_apis(api_in_docs, set()) == [f"{_MOCK}.mock_function"]
+    assert (
+        API.find_duplicate_doc_apis(api_in_docs, {"ci.ray_ci.doc.mock.mock_function"})
+        == []
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
