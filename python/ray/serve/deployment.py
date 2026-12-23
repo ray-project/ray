@@ -65,6 +65,10 @@ class Application:
         self._bound_deployment = bound_deployment
         # Optional peer ingress request router for ingress bypass mode.
         self._ingress_request_router: Optional["Application"] = None
+        # Whether a router application picks this application's ingress replicas.
+        self._router_application_target = False
+        # How long HAProxy waits for this router application's decision.
+        self._router_route_timeout_s: Optional[float] = None
 
     def _with_ingress_request_router(
         self, ingress_request_router: "Application"
@@ -72,6 +76,21 @@ class Application:
         # Internal-only, unstable hook for the Serve LLM direct-ingress stack.
         # This is not a stable public Serve API.
         self._ingress_request_router = ingress_request_router
+        return self
+
+    def _with_router_application_target(self) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # A router application picks this ingress's replicas through its custom
+        # request router, so the ingress needs no ingress request router. HAProxy
+        # gives this application no public route, so only the router reaches it.
+        self._router_application_target = True
+        return self
+
+    def _with_router_route_timeout(self, timeout_s: float) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # HAProxy waits up to `timeout_s` for this router application's
+        # decision instead of RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+        self._router_route_timeout_s = timeout_s
         return self
 
 

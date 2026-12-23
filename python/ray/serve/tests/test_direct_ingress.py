@@ -2704,11 +2704,15 @@ def test_get_serve_instance_details_json_serializable(
                     "ingress_deployment_name": ""
                     if RAY_SERVE_ENABLE_HA_PROXY
                     else "autoscaling_app",
-                    # Set explicitly only on HTTP app target groups, so exclude_unset keeps it.
+                    # Set explicitly only on HTTP app target groups, so exclude_unset keeps them.
                     **(
                         {}
                         if RAY_SERVE_ENABLE_HA_PROXY
-                        else {"is_router_application": False}
+                        else {
+                            "is_router_application": False,
+                            "is_router_application_target": False,
+                            "router_route_timeout_s": None,
+                        }
                     ),
                 },
                 {

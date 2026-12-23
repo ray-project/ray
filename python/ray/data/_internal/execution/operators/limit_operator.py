@@ -77,6 +77,12 @@ class LimitOperator(PhysicalOperator):
                 out_metadata.append(metadata)
                 self._output_blocks_stats.append(metadata.to_stats())
                 self._consumed_rows += num_rows
+                if self._consumed_rows == self._limit:
+                    # Avoid slicing the next block to zero rows.
+                    if self._resource_bank is not None:
+                        for dropped in refs.blocks[len(out_blocks) :]:
+                            self._resource_bank.on_block_consumed(input_ref=dropped.ref)
+                    break
             else:
                 # Slice the last block.
                 slice_task = cached_remote_fn(slice_fn, num_cpus=0, num_returns=2)

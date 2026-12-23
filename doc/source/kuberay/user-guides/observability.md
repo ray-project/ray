@@ -48,7 +48,7 @@ KubeRay v1.3.0 and later enable `RayClusterStatusConditions` by default. In Kube
 If you deployed KubeRay with Helm, then enable the `RayClusterStatusConditions` gate in the `featureGates` of your Helm values.
 
 ```bash
-helm upgrade kuberay-operator kuberay/kuberay-operator --version 1.7.0 \
+helm upgrade kuberay-operator kuberay/kuberay-operator --version 1.8.0 \
   --set featureGates\[0\].name=RayClusterStatusConditions \
   --set featureGates\[0\].enabled=true \
   -n $YOUR_NAMESPACE

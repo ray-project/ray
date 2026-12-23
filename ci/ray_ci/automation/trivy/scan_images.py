@@ -738,7 +738,9 @@ def upload_result(store: ScanStore, results_dir: Path, target: Target) -> str:
 
 @click.command()
 @click.option("--architecture", required=True, type=click.Choice(sorted(OCI_ARCH)))
-@click.option("--platform", required=True, help="e.g. cpu, tpu, cu12.8.1-cudnn")
+@click.option(
+    "--platform", required=True, help="e.g. cpu, tpu-jax, tpu-torch, cu12.8.1-cudnn"
+)
 @click.option(
     "--image",
     "images",
