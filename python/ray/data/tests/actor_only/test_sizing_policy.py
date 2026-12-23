@@ -739,16 +739,48 @@ def test_wanted_change_does_not_upscale_busy_ops_while_a_bottleneck_is_named():
     )
 
 
-def test_wanted_change_does_not_upscale_a_bottleneck_behind_a_more_severe_one():
-    upstream, downstream = _op("upstream"), _op("downstream")
+@pytest.mark.parametrize(
+    "upstream_kwargs, allocation_age_s, expected_downstream_rule",
+    [
+        pytest.param({}, float("inf"), OpRule.NONE, id="upstream-can-grow"),
+        pytest.param(
+            dict(current=4, max_size=4),
+            float("inf"),
+            OpRule.UPSCALE_BOTTLENECK,
+            id="upstream-at-max-size",
+        ),
+        # The context's one node has no GPU, so no upstream actor fits.
+        pytest.param(
+            dict(gpu=1),
+            float("inf"),
+            OpRule.UPSCALE_BOTTLENECK,
+            id="upstream-out-of-room",
+        ),
+        # The cluster may still add a node the upstream op fits on.
+        pytest.param(
+            dict(gpu=1),
+            1.0,
+            OpRule.NONE,
+            id="upstream-out-of-room-allocation-changing",
+        ),
+    ],
+)
+def test_wanted_change_upscales_a_bottleneck_only_if_no_more_severe_one_upstream_can_grow(
+    upstream_kwargs, allocation_age_s, expected_downstream_rule
+):
+    upstream = _op("upstream", **upstream_kwargs)
+    downstream = _op("downstream")
     policy, _ = _policy([upstream, downstream], next_ops={upstream: [downstream]})
     bottleneck_snapshot = _bottleneck_snapshot(
         {upstream: (1.0, 0, 0), downstream: (1.0, 0, 0)},
         bottlenecks=[(upstream, 0.6), (downstream, 0.3)],
     )
-    ctx = _ctx([upstream, downstream], bottleneck_snapshot=bottleneck_snapshot)
-    assert policy.wanted_change(op=downstream, ctx=ctx).rule is OpRule.NONE
-    assert policy.wanted_change(op=upstream, ctx=ctx).rule is OpRule.UPSCALE_BOTTLENECK
+    ctx = _ctx(
+        [upstream, downstream],
+        bottleneck_snapshot=bottleneck_snapshot,
+        allocation_age_s=allocation_age_s,
+    )
+    assert policy.wanted_change(op=downstream, ctx=ctx).rule is expected_downstream_rule
 
 
 @pytest.mark.parametrize(

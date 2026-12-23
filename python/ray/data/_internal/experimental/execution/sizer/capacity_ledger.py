@@ -151,6 +151,24 @@ class ConstraintAwareCapacityLedger:
         schedulable = self._capacity.schedulable_nodes_by_op.get(op, frozenset())
         return [node for node in self.free if node in schedulable]
 
+    def fits_an_actor(self, op: ExperimentalActorPoolMapOperator) -> bool:
+        """Check whether one more of ``op``'s actors fits in the room left.
+
+        NOTE: An op whose placement group capacity is unknown fits an actor
+        while it has headroom left.
+
+        Args:
+            op: The operator to check.
+
+        Returns:
+            True if one more actor fits in a node or bundle ``op`` may use.
+        """
+        if op in self.unknown_pg_headroom:
+            return self.unknown_pg_headroom[op] > 0
+        free, slots = self._schedulable_slots(op)
+        per_actor = op.actor_pool.per_actor_resource_usage()
+        return any(max_placeable_actors(free[slot], per_actor) >= 1 for slot in slots)
+
     def _num_actors_in_free_share(
         self, op: ExperimentalActorPoolMapOperator, share_fraction: float
     ) -> Optional[int]:

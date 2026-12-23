@@ -64,7 +64,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 
 from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.execution.execution_flags import (
@@ -409,6 +409,7 @@ class SizingPolicy:
                 snapshot=bottleneck_snapshot,
                 next_ops=next_ops,
                 margin=SIZER_BOTTLENECK_ARROW_MARGIN,
+                cannot_grow=_bottlenecks_that_cannot_grow(named=named, ctx=ctx),
             )
             if reason is not None:
                 logger.debug("SizingPolicy: %s not upscaled: %s", op.name, reason)
@@ -609,6 +610,39 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
     """
     size = op.actor_pool.committed_size()
     return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
+
+
+def _bottlenecks_that_cannot_grow(
+    *,
+    named: Dict["ExperimentalActorPoolMapOperator", float],
+    ctx: DecisionContext,
+) -> Set["ExperimentalActorPoolMapOperator"]:
+    """Find the named bottlenecks that can't get new actors this tick.
+
+    A bottleneck can't grow when its pool is at its max size, or when none of
+    its actors fits in the free room and the allocation has not changed for
+    ``SIZER_ALLOCATION_SETTLE_S``. A bottleneck downstream of one of them can
+    upscale. See ``why_should_not_upscale_bottleneck``.
+
+    NOTE: While the allocation still changes, the cluster may be adding nodes
+    the bottleneck fits on, so a lack of room doesn't count yet.
+
+    Args:
+        named: The named bottlenecks, with their severities.
+        ctx: This tick's decision context.
+
+    Returns:
+        The named bottlenecks that can't grow.
+    """
+    allocation_settled = (
+        ctx.snapshot.seconds_since_allocation_change >= SIZER_ALLOCATION_SETTLE_S
+    )
+    return {
+        op
+        for op in named
+        if op.actor_pool.committed_size() >= op.actor_pool.bounded_max_size()
+        or (allocation_settled and not ctx.capacity.fits_an_actor(op))
+    }
 
 
 def _upscale_delta(decision: OpDecision) -> int:
