@@ -112,7 +112,7 @@ SIZER_RESERVATION_RATIO: float = env_float("RAY_DATA_SIZER_RESERVATION_RATIO", 0
 # 1 + SIZER_UPSCALE_STEP and its first downscale by 1 - SIZER_DOWNSCALE_STEP.
 # Each op then adapts its own steps: a step in the same direction as the last
 # doubles, a step in the other direction halves (see policy/steps.py).
-SIZER_UPSCALE_STEP: float = env_float("RAY_DATA_SIZER_UPSCALE_STEP", 0.25)
+SIZER_UPSCALE_STEP: float = env_float("RAY_DATA_SIZER_UPSCALE_STEP", 0.5)
 SIZER_DOWNSCALE_STEP: float = env_float("RAY_DATA_SIZER_DOWNSCALE_STEP", 0.2)
 
 # A flag for the bottleneck model, which drives every sizing decision after
