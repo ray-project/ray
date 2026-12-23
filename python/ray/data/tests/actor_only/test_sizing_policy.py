@@ -281,7 +281,10 @@ def _policy(ops, next_ops=None, steps=None) -> Tuple[SizingPolicy, OpStatusMachi
         if op.cooling:
             statuses.start_cooling(op=op, now=0.0)
     policy = SizingPolicy(
-        statuses=statuses, profiles=cast(Any, _profiles(ops, next_ops)), steps=steps
+        statuses=statuses,
+        profiles=cast(Any, _profiles(ops, next_ops)),
+        # Fixed steps, so the tests do not move with the default step sizes.
+        steps=steps or StepSizes(upscale_step=0.5, downscale_step=0.2),
     )
     return policy, statuses
 
