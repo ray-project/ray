@@ -3,17 +3,29 @@
 The sizer does not predict an op's right size. It steps toward it and lets
 the bottleneck snapshot say, a window later, whether to keep going: an upscale
 multiplies the op's size by ``1 + upscale step``, a downscale by
-``1 - downscale step``. Each op adapts its own steps from the fraction its
-last resize in each direction actually moved:
+``1 - downscale step``. Each op adapts its own steps from its last resize
+in each direction:
 
 - a step in the same direction as the op's last one doubles, up to x2 for an
   upscale and x0.5 for a downscale;
+- an upscale after one that landed fewer actors than it asked for keeps that
+  step instead;
 - a step in the other direction halves, so an op that overshoots and comes
   back moves less each time and settles.
 
-A downscale moves at the decision, since draining actors serve no more
-tasks. An upscale moves once its pending actors start, so its fraction is
-recorded then.
+A downscale keeps the fraction it actually moved, recorded at the decision,
+since draining actors serve no more tasks. An upscale keeps the step it asked
+for, recorded once its pending actors start. The ledger cuts an upscale to the
+room free that tick, which says nothing about how far the op is from its right
+size: learning the step from the actors that landed would pin an op that got
+one actor at about one actor per step for as long as room stays short.
+
+A cut upscale does not double its step, since the op has not yet grown by the
+last one. Doubling it would grow the ask while room stays short, and the
+ledger makes room for an ask that does not fit by downscaling blocked
+producers: an ask that keeps doubling downscales them by more than the op can
+use once their draining actors free the room, so they turn into the
+bottleneck and the two ops swing back and forth.
 
 Every step moves at least one actor. A change in the dataset's allocation
 resets every op to the starting steps, since the steps learned before it no
@@ -52,6 +64,8 @@ class _OpSteps:
     upscale_fraction: float
     downscale_fraction: float
     last: Optional[Direction] = None
+    # Whether the last upscale landed fewer actors than its step asked for.
+    last_upscale_cut: bool = False
 
 
 class StepSizes:
@@ -94,14 +108,17 @@ class StepSizes:
         before: int,
         after: int,
     ) -> None:
-        """``op`` moved from ``before`` to ``after`` actors in ``direction``:
-        keep the fraction it actually moved, so the next step doubles or
-        halves from it.
+        """``op`` moved from ``before`` to ``after`` actors in ``direction``,
+        so the next step doubles or halves from this one.
 
-        The fraction can differ from the step asked for: the upscale ceiling,
-        free capacity, min size or the downscale floor can cut a resize, and
-        pending actors can expire without starting. A move of zero actors
-        changes nothing, so the next try uses the same step.
+        An upscale keeps the step it asked for, even when the upscale ceiling,
+        free capacity or expired pending actors cut it; a cut one is not
+        doubled for the next upscale. A downscale keeps the fraction it
+        actually moved, which min size or the downscale floor can cut. A move
+        of zero actors changes nothing, so the next try uses the same step.
+
+        Call it for an upscale before deciding another step for ``op``: the
+        step it asked for is read back from the current steps.
         """
         moved = abs(after - before)
         if moved == 0:
@@ -109,8 +126,11 @@ class StepSizes:
         steps = self._step_fractions(op)
         match direction:
             case Direction.UP:
-                fraction = moved / before if before > 0 else UPSCALE_STEP_MAX
-                steps.upscale_fraction = min(fraction, UPSCALE_STEP_MAX)
+                asked = self.delta(op=op, direction=Direction.UP, size=before)
+                steps.upscale_fraction = self._next_step_fraction(
+                    op=op, direction=Direction.UP
+                )
+                steps.last_upscale_cut = moved < asked
             case Direction.DOWN:
                 assert before > 0
                 steps.downscale_fraction = min(moved / before, DOWNSCALE_STEP_MAX)
@@ -136,6 +156,8 @@ class StepSizes:
         if steps.last is None:
             return step
         if steps.last is direction:
+            if direction is Direction.UP and steps.last_upscale_cut:
+                return step
             return min(step * 2, most)
         return step / 2
 
