@@ -19,8 +19,8 @@ def _make_drop_duplicates_partition_fn(
         drop_block = BlockAccessor.for_block(block).drop_duplicates(subset)
         assert isinstance(drop_block, pa.Table)
         hash_cols = sorted(drop_block.column_names) if subset is None else subset
-        if not hash_cols and drop_block.num_rows:
-            # All rows share an empty key. Arrow take would lose the row count.
+        if not hash_cols or drop_block.num_rows == 0:
+            # All rows share an empty key, or the block is empty.
             return {0: drop_block}
         return hash_partition(
             drop_block, hash_cols=hash_cols, num_partitions=num_partitions
