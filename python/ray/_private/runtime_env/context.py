@@ -228,6 +228,9 @@ class RuntimeEnvContext:
         cmd.extend(
             [
                 "--rm",
+                # Lets `podman rm -f` kill the container without waiting.
+                "--stop-timeout",
+                "0",
                 "--name",
                 worker_container_name(_worker_arg(passthrough_args, "--worker-id")),
                 "--label",

@@ -18,14 +18,12 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
@@ -45,6 +43,7 @@
 #endif
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "nlohmann/json.hpp"
 #include "ray/asio/asio_util.h"
@@ -152,9 +151,9 @@ static bool hold_runtime_env_replies = false;
 static int num_held_runtime_env_requests = 0;
 
 // Written on the io thread, read on the test thread.
-static std::mutex removed_container_worker_ids_mutex;
-static std::condition_variable removed_container_worker_ids_changed;
-static std::vector<WorkerID> removed_container_worker_ids;
+static absl::Mutex removed_container_worker_ids_mutex;
+static std::vector<WorkerID> removed_container_worker_ids
+    ABSL_GUARDED_BY(removed_container_worker_ids_mutex);
 
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
@@ -193,9 +192,8 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
 
   void RemoveWorkerContainer(const WorkerID &worker_id,
                              const std::string &serialized_runtime_env) override {
-    std::lock_guard<std::mutex> lock(removed_container_worker_ids_mutex);
+    absl::MutexLock lock(&removed_container_worker_ids_mutex);
     removed_container_worker_ids.push_back(worker_id);
-    removed_container_worker_ids_changed.notify_all();
   };
 };
 
@@ -2438,7 +2436,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
 
 TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer) {
   {
-    std::lock_guard<std::mutex> lock(removed_container_worker_ids_mutex);
+    absl::MutexLock lock(&removed_container_worker_ids_mutex);
     removed_container_worker_ids.clear();
   }
   PopWorkerStatus status;
@@ -2460,11 +2458,12 @@ TEST_F(WorkerPoolDriverRegisteredTest, RegistrationTimeoutRemovesWorkerContainer
       worker_pool_->GetWorkerId(worker_pool_->LastStartedWorkerProcess()->GetId());
 
   // The pop request's timer can fire before the worker's registration timer.
-  std::unique_lock<std::mutex> lock(removed_container_worker_ids_mutex);
-  ASSERT_TRUE(
-      removed_container_worker_ids_changed.wait_for(lock, std::chrono::seconds(10), [] {
-        return !removed_container_worker_ids.empty();
-      }));
+  absl::MutexLock lock(&removed_container_worker_ids_mutex);
+  ASSERT_TRUE(removed_container_worker_ids_mutex.AwaitWithTimeout(
+      absl::Condition(
+          +[](std::vector<WorkerID> *ids) { return !ids->empty(); },
+          &removed_container_worker_ids),
+      absl::Seconds(10)));
   ASSERT_EQ(removed_container_worker_ids, std::vector<WorkerID>{container_worker_id});
   worker_pool_->ClearProcesses();
 }

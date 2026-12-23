@@ -277,9 +277,9 @@ if __name__ == "__main__":
     # reply is serialized protobuf RemoveWorkerContainerReply
     async def remove_worker_container(request: web.Request) -> web.Response:
         data = await request.read()
-        request = runtime_env_agent_pb2.RemoveWorkerContainerRequest()
-        request.ParseFromString(data)
-        reply = await agent.RemoveWorkerContainer(request)
+        proto_req = runtime_env_agent_pb2.RemoveWorkerContainerRequest()
+        proto_req.ParseFromString(data)
+        reply = await agent.RemoveWorkerContainer(proto_req)
         return web.Response(
             body=reply.SerializeToString(), content_type="application/octet-stream"
         )

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import shlex
@@ -81,9 +82,9 @@ with open('/shared/worker_path.txt', 'w') as f:
 _WORKER_CONTAINER_REMOVAL_DELAYS_S = (0, 1, 9, 50)
 
 
-async def _podman_rm(args: List[str], logger: logging.Logger) -> List[str]:
-    """Returns the containers Podman reports as removed."""
-    cmd = ["podman", "rm", "-f", "-t", "0", *args]
+async def _run_podman(args: List[str], logger: logging.Logger) -> Optional[bytes]:
+    """Returns podman's stdout, or None after logging a failure."""
+    cmd = ["podman", *args]
     try:
         process = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -91,7 +92,7 @@ async def _podman_rm(args: List[str], logger: logging.Logger) -> List[str]:
         stdout, stderr = await process.communicate()
     except OSError:
         logger.exception("Failed to run %s", shlex.join(cmd))
-        return []
+        return None
     if process.returncode != 0:
         logger.warning(
             "%s failed with exit code %d: %s",
@@ -99,7 +100,14 @@ async def _podman_rm(args: List[str], logger: logging.Logger) -> List[str]:
             process.returncode,
             stderr.decode(errors="replace").strip(),
         )
-    return stdout.decode(errors="replace").split()
+        return None
+    return stdout
+
+
+async def _podman_rm(containers: List[str], logger: logging.Logger) -> None:
+    # Worker containers start with --stop-timeout 0, so -f kills them at once;
+    # `rm -t 0` needs Podman 4.0. --ignore makes a missing container exit 0.
+    await _run_podman(["rm", "-f", "--ignore", *containers], logger)
 
 
 async def remove_worker_container(worker_id: str, logger: logging.Logger) -> None:
@@ -129,21 +137,43 @@ async def remove_worker_containers_from_earlier_sessions(
     """
     if shutil.which("podman") is None:
         return
-    removed = await _podman_rm(
+    # Filtered here rather than with `rm --filter` (Podman 4.3) and `label!=`
+    # (Podman 4.8), which older Podman doesn't support.
+    listing = await _run_podman(
         [
+            "ps",
+            "--all",
             "--filter",
             f"label={WORKER_CONTAINER_SESSION_LABEL}",
-            "--filter",
-            f"label!={WORKER_CONTAINER_SESSION_LABEL}={session_name}",
+            "--format",
+            "json",
         ],
         logger,
     )
-    if removed:
-        logger.info(
-            "Removed %d worker containers from other Ray sessions: %s",
-            len(removed),
-            ", ".join(removed),
-        )
+    if listing is None:
+        return
+    try:
+        containers = json.loads(listing) or []
+    except ValueError:
+        logger.warning("Failed to parse the podman ps output: %r", listing[:200])
+        return
+    stale = [
+        container
+        for container in containers
+        if (container.get("Labels") or {}).get(WORKER_CONTAINER_SESSION_LABEL)
+        != session_name
+    ]
+    if not stale:
+        return
+    await _podman_rm([container["Id"] for container in stale], logger)
+    logger.info(
+        "Removed %d worker containers from other Ray sessions: %s",
+        len(stale),
+        ", ".join(
+            ",".join(container.get("Names") or []) or container["Id"]
+            for container in stale
+        ),
+    )
 
 
 def _modify_context_impl(

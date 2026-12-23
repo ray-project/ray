@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import stat
@@ -356,6 +357,7 @@ def test_container_is_named_after_worker_and_labelled_with_session(auth_env):
         == f"ray.worker_container_session={SESSION_NAME}"
     )
     assert "--rm" in argv
+    assert argv[argv.index("--stop-timeout") + 1] == "0"
 
 
 @pytest.mark.parametrize(
@@ -423,7 +425,7 @@ def test_expanded_restart_policy_fails_launch(auth_env):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
 def test_containers_from_earlier_sessions_are_logged(fake_podman, monkeypatch, caplog):
-    monkeypatch.setenv("FAKE_PODMAN_STDOUT", "c0ffee\nbeef\n")
+    monkeypatch.setenv("FAKE_PODMAN_PS", _ps_json(("c0ffee", "old"), ("beef", "old")))
 
     with caplog.at_level(logging.INFO):
         asyncio.run(
@@ -432,8 +434,8 @@ def test_containers_from_earlier_sessions_are_logged(fake_podman, monkeypatch, c
             )
         )
 
-    assert "c0ffee" in caplog.text
-    assert "beef" in caplog.text
+    assert "ray-worker-c0ffee" in caplog.text
+    assert "ray-worker-beef" in caplog.text
 
 
 @pytest.fixture
@@ -444,12 +446,29 @@ def fake_podman(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     bin_dir.mkdir()
     podman = bin_dir / "podman"
     podman.write_text(
-        f'#!/bin/sh\necho "$@" >> {calls}\nprintf "%s" "$FAKE_PODMAN_STDOUT"\n'
+        f'#!/bin/sh\necho "$@" >> {calls}\n'
+        '[ "$1" = ps ] && printf "%s" "${FAKE_PODMAN_PS:-[]}"\n'
         'exit "${FAKE_PODMAN_EXIT:-0}"\n'
     )
     podman.chmod(podman.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return calls
+
+
+def _ps_json(*containers: Tuple[str, Optional[str]]) -> str:
+    """Returns `podman ps --format json` output for (ID, session label) pairs."""
+    return json.dumps(
+        [
+            {
+                "Id": container_id,
+                "Names": [f"ray-worker-{container_id}"],
+                "Labels": (
+                    {"ray.worker_container_session": session} if session else None
+                ),
+            }
+            for container_id, session in containers
+        ]
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
@@ -469,12 +488,17 @@ def test_remove_worker_container_retries_by_name(fake_podman, monkeypatch):
     assert waits == [0, 1, 9, 50]
     assert (
         fake_podman.read_text().splitlines()
-        == [f"rm -f -t 0 ray-worker-{WORKER_ID}"] * 4
+        == [f"rm -f --ignore ray-worker-{WORKER_ID}"] * 4
     )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
-def test_remove_containers_from_earlier_sessions(fake_podman):
+def test_remove_containers_from_earlier_sessions(fake_podman, monkeypatch):
+    monkeypatch.setenv(
+        "FAKE_PODMAN_PS",
+        _ps_json(("old1", "session_old"), ("cur1", SESSION_NAME), ("old2", "x")),
+    )
+
     asyncio.run(
         remove_worker_containers_from_earlier_sessions(
             SESSION_NAME, logging.getLogger(__name__)
@@ -482,9 +506,26 @@ def test_remove_containers_from_earlier_sessions(fake_podman):
     )
 
     assert fake_podman.read_text().splitlines() == [
-        "rm -f -t 0 --filter label=ray.worker_container_session "
-        f"--filter label!=ray.worker_container_session={SESSION_NAME}"
+        "ps --all --filter label=ray.worker_container_session --format json",
+        "rm -f --ignore old1 old2",
     ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")
+@pytest.mark.parametrize("ps_output", ["[]", "null", _ps_json(("cur1", SESSION_NAME))])
+def test_no_removal_when_only_current_session(fake_podman, monkeypatch, ps_output):
+    monkeypatch.setenv("FAKE_PODMAN_PS", ps_output)
+
+    asyncio.run(
+        remove_worker_containers_from_earlier_sessions(
+            SESSION_NAME, logging.getLogger(__name__)
+        )
+    )
+
+    # `podman rm` with no containers exits 125, so it must not run.
+    assert [
+        line for line in fake_podman.read_text().splitlines() if line.startswith("rm")
+    ] == []
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Podman workers are Linux-only.")

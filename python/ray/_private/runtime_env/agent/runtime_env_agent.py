@@ -892,9 +892,7 @@ class RuntimeEnvAgent:
 
         if runtime_env.image_uri() or runtime_env.py_container_image():
             self._logger.info("Removing the container of worker %s.", worker_id)
-            task = get_or_create_event_loop().create_task(
-                remove_worker_container(worker_id, self._logger)
-            )
+            task = asyncio.create_task(remove_worker_container(worker_id, self._logger))
             self._container_removal_tasks.add(task)
             task.add_done_callback(self._container_removal_tasks.discard)
 
