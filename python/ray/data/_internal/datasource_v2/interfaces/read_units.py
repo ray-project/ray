@@ -5,7 +5,7 @@ name, so anything downstream can refer to that piece again. A Parquet row
 group is one example; a reader that scans a file in a single pass reports
 the file itself as the unit.
 
-Three small types share the word "unit"; each answers a different question:
+Four small types share the word "unit"; each answers a different question:
 
 - :class:`ReadUnit` -- *what* is being read: a stable id, the file, and the
   unit's place in that file. This is the object a checkpoint names.
@@ -17,6 +17,9 @@ Three small types share the word "unit"; each answers a different question:
   ``unit_start_row``, and ``rows_before``, a cursor counting the rows the
   reader already produced from that unit. The reader attaches one to every
   table, and it is the input to a synthesized column.
+- :class:`FinishedReadUnit` -- *how many* rows a reader produced from a unit
+  it read to the end. A checkpoint uses it to tell a unit a filter left short
+  from one still being read.
 
 Two row counts appear in these types and mean different things.
 ``unit_start_row`` is a pre-filter index into the file (row groups have fixed
@@ -65,6 +68,21 @@ class ReadUnit:
     index: int = 0
     count: Optional[int] = None
     num_rows: Optional[int] = None
+
+
+@DeveloperAPI
+@dataclass(frozen=True)
+class FinishedReadUnit:
+    """A read unit a reader read to the end.
+
+    Attributes:
+        unit: The read unit.
+        num_rows_produced: Rows the reader produced from it, counted after any
+            pushed-down filter.
+    """
+
+    unit: ReadUnit
+    num_rows_produced: int
 
 
 @DeveloperAPI

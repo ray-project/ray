@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from typing import Iterable, List
+from typing import Callable, Iterable, List, Optional
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.read_units import FinishedReadUnit
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -48,11 +49,23 @@ def plan_read_files_op(
     op: ReadFiles,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
+    *,
+    on_read_units_finished: Optional[Callable[[List[FinishedReadUnit]], None]] = None,
 ) -> MapOperator:
     """Convert a ``ReadFiles`` logical op into a reader ``MapOperator``.
 
     Expects exactly one physical child: the upstream ``ListFiles`` op,
     which produces balanced manifest blocks via its transform chain.
+
+    Args:
+        op: The logical read.
+        physical_children: The upstream ``ListFiles`` op.
+        data_context: The plan's context.
+        on_read_units_finished: Called in each read task that ends normally,
+            with the reader's ``finished_read_units()``.
+
+    Returns:
+        The operator that runs the read tasks.
     """
     assert len(physical_children) == 1
     upstream = physical_children[0]
@@ -78,6 +91,8 @@ def plan_read_files_op(
                 if block_udf is not None:
                     table = block_udf(table)
                 yield table
+        if on_read_units_finished is not None:
+            on_read_units_finished(reader.finished_read_units())
 
     return MapOperator.create(
         MapTransformer(

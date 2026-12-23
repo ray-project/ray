@@ -88,12 +88,13 @@ class CheckpointConfig:
             `/mnt/cluster_storage/`) that is accessible to the entire cluster.
             If not set, defaults to `RAY_DATA_CHECKPOINT_PATH_BUCKET/ray_data_checkpoint`.
         generated_id_column: Name of a row ID column that Ray Data generates for
-            each row from where the row lives in its Parquet file (file, row
+            each row from where the row lives in its data file (file, row
             group, position). Use it instead of ``id_column`` when the input
-            has no unique ID column. Only Parquet and Delta Lake reads on the
-            V2 datasource path are supported; for a Delta table, pass
+            has no unique ID column. Only Parquet, Delta Lake and Iceberg reads
+            on the V2 datasource path are supported. For a Delta table, pass
             ``version=`` to ``read_delta`` so a resumed job reads the same
-            table version. Exactly one of ``id_column`` and
+            table version. For an Iceberg table, ``read_iceberg`` requires
+            ``snapshot_id=``. Exactly one of ``id_column`` and
             ``generated_id_column`` must be set.
         delete_checkpoint_on_success: If true, automatically delete checkpoint
             data when the dataset execution succeeds. Only supported for

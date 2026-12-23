@@ -359,11 +359,11 @@ def _bind_generated_id_column(datasource: DeltaDatasourceV2, tmp_path) -> Logica
 def test_generated_id_column_is_bound(partitioned_table, tmp_path, monkeypatch, pinned):
     """The ID column is added to the read; without ``version=``, a warning says
     a resumed job could read a newer version."""
-    from ray.data._internal.logical.rules import bind_generated_id_column
+    from ray.data._internal.datasource_v2.formats.delta import delta_scanner
 
     warnings = []
     monkeypatch.setattr(
-        bind_generated_id_column.logger,
+        delta_scanner.logger,
         "warning",
         lambda message, *args: warnings.append(message),
     )

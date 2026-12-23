@@ -47,6 +47,10 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsMinMaxPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
+from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+    SupportsGeneratedIds,
+    SynthesizedColumn,
+)
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
@@ -69,6 +73,7 @@ class IcebergScanner(
     SupportsColumnPruning,
     SupportsLimitPushdown,
     SupportsMinMaxPushdown,
+    SupportsGeneratedIds,
 ):
     """What every read task needs to decode an Iceberg table's files.
 
@@ -89,20 +94,35 @@ class IcebergScanner(
     snapshot_row_count: Optional[int] = None
     # Columns whose min and max the reader may answer from file bounds.
     min_max_columns: Tuple[str, ...] = ()
+    # Columns the reader appends to every batch instead of reading them: the
+    # generated ID column of a checkpointed job.
+    synthesized_columns: Tuple[SynthesizedColumn, ...] = ()
+    # The snapshot the read lists, and whether the caller chose it.
+    snapshot_id: Optional[int] = None
+    snapshot_pinned_by_caller: bool = False
+
+    def _wanted_synthesized_columns(self) -> Tuple[SynthesizedColumn, ...]:
+        """The synthesized columns a projection kept."""
+        if self.columns is None:
+            return self.synthesized_columns
+        return tuple(c for c in self.synthesized_columns if c.name in self.columns)
 
     def _pruned_schema(self) -> "Schema":
         from pyiceberg.schema import Schema
 
         if self.columns is None:
             return self.projected_schema
+        # No file holds a synthesized column.
+        synthesized = {column.name for column in self.synthesized_columns}
+        columns = [name for name in self.columns if name not in synthesized]
         pruned = self.projected_schema.select(
-            *self.columns, case_sensitive=self.case_sensitive
+            *columns, case_sensitive=self.case_sensitive
         )
         # Keep the requested order; ``Schema.select`` uses schema order.
         return Schema(
             *(
                 pruned.find_field(name, case_sensitive=self.case_sensitive)
-                for name in self.columns
+                for name in columns
             ),
             schema_id=pruned.schema_id,
         )
@@ -112,8 +132,31 @@ class IcebergScanner(
 
         if self.columns is None:
             return self.schema
-        # The schema the reader projects to, so the column order matches.
-        return schema_to_pyarrow(self._pruned_schema(), include_field_ids=False)
+        # The schema the reader projects to, so the column order matches. It
+        # appends the synthesized columns last.
+        schema = schema_to_pyarrow(self._pruned_schema(), include_field_ids=False)
+        for column in self._wanted_synthesized_columns():
+            schema = schema.append(pa.field(column.name, column.type))
+        return schema
+
+    @override
+    def check_generated_id_resume(self) -> None:
+        """Raise unless ``snapshot_id=`` was passed.
+
+        Rows a later snapshot deletes change the IDs of the rows after them.
+        """
+        # Lazy import: ``ray.data.checkpoint`` imports ``ray.data.context``.
+        from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
+
+        if self.snapshot_pinned_by_caller or self.snapshot_id is None:
+            return
+        raise InvalidCheckpointingConfig(
+            "`generated_id_column` needs `read_iceberg` to name the snapshot it "
+            "reads. Without one a resumed job reads the snapshot that is latest "
+            "then, and rows deleted in between change the IDs of the rows after "
+            "them in the same data file. To read the current snapshot, pass "
+            f"`snapshot_id={self.snapshot_id}` to `read_iceberg`."
+        )
 
     @override
     def exact_row_count(self) -> Optional[int]:
@@ -211,9 +254,12 @@ class IcebergScanner(
         drop_filter_columns = read_schema is not pruned
         # PyIceberg returns zero rows for an empty projection (``count()``), so
         # project V1's stub field: no file has it, so it reads as one null per row.
-        row_count_only = not output_columns
+        synthesized_columns = self._wanted_synthesized_columns()
+        row_count_only = not output_columns and not synthesized_columns
         if len(read_schema.fields) == 0:
             read_schema = _get_empty_projection_schema()
+            # Only synthesized columns are wanted, so drop the stub field.
+            drop_filter_columns = drop_filter_columns or not row_count_only
         return IcebergFileReader(
             table_metadata=self.table_metadata,
             io=self.io,
@@ -227,4 +273,5 @@ class IcebergScanner(
             # A filter or limit pushed after the min/max would leave rows the
             # bounds still count.
             min_max_from_bounds=bool(self.min_max_columns) and self._reads_every_row(),
+            synthesized_columns=synthesized_columns,
         )

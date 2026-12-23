@@ -95,7 +95,7 @@ Job-level checkpointing suits pipelines where each input row produces one output
 
 #### Checkpoint without an ID column
 
-Checkpointing needs a way to identify each input row. If your dataset has a unique ID column, pass it as `id_column`. If it doesn't, set `generated_id_column` instead. Ray Data then generates an ID for every row from where the row lives in its Parquet file: the file, the row group, and the row's position in that row group.
+Checkpointing needs a way to identify each input row. If your dataset has a unique ID column, pass it as `id_column`. If it doesn't, set `generated_id_column` instead. Ray Data then generates an ID for every row from where the row lives in its data file: the file, the row group, and the row's position in that row group.
 
 ```python
 ctx.checkpoint_config = CheckpointConfig(
@@ -104,10 +104,12 @@ ctx.checkpoint_config = CheckpointConfig(
 )
 ```
 
-When a job resumes, Ray Data skips committed work before reading it. It doesn't list files whose rows are all committed, doesn't read row groups whose rows are all committed, and processes only the uncommitted rows of a partly committed row group.
+When a job resumes, Ray Data skips committed work before reading it. It doesn't list files whose rows are all committed, doesn't read row groups whose rows are all committed, and processes only the uncommitted rows of a partly committed row group. For Iceberg tables, Ray Data tracks only rows and whole files, not row groups. If any row of a file is uncommitted, Ray Data reads the whole file and drops the committed rows.
 
 Keep the following in mind when you use generated row IDs:
 
-- Ray Data generates row IDs only for Parquet inputs that `ray.data.read_parquet` reads on the V2 datasource path, which is the default. For other inputs, running the dataset raises an error. Use `id_column` for them instead.
+- Ray Data generates row IDs only for inputs that `ray.data.read_parquet`, `ray.data.read_delta`, or `ray.data.read_iceberg` reads on the V2 datasource path, which is the default. For other inputs, running the dataset raises an error. Use `id_column` for them instead.
+- For a Delta table, pass `version=` to `read_delta` so that a resumed job reads the same table version.
+- For an Iceberg table, pass `snapshot_id=` to `read_iceberg`. Without it, running the dataset raises an error, because rows deleted between runs change the IDs of the rows after them in the same data file.
 - Run the same pipeline when you resume, including any filters. Ray Data counts each row's position after it applies the filters it pushes into the read, so a changed filter gives rows different IDs.
 - Ray Data writes the generated ID column to the output. If you select columns, keep the generated column, or the write fails.

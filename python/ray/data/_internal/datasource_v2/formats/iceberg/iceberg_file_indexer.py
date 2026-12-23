@@ -281,8 +281,15 @@ class IcebergFileIndexer(FileIndexer):
             return None
         projection = scan_projection(scan, time_travel=self._time_travel)
         if projected_columns is not None:
+            # A synthesized column, such as a checkpoint's generated ID, is in
+            # no file, so it adds nothing to a file's size.
+            stored_columns = [
+                name
+                for name in projected_columns
+                if _has_column(projection, name, case_sensitive=scan.case_sensitive)
+            ]
             projection = projection.select(
-                *projected_columns, case_sensitive=scan.case_sensitive
+                *stored_columns, case_sensitive=scan.case_sensitive
             )
         schema = self._table_metadata.schema()
         fields = filter_fields(
@@ -389,6 +396,14 @@ class IcebergFileIndexer(FileIndexer):
             row_filter,
         )
         return scan, filters_after_read
+
+
+def _has_column(schema: "Schema", name: str, *, case_sensitive: bool) -> bool:
+    try:
+        schema.find_field(name, case_sensitive=case_sensitive)
+    except ValueError:
+        return False
+    return True
 
 
 def _residual_from_partition(

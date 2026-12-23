@@ -27,6 +27,7 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsMinMaxPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+    SupportsGeneratedIds,
     SynthesizedColumn,
 )
 from ray.data.expressions import Expr, Operation
@@ -55,7 +56,7 @@ def _has_exact_statistics(dtype: pa.DataType) -> bool:
 
 @DeveloperAPI
 @dataclass(frozen=True)
-class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
+class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown, SupportsGeneratedIds):
     """Parquet-specific scanner implementation.
 
     Inherits filter pushdown, column pruning, limit pushdown, and file
