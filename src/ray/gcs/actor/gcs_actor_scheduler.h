@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +49,10 @@ using GcsActorSchedulerFailureCallback =
                        const std::string &)>;
 using GcsActorSchedulerSuccessCallback =
     std::function<void(std::shared_ptr<GcsActor>, const rpc::PushTaskReply &reply)>;
+/// Returns the node on which the given placement group bundle is committed, or
+/// std::nullopt if the bundle is not committed on any node.
+using GetCommittedBundleNodeCallback =
+    std::function<std::optional<NodeID>(const BundleID &bundle_id)>;
 
 class GcsActorSchedulerInterface {
  public:
@@ -108,6 +113,8 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
   /// \param io_context The main event loop.
   /// \param gcs_actor_table Used to flush actor info to storage.
   /// \param gcs_node_manager The node manager which is used when scheduling.
+  /// \param get_committed_bundle_node Looks up the node on which a placement group
+  /// bundle is committed.
   /// \param schedule_failure_handler Invoked when there are no available
   /// nodes to schedule actors.
   /// \param schedule_success_handler Invoked when actors are
@@ -121,6 +128,7 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
       instrumented_io_context &io_context,
       GcsActorTable &gcs_actor_table,
       const GcsNodeManager &gcs_node_manager,
+      GetCommittedBundleNodeCallback get_committed_bundle_node,
       GcsActorSchedulerFailureCallback schedule_failure_handler,
       GcsActorSchedulerSuccessCallback schedule_success_handler,
       rpc::RayletClientPool &raylet_client_pool,
@@ -348,6 +356,8 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
       node_to_workers_when_creating_;
   /// Reference of GcsNodeManager.
   const GcsNodeManager &gcs_node_manager_;
+  /// Looks up the node on which a placement group bundle is committed.
+  GetCommittedBundleNodeCallback get_committed_bundle_node_;
   /// The handler to handle the scheduling failures.
   GcsActorSchedulerFailureCallback schedule_failure_handler_;
   /// The handler to handle the successful scheduling.
@@ -385,6 +395,7 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
   FRIEND_TEST(GcsActorSchedulerTest, TestReleaseUnusedActorWorkers);
   FRIEND_TEST(GcsActorSchedulerTest, TestSelectForwardingNodeForHardNodeAffinity);
   FRIEND_TEST(GcsActorSchedulerTest, TestSelectForwardingNodeForNodeAffinityStrategy);
+  FRIEND_TEST(GcsActorSchedulerTest, TestSelectForwardingNodeForPlacementGroupBundle);
 
   friend class GcsActorSchedulerMockTest;
   FRIEND_TEST(GcsActorSchedulerMockTest, KillWorkerLeak1);

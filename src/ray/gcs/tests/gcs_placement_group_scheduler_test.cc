@@ -1143,6 +1143,32 @@ TEST_F(GcsPlacementGroupSchedulerTest, TestNodeErrorDuringCommittingResources) {
   WaitPlacementGroupPendingDone(1, GcsPlacementGroupStatus::FAILURE);
 }
 
+TEST_F(GcsPlacementGroupSchedulerTest, TestGetCommittedBundleNode) {
+  auto node = GenNodeInfo(0);
+  const auto node_id = NodeID::FromBinary(node->node_id());
+  AddNode(node);
+
+  auto placement_group =
+      MakeStrictPackPlacementGroup(/*bundles_count=*/2, /*cpu_per_bundle=*/1);
+  const auto pg_id = placement_group->GetPlacementGroupID();
+  ScheduleUnplacedBundles(placement_group);
+
+  // A prepared bundle isn't committed yet.
+  ASSERT_TRUE(raylet_clients_[0]->GrantPrepareBundleResources());
+  WaitPendingDone(raylet_clients_[0]->commit_callbacks, 1);
+  ASSERT_FALSE(scheduler_->GetCommittedBundleNode(BundleID(pg_id, 0)).has_value());
+
+  ASSERT_TRUE(raylet_clients_[0]->GrantCommitBundleResources());
+  CheckPlacementGroupSize(1, GcsPlacementGroupStatus::SUCCESS);
+  ASSERT_EQ(scheduler_->GetCommittedBundleNode(BundleID(pg_id, 0)), node_id);
+  ASSERT_EQ(scheduler_->GetCommittedBundleNode(BundleID(pg_id, 1)), node_id);
+  ASSERT_FALSE(scheduler_->GetCommittedBundleNode(BundleID(pg_id, 2)).has_value());
+
+  // Removing the placement group clears its committed bundles.
+  scheduler_->DestroyPlacementGroupBundleResourcesIfExists(pg_id);
+  ASSERT_FALSE(scheduler_->GetCommittedBundleNode(BundleID(pg_id, 0)).has_value());
+}
+
 TEST_F(GcsPlacementGroupSchedulerTest, TestNodeDeadBeforeSuccessfulCommitReply) {
   auto node = GenNodeInfo(0);
   const auto node_id = NodeID::FromBinary(node->node_id());
