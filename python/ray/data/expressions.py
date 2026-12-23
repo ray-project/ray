@@ -2332,6 +2332,24 @@ def expand_projection_exprs(
     return expanded
 
 
+def _arrow_selection_names(
+    exprs: List[Expr], schema: pyarrow.Schema
+) -> Optional[List[str]]:
+    """Return names only for an unambiguous, nonempty Arrow selection."""
+    if not exprs:
+        return None
+    names = []
+    seen = set()
+    for expr in exprs:
+        if not isinstance(expr, ColumnExpr):
+            return None
+        if expr.name in seen or schema.get_field_index(expr.name) < 0:
+            return None
+        seen.add(expr.name)
+        names.append(expr.name)
+    return names
+
+
 @DeveloperAPI(stability="alpha")
 def exprlist_to_fields(
     exprs: List[Expr], input_schema: "pyarrow.Schema"

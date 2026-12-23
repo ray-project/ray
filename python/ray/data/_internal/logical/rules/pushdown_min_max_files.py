@@ -56,7 +56,8 @@ def _rewrite(op: LogicalOperator) -> LogicalOperator:
     pushed = scanner.push_min_max(columns=columns)
     if pushed is None or pushed is scanner:
         return op
-    return replace(op, input_dependencies=[replace(read_files, scanner=pushed)])
+    read = replace(read_files, scanner=pushed, min_max_pushdown_applied=True)
+    return replace(op, input_dependencies=[read])
 
 
 class PushdownMinMaxFiles(Rule):
