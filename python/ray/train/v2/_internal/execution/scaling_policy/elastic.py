@@ -50,10 +50,18 @@ def _limit_to_free_resources(
     reserved_resources: ReservedResources,
     free_resources: Dict[str, Dict[str, float]],
 ) -> ReservedResources:
-    """Limit each node's reserved resources to what is unused on that node."""
+    """Limit each node's reserved resources to what is unused on that node.
+
+    Ray can report a negative amount of unused resources, for example when tasks
+    that were blocked resume and use more than the node has. Count it as zero, so
+    it doesn't take workers away from other nodes.
+    """
     return {
         node_id: {
-            resource: min(amount, free_resources.get(node_id, {}).get(resource, 0.0))
+            resource: min(
+                amount,
+                max(0.0, free_resources.get(node_id, {}).get(resource, 0.0)),
+            )
             for resource, amount in resources.items()
         }
         for node_id, resources in reserved_resources.items()

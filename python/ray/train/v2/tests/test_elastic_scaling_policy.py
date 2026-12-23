@@ -246,6 +246,23 @@ def test_non_running_decision_ignores_nodes_without_free_resources(
 
 
 @patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
+def test_non_running_decision_counts_negative_free_resources_as_zero(
+    mock_free_resources,
+):
+    """A node that reports negative unused resources doesn't take workers away
+    from the other nodes."""
+    policy = _make_policy(min_workers=1, max_workers=4)
+    policy._autoscaling_coordinator._reserved_resources = {
+        "n0": {"CPU": 2},
+        "n1": {"CPU": 2},
+    }
+    mock_free_resources.return_value = {"n0": {"CPU": -2}, "n1": {"CPU": 2}}
+
+    decision = policy.make_decision_for_non_running_worker_group()
+    assert decision.num_workers == 2
+
+
+@patch.object(ElasticScalingPolicy, "GET_RESERVED_RESOURCES_INTERVAL_S", 0.0)
 def test_running_decision_does_not_use_free_resources(mock_free_resources):
     """The running workers use resources themselves, so the free resources would
     undercount what the group can have."""
