@@ -102,6 +102,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Tasks an op must finish before the sizer sets its tasks in flight, so that
+# a few unusual tasks can't decide alone.
+_MIN_TASKS_TO_DECIDE = 10
+
 
 class OperatorSizer:
     """Owns how many actors every operator in the topology has, and where.
@@ -379,8 +383,9 @@ class OperatorSizer:
     def _limit_tasks_in_flight(self) -> None:
         """Set each op's tasks in flight per actor once, after warmup.
 
-        Once warmup ends and an op has finished a task, the sizer reads the
-        op's ``average_task_completion_time_excl_backpressure_s``. If the
+        Once warmup ends and an op has finished ``_MIN_TASKS_TO_DECIDE``
+        tasks, the sizer reads the op's
+        ``average_task_completion_time_excl_backpressure_s``. If the
         average is under ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``, the sizer calls
         ``lift_tasks_in_flight_cap``. Otherwise the pool stays at its seats.
 
@@ -393,9 +398,9 @@ class OperatorSizer:
         for op in self._profiles.actor_pool_ops:
             if op in self._tasks_in_flight_decided:
                 continue
-            duration_s = op.metrics.average_task_completion_time_excl_backpressure_s
-            if duration_s is None:
+            if op.metrics.num_tasks_finished < _MIN_TASKS_TO_DECIDE:
                 continue
+            duration_s = op.metrics.average_task_completion_time_excl_backpressure_s
             if duration_s < threshold_s:
                 op.actor_pool.lift_tasks_in_flight_cap()
             self._tasks_in_flight_decided.add(op)

@@ -89,7 +89,10 @@ from ray.data._internal.experimental.execution.sizer.operator_ordering import (
     ScarcityFirstOrdering,
     ordered_actor_pool_ops,
 )
-from ray.data._internal.experimental.execution.sizer.operator_sizer import OperatorSizer
+from ray.data._internal.experimental.execution.sizer.operator_sizer import (
+    _MIN_TASKS_TO_DECIDE,
+    OperatorSizer,
+)
 from ray.data._internal.experimental.execution.sizer.placement_view import (
     SnapshotPlacement,
     pick_downscale,
@@ -955,26 +958,30 @@ _FAST_TASK_S = 0.1
 
 
 @pytest.mark.parametrize(
-    "duration_s, expected_limit",
+    "num_finished, duration_s, expected_limit",
     [
-        # No task finished yet: the pool stays at its 1 seat per actor.
-        pytest.param(None, 1, id="unmeasured"),
-        pytest.param(_FAST_TASK_S, 2, id="fast"),
-        pytest.param(_SLOW_TASK_THRESHOLD_S, 1, id="at-threshold"),
-        pytest.param(_SLOW_TASK_S, 1, id="slow"),
+        # Too few tasks finished: the pool stays at its 1 seat per actor.
+        pytest.param(_MIN_TASKS_TO_DECIDE - 1, _FAST_TASK_S, 1, id="too-few-tasks"),
+        pytest.param(_MIN_TASKS_TO_DECIDE, _FAST_TASK_S, 2, id="fast"),
+        pytest.param(
+            _MIN_TASKS_TO_DECIDE, _SLOW_TASK_THRESHOLD_S, 1, id="at-threshold"
+        ),
+        pytest.param(_MIN_TASKS_TO_DECIDE, _SLOW_TASK_S, 1, id="slow"),
     ],
 )
 def test_tick_sets_tasks_in_flight_after_warmup(
-    monkeypatch, duration_s, expected_limit
+    monkeypatch, num_finished, duration_s, expected_limit
 ):
-    """After warmup, the sizer lifts a pool with fast tasks to its configured
-    limit, and leaves any other pool at its seats."""
+    """After warmup, once enough tasks finish, the sizer lifts a pool with
+    fast tasks to its configured limit, and leaves any other pool at its
+    seats."""
     monkeypatch.setattr(
         execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
     )
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.num_tasks_finished = num_finished
     op.metrics.average_task_completion_time_excl_backpressure_s = duration_s
 
     sizer._limit_tasks_in_flight()
@@ -989,6 +996,7 @@ def test_tick_leaves_tasks_in_flight_at_the_seats_during_warmup(monkeypatch):
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op)
+    op.metrics.num_tasks_finished = _MIN_TASKS_TO_DECIDE
     op.metrics.average_task_completion_time_excl_backpressure_s = _FAST_TASK_S
 
     sizer._limit_tasks_in_flight()
@@ -1012,6 +1020,7 @@ def test_tick_sets_tasks_in_flight_once(monkeypatch, first_s, then_s, expected_l
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.num_tasks_finished = _MIN_TASKS_TO_DECIDE
     op.metrics.average_task_completion_time_excl_backpressure_s = first_s
     sizer._limit_tasks_in_flight()
 
