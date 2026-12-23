@@ -2289,7 +2289,8 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// Used to wait for actor task arguments to be ready before executing the task.
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
 
-  /// Measures the resources that normal tasks use. Null if that's disabled.
+  /// Measures the resources that normal tasks use. Null if that's disabled, or if this
+  /// worker can't read its usage.
   std::unique_ptr<TaskResourceUsageTracker> task_resource_usage_tracker_;
 
   // Interface that receives tasks from direct actor calls.

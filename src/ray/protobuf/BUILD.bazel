@@ -41,6 +41,7 @@ proto_library(
         ":common_proto",
         ":profile_events_proto",
         ":runtime_env_common_proto",
+        "//src/ray/protobuf/public:task_resource_usage_proto",
     ],
 )
 
@@ -220,6 +221,7 @@ proto_library(
         ":common_proto",
         ":gcs_service_proto",
         ":pubsub_proto",
+        "//src/ray/protobuf/public:task_resource_usage_proto",
     ],
 )
 
@@ -540,6 +542,7 @@ python_grpc_compile(
         ":runtime_env_common_proto",
         ":usage_proto",
         "//src/ray/protobuf/public:runtime_environment_proto",
+        "//src/ray/protobuf/public:task_resource_usage_proto",
     ],
 )
 

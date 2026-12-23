@@ -16,6 +16,7 @@ syntax = "proto3";
 
 import "google/protobuf/timestamp.proto";
 import "src/ray/protobuf/common.proto";
+import "src/ray/protobuf/public/task_resource_usage.proto";
 
 package ray.rpc.events;
 

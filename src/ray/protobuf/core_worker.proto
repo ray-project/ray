@@ -17,6 +17,7 @@ syntax = "proto3";
 package ray.rpc;
 
 import "src/ray/protobuf/common.proto";
+import "src/ray/protobuf/public/task_resource_usage.proto";
 import "src/ray/protobuf/pubsub.proto";
 
 message ActiveObjectIDs {

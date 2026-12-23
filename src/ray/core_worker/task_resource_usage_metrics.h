@@ -24,7 +24,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/synchronization/mutex.h"
 #include "ray/observability/metric_interface.h"
-#include "src/ray/protobuf/common.pb.h"
+#include "src/ray/protobuf/public/task_resource_usage.pb.h"
 
 namespace ray {
 namespace core {
@@ -33,11 +33,11 @@ namespace core {
   Records the resources used by the tasks that this worker owns, as histograms by task
   name.
 
-  The task's owner records them, not the worker that ran it, so that the number of time
-  series depends on the number of task names and not on the number of nodes. It records
-  them in batches, because recording each task's values on its own costs about twice as
-  much: the owner's other work between two tasks pushes the metrics' data out of the CPU
-  cache. Thread-safe.
+  The task's owner records them, not the worker that ran it, so that only the nodes of
+  the processes that submit tasks export time series, not every node that runs them. It
+  records them in batches, because recording each task's values on its own costs about
+  twice as much: the owner's other work between two tasks pushes the metrics' data out of
+  the CPU cache. Thread-safe.
 */
 class TaskResourceUsageMetrics {
  public:

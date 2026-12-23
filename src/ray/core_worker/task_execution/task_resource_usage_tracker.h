@@ -23,7 +23,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
-#include "src/ray/protobuf/common.pb.h"
+#include "src/ray/protobuf/public/task_resource_usage.pb.h"
 
 namespace ray {
 namespace core {

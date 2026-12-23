@@ -1,0 +1,38 @@
+// Copyright 2026 The Ray Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ray.rpc;
+
+option java_package = "io.ray.runtime.generated";
+
+// The resources that a task used while it ran, measured for the whole worker process. A
+// field is unset if it couldn't be measured correctly, which isn't the same as zero.
+message TaskResourceUsage {
+  // Average number of CPU cores used, including by child processes that the task started
+  // and waited for.
+  optional double avg_cpu_cores = 1;
+  // Average number of CPU cores used in the busiest second.
+  optional double peak_cpu_cores = 2;
+  // Memory of the worker process, excluding the object store and other shared memory,
+  // when the task started. Includes what earlier tasks left behind in a reused worker.
+  optional int64 start_memory_bytes = 3;
+  // The highest value of the same memory while the task ran, sampled every 100 ms.
+  optional int64 peak_memory_bytes = 4;
+  // Bytes read from and written to disk, including by child processes that the task
+  // started and waited for. Excludes network traffic and reads from the page cache.
+  optional int64 disk_read_bytes = 5;
+  optional int64 disk_write_bytes = 6;
+}
