@@ -995,6 +995,20 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._notify_first_input(bundled_input)
         self._first_bundle_queued = True
 
+    def inputs_complete(self) -> bool:
+        """Whether every input has arrived and been bundled. The last partial
+        bundle is flushed just before this turns True, so from then on
+        ``num_queued_bundles`` counts every task left to submit.
+
+        Unlike ``will_launch_no_more_tasks``, this is True while bundles are
+        still queued."""
+        return self._inputs_complete
+
+    def num_queued_bundles(self) -> int:
+        """Bundles ready to dispatch. Each becomes one task. Leaves out blocks
+        still waiting to fill a bundle (e.g. for a large ``batch_size``)."""
+        return self._bundle_queue.num_bundles()
+
     def has_queued_bundle(self) -> bool:
         """Whether a bundle is ready to dispatch (it may still wait on an
         actor)."""

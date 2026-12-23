@@ -215,7 +215,6 @@ def _decision_ctx(
     ops, snapshot: ClusterStateSnapshot, *, bottleneck_snapshot, phase
 ) -> DecisionContext:
     return DecisionContext(
-        topology=cast(Any, {op: SimpleNamespace() for op in ops}),
         phase=phase,
         capacity=first_fit_ledger(snapshot),
         apmo_profiles=cast(Any, _profiles(ops)),

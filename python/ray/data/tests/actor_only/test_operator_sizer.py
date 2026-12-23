@@ -95,6 +95,7 @@ from ray.data._internal.experimental.execution.sizer.placement_view import (
 )
 from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
     backlog_actor_target,
+    remaining_work_cap,
     upscale_ceiling,
 )
 from ray.data._internal.experimental.execution.sizer.policy.states import (
@@ -162,8 +163,6 @@ class _FakeMetrics:
         self.num_task_inputs_processed = 0
         self.num_outputs_taken = 0
         self.num_tasks_finished = 0
-        # Inputs consumed per task; the demand target divides enqueued by this.
-        self.average_num_inputs_per_task = 1
 
 
 class _FakeNonPoolOp(PhysicalOperator):
@@ -228,6 +227,8 @@ class _FakePool:
         self.pending = pending
         self.in_flight = in_flight
         self.concurrency = concurrency
+        # Whether the sizer called lift_tasks_in_flight_cap.
+        self.tasks_in_flight_cap_lifted = False
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -239,6 +240,9 @@ class _FakePool:
 
     def scale(self, request):
         self.scaled.append(request)
+
+    def lift_tasks_in_flight_cap(self):
+        self.tasks_in_flight_cap_lifted = True
 
     @property
     def committed_usage_by_node(self):
@@ -303,6 +307,13 @@ class _FakePool:
     def max_actor_concurrency(self):
         return self.concurrency
 
+    def slots_per_actor(self):
+        return max(1, self.concurrency)
+
+    def num_busy_slots(self):
+        # As if tasks spread evenly: every slot fills before any task waits.
+        return min(self.in_flight, self.running * self.slots_per_actor())
+
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
         return [{"CPU": 1, "GPU": 1}] * self.total_size()
@@ -341,8 +352,13 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         draining: Optional[Dict[str, ExecutionResources]] = None,
         # No input bundle queued yet (the sizer starts no actors until one).
         awaiting_first_input=False,
+        # Whether all input has arrived, and the bundles left to submit.
+        inputs_complete=False,
+        queued_bundles=0,
     ):
         self._fake_name = name
+        self._inputs_complete = inputs_complete
+        self.queued_bundles = queued_bundles
         self.pending_first_input = awaiting_first_input
         self._name = name
         self._id = name
@@ -441,6 +457,9 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
 
     def awaiting_first_input(self):
         return self.pending_first_input
+
+    def num_queued_bundles(self):
+        return self.queued_bundles
 
     def process_draining_actors(self):
         return 0
@@ -890,6 +909,24 @@ def test_warmup_lasts_one_window_after_the_pipeline_flows():
     assert _tick(sizer) == {}
     # _tick moves the phase; pyrefly keeps the earlier narrowing.
     assert sizer.phase is SizerPhase.STEADY  # pyrefly: ignore[unnecessary-comparison]
+
+
+def test_tasks_in_flight_cap_lifts_when_warmup_ends():
+    """Every pool keeps its cap for all of warmup, and the tick that ends
+    warmup lifts it."""
+    ops, topo = _linear_pipeline(running=1)
+    pools = [op.actor_pool for op in topo if isinstance(op, _FakeOp)]
+    assert pools
+    sizer = _make_sizer(topo)
+    ops["infer"].metrics.num_task_outputs_generated = 1
+    _tick(sizer)
+    assert sizer.phase is SizerPhase.WARMUP
+    assert not any(pool.tasks_in_flight_cap_lifted for pool in pools)
+
+    sizer.clock.advance(sizer._bottleneck_observer.window_s)
+    _tick(sizer)
+    assert sizer.phase is SizerPhase.STEADY  # pyrefly: ignore[unnecessary-comparison]
+    assert all(pool.tasks_in_flight_cap_lifted for pool in pools)
 
 
 def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_logs):
@@ -1349,9 +1386,9 @@ def test_warmup_equal_share_targets():
     assert ops["infer"] not in result
 
 
-def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
-    """No more input can arrive: ceil(40 / 1.75) = 23 actors cover the
-    backlog, so the op grows by 3, not to its full share of
+def test_upscale_is_capped_at_remaining_work_once_inputs_complete():
+    """No more input can arrive: 40 actors give each of the 40 remaining tasks
+    a slot, so the op grows by 20, not to its full share of
     (100 - 1) x 0.8 = 79."""
     upstream = _FakeOp(
         "ListFiles",
@@ -1364,45 +1401,43 @@ def test_upscale_is_capped_at_remaining_work_once_upstream_completes():
         "MapBatches(count_rows)",
         _FakePool(min_size=1, max_size=500, cpu=1, running=20),
         inputs=(upstream,),
+        inputs_complete=True,
+        queued_bundles=40,
     )
-    sizer, _ = _bootstrapped(upstream, op, enqueued=40, cpu=100.0, gpu=0.0)
+    sizer, _ = _bootstrapped(upstream, op, cpu=100.0, gpu=0.0)
 
-    assert _tick(sizer)[op].delta == 3
+    assert _tick(sizer)[op].delta == 20
 
 
 @pytest.mark.parametrize(
-    "upstream_completed,max_size,expected",
+    "inputs_complete, max_size, expected",
     [
-        pytest.param(False, 500, 500, id="more-input-can-come"),
-        # ceil(40 / 1.75) actors cover the backlog.
-        pytest.param(True, 500, 23, id="backlog-bounds-it"),
+        # Upstream has completed, but the last partial bundle may still be
+        # waiting, so the queued bundles do not bound the pool yet.
+        pytest.param(False, 500, 500, id="inputs-not-complete"),
+        # One slot for each of the 40 remaining tasks.
+        pytest.param(True, 500, 40, id="backlog-bounds-it"),
         pytest.param(True, 10, 10, id="pool-max-is-lower"),
     ],
 )
 def test_upscale_ceiling_is_the_lower_of_pool_max_and_remaining_work(
-    upstream_completed, max_size, expected
+    inputs_complete, max_size, expected
 ):
     """One ceiling bounds every upscale, bottleneck or per-op."""
     upstream = _FakeOp(
         "ListFiles",
         _FakePool(min_size=1, max_size=200, cpu=1, running=1),
-        completed=upstream_completed,
-        execution_finished=upstream_completed,
+        completed=True,
+        execution_finished=True,
     )
     op = _FakeOp(
         "Map",
         _FakePool(min_size=1, max_size=max_size, cpu=1, running=20),
         inputs=(upstream,),
+        inputs_complete=inputs_complete,
+        queued_bundles=40,
     )
-    topo = _topology(upstream, op, enqueued=40)
-    assert upscale_ceiling(op=op, op_state=topo[op]) == expected
-
-
-def test_upscale_ceiling_without_op_state_is_the_pool_max():
-    upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
-    upstream.completed = True
-    op = _FakeOp("Map", _FakePool(min_size=1, max_size=500, cpu=1), inputs=(upstream,))
-    assert upscale_ceiling(op=op, op_state=None) == 500
+    assert upscale_ceiling(op) == expected
 
 
 def test_warmup_share_survives_float_division():
@@ -1708,14 +1743,50 @@ def test_source_op_not_released_at_startup():
 # --- decisions after warmup ----------------------------------------------------
 
 
-def test_backlog_actor_target_formula():
-    # ceil((in_flight + ceil(enqueued/avg)) / (max_concurrency * 1.75)).
-    op = _FakeOp(
-        "A", _FakePool(min_size=1, max_size=500, cpu=1, running=10, in_flight=20)
+@pytest.mark.parametrize(
+    "busy, queued, slots_per_actor, expected",
+    [
+        pytest.param(1, 2, 1, 3, id="busy-plus-queued"),
+        pytest.param(10, 0, 1, 10, id="nothing-queued-no-growth"),
+        pytest.param(0, 10, 4, 3, id="fills-every-slot"),
+        pytest.param(0, 0, 1, 0, id="no-work"),
+    ],
+)
+def test_backlog_actor_target(busy, queued, slots_per_actor, expected):
+    assert (
+        backlog_actor_target(
+            num_busy_slots=busy,
+            num_queued_tasks=queued,
+            slots_per_actor=slots_per_actor,
+        )
+        == expected
     )
-    op._fake_metrics.average_num_inputs_per_task = 2
-    topo = _topology(op, enqueued=40)  # 20 tasks; total 40
-    assert backlog_actor_target(op=op, op_state=topo[op]) == 23
+
+
+@pytest.mark.parametrize(
+    "running, in_flight, queued_bundles, expected",
+    [
+        # The second task on each actor cannot move, so new actors would idle.
+        pytest.param(10, 20, 0, 10, id="waiting-at-actors-does-not-count"),
+        # 1 running + 3 queued; the task waiting at the actor stays there.
+        pytest.param(1, 2, 3, 4, id="only-queued-tasks-add-actors"),
+    ],
+)
+def test_remaining_work_cap_counts_busy_slots_and_queued_tasks(
+    running, in_flight, queued_bundles, expected
+):
+    upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
+    pool = _FakePool(
+        min_size=1, max_size=500, cpu=1, running=running, in_flight=in_flight
+    )
+    op = _FakeOp(
+        "Map",
+        pool,
+        inputs=(upstream,),
+        inputs_complete=True,
+        queued_bundles=queued_bundles,
+    )
+    assert remaining_work_cap(op) == expected
 
 
 def test_label_aware_caps_constrained_op_to_its_eligible_nodes():

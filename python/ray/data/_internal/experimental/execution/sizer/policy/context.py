@@ -13,7 +13,6 @@ from ray.data._internal.experimental.execution.sizer.op_profile import OpProfile
 from ray.data._internal.experimental.execution.sizer.policy.states import SizerPhase
 
 if TYPE_CHECKING:
-    from ray.data._internal.execution.streaming_executor_state import Topology
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
         ExperimentalActorPoolMapOperator as EAPMO,
     )
@@ -33,7 +32,6 @@ class DecisionContext:
     ledger, and every blocked downscale makes room through it.
     """
 
-    topology: "Topology"
     phase: SizerPhase
     capacity: ConstraintAwareCapacityLedger
     apmo_profiles: OpProfiles
@@ -52,7 +50,6 @@ class DecisionContext:
         cls,
         *,
         snapshot: "ClusterStateSnapshot",
-        topology: "Topology",
         phase: SizerPhase,
         apmo_profiles: OpProfiles,
         now: float,
@@ -64,7 +61,6 @@ class DecisionContext:
         with a fresh ledger over the snapshot's free capacity that places its
         decisions with ``placement``. ``evicted_ops`` are left unsized."""
         return cls(
-            topology=topology,
             phase=phase,
             capacity=ConstraintAwareCapacityLedger(
                 snapshot,

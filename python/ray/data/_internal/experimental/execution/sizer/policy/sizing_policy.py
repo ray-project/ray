@@ -500,7 +500,6 @@ class SizingPolicy:
                 want = _cap_at_ceiling(
                     op=op,
                     want=ActorPoolScalingRequest.upscale(delta=delta, reason=reason),
-                    ctx=ctx,
                 )
                 return (
                     OpDecision(rule, want)
@@ -545,7 +544,7 @@ class SizingPolicy:
             cluster_capacity=ctx.snapshot.get_global_limits(),
             pg_slots=ctx.snapshot.pg_slots,
         )
-        want = _cap_at_ceiling(op=op, want=want, ctx=ctx)
+        want = _cap_at_ceiling(op=op, want=want)
         if want is None:
             return None
         if op in self._statuses.released_holds():
@@ -614,15 +613,11 @@ def _cap_at_ceiling(
     *,
     op: "ExperimentalActorPoolMapOperator",
     want: Optional[ActorPoolScalingRequest],
-    ctx: DecisionContext,
 ) -> Optional[ActorPoolScalingRequest]:
     """Cut an upscale to ``op``'s upscale ceiling, or None if it is there."""
     if want is None or want.delta <= 0:
         return want
-    allowed = (
-        upscale_ceiling(op=op, op_state=ctx.topology.get(op))
-        - op.actor_pool.committed_size()
-    )
+    allowed = upscale_ceiling(op) - op.actor_pool.committed_size()
     if allowed <= 0:
         return None
     if allowed >= want.delta:

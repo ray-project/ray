@@ -21,6 +21,10 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
     AutoscalingActorPool,
 )
 from ray.data._internal.compute import ActorPoolStrategy
+from ray.data._internal.execution.bundle_queue.bundler import (
+    EstimateSize,
+    RebundleQueue,
+)
 from ray.data._internal.execution.execution_flags import (
     BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
     PER_ACTOR_INPUT_BACKPRESSURE_LIMIT,
@@ -56,6 +60,9 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
     HeadroomReason,
     ScaleDownRequest,
     ScaleUpRequest,
+)
+from ray.data._internal.experimental.execution.sizer.policy.ceiling import (
+    remaining_work_cap,
 )
 from ray.data._internal.util import MiB
 from ray.data.block import UNKNOWN_NODE_ID, Block, BlockMetadata
@@ -263,7 +270,10 @@ class TestExperimentalActorPool(unittest.TestCase):
         per_actor_resource_usage=None,
         node_resources=None,
         slot_clock: Callable[[], float] = time.monotonic,
+        lift_tasks_in_flight_cap: bool = True,
     ) -> _ExperimentalActorPool:
+        """A pool of 1-slot actors. ``lift_tasks_in_flight_cap`` lifts the
+        pool to ``max_tasks_in_flight``, as the sizer does after warmup."""
         config = AutoscalingActorConfig(
             min_size=min_size,
             max_size=max_size,
@@ -281,6 +291,8 @@ class TestExperimentalActorPool(unittest.TestCase):
             slot_clock=slot_clock,
         )
         pool.set_resource_bank(_RecordingResourceBank(node_resources))
+        if lift_tasks_in_flight_cap:
+            pool.lift_tasks_in_flight_cap()
         return pool
 
     def _create_pool_with_metrics(
@@ -635,6 +647,44 @@ class TestExperimentalActorPool(unittest.TestCase):
                 pool.num_output_backpressured_active_actors(),
                 pool.num_active_actors(),
             ) == (0, 1, 1)
+
+    def test_tasks_in_flight_limit_holds_extra_slot_for_next_actor(self):
+        """Before the lift, a busy actor takes no second task, so the second
+        task goes to the actor that becomes ready rather than queueing behind
+        the first task."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor1 = self._add_ready_actor(pool, node_id="node1")
+        pending, ready_ref = self._add_pending_actor(pool, node_id="node2")
+
+        b1, b2 = _make_bundle(1000), _make_bundle(1000)
+        assert self._select_and_submit(pool, b1) == actor1
+        assert pool.select_actors(bundle=b2) is None
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._select_and_submit(pool, b2) == pending
+
+    def test_lifting_tasks_in_flight_cap_reopens_slot_at_once(self):
+        """Lifting the cap re-syncs the scheduling heaps, so a busy actor
+        takes its extra task without waiting for a refresh."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor = self._add_ready_actor(pool)
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+        pool.lift_tasks_in_flight_cap()
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_tasks_in_flight_limit_survives_refresh(self):
+        """The heaps rebuilt on refresh honor the limit."""
+        pool = self._create_pool(max_tasks_in_flight=2, lift_tasks_in_flight_cap=False)
+        actor = self._add_ready_actor(pool)
+        pool.refresh_actor_state()
+
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        pool.refresh_actor_state()
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     # ---- scheduling priority tests ----
 
@@ -1838,6 +1888,23 @@ def test_generator_backpressure_disabled_suppresses_actor_wide_default():
     op = _make_actor_op({"num_cpus": 1}, generator_backpressure_disabled=True)
     assert "_actor_generator_backpressure_num_objects" not in op._ray_remote_args
     assert "_generator_backpressure_num_objects" not in op._ray_actor_task_remote_args
+
+
+def test_queued_bundles_count_tasks_not_blocks():
+    """With a large batch, many blocks make one task. Blocks waiting to fill a
+    bundle count only once the inputs are complete, which flushes them. No task
+    has finished, so nothing here relies on the average inputs per task."""
+    op = _make_actor_op({"num_cpus": 1})
+    op._block_ref_bundler = RebundleQueue(EstimateSize(32))
+    for _ in range(40):
+        op._add_input_inner(_make_bundle(8), input_index=0)
+    # 32 one-row blocks filled a bundle; 8 still wait.
+    assert (op.inputs_complete(), op.num_queued_bundles()) == (False, 1)
+    assert remaining_work_cap(op) is None
+
+    op.all_inputs_done()
+    assert (op.inputs_complete(), op.num_queued_bundles()) == (True, 2)
+    assert remaining_work_cap(op) == 2
 
 
 def test_max_tasks_in_flight_defaults_and_overrides():

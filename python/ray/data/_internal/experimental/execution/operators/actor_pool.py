@@ -9,7 +9,7 @@
   submission).
 
 - **Per-actor budgets**: on the input side, an actor accepts tasks while it
-  has fewer than ``max_tasks_in_flight`` in flight
+  has fewer in flight than ``tasks_in_flight_limit``
   (``_is_available_for_scheduling``). On the output side each actor carries
   bytes/blocks budgets that bound how much of its generator output may be
   pulled; the bytes budget is derived per node from object-store capacity,
@@ -231,6 +231,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # counting them never scans budgets. It's cached here because we check
         # this pretty frequently.
         self._output_backpressured_ids: Set[ActorId] = set()
+        # Tasks in flight each actor may have now. See ``tasks_in_flight_limit``.
+        self._max_tasks_in_flight_limit: int = min(
+            self.slots_per_actor(), self.max_tasks_in_flight_per_actor()
+        )
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -327,6 +331,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         else:
             self._busy_slots_by_actor.pop(state.actor_id, None)
 
+    def num_busy_slots(self) -> int:
+        """Slots running a task now: the sum of each ACTIVE actor's
+        min(slots_per_actor, tasks in flight). Leaves out tasks waiting behind
+        a busy slot, and every task on a DRAINING actor."""
+        return self._busy_slots_now
+
     def busy_slot_seconds(self) -> float:
         """Cumulative busy-slot seconds since the pool was created: the time
         integral of each ACTIVE actor's min(slots_per_actor, tasks in
@@ -349,8 +359,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
-        is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
-        flight.
+        is admitted while it has fewer tasks in flight than the pool's limit
+        (``tasks_in_flight_limit``).
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled, and when they are
@@ -362,7 +372,31 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return False
         if self.is_output_backpressured(state.actor_id):
             return False
-        return state.num_tasks_in_flight < state.max_tasks_in_flight
+        return state.num_tasks_in_flight < self._max_tasks_in_flight_limit
+
+    def tasks_in_flight_limit(self) -> int:
+        """Return the most tasks each actor may have in flight now.
+
+        The limit starts at ``slots_per_actor``, or at
+        ``max_tasks_in_flight_per_actor`` when that is lower.
+        ``lift_tasks_in_flight_cap`` raises the limit to
+        ``max_tasks_in_flight_per_actor``.
+        """
+        return self._max_tasks_in_flight_limit
+
+    def lift_tasks_in_flight_cap(self) -> None:
+        """Raise each actor's tasks-in-flight limit to
+        ``max_tasks_in_flight_per_actor``. Re-sync the scheduling heaps, so
+        the next selection sees the new limit.
+
+        NOTE: Does nothing after the first call.
+        """
+        limit = self.max_tasks_in_flight_per_actor()
+        if limit == self._max_tasks_in_flight_limit:
+            return
+        self._max_tasks_in_flight_limit = limit
+        for actor, state in self._running_actors.items():
+            self._sync_actor_to_heaps(actor, state)
 
     def output_pull_budget(
         self, actor_id: ActorId, *, count_withheld: bool = True
@@ -925,7 +959,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             max_num_outputs=max_num_outputs,
             max_num_output_bytes=default_max_num_output_bytes,
             default_max_num_output_bytes=default_max_num_output_bytes,
-            max_tasks_in_flight=self.max_tasks_in_flight_per_actor(),
             # NOTE: We assume any actor that goes from pending to running is IDLE
             status=ActorStatus.IDLE,
             latest_task_submission_ts=0,

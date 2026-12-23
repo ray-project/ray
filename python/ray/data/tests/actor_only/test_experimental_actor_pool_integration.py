@@ -190,6 +190,8 @@ def _build_pool(
     # pending_to_running derives a per-actor object-store budget from
     # node_capacity; the fake bank supplies a non-zero node capacity.
     pool.set_resource_bank(_FakeResourceBank())
+    # Allow max_tasks_in_flight_per_actor, as the sizer does after warmup.
+    pool.lift_tasks_in_flight_cap()
     return pool, created
 
 
@@ -229,7 +231,6 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
         actor_location=node_id,
         max_num_output_bytes=250,
         max_num_outputs=2,
-        max_tasks_in_flight=4,
         latest_task_submission_ts=0,
         status=ActorStatus.ACTIVE,
     )
@@ -422,7 +423,8 @@ def test_drain_one_actor_pool_keeps_serving(two_node_cluster):
         assert a in pool._running_actors
 
         # Every selection goes to the survivor `b`; the draining actor `a` never
-        # receives a new task. Stay under max_tasks_in_flight (4).
+        # receives a new task. Stay under the pool's
+        # max_tasks_in_flight_per_actor (4).
         for _ in range(3):
             selected = pool.select_actors(bundle=_make_bundle())
             assert selected == b

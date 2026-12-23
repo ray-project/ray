@@ -201,6 +201,8 @@ class TestNodeAwareExperimentalActorPoolNodeDraining(unittest.TestCase):
             get_draining_nodes=lambda: dict(self._draining_nodes),
         )
         pool.set_resource_bank(_StubResourceBank())
+        # Allow max_tasks_in_flight_per_actor, as the sizer does after warmup.
+        pool.lift_tasks_in_flight_cap()
         return pool
 
     def _add_ready_actor(
