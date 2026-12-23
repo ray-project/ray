@@ -170,6 +170,8 @@ class gRPCProxyRequest(ProxyRequest):
         self._request_proto = request_proto
         self._request_iterator = request_iterator
         self.context = context
+        # Read the peer up front: calling peer() after the RPC ends segfaults.
+        self._client = format_grpc_peer_address(context.peer())
         self.service_method = service_method
         self.stream = stream
         # Determine streaming type based on parameters
@@ -235,7 +237,7 @@ class gRPCProxyRequest(ProxyRequest):
 
     @property
     def client(self) -> str:
-        return format_grpc_peer_address(self.context.peer())
+        return self._client
 
     @property
     def has_input_stream(self) -> bool:

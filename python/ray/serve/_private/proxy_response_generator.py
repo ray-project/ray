@@ -98,6 +98,9 @@ class ProxyResponseGenerator(_ProxyResponseGeneratorBase):
     def cancelled(self) -> bool:
         return self._response.cancelled()
 
+    def cancel(self) -> None:
+        self._response.cancel()
+
     async def __anext__(self):
         if self._done:
             raise StopAsyncIteration

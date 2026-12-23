@@ -153,6 +153,19 @@ def _terminal_status_from_asgi_message(message: Any) -> Optional["ResponseStatus
     return None
 
 
+def _client_disconnect_status(request_type: str) -> "ResponseStatus":
+    """Return the status to record when a client drops before a terminal status is seen."""
+    if request_type == "grpc":
+        return ResponseStatus(
+            code=grpc.StatusCode.CANCELLED,
+            is_error=True,
+            message="Client disconnected.",
+        )
+    return ResponseStatus(
+        code="1006" if request_type == "websocket" else "499", is_error=True
+    )
+
+
 class GenericProxy(ABC):
     """This class is served as the base class for different types of proxies.
     It contains all the common setup and methods required for running a proxy.
@@ -489,19 +502,15 @@ class GenericProxy(ABC):
             assert status is not None and isinstance(status, ResponseStatus)
         except GeneratorExit:
             # GeneratorExit skips the post-finally recording below, so record here.
-            if proxy_request.request_type in ("http", "websocket"):
-                if status is None:
-                    disconnect_code = (
-                        "1006" if proxy_request.request_type == "websocket" else "499"
-                    )
-                    status = ResponseStatus(code=disconnect_code, is_error=True)
-                try:
-                    self._record_request_completion_metrics(
-                        proxy_request, response_handler_info, status, start_time
-                    )
-                except Exception:
-                    # A metrics error must not supplant the in-flight GeneratorExit.
-                    logger.exception("Failed to record metrics on client disconnect.")
+            if status is None:
+                status = _client_disconnect_status(proxy_request.request_type)
+            try:
+                self._record_request_completion_metrics(
+                    proxy_request, response_handler_info, status, start_time
+                )
+            except Exception:
+                # A metrics error must not supplant the in-flight GeneratorExit.
+                logger.exception("Failed to record metrics on client disconnect.")
             raise
         finally:
             # If anything during the request failed, we still want to ensure the ongoing
@@ -984,6 +993,12 @@ class gRPCProxy(GenericProxy):
                 yield result
 
             status = ResponseStatus(code=grpc.StatusCode.OK)
+        except GeneratorExit as e:
+            # Re-raise: an async generator must not yield while handling GeneratorExit.
+            response_generator.cancel()
+            status = _client_disconnect_status(proxy_request.request_type)
+            exc = e
+            raise
         except BaseException as e:
             status = get_grpc_response_status(e, self.request_timeout_s, request_id)
             exc = e
@@ -1047,6 +1062,12 @@ class gRPCProxy(GenericProxy):
                     yield result
 
                 status = ResponseStatus(code=grpc.StatusCode.OK)
+            except GeneratorExit as e:
+                # Re-raise: an async generator must not yield while handling GeneratorExit.
+                response_generator.cancel()
+                status = _client_disconnect_status(proxy_request.request_type)
+                exc = e
+                raise
             except BaseException as e:
                 status = get_grpc_response_status(e, self.request_timeout_s, request_id)
                 exc = e
