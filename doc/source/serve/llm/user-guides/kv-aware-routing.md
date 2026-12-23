@@ -33,7 +33,7 @@ The best policy depends on your workload. You can configure different routers th
 The router scores replicas with the selection service from [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo), which Ray Serve LLM runs in-process inside the ingress replica. The selection service is responsible for request scoring, while Ray Serve manages replica discovery, request orchestration, request lifecycle, and KV event transport and synchronization. Install it in your cluster environment, for example in the image:
 
 ```bash
-pip install "ai-dynamo>=1.4.0"
+pip install "ai-dynamo>=1.8.0"
 ```
 
 ## Configuration
@@ -47,7 +47,7 @@ export RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY=1
 ```
 
 :::{note}
-With body forwarding enabled, `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE` sets HAProxy's request-buffer cap (8 MiB by default). HAProxy sends only a prefix of larger bodies to the router. Raise it when `serve_haproxy_ingress_router_truncations_total` shows that this truncation is affecting body-aware routing; a larger buffer increases HAProxy memory use and can delay routing and TTFT.
+With body forwarding enabled, `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE` sets HAProxy's request-buffer cap (16 MiB by default, enough for a 1M-token prompt). HAProxy sends only a prefix of larger bodies to the router. Raise it when `serve_haproxy_ingress_router_truncations_total` shows that this truncation is affecting body-aware routing; a larger buffer increases HAProxy memory use and can delay routing and TTFT.
 :::
 
 Then select the router through `request_router_config`:
@@ -197,6 +197,8 @@ llm_config = LLMConfig(
 | `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY` | 0.0, off | Reduces the benefit of KV cache overlap as a replica’s prefill backlog grows relative to the least-loaded candidate. Increase it when cache affinity repeatedly favors a busy replica while others remain underutilized. |
 | `DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT` | 0.0, off | Adds a cost for each request a replica is already serving. Increase it when many small requests tend to concentrate on the same replica. |
 
+To set the overlap credit or the active request weight for one deployment, set `kv_overlap_score_credit` or `active_request_weight` in its `request_router_kwargs`. They take precedence over the environment variables.
+
 For the full set of selection-service settings, see NVIDIA's [standalone selection service](https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/standalone-selection) documentation.
 
 ### Tokenization at the ingress
@@ -225,6 +227,83 @@ Serve runs one ingress replica per proxy node by default. Raise `RAY_SERVE_INGRE
 
 Ray Serve LLM keeps the KV cache and token load views synchronized across ingress replicas. These views are **eventually consistent**: token load and engine updates are propagated in the background, so an ingress replica may briefly make routing decisions based on a slightly stale KV cache or token load view.
 
+## Prefill/decode disaggregation
+
+`KVAwareRouter` also routes {ref}`prefill/decode disaggregated <prefill-decode-guide>` deployments. Set it as the request router of both the prefill and the decode config, and deploy two applications from the same arguments: the prefill and decode deployments, and a router application in front of them.
+
+```yaml
+applications:
+  # The router application routes to the application named by its
+  # backend_app_name argument, pd-backend by default.
+  - name: pd-backend
+    route_prefix: /pd-backend
+    import_path: ray.serve.llm:build_pd_openai_app
+    args: &pd_args
+      prefill_config: &llm_config
+        model_loading_config:
+          model_id: qwen3-0.6b
+          model_source: Qwen/Qwen3-0.6B
+        deployment_config:
+          num_replicas: 2
+          request_router_config:
+            request_router_class: ray.serve.llm.request_router.KVAwareRouter
+        engine_kwargs:
+          kv_transfer_config:
+            kv_connector: NixlConnector
+            kv_role: kv_both
+      decode_config: *llm_config
+  - name: pd-router
+    route_prefix: /
+    import_path: ray.llm._internal.serve.serving_patterns.prefill_decode.builder:build_pd_router_app
+    args:
+      <<: *pd_args
+      ingress_deployment_config:
+        num_replicas: 2
+```
+
+For each chat, completions or messages request, a router replica:
+
+1. Tokenizes the prompt once, for both stages.
+1. Selects a prefill replica by its queued prefill tokens plus the request's uncached tokens, then runs prefill on it. Decode load doesn't affect this choice.
+1. Selects a decode replica by decode load. By default, KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
+1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
+
+### Behavior and limits
+
+1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. To turn this off for a stage, set `session_affinity_ttl_s: 0` in its config's `request_router_kwargs`. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
+1. **Decode selection**: A decode replica pulls only the prompt blocks it doesn't already hold. To prefer decode replicas that hold more of the prompt, and so transfer less KV cache, set `kv_overlap_score_credit` in the decode config's `request_router_kwargs`. Each block a replica holds then offsets that many blocks of its decode load. To keep requests from piling onto one replica, set `active_request_weight`, the cost in KV blocks of each request a replica serves. Both default to 0:
+
+   ```yaml
+   decode_config:
+     deployment_config:
+       request_router_config:
+         request_router_class: ray.serve.llm.request_router.KVAwareRouter
+         request_router_kwargs:
+           kv_overlap_score_credit: 1.0
+           active_request_weight: 2.0
+   ```
+
+   The router application reads these, so changing them only in its arguments restarts only the router replicas.
+1. **Requests the router doesn't split**: The router splits chat, completions and Anthropic messages (`/v1/messages`) requests that carry a single prompt. A decode replica serves any other request by itself, such as a batch of prompts or a `/v1/responses` request. The router picks that replica at random and doesn't count the request's load on it.
+1. **Connectors**: The router supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+1. **Long prefills**: Prefill runs before the router returns its decision, so HAProxy waits for it, up to 10 minutes by default. Router replicas that shut down also wait that long for their in-flight requests. To change both, set `route_timeout_s` in the router application's arguments:
+
+   ```yaml
+   args:
+     <<: *pd_args
+     route_timeout_s: 900
+   ```
+
+   HAProxy reloads when replicas start or stop, and its old process ends requests still running 120 seconds after a reload. If prefill plus the response can take longer, raise that limit, and close the old process's idle connections sooner so it can exit:
+
+   ```bash
+   export RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S=900
+   export RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S=10
+   ```
+
+1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
+1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
+
 ## Router availability
 
 If the ingress router fails to route a request, Ray Serve LLM can send it to an available model replica. These requests may not follow KV-aware routing, reducing cache reuse until the router recovers. Fallback is automatic. Set `RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED=1` to monitor router failures and fallback requests.
@@ -233,7 +312,6 @@ If the ingress router fails to route a request, Ray Serve LLM can send it to an 
 
 - **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application and no LoRA- or multiplex-aware routing. See {ref}`direct-streaming-limitations`.
 - **No data-parallel deployments.** The router doesn't yet score individual data-parallel ranks. Support is planned.
-- **No prefill-decode disaggregation.** The router doesn't yet support disaggregated prefill and decode. Support is planned.
 
 ## See also
 

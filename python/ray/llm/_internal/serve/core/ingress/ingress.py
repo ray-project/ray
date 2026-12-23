@@ -55,8 +55,11 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     TranscriptionRequest,
 )
 from ray.llm._internal.serve.core.ingress.middleware import (
+    CrossOriginGuardMiddleware,
     SetRequestIdMiddleware,
     add_exception_handling_middleware,
+    get_allowed_origins,
+    get_cors_options,
 )
 from ray.llm._internal.serve.core.ingress.utils import (
     NON_STREAMING_RESPONSE_TYPES,
@@ -150,12 +153,12 @@ def init() -> FastAPI:
     #       middleware (for ex, telemetry)
     add_exception_handling_middleware(_fastapi_router_app)
     # Configure CORS middleware
+    allowed_origins = get_allowed_origins()
     _fastapi_router_app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        CORSMiddleware, **get_cors_options(allowed_origins)
+    )
+    _fastapi_router_app.add_middleware(
+        CrossOriginGuardMiddleware, allowed_origins=allowed_origins
     )
     # Add HTTP metrics middleware
     add_http_metrics_middleware(_fastapi_router_app)

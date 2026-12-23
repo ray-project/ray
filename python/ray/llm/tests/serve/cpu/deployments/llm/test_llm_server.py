@@ -23,6 +23,7 @@ from ray.llm._internal.serve.core.configs.llm_config import (
     ModelLoadingConfig,
 )
 from ray.llm._internal.serve.core.configs.openai_api_models import CompletionRequest
+from ray.llm._internal.serve.core.ingress import middleware as middleware_module
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
 from ray.llm._internal.serve.core.server.llm_server import (
     LLMServer,
@@ -844,6 +845,9 @@ class TestBuildAsgiApp:
 
         vllm_args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
         engine = VLLMEngine.__new__(VLLMEngine)
+        engine.llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test-model")
+        )
         engine._vllm_args = vllm_args
         engine._engine_client = SimpleNamespace(model_config=None)
         engine._token_receiver = None
@@ -863,6 +867,62 @@ class TestBuildAsgiApp:
 
         assert response.status_code == 500
         assert response.json()["error"]["message"] == EngineDeadError.CLIENT_MESSAGE
+
+    @pytest.mark.asyncio
+    async def test_env_allowed_origins_reach_vllm_cors(self, monkeypatch):
+        """vLLM's own CORS middleware answers for origins trusted through the env var.
+
+        Its allowlist is empty by default, so the guard alone would let these
+        requests through and the browser would still refuse the responses.
+        """
+        from vllm.platforms import current_platform
+
+        if not current_platform.device_type:
+            current_platform.device_type = "cpu"
+
+        monkeypatch.setattr(
+            middleware_module, "CORS_ALLOWED_ORIGINS", ["https://env.example.com"]
+        )
+        vllm_args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+            ["--allowed-origins", '["https://engine.example.com"]']
+        )
+        engine = VLLMEngine.__new__(VLLMEngine)
+        engine._vllm_args = vllm_args
+        engine._engine_client = SimpleNamespace(model_config=None)
+        engine._token_receiver = None
+        engine._app_state = State()
+        server = LLMServer.__new__(LLMServer)
+        server._llm_config = LLMConfig(
+            model_loading_config=ModelLoadingConfig(model_id="test-model"),
+            engine_kwargs={"allowed_origins": ["https://engine.example.com"]},
+        )
+        engine.llm_config = server._llm_config
+        server.engine = engine
+
+        app = await server.__serve_build_asgi_app__()
+
+        @app.get("/__test_cors")
+        async def test_cors():
+            return "ok"
+
+        client = TestClient(app)
+        for origin in ("https://env.example.com", "https://engine.example.com"):
+            headers = {"origin": origin, "sec-fetch-site": "cross-site"}
+            preflight = client.options(
+                "/__test_cors",
+                headers={**headers, "access-control-request-method": "GET"},
+            )
+            response = client.get("/__test_cors", headers=headers)
+
+            for r in (preflight, response):
+                assert r.status_code == 200, r.text
+                assert r.headers["access-control-allow-origin"] == origin
+                # vLLM's allow_credentials stays as the engine configured it.
+                assert "access-control-allow-credentials" not in r.headers
+
+        blocked = {"origin": "https://attacker.example", "sec-fetch-site": "cross-site"}
+        assert client.get("/__test_cors", headers=blocked).status_code == 403
+        assert vllm_args.allowed_origins == ["https://engine.example.com"]
 
 
 class TestDisconnectOnCancelMiddleware:
