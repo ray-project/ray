@@ -255,9 +255,11 @@ def get_prometheus_download_url(
 
 
 def download_prometheus(os_type=None, architecture=None, prometheus_version=None):
-    file_name, _ = get_prometheus_filename(os_type, architecture, prometheus_version)
-    download_url = get_prometheus_download_url(
+    file_name, resolved_version = get_prometheus_filename(
         os_type, architecture, prometheus_version
+    )
+    download_url = get_prometheus_download_url(
+        os_type, architecture, resolved_version
     )
 
     return download_file(download_url, file_name), file_name
