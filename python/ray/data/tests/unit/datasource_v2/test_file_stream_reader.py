@@ -26,6 +26,10 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
 )
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
+from ray.data._internal.datasource_v2.formats.text.text_reader import (
+    TEXT_COLUMN_NAME,
+    TextReader,
+)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
     MetadataType,
@@ -451,6 +455,151 @@ def test_datasource_lists_empty_files(tmp_path):
     ]
 
     assert listed == [[(str(empty), 0)], [(str(empty), 0)]]
+
+
+class LiteralColumn(SynthesizedColumn):
+    """A synthesized column with one literal value per row."""
+
+    type = pa.string()
+
+    def __init__(self, name: str, value: str):
+        self.name = name
+        self._value = value
+
+    def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
+        return pa.array([self._value] * num_rows, type=pa.string())
+
+
+class FailingColumn(SynthesizedColumn):
+    """A synthesized column whose computation always raises."""
+
+    name = "failing"
+    type = pa.string()
+
+    def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
+        raise ValueError("synthesized column failed")
+
+
+# Characterization of the planned-column and synthesized-column helpers shared by ``FileStreamReader`` (via ``LineReader``) and ``TextReader``.
+DUPLICATED_READERS = pytest.mark.parametrize(
+    "reader_class",
+    [LineReader, TextReader],
+    ids=["file_stream_reader", "text_reader"],
+)
+
+
+@DUPLICATED_READERS
+def test_characterization_fill_missing_planned_columns(reader_class):
+    table = pa.table({"a": [1, 2]})
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string()), ("c", pa.int64())])
+    reader = reader_class(schema=schema)
+
+    # No schema: the table goes through unchanged.
+    assert reader_class()._fill_missing_planned_columns(table, None).equals(table)
+
+    # wanted=None: null-fill every missing planned column in schema order, then
+    # keep columns the schema does not plan.
+    extra = pa.table({"z": [3, 4]})
+    filled = reader._fill_missing_planned_columns(extra, None)
+    assert filled.column_names == ["a", "b", "c", "z"]
+    assert filled.to_pylist()[0] == {"a": None, "b": None, "c": None, "z": 3}
+
+    # An empty wanted set adds no column but still reorders to schema order.
+    reordered = reader._fill_missing_planned_columns(table, set())
+    assert reordered.column_names == ["a"]
+
+    # An empty table still gains its planned columns, with zero rows.
+    empty = pa.table({"a": pa.array([], type=pa.int64())})
+    filled_empty = reader._fill_missing_planned_columns(empty, None)
+    assert filled_empty.column_names == ["a", "b", "c"]
+    assert filled_empty.num_rows == 0
+
+    # An empty schema leaves the table alone.
+    no_schema = reader_class(schema=pa.schema([]))
+    assert no_schema._fill_missing_planned_columns(table, None).equals(table)
+
+    # Error case: duplicate column names make the final select raise KeyError.
+    duplicate = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])], names=["a", "a"]
+    )
+    with pytest.raises(KeyError, match='Field "a" exists 2 times'):
+        reader._fill_missing_planned_columns(duplicate, None)
+
+
+@DUPLICATED_READERS
+def test_characterization_append_synthesized_columns_replaces_a_same_named_column(
+    tmp_path, reader_class
+):
+    # The drop branch: the file's own data column has the synthesized column's
+    # name, so the reader drops it and appends the computed one.
+    path = _write(tmp_path / "a.txt", "a\nb\n")
+    data_column = "line" if reader_class is LineReader else TEXT_COLUMN_NAME
+    reader = reader_class(synthesized_columns=(LiteralColumn(data_column, "computed"),))
+
+    table = pa.concat_tables(list(reader.read(_manifest(path))))
+
+    assert table.column_names == [data_column]
+    assert table.column(data_column).to_pylist() == ["computed", "computed"]
+
+
+@DUPLICATED_READERS
+def test_characterization_append_synthesized_columns_wanted_none_and_empty(
+    tmp_path, reader_class
+):
+    path = _write(tmp_path / "a.txt", "a\nb\n")
+    data_column = "line" if reader_class is LineReader else TEXT_COLUMN_NAME
+
+    # wanted=None: append every synthesized column in the order given.
+    reader = reader_class(
+        synthesized_columns=(
+            LiteralColumn("first", "x"),
+            LiteralColumn("second", "y"),
+        )
+    )
+    table = pa.concat_tables(list(reader.read(_manifest(path))))
+    assert table.column_names == [data_column, "first", "second"]
+    assert table.column("second").to_pylist() == ["y", "y"]
+
+    # No synthesized columns: the table is unchanged.
+    plain = reader_class()
+    table = pa.concat_tables(list(plain.read(_manifest(path))))
+    assert table.column_names == [data_column]
+
+    # Empty table: the columns are still appended, with zero rows.
+    empty = pa.table({data_column: pa.array([], type=pa.string())})
+    if reader_class is LineReader:
+        finished = reader._finish(empty, "unit", 0)
+    else:
+        finished = reader._finish(empty, "unit")
+    assert finished.column_names == [data_column, "first", "second"]
+    assert finished.num_rows == 0
+
+
+@DUPLICATED_READERS
+def test_characterization_append_synthesized_columns_respects_the_projection(
+    tmp_path, reader_class
+):
+    path = _write(tmp_path / "a.txt", "a\n")
+    data_column = "line" if reader_class is LineReader else TEXT_COLUMN_NAME
+    reader = reader_class(
+        columns=[data_column],
+        synthesized_columns=(LiteralColumn("dropped_by_projection", "x"),),
+    )
+
+    table = pa.concat_tables(list(reader.read(_manifest(path))))
+
+    assert table.column_names == [data_column]
+
+
+@DUPLICATED_READERS
+def test_characterization_append_synthesized_columns_propagates_compute_errors(
+    tmp_path, reader_class
+):
+    path = _write(tmp_path / "a.txt", "a\n")
+    reader = reader_class(synthesized_columns=(FailingColumn(),))
+
+    with pytest.raises(ValueError, match="synthesized column failed"):
+        list(reader.read(_manifest(path)))
 
 
 if __name__ == "__main__":
