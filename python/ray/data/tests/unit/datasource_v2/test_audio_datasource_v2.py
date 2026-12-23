@@ -233,26 +233,31 @@ def test_size_estimate_honors_open_stream_args(tmp_path):
     assert estimate > path.stat().st_size
 
 
-@pytest.mark.parametrize(
-    "content",
-    [b"definitely not gzip", gzip.compress(b"not audio")],
-    ids=["corrupt_gzip", "gzip_of_non_audio"],
-)
-def test_datasource_skips_a_corrupt_compressed_sample_file(tmp_path, content):
-    bad = tmp_path / "bad.wav.gz"
-    bad.write_bytes(content)
+def test_datasource_does_not_open_compressed_files_to_infer_the_dtype(
+    tmp_path, monkeypatch
+):
+    """Reading a header from a compressed file decompresses it whole on the driver."""
+    plain = _write_pcm(tmp_path / "plain.wav", "PCM_16", channels=1, samples=100)
+    compressed = tmp_path / "a.wav.gz"
+    compressed.write_bytes(gzip.compress(plain.read_bytes()))
     datasource = AudioDatasourceV2([str(tmp_path)])
+    opened = []
+    real_open = datasource._filesystem.open_input_file
+    monkeypatch.setattr(
+        datasource._filesystem,
+        "open_input_file",
+        lambda path: opened.append(path) or real_open(path),
+    )
 
-    assert datasource.infer_schema(manifest_of(bad)) == AUDIO_SCHEMA
+    # Only the compressed file: nothing is read, so the type is the default.
+    assert datasource.infer_schema(manifest_of(compressed)) == AUDIO_SCHEMA
+    assert opened == []
 
-
-def test_datasource_skips_a_corrupt_snappy_sample_file(tmp_path):
-    pytest.importorskip("snappy")
-    bad = tmp_path / "bad.wav.snappy"
-    bad.write_bytes(b"definitely not snappy")
-    datasource = AudioDatasourceV2([str(tmp_path)])
-
-    assert datasource.infer_schema(manifest_of(bad)) == AUDIO_SCHEMA
+    # Mixed: the uncompressed file decides.
+    assert datasource.infer_schema(manifest_of(compressed, plain)) == audio_schema(
+        "int16"
+    )
+    assert opened == [str(plain)]
 
 
 def test_dtype_of_schema_round_trips_and_rejects_other_types():

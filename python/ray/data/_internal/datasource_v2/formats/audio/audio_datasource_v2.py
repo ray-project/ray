@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 import pyarrow as pa
@@ -12,7 +11,6 @@ from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
     FileStreamDatasourceV2,
 )
 from ray.data._internal.datasource_v2.common.open_stream import (
-    open_file_stream,
     resolve_compression,
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
@@ -76,7 +74,8 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
             shuffle: Shuffle the input files.
             dtype: Type to decode samples to, one of ``float64``, ``float32``,
                 ``int32`` and ``int16``. If ``None``, it is the widest type the
-                sampled files store, and a file that stores a wider one raises.
+                sampled uncompressed files store (``float32`` if there is none),
+                and a file that stores a wider one raises.
         """
         self._dtype = validate_dtype(dtype) if dtype is not None else None
         # The type ``amplitude`` is planned as. Planning infers the schema, which
@@ -117,31 +116,27 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
     def _infer_dtype(self, sample: Optional[FileManifest]) -> str:
         """Return the widest type the sampled files store, from their headers.
 
-        A file that is compressed, such as ``.wav.gz``, is decompressed whole to
-        read its header. An uncompressed file is read for its header only.
+        Only uncompressed files count, since their header is read without reading
+        the whole file. If none is, this is the default type.
+
+        TODO: Support compressed files such as ``.wav.gz``. Reading a header
+        from one decompresses it whole, which could use a lot of driver memory.
+        Do it in a task pool, or with a bounded read.
         """
         import soundfile
 
         dtypes = []
         for path in sample.paths.tolist() if sample is not None else []:
+            if resolve_compression(path, self._open_stream_args) is not None:
+                continue
             try:
-                dtypes.append(native_dtype(self._read_subtype(soundfile, path)))
+                # Header only: the file is opened for random access, not read whole.
+                with self._filesystem.open_input_file(path) as file:
+                    dtypes.append(native_dtype(soundfile.info(file).subtype))
             except Exception:
-                # An unreadable file, such as a corrupt ``.wav.gz`` or
-                # ``.wav.snappy``, fails its own read, not the planning. Opening
-                # a compressed file can raise any of several library errors.
+                # An unreadable file fails its own read, not the planning.
                 continue
         return widest_dtype(dtypes) if dtypes else DEFAULT_DTYPE
-
-    def _read_subtype(self, soundfile: Any, path: str) -> str:
-        if resolve_compression(path, self._open_stream_args) is not None:
-            with open_file_stream(
-                path, self._filesystem, self._open_stream_args
-            ) as stream:
-                return soundfile.info(io.BytesIO(stream.read())).subtype
-        # Header only: the file is opened for random access, not read whole.
-        with self._filesystem.open_input_file(path) as file:
-            return soundfile.info(file).subtype
 
     @override
     def create_scanner(

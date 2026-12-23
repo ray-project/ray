@@ -1037,10 +1037,11 @@ def read_audio(
             ``"float32"``, ``"int32"`` or ``"int16"``. Integer types scale samples to the full range of
             the type, so a 16-bit file read as ``"int32"`` is 65536 times larger than
             its stored values, and float types scale them to the range -1 to 1.
-            By default, Ray reads the headers of a sample of the files and uses the
-            widest type among them. A file outside the sample that stores a wider
-            type raises an error; pass ``dtype`` to read it. Only the DataSourceV2
-            reader supports this argument.
+            By default, Ray reads the headers of a sample of the uncompressed files
+            and uses the widest type among them, or ``"float32"`` if there is none.
+            A file outside the sample that stores a wider type raises an error; pass
+            ``dtype`` to read it. Only the DataSourceV2 reader supports this
+            argument.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
