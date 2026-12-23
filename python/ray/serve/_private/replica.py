@@ -1935,19 +1935,18 @@ class Replica:
             # (`deployment_config is None`), if shutdown started concurrently,
             # skip/absorb the health check failure so metadata recovery can
             # still report `is_shutting_down=True` and resume graceful shutdown.
-            if not (
-                deployment_config is None
-                and self._user_callable_initialized
-                and self._is_shutting_down()
-            ):
+            def is_recovering_shutdown() -> bool:
+                return (
+                    deployment_config is None
+                    and self._user_callable_initialized
+                    and self._is_shutting_down()
+                )
+
+            if not is_recovering_shutdown():
                 try:
                     await self.check_health()
                 except Exception:
-                    if not (
-                        deployment_config is None
-                        and self._user_callable_initialized
-                        and self._is_shutting_down()
-                    ):
+                    if not is_recovering_shutdown():
                         raise
         except Exception:
             raise RuntimeError(traceback.format_exc()) from None
@@ -2335,14 +2334,15 @@ class Replica:
             f = self._user_callable_wrapper.call_user_health_check()
             if f is not None:
                 await f
-            if self._is_shutting_down():
-                self._healthy = False
-                raise RuntimeError("Replica is shutting down.")
-            self._healthy = True
         except Exception as e:
             logger.warning("Replica health check failed.")
             self._healthy = False
             raise e from None
+
+        if self._is_shutting_down():
+            self._healthy = False
+            raise RuntimeError("Replica is shutting down.")
+        self._healthy = True
 
     async def record_routing_stats(self) -> Dict[str, Any]:
         try:

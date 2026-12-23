@@ -579,7 +579,8 @@ class TestShutdownHealthAndRecoveryConsistency:
     @pytest.mark.asyncio
     async def test_check_health_does_not_flip_healthy_when_shutdown_races(self):
         """If shutdown begins while user check_health() is awaiting, _healthy
-        must stay False and check_health() must fail."""
+        must stay False and check_health() must fail without logging a spurious
+        health-check failure warning."""
         fake = MagicMock()
         fake._shutting_down = False
         fake._quiescing = False
@@ -591,9 +592,33 @@ class TestShutdownHealthAndRecoveryConsistency:
 
         fake._user_callable_wrapper.call_user_health_check = user_health_check
 
-        with pytest.raises(RuntimeError, match="shutting down"):
-            await Replica.check_health(fake)
+        with patch("ray.serve._private.replica.logger") as mock_logger:
+            with pytest.raises(RuntimeError, match="shutting down"):
+                await Replica.check_health(fake)
         assert fake._healthy is False
+        mock_logger.warning.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_check_health_logs_warning_on_real_user_exception(self):
+        """A real exception from user check_health() still logs a warning even
+        if shutdown begins concurrently."""
+        fake = MagicMock()
+        fake._shutting_down = False
+        fake._quiescing = False
+        fake._healthy = True
+        fake._is_shutting_down = lambda: Replica._is_shutting_down(fake)
+
+        async def failing_health_check():
+            fake._shutting_down = True
+            raise ValueError("user health boom")
+
+        fake._user_callable_wrapper.call_user_health_check = failing_health_check
+
+        with patch("ray.serve._private.replica.logger") as mock_logger:
+            with pytest.raises(ValueError, match="user health boom"):
+                await Replica.check_health(fake)
+        assert fake._healthy is False
+        mock_logger.warning.assert_called_once_with("Replica health check failed.")
 
     @pytest.mark.asyncio
     async def test_perform_graceful_shutdown_marks_shutting_down_synchronously(self):
