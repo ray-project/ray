@@ -1,7 +1,7 @@
 import pyarrow.fs
 import pytest
 
-from ray.train import RunConfig, ScalingConfig
+from ray.train import CheckpointConfig, RunConfig, ScalingConfig
 
 
 def test_scaling_config_validation():
@@ -94,6 +94,18 @@ def test_scaling_config_tpu_min_workers_multiple():
             accelerator_type="TPU-V4",
             resources_per_worker={"TPU": 4},
         )
+
+
+@pytest.mark.parametrize("attempts", [0, -1, 1.5, True])
+def test_checkpoint_upload_invalid_attempts(attempts):
+    with pytest.raises(ValueError, match="upload_max_attempts"):
+        CheckpointConfig(upload_max_attempts=attempts)
+
+
+@pytest.mark.parametrize("errors", ["503", [""], ["  "], [None]])
+def test_checkpoint_upload_invalid_errors(errors):
+    with pytest.raises(ValueError, match="additional_upload_retry_errors"):
+        CheckpointConfig(additional_upload_retry_errors=errors)
 
 
 def test_storage_filesystem_repr():

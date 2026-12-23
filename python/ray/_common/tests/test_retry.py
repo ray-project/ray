@@ -1,3 +1,4 @@
+import re
 import sys
 
 import pytest
@@ -116,6 +117,8 @@ def test_call_with_retry_matches_class_name():
         (r"\d{3}", True),
         # Invalid regex, re.error is handled by returning False and the error is not retried.
         (r"[unclosed", False),
+        (re.compile(r"\d{3}"), True),
+        (re.compile(r"\d{4}"), False),
     ],
 )
 def test_call_with_retry_regex_matching(pattern, should_retry):
