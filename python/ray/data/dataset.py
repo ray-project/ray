@@ -4,6 +4,7 @@ import html
 import inspect
 import itertools
 import logging
+import threading
 import time
 import warnings
 from typing import (
@@ -2807,6 +2808,11 @@ class Dataset:
 
             Because iterators are pulling blocks from the same :class:`Dataset`
             execution, if one iterator falls behind, other iterators may be stalled.
+
+        If you stop reading a split early, close its active batch iterator so the
+        other consumers can finish the current epoch. For example, after starting
+        to consume ``batches = iter(split.iter_batches())``, call ``batches.close()``
+        when you are done with that split.
 
         Examples:
 
@@ -9085,6 +9091,8 @@ class _CacheMetadataIterator(OutputIterator):
         dataset: "Dataset",
     ):
         self._base_iterator = base_iterator
+        self._metadata_lock = threading.Lock()
+        self._exhausted_splits = set()
         self._num_rows = 0
         self._size_bytes = 0
         self._topology = topology
@@ -9093,20 +9101,36 @@ class _CacheMetadataIterator(OutputIterator):
     def get_next(self, output_split_idx: Optional[int] = None) -> RefBundle:
         try:
             bundle = self._base_iterator.get_next(output_split_idx)
-            self._num_rows += bundle.num_rows()
-            self._size_bytes += bundle.size_bytes()
+            num_rows = bundle.num_rows()
+            size_bytes = bundle.size_bytes()
+            # Split readers share this iterator. Keep blocking reads outside the lock.
+            with self._metadata_lock:
+                self._num_rows += num_rows
+                self._size_bytes += size_bytes
             return bundle
         except StopIteration:
-            # Get the last operator from the topology and retrieve the schema.
-            schema = (
-                next(reversed(self._topology.values()))._schema
-                if self._topology
-                else None
-            )
+            output_state = next(reversed(self._topology.values()), None)
+            # An in-flight split read can end when its reader closes, while the
+            # producer and other splits are still running.
+            if (
+                output_split_idx is not None
+                and output_state is not None
+                and output_state.is_output_split_closed(output_split_idx)
+            ):
+                raise
+            schema = output_state._schema if output_state is not None else None
 
             dag = self._dataset._logical_plan.dag
-            self._dataset._cache.set_num_rows(dag, self._num_rows)
-            self._dataset._cache.set_size_bytes(dag, self._size_bytes)
+            exhausted = output_split_idx is None
+            if output_split_idx is not None and output_state is not None:
+                with self._metadata_lock:
+                    self._exhausted_splits.add(output_split_idx)
+                    exhausted = (
+                        len(self._exhausted_splits) == output_state.op.num_output_splits()
+                    )
+            if exhausted:
+                self._dataset._cache.set_num_rows(dag, self._num_rows)
+                self._dataset._cache.set_size_bytes(dag, self._size_bytes)
             if schema:
                 config = self._dataset._logical_plan.context.checkpoint_config
                 self._dataset._cache.set_schema(
