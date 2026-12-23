@@ -403,6 +403,7 @@ class SizingPolicy:
                 op=op,
                 snapshot=bottleneck_snapshot,
                 next_ops=next_ops,
+                margin=SIZER_BOTTLENECK_ARROW_MARGIN,
             )
             if reason is not None:
                 logger.debug("SizingPolicy: %s not upscaled: %s", op.name, reason)

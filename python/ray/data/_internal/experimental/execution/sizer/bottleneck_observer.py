@@ -268,10 +268,12 @@ def why_should_not_upscale_bottleneck(
     op: K,
     snapshot: Snapshot[K],
     next_ops: Adjacency[K],
+    margin: float,
 ) -> Optional[str]:
     """Why upscaling the named bottleneck ``op`` would not help this tick,
     or None if it would: a more severe bottleneck upstream limits its input,
-    so new actors would wait for input."""
+    or a producer feeding it is held back by its own output budget while
+    ``op`` has idle slots. Either way new actors would wait for input."""
     named = dict(snapshot.bottlenecks)
     for other, sev in named.items():
         if (
@@ -280,6 +282,15 @@ def why_should_not_upscale_bottleneck(
             and _path_between(src=other, dst=op, next_ops=next_ops) is not None
         ):
             return "a more severe bottleneck is upstream"
+    for edge in snapshot.edges:
+        self_limited = edge.shares.producer_obp_consumer_idle
+        # The check filters out noise. If the operator upstream of the
+        # bottlenecked operator has a self-limited share of more than margin,
+        # then we avoid upscaling the bottleneck. This is because self-limited
+        # incorporates idle time, meaning that the bottleneck has IDLE slots,
+        # so upscaling the bottleneck wouldn't do any good.
+        if edge.consumer is op and self_limited >= margin:
+            return f"input self-limited ({self_limited:.2f})"
     return None
 
 
