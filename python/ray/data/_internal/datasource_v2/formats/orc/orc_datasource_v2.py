@@ -8,12 +8,12 @@ import pyarrow as pa
 from typing_extensions import override
 
 from ray._common.retry import call_with_retry
+from ray.data._internal.datasource_v2.common.file_datasource_base import (
+    _FileDatasourceBase,
+)
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
-)
-from ray.data._internal.datasource_v2.common.partitioning_utils import (
-    resolve_partitioning,
 )
 from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
     RoundRobinPartitioner,
@@ -25,31 +25,18 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
 from ray.data._internal.datasource_v2.common.size_estimators import (
     SamplingInMemorySizeEstimator,
 )
-from ray.data._internal.datasource_v2.common.synthesized_columns import (
-    PathColumn,
-    _add_synthesized_columns_to_schema,
-)
+from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
-from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
-    DatasourceCategory,
-    FileDataSourceV2,
-)
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileIndexer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
     PartitionHints,
 )
-from ray.data._internal.util import _is_local_scheme, _normalize_paths_to_strings
 from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
-from ray.data.datasource.partitioning import (
-    Partitioning,
-    PathPartitionParser,
-    _partition_field_types_to_pa_schema,
-)
-from ray.data.datasource.path_util import _resolve_paths_and_filesystem
+from ray.data.datasource.partitioning import Partitioning
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -74,7 +61,7 @@ def _read_orc_schema(path: str, filesystem: "FileSystem", size: Optional[int]):
 
 
 @DeveloperAPI
-class OrcDatasourceV2(FileDataSourceV2):
+class OrcDatasourceV2(_FileDatasourceBase):
     """V2 datasource that lists ORC files and reads them with ``OrcScanner``."""
 
     def __init__(
@@ -88,47 +75,12 @@ class OrcDatasourceV2(FileDataSourceV2):
         include_paths: bool = False,
         shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
     ):
-        super().__init__(name="OrcV2", category=DatasourceCategory.FILE_BASED)
-        self._supports_distributed_reads = not _is_local_scheme(paths)
-        resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
-            paths, filesystem
-        )
-        self._paths = resolved_paths
-        # The resolved paths above lose their URI scheme; lineage tracking
-        # reads the caller's paths through ``source_paths``.
-        self._source_paths = _normalize_paths_to_strings(paths)
-        self._filesystem = resolved_filesystem
+        super().__init__(paths, filesystem, name="OrcV2", wrap_retry=False)
         self._partitioning = partitioning
         self._file_extensions = file_extensions
         self._ignore_missing_paths = ignore_missing_paths
         self._shuffle = shuffle
         self._synthesized_columns = (PathColumn(),) if include_paths else ()
-
-    @property
-    @override
-    def paths(self) -> List[str]:
-        return self._paths
-
-    @property
-    @override
-    def source_paths(self) -> List[str]:
-        """Override when :attr:`paths` is resolved and loses URI schemes."""
-        return self._source_paths
-
-    @property
-    @override
-    def filesystem(self) -> "FileSystem":
-        return self._filesystem
-
-    @property
-    @override
-    def file_extensions(self) -> Optional[List[str]]:
-        return self._file_extensions
-
-    @property
-    @override
-    def shuffle(self) -> Optional[Union[Literal["files"], FileShuffleConfig]]:
-        return self._shuffle
 
     @override
     def _get_file_indexer(self) -> FileIndexer:
@@ -143,11 +95,6 @@ class OrcDatasourceV2(FileDataSourceV2):
         reader = OrcFileReader(format=FileFormat.ORC, filesystem=self._filesystem)
         return RoundRobinPartitioner(SamplingInMemorySizeEstimator(reader), hints=hints)
 
-    @property
-    @override
-    def schema_needs_file_sample(self) -> bool:
-        return True
-
     @override
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         assert sample is not None
@@ -161,7 +108,7 @@ class OrcDatasourceV2(FileDataSourceV2):
 
         schema = infer_schema_from_files(sample_paths, _read_schema, format_name="ORC")
 
-        return self._augment_schema(schema, sample)
+        return self._augment_schema_with_partitions(schema, sample)
 
     @override
     def infer_full_schema(
@@ -181,37 +128,7 @@ class OrcDatasourceV2(FileDataSourceV2):
         )
         if schema is None:
             return self.infer_schema(sample)
-        return self._augment_schema(schema, sample)
-
-    def _augment_schema(self, schema: pa.Schema, sample: FileManifest) -> pa.Schema:
-        sample_paths = sample.paths.tolist()
-        resolved_partitioning = self.resolve_partitioning(sample)
-        if resolved_partitioning is not None:
-            parser = PathPartitionParser(resolved_partitioning)
-            partition_names = list(
-                dict.fromkeys(
-                    name for path in sample_paths for name in parser(path).keys()
-                )
-            )
-            if partition_names:
-                partition_schema = _partition_field_types_to_pa_schema(
-                    field_names=partition_names,
-                    field_types=resolved_partitioning.field_types or {},
-                )
-                for name in partition_names:
-                    if schema.get_field_index(name) == -1:
-                        schema = schema.append(partition_schema.field(name))
-
-        schema = _add_synthesized_columns_to_schema(schema, self._synthesized_columns)
-
-        return schema
-
-    @override
-    def resolve_partitioning(
-        self, sample: Optional[FileManifest]
-    ) -> Optional[Partitioning]:
-        paths = sample.paths.tolist() if sample is not None else []
-        return resolve_partitioning(self._partitioning, paths)
+        return self._augment_schema_with_partitions(schema, sample)
 
     @override
     def create_scanner(
