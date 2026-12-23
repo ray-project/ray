@@ -1,4 +1,3 @@
-import math
 from typing import Iterator, List, Optional, Sequence
 
 import pyarrow as pa
@@ -89,35 +88,26 @@ class OrcFileReader(FileReader):
         )
         self._explicit_batch_size = batch_size
         self._target_block_size = target_block_size
-        self._sampled_batch_size: Optional[int] = None
 
     @override
-    def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
-        """Use explicit rows, cached feedback, footer statistics, or the default."""
-        if self._explicit_batch_size is not None:
-            return self._explicit_batch_size
-        if self._sampled_batch_size is not None:
-            return self._sampled_batch_size
-        if self._target_block_size is None:
-            return _ARROW_DEFAULT_BATCH_SIZE
-
-        batch_size = _ARROW_DEFAULT_BATCH_SIZE
+    def _estimate_batch_size(
+        self, dataset: pds.Dataset, manifest: FileManifest
+    ) -> Optional[int]:
+        """Estimate the first batch's row count from the first fragment's footer."""
+        assert self._target_block_size is not None
         fragment = next(dataset.get_fragments(), None)
-        if fragment is not None:
-            excluded = {column.name for column in self._synthesized_columns}
-            if self._partition_parser is not None:
-                excluded.update(self._partition_parser(fragment.path))
-            estimated = estimate_batch_size(
-                fragment,
-                self._columns,
-                self._target_block_size,
-                schema=self._file_dataset_schema,
-                excluded_columns=tuple(excluded),
-            )
-            if estimated is not None:
-                batch_size = estimated
-        self._sampled_batch_size = batch_size
-        return batch_size
+        if fragment is None:
+            return None
+        excluded = {column.name for column in self._synthesized_columns}
+        if self._partition_parser is not None:
+            excluded.update(self._partition_parser(fragment.path))
+        return estimate_batch_size(
+            fragment,
+            self._columns,
+            self._target_block_size,
+            schema=self._file_dataset_schema,
+            excluded_columns=tuple(excluded),
+        )
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
@@ -226,11 +216,3 @@ class OrcFileReader(FileReader):
             if residual_predicate is not None:
                 table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
-
-    @override
-    def _on_batch_read(self, table: pa.Table) -> None:
-        super()._on_batch_read(table)
-        if self._target_block_size is None or table.nbytes == 0 or table.num_rows == 0:
-            return
-        row_size = table.nbytes / table.num_rows
-        self._sampled_batch_size = max(math.ceil(self._target_block_size / row_size), 1)
