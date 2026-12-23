@@ -800,6 +800,47 @@ class LineageTracker:
             )
         return task_node.seed_input
 
+    def get_plans_owing_child(
+        self, child_lineage_task_id: LineageTaskId
+    ) -> Dict[ReconstructionPlanId, List[ParentBlockOutput]]:
+        """Get the plans under which a parent of the given task still owes one of
+        the task's input blocks.
+
+        Args:
+            child_lineage_task_id: The ID of the child data task.
+
+        Returns:
+            A mapping of each such plan ID to the input blocks of the child still
+            owed under it, in the child's original input order.
+
+        Raises:
+            ValueError: If the child task is not registered.
+        """
+        child_task_node = self._lineage_task_id_to_task_node.get(child_lineage_task_id)
+        if child_task_node is None:
+            raise ValueError(
+                f"Expected task {child_lineage_task_id} to be registered before "
+                "getting the plans that owe it input but was not."
+            )
+        owing: Dict[ReconstructionPlanId, List[ParentBlockOutput]] = {}
+        for dependency in child_task_node.ordered_parent_block_dependencies:
+            parent_task_node = self._lineage_task_id_to_task_node.get(
+                dependency.parent_lineage_task_id
+            )
+            if parent_task_node is None:
+                continue
+            owed_block = ChildBlockDependency(
+                child_lineage_task_id=child_lineage_task_id,
+                output_index=dependency.output_index,
+            )
+            for (
+                reconstruction_plan_id,
+                owed_blocks,
+            ) in parent_task_node.plan_to_child_block_lineages.items():
+                if owed_block in owed_blocks:
+                    owing.setdefault(reconstruction_plan_id, []).append(dependency)
+        return owing
+
     def get_pending_children(
         self,
         lineage_task_id: LineageTaskId,
