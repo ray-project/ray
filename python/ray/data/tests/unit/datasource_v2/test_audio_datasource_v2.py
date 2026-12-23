@@ -15,12 +15,14 @@ from ray.data._internal.datasource_v2.formats.audio.audio_reader import (
     AUDIO_SCHEMA,
     AudioReader,
     audio_schema,
+    dtype_of_schema,
     native_dtype,
     widest_dtype,
 )
 from ray.data._internal.datasource_v2.formats.audio.audio_scanner import (
     AudioScanner,
 )
+from ray.data._internal.tensor_extensions.arrow import ArrowVariableShapedTensorType
 from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 soundfile = pytest.importorskip("soundfile")
@@ -242,6 +244,39 @@ def test_datasource_skips_a_corrupt_compressed_sample_file(tmp_path, content):
     datasource = AudioDatasourceV2([str(tmp_path)])
 
     assert datasource.infer_schema(manifest_of(bad)) == AUDIO_SCHEMA
+
+
+def test_datasource_skips_a_corrupt_snappy_sample_file(tmp_path):
+    pytest.importorskip("snappy")
+    bad = tmp_path / "bad.wav.snappy"
+    bad.write_bytes(b"definitely not snappy")
+    datasource = AudioDatasourceV2([str(tmp_path)])
+
+    assert datasource.infer_schema(manifest_of(bad)) == AUDIO_SCHEMA
+
+
+def test_dtype_of_schema_round_trips_and_rejects_other_types():
+    for dtype in ("float64", "float32", "int32", "int16"):
+        assert dtype_of_schema(audio_schema(dtype)) == dtype
+
+    unsupported = pa.schema(
+        [pa.field("amplitude", ArrowVariableShapedTensorType(pa.float16(), ndim=2))]
+    )
+    with pytest.raises(ValueError, match="Unsupported audio sample type"):
+        dtype_of_schema(unsupported)
+
+
+def test_integer_dtypes_scale_to_the_full_range_of_the_type(tmp_path):
+    path = tmp_path / "a.wav"
+    soundfile.write(path, np.array([[1000]], dtype="int16"), 8000)
+
+    as_int16 = _read(AudioReader(dtype="int16"), path).column("amplitude")
+    as_int32 = _read(AudioReader(dtype="int32"), path).column("amplitude")
+
+    (small,) = as_int16.combine_chunks().to_numpy()
+    (large,) = as_int32.combine_chunks().to_numpy()
+    assert small[0, 0] == 1000
+    assert large[0, 0] == 1000 * 65536
 
 
 def test_read_audio_refuses_dtype_on_the_v1_reader(restore_data_context):

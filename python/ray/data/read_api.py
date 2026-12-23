@@ -989,9 +989,9 @@ def read_audio(
         The DataSourceV2 reader is selected through the ``use_datasource_v2``
         setting of :class:`~ray.data.context.DataContext`. It types
         ``amplitude`` as a variable-shaped tensor, because files differ in
-        length, and keeps the samples in the type the files store, such as
+        length, and decodes the samples to the type the files store, such as
         ``int16`` for 16-bit PCM, where the V1 reader converts them all to
-        ``float32``. To use the V1 reader, set
+        ``float32`` in the range -1 to 1. To use the V1 reader, set
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
         Ray.
@@ -1034,8 +1034,9 @@ def read_audio(
         shuffle: If ``"files"``, randomly shuffle input files order before read.
             Defaults to ``None``.
         dtype: The type to decode the samples of ``amplitude`` to: ``"float64"``,
-            ``"float32"``, ``"int32"`` or ``"int16"``. Integer types keep PCM
-            samples as stored, and float types scale them to the range -1 to 1.
+            ``"float32"``, ``"int32"`` or ``"int16"``. Integer types scale samples to the full range of
+            the type, so a 16-bit file read as ``"int32"`` is 65536 times larger than
+            its stored values, and float types scale them to the range -1 to 1.
             By default, Ray reads the headers of a sample of the files and uses the
             widest type among them. A file outside the sample that stores a wider
             type raises an error; pass ``dtype`` to read it. Only the DataSourceV2

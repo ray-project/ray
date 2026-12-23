@@ -126,9 +126,10 @@ class AudioDatasourceV2(FileStreamDatasourceV2):
         for path in sample.paths.tolist() if sample is not None else []:
             try:
                 dtypes.append(native_dtype(self._read_subtype(soundfile, path)))
-            except (soundfile.LibsndfileError, OSError, pa.ArrowInvalid):
-                # An unreadable file, such as a corrupt ``.wav.gz``, fails its own
-                # read, not the planning.
+            except Exception:
+                # An unreadable file, such as a corrupt ``.wav.gz`` or
+                # ``.wav.snappy``, fails its own read, not the planning. Opening
+                # a compressed file can raise any of several library errors.
                 continue
         return widest_dtype(dtypes) if dtypes else DEFAULT_DTYPE
 

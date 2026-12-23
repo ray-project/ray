@@ -30,8 +30,9 @@ _PA_TYPES = {
     "int16": pa.int16(),
 }
 
-# Subtypes ``soundfile`` decodes to integers without scaling. Every other
-# subtype (lossy codecs such as Vorbis and MP3 included) decodes to floats.
+# Subtypes whose samples fit in 16 or 32 bits, which ``soundfile`` decodes to
+# integers scaled to the full range of that type. Every other subtype (lossy
+# codecs such as Vorbis and MP3 included) decodes to floats.
 _INT16_SUBTYPES = frozenset(
     {"PCM_S8", "PCM_U8", "PCM_16", "DPCM_8", "DPCM_16", "ALAC_16"}
 )
@@ -75,7 +76,13 @@ def dtype_of_schema(schema: pa.Schema) -> str:
     """Return the sample type a schema built by :func:`audio_schema` plans."""
     value_type = schema.field(AMPLITUDE_COLUMN_NAME).type.storage_type["data"].type
     value_type = value_type.value_type
-    return next(name for name, t in _PA_TYPES.items() if t == value_type)
+    for name, pa_type in _PA_TYPES.items():
+        if pa_type == value_type:
+            return name
+    raise ValueError(
+        f"Unsupported audio sample type {value_type}. Use one of "
+        f"{list(SUPPORTED_DTYPES)}."
+    )
 
 
 def native_dtype(subtype: str) -> str:
@@ -150,8 +157,9 @@ class AudioReader(FileStreamReader):
 
         try:
             subtype = soundfile.info(buffer).subtype
-        except soundfile.LibsndfileError:
-            # Let the decode below raise the file's own error.
+        except Exception:
+            # Let the decode below raise the file's own error. Not every
+            # ``soundfile`` version has ``LibsndfileError`` to catch by name.
             return
         finally:
             buffer.seek(0)
