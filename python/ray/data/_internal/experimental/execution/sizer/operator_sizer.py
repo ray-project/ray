@@ -102,9 +102,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Tasks an op must finish before the sizer sets its tasks in flight, so that
-# a few unusual tasks can't decide alone.
-_MIN_TASKS_TO_DECIDE = 10
+# The fewest tasks in each window ``OperatorSizer._limit_tasks_in_flight``
+# skips or averages. A window is otherwise one round: as many tasks as the
+# pool runs at once. The purpose is to reduce noise.
+_MIN_TASKS_PER_WINDOW = 10
 
 
 class OperatorSizer:
@@ -189,6 +190,11 @@ class OperatorSizer:
         self._critical_ops = critical_ops(topology)
         # Ops whose tasks-in-flight limit is set for the rest of the run.
         self._tasks_in_flight_decided: Set[ExperimentalActorPoolMapOperator] = set()
+        # Per op, when its skipped round ended: the tasks finished, their
+        # total time excluding output backpressure, and the tasks to average.
+        self._task_totals_at_skip_end: Dict[
+            ExperimentalActorPoolMapOperator, Tuple[int, float, int]
+        ] = {}
 
     # --- one sizing evaluation ------------------------------------------------
 
@@ -383,25 +389,75 @@ class OperatorSizer:
     def _limit_tasks_in_flight(self) -> None:
         """Set each op's tasks in flight per actor once, after warmup.
 
-        Once warmup ends and an op has finished ``_MIN_TASKS_TO_DECIDE``
-        tasks, the sizer reads the op's
-        ``average_task_completion_time_excl_backpressure_s``. If the
-        average is under ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``, the sizer calls
+        After warmup, the sizer skips each op's first round of finished tasks,
+        then averages the time of the next round, excluding output
+        backpressure. If that average is under
+        ``ACTOR_ONLY_SLOW_TASK_THRESHOLD_S``, the sizer calls
         ``lift_tasks_in_flight_cap``. Otherwise the pool stays at its seats.
 
+        A round is as many tasks as the pool runs at once, at least
+        ``_MIN_TASKS_PER_WINDOW``. The first round runs before the pipeline is
+        under full load, so the sizer skips it. The first tasks of a round to
+        finish are its fastest, so the sizer averages a whole round to count
+        the slow tasks too.
+
         NOTE: Each pool starts at its seats, so no task waits at an actor
-        before the sizer decides. The average then holds no queue wait.
+        before the sizer decides. The average then holds no queue wait. An op
+        that finishes fewer tasks stays at its seats for the whole run.
         """
         if self.phase is SizerPhase.WARMUP:
             return
-        threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+
+        def total_task_time_excl_backpressure_s(
+            op: ExperimentalActorPoolMapOperator,
+        ) -> float:
+            """Return the total time of ``op``'s finished tasks, excluding
+            output backpressure, or 0 before any task finishes."""
+            average_s = op.metrics.average_task_completion_time_excl_backpressure_s
+            if average_s is None:
+                return 0.0
+            return average_s * op.metrics.num_tasks_finished
+
+        slow_task_threshold_s = execution_flags.ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
         for op in self._profiles.actor_pool_ops:
             if op in self._tasks_in_flight_decided:
                 continue
-            if op.metrics.num_tasks_finished < _MIN_TASKS_TO_DECIDE:
+            num_tasks_finished_so_far = op.metrics.num_tasks_finished
+            skip_end = self._task_totals_at_skip_end.get(op)
+            if skip_end is None:
+                # One round of the pool's tasks. It grows with the pool, so
+                # the skip lasts while the pool ramps up. The sizer then
+                # averages as many tasks as it skipped.
+                pool = op.actor_pool
+                num_tasks_to_skip = max(
+                    _MIN_TASKS_PER_WINDOW,
+                    pool.committed_size() * pool.slots_per_actor(),
+                )
+                # NOTE: Skip the first round: it runs before the pipeline is under
+                # full load, so its tasks finish faster than later ones and
+                # would make a slow op look fast.
+                if num_tasks_finished_so_far < num_tasks_to_skip:
+                    continue
+                self._task_totals_at_skip_end[op] = (
+                    num_tasks_finished_so_far,
+                    total_task_time_excl_backpressure_s(op),
+                    num_tasks_to_skip,
+                )
                 continue
-            duration_s = op.metrics.average_task_completion_time_excl_backpressure_s
-            if duration_s < threshold_s:
+            (
+                num_tasks_finished_at_skip_end,
+                total_task_time_at_skip_end_s,
+                num_tasks_to_average,
+            ) = skip_end
+            num_tasks_since_skip_end = (
+                num_tasks_finished_so_far - num_tasks_finished_at_skip_end
+            )
+            if num_tasks_since_skip_end < num_tasks_to_average:
+                continue
+            average_task_time_s = (
+                total_task_time_excl_backpressure_s(op) - total_task_time_at_skip_end_s
+            ) / num_tasks_since_skip_end
+            if average_task_time_s < slow_task_threshold_s:
                 op.actor_pool.lift_tasks_in_flight_cap()
             self._tasks_in_flight_decided.add(op)
 

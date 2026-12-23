@@ -90,7 +90,7 @@ from ray.data._internal.experimental.execution.sizer.operator_ordering import (
     ordered_actor_pool_ops,
 )
 from ray.data._internal.experimental.execution.sizer.operator_sizer import (
-    _MIN_TASKS_TO_DECIDE,
+    _MIN_TASKS_PER_WINDOW,
     OperatorSizer,
 )
 from ray.data._internal.experimental.execution.sizer.placement_view import (
@@ -957,75 +957,155 @@ _SLOW_TASK_S = 60.0
 _FAST_TASK_S = 0.1
 
 
-@pytest.mark.parametrize(
-    "num_finished, duration_s, expected_limit",
-    [
-        # Too few tasks finished: the pool stays at its 1 seat per actor.
-        pytest.param(_MIN_TASKS_TO_DECIDE - 1, _FAST_TASK_S, 1, id="too-few-tasks"),
-        pytest.param(_MIN_TASKS_TO_DECIDE, _FAST_TASK_S, 2, id="fast"),
-        pytest.param(
-            _MIN_TASKS_TO_DECIDE, _SLOW_TASK_THRESHOLD_S, 1, id="at-threshold"
-        ),
-        pytest.param(_MIN_TASKS_TO_DECIDE, _SLOW_TASK_S, 1, id="slow"),
-    ],
-)
-def test_tick_sets_tasks_in_flight_after_warmup(
-    monkeypatch, num_finished, duration_s, expected_limit
-):
-    """After warmup, once enough tasks finish, the sizer lifts a pool with
-    fast tasks to its configured limit, and leaves any other pool at its
-    seats."""
+@pytest.fixture
+def slow_task_threshold(monkeypatch):
     monkeypatch.setattr(
         execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
     )
-    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
+
+
+def _finish_tasks(op, *, num_tasks: int, task_s: float) -> None:
+    """Record ``num_tasks`` more finished tasks of ``task_s`` each in ``op``'s
+    metrics, keeping its running average."""
+    metrics = op.metrics
+    total_s = (metrics.average_task_completion_time_excl_backpressure_s or 0.0) * (
+        metrics.num_tasks_finished
+    )
+    metrics.num_tasks_finished += num_tasks
+    metrics.average_task_completion_time_excl_backpressure_s = (
+        total_s + num_tasks * task_s
+    ) / metrics.num_tasks_finished
+
+
+def _run_two_rounds(sizer, op, *, round_tasks: int, first_s: float, then_s: float):
+    """Finish a skipped round of ``first_s`` tasks, then an averaged round of
+    ``then_s`` tasks, with a sizer tick after each."""
+    _finish_tasks(op, num_tasks=round_tasks, task_s=first_s)
+    sizer._limit_tasks_in_flight()
+    _finish_tasks(op, num_tasks=round_tasks, task_s=then_s)
+    sizer._limit_tasks_in_flight()
+
+
+@pytest.mark.parametrize(
+    "running, round_tasks, first_s, then_s, expected_limit",
+    [
+        pytest.param(
+            1, _MIN_TASKS_PER_WINDOW, _FAST_TASK_S, _FAST_TASK_S, 2, id="fast"
+        ),
+        pytest.param(
+            1, _MIN_TASKS_PER_WINDOW, _FAST_TASK_S, _SLOW_TASK_S, 1, id="slow"
+        ),
+        pytest.param(
+            1,
+            _MIN_TASKS_PER_WINDOW,
+            _FAST_TASK_S,
+            _SLOW_TASK_THRESHOLD_S,
+            1,
+            id="at-threshold",
+        ),
+        # The skipped round doesn't count: only the second round's tasks do.
+        pytest.param(
+            1,
+            _MIN_TASKS_PER_WINDOW,
+            _SLOW_TASK_S,
+            _FAST_TASK_S,
+            2,
+            id="slow-first-round-skipped",
+        ),
+        # A pool running more tasks at once than the minimum skips and
+        # averages a round of that many tasks.
+        pytest.param(30, 30, _FAST_TASK_S, _SLOW_TASK_S, 1, id="large-pool"),
+    ],
+)
+def test_tick_sets_tasks_in_flight_from_the_second_round(
+    slow_task_threshold, running, round_tasks, first_s, then_s, expected_limit
+):
+    """After warmup, the sizer skips a pool's first round of tasks, then lifts
+    the pool to its configured limit if the next round's tasks are fast, and
+    leaves it at its seats otherwise."""
+    pool = _FakePool(min_size=1, max_size=100, cpu=1, running=running)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op, warm=True)
-    op.metrics.num_tasks_finished = num_finished
-    op.metrics.average_task_completion_time_excl_backpressure_s = duration_s
 
-    sizer._limit_tasks_in_flight()
+    _run_two_rounds(sizer, op, round_tasks=round_tasks, first_s=first_s, then_s=then_s)
 
     assert pool.tasks_in_flight_limit() == expected_limit
 
 
-def test_tick_leaves_tasks_in_flight_at_the_seats_during_warmup(monkeypatch):
-    monkeypatch.setattr(
-        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
-    )
+@pytest.mark.parametrize(
+    "running, skipped_tasks, averaged_tasks",
+    [
+        pytest.param(1, _MIN_TASKS_PER_WINDOW - 1, 0, id="first-round-unfinished"),
+        pytest.param(
+            1,
+            _MIN_TASKS_PER_WINDOW,
+            _MIN_TASKS_PER_WINDOW - 1,
+            id="second-round-unfinished",
+        ),
+        # The round follows the pool's size, so a grown pool skips longer.
+        pytest.param(30, 29, 0, id="pool-grew-during-skip"),
+    ],
+)
+def test_tick_leaves_tasks_in_flight_undecided_before_two_rounds(
+    slow_task_threshold, running, skipped_tasks, averaged_tasks
+):
+    pool = _FakePool(min_size=1, max_size=100, cpu=1, running=running)
+    op = _FakeOp("op", pool)
+    sizer, _ = _bootstrapped(op, warm=True)
+
+    _finish_tasks(op, num_tasks=skipped_tasks, task_s=_FAST_TASK_S)
+    sizer._limit_tasks_in_flight()
+    _finish_tasks(op, num_tasks=averaged_tasks, task_s=_FAST_TASK_S)
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_limit() == 1
+
+
+def test_tick_leaves_tasks_in_flight_at_the_seats_during_warmup(slow_task_threshold):
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op)
-    op.metrics.num_tasks_finished = _MIN_TASKS_TO_DECIDE
-    op.metrics.average_task_completion_time_excl_backpressure_s = _FAST_TASK_S
 
-    sizer._limit_tasks_in_flight()
+    _run_two_rounds(
+        sizer,
+        op,
+        round_tasks=_MIN_TASKS_PER_WINDOW,
+        first_s=_FAST_TASK_S,
+        then_s=_FAST_TASK_S,
+    )
 
     assert (sizer.phase, pool.tasks_in_flight_limit()) == (SizerPhase.WARMUP, 1)
 
 
 @pytest.mark.parametrize(
-    "first_s, then_s, expected_limit",
+    "decided_s, later_s, expected_limit",
     [
         pytest.param(_FAST_TASK_S, _SLOW_TASK_S, 2, id="fast-stays-fast"),
         pytest.param(_SLOW_TASK_S, _FAST_TASK_S, 1, id="slow-stays-slow"),
     ],
 )
-def test_tick_sets_tasks_in_flight_once(monkeypatch, first_s, then_s, expected_limit):
-    """The first average the sizer reads sets the limit for the rest of the
-    run."""
-    monkeypatch.setattr(
-        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
-    )
+def test_tick_sets_tasks_in_flight_once(
+    slow_task_threshold, decided_s, later_s, expected_limit
+):
+    """The first decision sets the limit for the rest of the run."""
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op, warm=True)
-    op.metrics.num_tasks_finished = _MIN_TASKS_TO_DECIDE
-    op.metrics.average_task_completion_time_excl_backpressure_s = first_s
-    sizer._limit_tasks_in_flight()
+    _run_two_rounds(
+        sizer,
+        op,
+        round_tasks=_MIN_TASKS_PER_WINDOW,
+        first_s=_FAST_TASK_S,
+        then_s=decided_s,
+    )
 
-    op.metrics.average_task_completion_time_excl_backpressure_s = then_s
-    sizer._limit_tasks_in_flight()
+    _run_two_rounds(
+        sizer,
+        op,
+        round_tasks=_MIN_TASKS_PER_WINDOW,
+        first_s=later_s,
+        then_s=later_s,
+    )
 
     assert pool.tasks_in_flight_limit() == expected_limit
 
