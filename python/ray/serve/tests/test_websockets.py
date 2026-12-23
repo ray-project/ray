@@ -91,10 +91,12 @@ def test_client_disconnect_records_request_metric(serve_instance):
         @app.websocket("/")
         async def ws_handler(self, ws: WebSocket):
             await ws.accept()
-            # Stream densely so the proxy is mid-send when the client drops.
+            # Stream densely so the proxy is mid-send when the client drops. Bounded,
+            # because a send-only handler isn't stopped by the client disconnecting.
             try:
-                while True:
+                for _ in range(2000):
                     await ws.send_text("data")
+                    await asyncio.sleep(0.001)
             except (WebSocketDisconnect, ConnectionClosed, RuntimeError):
                 pass
 
@@ -110,7 +112,7 @@ def test_client_disconnect_records_request_metric(serve_instance):
 
     # Metric is cumulative across the session fixture; require this app's 1006 count.
     def request_recorded() -> bool:
-        reqs = get_metric_dictionaries("ray_serve_num_http_requests_total")
+        reqs = get_metric_dictionaries("ray_serve_num_http_requests_total", wait=False)
         ws_reqs = [
             m for m in reqs if m["method"] == "WS" and m["application"] == app_name
         ]
