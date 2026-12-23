@@ -603,6 +603,18 @@ class ArrowBlockAccessor(TableBlockAccessor):
 
         return self.take(indices)
 
+    def drop_duplicates(self, subset: Optional[List[str]] = None) -> "pyarrow.Table":
+        """Keep the first row for each key in input order."""
+        table = self._table
+        if subset is None:
+            subset = table.column_names
+        if not subset or table.num_rows == 0:
+            return table.slice(0, 1)
+
+        indexed = table.append_column("__row_id", pyarrow.arange(0, len(table)))
+        groups = indexed.group_by(subset).aggregate([("__row_id", "min")])
+        return table.take(groups["__row_id_min"].sort())
+
     def sort_and_partition(
         self, boundaries: List[T], sort_key: "SortKey"
     ) -> List["Block"]:

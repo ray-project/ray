@@ -129,6 +129,101 @@ def _assert_no_leftover_shuffle_dirs():
     raise AssertionError(f"leftover shuffle dirs after test: {leftover}")
 
 
+@pytest.fixture
+def drop_duplicates_shuffle(use_disk):
+    ctx = DataContext.get_current()
+    ctx.default_hash_shuffle_parallelism = 4
+    # Put each input block in its own map task so shared keys reach the
+    # reducer from multiple shards.
+    ctx.shuffle_input_batch_bytes = 0
+
+
+def test_drop_duplicates_with_subset(
+    ray_start_regular_shared_2_cpus, drop_duplicates_shuffle
+):
+    first = pa.table(
+        {
+            "year": [2024, 2024, 2024, 2025],
+            "test": [1, 1, 2, 1],
+            "payload": ["a", "b", "c", "d"],
+        }
+    )
+    second = pa.table({"year": [2024, 2025], "test": [1, 2], "payload": ["e", "f"]})
+
+    result = (
+        ray.data.from_arrow([first, second])
+        .drop_duplicates(subset=["year", "test"])
+        .take_all()
+    )
+
+    assert sorted((row["year"], row["test"]) for row in result) == [
+        (2024, 1),
+        (2024, 2),
+        (2025, 1),
+        (2025, 2),
+    ]
+    input_rows = first.to_pylist() + second.to_pylist()
+    assert all(row in input_rows for row in result)
+
+
+def test_drop_duplicates_nullable_integer_keys(
+    ray_start_regular_shared_2_cpus, drop_duplicates_shuffle
+):
+    first = pa.table({"key": [-1, -2, 2**53, 2**53 + 1, None]})
+    second = pa.table({"key": [-1, 2**53, None]})
+
+    result = ray.data.from_arrow([first, second]).drop_duplicates("key").take_all()
+
+    keys = [row["key"] for row in result]
+    assert sorted(keys, key=lambda key: (key is None, key)) == [
+        -2,
+        -1,
+        2**53,
+        2**53 + 1,
+        None,
+    ]
+
+
+def test_drop_duplicates_with_runtime_schema(
+    ray_start_regular_shared_2_cpus, drop_duplicates_shuffle
+):
+    ds = ray.data.range(6, override_num_blocks=3).map(
+        lambda row: {"key": row["id"] % 2, "payload": row["id"] % 4}
+    )
+    assert ds.schema(fetch_if_missing=False) is None
+
+    result = ds.drop_duplicates().take_all()
+
+    assert sorted(result, key=lambda row: row["payload"]) == [
+        {"key": 0, "payload": 0},
+        {"key": 1, "payload": 1},
+        {"key": 0, "payload": 2},
+        {"key": 1, "payload": 3},
+    ]
+
+
+def test_drop_duplicates_empty_dataset(
+    ray_start_regular_shared_2_cpus, drop_duplicates_shuffle
+):
+    ds = ray.data.from_arrow(pa.schema([("key", pa.int64())]).empty_table())
+
+    assert ds.drop_duplicates(subset="key").take_all() == []
+
+
+@pytest.mark.parametrize(
+    "subset,error",
+    [
+        pytest.param([], "must be a non-empty list", id="empty_subset"),
+        pytest.param(["missing"], "there's no such column", id="unknown_column"),
+    ],
+)
+def test_drop_duplicates_invalid_subset(ray_start_regular_shared_2_cpus, subset, error):
+    ds = ray.data.range(3)
+
+    with pytest.raises(ValueError, match=error):
+        ds.drop_duplicates(subset)
+
+
 def _num_reduce_tasks(ds) -> int:
     """Number of shuffle reduce tasks a materialized dataset ran: the reduce
     stage's ``num_tasks_submitted``, found by walking the stats tree."""

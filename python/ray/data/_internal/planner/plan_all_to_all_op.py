@@ -10,6 +10,10 @@ from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.base_physical_operator import (
     AllToAllOperator,
 )
+from ray.data._internal.execution.operators.drop_duplicates import (
+    _make_drop_duplicates_partition_fn,
+    _make_drop_duplicates_reduce_fn,
+)
 from ray.data._internal.execution.operators.hash_aggregate_v2 import (
     PartialAggMode,
     PartialAggPolicy,
@@ -71,6 +75,7 @@ from ray.data._internal.logical.operators import (
     AbstractAllToAll,
     Aggregate,
     DiskShuffleMap,
+    DropDuplicates,
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
@@ -657,6 +662,35 @@ def _choose_partial_agg_policy(data_context: DataContext) -> PartialAggPolicy:
     )
 
 
+def _plan_drop_duplicates(
+    data_context: DataContext,
+    logical_op: DropDuplicates,
+    input_physical_op: PhysicalOperator,
+) -> PhysicalOperator:
+    subset = logical_op.subset
+    if subset is None:
+        input_schema = logical_op.infer_schema()
+        if isinstance(input_schema, pa.Schema) and input_schema.names:
+            subset = sorted(input_schema.names)
+    num_partitions = data_context.default_hash_shuffle_parallelism
+    map_cls, reduce_cls, prefix = _select_shuffle_v2_op_classes(data_context)
+    shuffle_map = map_cls(
+        input_physical_op,
+        data_context,
+        num_partitions=num_partitions,
+        partition_fn=_make_drop_duplicates_partition_fn(subset, num_partitions),
+        name=f"{prefix}DropDuplicatesMap",
+    )
+    return reduce_cls(
+        shuffle_map,
+        data_context,
+        num_partitions=num_partitions,
+        reduce_fn=_make_drop_duplicates_reduce_fn(subset),
+        preserves_row_count=False,
+        name=f"{prefix}DropDuplicatesReduce",
+    )
+
+
 def _plan_hash_shuffle_aggregate_v2(
     data_context: DataContext,
     logical_op: Aggregate,
@@ -913,6 +947,17 @@ def plan_all_to_all_op(
             data_context,
             debug_limit_shuffle_execution_to_num_blocks,
         )
+
+    elif isinstance(op, DropDuplicates):
+        if data_context.shuffle_strategy not in (
+            ShuffleStrategy.SHUFFLE_V2,
+            ShuffleStrategy.GPU_SHUFFLE,
+        ):
+            raise ValueError(
+                "drop_duplicates requires `DataContext.shuffle_strategy=SHUFFLE_V2` "
+                f"or `GPU_SHUFFLE` (got {data_context.shuffle_strategy})."
+            )
+        return _plan_drop_duplicates(data_context, op, input_physical_dag)
 
     elif isinstance(op, Aggregate):
         if data_context.shuffle_strategy == ShuffleStrategy.GPU_SHUFFLE:
