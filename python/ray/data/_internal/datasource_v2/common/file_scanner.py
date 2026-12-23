@@ -25,6 +25,17 @@ from ray.util.annotations import DeveloperAPI
 logger = logging.getLogger(__name__)
 
 
+def _project_schema(schema: pa.Schema, columns) -> pa.Schema:
+    if columns is None:
+        return schema
+    fields = []
+    for name in columns:
+        idx = schema.get_field_index(name)
+        assert idx >= 0, f"Column {name} not found in schema"
+        fields.append(schema.field(idx))
+    return pa.schema(fields)
+
+
 @DeveloperAPI
 @dataclass(frozen=True)
 class FileScanner(Scanner[FileManifest], SupportsPartitionPruning):
