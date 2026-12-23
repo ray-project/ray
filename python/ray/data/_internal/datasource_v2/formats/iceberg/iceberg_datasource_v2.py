@@ -2,14 +2,13 @@
 
 Wires the V2 listing (:class:`IcebergFileIndexer`, driven by the upstream
 ``ListFiles`` op), scanning (:class:`IcebergScanner`) and reading
-(:class:`IcebergFileReader`) components against a table in a PyIceberg catalog.
-Constructed from ``read_api.read_iceberg`` when
-``DataContext.use_datasource_v2`` is set, which is the default.
+(:class:`IcebergFileReader`) components for a PyIceberg table.
+``read_iceberg`` uses this reader when ``DataContext.use_datasource_v2`` is
+enabled (the default). ``read_hive`` uses it for direct Iceberg reads.
 
-The catalog is loaded here, on the driver: the listing and read tasks get the
-loaded table's metadata and ``FileIO``, as V1's read tasks do, because the
-catalog's configuration may exist only where the driver runs. Which files to
-read, and reading them, happen in those tasks. When the table's REST catalog
+The driver resolves the table through the catalog or Hive registration.
+Listing and read tasks use its metadata and ``FileIO`` because the catalog
+configuration may exist only on the driver. When the table's REST catalog
 plans scans on its server, the listing task rebuilds that catalog from the
 properties resolved here (``ServerSidePlanning``) and asks the server instead.
 """
@@ -114,6 +113,13 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         )
         self._table: Optional["Table"] = None
         self._snapshot_pinned = False
+
+    @classmethod
+    def _from_table(cls, table: "Table") -> "IcebergDatasourceV2":
+        """Use metadata already resolved by another reader."""
+        datasource = cls(".".join(table.name()))
+        datasource._table = table
+        return datasource
 
     # --- Driver-side catalog access -------------------------------------
 

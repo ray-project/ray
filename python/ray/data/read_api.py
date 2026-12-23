@@ -4665,9 +4665,9 @@ def read_hive(
         and selects the requested columns locally.
 
     Notes:
-        Direct reads retain Hive's schema. Widening supports only signed
-        integers, FLOAT to DOUBLE, and same-scale DECIMAL precision increases,
-        including supported ARRAY/MAP/STRUCT types. Top-level CHAR/VARCHAR
+        Direct Parquet and ORC reads retain Hive's schema. Supported widening
+        includes signed integers, FLOAT to DOUBLE, and same-scale DECIMAL
+        precision increases in supported ARRAY/MAP/STRUCT types. Top-level CHAR/VARCHAR
         enforce lengths, with padding for CHAR; nested CHAR/VARCHAR is unsupported.
         TIMESTAMP uses timezone-naive microseconds, rounded down even before
         the Unix epoch.
@@ -4684,6 +4684,27 @@ def read_hive(
 
         Parquet schema checks add footer I/O that can repeat across splits
         and delay first output.
+
+        For direct Iceberg reads, install ``pyiceberg>=0.11.0`` and use an
+        unpartitioned external table in the default Hive catalog on Hive 4.2.
+        When you create the Dataset, Ray uses the Hive Metastore's
+        ``metadata_location`` to select the Iceberg schema and snapshot.
+        Keep the snapshot's files available through execution. Ray ignores
+        session-level ``type`` and ``iceberg.catalog`` overrides, so Hive SQL
+        may resolve a different table or snapshot.
+
+        Ray checks ``iceberg.catalog-default.*`` and ``iceberg.catalog.default_iceberg.*``
+        independently. Both require the default Hive catalog and FileIO without
+        a URI override. If an optional catalog or S3A setting is unset, a
+        same-named Hive variable can cause Ray to reject the read.
+
+        Use standard S3A and ``s3a://`` paths in one bucket. HS2 must expose
+        ``fs.s3a.endpoint`` (HTTP or HTTPS), ``fs.s3a.endpoint.region``,
+        ``fs.s3a.path.style.access=true``, and ``fs.s3a.connection.ssl.enabled``
+        matching the URL scheme. Bucket overrides must match these settings.
+        Provide credentials through the PyArrow S3 credential chain on the driver
+        and workers. Per-read ``runtime_env`` applies only to file-reading tasks.
+        Use HS2 mode for Hive row filters and column masking.
 
     Examples:
 
@@ -4749,7 +4770,7 @@ def read_hive(
             HiveServer2 result labels, case-insensitively and in order. Hive may
             prefix ``SELECT *`` result labels with the table name or alias. Use
             those labels in the schema or alias the columns in your query. Table
-            reads infer their schema from HiveServer2 metadata; ``schema`` is
+            reads infer their schema from table metadata; ``schema`` is
             only supported for query reads. Field types must use a supported
             Arrow mapping. Hive ``TIMESTAMP`` maps to ``pa.timestamp("us")``
             without a time zone; sub-microsecond precision is truncated.
@@ -4762,17 +4783,18 @@ def read_hive(
             global limit. This argument isn't supported for query reads.
         read_mode: ``"hs2"`` preserves the single-query HiveServer2 path.
             ``"direct"`` uses native Parquet/ORC readers for nonpartitioned,
-            non-ACID tables. Queries, custom SerDes, Iceberg/Delta/Hudi, and
-            Parquet positional access are unsupported. The driver validates
-            Hive metadata before file planning. See Notes for compatibility.
-        filesystem: The direct-mode filesystem, inferred from LOCATION if omitted.
-            Driver and workers need storage credentials, network access and
-            client dependencies; storage access doesn't inherit HS2 policies.
-            HDFS needs Hadoop/libhdfs; S3 uses the filesystem's credentials.
-        merge_schema: In direct mode, ``True`` reads all eligible file schemas
-            on the driver before returning the Dataset and retains their paths
-            and sizes. ``False`` (default) samples up to 16 files and may miss
-            incompatible files. Mixed Parquet timestamp units can fail in Arrow
+            non-ACID tables and the native Iceberg reader for the Hive catalog
+            profile described in Notes. Queries, custom SerDes, Delta, Hudi,
+            and Parquet positional access are unsupported.
+        filesystem: The direct Parquet/ORC filesystem, inferred from LOCATION
+            if omitted. Driver and workers need storage credentials, network
+            access, and client dependencies. HDFS needs Hadoop/libhdfs.
+            For Iceberg, any value except ``None`` raises ``ValueError``.
+        merge_schema: For Iceberg, ``True`` raises ``ValueError``. For direct
+            Parquet/ORC reads, ``True`` reads all eligible file schemas
+            on the driver before returning the Dataset and retains their
+            paths and sizes. ``False`` (default) samples up to 16 files and
+            may miss incompatible files. Mixed Parquet timestamp units can fail in Arrow
             before Hive conversion. Native schema-evolution and retry limits
             apply; errors never replay through HS2. Full inference adds driver
             I/O and O(files) serialized lineage. Retained paths aren't an atomic
@@ -4788,10 +4810,9 @@ def read_hive(
             order if ``label_selector`` can't be satisfied.
         runtime_env: The runtime environment to use for the read task.
         override_num_blocks: An output block-count hint. The HiveServer2
-            reader ignores this hint and logs a warning when you supply a
-            value. Output blocks follow Ray's normal block-sizing policy.
-            Direct mode forwards this hint to native read planning. This
-            parameter doesn't add HiveServer2 query parallelism.
+            and direct Iceberg readers ignore this hint and log a warning when
+            you supply a value. Direct Parquet/ORC reads forward the hint to
+            native read planning.
 
     Returns:
         A :class:`Dataset` containing the Hive table or query results.
@@ -4824,17 +4845,33 @@ def read_hive(
     if read_mode == "direct":
         from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
             HiveDirectDatasource,
-            read_file_table_metadata,
+            HiveIcebergTable,
+            read_direct_table_metadata,
         )
 
-        source = HiveDirectDatasource(
-            read_file_table_metadata(spec),
-            filesystem=filesystem,
-            merge_schema=merge_schema,
-        )
+        metadata = read_direct_table_metadata(spec)
+        if isinstance(metadata, HiveIcebergTable):
+            if filesystem is not None or merge_schema:
+                raise ValueError(
+                    "Hive Iceberg direct-read does not support filesystem or merge_schema"
+                )
+            if override_num_blocks is not None:
+                logger.warning(
+                    "Hive Iceberg direct-read ignores `override_num_blocks`. "
+                    "Read tasks are sized using the Iceberg file metadata."
+                )
+            identifier = spec.table_identifier
+            assert identifier is not None
+            source = metadata.create_datasource(identifier)
+            parallelism = -1
+        else:
+            source = HiveDirectDatasource(
+                metadata, filesystem=filesystem, merge_schema=merge_schema
+            )
+            parallelism = override_num_blocks or -1
         dataset = _read_datasource_v2(
             source,
-            parallelism=override_num_blocks or -1,
+            parallelism=parallelism,
             num_cpus=num_cpus,
             memory=memory,
             resources=resources,
@@ -4842,11 +4879,12 @@ def read_hive(
             fallback_strategy=fallback_strategy,
             runtime_env=runtime_env,
         )
-        if source.column_renames:
-            dataset = dataset.rename_columns(source.column_renames)
-        expressions = source.column_expressions()
-        if expressions:
-            dataset = dataset.with_columns(expressions)
+        if isinstance(source, HiveDirectDatasource):
+            if source.column_renames:
+                dataset = dataset.rename_columns(source.column_renames)
+            expressions = source.column_expressions()
+            if expressions:
+                dataset = dataset.with_columns(expressions)
         return dataset.limit(limit) if limit is not None else dataset
     if override_num_blocks is not None:
         logger.warning(

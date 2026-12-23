@@ -867,8 +867,8 @@ Ray Data reads from databases such as MySQL, PostgreSQL, MongoDB, and BigQuery.
 
 ### Reading HiveServer2
 
-Install `impyla` on the driver and Ray workers, then call {func}`~ray.data.read_hive`
-with a table name. Table reads infer their Arrow schema from HiveServer2 metadata.
+Install `impyla` on the driver and call {func}`~ray.data.read_hive` with a table name.
+The default `read_mode="hs2"` also requires `impyla` on the read worker and infers the table's Arrow schema from HiveServer2 metadata.
 For a trusted, row-producing SQL query, pass `query` and an explicit `pyarrow.Schema`; the query is sent to HiveServer2 as given. Result columns must match the schema in count and order; names match case-insensitively, and types must use a supported Arrow mapping. Hive may prefix `SELECT *` result labels with the table name or alias. Use those labels in the schema or alias columns in your query.
 
 :::{note}
@@ -879,9 +879,9 @@ In the default `read_mode="hs2"`, non-nullable fields reject null rows. Table re
 
 In HS2 mode, table schema inference checks every column before Dataset optimization. An unsupported column type prevents planning a table read, even if you later select supported columns. Use `query=` to select supported columns and provide a matching schema.
 
-For table reads, Ray pushes required columns, supported filters, and `Dataset.limit()` into HiveServer2 when the operation order permits. Ray can push down individual conditions joined by a top-level `AND` and evaluates the remaining conditions in Ray before any later limit. Pushdown reduces returned data and Ray processing. It doesn't guarantee less storage scanning. The `limit` argument applies only to table reads and adds a SQL `LIMIT` clause. Ray sends query SQL unchanged. For projections containing special column names, Ray reads all columns and selects the requested columns locally.
+For HS2 table reads, Ray pushes required columns, supported filters, and `Dataset.limit()` into HiveServer2 when the operation order permits. Ray can push down individual conditions joined by a top-level `AND` and evaluates the remaining conditions in Ray before any later limit. Pushdown reduces returned data and Ray processing. It doesn't guarantee less storage scanning. The `limit` argument applies only to table reads and adds a SQL `LIMIT` clause. Ray sends query SQL unchanged. For projections containing special column names, Ray reads all columns and selects the requested columns locally.
 
-Pass a zero-argument `connection_factory` that Ray can serialize and that returns a new connection from `impala.dbapi.connect()` on each call. Ray calls the factory on the driver for table metadata and on the read worker for data. Query reads with an explicit schema only call it on the read worker. Ray closes each returned connection. Install the factory's dependencies and make its credentials and certificate files available wherever it runs.
+Pass a zero-argument `connection_factory` that Ray can serialize and that returns a new connection from `impala.dbapi.connect()` on each call. For table reads, Ray calls the factory on the driver for metadata. Only HS2 mode also calls it on the read worker for data. Query reads call it only on the read worker. Ray closes each returned connection. Install the factory's dependencies and make its credentials and certificate files available wherever it runs.
 
 Configure authentication, transport, TLS certificate verification, and client retries in the factory. Choose `auth_mechanism` explicitly when calling `impala.dbapi.connect()`. Use `NOSASL` only with a HiveServer2 configured for `NOSASL`. Hive server mode `NONE` uses `PLAIN`, a Simple Authentication and Security Layer (SASL) mechanism. Use a non-sensitive placeholder password because that server mode doesn't check it. `PLAIN` doesn't encrypt the password without TLS. For TLS connections, set `verify_cert=True` or provide a trusted `ca_cert`. For `GSSAPI`, install `impyla[kerberos]`, set `kerberos_service_name="hive"`, and configure authentication credentials on the driver and read worker.
 
@@ -948,16 +948,15 @@ Compared with {func}`~ray.data.read_sql`, the default HS2 mode fetches results i
 (native-hive-file-reads)=
 #### Native Hive file reads
 
-Use `read_mode="direct"` to read supported Parquet or ORC Hive tables without partitions using native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, partitions, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+Use `read_mode="direct"` for nonpartitioned Hive tables. Ray supports managed and external Parquet and ORC tables, plus external Iceberg tables in the default Hive catalog on Hive 4.2. Direct mode doesn't support queries, Hive ACID tables, custom SerDes, Delta, or Hudi.
 
-Driver and workers need independent storage access. Pass a configured PyArrow `filesystem` when needed. See {func}`~ray.data.read_hive` for client requirements, column mapping, type compatibility, and schema-checking costs.
+The driver gets metadata through HiveServer2. Give the driver and workers direct storage access. For Parquet or ORC, you can pass a PyArrow `filesystem`. For Iceberg, install `pyiceberg>=0.11.0` and use `s3a://` paths in one bucket. Ray gets S3A settings from HiveServer2 and credentials from PyArrow's S3 credential chain. See {func}`~ray.data.read_hive` for configuration requirements and snapshot behavior.
 
 ```python
 dataset = ray.data.read_hive(
     "analytics.events",
     connection_factory=create_connection,
     read_mode="direct",
-    override_num_blocks=8,
 )
 ```
 
