@@ -3,10 +3,12 @@ import pickle
 import sys
 import threading
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, Optional, Tuple
 
 import pytest
 from fastapi import FastAPI
+from packaging.version import Version
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
@@ -849,6 +851,37 @@ async def test_user_loop_watchdog_started_when_sync_in_threadpool(monkeypatch):
     w.stop_user_loop_watchdog()
     await asyncio.sleep(0.01)
     assert w._user_loop_probe_task is None
+
+
+@pytest.mark.skipif(
+    Version(package_version("anyio")) < Version("4.16.0"),
+    reason="Older versions of anyio can lose threads, so Serve doesn't reuse them.",
+)
+@pytest.mark.asyncio
+async def test_sync_methods_reuse_threads():
+    class NativeThreadID:
+        def __call__(self) -> int:
+            return threading.get_native_id()
+
+    w = _make_user_callable_wrapper(NativeThreadID, run_sync_methods_in_threadpool=True)
+    await w.initialize_callable()
+    threads = {
+        await w.call_user_method(_make_request_metadata(), (), {}) for _ in range(10)
+    }
+    assert len(threads) == 1
+
+
+@pytest.mark.asyncio
+async def test_user_code_loop_survives_cancelling_its_tasks():
+    class CancelsAll(BasicClass):
+        async def cancel_all(self):
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
+
+    w = _make_user_callable_wrapper(CancelsAll, run_sync_methods_in_threadpool=True)
+    await w.initialize_callable()
+    await w.call_user_method(_make_request_metadata(call_method="cancel_all"), (), {})
+    assert await w.call_user_method(_make_request_metadata(), (), {}) == "hi"
 
 
 if __name__ == "__main__":
