@@ -73,7 +73,8 @@ upscale / downscale
 step size
     How far one upscale or downscale moves an op after warmup, as a fraction
     of its size (``policy/steps.py``). Each op's steps double while it keeps
-    moving the same way and halve when it turns around.
+    moving the same way and halve when it turns around. The first upscale
+    always takes the starting step.
 
 ledger
     The free capacity left during one tick (``ConstraintAwareCapacityLedger``).
