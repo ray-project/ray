@@ -3757,11 +3757,21 @@ class UserCallableWrapper:
                 # properly in user code.
                 asyncio.set_event_loop(self._user_code_event_loop)
                 self._configure_user_code_threadpool()
-                # Start monitoring before run_forever so the task is scheduled.
+                # Start monitoring before the loop runs so the task is scheduled.
                 # The monitor is always set on this (separate-thread) branch.
                 # pyrefly: ignore[missing-attribute]
                 self._user_code_loop_monitor.start(self._user_code_event_loop)
-                self._user_code_event_loop.run_forever()
+                # Run a main task that never ends, instead of using `run_forever`.
+                # anyio keeps its threads for reuse until the main task ends. Without
+                # one, each thread is stopped when the request that started it ends.
+                while True:
+                    try:
+                        self._user_code_event_loop.run_until_complete(
+                            asyncio.Event().wait()
+                        )
+                    except asyncio.CancelledError:
+                        # User code cancelled all of the loop's tasks.
+                        pass
 
             self._user_code_event_loop_thread = threading.Thread(
                 daemon=True,
