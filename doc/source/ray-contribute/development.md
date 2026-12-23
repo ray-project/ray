@@ -394,20 +394,20 @@ Using `dbg` instead of `fastbuild` generates more debug information, which can m
 
 ### Using a local repository for dependencies
 
-If you'd like to build Ray with custom dependencies (for example, with a different version of Cython), you can modify your `.bzl` file as follows:
+If you'd like to build Ray with custom dependencies (for example, with a different version of Cython), you can modify `bazel/ray_deps_setup.bzl` as follows:
 
 ```python
-http_archive(
+auto_http_archive(
   name = "cython",
   ...,
 ) if False else native.new_local_repository(
   name = "cython",
-  build_file = "bazel/cython.BUILD",
+  build_file = "@io_ray//bazel:cython.BUILD",
   path = "../cython",
 )
 ```
 
-This replaces the existing `http_archive` rule with one that references a sibling of your Ray directory (named `cython`) using the build file provided in the Ray repository (`bazel/cython.BUILD`). If the dependency already has a Bazel build file in it, you can use `native.local_repository` instead, and omit `build_file`.
+This replaces the existing `auto_http_archive` rule with one that references a sibling of your Ray directory (named `cython`) using the build file provided in the Ray repository (`bazel/cython.BUILD`). If the dependency already has a Bazel build file in it, you can use `native.local_repository` instead, and omit `build_file`.
 
 To test switching back to the original rule, change `False` to `True`.
 
