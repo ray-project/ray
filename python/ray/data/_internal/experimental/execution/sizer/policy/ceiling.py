@@ -1,14 +1,12 @@
 """The upscale ceiling: the most actors an op may upscale to.
 
-The ceiling is the op's serving actors plus the actors its queued tasks need,
-at the pool's tasks-in-flight limit per new actor. An op with nothing queued
-does not grow.
+The ceiling is the op's serving actors plus the actors its queued tasks need.
+An op with nothing queued doesn't grow.
 
-Tasks already in flight are left out. A task queued behind a running one on an
-actor cannot move to a new actor. The sizer keeps an op with slow tasks at
-``max_concurrency`` tasks per actor (``OperatorSizer``), so its tasks never
-wait at an actor; an op with fast tasks queues one only to overlap its input
-fetch with the running task.
+NOTE: Tasks in flight don't count, since a task queued behind a running one
+can't move to a new actor. Slow ops stay at their seats
+(``OperatorSizer._limit_tasks_in_flight``), so their tasks never wait at an
+actor.
 """
 
 from __future__ import annotations
@@ -26,9 +24,17 @@ if TYPE_CHECKING:
 def upscale_ceiling(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
 ) -> int:
-    """Most actors ``op`` may upscale to: its serving actors plus
-    ``backlog_actor_target``, clamped to the pool's [min size, bounded max
-    size]."""
+    """Return the most actors ``op`` may upscale to.
+
+    Args:
+        op: The operator to bound.
+        op_state: ``op``'s execution state, which holds its queued input.
+
+    Returns:
+        ``op``'s serving actors plus the new actors its queued tasks need
+        (``backlog_actor_target``), kept between the pool's min size and its
+        bounded max size.
+    """
     pool = op.actor_pool
     want = pool.num_serving_actors() + backlog_actor_target(op=op, op_state=op_state)
     return min(pool.bounded_max_size(), max(pool.min_size(), want))
@@ -37,8 +43,16 @@ def upscale_ceiling(
 def backlog_actor_target(
     *, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
 ) -> int:
-    """Actors needed for this op's queued tasks: each new actor takes as many
-    as the pool's tasks-in-flight limit allows."""
+    """Return the new actors ``op``'s queued tasks need.
+
+    Args:
+        op: The operator whose queued tasks to count.
+        op_state: ``op``'s execution state, which holds its queued input.
+
+    Returns:
+        How many new actors it takes to give every queued task a place, when
+        each new actor takes up to ``tasks_in_flight_limit`` tasks.
+    """
     pool = op.actor_pool
     avg = op.metrics.average_num_inputs_per_task or 1
     queued = math.ceil(op_state.total_enqueued_input_blocks() / avg)

@@ -327,11 +327,6 @@ class DataOpTask(OpTask):
         self._start_output_backpressure_s: Optional[float] = None
         self._total_output_backpressure_s: float = 0
 
-    def output_backpressure_s(self) -> float:
-        """Seconds this task has spent output-backpressured, up to its last
-        ended backpressure interval."""
-        return self._total_output_backpressure_s
-
     def get_waitable(self) -> ObjectRefGenerator:
         return self._streaming_gen
 

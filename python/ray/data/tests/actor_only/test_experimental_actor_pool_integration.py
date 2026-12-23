@@ -190,6 +190,8 @@ def _build_pool(
     # pending_to_running derives a per-actor object-store budget from
     # node_capacity; the fake bank supplies a non-zero node capacity.
     pool.set_resource_bank(_FakeResourceBank())
+    # Allow max_tasks_in_flight_per_actor, as the sizer does for fast tasks.
+    pool.lift_tasks_in_flight_cap()
     return pool, created
 
 

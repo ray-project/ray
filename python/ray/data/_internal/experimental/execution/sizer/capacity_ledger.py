@@ -151,19 +151,20 @@ class ConstraintAwareCapacityLedger:
         schedulable = self._capacity.schedulable_nodes_by_op.get(op, frozenset())
         return [node for node in self.free if node in schedulable]
 
-    def _num_actors_in_free_share(
-        self, op: ExperimentalActorPoolMapOperator, share_fraction: float
+    def _actor_upscale_cap(
+        self, op: ExperimentalActorPoolMapOperator, fraction_of_placeable_actors: float
     ) -> Optional[int]:
         """Count the whole actors of ``op`` that fit in each schedulable
         node's free resources, summed over the nodes.
 
         Args:
             op: The operator whose actors to count.
-            share_fraction: The fraction of the count to return.
+            fraction_of_placeable_actors: The fraction of the count to return.
 
         Returns:
-            ``share_fraction`` of the count, at least one. None when ``op``'s
-            actors request no resources, since free room doesn't limit them.
+            ``fraction_of_placeable_actors`` of the count, at least one. None
+            when ``op``'s actors request no resources, since free room doesn't
+            limit them.
         """
         per_actor = op.actor_pool.per_actor_resource_usage()
         fits = sum(
@@ -172,7 +173,7 @@ class ConstraintAwareCapacityLedger:
         )
         if math.isinf(fits):
             return None
-        return max(1, math.floor(fits * share_fraction + FIT_EPS))
+        return max(1, math.floor(fits * fraction_of_placeable_actors + FIT_EPS))
 
     def _schedulable_slots(
         self, op: ExperimentalActorPoolMapOperator
@@ -196,7 +197,7 @@ class ConstraintAwareCapacityLedger:
         op: ExperimentalActorPoolMapOperator,
         request: ActorPoolScalingRequest,
         *,
-        free_share_fraction: Optional[float] = None,
+        fraction_of_placeable_actors: Optional[float] = None,
     ) -> Optional[ScaleUpRequest]:
         """Grant as many of ``request``'s actors as fit, and debit them so
         later grants see less room.
@@ -206,14 +207,15 @@ class ConstraintAwareCapacityLedger:
         non-PG op, free room on its nodes. The actors that don't fit are
         ``op``'s shortfall, which ``make_room`` makes room for.
 
-        NOTE: ``free_share_fraction`` caps only a non-PG op's new actors.
+        NOTE: ``fraction_of_placeable_actors`` caps only a non-PG op's new
+        actors.
 
         Args:
             op: The operator to grant actors to.
             request: The upscale to grant.
-            free_share_fraction: The most of ``op``'s fitting actors one
-                grant may take (``_num_actors_in_free_share``). None takes
-                every actor that fits.
+            fraction_of_placeable_actors: The most of ``op``'s fitting actors
+                one grant may take (``_actor_upscale_cap``). None takes every
+                actor that fits.
 
         Returns:
             The granted actors, on named nodes for a non-PG op. None when no
@@ -252,13 +254,13 @@ class ConstraintAwareCapacityLedger:
                 )
             )
         else:
-            num_actors_in_free_share = (
-                self._num_actors_in_free_share(op, free_share_fraction)
-                if free_share_fraction is not None
+            actor_upscale_cap = (
+                self._actor_upscale_cap(op, fraction_of_placeable_actors)
+                if fraction_of_placeable_actors is not None
                 else None
             )
-            if num_actors_in_free_share is not None:
-                num_new = min(num_new, num_actors_in_free_share)
+            if actor_upscale_cap is not None:
+                num_new = min(num_new, actor_upscale_cap)
             nodes = (
                 self._placement.place_upscale(
                     op,

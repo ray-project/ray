@@ -167,6 +167,8 @@ class _FakeMetrics:
         self.num_tasks_finished = 0
         # Inputs consumed per task; the demand target divides enqueued by this.
         self.average_num_inputs_per_task = 1
+        # None until a task finishes.
+        self.average_task_completion_time_excl_backpressure_s: Optional[float] = None
 
 
 class _FakeNonPoolOp(PhysicalOperator):
@@ -233,8 +235,8 @@ class _FakePool:
         self.in_flight = in_flight
         self.concurrency = concurrency
         self.max_tasks_in_flight = max_tasks_in_flight
-        # The cap the sizer last set via cap_tasks_in_flight_per_actor.
-        self.tasks_in_flight_cap: Optional[int] = None
+        # Whether the sizer called lift_tasks_in_flight_cap.
+        self.lifted = False
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -317,11 +319,12 @@ class _FakePool:
         return max(1, self.concurrency)
 
     def tasks_in_flight_limit(self):
-        cap = self.tasks_in_flight_cap or self.max_tasks_in_flight
-        return min(cap, self.max_tasks_in_flight)
+        if self.lifted:
+            return self.max_tasks_in_flight
+        return min(self.slots_per_actor(), self.max_tasks_in_flight)
 
-    def cap_tasks_in_flight_per_actor(self, cap):
-        self.tasks_in_flight_cap = cap
+    def lift_tasks_in_flight_cap(self):
+        self.lifted = True
 
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
@@ -390,15 +393,10 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         # backpressure reads; tests set the actor pair when it matters.
         self.out_backpressure = (0, 0)
         self.actor_counts: Dict[str, Counter] = {}
-        # ``sampled_task_duration_s``: None until enough tasks finished.
-        self.task_duration_s: Optional[float] = None
         self._input_dependencies = list(inputs)
         self._output_dependencies = []
         for dep in inputs:
             dep._output_dependencies.append(self)
-
-    def sampled_task_duration_s(self):
-        return self.task_duration_s
 
     @property
     # pyrefly: ignore[bad-override]
@@ -960,30 +958,43 @@ _FAST_TASK_S = 0.1
 @pytest.mark.parametrize(
     "duration_s, expected_limit",
     [
-        # Too few tasks finished: the pool stays at its 1 seat per actor.
+        # No task finished yet: the pool stays at its 1 seat per actor.
         pytest.param(None, 1, id="unmeasured"),
         pytest.param(_FAST_TASK_S, 2, id="fast"),
         pytest.param(_SLOW_TASK_THRESHOLD_S, 1, id="at-threshold"),
         pytest.param(_SLOW_TASK_S, 1, id="slow"),
     ],
 )
-def test_tick_sets_tasks_in_flight_from_the_sampled_duration(
+def test_tick_sets_tasks_in_flight_after_warmup(
     monkeypatch, duration_s, expected_limit
 ):
-    """A pool starts at its seats per actor and moves to its configured limit
-    only once its sampled tasks are faster than the threshold."""
+    """After warmup, the sizer lifts a pool with fast tasks to its configured
+    limit, and leaves any other pool at its seats."""
+    monkeypatch.setattr(
+        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
+    )
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
+    op = _FakeOp("op", pool)
+    sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.average_task_completion_time_excl_backpressure_s = duration_s
+
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_limit() == expected_limit
+
+
+def test_tick_leaves_tasks_in_flight_at_the_seats_during_warmup(monkeypatch):
     monkeypatch.setattr(
         execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
     )
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
     sizer, _ = _bootstrapped(op)
-    assert pool.tasks_in_flight_limit() == 1
+    op.metrics.average_task_completion_time_excl_backpressure_s = _FAST_TASK_S
 
-    op.task_duration_s = duration_s
     sizer._limit_tasks_in_flight()
 
-    assert pool.tasks_in_flight_limit() == expected_limit
+    assert (sizer.phase, pool.tasks_in_flight_limit()) == (SizerPhase.WARMUP, 1)
 
 
 @pytest.mark.parametrize(
@@ -994,39 +1005,19 @@ def test_tick_sets_tasks_in_flight_from_the_sampled_duration(
     ],
 )
 def test_tick_sets_tasks_in_flight_once(monkeypatch, first_s, then_s, expected_limit):
-    """The first sampled duration sets the limit for the rest of the run."""
+    """The first average the sizer reads sets the limit for the rest of the
+    run."""
     monkeypatch.setattr(
         execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", _SLOW_TASK_THRESHOLD_S
     )
     pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1)
     op = _FakeOp("op", pool)
-    sizer, _ = _bootstrapped(op)
-    op.task_duration_s = first_s
+    sizer, _ = _bootstrapped(op, warm=True)
+    op.metrics.average_task_completion_time_excl_backpressure_s = first_s
     sizer._limit_tasks_in_flight()
 
-    op.task_duration_s = then_s
+    op.metrics.average_task_completion_time_excl_backpressure_s = then_s
     sizer._limit_tasks_in_flight()
-
-    assert pool.tasks_in_flight_limit() == expected_limit
-
-
-@pytest.mark.parametrize(
-    "threshold_s, concurrency, expected_limit",
-    [
-        pytest.param(None, 1, 2, id="no-threshold"),
-        pytest.param(_SLOW_TASK_THRESHOLD_S, 2, 2, id="no-queue-positions"),
-    ],
-)
-def test_bootstrap_gives_the_configured_limit_when_nothing_can_queue(
-    monkeypatch, threshold_s, concurrency, expected_limit
-):
-    """Without a threshold, or with no tasks in flight beyond the seats, a
-    pool takes its configured limit before any task runs."""
-    monkeypatch.setattr(
-        execution_flags, "ACTOR_ONLY_SLOW_TASK_THRESHOLD_S", threshold_s
-    )
-    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1, concurrency=concurrency)
-    _bootstrapped(_FakeOp("op", pool))
 
     assert pool.tasks_in_flight_limit() == expected_limit
 
@@ -1494,25 +1485,25 @@ def test_warmup_upscale_is_capped_at_the_backlog():
 
 
 @pytest.mark.parametrize(
-    "limit, enqueued, max_size, expected",
+    "lifted, enqueued, max_size, expected",
     [
-        pytest.param(1, 0, 500, 20, id="nothing-queued"),
-        # 1 task per actor: each queued task wants a new actor.
-        pytest.param(1, 3, 500, 23, id="one-task-per-actor"),
-        # 2 tasks per actor: each new actor takes 2 queued tasks.
-        pytest.param(2, 10, 500, 25, id="two-tasks-per-actor"),
-        pytest.param(1, 40, 30, 30, id="pool-max-is-lower"),
+        pytest.param(False, 0, 500, 20, id="nothing-queued"),
+        # At the 1 seat per actor: each queued task wants a new actor.
+        pytest.param(False, 3, 500, 23, id="one-task-per-actor"),
+        # Lifted to 2 tasks per actor: each new actor takes 2 queued tasks.
+        pytest.param(True, 10, 500, 25, id="two-tasks-per-actor"),
+        pytest.param(False, 40, 30, 30, id="pool-max-is-lower"),
     ],
 )
 def test_upscale_ceiling_is_serving_actors_plus_queued_tasks(
-    limit, enqueued, max_size, expected
+    lifted, enqueued, max_size, expected
 ):
     """The ceiling adds the actors the op's queued tasks need, at its
     tasks-in-flight limit per actor, to its serving actors. Tasks in flight
     don't count."""
     upstream = _FakeOp("ListFiles", _FakePool(min_size=1, max_size=200, cpu=1))
     pool = _FakePool(min_size=1, max_size=max_size, cpu=1, running=20, in_flight=40)
-    pool.tasks_in_flight_cap = limit
+    pool.lifted = lifted
     op = _FakeOp("Map", pool, inputs=(upstream,))
     topo = _topology(upstream, op, enqueued=enqueued)
     assert upscale_ceiling(op=op, op_state=topo[op]) == expected
@@ -1831,6 +1822,7 @@ def test_backlog_actor_target_formula():
         "A", _FakePool(min_size=1, max_size=500, cpu=1, running=10, in_flight=20)
     )
     op._fake_metrics.average_num_inputs_per_task = 2
+    op.actor_pool.lifted = True
     # 41 blocks at 2 per task: 21 queued tasks, at 2 per new actor.
     topo = _topology(op, enqueued=41)
     assert backlog_actor_target(op=op, op_state=topo[op]) == 11
