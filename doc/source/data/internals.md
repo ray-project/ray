@@ -84,6 +84,7 @@ ray.data.context.MAX_SAFE_BLOCK_SIZE_FACTOR = 1.5
 Ray Data can't split rows, so if your dataset contains large rows, such as large images, Ray Data can't bound the block size.
 
 (shuffle-algorithms)=
+(shuffle-v2)=
 
 ### What shuffle algorithms does Ray Data provide?
 
@@ -91,79 +92,76 @@ In data processing, *shuffling* is the process of redistributing a dataset's par
 
 Ray Data provides several shuffle backends. {ref}`Shuffle v2 <shuffle-v2>` is the default and replaces the classical {ref}`hash-shuffling <hash-shuffle>` and {ref}`range-partitioning <range-partitioning-shuffle>` backends.
 
+Shuffle v2 supports all shuffling operations including aggregations, group-bys, key-based repartitioning, joins, sorts, and random shuffles. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files, described in {ref}`Disk-based shuffle <disk-based-shuffle>`.
+
 :::{warning}
-The shuffle strategies `ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated. Selecting one, through `DataContext.shuffle_strategy` or the `RAY_DATA_DEFAULT_SHUFFLE_STRATEGY` environment variable, emits a deprecation warning, and Ray 2.64 removes them. After that, `ShuffleStrategy.SHUFFLE_V2` is the only CPU shuffle strategy. Remove the override to switch to shuffle v2 now.
+`ShuffleStrategy.HASH_SHUFFLE`, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64, leaving `ShuffleStrategy.SHUFFLE_V2` as the only CPU shuffle strategy.
 :::
-
-(shuffle-v2)=
-
-#### How does shuffle v2 work?
-
-:::{note}
-Shuffle v2 is the default shuffle strategy for key-based operations, which are aggregations, group-by operations, key-based repartitioning, and joins. Its strategy value is `ShuffleStrategy.SHUFFLE_V2`.
-:::
-
-Shuffle v2 replaces the other CPU shuffle backends, which are deprecated. Unlike the aggregator-actor model that the previous {ref}`hash-shuffling <hash-shuffle>` implementation uses, shuffle v2 is *driver-driven* and doesn't store intermediate shuffle data in long-lived aggregator actors. Instead, that data lives in node-local disk files by default (see {ref}`disk-based shuffle <disk-based-shuffle>`), or in the object store when disk-based shuffle is turned off. Either way this has two effects:
-
-- Intermediate data goes to disk, either directly or through object spilling under memory pressure, avoiding the out-of-memory risk of holding whole partitions in aggregator memory.
-- Reduce-side memory adapts to observed partition sizes, improving memory accounting on skewed datasets.
-
-Shuffle v2 also coalesces shuffle inputs into larger batches before partitioning.
-
-Shuffle v2 supports the following operations:
-
-- Aggregations through {meth}`Dataset.aggregate <ray.data.Dataset.aggregate>`
-- Group-by operations through {meth}`Dataset.groupby <ray.data.Dataset.groupby>`
-- Key-based repartitioning through {meth}`Dataset.repartition <ray.data.Dataset.repartition>` with `keys`
-- Joins through {meth}`Dataset.join <ray.data.Dataset.join>`
-
-Shuffle v2 runs {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>` only when {ref}`disk-based shuffle <disk-based-shuffle>` is enabled, which it is by default. Otherwise random shuffle uses a separate map-reduce shuffle that runs push-based under `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` and pull-based under every other strategy.
 
 (disk-based-shuffle)=
 
-##### Disk-based shuffle
+#### Disk-based shuffle
 
-By default, shuffle v2 transports intermediate shuffle data through node-local disk files instead of the Ray object store. In this disk-based shuffle mode, shuffle bytes never enter the object store; only small file-handle metadata travels through it.
+Disk-based shuffle is the transport that shuffle v2 uses by default. Map tasks write partitioned data to local disk, and reduce tasks fetch it from every node.
 
-Disk-based shuffle works as follows:
-
-1. Each map task partitions its input and writes all of the resulting shards into a single file on its node's local disk.
-2. Each node runs a lightweight file-server actor that serves those files over [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html), a high-throughput RPC protocol for Arrow data.
-3. Each reduce task fetches its partition's byte ranges from every mapper node's file server over Arrow Flight, then reduces them.
-
-Ray Data deletes the shuffle files when the shuffle completes.
-
-Because intermediate data goes straight to disk instead of filling the object store and relying on reactive spilling, disk-based shuffle handles shuffles that are much larger than the cluster's aggregate object-store memory, for example large joins and aggregations over out-of-core datasets, and keeps shuffle intermediates from causing spilling that interferes with other operators in the pipeline.
-
-To shuffle through the object store instead, for random shuffles, sorts, key-based repartitioning, aggregations, and joins under the `SHUFFLE_V2` strategy, set `DataContext.use_disk_based_hash_shuffle` to `False` before creating a `Dataset`:
-
-```python
-import ray
-
-ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False
+```{image} images/disk_shuffle/ray-data-disk-shuffle.png
+:alt: Data flow of a disk-based shuffle. Fused map tasks on each worker node write one partition file per partition to local disk. A Flight server on each node serves those files, reducers fetch their partition from every node over Arrow Flight, and the driver only tracks partition locations.
+:align: center
 ```
 
-Alternatively, set the environment variable `RAY_DATA_ENABLE_DISK_SHUFFLE=0`. For shuffles that fit comfortably in object-store memory, the object-store path avoids the disk round trip. Random shuffle under `SHUFFLE_V2` requires disk-based shuffle, so with it turned off `random_shuffle()` falls back to the sort-based shuffle described above.
+A disk-based shuffle runs in three stages.
+
+**Write.** The shuffle writer is an ordinary map operator, so Ray Data's fusion rules can fold it into the upstream read, `map_batches`, filter, or projection. A single task then reads a block, transforms it, partitions it, and writes it to disk without an extra trip through the object store.
+
+All of the map tasks on a node append to the same file for a given partition, which leaves each node with one file per partition. Each append is a single record written with `O_APPEND`, so the operating system places it at the end of the file. Tasks never overwrite each other's data and need no coordinator.
+
+A record is a compressed frame in the Arrow Inter-Process Communication (IPC) format, the standard byte layout for sending Arrow tables between processes. See the [Arrow IPC specification](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc). Records are compressed with `lz4` by default. You can configure the codec with `DataContext.shuffle_compression`.
+
+**Regroup.** Each writer task returns a small handle that records which partition files it appended to and how far each file grew. A driver-only operator collects those handles. It appears as `DiskHashShuffleRegroup` in the physical plan and in `ds.stats()`, or as `DiskRangeShuffleRegroup` for a sort.
+
+Once every writer task has finished, the operator starts a file server actor on each node that wrote files. The file server serves byte ranges of that node's shuffle files over [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html). Arrow Flight is a remote procedure call (RPC) framework that moves Arrow data between processes without extra serialization. The operator then folds the handles into one bundle per partition, which lists each node's file and the byte range that belongs to the partition, and hands each bundle to a reduce task.
+
+**Reduce.** Each reduce task owns one partition. It opens a Flight stream to every other node's file server and reads directly from disk on the node it runs on. Fetched records land in a local staging file, and the task decodes each node's records as soon as that fetch completes instead of waiting for all of them. It then runs the operation's reduce function, a join or a group-by for example, and emits output blocks.
+
+Because a reducer fetches one file per node, the number of fetch locations and the amount of metadata the driver tracks grow with nodes times partitions, not map tasks times partitions. Ray Data writes the shuffle files under the node's temporary directory and deletes them when the shuffle completes.
+
+:::{warning}
+The object-store transport, selected with `DataContext.use_disk_based_hash_shuffle=False` or `RAY_DATA_ENABLE_DISK_SHUFFLE=0`, is deprecated and will be removed in Ray 2.64.
+:::
+
+(sort-and-random-shuffle-on-disk)=
+
+#### Sort and random shuffle on disk
+
+Sort and random shuffle use the same disk transport with their own map and reduce functions.
+
+For {meth}`Dataset.sort <ray.data.Dataset.sort>`, each map task sorts its input blocks as they arrive and writes the sorted run to its own file on local disk as a sequence of chunks, along with a chunk index that records each chunk's first key. The task also returns a random sample of the run's keys to the driver, which picks the partition boundaries once every map task has finished. Each reduce task then asks every node's file server for the chunks that overlap its key range, trims them to the range, and merges them.
+
+```{image} images/disk_shuffle/sort_before_after.png
+:align: center
+```
+
+For {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, there are no boundaries to compute. Each map task sends its rows to a random permutation of the partitions, and each reduce task shuffles its partition's rows once more before emitting them. Pass a seed and both steps become deterministic.
+
+(adaptive-partial-aggregation)=
+
+#### Adaptive partial aggregation
+
+Before shuffling, the map tasks of a group-by combine rows that share a key into partial results, such as one sum per key, so reducers receive less data. When most rows have distinct keys, though, that step adds hashing work without shrinking anything. To avoid paying for it, each map task samples rows spread across its input and estimates the number of distinct keys. If the estimated distinct keys divided by the input rows exceeds a threshold, the task skips partial aggregation and ships the raw rows, keeping only the columns the aggregation needs, and the reducers combine raw rows and partial results in a single group-by.
+
+There are three knobs to configure this behavior:
+
+- `DataContext.partial_aggregation_mode`: `"estimate"` by default, which turns adaptive skipping on. `"always"` pre-aggregates in every map task, and `"never"` skips it everywhere.
+- `DataContext.adaptive_partial_aggregation_sample_rows`: how many rows each map task samples, 100,000 by default. A task with fewer input rows than that always aggregates.
+- `DataContext.adaptive_partial_aggregation_unique_ratio_threshold`: the ratio a task's estimate must exceed to skip partial aggregation, 0.8 by default.
 
 (tuning-shuffle-v2)=
 
-##### Tune shuffle v2
+#### Tune shuffle v2
 
-Use the following two settings to tune shuffle v2:
+The disk transport has two settings of its own. `DataContext.shuffle_compression`, or the `RAY_DATA_SHUFFLE_COMPRESSION` environment variable, picks the codec for the intermediate records: `lz4` by default, `zstd` for smaller files at a higher CPU cost, or `none` to turn compression off. `DataContext.use_disk_based_hash_shuffle`, or `RAY_DATA_ENABLE_DISK_SHUFFLE`, defaults to `True`. Set it to `False` to select the deprecated object-store transport.
 
-**Input batch size**: `DataContext.shuffle_input_batch_bytes`, environment variable `RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES`, default 1 GiB. This setting applies only to the `SHUFFLE_V2` strategy.
-
-Shuffle v2 buffers input blocks from the same node until their combined size reaches this threshold, then partitions that batch as a unit. The threshold controls the trade-off between shuffle parallelism and the number of intermediate shard objects:
-
-- A higher threshold produces fewer, larger intermediate shard objects and less object-store overhead, but reduces shuffle parallelism.
-- A lower threshold increases shuffle parallelism at the cost of more, smaller intermediate objects. Lower the threshold if CPU utilization is low because the units of work are too coarse-grained.
-- Set the threshold to `0` to disable batching and partition each input bundle individually.
-
-**Inline object threshold**: `max_direct_call_object_size`, environment variable `RAY_max_direct_call_object_size`, default 100 KiB. This is a Ray Core setting, not a Ray Data setting.
-
-When shuffle v2 partitions a block across many partitions, an individual partition's shard can be smaller than this threshold. Ray transfers objects below the threshold *inline*, storing them in the memory of the process that submitted the work instead of in the object store. That process is typically the driver on the head node. For a shuffle that produces many small shards, these inline objects accumulate on the head node and can cause an out-of-memory failure there.
-
-To reduce the risk of head-node out-of-memory failures, lower this threshold, for example `RAY_max_direct_call_object_size=8192` for 8 KiB. With a lower threshold, only small metadata stays inline, and shard data travels through the object store, which is spillable and distributed across the cluster.
+The partition count applies to every strategy. It sets how many reduce tasks run and how much input each one reads. Pass `num_partitions` to the operation to choose it. A group-by, aggregation, or key-based repartition without it uses `DataContext.default_hash_shuffle_parallelism`, or the `RAY_DATA_DEFAULT_MIN_PARALLELISM` environment variable, which defaults to 200. A sort without `boundaries` and a random shuffle use the estimated number of input blocks instead and fall back to that setting only when no estimate is available.
 
 (hash-shuffle)=
 
@@ -171,8 +169,8 @@ To reduce the risk of head-node out-of-memory failures, lower this threshold, fo
 
 #### How does hash-shuffling work?
 
-:::{note}
-Hash-shuffling is available starting in Ray 2.46.
+:::{warning}
+Hash-shuffling, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated and will be removed in Ray 2.64. {ref}`Shuffle v2 <shuffle-v2>` replaces it.
 :::
 
 Hash-shuffling is a classical hash-partitioning shuffle with three phases:
@@ -181,18 +179,14 @@ Hash-shuffling is a classical hash-partitioning shuffle with three phases:
 1. **Push phase:** Ray Data pushes each partition's shards from the individual blocks to the corresponding aggregating actors, named `HashShuffleAggregator`, that handle the respective partitions.
 1. **Reduce phase:** The aggregators combine the shards they receive for each partition back into blocks, optionally applying additional transformations, before producing the resulting blocks.
 
-Hash-shuffling suits operations that require deterministic partitioning based on keys, such as joins, group-by operations, and key-based repartitioning, because it ensures that rows with the same key values land in the same partition.
-
-:::{warning}
-Hash-shuffling, `ShuffleStrategy.HASH_SHUFFLE`, was the default shuffle strategy for key-based operations before {ref}`shuffle v2 <shuffle-v2>` replaced it. It's deprecated: setting `ray.data.DataContext.get_current().shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE` emits a deprecation warning, and Ray 2.64 removes it together with the aggregator-actor settings that only it reads, such as `DataContext.max_hash_shuffle_aggregators`. Sorts and random shuffles under `HASH_SHUFFLE` run through the deprecated {ref}`range-partitioning shuffle <range-partitioning-shuffle>`.
-:::
+Hash-shuffling suits operations that require deterministic partitioning based on keys, such as joins, group-by operations, and key-based repartitioning, because it ensures that rows with the same key values land in the same partition. Shuffle v2 keeps that property but drops the aggregator actors, which held whole partitions in memory and were the main source of out-of-memory failures.
 
 (range-partitioning-shuffle)=
 
 #### How does range-partitioning shuffle work?
 
 :::{warning}
-The standalone range-partitioning shuffle strategies, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED` and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`, are deprecated and Ray 2.64 removes them, together with `DataContext.use_push_based_shuffle`, `DataContext.pipeline_push_based_shuffle_reduce_tasks`, and the `debug_limit_shuffle_execution_to_num_blocks` config. Shuffle v2 sorts with its own range partitioning, described at the end of this section.
+`ShuffleStrategy.SORT_SHUFFLE_PULL_BASED` and `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED` are deprecated and will be removed in Ray 2.64. Shuffle v2 does its own range partitioning for sorts, described in {ref}`Sort and random shuffle on disk <sort-and-random-shuffle-on-disk>`.
 :::
 
 Range-partitioning shuffle is also a classical algorithm. It splits the dataset into a target number of ranges, determined by boundaries that approximate the real ranges of the totally ordered, or sorted, dataset. It runs in three phases:
@@ -201,7 +195,7 @@ Range-partitioning shuffle is also a classical algorithm. It splits the dataset 
 1. **Partition phase:** Ray Data sorts every block and splits it into partitions based on the *range boundaries* from the previous step.
 1. **Reduce phase:** Ray Data recombines the individual partitions within the same range to produce the resulting block.
 
-With the disk-based {ref}`shuffle v2 <shuffle-v2>` (`use_disk_based_hash_shuffle`), the partition phase doesn't wait for the boundaries. Each map task sorts its input, writes the sorted run to local disk in chunks, and records every chunk's first key and a sample of the run's keys. Ray Data computes the range boundaries from those samples once all map tasks finish, and each reduce task then fetches only the chunks that overlap its range and trims them to it. Because no map task waits for the boundaries, the input doesn't have to be held in the object store while sampling runs.
+None of these phases overlaps with the one before it. The sampling phase can't start until the whole input sits in the object store, and the partition phase can't start until sampling finishes, so a dataset larger than object-store memory spills twice. The disk-based sort in shuffle v2 removes both waits.
 
 (operators-plans-and-planning)=
 

@@ -1,8 +1,11 @@
 import os
 import random
+from typing import List
 from unittest import mock
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -26,9 +29,10 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduc
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     _decode_records,
+    _KeyRange,
     _partition_input,
-    _run_chunk_ranges,
-    _RunTable,
+    _read_run_index,
+    disk_shuffle_dirs,
     handle_to_block,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
@@ -51,6 +55,7 @@ from ray.data._internal.execution.operators.shuffle_operators.sort_shuffle_map_o
 )
 from ray.data._internal.execution.operators.sort_shuffle import (
     make_sort_reduce_fn,
+    merge_sorted_runs,
     plan_range_partitions,
 )
 from ray.data._internal.execution.util import make_ref_bundles
@@ -335,22 +340,10 @@ def _read_chunks(handle, ranges, compression="lz4"):
 
 def _fetch_tables(handle, sort_key, lower, upper):
     """The tables a reducer for ``[lower, upper)`` gets from one run: the
-    regroup's cut of the chunk index, fetched and trimmed as the reducer does."""
-    boundaries = [b for b in (lower, upper) if b is not None]
-    partition_id = 1 if lower is not None else 0
-    ranges = _run_chunk_ranges(
-        handle["chunk_index"], handle["chunk_first_keys"], boundaries, sort_key
-    )
-    table = _RunTable(
-        ranges_by_run={},
-        committed_token_by_map_id={},
-        schema=handle["schema"],
-        sort_key=sort_key,
-        boundaries=boundaries,
-    )
-    key_range = _partition_input(table, partition_id).key_range
-    assert key_range is not None
-    offset, length = ranges[partition_id]
+    file server's cut of the run's chunk index, fetched and trimmed as the
+    reducer does."""
+    key_range = _KeyRange(sort_key, lower, upper)
+    offset, length = key_range.chunk_range(_read_run_index(handle["path"]))
     return key_range.trim(_read_chunks(handle, [(offset, length)]) if length else [])
 
 
@@ -364,8 +357,9 @@ def _fetch_range(handle, sort_key, lower, upper):
 
 
 def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
-    """The run is sorted across input blocks and written in chunks whose
-    index gives each chunk's first key; the key sample is a random subset."""
+    """The run is sorted across input blocks and written in chunks; the index
+    file next to it gives each chunk's first key, and the handle carries a
+    random key sample but no per-chunk state."""
     sort_key = SortKey("k")
     blocks = [
         pa.table({"k": [42, 7, 19, 88], "v": [1, 2, 3, 4]}),
@@ -374,10 +368,13 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=3):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4)
 
-    run = pa.concat_tables(_read_chunks(handle, handle["chunk_index"].tolist()))
+    index = _read_run_index(handle["path"])
+    chunks = list(zip(index.offsets.tolist(), index.lengths.tolist()))
+    run = pa.concat_tables(_read_chunks(handle, chunks))
     assert run.column("k").to_pylist() == [3, 7, 10, 19, 42, 55, 61, 88]
     assert run.column("v").to_pylist() == [5, 2, 8, 3, 1, 6, 7, 4]
-    assert handle["chunk_first_keys"].column("k").to_pylist() == [3, 19, 61]
+    assert index.key_columns["k"].tolist() == [3, 19, 61]
+    assert "chunk_index" not in handle and "chunk_first_keys" not in handle
     sample = handle["key_sample"].column("k").to_pylist()
     assert len(sample) == 4 and sample == sorted(sample)
     assert set(sample) < set(run.column("k").to_pylist())
@@ -385,7 +382,7 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     other = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4, map_id=1)
     assert other["key_sample"].column("k").to_pylist() != sample
     assert handle["run_num_rows"] == 8
-    assert os.path.getsize(handle["path"]) == int(handle["chunk_index"][-1].sum())
+    assert os.path.getsize(handle["path"]) == sum(chunks[-1])
     assert handle["schema"] == blocks[0].schema
 
 
@@ -428,26 +425,23 @@ def test_key_range_sources_fetch_overlapping_chunks_and_trim(
     ]
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path))
-    chunk_index = handle["chunk_index"]
-    assert len(chunk_index) == 6
-    file_size = int(chunk_index[-1].sum())
+    index = _read_run_index(handle["path"])
+    assert len(index.offsets) == 6
+    file_size = int(index.offsets[-1] + index.lengths[-1])
 
-    ranges = _run_chunk_ranges(
-        chunk_index, handle["chunk_first_keys"], [(boundary,)], sort_key
-    )
+    below = _KeyRange(sort_key, None, (boundary,)).chunk_range(index)
+    above = _KeyRange(sort_key, (boundary,), None).chunk_range(index)
     # Only the chunks that can hold the range are read, and the chunk
     # holding the boundary is read by both sides.
-    assert ranges[0, 1] < file_size and ranges[1, 1] < file_size
-    assert ranges[0, 1] + ranges[1, 1] >= file_size
+    assert below[1] < file_size and above[1] < file_size
+    assert below[1] + above[1] >= file_size
 
     assert _fetch_range(handle, sort_key, None, (boundary,)) == expected[0]
     assert _fetch_range(handle, sort_key, (boundary,), None) == expected[1]
     assert _fetch_range(handle, sort_key, None, None) == expected[0] + expected[1]
     # Repeated boundaries: an empty range reads nothing.
-    repeated = _run_chunk_ranges(
-        chunk_index, handle["chunk_first_keys"], [(boundary,), (boundary,)], sort_key
-    )
-    assert repeated[1].tolist() == [0, 0]
+    repeated = _KeyRange(sort_key, (boundary,), (boundary,)).chunk_range(index)
+    assert repeated == (0, 0)
 
 
 def test_key_range_sources_multi_column_and_nulls(tmp_path):
@@ -466,6 +460,31 @@ def test_key_range_sources_multi_column_and_nulls(tmp_path):
     assert rows(None, (2, 3)) == [(1, 9), (1, 5)]
     assert rows((2, 3), None) == [(2, 3), (2, None), (None, 2), (None, 1)]
     assert rows((2, None), (None, 2)) == [(2, None)]
+
+
+@pytest.mark.parametrize("descending", [[False, False], [True, False]])
+def test_key_range_sources_string_keys(tmp_path, descending):
+    """A string key column stays in Arrow in the index, and the chunks cut
+    from it still agree with the reducer's trim at every boundary."""
+    sort_key = SortKey(["s", "n"], descending=descending)
+    block = pa.table(
+        {
+            "s": ["b", None, "a", "b", "", "zé", "a", None, "b", "ab"],
+            "n": [2, 1, None, 1, 5, 3, 4, None, 2, 0],
+        }
+    )
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
+        handle = _write_sort_run([block], sort_key, str(tmp_path), num_partitions=3)
+    assert isinstance(_read_run_index(handle["path"]).key_columns["s"], pa.Array)
+    rows = lambda lower, upper: [  # noqa: E731
+        tuple(r.values())
+        for t in _fetch_tables(handle, sort_key, lower, upper)
+        for r in t.to_pylist()
+    ]
+    run = rows(None, None)
+    assert len(run) == block.num_rows
+    for boundary in run + [("aa", 9), ("zz", 0)]:
+        assert rows(None, boundary) + rows(boundary, None) == run
 
 
 def test_plan_range_partitions_weights_samples_by_run_size():
@@ -532,18 +551,22 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     ray_start_regular_shared_2_cpus, tmp_path
 ):
     """The regroup pools the writers' key samples into boundaries and size
-    estimates, and hands each reduce task its key range."""
+    estimates, and hands each reduce task its key range; the reducer gets
+    its byte range of each run from the node's file server."""
     ctx = DataContext.get_current()
     sort_key = SortKey("k")
-    # The regroup pins a file server to each handle's node, so use a real one.
+    # The regroup pins a file server to each handle's node, so use a real one
+    # and write the runs where it serves them from.
     node_id = ray.get_runtime_context().get_node_id()
+    shuffle_id = f"regroup_{tmp_path.name}"
     handles = [
         _write_sort_run(
             [pa.table({"k": list(range(i, 40, 2))})],
             sort_key,
-            str(tmp_path),
+            disk_shuffle_dirs(shuffle_id)[0],
             node_id=node_id,
             map_id=i,
+            shuffle_id=shuffle_id,
         )
         for i in range(2)
     ]
@@ -576,6 +599,7 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     assert all(b.schema == handles[0]["schema"] for b in bundles)
     table = ray.get(bundles[0].blocks[0].ref)  # pyrefly: ignore[no-matching-overload]
     assert table["boundaries"] == regroup.boundaries
+    assert [run.map_id for run in table["runs"]] == [0, 1]
     inputs = [_partition_input(table, p) for p in range(4)]
     # Every run overlaps every partition here, so each reducer reads both.
     assert [len(inp.sources) for inp in inputs] == [2, 2, 2, 2]
@@ -823,6 +847,26 @@ def test_sort_shuffle_v2_end_to_end(
 
 
 @pytest.mark.parametrize("use_disk", _USE_DISK)
+def test_sort_batched_inputs_with_multi_block_partitions(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    use_disk,
+):
+    """Input blocks batched into one map task must still merge in key order."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    # Each partition spans several output blocks, so the reducer cuts its runs.
+    ctx.target_max_block_size = 1024
+
+    ids = list(range(4000))
+    random.Random(0).shuffle(ids)
+    ds = ray.data.from_items([{"id": i} for i in ids], override_num_blocks=4)
+
+    assert [row["id"] for row in ds.sort("id").take_all()] == sorted(ids)
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
 @pytest.mark.parametrize("descending", [False, True])
 def test_sort_shuffle_v2_duplicate_and_null_keys(
     ray_start_regular_shared_2_cpus,
@@ -853,6 +897,116 @@ def test_sort_shuffle_v2_duplicate_and_null_keys(
 
     # An empty input with no columns sorts to nothing.
     assert ray.data.from_arrow(pa.table({})).sort("k").take_all() == []
+
+
+def _sorted_runs(rows, sort_key, num_runs, seed=0) -> List[pa.Table]:
+    """Split ``rows`` at random into ``num_runs`` tables, each sorted."""
+    rows = list(rows)
+    random.Random(seed).shuffle(rows)
+    order = sort_key.to_arrow_sort_args()
+    return [
+        pa.Table.from_pylist(rows[i::num_runs]).sort_by(order) for i in range(num_runs)
+    ]
+
+
+@pytest.mark.parametrize(
+    "rows, sort_key",
+    [
+        pytest.param(
+            [{"a": i} for i in range(5000)], SortKey("a"), id="ascending_ints"
+        ),
+        pytest.param(
+            [{"a": i % 7, "b": -i} for i in range(5000)],
+            SortKey(["a", "b"], [False, True]),
+            id="multi_column_mixed_direction",
+        ),
+        pytest.param(
+            [{"a": None if i % 10 == 0 else i, "b": i} for i in range(5000)],
+            SortKey("a"),
+            id="null_keys",
+        ),
+    ],
+)
+def test_merge_sorted_runs_emits_sorted_blocks_near_target(rows, sort_key):
+    runs = _sorted_runs(rows, sort_key, num_runs=64)
+    target_bytes = sum(run.nbytes for run in runs) // 10
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
+    expected = pa.concat_tables(runs).sort_by(sort_key.to_arrow_sort_args())
+    assert pa.concat_tables(blocks).to_pylist() == expected.to_pylist()
+    assert 7 <= len(blocks) <= 10
+    assert max(block.nbytes for block in blocks) <= 2 * target_bytes
+
+
+def test_merge_sorted_runs_balances_blocks_across_uneven_runs():
+    sort_key = SortKey("a")
+    # Many tiny runs below one large run: the tiny runs hold most samples.
+    runs = [pa.table({"a": [i] * 10}) for i in range(200)]
+    runs.append(pa.table({"a": list(range(1000, 101_000))}))
+    target_bytes = sum(run.nbytes for run in runs) // 8
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
+    assert max(block.nbytes for block in blocks) <= 2 * target_bytes
+
+
+@pytest.mark.parametrize("num_runs", [50, 90])
+def test_merge_sorted_runs_balances_blocks_across_similar_runs(num_runs):
+    sort_key = SortKey("a")
+    # Runs with the same key distribution: sampled at the same quantiles they
+    # would offer too few distinct cut keys for even blocks.
+    rng = np.random.default_rng(0)
+    runs = [
+        pa.table({"a": np.sort(rng.integers(0, 1 << 40, 2000))})
+        for _ in range(num_runs)
+    ]
+    target_bytes = sum(run.nbytes for run in runs) // 8
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
+    assert max(block.nbytes for block in blocks) <= 1.15 * target_bytes
+
+
+def test_merge_sorted_runs_cuts_only_between_distinct_keys():
+    sort_key = SortKey("a")
+    runs = _sorted_runs(({"a": i % 3, "b": i} for i in range(5000)), sort_key, 8)
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes=1024))
+
+    # Equal keys cannot be split across blocks, so three keys give three blocks.
+    assert [block["a"].unique().to_pylist() for block in blocks] == [[0], [1], [2]]
+    assert sum(block.num_rows for block in blocks) == 5000
+
+
+def test_merge_sorted_runs_holds_about_one_block_beyond_its_inputs():
+    sort_key = SortKey("a")
+    runs = _sorted_runs(({"a": i} for i in range(200_000)), sort_key, num_runs=16)
+    input_bytes = sum(run.nbytes for run in runs)
+    target_bytes = input_bytes // 10
+
+    base = pa.total_allocated_bytes()
+    peaks = []
+    for block in merge_sorted_runs(runs, sort_key, target_bytes):
+        peaks.append(pa.total_allocated_bytes() - base)
+        del block
+
+    # Concatenating and sorting everything at once would hold 2x the inputs.
+    assert max(peaks) <= 2 * target_bytes + input_bytes // 10
+
+
+def test_key_range_trims_records_into_one_table_per_run():
+    key_range = _KeyRange(SortKey("a"), lower=(3,), upper=(8,))
+
+    def chunks(*ranges):
+        return [pa.table({"a": list(range(*r))}) for r in ranges]
+
+    records = [(1, t) for t in chunks((0, 3), (3, 6), (6, 9))]
+    records += [(2, t) for t in chunks((2, 5), (5, 7), (7, 12))]
+
+    tables = key_range.trim_records(records)
+
+    assert [t["a"].to_pylist() for t in tables] == [[3, 4, 5, 6, 7], [3, 4, 5, 6, 7]]
 
 
 def test_sort_reduce_fn_keeps_schema_for_empty_partition():
@@ -906,6 +1060,99 @@ def test_sort_shuffle_v2_validates_sort_key(
         match="You specified the column 'missing'.*dataset has columns: \\['id'\\]",
     ):
         ray.data.range(10, override_num_blocks=2).sort("missing").take_all()
+
+
+def _parquet_v2_dataset(tmp_path):
+    for i in range(2):
+        pq.write_table(
+            pa.table({"x": [3 + i, 1 + i, 2 + i]}), tmp_path / f"{i}.parquet"
+        )
+    return ray.data.read_parquet(str(tmp_path))
+
+
+# Each case fuses a different upstream op into the sort writer; the key must be
+# checked against the rows being sorted, not the fused op's input (a DataSource
+# V2 read's file manifest, or the rows before a rename or map).
+_FUSED_UPSTREAM_SORTS = [
+    pytest.param(
+        lambda tmp_path: _parquet_v2_dataset(tmp_path).sort("x"),
+        "x",
+        [1, 2, 2, 3, 3, 4],
+        id="v2_read",
+    ),
+    pytest.param(
+        lambda tmp_path: _parquet_v2_dataset(tmp_path)
+        .rename_columns({"x": "y"})
+        .sort("y", descending=True),
+        "y",
+        [4, 3, 3, 2, 2, 1],
+        id="v2_read_rename",
+    ),
+    pytest.param(
+        lambda tmp_path: ray.data.from_items([{"a": i} for i in range(4)])
+        .map(lambda row: {"b": -row["a"]})
+        .sort("b"),
+        "b",
+        [-3, -2, -1, 0],
+        id="map",
+    ),
+]
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
+@pytest.mark.parametrize("make_sorted, key, expected", _FUSED_UPSTREAM_SORTS)
+def test_sort_shuffle_v2_validates_sort_key_after_fused_upstream(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    tmp_path,
+    use_disk,
+    make_sorted,
+    key,
+    expected,
+):
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    ctx.use_datasource_v2 = True
+
+    assert [r[key] for r in make_sorted(tmp_path).take_all()] == expected
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
+@pytest.mark.parametrize(
+    "make_ds, columns",
+    [
+        pytest.param(_parquet_v2_dataset, "\\['x'\\]", id="v2_read"),
+        # Every block is empty, so the writer validates against the empty
+        # schema instead of a sorted run.
+        pytest.param(
+            lambda tmp_path: ray.data.from_arrow(
+                pa.table({"a": pa.array([], pa.int64())})
+            ),
+            "\\['a'\\]",
+            id="empty_with_columns",
+        ),
+    ],
+)
+def test_sort_shuffle_v2_missing_sort_key_after_fused_upstream(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    tmp_path,
+    use_disk,
+    make_ds,
+    columns,
+):
+    """A missing key still fails with the real columns, not the manifest's."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    ctx.use_datasource_v2 = True
+
+    with pytest.raises(
+        ValueError,
+        match=f"You specified the column 'missing'.*dataset has columns: {columns}",
+    ):
+        make_ds(tmp_path).sort("missing").take_all()
 
 
 @pytest.mark.parametrize("use_disk", _USE_DISK)

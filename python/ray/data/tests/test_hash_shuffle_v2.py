@@ -1,6 +1,7 @@
 import gc
 import glob
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -50,6 +51,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
 )
 from ray.data._internal.execution.util import make_ref_bundles
+from ray.data._internal.logical.operators import DiskShuffleMap
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data._internal.planner.plan_all_to_all_op import (
     plan_disk_hash_shuffle_map,
@@ -73,6 +75,7 @@ from ray.data.tests.conftest import noop_counter
 from ray.data.tests.util import run_op_tasks_sync
 from ray.exceptions import GetTimeoutError
 from ray.tests.conftest import *  # noqa: F401, F403
+from ray.util.annotations import RayDeprecationWarning
 
 
 def _keys_per_block(ds, columns):
@@ -201,19 +204,22 @@ def test_slice_partition(num_rows, num_partitions):
         )
 
 
-@pytest.mark.parametrize("input_batch_bytes", [0, 1024 * 1024])
-@pytest.mark.parametrize(
-    "num_rows,num_partitions", [(0, 4), (11, 1), (11, 4), (10, 6), (3, 5)]
-)
+# Empty input blocks, more rows than partitions with a remainder, and more
+# partitions than rows (empty partitions). test_slice_partition covers the
+# slicing arithmetic for more shapes without running a shuffle.
+@pytest.mark.parametrize("num_rows,num_partitions", [(0, 4), (11, 4), (3, 5)])
 def test_slice_repartition(
     ray_start_regular_shared_2_cpus,
     disable_fallback_to_object_extension,
     use_disk,
-    input_batch_bytes,
     num_rows,
     num_partitions,
 ):
-    DataContext.get_current().shuffle_input_batch_bytes = input_batch_bytes
+    # Batch both input blocks into one object-store map task, so slicing must
+    # be per input block rather than per batch. The disk writer runs one task
+    # per block regardless (see
+    # test_shuffle_input_batch_bytes_controls_map_task_batching).
+    DataContext.get_current().shuffle_input_batch_bytes = 1024 * 1024
     tables = [
         pa.table({"id": list(range(start, start + num_rows))}) for start in (0, 100)
     ]
@@ -292,48 +298,25 @@ def test_slice_repartition_chunked_extensions(
     assert sorted(all_ids) == list(range(12))
 
 
-@pytest.mark.parametrize("num_partitions", [1, 4, 8])
 def test_repartition_keys_preserves_rows(
     ray_start_regular_shared_2_cpus,
     disable_fallback_to_object_extension,
     use_disk,
-    num_partitions,
 ):
-    """No rows are lost or duplicated; key totals are preserved."""
-
-    ds = ray.data.range(1000, override_num_blocks=10)
-    out = ds.repartition(num_partitions, keys=["id"]).materialize()
-    assert out.count() == 1000
-    assert out.sum("id") == sum(range(1000))
-
-
-def test_repartition_block_number_matched(
-    ray_start_regular_shared_2_cpus,
-    disable_fallback_to_object_extension,
-    use_disk,
-):
-    """All-non-empty partitions => exactly num_partitions output blocks."""
+    """No rows are lost or duplicated, and all-non-empty partitions => exactly
+    num_partitions output blocks."""
 
     # 1000 distinct keys over 8 buckets => all 8 partitions are non-empty.
     ds = ray.data.range(1000, override_num_blocks=20)
     out = ds.repartition(8, keys=["id"]).materialize()
     assert out.num_blocks() == 8
-
-
-def test_same_key_lands_in_same_block(
-    ray_start_regular_shared_2_cpus,
-    disable_fallback_to_object_extension,
-    use_disk,
-):
-    """All rows sharing a key should end up in one block."""
-
-    ds = ray.data.range(500, override_num_blocks=10).map(
-        lambda row: {"k": row["id"] % 25, "v": row["id"]}
-    )
-    out = ds.repartition(5, keys=["k"])
-
-    _assert_keys_colocated(_keys_per_block(out, ["k"]))
-    assert out.count() == 500
+    ids = [
+        i
+        for ref_bundle in out.iter_internal_ref_bundles()
+        for block_ref in ref_bundle.block_refs
+        for i in ray.get(block_ref)["id"].to_pylist()
+    ]
+    assert sorted(ids) == list(range(1000))
 
 
 def test_multi_column_keys(
@@ -347,7 +330,7 @@ def test_multi_column_keys(
     ds = ray.data.range(500, override_num_blocks=10).map(
         lambda row: {"a": row["id"] % 5, "b": row["id"] % 7, "v": row["id"]}
     )
-    out = ds.repartition(4, keys=["a", "b"])
+    out = ds.repartition(4, keys=["a", "b"]).materialize()
 
     _assert_keys_colocated(_keys_per_block(out, ["a", "b"]))
     assert out.count() == 500
@@ -417,7 +400,19 @@ def test_fused_map_runs_on_empty_partitions(
     assert _num_reduce_tasks(out) == 20
 
 
-@pytest.mark.parametrize("num_partitions", [1, 8])
+# One partition takes hash_partition's single-partition shortcut; eight take the
+# hashing path. Both run on both transports (disk-1 is the only single-partition
+# disk repartition in this file).
+@pytest.mark.parametrize(
+    "use_disk,num_partitions",
+    [
+        pytest.param(False, 1, id="object_store-1"),
+        pytest.param(False, 8, id="object_store-8"),
+        pytest.param(True, 1, id="disk-1"),
+        pytest.param(True, 8, id="disk-8"),
+    ],
+    indirect=["use_disk"],
+)
 def test_repartition_preserves_null_typed_rows(
     ray_start_regular_shared_2_cpus,
     disable_fallback_to_object_extension,
@@ -770,23 +765,39 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
         list(write_fn([], ctx))
     assert seen == ["1", "4"]
 
-    # The object-store map task shares the helper.
+    # The object-store map task shares the helper; it cleans up after itself.
     monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
-    cap_polars_threads()
-    assert os.environ["POLARS_MAX_THREADS"] == "1"
+    with cap_polars_threads():
+        assert os.environ["POLARS_MAX_THREADS"] == "1"
+    assert "POLARS_MAX_THREADS" not in os.environ
 
 
 def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
     ray_start_regular_shared_2_cpus, data_context_shuffle_v2
 ):
     """The writer yields a one-row handle per task; its stats and progress row
-    count must describe the shuffled data instead (DATA-3860)."""
+    count must describe the shuffled data instead (DATA-3860). File servers
+    are owned by the regroup op and killed at executor shutdown, so none
+    survive the finished execution."""
+    from ray._common.test_utils import wait_for_condition
+    from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
+        _SHUFFLE_FILE_SERVER_NAMESPACE,
+    )
+
+    def _alive_file_servers():
+        return [
+            actor
+            for actor in ray.util.list_named_actors(all_namespaces=True)
+            if actor["namespace"] == _SHUFFLE_FILE_SERVER_NAMESPACE
+        ]
+
     DataContext.get_current().use_disk_based_hash_shuffle = True
     ds = (
         ray.data.range(1000, override_num_blocks=4)
         .repartition(3, keys=["id"])
         .materialize()
     )
+    wait_for_condition(lambda: not _alive_file_servers())
 
     stats = ds._raw_stats()
     while "HashShuffleMap" not in stats.base_name:
@@ -1011,8 +1022,12 @@ def test_disk_flag_off_keeps_object_store_path(
         DiskShuffleWriteFn,
         "__init__",
         side_effect=AssertionError("disk-shuffle stage built with flag=False"),
-    ):
-        assert ray.data.range(200).repartition(4, keys=["id"]).count() == 200
+    ), pytest.warns(RayDeprecationWarning, match="object store"):
+        # Planning the object-store path warns that it is deprecated, even
+        # when the flag came from the environment and nothing assigned it.
+        # ``count()`` alone answers from metadata without planning the shuffle.
+        ds = ray.data.range(200).repartition(4, keys=["id"]).materialize()
+    assert ds.count() == 200
 
 
 def test_disk_regroup_emits_one_bundle_per_partition(
@@ -1177,25 +1192,6 @@ def test_disk_regroup_op_folds_handles_in_all_inputs_done(
         regroup_op.teardown()
 
 
-def test_disk_shuffle_leaves_no_file_server_actors(
-    ray_start_regular_shared_2_cpus, data_context_shuffle_v2
-):
-    """File servers are owned by the regroup op and killed at executor
-    shutdown, so none survive a finished dataset execution."""
-    from ray._common.test_utils import wait_for_condition
-    from ray.util.state import list_actors
-
-    DataContext.get_current().use_disk_based_hash_shuffle = True
-
-    def _alive_file_servers():
-        return list_actors(
-            filters=[("class_name", "=", "ShuffleFileServer"), ("state", "=", "ALIVE")]
-        )
-
-    assert ray.data.range(200).repartition(4, keys=["id"]).count() == 200
-    wait_for_condition(lambda: not _alive_file_servers())
-
-
 def test_disk_shuffle_resource_eligibility_by_phase(ray_start_regular_shared_2_cpus):
     """The regroup is a synchronization barrier, like ``ShuffleMapOp``: during
     the map phase the writer is the only operator eligible for resources, and
@@ -1249,6 +1245,455 @@ def test_disk_shuffle_resource_eligibility_by_phase(ray_start_regular_shared_2_c
         assert allocator._get_eligible_ops() == [reduce_op, tail]
     finally:
         regroup_op.teardown()
+
+
+def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
+    """Cleanup must not depend on successfully returned mapper handles."""
+    ctx = DataContext.get_current()
+    input_op = InputDataBuffer(ctx, [])
+
+    writer = plan_disk_hash_shuffle_map(
+        input_op,
+        ctx,
+        num_partitions=2,
+        partition_fn=lambda table: {0: table},
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+    )
+    regroup_op = reduce_op.input_dependencies[0]
+
+    logical_op = writer._logical_operators[0]
+    assert isinstance(logical_op, DiskShuffleMap)
+
+    shuffle_id = logical_op.shuffle_id
+
+    # Simulate cancellation before any mapper returns a handle.
+    assert regroup_op._file_servers == {}
+    assert regroup_op._planned_shuffle_ids == {shuffle_id}
+
+    completion_refs = (MagicMock(), MagicMock())
+
+    nodes = [
+        {"NodeID": "node-a", "Alive": True},
+        {"NodeID": "node-b", "Alive": True},
+        {"NodeID": "node-c", "Alive": False},
+    ]
+
+    module = (
+        "ray.data._internal.execution.operators."
+        "shuffle_operators.disk_shuffle_reduce_operator"
+    )
+
+    with (
+        patch(f"{module}.ray.nodes", return_value=nodes) as get_nodes,
+        patch(f"{module}.teardown_disk_shuffle") as cleanup,
+    ):
+        regroup_op.teardown(completion_refs=completion_refs)
+
+        get_nodes.assert_called_once()
+        cleanup.assert_called_once_with(
+            {
+                (shuffle_id, "node-a"),
+                (shuffle_id, "node-b"),
+            },
+            completion_refs=completion_refs,
+        )
+
+        assert not regroup_op._planned_shuffle_ids
+
+        # Repeated teardown must not query nodes or schedule cleanup again.
+        get_nodes.reset_mock()
+        cleanup.reset_mock()
+
+        regroup_op.teardown()
+
+        get_nodes.assert_not_called()
+        cleanup.assert_called_once_with(set(), completion_refs=())
+
+
+@pytest.mark.parametrize(
+    "timed_out",
+    [False, True],
+    ids=["completed", "timed-out"],
+)
+def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path, timed_out):
+    from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (
+        _DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
+        _cleanup_shuffle_dir,
+    )
+
+    map_dir = tmp_path / "map"
+    reduce_dir = tmp_path / "reduce"
+
+    map_dir.mkdir()
+    reduce_dir.mkdir()
+
+    (map_dir / "map_0.shf").touch()
+    (reduce_dir / "reduce_p0.bin").touch()
+
+    completion_refs = (MagicMock(), MagicMock())
+
+    def wait_for_completion(refs, **kwargs):
+        # Existing directories must already be removed before waiting.
+        assert not map_dir.exists()
+        assert not reduce_dir.exists()
+
+        # Simulate tasks recreating directories during cancellation.
+        map_dir.mkdir()
+        reduce_dir.mkdir()
+
+        (map_dir / "late_map.shf").touch()
+        (reduce_dir / "late_reduce.bin").touch()
+
+        if timed_out:
+            return refs[:1], refs[1:]
+
+        return refs, []
+
+    with patch.object(
+        ray,
+        "wait",
+        side_effect=wait_for_completion,
+    ) as wait:
+        _cleanup_shuffle_dir._function(
+            str(map_dir),
+            str(reduce_dir),
+            completion_refs,
+        )
+
+    wait.assert_called_once_with(
+        list(completion_refs),
+        num_returns=len(completion_refs),
+        timeout=_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
+        fetch_local=False,
+    )
+
+    # The second cleanup must run even if the wait times out.
+    assert not map_dir.exists()
+    assert not reduce_dir.exists()
+
+
+def test_disk_shuffle_shutdown_completion_refs_are_reusable():
+    from ray._raylet import ObjectRefGenerator
+
+    ctx = DataContext.get_current()
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []),
+        ctx,
+        num_partitions=2,
+        partition_fn=lambda table: {0: table},
+    )
+    reduce_a = plan_disk_hash_shuffle_reduce(
+        writer,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+    )
+
+    # Simulate a reducer that also acts as the writer
+    # for the next disk shuffle.
+    reduce_b = plan_disk_hash_shuffle_reduce(
+        reduce_a,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+    )
+
+    def make_task():
+        ref = MagicMock()
+        generator = MagicMock(spec=ObjectRefGenerator)
+        generator.completed.return_value = ref
+
+        task = MagicMock()
+        task.get_waitable.return_value = generator
+        return task, ref
+
+    writer_task, writer_ref = make_task()
+    shared_task, shared_ref = make_task()
+    reduce_task, reduce_ref = make_task()
+
+    writer_tasks = [writer_task]
+    reduce_a_tasks = [shared_task]
+    reduce_b_tasks = [reduce_task]
+
+    expected_a = {writer_ref, shared_ref}
+    expected_b = {shared_ref, reduce_ref}
+
+    def cancel(force):
+        # Both shuffle cleanups must already have captured
+        # their completion refs before cancellation starts.
+        assert set(reduce_a._shutdown_completion_refs) == expected_a
+        assert set(reduce_b._shutdown_completion_refs) == expected_b
+
+    for task in (writer_task, shared_task, reduce_task):
+        task._cancel.side_effect = cancel
+
+    regroup_a = reduce_a.input_dependencies[0]
+    regroup_b = reduce_b.input_dependencies[0]
+
+    with (
+        patch.object(writer, "get_active_tasks", return_value=writer_tasks),
+        patch.object(reduce_a, "get_active_tasks", return_value=reduce_a_tasks),
+        patch.object(reduce_b, "get_active_tasks", return_value=reduce_b_tasks),
+        patch.object(regroup_a, "teardown") as cleanup_a,
+        patch.object(regroup_b, "teardown") as cleanup_b,
+    ):
+        reduce_a.capture_shutdown_completion_refs()
+        reduce_b.capture_shutdown_completion_refs()
+
+        assert set(reduce_a._shutdown_completion_refs) == expected_a
+        assert set(reduce_b._shutdown_completion_refs) == expected_b
+
+        writer._cancel_active_tasks(force=False)
+        writer_tasks.clear()
+
+        reduce_a._do_shutdown(force=False)
+        reduce_a_tasks.clear()
+
+        reduce_b._do_shutdown(force=False)
+
+        assert set(cleanup_a.call_args.kwargs["completion_refs"]) == expected_a
+
+        assert set(cleanup_b.call_args.kwargs["completion_refs"]) == expected_b
+
+    for task in (writer_task, shared_task, reduce_task):
+        task._cancel.assert_called_once_with(force=False)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Requires Linux SIGINT cancellation semantics",
+)
+@pytest.mark.parametrize(
+    "cancel_during_mkdir",
+    [False, True],
+    ids=["after-mkdir", "during-mkdir"],
+)
+def test_disk_shuffle_mid_map_cancel_cleans_directories(
+    cancel_during_mkdir,
+):
+    """Cancelled mappers must not strand disk shuffle directories."""
+    import os
+    import subprocess
+    import textwrap
+
+    # A separate process isolates SIGINT from the pytest runner and starts a
+    # private Ray cluster. This test deliberately uses a single local node.
+    script = textwrap.dedent(
+        r"""
+        import glob
+        import os
+        import shutil
+        import signal
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import ray
+        import ray.data._internal.planner.plan_all_to_all_op as planner
+        from ray.data.context import DataContext, ShuffleStrategy
+
+        cancel_during_mkdir = (
+            os.environ["TEST_CANCEL_DURING_MKDIR"] == "1"
+        )
+
+        class GatedPartition:
+            def __init__(self, marker, release):
+                self.marker = str(marker)
+                self.release = str(release)
+
+            def __call__(self, table):
+                # DiskShuffleWriteFn creates the map directory before invoking
+                # partition_fn. Cancel only after the marker is written.
+                Path(self.marker).touch()
+                deadline = time.monotonic() + 40
+                while not Path(self.release).exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("partition gate was not released")
+                    time.sleep(0.05)
+                return {0: table}
+
+        class DelayedMkdirWriter:
+            def __init__(self, writer, marker, completed):
+                self.writer = writer
+                self.marker = str(marker)
+                self.completed = str(completed)
+
+            def __call__(self, *args, **kwargs):
+                original_makedirs = os.makedirs
+
+                def delayed_makedirs(path, *args, **kwargs):
+                    if os.fspath(path) != self.writer._out_dir:
+                        return original_makedirs(path, *args, **kwargs)
+
+                    Path(self.marker).touch()
+
+                    try:
+                        deadline = time.monotonic() + 30
+                        while time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        raise TimeoutError("mkdir was not cancelled")
+                    except KeyboardInterrupt:
+                        # Simulate a filesystem operation that completes
+                        # after task cancellation has been requested.
+                        time.sleep(2)
+                        original_makedirs(path, *args, **kwargs)
+                        Path(self.completed).touch()
+                        raise
+
+                os.makedirs = delayed_makedirs
+                try:
+                    yield from self.writer(*args, **kwargs)
+                finally:
+                    os.makedirs = original_makedirs
+
+        def dirs():
+            return set(glob.glob(os.path.join(
+                tempfile.gettempdir(), "ray_shuffle_disk_*"
+            )))
+
+        ray.init(num_cpus=2, include_dashboard=False)
+        baseline = dirs()
+        gate_reached = threading.Event()
+        stop_monitor = threading.Event()
+        interrupted = False
+        leftover = set()
+        error = None
+
+        try:
+            ctx = DataContext.get_current()
+            ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+            ctx.use_disk_based_hash_shuffle = True
+            ctx.shuffle_input_batch_bytes = 0
+
+            with tempfile.TemporaryDirectory(prefix="disk_shuffle_gate_") as d:
+                marker = Path(d) / "entered"
+                release = Path(d) / "release"
+                mkdir_completed = Path(d) / "mkdir_completed"
+
+                original_writer = planner.DiskShuffleWriteFn
+
+                def make_delayed_writer(*args, **kwargs):
+                    return DelayedMkdirWriter(
+                        original_writer(*args, **kwargs),
+                        marker,
+                        mkdir_completed,
+                    )
+
+                def watch_gate():
+                    deadline = time.monotonic() + 30
+                    while not stop_monitor.is_set() and time.monotonic() < deadline:
+                        if marker.exists():
+                            gate_reached.set()
+                            os.kill(os.getpid(), signal.SIGINT)
+                            return
+                        time.sleep(0.05)
+
+                monitor = threading.Thread(target=watch_gate, daemon=True)
+                monitor.start()
+                try:
+                    ds = ray.data.range(1000, override_num_blocks=1).repartition(
+                        4, keys=["id"]
+                    )
+                    if cancel_during_mkdir:
+                        fault_injection = patch.object(
+                            planner,
+                            "DiskShuffleWriteFn",
+                            side_effect=make_delayed_writer,
+                        )
+                    else:
+                        fault_injection = patch.object(
+                            planner,
+                            "_make_hash_partition_fn",
+                            return_value=GatedPartition(marker, release),
+                        )
+
+                    with fault_injection:
+                        try:
+                            ds.materialize()
+                        except KeyboardInterrupt:
+                            interrupted = True
+                finally:
+                    stop_monitor.set()
+                    monitor.join(timeout=2)
+                    release.touch()
+                    if cancel_during_mkdir:
+                        deadline = time.monotonic() + 15
+                        while not mkdir_completed.exists():
+                            if time.monotonic() > deadline:
+                                raise AssertionError(
+                                    "Delayed mkdir never completed after cancellation"
+                                )
+                            time.sleep(0.05)
+
+            # Let async cancellation/cleanup tasks settle.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not (dirs() - baseline):
+                    break
+                time.sleep(0.1)
+            leftover = dirs() - baseline
+            print(
+                "CANCEL_RESULT",
+                f"gate={gate_reached.is_set()}",
+                f"interrupted={interrupted}",
+                f"leftover={sorted(leftover)}",
+                flush=True,
+            )
+        except BaseException as exc:
+            error = exc
+        finally:
+            # Limit cleanup strictly to new paths in the local temp root.
+            tmp_root = Path(tempfile.gettempdir()).resolve()
+            for path in dirs() - baseline:
+                p = Path(path)
+                if (
+                    p.parent.resolve() == tmp_root
+                    and p.name.startswith("ray_shuffle_disk_")
+                    and not p.is_symlink()
+                ):
+                    shutil.rmtree(p, ignore_errors=True)
+            ray.shutdown()
+
+        if error is not None:
+            raise error
+        assert gate_reached.is_set(), "map task never entered partition gate"
+        assert interrupted, "driver did not catch cancellation SIGINT"
+        assert not leftover, f"shuffle directories leaked: {sorted(leftover)}"
+    """
+    )
+
+    # Keep the temporary root short to avoid exceeding the Unix domain
+    # socket path length limit during Ray initialization.
+    with tempfile.TemporaryDirectory(prefix="rds_", dir="/tmp") as tmp_dir:
+        env = os.environ.copy()
+        env.pop("RAY_ADDRESS", None)
+        env["TMPDIR"] = tmp_dir
+        env["TMP"] = tmp_dir
+        env["TEMP"] = tmp_dir
+        env["TEST_CANCEL_DURING_MKDIR"] = "1" if cancel_during_mkdir else "0"
+
+        completed = subprocess.run(
+            [sys.executable, "-u", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+
+        assert completed.returncode == 0, (
+            f"child exited {completed.returncode}\n"
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+        )
+        assert (
+            "CANCEL_RESULT gate=True interrupted=True leftover=[]" in completed.stdout
+        )
 
 
 def _ipc_shard_bundle(partition_id, table):
@@ -1679,7 +2124,13 @@ def test_shuffle_ops_report_per_task_exec_stats(
     Without the stamp (or with the old zero-width reduce spans), shuffle
     operators silently vanish from per-task stats consumers."""
 
-    ds = ray.data.range(1000, override_num_blocks=4).groupby("id").count().materialize()
+    # Few partitions: the default (200) adds reduce tasks, not coverage.
+    ds = (
+        ray.data.range(1000, override_num_blocks=4)
+        .groupby("id", num_partitions=4)
+        .count()
+        .materialize()
+    )
 
     stats = (
         ds._current_executor.get_stats() if ds._current_executor else ds._raw_stats()
@@ -2042,63 +2493,35 @@ def test_choose_partial_agg_policy_rejects_invalid_settings(
         _choose_partial_agg_policy(ctx)
 
 
-@pytest.mark.parametrize("use_disk", [False, True], ids=["object_store", "disk"])
-@pytest.mark.parametrize("mode", ["estimate", "always", "never"])
+# Every mode on the object-store transport. On disk, "estimate" alone: one map
+# task skips and one aggregates, so raw and pre-aggregated shards with different
+# schemas share partition files, a superset of the all-raw ("never") and
+# all-partial ("always") layouts.
+@pytest.mark.parametrize(
+    "use_disk,mode",
+    [
+        pytest.param(False, "estimate", id="estimate-object_store"),
+        pytest.param(False, "always", id="always-object_store"),
+        pytest.param(False, "never", id="never-object_store"),
+        pytest.param(True, "estimate", id="estimate-disk"),
+    ],
+)
 def test_adaptive_partial_agg_e2e(
     ray_start_regular_shared_2_cpus, restore_data_context, use_disk, mode
 ):
     """One map task sees unique keys (skips), the other few keys (aggregates);
-    the result matches pandas either way."""
+    the result matches pandas either way.
+
+    The main pipeline uses only vectorized aggregations (Arrow aggs, Std,
+    AbsMax, Quantile), so ``never`` and ``estimate`` really ship raw shards; on
+    disk, ``estimate`` mixes raw and pre-aggregated shards in the same
+    partition files. A Python aggregation would move the whole query to the
+    Python engine, where these built-ins have no ``raw_to_partial`` and nothing
+    is ever skipped, so the Python ``raw_to_partial`` path runs as its own
+    aggregation in the ``estimate`` cases."""
     import pandas as pd
 
-    from ray.data.aggregate import Count, Max, Mean, Min, Sum
-
-    ctx = restore_data_context
-    ctx.use_disk_based_hash_shuffle = use_disk
-    ctx.shuffle_input_batch_bytes = 0  # one map task per input block
-    ctx.partial_aggregation_mode = mode
-    ctx.adaptive_partial_aggregation_sample_rows = 10
-
-    high = pd.DataFrame({"k": np.arange(200), "v": np.arange(200) % 7})
-    low = pd.DataFrame({"k": np.arange(200) % 5, "v": np.arange(200) % 3})
-    ds = ray.data.from_pandas([high, low])
-
-    actual = (
-        ds.groupby("k", num_partitions=4)
-        .aggregate(Sum("v"), Count(), Mean("v"), Min("v"), Max("v"))
-        .to_pandas()
-        .sort_values("k")
-        .reset_index(drop=True)
-    )
-
-    df = pd.concat([high, low])
-    expected = (
-        df.groupby("k")["v"]
-        .agg(["sum", "count", "mean", "min", "max"])
-        .reset_index()
-        .rename(
-            columns={
-                "sum": "sum(v)",
-                "count": "count()",
-                "mean": "mean(v)",
-                "min": "min(v)",
-                "max": "max(v)",
-            }
-        )
-    )
-    pd.testing.assert_frame_equal(
-        actual, expected, check_exact=False, check_dtype=False
-    )
-
-
-@pytest.mark.parametrize("use_disk", [False, True], ids=["object_store", "disk"])
-@pytest.mark.parametrize("mode", ["estimate", "always", "never"])
-def test_adaptive_partial_agg_e2e_more_aggs(
-    ray_start_regular_shared_2_cpus, restore_data_context, use_disk, mode
-):
-    """Std, AbsMax, Quantile and a Python aggregation with ``raw_to_partial``,
-    with one map task skipping and one aggregating, match pandas."""
-    import pandas as pd
+    from ray.data.aggregate import Count, Max, Min
 
     ctx = restore_data_context
     ctx.use_disk_based_hash_shuffle = use_disk
@@ -2129,10 +2552,14 @@ def test_adaptive_partial_agg_e2e_more_aggs(
         ray.data.from_pandas([high, low])
         .groupby("k", num_partitions=4)
         .aggregate(
+            Sum("v"),
+            Count(),
+            Mean("v"),
+            Min("v"),
+            Max("v"),
             Std("v"),
             AbsMax("v"),
             Quantile("v", q=0.25),
-            SumOfSquares("v"),
         )
         .to_pandas()
         .sort_values("k")
@@ -2143,15 +2570,40 @@ def test_adaptive_partial_agg_e2e_more_aggs(
     expected = pd.DataFrame(
         {
             "k": sorted(grouped.groups),
+            "sum(v)": grouped.sum().values,
+            "count()": grouped.count().values,
+            "mean(v)": grouped.mean().values,
+            "min(v)": grouped.min().values,
+            "max(v)": grouped.max().values,
             "std(v)": grouped.std().values,
             "abs_max(v)": grouped.apply(lambda s: s.abs().max()).values,
             "quantile(v)": grouped.quantile(0.25).values,
-            "sum_sq(v)": grouped.apply(lambda s: (s * s).sum()).values,
         }
     )
     pd.testing.assert_frame_equal(
         actual, expected, check_exact=False, check_dtype=False
     )
+
+    if mode == "estimate":
+        # Python engine: SumOfSquares alone keeps ``raw_to_partial`` available,
+        # so the high-cardinality map task ships raw rows on this path too.
+        actual_sq = (
+            ray.data.from_pandas([high, low])
+            .groupby("k", num_partitions=4)
+            .aggregate(SumOfSquares("v"))
+            .to_pandas()
+            .sort_values("k")
+            .reset_index(drop=True)
+        )
+        expected_sq = pd.DataFrame(
+            {
+                "k": sorted(grouped.groups),
+                "sum_sq(v)": grouped.apply(lambda s: (s * s).sum()).values,
+            }
+        )
+        pd.testing.assert_frame_equal(
+            actual_sq, expected_sq, check_exact=False, check_dtype=False
+        )
 
 
 # --- Aggregations vectorized with list / value-count / Std state -------------

@@ -170,6 +170,19 @@ def _deduce_default_shuffle_compression() -> str:
 
 DEFAULT_SHUFFLE_COMPRESSION = _deduce_default_shuffle_compression()
 
+# Release that drops the object-store transport of ``SHUFFLE_V2``, three
+# minor releases after the deprecation shipped (Ray 2.61).
+OBJECT_STORE_SHUFFLE_REMOVAL_VERSION = "2.64"
+
+OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
+    "Shuffling through the object store under `ShuffleStrategy.SHUFFLE_V2` "
+    "(`DataContext.use_disk_based_hash_shuffle = False` or "
+    "`RAY_DATA_ENABLE_DISK_SHUFFLE=0`) is deprecated and will be removed in "
+    f"Ray {OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}, after which shuffle v2 always "
+    "uses the disk-based shuffle. Remove the override to switch now."
+)
+
+
 DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE = env_integer(
     "RAY_DATA_HASH_SHUFFLE_REDUCE_BATCH_SIZE", 16
 )
@@ -182,6 +195,15 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
     "RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES", 1024 * 1024 * 1024
 )
 
+# DataContext fields that only the object-store shuffle v2 path reads.
+_OBJECT_STORE_SHUFFLE_KNOBS = frozenset(
+    {
+        "hash_shuffle_reduce_batch_size",
+        "hash_shuffle_reduce_get_timeout_s",
+        "shuffle_input_batch_bytes",
+    }
+)
+
 
 def _deduce_default_enable_disk_shuffle() -> bool:
     legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", True)
@@ -191,6 +213,8 @@ def _deduce_default_enable_disk_shuffle() -> bool:
             "RAY_DATA_ENABLE_DISK_SHUFFLE instead"
         )
 
+    # No log here: every worker imports this module too. The ``DataContext``
+    # built from this default warns once on the driver instead.
     return env_bool("RAY_DATA_ENABLE_DISK_SHUFFLE", legacy)
 
 
@@ -441,7 +465,7 @@ DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER = 2
 DEFAULT_S3_TRY_CREATE_DIR = False
 
 DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
-    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
+    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", 300
 )
 
 
@@ -813,8 +837,9 @@ class DataContext:
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
-            ``ray.data.read_text()``, ``ray.data.read_json()`` and
-            ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
+            ``ray.data.read_text()``, ``ray.data.read_json()``,
+            ``ray.data.read_webdataset()``, ``ray.data.read_delta()`` and
+            ``ray.data.read_iceberg()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
         small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
@@ -973,12 +998,11 @@ class DataContext:
             execution starts.
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
-        wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds. When unset
-            (<= 0) and the actor-only backend is enabled, the wait budget is
-            derived from the number of actors being waited on (see
-            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
-            operator) and the wait also aborts early when actor startup stalls.
+        wait_for_min_actors_s: How long to wait for an actor pool's minimum
+            actors to start before raising a timeout, in seconds. Default is
+            300. Set to 0 or less to never time out. Under the actor-only
+            backend, the wait starts when the operator gets its first input,
+            and a warning is logged every minute while it lasts.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently
@@ -1016,14 +1040,19 @@ class DataContext:
             alias: ``hash_shuffle_compression``.
         hash_shuffle_reduce_batch_size: Number of shard object references each
             hash-shuffle reduce task dereferences per ``ray.get()`` call.
+            Deprecated: only the object-store ``SHUFFLE_V2`` path reads it, and
+            it is removed with that path in Ray 2.64. The disk-based shuffle
+            fetches shards over Arrow Flight and ignores it.
         hash_shuffle_reduce_get_timeout_s: Timeout in seconds, for the
             ``ray.get()`` each hash-shuffle reduce task to fetch a batch of
             its input shards. A non-positive value (``<= 0``) disables the
             timeout, fetching each batch in a single blocking call.
+            Deprecated: only the object-store ``SHUFFLE_V2`` path reads it, and
+            it is removed with that path in Ray 2.64.
         shuffle_input_batch_bytes: Target batch size in bytes for coalescing
-            shuffle input blocks before partitioning. Applies to the
-            object-store ``SHUFFLE_V2`` shuffle strategy only; the disk-based
-            hash shuffle (``use_disk_based_hash_shuffle``) runs one map task
+            shuffle input blocks before partitioning. Deprecated: applies to the
+            object-store ``SHUFFLE_V2`` shuffle strategy only and is removed
+            with it in Ray 2.64; the disk-based hash shuffle runs one map task
             per input bundle since a file per mapper already bounds the
             number of shards, and other shuffle strategies ignore it. Input
             blocks are buffered per node and processed as a batch once this
@@ -1036,9 +1065,11 @@ class DataContext:
             ``repartition()`` with keys or shuffle, aggregations, and joins under
             the ``SHUFFLE_V2`` strategy use the disk-based (file-transport)
             shuffle instead of the object store. Defaults to the ``RAY_DATA_ENABLE_DISK_SHUFFLE``
-            environment variable (``True`` when unset). Set it to ``False``, or
-            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``, to shuffle through the object
-            store instead. Deprecated
+            environment variable (``True`` when unset). Deprecated: shuffling
+            through the object store (``False``, or
+            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is removed in Ray 2.64, after
+            which shuffle v2 always uses the disk-based shuffle and this flag
+            goes away. Deprecated
             aliases: ``use_external_hash_shuffle`` and the
             ``RAY_DATA_ENABLE_EXTERNAL_SHUFFLE`` environment variable.
         enable_aggregate_shuffle_elimination: Whether a group-by skips its shuffle
@@ -1194,15 +1225,18 @@ class DataContext:
     shuffle_compression: str = DEFAULT_SHUFFLE_COMPRESSION
 
     # Shard refs each reduce task dereferences per ray.get() call.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     hash_shuffle_reduce_batch_size: int = DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE
 
     # Timeout (seconds) for each reduce-task shard ray.get(); a stalled fetch is
     # logged and fails with GetTimeoutError. <= 0 disables.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     hash_shuffle_reduce_get_timeout_s: float = DEFAULT_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S
 
     # Target batch size (bytes) for coalescing shuffle input blocks before
-    # partitioning (currently shuffle_v2 only); blocks are buffered per
-    # node until this size is reached. 0 disables batching.
+    # partitioning; blocks are buffered per node until this size is reached.
+    # 0 disables batching.
+    # Deprecated: object-store shuffle v2 only, removed with it (Ray 2.64).
     shuffle_input_batch_bytes: int = DEFAULT_SHUFFLE_INPUT_BATCH_BYTES
 
     # Max number of aggregators (actors) that could be provisioned
@@ -1238,7 +1272,8 @@ class DataContext:
     # Whether to use the on-disk (file-transport) path for SHUFFLE_V2
     # shuffle operations (random shuffle, sort, keyed repartition, aggregations,
     # joins).
-    # When False, use the object-store path.
+    # When False, use the object-store path. Deprecated: the object-store path
+    # and this flag are removed in Ray 2.64 (OBJECT_STORE_SHUFFLE_REMOVAL_VERSION).
     use_disk_based_hash_shuffle: bool = DEFAULT_ENABLE_DISK_SHUFFLE
 
     # Whether EliminateAggregateShuffle may skip a group-by's shuffle when its
@@ -1292,12 +1327,6 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
-    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
-    # reader lands. Deleted when V2 becomes the default for Delta.
-    _use_delta_datasource_v2: bool = False
-    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
-    # Iceberg DSv2 [7/15], which makes V2 the default.
-    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1525,6 +1554,26 @@ class DataContext:
             warnings.warn(
                 _shuffle_v1_deprecation_message("`use_push_based_shuffle`"),
                 DeprecationWarning,
+            )
+
+        elif name == "use_disk_based_hash_shuffle" and (
+            name in self.__dict__ or not value
+        ):
+            warnings.warn(
+                "`DataContext.use_disk_based_hash_shuffle` is deprecated. "
+                + OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
+                RayDeprecationWarning,
+                stacklevel=2,
+            )
+
+        elif name in _OBJECT_STORE_SHUFFLE_KNOBS and name in self.__dict__:
+            warnings.warn(
+                f"`DataContext.{name}` only affects the deprecated object-store "
+                "shuffle v2 path and will be removed with it in Ray "
+                f"{OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}. The disk-based shuffle, "
+                "the default, ignores it.",
+                RayDeprecationWarning,
+                stacklevel=2,
             )
 
         elif name in _SHUFFLE_V1_KNOBS and (

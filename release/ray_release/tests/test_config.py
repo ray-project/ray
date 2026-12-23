@@ -28,7 +28,7 @@ VALID_TEST = {
     "name": "validation_test",
     "group": "validation_group",
     "working_dir": "validation_dir",
-    "python": "3.10",
+    "python": "3.11",
     "frequency": "nightly",
     "team": "release",
     "cluster": {
@@ -349,8 +349,22 @@ def test_schema_validation():
     # Faulty BYOD and Python version match
     invalid_test = Test(**copy.deepcopy(VALID_TEST))
     invalid_test["cluster"]["byod"]["type"] = "torch-cu128"
-    invalid_test["python"] = "3.10"
+    invalid_test["python"] = "3.12"
     assert validate_test(invalid_test, schema)
+
+    # Python 3.15 has the CPU and CUDA release test images
+    for byod_type in ["cpu", "cu123", "gpu-cu130", "gpu-cu133"]:
+        valid_test = Test(**copy.deepcopy(VALID_TEST))
+        valid_test["cluster"]["byod"]["type"] = byod_type
+        valid_test["python"] = "3.15"
+        assert not validate_test(valid_test, schema)
+
+    # ...but no LLM or ray-torch image
+    for byod_type in ["llm-cu130", "torch-cu128", "torch-cu133"]:
+        invalid_test = Test(**copy.deepcopy(VALID_TEST))
+        invalid_test["cluster"]["byod"]["type"] = byod_type
+        invalid_test["python"] = "3.15"
+        assert validate_test(invalid_test, schema)
 
 
 def test_compute_config_invalid_ebs():

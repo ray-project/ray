@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import functools
 import uuid as builtin_uuid
 from abc import ABC, abstractmethod
@@ -10,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Dict,
     Generic,
     List,
@@ -202,6 +204,17 @@ _ARITHMETIC_OPERATIONS = frozenset(
     }
 )
 
+_ORDERING_OPERATIONS = frozenset(
+    {
+        Operation.GT,
+        Operation.LT,
+        Operation.GE,
+        Operation.LE,
+    }
+)
+
+_COMPARISON_OPERATIONS = _ORDERING_OPERATIONS | {Operation.EQ, Operation.NE}
+
 
 def _typed_literal(value: Any) -> "pyarrow.compute.Expression":
     """``value`` as a PyArrow literal that keeps its own type.
@@ -245,6 +258,29 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
         )
         return _ARROW_EXPR_OPS_MAP[expr.op](left, right, types=(left_type, right_type))
 
+    def _visit_compared(
+        self, side: "Expr", other: "Expr"
+    ) -> "pyarrow.compute.Expression":
+        """Convert one side of a comparison with ``other``.
+
+        A naive midnight ``datetime`` compared with a date column becomes that
+        date. It compares the same, and only a literal of the column's type
+        lets PyArrow skip Parquet row groups by their statistics.
+        """
+        side, other = side._unalias(), other._unalias()
+        if isinstance(side, LiteralExpr) and isinstance(other, ColumnExpr):
+            value = side.value
+            other_type = other.get_type(self._schema)
+            if (
+                isinstance(value, datetime.datetime)
+                and value.tzinfo is None
+                and value == datetime.datetime.combine(value.date(), datetime.time())
+                and other_type is not None
+                and pyarrow.types.is_date(other_type)
+            ):
+                return pc.scalar(value.date())
+        return self.visit(side)
+
     def visit_column(self, expr: "ColumnExpr") -> "pyarrow.compute.Expression":
         return pc.field(expr.name)
 
@@ -274,8 +310,12 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
         if self._schema is not None and expr.op in _ARITHMETIC_OPERATIONS:
             return self._visit_arithmetic(expr)
 
-        left = self.visit(expr.left)
-        right = self.visit(expr.right)
+        if self._schema is not None and expr.op in _COMPARISON_OPERATIONS:
+            left = self._visit_compared(expr.left, other=expr.right)
+            right = self._visit_compared(expr.right, other=expr.left)
+        else:
+            left = self.visit(expr.left)
+            right = self.visit(expr.right)
         from ray.data._internal.planner.plan_expression.expression_evaluator import (
             _ARROW_EXPR_OPS_MAP,
         )
@@ -482,8 +522,10 @@ class Expr(ABC):
         Args:
             schema: Schema of the data the expression will run on. With it,
                 arithmetic computes the same values as Ray Data does on a
-                block. Without it, PyArrow's own rules apply: integer ``/``
-                truncates and a number takes the column's width.
+                block, and a date column compared with a midnight
+                ``datetime`` gets a date literal, which Parquet statistics can
+                skip row groups by. Without it, PyArrow's own rules apply:
+                integer ``/`` truncates and a number takes the column's width.
 
         Returns:
             A PyArrow compute expression equivalent to this Ray Data expression.
@@ -517,6 +559,30 @@ class Expr(ABC):
             expression.
         """
         return _PyArrowConvertibilityVisitor(schema=schema).visit(self)
+
+    def _is_null_rejecting(self, null_columns: Collection[str]) -> bool:
+        """Prove that replacing the given columns with nulls cannot yield True.
+
+        This is a sufficient, conservative proof, not expression evaluation.
+        Unknown operations return False. In particular, null rejection alone
+        doesn't prove that moving a predicate between backends preserves its
+        evaluation semantics.
+
+        Args:
+            null_columns: Column names to treat as null simultaneously.
+
+        Returns:
+            Whether the predicate is guaranteed not to pass these rows.
+        """
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            _NullRejection,
+            _NullRejectionVisitor,
+        )
+
+        return (
+            _NullRejectionVisitor(null_columns).visit(self)
+            is not _NullRejection.UNKNOWN
+        )
 
     @functools.cached_property
     def _idempotent(self) -> bool:
