@@ -49,10 +49,10 @@ free capacity in priority order: min sizes first, then ops leaving Held this
 tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
 downscale frees. A bottleneck or busy upscale gets at most half of the actors
-that still fit when its turn comes (``_STEP_UPSCALE_FREE_SHARE``), so the ops
-after it in the order still find room that tick. See
-``ConstraintAwareCapacityLedger._num_actors_in_free_share`` for how the
-actors that fit are counted.
+that still fit when its turn comes (``_STEP_UPSCALE_PLACEABLE_FRACTION``), so
+the ops after it in the order still find room that tick. See
+``ConstraintAwareCapacityLedger._actor_upscale_cap`` for how the actors that
+fit are counted.
 """
 
 from __future__ import annotations
@@ -152,14 +152,14 @@ _RULE_RANK = {
 }
 
 # A step upscale gets at most this fraction of the op's actors that still fit
-# in the tick (``ConstraintAwareCapacityLedger._num_actors_in_free_share``). A
-# step can double an op, so without this cap the first op in priority order
-# could take all the free room and leave none for the next.
-_STEP_UPSCALE_FREE_SHARE = 0.5
-# ``_STEP_UPSCALE_FREE_SHARE`` caps every step upscale. It does not cap a min
-# size, a released hold or a warmup share: those rules take no step, and the
+# in the tick (``ConstraintAwareCapacityLedger._actor_upscale_cap``). A step can
+# double an op, so without this cap the first op in priority order could take all
+# the free room and leave none for the next.
+_STEP_UPSCALE_PLACEABLE_FRACTION = 0.5
+# ``_STEP_UPSCALE_PLACEABLE_FRACTION`` caps every step upscale. It does not cap a
+# min size, a released hold or a warmup share: those rules take no step, and the
 # op is owed each of them in full.
-_FREE_SHARE_CAPPED_RULES = frozenset(
+_CAPPED_UPSCALE_RULES = frozenset(
     rule for rule, direction in STEP_RULE_DIRECTION.items() if direction is Direction.UP
 )
 
@@ -640,16 +640,18 @@ def _grant_upscale(
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
     actors on, and the part that did not fit kept as ``unmet``. An upscale
     with no room left keeps its rule but drops its request. A step upscale
-    takes at most ``_STEP_UPSCALE_FREE_SHARE`` of the free room left."""
+    takes at most ``_STEP_UPSCALE_PLACEABLE_FRACTION`` of the free room left."""
     want = decision.request
     if want is None:
         return decision
     assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
-    free_share_fraction = (
-        _STEP_UPSCALE_FREE_SHARE if decision.rule in _FREE_SHARE_CAPPED_RULES else None
+    fraction_of_placeable_actors = (
+        _STEP_UPSCALE_PLACEABLE_FRACTION
+        if decision.rule in _CAPPED_UPSCALE_RULES
+        else None
     )
     granted = ctx.capacity.grant_op_up_to(
-        op, want, free_share_fraction=free_share_fraction
+        op, want, fraction_of_placeable_actors=fraction_of_placeable_actors
     )
     if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)
