@@ -141,12 +141,9 @@ class IcebergScanner(
 
     @override
     def check_generated_id_resume(self) -> None:
-        """Require the caller to name the snapshot to read.
+        """Raise unless ``snapshot_id=`` was passed.
 
-        A generated ID counts a row's place among the rows read from its data
-        file. A later snapshot can delete rows of a file without rewriting it,
-        which moves every row after them, so a job resumed on that snapshot
-        would skip rows it never wrote.
+        Rows a later snapshot deletes change the IDs of the rows after them.
         """
         # Lazy import: ``ray.data.checkpoint`` imports ``ray.data.context``.
         from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig

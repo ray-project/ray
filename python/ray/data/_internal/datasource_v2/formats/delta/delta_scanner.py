@@ -138,14 +138,9 @@ class DeltaScanner(ParquetScanner):
 
     @override
     def check_generated_id_resume(self) -> None:
-        """Warn that a resumed job may read a newer version of the Delta table.
+        """Warn, unless ``version=`` was passed, that a resumed job may fail.
 
-        A generated ID names a row's place in a data file. Delta data files never
-        change, so a job resumed at the same table version finds every ID again.
-        But ``read_delta`` without ``version=`` reads the latest version. If a
-        commit in between rewrote files (``OPTIMIZE``, an overwrite), the resumed
-        job's listing raises rather than process their rows again, so the warning
-        names the version to pass then.
+        That job reads the latest version, where a commit may have rewritten files.
         """
         if self.version_pinned_by_caller or not log_once(
             f"delta_generated_id_unpinned_version:{self.table_uri}"
