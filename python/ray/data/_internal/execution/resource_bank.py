@@ -227,7 +227,10 @@ class LiveObjStore:
     on, no second copy is made, so the caller must report the producer's copy as
     consumed (`on_block_consumed`) at the same time the task's input is counted.
     When the block goes to a task on another node, Ray really does make a second
-    copy, so both are counted and the block shows up twice cluster-wide.
+    copy, so both are counted and the block shows up twice cluster-wide. The
+    exception is a moved block (produced with ``_consume_once=True``): Ray Core
+    frees the producer's copy once the consumer's node pulls it, so the caller
+    reports it consumed at submit time too.
     """
 
     # Inputs (blocks being consumed in tasks, aka in-flight)

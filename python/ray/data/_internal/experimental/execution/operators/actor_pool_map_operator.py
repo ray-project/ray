@@ -126,6 +126,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
     WithheldDeadlock,
     find_withheld_deadlock,
 )
+from ray.data._internal.logical.operators.map_operator import StreamingRepartition
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
@@ -319,6 +320,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._withheld_wait_started: Dict[ActorId, float] = {}
         # Parsed once on first use: constraints are fixed for the op's lifetime.
         self._placement_constraint: Optional[PlacementConstraint] = None
+        # Whether tasks produce their outputs with ``_consume_once=True``, so
+        # Ray Core moves them into the consumer. Set at planning time by the
+        # ``ConfigureConsumeOnceOutputs`` rule.
+        # The actor op this op's outputs are moved into (produced with
+        # ``_consume_once=True``), or None when they are copied. Set by the
+        # planner (``ConfigureConsumeOnceOutputs``); it can sit behind a Union.
+        self._moved_outputs_consumer: Optional[
+            "ExperimentalActorPoolMapOperator"
+        ] = None
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -538,9 +548,65 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
+        if self._moved_outputs_consumer is not None:
+            logger.info(
+                "%s moves its outputs into %s",
+                self.name,
+                self._moved_outputs_consumer.name,
+            )
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
+
+    @property
+    def consume_outputs_once(self) -> bool:
+        """Whether this op's outputs are moved into its consumer by Ray Core
+        (produced with ``_consume_once=True``)."""
+        return self._moved_outputs_consumer is not None
+
+    def _should_move_outputs(self) -> bool:
+        """Whether a task submitted now produces moved outputs: this op has a
+        moved-outputs consumer and it can take moved inputs now
+        (``accepts_moved_inputs``)."""
+        consumer = self._moved_outputs_consumer
+        return consumer is not None and consumer.accepts_moved_inputs()
+
+    def accepts_moved_inputs(self) -> bool:
+        """Whether this op can take moved inputs now.
+
+        An ``on_start`` hook (a ``Datasink`` write) may probe the first input's
+        schema in a normal task, which Ray Core refuses for a moved block. So
+        an op with one takes moved inputs only once the hook has run; until
+        then its producers copy.
+        """
+        return self._on_start is None or self._on_start_called
+
+    def runs_streaming_repartition(self) -> bool:
+        """Whether this op runs a streaming repartition, alone or fused."""
+        return any(
+            isinstance(logical_op, StreamingRepartition)
+            for logical_op in self._logical_operators
+        )
+
+    def set_moved_outputs_consumer(
+        self, consumer: Optional["ExperimentalActorPoolMapOperator"]
+    ) -> None:
+        """Set the actor op this op's outputs are moved into, or None to copy
+        them. A moved output is produced with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``), which checks
+        that every output goes, whole, to exactly one actor task of
+        ``consumer``.
+        """
+        self._moved_outputs_consumer = consumer
+
+    def set_inputs_moved(self, inputs_moved: bool) -> None:
+        """Set whether this op's inputs are moved by Ray Core, i.e. its
+        upstream produces them with ``_consume_once=True``.
+
+        Called by the planner (``ConfigureConsumeOnceOutputs``).
+        """
+        self.actor_pool.set_inputs_moved(inputs_moved)
 
     @override
     def _scale_to_initial_size(self) -> None:
@@ -1162,6 +1228,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
+        if self._should_move_outputs():
+            actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",
             _labels={self._OPERATOR_ID_LABEL_KEY: self.id, **extra_labels},
