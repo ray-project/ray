@@ -124,9 +124,6 @@ class IcebergFileReader(Reader[FileManifest]):
         )
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
-        if self._limit is not None and self._limit <= 0:
-            return
-
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
         # Files can disagree on ``string`` vs ``large_string``, so every batch is

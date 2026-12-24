@@ -248,7 +248,7 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pd.DataFrame]:
-        if len(input_split) == 0 or (self._limit is not None and self._limit <= 0):
+        if len(input_split) == 0:
             return
         dataset = self._make_dataset(input_split)
         requested = None if self._columns is None else set(self._columns)

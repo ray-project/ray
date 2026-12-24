@@ -48,7 +48,6 @@ def iceberg_reader_input():
 @pytest.mark.parametrize(
     "limit,expected_ids,expected_batches",
     [
-        pytest.param(0, [], 0, id="zero"),
         pytest.param(1, [2], 2, id="partial-batch"),
         pytest.param(3, [2, 3, 4], 3, id="across-batches"),
     ],
