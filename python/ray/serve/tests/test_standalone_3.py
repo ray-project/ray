@@ -151,6 +151,41 @@ def test_long_poll_timeout_with_max_ongoing_requests(ray_instance):
 
 @pytest.mark.parametrize(
     "ray_instance",
+    [
+        {
+            "RAY_SERVE_HAPROXY_RETRY_ON": "conn-failure empty-response",
+            "RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S": "1",
+            "RAY_SERVE_NOT_A_SERVE_SETTING": "1",
+        },
+    ],
+    indirect=True,
+)
+def test_get_serve_instance_details_reports_set_env_vars(ray_instance):
+    """The details API lists the Serve env vars set in the controller's process."""
+    serve.start()
+    controller = _get_global_client()._controller
+    details = ray.get(controller.get_serve_instance_details.remote())
+
+    env_vars = details["controller_env_vars"]
+    names = [e["name"] for e in env_vars]
+    assert names == sorted(names)
+    by_name = {e["name"]: e for e in env_vars}
+    assert by_name["RAY_SERVE_HAPROXY_RETRY_ON"] == {
+        "name": "RAY_SERVE_HAPROXY_RETRY_ON",
+        "value": "conn-failure empty-response",
+        "default": "conn-failure",
+    }
+    assert by_name["RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S"] == {
+        "name": "RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S",
+        "value": "1",
+        "default": "0.1",
+    }
+    # Serve never reads this variable, so it is not reported.
+    assert "RAY_SERVE_NOT_A_SERVE_SETTING" not in by_name
+
+
+@pytest.mark.parametrize(
+    "ray_instance",
     [],
     indirect=True,
 )
