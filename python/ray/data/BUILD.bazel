@@ -2410,10 +2410,54 @@ py_test(
 
 py_test(
     name = "test_video",
-    size = "small",
+    size = "medium",
     srcs = ["tests/datasource/test_video.py"],
     tags = [
         "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_video_gpu",
+    size = "medium",
+    srcs = ["tests/datasource/test_video_gpu.py"],
+    tags = [
+        "exclusive",
+        "gpu",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_video_decode",
+    size = "medium",
+    srcs = ["tests/test_video_decode.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_video_decode_gpu",
+    size = "medium",
+    srcs = ["tests/test_video_decode_gpu.py"],
+    tags = [
+        "exclusive",
+        "gpu",
         "team:data",
     ],
     deps = [
@@ -2596,6 +2640,21 @@ py_test(
     srcs = ["tests/datasource/test_lerobot.py"],
     tags = [
         "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_lerobot_gpu",
+    size = "medium",
+    srcs = ["tests/datasource/test_lerobot_gpu.py"],
+    tags = [
+        "exclusive",
+        "gpu",
         "team:data",
     ],
     deps = [

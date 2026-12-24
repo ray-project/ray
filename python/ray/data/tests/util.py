@@ -3,8 +3,10 @@ import io
 import os
 import tempfile
 from contextlib import contextmanager
+from fractions import Fraction
 from typing import Any, Callable, Iterable, List, Optional
 
+import numpy as np
 import pandas as pd
 
 import ray
@@ -65,6 +67,119 @@ def gen_bin_files(n):
                 to_write = str(i) * 500
                 fp.write(to_write.encode())
         yield (temp_dir, paths)
+
+
+def video_decode_skip_reason(
+    *, cuda: bool = False, modules: Iterable[str] = ()
+) -> Optional[str]:
+    """Why the video decoding tests can't run here, or ``None`` if they can.
+
+    For ``pytest.mark.skipif``: a module-level ``pytest.importorskip`` raises
+    instead of skipping when Bazel runs the test file as a script.
+
+    Args:
+        cuda: Whether the tests decode on a CUDA GPU.
+        modules: Modules the tests need besides torch, torchcodec and PyAV.
+
+    Returns:
+        The reason to skip, or ``None``.
+    """
+    import importlib.util
+
+    needed = ("torch", "torchcodec", "av", *modules)
+    missing = [name for name in needed if importlib.util.find_spec(name) is None]
+    if missing:
+        return f"Needs {', '.join(missing)}."
+    if cuda:
+        import torch
+        import torchcodec
+        from packaging.version import Version
+
+        from ray.data._internal.video_decode import MIN_CUDA_TORCHCODEC_VERSION
+
+        if not torch.cuda.is_available():
+            return "Needs a CUDA GPU."
+        if Version(torchcodec.__version__).release < MIN_CUDA_TORCHCODEC_VERSION:
+            return "Decoding on CUDA needs a newer torchcodec."
+    return None
+
+
+def write_video(
+    path: str,
+    frames: np.ndarray,
+    *,
+    fps: int = 30,
+    codec: str = "libx264",
+    pix_fmt: str = "yuv420p",
+    options: Optional[dict] = None,
+    time_base: Optional[Fraction] = None,
+) -> None:
+    """Encode ``frames``, an ``(N, H, W, 3)`` uint8 RGB array, with PyAV.
+
+    With ``time_base``, the frames are timestamped on that clock instead of
+    PyAV's default.
+    """
+    import av
+
+    with av.open(path, mode="w") as container:
+        stream = container.add_stream(codec, rate=fps, options=options or {})
+        stream.codec_context.height, stream.codec_context.width = frames.shape[1:3]
+        stream.codec_context.pix_fmt = pix_fmt
+        if time_base:
+            stream.codec_context.time_base = time_base
+        for i, image in enumerate(frames):
+            frame = av.VideoFrame.from_ndarray(image, format="rgb24")
+            if time_base:
+                frame.time_base, frame.pts = time_base, round(i / fps / time_base)
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+
+
+# Codecs for the GPU decoding tests, as (PyAV encoder, encoder options).
+GPU_TEST_CODECS = {
+    "h264": ("libx264", None),
+    # A keyframe every 30 frames, with open GOPs: when a seek lands on one of
+    # these keyframes, NVDEC loses it (meta-pytorch/torchcodec#1896).
+    "hevc_open_gop": (
+        "libx265",
+        {
+            "x265-params": "keyint=30:min-keyint=30:open-gop=1:bframes=4:"
+            "b-adapt=0:scenecut=0:log-level=error"
+        },
+    ),
+}
+
+
+def write_gradient_video(
+    path: str,
+    num_frames: int,
+    *,
+    height: int,
+    width: int,
+    fps: int,
+    codec: str = "libx264",
+    options: Optional[dict] = None,
+    pix_fmt: str = "yuv420p",
+) -> None:
+    """Encode a video with every hue in each frame: red rises across, green
+    down, and blue rises and falls 8 levels a frame over each 30 frames, so a
+    frame shifted by one stands out."""
+    y, x = np.mgrid[0:height, 0:width]
+    frames = []
+    for i in range(num_frames):
+        step = i % 30 if (i // 30) % 2 == 0 else 29 - i % 30
+        blue = np.full_like(x, 8 * step)
+        frames.append(
+            np.stack([x * 255 // (width - 1), y * 255 // (height - 1), blue], -1)
+        )
+    write_video(
+        path,
+        np.stack(frames).astype(np.uint8),
+        fps=fps,
+        codec=codec,
+        pix_fmt=pix_fmt,
+        options=options,
+    )
 
 
 def column_udf(col, udf):
