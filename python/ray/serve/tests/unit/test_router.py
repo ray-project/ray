@@ -1,8 +1,10 @@
 import asyncio
 import concurrent.futures
+import gc
 import random
 import sys
 import threading
+import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -35,6 +37,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_COLLECT_AUTOSCALING_METRICS_ON_HANDLE,
     RAY_SERVE_METRICS_EXPORT_INTERVAL_MS,
 )
+from ray.serve._private.long_poll import LongPollNamespace, UpdatedObject
 from ray.serve._private.replica import Replica as ServeReplica
 from ray.serve._private.replica_result import ReplicaResult, gRPCReplicaResult
 from ray.serve._private.request_router import (
@@ -49,6 +52,7 @@ from ray.serve._private.router import (
     AsyncioRouter,
     CurrentLoopRouter,
     RouterMetricsManager,
+    SharedRouterLongPollClient,
     SingletonThreadRouter,
 )
 from ray.serve._private.test_utils import FakeCounter, FakeGauge, MockTimer
@@ -434,6 +438,101 @@ class FakeServeReplicaForSlotReservation(ServeReplica):
         # The real __init__ is bypassed; set the quiesce flag read by
         # _can_accept_request (reservations are rejected once quiescing).
         self._quiescing = False
+
+
+@pytest.mark.asyncio
+class TestSharedRouterLongPollClient:
+    @pytest.fixture
+    async def shared(self):
+        controller = Mock()
+        client = SharedRouterLongPollClient(controller, asyncio.get_running_loop())
+        await asyncio.sleep(0)
+        yield client
+        client.long_poll_client.stop()
+
+    async def _reply(self, shared, updates):
+        poll = shared.long_poll_client
+        previous = shared.controller_handler.listen_for_change.remote.call_count
+        poll._current_ref._on_completed.call_args.args[0](updates)
+        await asyncio.sleep(0)
+        assert (
+            shared.controller_handler.listen_for_change.remote.call_count
+            == previous + 1
+        )
+
+    async def test_last_router_collected(self, shared):
+        poll = shared.long_poll_client
+        deployment = DeploymentID("active")
+        first = Mock(deployment_id=deployment)
+        second = Mock(deployment_id=deployment)
+        shared.register(first)
+        shared.register(second)
+        await asyncio.sleep(0)
+        await self._reply(shared, {})
+        config = (LongPollNamespace.DEPLOYMENT_CONFIG, deployment)
+        targets = (LongPollNamespace.DEPLOYMENT_TARGETS, deployment)
+        await self._reply(shared, {config: UpdatedObject("v1", 1, time.time())})
+        del first
+        gc.collect()
+        await asyncio.sleep(0)
+        assert poll.snapshot_ids == {config: 1, targets: -1}
+        await self._reply(shared, {config: UpdatedObject("v2", 2, time.time())})
+        second.update_deployment_config.assert_called_with("v2")
+
+        # The last reference may be released by a different thread.
+        refs = [second]
+        del second
+
+        def release_last_router():
+            refs.clear()
+            gc.collect()
+
+        await asyncio.get_running_loop().run_in_executor(None, release_last_router)
+        await asyncio.sleep(0)
+        assert not poll.key_listeners
+        assert not shared.routers
+        assert not poll.snapshot_ids
+        await self._reply(shared, {targets: UpdatedObject("late", 3, time.time())})
+        assert not poll.snapshot_ids
+
+        new = Mock(deployment_id=deployment)
+        shared.register(new)
+        await asyncio.sleep(0)
+        await self._reply(shared, {})
+        await self._reply(shared, {targets: UpdatedObject("fresh", 4, time.time())})
+        new.update_deployment_targets.assert_called_once_with("fresh")
+
+    async def test_replaced_router_ignores_in_flight_update(self, shared):
+        poll = shared.long_poll_client
+        live = Mock(deployment_id=DeploymentID("live"))
+        old = Mock(deployment_id=DeploymentID("old"))
+        live_key = (LongPollNamespace.DEPLOYMENT_CONFIG, live.deployment_id)
+        old_key = (LongPollNamespace.DEPLOYMENT_CONFIG, old.deployment_id)
+        shared.register(live)
+        shared.register(old)
+        await asyncio.sleep(0)
+        await self._reply(shared, {})
+        await self._reply(shared, {live_key: UpdatedObject("v1", 10, time.time())})
+
+        replacement = Mock(deployment_id=old.deployment_id)
+        # Queue the registration ahead of the old router's cleanup callback.
+        shared.register(replacement)
+        del old
+        gc.collect()
+        await asyncio.sleep(0)
+        assert poll.snapshot_ids[live_key] == 10
+        await self._reply(
+            shared,
+            {
+                old_key: UpdatedObject("stale", 11, time.time()),
+                live_key: UpdatedObject("v2", 12, time.time()),
+            },
+        )
+        live.update_deployment_config.assert_called_with("v2")
+        replacement.update_deployment_config.assert_not_called()
+        assert poll.snapshot_ids[old_key] == -1
+        await self._reply(shared, {old_key: UpdatedObject("fresh", 13, time.time())})
+        replacement.update_deployment_config.assert_called_once_with("fresh")
 
 
 @pytest.mark.asyncio
