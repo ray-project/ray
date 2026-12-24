@@ -130,6 +130,7 @@ from ray.data.aggregate import (
 from ray.data.block import (
     Block,
     BlockAccessor,
+    CallableClass,
     DataBatch,
     DataBatchColumn,
     T,
@@ -2133,7 +2134,8 @@ class Dataset:
 
         Args:
             fn: The predicate to apply to each row, or a class type
-                that can be instantiated to create such a callable.
+                that can be instantiated to create such a callable. The class can
+                define ``async def __call__``.
             expr: An expression that represents a predicate (boolean condition) for filtering.
                 Can be either a string expression (deprecated) or a predicate expression
                 from `ray.data.expressions`.
@@ -2282,6 +2284,19 @@ class Dataset:
                 raise ValueError(
                     f"fn must be a UserDefinedFunction, but got "
                     f"{type(fn).__name__} instead."
+                )
+
+            from ray.data._internal.planner.plan_udf_map_op import _is_async_udf
+
+            # What any other async ``fn`` returns counts as true, so the filter would
+            # keep every row.
+            is_async_class = isinstance(
+                fn, CallableClass
+            ) and inspect.iscoroutinefunction(fn.__call__)
+            if not is_async_class and (_is_async_udf(fn) or _is_async_udf(fn.__call__)):
+                raise ValueError(
+                    "An async `fn` must be a callable class whose `async def __call__` "
+                    "returns a boolean."
                 )
 
             filter_fn = fn
