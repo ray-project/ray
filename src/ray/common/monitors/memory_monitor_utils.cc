@@ -995,10 +995,15 @@ MemoryMonitorUtils::TakePerProcessMemorySnapshot(const std::string proc_dir) {
 
 const std::string MemoryMonitorUtils::TruncateString(const std::string value,
                                                      uint32_t max_length) {
-  if (value.length() > max_length) {
-    return value.substr(0, max_length) + "...";
+  if (value.length() <= max_length) {
+    return value;
   }
-  return value;
+  // Don't cut in the middle of a multi-byte UTF-8 character.
+  size_t end = max_length;
+  while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80) {
+    --end;
+  }
+  return value.substr(0, end) + "...";
 }
 
 }  // namespace ray

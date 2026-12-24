@@ -416,10 +416,11 @@ class MemoryMonitorUtils {
       pid_t pid, const std::string proc_dir = kProcDirectory);
 
   /**
-   * @brief Truncates string if it is too long and appends '...'.
+   * @brief Truncates string if it is too long and appends '...'. Never cuts inside a
+   * UTF-8 character.
    *
    * @param value The string to truncate.
-   * @param max_length The max length of the string value to preserve.
+   * @param max_length The max length of the string value to preserve, in bytes.
    * @return The truncated string.
    */
   static const std::string TruncateString(const std::string value, uint32_t max_length);

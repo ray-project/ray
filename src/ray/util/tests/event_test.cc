@@ -330,6 +330,21 @@ TEST_F(EventTest, TestLogOneThread) {
   }
 }
 
+TEST_F(EventTest, TestLogInvalidUtf8Message) {
+  RayEventContext::Instance().SetEventContext(
+      rpc::Event_SourceType::Event_SourceType_RAYLET, {});
+  EventManager::Instance().AddReporter(std::make_shared<LogEventReporter>(
+      rpc::Event_SourceType::Event_SourceType_RAYLET, log_dir));
+
+  // First byte of a 3-byte character, with the rest cut off.
+  RAY_EVENT(ERROR, "label") << "task \xE2...";
+
+  std::vector<std::string> vc;
+  ReadContentFromFile(vc, log_dir + "/event_RAYLET.log");
+  ASSERT_EQ(vc.size(), 1);
+  EXPECT_EQ(json::parse(vc[0])["message"], "task \xEF\xBF\xBD...");
+}
+
 TEST_F(EventTest, TestMultiThreadContextCopy) {
   ray::RayEventContext::Instance().ResetEventContext();
   ray::EventManager::Instance().AddReporter(std::make_shared<TestEventReporter>());
