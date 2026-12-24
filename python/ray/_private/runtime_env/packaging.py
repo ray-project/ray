@@ -9,7 +9,7 @@ import tarfile
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -1326,7 +1326,7 @@ def untar_package(
         Path(package_path).unlink()
 
 
-def delete_package(pkg_uri: str, base_directory: str) -> Tuple[bool, int]:
+def delete_package(pkg_uri: str, base_directory: str) -> bool:
     """Deletes a specific URI from the local filesystem.
 
     Args:
