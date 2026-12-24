@@ -2513,7 +2513,14 @@ class DeploymentReplica:
             extra={"log_to_stderr": False},
         )
         self._shutdown_start_time = time.time()
-        timeout_s = self._actor.graceful_stop()
+        self.set_shutdown_deadline(graceful, self._actor.graceful_stop())
+
+    def set_shutdown_deadline(
+        self, graceful: bool, timeout_s: Optional[float] = None
+    ) -> None:
+        """Use the configured grace period if the shutdown RPC failed."""
+        if timeout_s is None:
+            timeout_s = self._actor.graceful_shutdown_timeout_s
         if not graceful:
             timeout_s = 0
         elif self._actor._ingress and RAY_SERVE_ENABLE_DIRECT_INGRESS:
@@ -2525,15 +2532,18 @@ class DeploymentReplica:
 
     def check_ready_to_stop(self) -> bool:
         """Whether graceful shutdown completed or its deadline expired, without killing."""
-        return (
-            self._actor.check_stopped(kill_actor=False)
-            or time.time() >= self._shutdown_deadline
+        return time.time() >= self._shutdown_deadline or self._actor.check_stopped(
+            kill_actor=False
         )
 
     def check_stopped(self) -> bool:
         """Check if the replica has finished stopping."""
-        if self._actor.check_stopped():
-            return True
+        try:
+            if self._actor.check_stopped():
+                return True
+        except Exception:
+            # A failed poll must not bypass the force-stop deadline.
+            logger.exception("Failed to poll actor shutdown for %s.", self.replica_id)
 
         timeout_passed = time.time() >= self._shutdown_deadline
         if timeout_passed:
@@ -3251,17 +3261,13 @@ class DeploymentRankManager:
         3. Local ranks are contiguous [0, K-1] for K replicas on each node
 
         Args:
-            active_replicas: List of currently active replicas
+            active_replicas: All tracked replicas, including those still stopping.
 
         Returns:
             List of replicas that need to be reconfigured with new ranks
         """
 
         def _check_rank_consistency_impl():
-            if not active_replicas:
-                return []
-
-            # Extract replica IDs from replicas
             active_replica_ids = [
                 replica.replica_id.unique_id for replica in active_replicas
             ]
@@ -3270,6 +3276,17 @@ class DeploymentRankManager:
             replica_id_to_replica = {
                 replica.replica_id.unique_id: replica for replica in active_replicas
             }
+
+            # The caller includes draining replicas until shutdown completes.
+            # Release all three ranks together before compacting any of them.
+            if not self._fail_on_rank_error:
+                stale_ids = self._replica_to_node.keys() - replica_id_to_replica.keys()
+                for replica_id in stale_ids:
+                    logger.warning("Releasing stale ranks for replica %s.", replica_id)
+                    self.release_rank(replica_id)
+
+            if not active_replicas:
+                return []
 
             # Track all replicas needing reconfiguration from any rank system
             all_replica_ids_needing_reconfiguration = set()
@@ -3326,6 +3343,9 @@ class DeploymentRankManager:
         self._node_rank_manager.clear()
         self._local_rank_managers.clear()
         self._replica_to_node.clear()
+
+    def num_ranked_replicas(self) -> int:
+        return len(self._replica_to_node)
 
     def get_replica_ranks_mapping(self) -> Dict[str, ReplicaRank]:
         """Get the current mapping of replica IDs to ReplicaRank objects.
@@ -4842,6 +4862,16 @@ class DeploymentState:
             )
 
         elif delta_replicas < 0:
+            # Reconcile before scheduling so even stale pending requests
+            # cannot be launched or consume this downscale's stop budget.
+            self._deployment_scheduler.reconcile_replica_ids(
+                self._id,
+                {
+                    replica.replica_id
+                    for replica in self._replicas.get()
+                    if replica.actor_details.state != ReplicaState.STOPPING
+                },
+            )
             to_remove = -delta_replicas
             gang_id_by_replica = None
             replicas_by_gang_id = None
@@ -5641,7 +5671,13 @@ class DeploymentState:
         3. Set the health replica stats to 0.
         """
         logger.debug(f"Adding STOPPING to replica: {replica.replica_id}.")
-        replica.stop(graceful=graceful_stop)
+        try:
+            replica.stop(graceful=graceful_stop)
+        except Exception:
+            # The actor may already be draining. Keep polling it and retain
+            # its ranks, without abandoning the rest of the batch.
+            logger.exception("Failed to initiate shutdown for %s.", replica.replica_id)
+            replica.set_shutdown_deadline(graceful_stop)
         self._replicas.add(ReplicaState.STOPPING, replica)
         self._deployment_scheduler.on_replica_stopping(replica.replica_id)
         if RAY_SERVE_CONTROLLER_METRICS_INCLUDE_HIGH_CARDINALITY_TAGS:
@@ -6037,12 +6073,12 @@ class DeploymentState:
         self._maybe_check_rank_consistency()
 
     def _maybe_check_rank_consistency(self) -> None:
-        """Run the rank-consistency pass only when replica membership changed.
+        """Check ranks when membership changes or the rank count disagrees.
 
         The pass is O(N) with heavy constants and used to run on every
         control-loop tick in steady state -- at 10K+ replicas it monopolizes
-        the controller loop. Rank consistency can only be violated by
-        membership changes, so the active replica-id set gates it.
+        the controller loop. Also compare the rank count so a stale assignment
+        cannot hide behind an unchanged set of active replica IDs.
         """
         # O(1) guards first -- `get()` below copies the whole replica list, and these
         # two rule out the busiest ticks (rollouts, migrations) without paying for it.
@@ -6056,10 +6092,11 @@ class DeploymentState:
         ):
             return
         active_replicas = self._replicas.get()
-        if not active_replicas:
-            return
         active_replica_ids = {r.replica_id.unique_id for r in active_replicas}
-        if active_replica_ids == self._last_rank_membership_ids:
+        if (
+            active_replica_ids == self._last_rank_membership_ids
+            and len(active_replica_ids) == self._rank_manager.num_ranked_replicas()
+        ):
             return
         replicas_to_reconfigure = (
             self._rank_manager.check_rank_consistency_and_reassign_minimally(
@@ -6229,7 +6266,12 @@ class DeploymentState:
             for gang in self._group_replicas_by_gang_id(gang_replicas).values():
                 # Keep every actor alive until all stopping members have drained
                 # or exhausted their grace periods. Kill them in the same tick.
-                if all(replica.check_ready_to_stop() for replica in gang):
+                try:
+                    ready = all(replica.check_ready_to_stop() for replica in gang)
+                except Exception:
+                    logger.exception("Failed to check gang shutdown for %s.", self._id)
+                    ready = False
+                if ready:
                     ready_to_stop.extend(gang)
                 else:
                     for replica in gang:
@@ -6237,7 +6279,11 @@ class DeploymentState:
             stopping_replicas = ready_to_stop
 
         for replica in stopping_replicas:
-            stopped = replica.check_stopped()
+            try:
+                stopped = replica.check_stopped()
+            except Exception:
+                logger.exception("Failed to check shutdown for %s.", replica.replica_id)
+                stopped = False
             if not stopped:
                 self._replicas.add(ReplicaState.STOPPING, replica)
             else:
