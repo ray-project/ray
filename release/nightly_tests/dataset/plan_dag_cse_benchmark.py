@@ -1,4 +1,10 @@
-"""Compare cloned plans, explicit materialization, and shared subplans."""
+"""Compare cloned plans, explicit materialization, and shared subplans.
+
+The driver holds neither inputs nor results, so the row count is bounded by the
+cluster and not by the driver's memory: each input block goes to the object
+store as it's generated, and each result batch is reduced to a checksum and
+dropped.
+"""
 
 import argparse
 import datetime
@@ -11,10 +17,11 @@ import statistics
 import subprocess
 import tempfile
 import time
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List
+from typing import Any, Callable, ClassVar, Dict, Iterable, Iterator, List
 
 import numpy as np
 import pyarrow as pa
@@ -43,14 +50,62 @@ Q2_COLUMNS = [
     "s_comment",
 ]
 Q2_SORT = ["s_acctbal", "n_name", "s_name", "p_partkey"]
+# The row count of the blocks that a join workload's oracle is computed from.
+ORACLE_BLOCK_ROWS = 1_000_000
+# The offset basis and prime of 64-bit FNV-1a, which hashes a row's values.
+FNV_OFFSET_BASIS = np.uint64(0xCBF29CE484222325)
+FNV_PRIME = np.uint64(0x100000001B3)
+
+
+@dataclass
+class ResultDigest:
+    """A result's row count and a checksum of its rows that ignores their order."""
+
+    rows: int = 0
+    # The sum of the rows' hashes, modulo 2**64.
+    checksum: int = 0
+
+    def add(self, table: pa.Table) -> None:
+        hashes = np.full(table.num_rows, FNV_OFFSET_BASIS, dtype=np.uint64)
+        for name in sorted(table.column_names):
+            column = table.column(name)
+            if pa.types.is_floating(column.type):
+                values = column.to_numpy().astype(np.float64).view(np.uint64)
+            elif pa.types.is_integer(column.type) or pa.types.is_boolean(column.type):
+                values = column.to_numpy().astype(np.uint64)
+            else:
+                # Strings, which only the small Q2 result has. Polars emits
+                # large_string where the oracle has string, so hash the values.
+                values = np.fromiter(
+                    (zlib.crc32(value.encode()) for value in column.to_pylist()),
+                    dtype=np.uint64,
+                    count=len(column),
+                )
+            hashes = (hashes ^ values) * FNV_PRIME
+        self.rows += table.num_rows
+        self.checksum = (self.checksum + int(hashes.sum(dtype=np.uint64))) % 2**64
 
 
 @dataclass
 class Workload:
     name: str
     readers: int
-    tables: Dict[str, pa.Table]
-    expected: pa.Table
+    # Returns each input's blocks of the given row count.
+    make_blocks: Callable[[int], Dict[str, Iterable[pa.Table]]]
+    # Builds the query from the inputs and the number of join partitions. It
+    # passes the dataset that several consumers read through the given function,
+    # which materializes it in the "manual" variant.
+    build_query: Callable[
+        [
+            Dict[str, ray.data.Dataset],
+            Callable[[ray.data.Dataset], ray.data.Dataset],
+            int,
+        ],
+        ray.data.Dataset,
+    ]
+    input_rows: Dict[str, int]
+    input_bytes: int
+    expected: ResultDigest
 
 
 class ExecutionMetrics(ExecutionCallback):
@@ -96,35 +151,9 @@ class ExecutionMetrics(ExecutionCallback):
         )
 
 
-def canonicalize(table: pa.Table) -> pa.Table:
-    # Polars emits large_string while the independent Arrow oracle uses string.
-    fields = [
-        field.with_type(pa.string())
-        if pa.types.is_large_string(field.type) or pa.types.is_string_view(field.type)
-        else field
-        for field in table.schema
-    ]
-    table = table.cast(pa.schema(fields))
-    return table.select(sorted(table.column_names)).sort_by(
-        [(name, "ascending") for name in sorted(table.column_names)]
-    )
-
-
-def table_digest(table: pa.Table) -> str:
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table.combine_chunks())
-    return hashlib.sha256(sink.getvalue()).hexdigest()
-
-
-def make_join_workload(rows: int, readers: int) -> Workload:
-    ids = np.arange(rows, dtype=np.int64)
-    tables = {
-        "left": pa.table({"id": ids, "left_value": ids * 3 + 1}),
-        "right": pa.table({"id": ids, "right_value": ids * 5 + 2}),
-        "dimension": pa.table({"id": ids, "dimension_value": ids * 7 + 3}),
-    }
-    expected = pa.table(
+def joined_block(ids: np.ndarray) -> pa.Table:
+    """The rows that the join workloads' shared join yields for ``ids``."""
+    return pa.table(
         {
             "id": ids,
             "left_value": ids * 3 + 1,
@@ -132,12 +161,130 @@ def make_join_workload(rows: int, readers: int) -> Workload:
             "dimension_value": ids * 7 + 3,
         }
     )
+
+
+def make_join_workload(
+    name: str,
+    rows: int,
+    readers: int,
+    consume: Callable[[ray.data.Dataset], ray.data.Dataset],
+    expected_blocks: Callable[[np.ndarray], List[pa.Table]],
+) -> Workload:
+    """Make a workload whose consumers read a join of three ``rows``-row inputs.
+
+    Args:
+        name: The workload's name.
+        rows: The number of rows in each input, and in the join.
+        readers: The number of consumers that read the join.
+        consume: Builds the consumers on the joined dataset.
+        expected_blocks: Returns the rows that the consumers yield for the
+            joined rows with the given IDs.
+    """
+
+    def id_blocks(rows_per_block: int) -> Iterator[np.ndarray]:
+        for start in range(0, rows, rows_per_block):
+            yield np.arange(start, min(start + rows_per_block, rows), dtype=np.int64)
+
+    # Generators, so that the driver never holds a whole input.
+    def make_blocks(rows_per_block: int) -> Dict[str, Iterable[pa.Table]]:
+        return {
+            "left": (
+                pa.table({"id": ids, "left_value": ids * 3 + 1})
+                for ids in id_blocks(rows_per_block)
+            ),
+            "right": (
+                pa.table({"id": ids, "right_value": ids * 5 + 2})
+                for ids in id_blocks(rows_per_block)
+            ),
+            "dimension": (
+                pa.table({"id": ids, "dimension_value": ids * 7 + 3})
+                for ids in id_blocks(rows_per_block)
+            ),
+        }
+
+    def build_query(
+        inputs: Dict[str, ray.data.Dataset],
+        reuse: Callable[[ray.data.Dataset], ray.data.Dataset],
+        partitions: int,
+    ) -> ray.data.Dataset:
+        shared = inputs["left"].join(inputs["right"], "inner", partitions, on=("id",))
+        shared = shared.join(inputs["dimension"], "inner", partitions, on=("id",))
+        return consume(reuse(shared))
+
+    expected = ResultDigest()
+    for ids in id_blocks(ORACLE_BLOCK_ROWS):
+        for block in expected_blocks(ids):
+            expected.add(block)
     return Workload(
-        f"shared_join_{readers}" if readers > 1 else "tree",
-        readers,
-        tables,
-        canonicalize(pa.concat_tables([expected] * readers)),
+        name=name,
+        readers=readers,
+        make_blocks=make_blocks,
+        build_query=build_query,
+        input_rows={name: rows for name in ("left", "right", "dimension")},
+        # Two int64 columns in each of the three inputs.
+        input_bytes=3 * 2 * 8 * rows,
+        expected=expected,
     )
+
+
+def make_workloads(rows: int, suppliers: int, partitions: int) -> List[Workload]:
+    # The number of rows that each filter of the filter workloads keeps.
+    kept = rows // 10
+
+    def union(readers: int) -> Callable[[ray.data.Dataset], ray.data.Dataset]:
+        return lambda shared: shared.union(*[shared] * (readers - 1))
+
+    def filtered_blocks(ids: np.ndarray) -> List[pa.Table]:
+        return [joined_block(ids[(ids < kept) | (ids >= rows - kept)])]
+
+    lowest = col("left_value") < 3 * kept + 1
+    return [
+        make_join_workload(
+            "shared_join_2", rows, 2, union(2), lambda ids: [joined_block(ids)] * 2
+        ),
+        make_join_workload(
+            "shared_join_4", rows, 4, union(4), lambda ids: [joined_block(ids)] * 4
+        ),
+        # Each consumer selects its own columns of the join.
+        make_join_workload(
+            "projections",
+            rows,
+            2,
+            lambda shared: shared.select_columns(["id", "left_value"]).join(
+                shared.select_columns(["id", "right_value"]),
+                "inner",
+                partitions,
+                on=("id",),
+            ),
+            lambda ids: [joined_block(ids).select(["id", "left_value", "right_value"])],
+        ),
+        # Each consumer keeps its own tenth of the join. Both filters are on a
+        # column of the same input, so either one can run before the join.
+        make_join_workload(
+            "filters_same_input",
+            rows,
+            2,
+            lambda shared: shared.filter(expr=lowest).union(
+                shared.filter(expr=col("left_value") >= 3 * (rows - kept) + 1)
+            ),
+            filtered_blocks,
+        ),
+        # The same rows, but the filters are on columns of different inputs, so
+        # a shared join can run neither of them before it joins.
+        make_join_workload(
+            "filters_different_inputs",
+            rows,
+            2,
+            lambda shared: shared.filter(expr=lowest).union(
+                shared.filter(expr=col("right_value") >= 5 * (rows - kept) + 2)
+            ),
+            filtered_blocks,
+        ),
+        make_q2_workload(suppliers),
+        make_join_workload(
+            "tree", rows, 1, lambda shared: shared, lambda ids: [joined_block(ids)]
+        ),
+    ]
 
 
 def make_q2_workload(suppliers: int) -> Workload:
@@ -219,31 +366,40 @@ def make_q2_workload(suppliers: int) -> Workload:
         .head(100)
     )
     fields = {field.name: field for table in tables.values() for field in table.schema}
-    expected = pa.Table.from_pandas(
-        reference[Q2_COLUMNS],
-        schema=pa.schema([fields[name] for name in Q2_COLUMNS]),
-        preserve_index=False,
+    expected = ResultDigest()
+    expected.add(
+        pa.Table.from_pandas(
+            reference[Q2_COLUMNS],
+            schema=pa.schema([fields[name] for name in Q2_COLUMNS]),
+            preserve_index=False,
+        )
     )
-    return Workload("q2_shaped", 2, tables, canonicalize(expected))
+
+    def make_blocks(rows_per_block: int) -> Dict[str, Iterable[pa.Table]]:
+        return {
+            name: [
+                table.slice(start, rows_per_block)
+                for start in range(0, table.num_rows, rows_per_block)
+            ]
+            for name, table in tables.items()
+        }
+
+    return Workload(
+        name="q2_shaped",
+        readers=2,
+        make_blocks=make_blocks,
+        build_query=build_q2_query,
+        input_rows={name: table.num_rows for name, table in tables.items()},
+        input_bytes=sum(table.nbytes for table in tables.values()),
+        expected=expected,
+    )
 
 
-def build_query(
-    workload: Workload,
+def build_q2_query(
     inputs: Dict[str, ray.data.Dataset],
-    variant: str,
+    reuse: Callable[[ray.data.Dataset], ray.data.Dataset],
     partitions: int,
 ) -> ray.data.Dataset:
-    if workload.name != "q2_shaped":
-        shared = inputs["left"].join(inputs["right"], "inner", partitions, on=("id",))
-        shared = shared.join(inputs["dimension"], "inner", partitions, on=("id",))
-        if variant == "manual":
-            shared = shared.materialize()
-        return (
-            shared.union(*([shared] * (workload.readers - 1)))
-            if (workload.readers > 1)
-            else shared
-        )
-
     nation_region = (
         inputs["region"]
         .filter(expr=col("r_name") == "EUROPE")
@@ -263,8 +419,7 @@ def build_query(
         on=("n_nationkey",),
         right_on=("s_nationkey",),
     )
-    if variant == "manual":
-        regional = regional.materialize()
+    regional = reuse(regional)
     min_cost = (
         inputs["partsupp"]
         .join(
@@ -337,13 +492,8 @@ def run_case(
     context.custom_execution_callback_classes = [ExecutionMetrics]
     DataContext._set_current(context)
     inputs = {
-        name: ray.data.from_arrow(
-            [
-                table.slice(start, min(args.rows_per_block, table.num_rows - start))
-                for start in range(0, table.num_rows, args.rows_per_block)
-            ]
-        )
-        for name, table in workload.tables.items()
+        name: ray.data.from_arrow_refs([ray.put(block) for block in blocks])
+        for name, blocks in workload.make_blocks(args.rows_per_block).items()
     }
     ExecutionMetrics.records = []
     gc.collect()
@@ -351,24 +501,27 @@ def run_case(
     initial_store = get_memory_info_reply(state).store_stats
     with ObjectStoreMemorySampler(state, interval_s=0.1) as sampler:
         start = time.perf_counter()
-        query = build_query(workload, inputs, variant, args.partitions)
+        query = workload.build_query(
+            inputs,
+            ray.data.Dataset.materialize if variant == "manual" else lambda ds: ds,
+            args.partitions,
+        )
         built = time.perf_counter()
-        batches = []
+        actual = ResultDigest()
+        digest_s = 0.0
         first_batch_s = None
         for batch in query.iter_batches(batch_format="pyarrow", batch_size=None):
             if first_batch_s is None:
                 first_batch_s = time.perf_counter() - start
-            batches.append(batch)
+            digest_start = time.perf_counter()
+            actual.add(batch)
+            digest_s += time.perf_counter() - digest_start
         duration = time.perf_counter() - start
     final_store = get_memory_info_reply(state).store_stats
-    actual = (
-        canonicalize(pa.concat_tables(batches))
-        if batches
-        else workload.expected.slice(0, 0)
-    )
-    if not actual.equals(workload.expected):
+    if actual != workload.expected:
         raise AssertionError(
-            f"{workload.name}/{variant}: output differs from the full-value oracle"
+            f"{workload.name}/{variant}: output {actual} differs from the oracle "
+            f"{workload.expected}"
         )
     stages = ExecutionMetrics.records
     shared_operator_consumers = [
@@ -386,7 +539,8 @@ def run_case(
         "duration_s": duration,
         "build_and_manual_materialize_s": built - start,
         "first_batch_s": first_batch_s,
-        "rows": actual.num_rows,
+        "digest_s": digest_s,
+        "rows": actual.rows,
         "correct": True,
         "shared": bool(shared_operator_consumers),
         "tasks_finished": sum(op["tasks_finished"] for op in operators),
@@ -409,7 +563,7 @@ def run_case(
     }
     print(
         f"{workload.name}/{variant}: {duration:.3f}s, "
-        f"join_tasks={record['join_tasks_finished']}, rows={actual.num_rows}",
+        f"join_tasks={record['join_tasks_finished']}, rows={actual.rows}",
         flush=True,
     )
     return record
@@ -437,6 +591,7 @@ def summarize(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "median_first_batch_s": (
                     statistics.median(first_batches) if first_batches else None
                 ),
+                "median_digest_s": statistics.median(run["digest_s"] for run in runs),
                 "median_join_tasks": statistics.median(
                     run["join_tasks_finished"] for run in runs
                 ),
@@ -494,12 +649,7 @@ def source_metadata() -> Dict[str, Any]:
 
 
 def main(args: argparse.Namespace) -> None:
-    workloads = [
-        make_join_workload(args.rows, 2),
-        make_join_workload(args.rows, 4),
-        make_q2_workload(args.suppliers),
-        make_join_workload(args.rows, 1),
-    ]
+    workloads = make_workloads(args.rows, args.suppliers, args.partitions)
     records = []
     original_context = DataContext.get_current()
     with tempfile.TemporaryDirectory(prefix="ray-cse-") as temp_dir:
@@ -527,18 +677,16 @@ def main(args: argparse.Namespace) -> None:
                 ),
             }
             metadata["timing_scope"] = (
-                "Query construction, manual materialization if any, and final "
-                "batch drain; excludes input generation/put and oracle validation."
+                "Query construction, manual materialization if any, and the final "
+                "batch drain, which checksums each batch (digest_s); excludes "
+                "input generation/put."
             )
             metadata["inputs"] = {
                 workload.name: {
-                    "table_rows": {
-                        name: table.num_rows for name, table in workload.tables.items()
-                    },
-                    "table_bytes": sum(
-                        table.nbytes for table in workload.tables.values()
-                    ),
-                    "reference_sha256": table_digest(workload.expected),
+                    "table_rows": workload.input_rows,
+                    "table_bytes": workload.input_bytes,
+                    "expected_rows": workload.expected.rows,
+                    "expected_checksum": workload.expected.checksum,
                 }
                 for workload in workloads
             }
