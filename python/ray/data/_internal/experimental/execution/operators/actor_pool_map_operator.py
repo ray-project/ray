@@ -126,6 +126,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
     WithheldDeadlock,
     find_withheld_deadlock,
 )
+from ray.data._internal.logical.operators.map_operator import StreamingRepartition
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
@@ -564,17 +565,28 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         return self._moved_outputs_consumer is not None
 
     def _should_move_outputs(self) -> bool:
-        """Whether a task submitted now produces moved outputs.
-
-        A consumer with an ``on_start`` hook (a ``Datasink`` write) may probe
-        its first input's schema in a normal task, which Ray Core refuses for a
-        moved block. So this op copies its outputs until that hook has run,
-        then moves them.
-        """
+        """Whether a task submitted now produces moved outputs: this op has a
+        moved-outputs consumer and it can take moved inputs now
+        (``accepts_moved_inputs``)."""
         consumer = self._moved_outputs_consumer
-        if consumer is None:
-            return False
-        return consumer._on_start is None or consumer._on_start_called
+        return consumer is not None and consumer.accepts_moved_inputs()
+
+    def accepts_moved_inputs(self) -> bool:
+        """Whether this op can take moved inputs now.
+
+        An ``on_start`` hook (a ``Datasink`` write) may probe the first input's
+        schema in a normal task, which Ray Core refuses for a moved block. So
+        an op with one takes moved inputs only once the hook has run; until
+        then its producers copy.
+        """
+        return self._on_start is None or self._on_start_called
+
+    def runs_streaming_repartition(self) -> bool:
+        """Whether this op runs a streaming repartition, alone or fused."""
+        return any(
+            isinstance(logical_op, StreamingRepartition)
+            for logical_op in self._logical_operators
+        )
 
     def set_moved_outputs_consumer(
         self, consumer: Optional["ExperimentalActorPoolMapOperator"]

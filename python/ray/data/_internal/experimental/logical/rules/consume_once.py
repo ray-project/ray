@@ -16,7 +16,6 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.logical.interfaces import Plan, Rule
 from ray.data._internal.logical.interfaces.physical_plan import PhysicalPlan
-from ray.data._internal.logical.operators.map_operator import StreamingRepartition
 from ray.data._internal.logical.rules.eliminate_aggregate_shuffle import (
     EnsureLocalAggregateReadsWholePartitions,
 )
@@ -95,13 +94,13 @@ def _move_consumer(
 
     A consumer with an ``on_start`` hook (a ``Datasink`` write) is allowed: the
     op copies its outputs until the hook has run on the first input
-    (``ExperimentalActorPoolMapOperator._should_move_outputs``).
+    (``ExperimentalActorPoolMapOperator.accepts_moved_inputs``).
 
     Ray Data lineage reconstruction stays correct: it rebuilds a failed task's
     inputs from the seed tasks rather than resubmitting them, and seed inputs
     come from an ``InputDataBuffer`` (``ray.put``), which are never movable.
     """
-    if _is_streaming_repartition(op):
+    if op.runs_streaming_repartition():
         return None
     consumer: PhysicalOperator = op
     while True:
@@ -110,9 +109,10 @@ def _move_consumer(
         (consumer,) = consumer.output_dependencies
         if not isinstance(consumer, UnionOperator):
             break
-    if not isinstance(
-        consumer, ExperimentalActorPoolMapOperator
-    ) or _is_streaming_repartition(consumer):
+    if (
+        not isinstance(consumer, ExperimentalActorPoolMapOperator)
+        or consumer.runs_streaming_repartition()
+    ):
         return None
     return consumer
 
@@ -127,11 +127,3 @@ def _producers(op: PhysicalOperator) -> List[PhysicalOperator]:
         else:
             producers.append(upstream)
     return producers
-
-
-def _is_streaming_repartition(op: PhysicalOperator) -> bool:
-    """Whether ``op`` runs a streaming repartition (alone or fused)."""
-    return any(
-        isinstance(logical_op, StreamingRepartition)
-        for logical_op in op._logical_operators
-    )
