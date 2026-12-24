@@ -71,13 +71,6 @@ class DeltaTableFileSystemHandler(pa_fs.FileSystemHandler):
                 )
             return self._storage
 
-    def equals(self, other) -> bool:
-        return (
-            isinstance(other, DeltaTableFileSystemHandler)
-            and self._table_uri == other._table_uri
-            and self._storage_options == other._storage_options
-        )
-
     def get_type_name(self):
         return "delta"
 

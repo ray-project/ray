@@ -15,7 +15,8 @@ selects the files ``deltalake`` selects:
 - ``''`` stands for null. ``= ''`` matches the null partitions and ``!= ''``
   the others. In an ``in`` list ``''`` matches nothing, and in a ``not in``
   list it makes the condition match nothing, as SQL's ``NOT IN (NULL, ...)``
-  does. No other condition matches a null partition, ``not in`` included.
+  does. An empty ``not in`` list matches every partition, null ones included;
+  no other condition matches a null partition.
 
 A value PyArrow can't cast raises a ``ValueError``, including a few spellings
 ``deltalake`` reads, such as the unpadded date ``'2024-1-2'``. NaN raises too:
