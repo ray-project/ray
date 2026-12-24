@@ -15,10 +15,10 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ray.experimental.sandbox.http.host import SandboxHost
-from ray.experimental.sandbox.http.node_host import SandboxNodeHost
+from ray.experimental.sandbox.http.node_host import SandboxNodeHost, _at_least
 from ray.experimental.sandbox.http.schemas import SandboxAPISettings
 from ray.experimental.sandbox.placement import image_scheduling_strategy
 from ray.util.annotations import PublicAPI
@@ -44,6 +44,16 @@ _NODES_TTL_SECONDS = 30.0
 # Node listings start at most this often: each lookup of an id whose node
 # the last listing lacks needs a new one.
 _MIN_LISTING_SECONDS = 1.0
+# Bounds one probe of a host for room, including the host's lookup and a
+# slab's placement. The host gets what is left of it and takes no share
+# afterwards (see SandboxNodeHost.admit).
+_ADMIT_TIMEOUT_SECONDS = 2.0
+# How many hosts one create asks for room before it turns to Ray for a group
+# of its own, and how long a replica skips a host that answered "full" to a
+# demand no larger. Without them a create on a nearly full cluster would ask
+# every host in turn.
+_MAX_ADMIT_PROBES = 4
+_FULL_HOST_SECONDS = 1.0
 # How long a listing waits for the node hosts to report their sandboxes.
 _LIST_HOSTS_SECONDS = 10.0
 # How long prestart waits for the hosts it started to answer.
@@ -268,6 +278,10 @@ class RayActorHandleResolver:
         # the last one started.
         self._nodes_lock = threading.Lock()
         self._nodes_at = 0.0
+        self._refresh_task: Any = None
+        # Node id -> when this resolver may ask its host for room again, and
+        # the demand the host refused: a smaller one is still worth asking.
+        self._full_hosts: Dict[str, Tuple[float, Dict[str, float]]] = {}
         self._spread = itertools.count()
 
     def _actor_class(self) -> Any:
@@ -305,6 +319,11 @@ class RayActorHandleResolver:
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
         name = f"{NODE_HOST_PREFIX}{node_id}"
+        config = (
+            {"CPU": self._settings.reservation_slab_cpus}
+            if self._settings.reservation_slab_cpus
+            else None,
+        )
         handle = actor_class.options(
             name=name,
             namespace=self._settings.namespace,
@@ -313,7 +332,10 @@ class RayActorHandleResolver:
             num_cpus=0,
             max_concurrency=_NODE_HOST_MAX_CONCURRENCY,
             scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
-        ).remote(self._sandbox_host_class)
+        ).remote(self._sandbox_host_class, *config)
+        # The name may find a host an earlier deployment started, with other
+        # settings: this resolver's apply from now on.
+        handle.configure.remote(*config)
         with self._lock:
             entry = self._node_hosts.setdefault(node_id, (name, handle))
             # Ids on this node then resolve from memory (see cached), even
@@ -326,6 +348,115 @@ class RayActorHandleResolver:
                     prefix: known + (node_id,),
                 }
         return entry
+
+    def _cached_node_host(self, node_id: str) -> Optional[Tuple[str, Any]]:
+        with self._lock:
+            return self._node_hosts.get(node_id)
+
+    async def _admit(
+        self,
+        demand: Dict[str, float],
+        ctor_kwargs: Dict[str, Any],
+        every_host: bool = False,
+    ) -> Optional[HostedSandboxHandle]:
+        """Place a sandbox in some node host's slab, round robin.
+
+        Args:
+            demand: The resources the sandbox requests, such as
+                ``{"CPU": 0.25}``.
+            ctor_kwargs: The ``SandboxHost`` constructor arguments.
+            every_host: Ask every host that hasn't just refused such a
+                demand, rather than stop after ``_MAX_ADMIT_PROBES``.
+
+        Returns:
+            The sandbox's handle, or None if the hosts it asked are full.
+        """
+        nodes = await self._nodes_for_admit()
+        if not nodes:
+            return None
+        start = next(self._spread)
+        full = self._full_hosts
+        probes = 0
+        for i in range(len(nodes)):
+            node_id = nodes[(start + i) % len(nodes)]
+            # The clock is read for each host: a probe can take seconds.
+            until, smallest = full.get(node_id, (0.0, {}))
+            if until > time.monotonic() and _at_least(demand, smallest):
+                continue
+            if probes >= _MAX_ADMIT_PROBES and not every_host:
+                break
+            probes += 1
+            name = _hosted_sandbox_id(node_id)
+            ticket = uuid.uuid4().hex
+            # A host that doesn't answer is skipped whatever the demand.
+            refused: Dict[str, float] = {}
+            try:
+                host_name, host, result = await asyncio.wait_for(
+                    self._probe_host(
+                        node_id,
+                        name,
+                        ticket,
+                        demand,
+                        time.monotonic() + _ADMIT_TIMEOUT_SECONDS,
+                    ),
+                    timeout=_ADMIT_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                if not (
+                    isinstance(exc, asyncio.TimeoutError)
+                    or _is_actor_unavailable(exc)
+                    or _is_actor_gone(exc)
+                    or _is_unschedulable(exc)
+                ):
+                    raise
+            else:
+                if result.get("ok"):
+                    return await self._activate(
+                        host_name, host, name, ticket, ctor_kwargs
+                    )
+                if result.get("error_code") == "exiting":
+                    # Refuses every demand; the node's next host takes them.
+                    self._drop_node_host(node_id, host)
+                else:
+                    refused = demand
+            full[node_id] = (time.monotonic() + _FULL_HOST_SECONDS, refused)
+            if len(full) > 4 * len(nodes):
+                # Nodes that left the cluster since they were marked.
+                self._full_hosts = {
+                    n: mark for n, mark in full.items() if mark[0] > time.monotonic()
+                }
+                full = self._full_hosts
+        return None
+
+    async def _probe_host(
+        self,
+        node_id: str,
+        name: str,
+        ticket: str,
+        demand: Dict[str, float],
+        deadline: float,
+    ) -> Tuple[str, Any, Dict[str, Any]]:
+        host_name, host = self._cached_node_host(node_id) or await asyncio.to_thread(
+            self._node_host, node_id
+        )
+        try:
+            result = await host.admit.remote(
+                name, ticket, demand, deadline - time.monotonic()
+            )
+        except asyncio.CancelledError:
+            # Giving up on the answer doesn't stop the call. The host takes
+            # no share after the deadline it was given, but its clock starts
+            # when the call does, which a host still starting delays.
+            try:
+                host.abort.remote(name, ticket)
+            except Exception:
+                logger.warning("Could not cancel sandbox %s", name, exc_info=True)
+            raise
+        except Exception as exc:
+            if _is_actor_gone(exc) and not _is_actor_unavailable(exc):
+                self._drop_node_host(node_id, host)
+            raise
+        return host_name, host, result
 
     def prestart(self) -> int:
         """Start the host on every node that can run sandboxes (host_mode="node").
@@ -435,6 +566,33 @@ class RayActorHandleResolver:
             self._nodes_at = started
             return nodes
 
+    async def _nodes_for_admit(self) -> Tuple[str, ...]:
+        """``_cpu_nodes`` without leaving the event loop while a list is known.
+
+        A stale list is used once more while one caller refreshes it in a
+        worker thread, so a create never waits for the GCS's node listing.
+        """
+        nodes = self._nodes
+        if not nodes:
+            return await asyncio.to_thread(self._cpu_nodes)
+        if (
+            time.monotonic() - self._nodes_at > _NODES_TTL_SECONDS
+            and not self._nodes_lock.locked()
+            and (self._refresh_task is None or self._refresh_task.done())
+        ):
+            self._refresh_task = asyncio.ensure_future(
+                asyncio.to_thread(self._cpu_nodes)
+            )
+            self._refresh_task.add_done_callback(self._refresh_done)
+        return nodes
+
+    @staticmethod
+    def _refresh_done(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.warning("Could not refresh sandbox nodes: %s", error)
+
     def _spread_node(self) -> str:
         """A node for a sandbox that reserves nothing: round robin over CPU nodes."""
         nodes = self._cpu_nodes()
@@ -527,6 +685,8 @@ class RayActorHandleResolver:
     ) -> HostedSandboxHandle:
         """Reserve the sandbox's resources on a node and add it to its host.
 
+        With ``reservation_slab_cpus``, a sandbox that requests only CPUs
+        first asks hosts for a share of a slab (see ``_admit_or_select``).
         The probe's node is not a reservation: Ray may put the reservation on
         another node, which then had room too. That, a host that has exited
         or is exiting, or one Ray cannot schedule because its node has died,
@@ -536,7 +696,13 @@ class RayActorHandleResolver:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.scheduling_grace_seconds
         while True:
-            node_id = await self._select_node(bundle)
+            if self._settings.reservation_slab_cpus and set(bundle) == {"CPU"}:
+                picked = await self._admit_or_select(bundle, ctor_kwargs)
+                if isinstance(picked, HostedSandboxHandle):
+                    return picked
+                node_id = picked
+            else:
+                node_id = await self._select_node(bundle)
             name = _hosted_sandbox_id(node_id)
             ticket = uuid.uuid4().hex
             host_name, host = await asyncio.to_thread(self._node_host, node_id)
@@ -559,6 +725,32 @@ class RayActorHandleResolver:
                 raise _NoRoomError(reply["message"])
             if reply["error_code"] == "exiting":
                 self._drop_node_host(node_id, host)
+
+    async def _admit_or_select(
+        self, bundle: Dict[str, float], ctor_kwargs: Dict[str, Any]
+    ) -> Union[HostedSandboxHandle, str]:
+        """A sandbox some host admitted into a slab, or else the node a probe
+        task found room on, for a reservation of the sandbox's own."""
+        handle = await self._admit(bundle, ctor_kwargs)
+        if handle is not None:
+            return handle
+        # The individual placement below also signals autoscaling demand.
+        select = asyncio.ensure_future(self._select_node(bundle))
+        try:
+            # While Ray finds no room outside the slabs, a host the probes
+            # above didn't reach may have room in one of its.
+            while True:
+                done, _ = await asyncio.wait({select}, timeout=_FULL_HOST_SECONDS)
+                if done:
+                    return select.result()
+                handle = await self._admit(bundle, ctor_kwargs, every_host=True)
+                if handle is not None:
+                    return handle
+        finally:
+            if not select.cancel() and not select.cancelled():
+                # Already over: reading how keeps asyncio from logging a
+                # failure as never retrieved.
+                select.exception()
 
     async def _activate(
         self,
