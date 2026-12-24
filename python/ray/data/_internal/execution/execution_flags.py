@@ -17,8 +17,9 @@ if TYPE_CHECKING:
 CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD: int = 2
 
 # Each actor's object store budget: the bytes of blocks it may hold in the
-# object store. Today it bounds the actor's outputs: its generator pulls are
-# backpressured once its outputs reach the budget. When unset, a default is
+# object store. Its generator pulls are backpressured once its outputs reach
+# the budget; when its inputs are moved, the inputs its tasks hold count too,
+# and it takes another task only if the budget fits it. When unset, a default is
 # derived per node from ``ACTOR_OBJECT_STORE_FRACTION`` and clamped to
 # [PER_ACTOR_OBJECT_STORE_MIN_BYTES, PER_ACTOR_OBJECT_STORE_MAX_BYTES].
 PER_ACTOR_OBJECT_STORE_BUDGET: Optional[int] = env_integer(

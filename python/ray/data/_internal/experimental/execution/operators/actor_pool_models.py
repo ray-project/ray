@@ -195,6 +195,11 @@ class HeadroomReason(str, Enum):
     # (``relieve_withheld_deadlock``). Given back once the actor holds no
     # withheld outputs.
     WITHHELD_DEADLOCK = "withheld_deadlock"
+    # Undrainable-budget deadlock: an actor's moved inputs and prebuffered
+    # outputs fill its budget, which consuming its outputs can't free
+    # (``relieve_undrainable_budget_deadlock``). Given back once the actor has
+    # no tasks in flight, which releases those inputs.
+    UNDRAINABLE_BUDGET = "undrainable_budget"
 
 
 class HeadroomFunding(str, Enum):
@@ -267,8 +272,8 @@ class _ExperimentalActorState:
     actor_location: NodeIdStr
 
     # Per-actor limits on the blocks the actor holds. ``object_store_budget``
-    # is the live cap on the bytes it holds in the object store (today, its
-    # outputs): it starts at ``default_object_store_budget`` (below), goes up
+    # is the live cap on the bytes it holds in the object store (its outputs,
+    # plus its tasks' inputs when they are moved): it starts at ``default_object_store_budget`` (below), goes up
     # by each escape-hatch grant in ``grants`` and down by what the actor lends
     # (``lent_bytes``). ``max_num_outputs`` caps the number of outputs.
     max_num_outputs: float

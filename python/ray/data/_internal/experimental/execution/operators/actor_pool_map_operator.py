@@ -1422,6 +1422,93 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
 
+    def relieve_undrainable_budget_deadlock(self) -> bool:
+        """Give actors room to pull past their object store budget when their
+        moved inputs and prebuffered outputs fill it.
+
+        Consuming an actor's outputs frees only its pulled outputs. Its moved
+        inputs (``input_bytes_charged_to_object_store_budget``) and prebuffered
+        outputs stay counted until its tasks complete, and a task may need to
+        hand off outputs to complete. Once those two fill the budget, waiting
+        never frees it, so this doesn't wait for the operator's other actors to
+        stall as ``relieve_backpressure_deadlock`` does. Admission gives a task
+        room for its input and one output, but an idle actor takes any input,
+        and the sizes are estimates.
+
+        Each stuck actor is granted the shortfall plus one output from its
+        node's free object store, then its peers' unused budget
+        (``HeadroomFunding.WITHIN_NODE_BUDGET``). On a node where neither can
+        fund any stuck actor and no actor holds such a grant yet, one stuck
+        actor is granted the rest unbacked, accepting the risk of a spill: a
+        node full of stuck actors then works through them one at a time instead
+        of spilling for all of them. A grant is given back once its
+        actor has no tasks in flight, and admission leaves grants out
+        (``_ExperimentalActorPool._fits_another_task``), so the actor takes no
+        new input meanwhile. Returns whether anything was granted.
+        """
+        pool = self.actor_pool
+        reason = HeadroomReason.UNDRAINABLE_BUDGET
+        stuck: List[Tuple[NodeIdStr, ActorId, int]] = []
+        for node_id, states in pool.alive_actor_states_by_node().items():
+            for actor_id in states:
+                input_bytes = pool.input_bytes_charged_to_object_store_budget(actor_id)
+                if input_bytes == 0:
+                    continue
+                counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
+                shortfall_bytes = (
+                    input_bytes
+                    + counts.prebuffered_bytes
+                    - self.object_store_budget_for_actor(actor_id=actor_id)
+                )
+                if shortfall_bytes < 0:
+                    continue
+                num_bytes = int(
+                    math.ceil(
+                        shortfall_bytes
+                        + self.resource_bank.bytes_per_output_estimate(
+                            op=self, node_id=node_id
+                        )
+                    )
+                )
+                stuck.append((node_id, actor_id, num_bytes))
+
+        nodes_with_grant = {
+            node_id
+            for node_id, states in pool.alive_actor_states_by_node().items()
+            if any(pool.holds_headroom(actor_id, reason) for actor_id in states)
+        }
+        granted = False
+        for node_id, actor_id, num_bytes in stuck:
+            if (
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=reason,
+                    num_bytes=num_bytes,
+                    num_outputs=0,
+                    funding=HeadroomFunding.WITHIN_NODE_BUDGET,
+                )
+                > 0
+            ):
+                nodes_with_grant.add(node_id)
+                granted = True
+
+        for node_id, actor_id, num_bytes in stuck:
+            if node_id in nodes_with_grant:
+                continue
+            if (
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=reason,
+                    num_bytes=num_bytes,
+                    num_outputs=0,
+                    funding=HeadroomFunding.IMMEDIATE,
+                )
+                > 0
+            ):
+                nodes_with_grant.add(node_id)
+                granted = True
+        return granted
+
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
         all its drainable outputs are consumed: what is left (withheld plus
@@ -1772,8 +1859,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
         """With low object store, the operator may not have enough budget
         for prebuffered outputs. Returns True if at least one actor with tasks
-        in flight has more budget than its prebuffered outputs; False if every
-        working actor is stalled on them.
+        in flight has more budget than its prebuffered outputs and charged
+        inputs (``input_bytes_charged_to_object_store_budget``); False if every working actor is
+        stalled on them.
 
         Only working actors count: an idle actor (say, one the sizer just
         added) has a full budget and no prebuffered outputs, but its spare
@@ -1794,7 +1882,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     blocks_to_read=self.max_outputs_for_actor(actor_id=actor_id),
                 )
                 usage = TaskPullRequest(
-                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes,
+                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes
+                    + self.actor_pool.input_bytes_charged_to_object_store_budget(
+                        actor_id
+                    ),
                     blocks_to_read=actor_object_store.num_prebuffered_output_blocks,
                 )
                 if limit.all_fields_gt(usage):

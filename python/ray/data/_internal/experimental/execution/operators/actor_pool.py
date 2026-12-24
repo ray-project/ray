@@ -12,7 +12,10 @@
   has fewer than ``max_tasks_in_flight`` in flight
   (``_is_available_for_scheduling``). On the output side each actor carries
   bytes/blocks budgets that bound how much of its generator output may be
-  pulled; the bytes budget is derived per node from object-store capacity,
+  pulled. When its inputs are moved, the bytes budget also counts the inputs
+  its tasks hold, and an actor with tasks in flight takes another only if the
+  budget fits one more input and output. The bytes budget is derived per node
+  from object-store capacity,
   clamped into
   [``PER_ACTOR_OBJECT_STORE_MIN_BYTES``, ``PER_ACTOR_OBJECT_STORE_MAX_BYTES``],
   and can be raised at runtime by ``grant_backpressure_deadlock_headroom`` -- the deadlock
@@ -383,39 +386,108 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return self._slot_seconds
 
     def _is_available_for_scheduling(
-        self, state: _ExperimentalActorState, *, output_backpressured: bool
+        self,
+        state: _ExperimentalActorState,
+        *,
+        output_backpressured: bool,
+        counts: ActorOutputCounts,
     ) -> bool:
         """Whether this actor may accept another task. Used by both scheduling
         heaps (per-node locality and global fallback). The caller passes
-        whether the actor is output-backpressured, which it has just worked
-        out: computing the pull budget is the costly part.
+        whether the actor is output-backpressured and its output counts, which
+        it has just worked out: computing the pull budget is the costly part.
 
         A DRAINING actor never may (the draining gate), nor may an
         output-backpressured one: its outputs cannot move, so a new task could
         not emit, and it only lengthens the actor's drain. Otherwise the actor
         is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
-        flight.
+        flight and, when its inputs are moved, while its object store budget
+        fits another task (``_fits_another_task``).
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled or consumed, and when an
         escape-hatch grant or loan moves its output limit; each of those
         re-syncs the actor (``on_task_submitted``, ``on_task_completed``,
         ``on_object_store_usage_changed``, ``_resync_actor``). The prebuffered
-        estimate also drifts as the op's output statistics change, but only for
-        an actor with tasks in flight, so ``refresh_actor_state`` re-syncs
-        those every step.
+        estimate also drifts as the op's output statistics change, and so does
+        the per-task estimate ``_fits_another_task`` reads, but only for an
+        actor with tasks in flight, so ``refresh_actor_state`` re-syncs those
+        every step.
         """
         if state.status == ActorStatus.DRAINING:
             return False
         if output_backpressured:
             return False
-        return state.num_tasks_in_flight < state.max_tasks_in_flight
+        if state.num_tasks_in_flight >= state.max_tasks_in_flight:
+            return False
+        return self._fits_another_task(state, counts)
+
+    def _fits_another_task(
+        self, state: _ExperimentalActorState, counts: ActorOutputCounts
+    ) -> bool:
+        """Whether an actor whose inputs are moved has object store budget for
+        another task: one input and one output on top of what it holds.
+
+        The sizes are the operator's estimates
+        (``ResourceBankBase.task_bytes_estimate``). Escape-hatch grants are left
+        out: when the backpressure deadlock hatch raises a stuck actor's budget,
+        that lets its tasks pull outputs past the budget, and the actor takes no
+        new input until it is back under. An actor with no tasks in flight
+        always fits, so an input bigger than the budget can't stall the
+        operator; if that task's outputs then can't be pulled, the hatch grants
+        headroom
+        (``ExperimentalActorPoolMapOperator.relieve_undrainable_budget_deadlock``).
+        """
+        if not self._inputs_moved or state.num_tasks_in_flight == 0:
+            return True
+        remaining_bytes = (
+            state.object_store_budget
+            - sum(grant.num_bytes for grant in state.grants)
+            - self._object_store_usage_bytes(state.actor_id, counts)
+        )
+        task = self.resource_bank.task_bytes_estimate(actor_id=state.actor_id)
+        return remaining_bytes >= task.input_bytes + task.output_bytes
+
+    def _object_store_usage_bytes(
+        self, actor_id: ActorId, counts: ActorOutputCounts, *, count_withheld=True
+    ) -> float:
+        """Bytes counted against ``actor_id``'s object store budget: its pulled
+        and prebuffered outputs, plus its inputs when they are moved
+        (``input_bytes_charged_to_object_store_budget``).
+
+        Outputs withheld by lineage reconstruction are part of the pulled
+        outputs; with ``count_withheld=False`` they are left out."""
+        pulled_bytes = counts.pulled_bytes
+        if not count_withheld:
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(0, pulled_bytes - counts.withheld_bytes)
+        return (
+            pulled_bytes
+            + counts.prebuffered_bytes
+            + self.input_bytes_charged_to_object_store_budget(actor_id)
+        )
+
+    def input_bytes_charged_to_object_store_budget(self, actor_id: ActorId) -> int:
+        """Bytes of ``actor_id``'s task inputs counted against its object store
+        budget: all of them when its inputs are moved, else none.
+
+        A moved block's primary copy moves to the consumer: its node pulls the
+        block and pins it until the task completes, and Ray Core frees the
+        producer's copy. So the producer's budget is released at submit
+        (``on_task_submitted``) and the consumer's counts the block instead. A
+        copied input stays primary on its producer, whose budget keeps counting
+        it."""
+        if not self._inputs_moved:
+            return 0
+        state = self._running_state_by_id.get(actor_id)
+        return 0 if state is None else state.num_input_bytes_in_flight
 
     def output_pull_budget(
         self, actor_id: ActorId, *, count_withheld: bool = True
     ) -> TaskPullRequest:
-        """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it.
+        """Remaining per-actor pull budget: limit minus the actor's object store
+        usage (``_object_store_usage_bytes``), clamped at zero. All tasks on an
+        actor share it.
 
         Outputs withheld by lineage reconstruction count as pulled. With
         ``count_withheld=False`` they are left out: the budget the actor would
@@ -430,18 +502,17 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self, actor_id: ActorId, counts: ActorOutputCounts, *, count_withheld: bool
     ) -> TaskPullRequest:
         """``output_pull_budget`` from the actor's output counts."""
-        pulled_bytes = counts.pulled_bytes
         pulled_blocks = counts.pulled_blocks
         if not count_withheld:
             # Withheld outputs are part of the pulled counts; take them out.
             # Clamp at zero so a negative difference can't inflate the budget.
-            pulled_bytes = max(0, pulled_bytes - counts.withheld_bytes)
             pulled_blocks = max(0, pulled_blocks - counts.withheld_blocks)
         max_bytes_to_read = max(
             0.0,
             self.object_store_budget(actor_id=actor_id)
-            - pulled_bytes
-            - counts.prebuffered_bytes,
+            - self._object_store_usage_bytes(
+                actor_id, counts, count_withheld=count_withheld
+            ),
         )
         # NOTE: This can go below 0 when the user specified a max_output_per_actor
         # less than _generator_backpressure_num_objects
@@ -471,11 +542,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             return actor_id in self._output_backpressured_ids
         return actor_id in self._output_backpressured_ids_without_withheld
 
-    def _recompute_output_backpressure(self, actor_id: ActorId) -> Tuple[bool, bool]:
+    def _recompute_output_backpressure(
+        self, actor_id: ActorId, counts: ActorOutputCounts
+    ) -> Tuple[bool, bool]:
         """Whether ``actor_id`` is output-backpressured with withheld outputs
         counted, and with them left out, from one read of its object store
-        use."""
-        counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
+        use (``counts``)."""
         zero = TaskPullRequest.zero()
         counted = not self._pull_budget(
             actor_id, counts, count_withheld=True
@@ -518,8 +590,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         output-backpressured, with and without withheld outputs, for
         ``is_output_backpressured`` and the counts.
         """
+        counts = self.resource_bank.get_actor_output_counts(actor_id=state.actor_id)
         output_backpressured, without_withheld = self._recompute_output_backpressure(
-            state.actor_id
+            state.actor_id, counts
         )
         for ids, backpressured in (
             (self._output_backpressured_ids, output_backpressured),
@@ -530,7 +603,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             else:
                 ids.discard(state.actor_id)
         if self._is_available_for_scheduling(
-            state, output_backpressured=output_backpressured
+            state, output_backpressured=output_backpressured, counts=counts
         ):
             rank = _ExperimentalActorRank(
                 num_tasks_in_flight=state.num_tasks_in_flight,
@@ -703,9 +776,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Moved inputs are withdrawn now even when remote: Ray Core frees the
         # producer's copy once this actor's node pulls the block, so the
         # producer's budget is released at submit time, ahead of the actual
-        # free. The bank is eventually consistent with the object store here;
-        # the window is the cross-node pull, which grows while the consumer
-        # node's object store is full.
+        # free, and this actor's budget counts it from now until the task
+        # completes (``input_bytes_charged_to_object_store_budget``). The bank is eventually
+        # consistent with the object store here; the window is the cross-node
+        # pull, which grows while the consumer node's object store is full.
         target_node_id = state.actor_location
         for entry in input_bundle.blocks:
             if self._inputs_moved or not is_cross_node_transfer(
@@ -867,6 +941,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             # last task keeps its status; it is not schedulable.
             if state.status is ActorStatus.ACTIVE:
                 self._set_status(state, ActorStatus.IDLE)
+            # Its tasks' inputs are released, so it no longer needs room past
+            # them.
+            self.release_output_headroom(
+                state.actor_id, reason_filter=HeadroomReason.UNDRAINABLE_BUDGET
+            )
         self._update_busy_slots(state)
 
         # Reconcile both heaps: the completed task decreased
@@ -1911,8 +1990,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             )
             unused_by_lender[lender.actor_id] = int(
                 lender.object_store_budget
-                - lender_counts.pulled_bytes
-                - lender_counts.prebuffered_bytes
+                - self._object_store_usage_bytes(lender.actor_id, lender_counts)
             )
         # Draining peers lend first: their budget is leaving the node anyway,
         # so the loan costs nothing that stays. Then the most unused, so a
