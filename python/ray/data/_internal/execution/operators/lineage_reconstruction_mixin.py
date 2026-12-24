@@ -415,6 +415,12 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 ready_plan_ids.append(reconstruction_plan_id)
             if not ready_plan_ids:
                 continue
+            # Every plan needs the same rows from the child, so the release serves
+            # the other plans still waiting on it too, instead of running the child
+            # again for each of them later.
+            absorbed_blocks = self._absorb_plans_waiting_on_child(
+                child_task_id, ready_plan_ids
+            )
 
             # Pop the child reconstruction task's blocks from every ready plan. Plans that shared a parent's
             # reconstruction task hold the same blocks. Otherwise each plan holds its own copy of
@@ -448,24 +454,28 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 if self._has_external_consumer
                 else self._consumer_of(child_task_id)
             )
+            served_plan_ids = [*ready_plan_ids, *absorbed_blocks]
+            absorbed = list(absorbed_blocks.values())
             if consumer is not None and consumer.join_queued_reconstruction_task(
-                child_task_id, ready_plan_ids
+                child_task_id, served_plan_ids
             ):
                 self._drop_withheld_outputs(
-                    blocks_per_plan,
+                    blocks_per_plan + absorbed,
                     queued=consumer._queued_input_block_ids.get(
                         child_task_id, frozenset()
                     ),
                 )
                 continue
-            self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])
+            self._drop_withheld_outputs(
+                blocks_per_plan[1:] + absorbed, kept=blocks_per_plan[0]
+            )
             # Create a complete RefBundle containing all reconstruction blocks withheld for a child reconstruction task,
             # stamp it with the child reconstruction task's lineage task ID and every plan it serves.
             inputs = replace(
                 RefBundle.merge_ref_bundles(blocks_per_plan[0]),
                 reconstruction_stamp=ReconstructionStamp(
                     lineage_task_id=child_task_id,
-                    reconstruction_plan_ids=frozenset(ready_plan_ids),
+                    reconstruction_plan_ids=frozenset(served_plan_ids),
                 ),
             )
             if consumer is not None:
@@ -478,6 +488,60 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 )
             # Add to the output queue of the current task
             self._enqueue_reconstruction_output(inputs, task_index)
+
+    def _absorb_plans_waiting_on_child(
+        self,
+        child_task_id: LineageTaskId,
+        ready_plan_ids: List[ReconstructionPlanId],
+    ) -> Dict[ReconstructionPlanId, List[RefBundle]]:
+        """Make the release of ``child_task_id`` for ``ready_plan_ids`` serve every
+        other plan still waiting on the child's input.
+
+        A plan whose input for the child completes after the child was released
+        would otherwise release it again, re-running the child on the blocks
+        it shares with the released plans. A moved block can't be passed to a
+        second task, and the second run repeats the child's work.
+
+        Each absorbed plan's still-owed inputs of the child are registered as
+        queued, so the parents' outputs for them are pruned when produced, and
+        the ones already withheld are popped for the caller to drop. A plan is
+        absorbed only when every input it still owes comes from this
+        operator, which holds all of its withheld blocks for the child.
+
+        Args:
+            child_task_id: The lineage task ID of the child being released.
+            ready_plan_ids: The plans whose whole input set for the child is held.
+
+        Returns:
+            A mapping of each absorbed plan ID to its withheld blocks for the child
+            popped from ``_reconstruction_outputs``.
+        """
+        lineage_tracker = self._lineage_tracker
+        assert lineage_tracker is not None
+        absorbed: Dict[ReconstructionPlanId, List[RefBundle]] = {}
+        for reconstruction_plan_id, owed in sorted(
+            lineage_tracker.get_plans_owing_child(child_task_id).items()
+        ):
+            if reconstruction_plan_id in ready_plan_ids or not all(
+                self.owns_data_task(parent_block_dependency.parent_lineage_task_id)
+                for parent_block_dependency in owed
+            ):
+                continue
+            held = self._reconstruction_outputs.get(reconstruction_plan_id, {})
+            absorbed[reconstruction_plan_id] = [
+                held.pop(parent_block_dependency)
+                for parent_block_dependency in owed
+                if parent_block_dependency in held
+            ]
+            if reconstruction_plan_id in self._reconstruction_outputs and not held:
+                del self._reconstruction_outputs[reconstruction_plan_id]
+            for parent_block_dependency in owed:
+                lineage_tracker.register_block_queued(
+                    parent_block_dependency.parent_lineage_task_id,
+                    parent_block_dependency.output_index,
+                    reconstruction_plan_id,
+                )
+        return absorbed
 
     def _drop_withheld_outputs(
         self,
