@@ -1,8 +1,34 @@
 import copy
 import math
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from ray.serve.config import AutoscalingContext
+
+
+def normalize_context_for_gang_scaling(
+    ctx: AutoscalingContext, gang_size: Optional[int]
+) -> AutoscalingContext:
+    """Preserve a base policy's logical 1 -> 0 transition for single-gang targets."""
+    if (
+        gang_size is not None
+        and gang_size > 1
+        and ctx.config is not None
+        and ctx.config.min_replicas == 0
+        and ctx.target_num_replicas == gang_size
+    ):
+        ctx = copy.copy(ctx)
+        ctx.target_num_replicas = 1
+    return ctx
+
+
+def round_up_to_gang_size(
+    num_replicas: Union[int, float], gang_size: Optional[int]
+) -> int:
+    """Round a positive replica count up to the next multiple of gang_size."""
+    num_replicas = math.ceil(num_replicas)
+    if gang_size is not None and gang_size > 1 and num_replicas > 0:
+        return math.ceil(num_replicas / gang_size) * gang_size
+    return num_replicas
 
 
 class GangSchedulingAutoscalingPolicy:
@@ -29,18 +55,6 @@ class GangSchedulingAutoscalingPolicy:
         self._gang_size = gang_size
 
     def __call__(self, ctx: AutoscalingContext) -> Tuple[int, Dict[str, Any]]:
-        # Preserve the base policy's final logical 1 -> 0 transition.
-        if (
-            ctx.config is not None
-            and ctx.config.min_replicas == 0
-            and ctx.target_num_replicas == self._gang_size
-        ):
-            ctx = copy.copy(ctx)
-            ctx.target_num_replicas = 1
-
+        ctx = normalize_context_for_gang_scaling(ctx, self._gang_size)
         num_replicas, policy_state = self._base_scaling_policy(ctx)
-
-        if self._gang_size > 1 and num_replicas > 0:
-            num_replicas = math.ceil(num_replicas / self._gang_size) * self._gang_size
-
-        return num_replicas, policy_state
+        return round_up_to_gang_size(num_replicas, self._gang_size), policy_state
