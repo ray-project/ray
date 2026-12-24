@@ -165,7 +165,8 @@ class LocalObjectManager : public LocalObjectManagerInterface {
   void FlushFreeObjects() override;
 
   /// Returns true if the object has been marked for deletion through the
-  /// eviction notification.
+  /// eviction notification, or if it was freed but its entry is still waiting
+  /// for spill cleanup.
   bool ObjectPendingDeletion(const ObjectID &object_id) override;
 
   /**
