@@ -561,6 +561,15 @@ DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING: bool = env_bool(
     "RAY_DATA_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING", True
 )
 
+# How many times in a row an actor-only task whose actor is killed for running
+# out of memory is reconstructed. Each kill up to this many attempts
+# reconstructing the task. If the task keeps failing due to OOMs past this many
+# reconstructions in a row, the dataset fails. This is to avoid infinite
+# reconstruction loops. 0 turns the reconstruction off. Applicable only for the actor backend.
+DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES: int = env_integer(
+    "RAY_DATA_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES", 2
+)
+
 
 DEFAULT_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO: float = env_float(
     "RAY_DATA_DOWNSTREAM_CAPACITY_BACKPRESSURE_RATIO", 2.0
@@ -1145,6 +1154,13 @@ class DataContext:
             tasks Ray Core runs to reconstruct lost objects toward an operator's
             reported resource usage. When disabled, those tasks occupy resources
             that backpressure doesn't know about.
+        lineage_reconstruction_max_consecutive_oom_retries: On the actor-only
+            backend with Ray Data lineage reconstruction, how many times in a
+            row a task whose actor is killed for running out of memory is rerun
+            via reconstruction. The next kill fails the dataset. The count
+            resets when an attempt of the task completes, or fails for another
+            reason, like a lost node. Default is 2. Set to 0 to fail on the
+            first kill, as without lineage reconstruction.
         enforce_schemas: Whether to enforce schema consistency across dataset operations.
         pandas_block_ignore_metadata: Whether to ignore pandas metadata when converting
             between Arrow and pandas formats for better type inference.
@@ -1412,6 +1428,9 @@ class DataContext:
 
     enable_lineage_reconstruction_resource_accounting: bool = (
         DEFAULT_ENABLE_LINEAGE_RECONSTRUCTION_RESOURCE_ACCOUNTING
+    )
+    lineage_reconstruction_max_consecutive_oom_retries: int = (
+        DEFAULT_LINEAGE_RECONSTRUCTION_MAX_CONSECUTIVE_OOM_RETRIES
     )
 
     enforce_schemas: bool = DEFAULT_ENFORCE_SCHEMAS

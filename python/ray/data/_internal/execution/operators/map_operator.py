@@ -935,11 +935,19 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             operator_name=self.name,
             lineage_task_id=lineage_task_id,
             reconstruction_plan_ids=reconstruction_plan_ids,
+            recovers_out_of_memory=self._lineage_recovers_out_of_memory(),
         )
         self._metrics.on_task_submitted(
             task_index, inputs, task_id=data_task.get_task_id()
         )
         self._data_tasks[task_index] = data_task
+
+    def _lineage_recovers_out_of_memory(self) -> bool:
+        """Whether lineage reconstruction re-runs this operator's tasks when
+        their worker is killed for running out of memory. Off by default: on
+        the task backend, Ray Core retries tasks killed for running out of
+        memory."""
+        return False
 
     def _submit_metadata_task(
         self, result_ref: ObjectRef, task_done_callback: Callable[[], None]
