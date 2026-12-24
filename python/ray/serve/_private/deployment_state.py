@@ -2532,15 +2532,18 @@ class DeploymentReplica:
 
     def check_ready_to_stop(self) -> bool:
         """Whether graceful shutdown completed or its deadline expired, without killing."""
-        return (
-            self._actor.check_stopped(kill_actor=False)
-            or time.time() >= self._shutdown_deadline
+        return time.time() >= self._shutdown_deadline or self._actor.check_stopped(
+            kill_actor=False
         )
 
     def check_stopped(self) -> bool:
         """Check if the replica has finished stopping."""
-        if self._actor.check_stopped():
-            return True
+        try:
+            if self._actor.check_stopped():
+                return True
+        except Exception:
+            # A failed poll must not bypass the force-stop deadline.
+            logger.exception("Failed to poll actor shutdown for %s.", self.replica_id)
 
         timeout_passed = time.time() >= self._shutdown_deadline
         if timeout_passed:

@@ -5829,12 +5829,16 @@ def test_stop_failure_keeps_batch_tracked(mock_deployment_state_manager):
     assert ds._rank_manager.has_replica_rank(first.replica_id.unique_id)
     assert not ds._rank_manager.has_replica_rank(second.replica_id.unique_id)
 
-    timer.advance(first._actor.graceful_shutdown_timeout_s - 0.1)
-    ds._check_and_update_transitioning_replicas()
-    assert first._actor.force_stopped_counter == 0
-    timer.advance(0.2)
-    ds._check_and_update_transitioning_replicas()
-    assert first._actor.force_stopped_counter == 1
+    with patch.object(
+        first._actor, "check_stopped", side_effect=RuntimeError("poll failed")
+    ):
+        timer.advance(first._actor.graceful_shutdown_timeout_s - 0.1)
+        ds._check_and_update_transitioning_replicas()
+        assert first._actor.force_stopped_counter == 0
+        timer.advance(0.2)
+        ds._check_and_update_transitioning_replicas()
+        assert first._actor.force_stopped_counter == 1
+    assert ds._replicas.get([ReplicaState.STOPPING]) == [first]
     assert ds._rank_manager.has_replica_rank(first.replica_id.unique_id)
     first._actor.set_done_stopping()
     ds._check_and_update_transitioning_replicas()
@@ -10170,7 +10174,7 @@ class TestScaleDeploymentGangReplicas:
 
     def test_gang_downscale_stops_complete_gangs(self, mock_deployment_state_manager):
         """Downscaling a gang deployment stops complete gangs and recovers to healthy."""
-        create_dsm, _, _, _ = mock_deployment_state_manager
+        create_dsm, timer, _, _ = mock_deployment_state_manager
         dsm: DeploymentStateManager = create_dsm(
             create_placement_group_fn_override=lambda *args, **kwargs: Mock(),
         )
@@ -10229,6 +10233,19 @@ class TestScaleDeploymentGangReplicas:
             dsm.update()
         assert ds._replicas.get([ReplicaState.STOPPING]) == stopping
         assert all(not replica._actor.killed for replica in stopping)
+
+        # A persistent actor poll failure must not block the gang past its deadline.
+        with patch.object(
+            stopping[0]._actor, "check_stopped", side_effect=RuntimeError("poll failed")
+        ):
+            dsm.update()
+            assert all(not replica._actor.killed for replica in stopping)
+            timer.advance(stopping[0]._actor.graceful_shutdown_timeout_s + 0.1)
+            dsm.update()
+            assert all(
+                replica._actor.force_stopped_counter == 1 for replica in stopping
+            )
+            assert ds._replicas.get([ReplicaState.STOPPING]) == stopping
 
         # Complete stopping and verify recovery to HEALTHY
         for replica in ds._replicas.get([ReplicaState.STOPPING]):
