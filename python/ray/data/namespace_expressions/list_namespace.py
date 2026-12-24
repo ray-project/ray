@@ -73,6 +73,169 @@ def _validate_nested_list(arr_type: pyarrow.DataType) -> None:
         )
 
 
+def _list_element_negative(arr: pyarrow.Array, index: int) -> pyarrow.Array:
+    """Extract element at a negative index from each list row."""
+    arr = _ensure_array(arr)
+    arr_type = arr.type
+    if not _is_list_like(arr_type):
+        raise pyarrow.lib.ArrowNotImplementedError(
+            f"Function 'list_element' has no kernel matching input types ({arr_type})"
+        )
+
+    n_rows = len(arr)
+    if n_rows == 0:
+        return pyarrow.array([], type=arr_type.value_type)
+
+    if pyarrow.types.is_fixed_size_list(arr_type):
+        list_size = arr_type.list_size
+        resolved_index = list_size + index
+        if resolved_index < 0:
+            if arr.null_count == n_rows:
+                return pyarrow.nulls(n_rows, type=arr_type.value_type)
+            raise pyarrow.lib.ArrowInvalid(
+                f"Index {index} is out of bounds: should be in [{-list_size}, {list_size})"
+            )
+        return pc.list_element(arr, resolved_index)
+
+    lengths = pc.list_value_length(arr)
+    is_null = arr.is_null()
+    safe_lengths = pc.cast(pc.fill_null(lengths, 0), pyarrow.int64())
+
+    oob = pc.and_not(pc.less(safe_lengths, -index), is_null)
+    if pc.any(oob).as_py():
+        first_oob = pc.index(oob, True).as_py()
+        first_len = safe_lengths[first_oob].as_py()
+        raise pyarrow.lib.ArrowInvalid(
+            f"Index {index} is out of bounds: should be in [{-first_len}, {first_len})"
+        )
+
+    flat = pc.list_flatten(arr)
+    if len(flat) == 0:
+        return pyarrow.nulls(n_rows, type=arr_type.value_type)
+
+    starts = _counts_to_offsets(safe_lengths)[:-1]
+    positions = pc.if_else(
+        is_null,
+        pyarrow.scalar(None, type=pyarrow.int64()),
+        pc.add(starts, pc.add(safe_lengths, index)),
+    )
+    return pc.take(flat, positions)
+
+
+def _list_slice_negative(
+    arr: pyarrow.Array,
+    start: int | None,
+    stop: int | None,
+    step: int,
+) -> pyarrow.Array:
+    """Slice each list row when start or stop is negative."""
+    if step < 1:
+        raise pyarrow.lib.ArrowInvalid(
+            f"`step` must be greater than or equal to 1, got: {step}"
+        )
+
+    arr = _ensure_array(arr)
+    arr_type = arr.type
+    if not _is_list_like(arr_type):
+        raise pyarrow.lib.ArrowNotImplementedError(
+            f"Function 'list_slice' has no kernel matching input types ({arr_type})"
+        )
+
+    if pyarrow.types.is_fixed_size_list(arr_type):
+        list_size = arr_type.list_size
+        resolved_start = (
+            0
+            if start is None
+            else (max(0, list_size + start) if start < 0 else min(list_size, start))
+        )
+        resolved_stop = (
+            list_size
+            if stop is None
+            else (max(0, list_size + stop) if stop < 0 else min(list_size, stop))
+        )
+        if resolved_start > resolved_stop:
+            resolved_stop = resolved_start
+        return pc.list_slice(arr, start=resolved_start, stop=resolved_stop, step=step)
+
+    n_rows = len(arr)
+    if n_rows == 0:
+        return arr.slice(0, 0)
+
+    lengths_arr = pc.list_value_length(arr)
+    is_null_np = arr.is_null().to_numpy(zero_copy_only=False)
+    lengths_np = pc.cast(pc.fill_null(lengths_arr, 0), pyarrow.int64()).to_numpy(
+        zero_copy_only=False
+    )
+
+    if start is None:
+        starts_np = np.zeros(n_rows, dtype=np.int64)
+    elif start < 0:
+        starts_np = np.maximum(0, lengths_np + start)
+    else:
+        starts_np = np.minimum(lengths_np, start)
+
+    if stop is None:
+        stops_np = lengths_np
+    elif stop < 0:
+        stops_np = np.maximum(0, lengths_np + stop)
+    else:
+        stops_np = np.minimum(lengths_np, stop)
+
+    spans_np = np.maximum(0, stops_np - starts_np)
+    counts_np = np.where(is_null_np, 0, (spans_np + step - 1) // step).astype(np.int64)
+
+    out_offsets = np.empty(n_rows + 1, dtype=np.int64)
+    out_offsets[0] = 0
+    np.cumsum(counts_np, out=out_offsets[1:])
+
+    flat = pc.list_flatten(arr)
+    total = int(out_offsets[-1])
+    if total == 0:
+        sliced_values = flat.slice(0, 0)
+    else:
+        row_starts = np.empty(n_rows, dtype=np.int64)
+        row_starts[0] = 0
+        if n_rows > 1:
+            np.cumsum(lengths_np[:-1], out=row_starts[1:])
+        row_ids = np.repeat(np.arange(n_rows, dtype=np.int64), counts_np)
+        within_row = np.arange(total, dtype=np.int64) - np.repeat(
+            out_offsets[:-1], counts_np
+        )
+        flat_indices = row_starts[row_ids] + starts_np[row_ids] + within_row * step
+        sliced_values = pc.take(flat, pyarrow.array(flat_indices, type=pyarrow.int64()))
+
+    null_mask = arr.is_null() if arr.null_count else None
+    if pyarrow.types.is_list(arr_type):
+        return pyarrow.ListArray.from_arrays(
+            pyarrow.array(out_offsets, type=pyarrow.int32()),
+            sliced_values,
+            type=arr_type,
+            mask=null_mask,
+        )
+    if pyarrow.types.is_large_list(arr_type):
+        return pyarrow.LargeListArray.from_arrays(
+            pyarrow.array(out_offsets, type=pyarrow.int64()),
+            sliced_values,
+            type=arr_type,
+            mask=null_mask,
+        )
+    if hasattr(pyarrow.types, "is_list_view") and pyarrow.types.is_list_view(arr_type):
+        return pyarrow.ListViewArray.from_arrays(
+            pyarrow.array(out_offsets[:-1], type=pyarrow.int32()),
+            pyarrow.array(counts_np, type=pyarrow.int32()),
+            sliced_values,
+            type=arr_type,
+            mask=null_mask,
+        )
+    return pyarrow.LargeListViewArray.from_arrays(
+        pyarrow.array(out_offsets[:-1], type=pyarrow.int64()),
+        pyarrow.array(counts_np, type=pyarrow.int64()),
+        sliced_values,
+        type=arr_type,
+        mask=null_mask,
+    )
+
+
 @dataclass
 class _ListNamespace:
     """Namespace for list operations on expression columns.
@@ -100,7 +263,7 @@ class _ListNamespace:
             self._expr
         )
 
-    def __getitem__(self, key: Union[int, slice]) -> "PyArrowComputeUDFExpr":
+    def __getitem__(self, key: Union[int, slice]) -> "UDFExpr":
         """Get element or slice using bracket notation.
 
         Args:
@@ -123,7 +286,7 @@ class _ListNamespace:
                 f"List indices must be integers or slices, not {type(key).__name__}"
             )
 
-    def get(self, index: int) -> "PyArrowComputeUDFExpr":
+    def get(self, index: int) -> "UDFExpr":
         """Get element at the specified index from each list.
 
         Args:
@@ -135,12 +298,16 @@ class _ListNamespace:
         return_dtype = DataType(object)
         if self._expr.data_type.is_arrow_type():
             arrow_type = self._expr.data_type.to_arrow_dtype()
-            if (
-                pyarrow.types.is_list(arrow_type)
-                or pyarrow.types.is_large_list(arrow_type)
-                or pyarrow.types.is_fixed_size_list(arrow_type)
-            ):
+            if _is_list_like(arrow_type):
                 return_dtype = DataType.from_arrow(arrow_type.value_type)
+
+        if index < 0:
+
+            @pyarrow_udf(return_dtype=return_dtype)
+            def _list_get_negative(arr: pyarrow.Array) -> pyarrow.Array:
+                return _list_element_negative(arr, index)
+
+            return _list_get_negative(self._expr)
 
         return _create_pyarrow_compute_udf(pc.list_element, return_dtype)(
             self._expr, index
@@ -148,22 +315,33 @@ class _ListNamespace:
 
     def slice(
         self, start: int | None = None, stop: int | None = None, step: int | None = None
-    ) -> "PyArrowComputeUDFExpr":
+    ) -> "UDFExpr":
         """Slice each list.
 
         Args:
-            start: Start index (inclusive). Defaults to 0.
-            stop: Stop index (exclusive). Defaults to list length.
-            step: Step size. Defaults to 1.
+            start: Start index (inclusive). Negative indices count from the end.
+                Defaults to 0.
+            stop: Stop index (exclusive). Negative indices count from the end.
+                Defaults to list length.
+            step: Step size (must be >= 1). Defaults to 1.
 
         Returns:
             Expression that extracts a slice from each list.
         """
+        resolved_step = 1 if step is None else step
+        if (start is not None and start < 0) or (stop is not None and stop < 0):
+
+            @pyarrow_udf(return_dtype=self._expr.data_type)
+            def _list_slice_neg(arr: pyarrow.Array) -> pyarrow.Array:
+                return _list_slice_negative(arr, start, stop, resolved_step)
+
+            return _list_slice_neg(self._expr)
+
         return _create_pyarrow_compute_udf(pc.list_slice, self._expr.data_type)(
             self._expr,
             start=0 if start is None else start,
             stop=stop,
-            step=1 if step is None else step,
+            step=resolved_step,
         )
 
     def sort(
