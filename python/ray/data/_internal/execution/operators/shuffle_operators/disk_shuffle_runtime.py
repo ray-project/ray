@@ -1151,29 +1151,32 @@ class _RunIndex(NamedTuple):
     lengths: "np.ndarray"
     key_columns: Dict[str, Union["np.ndarray", pa.Array]]
     has_nulls: Dict[str, bool]
+    null_masks: Dict[str, Optional["np.ndarray"]]
 
 
 def _read_run_index(run_path: str) -> _RunIndex:
     """Read back ``_write_run_index``."""
-    from ray.data.block import BlockColumnAccessor
+    from ray.data._internal.table_block import _to_search_column
 
     with open(run_path + _RUN_INDEX_SUFFIX, "rb") as f:
         index = _read_ipc(f.read(), None)
     num_key_columns = index.num_columns - 2
-    key_columns, has_nulls = {}, {}
+    key_columns, has_nulls, null_masks = {}, {}, {}
     for name in index.column_names[:num_key_columns]:
         column = index.column(name)
         column = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
-        values = BlockColumnAccessor.for_column(column).to_numpy()
+        values, null_mask = _to_search_column(column)
         key_columns[name] = column if values.dtype == object else values
         has_nulls[name] = column.null_count > 0 or (
             values.dtype.kind == "f" and bool(np.isnan(values).any())
         )
+        null_masks[name] = null_mask
     return _RunIndex(
         offsets=index.column(num_key_columns).to_numpy(),
         lengths=index.column(num_key_columns + 1).to_numpy(),
         key_columns=key_columns,
         has_nulls=has_nulls,
+        null_masks=null_masks,
     )
 
 
@@ -1194,6 +1197,7 @@ def _first_keys_before(
     has_nulls: List[bool],
     bound: Tuple,
     descending: List[bool],
+    null_masks: Optional[List[Optional["np.ndarray"]]] = None,
 ) -> int:
     """How many of a run's chunk first keys sort before ``bound``.
 
@@ -1206,15 +1210,26 @@ def _first_keys_before(
     from ray.data._internal.util import find_insertion_index
 
     if all(isinstance(column, np.ndarray) for column in key_columns):
-        return find_insertion_index(key_columns, bound, descending, has_nulls=has_nulls)
+        return find_insertion_index(
+            key_columns,
+            bound,
+            descending,
+            has_nulls=has_nulls,
+            null_masks=null_masks,
+        )
     left, right = 0, len(key_columns[0])
-    for column, has_null, value, desc in zip(key_columns, has_nulls, bound, descending):
+    for col_idx, (column, has_null, value, desc) in enumerate(
+        zip(key_columns, has_nulls, bound, descending)
+    ):
         if left == right:
             return right
         if isinstance(column, np.ndarray):
             # The steps of ``find_insertion_index`` for one column.
             view = column[left:right]
-            if has_null:
+            null_mask = null_masks[col_idx] if null_masks is not None else None
+            if null_mask is not None:
+                view = view[: np.searchsorted(null_mask[left:right], True)]
+            elif has_null:
                 view = view[~pd.isna(view)]
             if value is None:
                 return left + len(view)
@@ -1336,10 +1351,15 @@ class _KeyRange:
         columns = self._sort_key.get_columns()
         key_columns = [index.key_columns[column] for column in columns]
         has_nulls = [index.has_nulls[column] for column in columns]
+        null_masks = [index.null_masks[column] for column in columns]
 
         def chunks_before(bound: Tuple) -> int:
             return _first_keys_before(
-                key_columns, has_nulls, bound, self._sort_key.get_descending()
+                key_columns,
+                has_nulls,
+                bound,
+                self._sort_key.get_descending(),
+                null_masks=null_masks,
             )
 
         start = 0 if self._lower is None else max(0, chunks_before(self._lower) - 1)
