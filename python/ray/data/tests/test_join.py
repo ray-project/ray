@@ -2711,6 +2711,70 @@ def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus)
     ]
 
 
+@pytest.mark.parametrize("join_type", [jt.value for jt in JoinType])
+def test_join_null_keys(ray_start_regular_shared_2_cpus, join_type):
+    nan = float("nan")
+    # Rows with a null in either key never match; NaN keys do.
+    left = ray.data.from_arrow(
+        pa.table(
+            {
+                "a": [1.0, nan, None, 2.0, None, 5.0],
+                "b": [1, 1, 1, None, None, 5],
+                "l": [0, 1, 2, 3, 4, 5],
+            }
+        )
+    )
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "a": [1.0, nan, None, 2.0, None, 6.0],
+                "b": [1, 1, 1, None, None, 6],
+                "r": [10, 11, 12, 13, 14, 15],
+            }
+        )
+    )
+    rows = left.join(
+        right, join_type=join_type, on=("a", "b"), num_partitions=4
+    ).take_all()
+
+    matched = {(0, 10), (1, 11)}
+    left_only = {(i, None) for i in range(2, 6)}
+    right_only = {(None, i) for i in range(12, 16)}
+    expected = {
+        "inner": matched,
+        "left_outer": matched | left_only,
+        "right_outer": matched | right_only,
+        "full_outer": matched | left_only | right_only,
+        "left_semi": {(0, None), (1, None)},
+        "right_semi": {(None, 10), (None, 11)},
+        "left_anti": left_only,
+        "right_anti": right_only,
+    }[join_type]
+    assert len(rows) == len(expected)
+    assert {(row.get("l"), row.get("r")) for row in rows} == expected
+
+
+def test_join_all_null_keys_with_unknown_schema(
+    ray_start_regular_shared_2_cpus, hash_shuffle_version
+):
+    if hash_shuffle_version != ShuffleStrategy.SHUFFLE_V2:
+        pytest.skip("Null keys are only dropped before the shuffle by shuffle V2")
+
+    left = ray.data.from_arrow(pa.table({"k": [1, 2], "l": [1, 2]}))
+    right = ray.data.from_arrow(
+        pa.table({"k": pa.nulls(2, pa.int64()), "r": [3, 4]})
+    ).map_batches(lambda batch: batch, batch_format="pyarrow")
+    rows = left.join(
+        right, join_type="left_outer", on=("k",), num_partitions=4
+    ).take_all()
+
+    # The right payload column survives although every right row is dropped.
+    assert sorted(rows, key=lambda row: row["k"]) == [
+        {"k": 1, "l": 1, "r": None},
+        {"k": 2, "l": 2, "r": None},
+    ]
+
+
 if __name__ == "__main__":
     import sys
 
