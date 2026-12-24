@@ -21,6 +21,7 @@ from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectType,
 )
 from ray.data._internal.untrusted_unpickling import (
+    UntrustedUnpicklingError,
     allow_unsafe_unpickling,
     forbid_untrusted_unpickling,
     is_unpickling_forbidden,
@@ -156,6 +157,15 @@ class _Exploit:
         return (open, (self._marker, "w"))
 
 
+def _exploit_table(marker) -> pa.Table:
+    """A table whose pickled-object column creates ``marker`` when unpickled."""
+    ext_type = ArrowPythonObjectType()
+    storage = pa.array(
+        [pickle.dumps(_Exploit(str(marker)))], type=ext_type.storage_type
+    )
+    return pa.table({"obj": pa.ExtensionArray.from_storage(ext_type, storage)})
+
+
 @pytest.mark.parametrize("api", ["from_arrow", "from_arrow_refs"])
 def test_from_arrow_ipc_bytes_pickled_column_refused(
     ray_start_regular_shared, tmp_path, api
@@ -163,13 +173,7 @@ def test_from_arrow_ipc_bytes_pickled_column_refused(
     # ``from_arrow`` accepts raw Arrow IPC bytes, which are external input like a
     # file. A stream declaring a pickled-object column is refused at decode.
     marker = tmp_path / "marker"
-    ext_type = ArrowPythonObjectType()
-    storage = pa.array(
-        [pickle.dumps(_Exploit(str(marker)))], type=ext_type.storage_type
-    )
-    attack = _ipc_bytes(
-        pa.table({"obj": pa.ExtensionArray.from_storage(ext_type, storage)})
-    )
+    attack = _ipc_bytes(_exploit_table(marker))
 
     def build(data: bytes):
         if api == "from_arrow":
@@ -183,6 +187,31 @@ def test_from_arrow_ipc_bytes_pickled_column_refused(
 
     # Plain IPC bytes still work.
     assert build(_ipc_bytes(pa.table({"x": [7]}))).take_all() == [{"x": 7}]
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        pytest.param(lambda table: ray.data.from_arrow(table), id="from_arrow"),
+        pytest.param(
+            # pyrefly: ignore[bad-argument-type]  # ray.put's ObjectRef vs ray.types.ObjectRef
+            lambda table: ray.data.from_arrow_refs(ray.put(table)),
+            id="from_arrow_refs",
+        ),
+    ],
+)
+def test_from_arrow_table_pickled_column_refused(
+    ray_start_regular_shared, tmp_path, create
+):
+    # A table the caller read from a file with pyarrow already carries the
+    # pickled-object type. ``from_arrow`` refuses it before any row is read.
+    marker = tmp_path / "marker"
+    pq.write_table(_exploit_table(marker), tmp_path / "data.parquet")
+    table = pq.read_table(tmp_path / "data.parquet")
+
+    with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
+        create(table)
+    assert not marker.exists()
 
 
 def test_autoload_env_var_disables_guard_end_to_end(
