@@ -302,7 +302,7 @@ def test_budget_check_counts_only_working_actors():
                 alive_actor_states_by_node=lambda: {"n1": states}
             ),
             resource_bank=bank,
-            max_output_bytes_for_actor=lambda actor_id: 100,
+            object_store_budget_for_actor=lambda actor_id: 100,
             max_outputs_for_actor=lambda actor_id: 10,
         )
 

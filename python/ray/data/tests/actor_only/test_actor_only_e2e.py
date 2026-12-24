@@ -205,7 +205,7 @@ def test_output_backpressure_does_not_busy_spin(
     )
     it = iter(ds.iter_rows())
     ids = [next(it)["item"]]
-    time.sleep(1)  # Let the actor fill its output budget.
+    time.sleep(1)  # Let the actor fill its object store budget.
 
     steps_before = num_steps[0]
     time.sleep(1)

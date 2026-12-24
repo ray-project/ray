@@ -88,7 +88,7 @@ class ActorPoolInfo:
     idle: int = 0
     pool_utilization: float = 0.0
     tasks_in_flight: int = 0
-    # Serving actors whose output budget is used up (see
+    # Serving actors whose object store budget is used up (see
     # ``num_output_backpressured_actors``); 0 for pools that do not track it.
     output_backpressured: int = 0
 
@@ -321,8 +321,8 @@ class AutoscalingActorPool(ABC):
         return []
 
     def num_output_backpressured_actors(self) -> int:
-        """Serving actors whose output budget is used up. 0 unless the pool
-        tracks per-actor output budgets."""
+        """Serving actors whose object store budget is used up. 0 unless the pool
+        tracks per-actor object store budgets."""
         return 0
 
     def max_actor_concurrency(self) -> int:

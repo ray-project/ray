@@ -3,7 +3,7 @@
 A reconstructed block is withheld until its child's whole input set is back,
 and it stays charged to the actor that made it. Actor selection ignores this:
 it places a reconstruction task by locality and free slots, blind to how much
-of an actor's output budget is already held by withheld blocks. So a task of
+of an actor's object store budget is already held by withheld blocks. So a task of
 plan P can land on an actor whose budget is full of P's withheld blocks, and
 then it can't emit until P's set is released, which needs that task to
 finish. Such cycles never resolve by waiting; this module finds them.

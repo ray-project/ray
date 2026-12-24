@@ -188,7 +188,7 @@ def _relief_op(deadlocks, grants):
         remaining.pop(0) if len(remaining) > 1 else remaining[0]
     )
     op._withheld_bytes_by_producer = lambda plan_ids: {}
-    op.max_output_bytes_for_actor = lambda actor_id: 0.0
+    op.object_store_budget_for_actor = lambda actor_id: 0.0
     op.max_outputs_for_actor = lambda actor_id: 0.0
     return op, pool
 

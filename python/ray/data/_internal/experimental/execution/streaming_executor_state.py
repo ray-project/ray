@@ -12,7 +12,7 @@ Differences from the standard ``process_completed_tasks``:
   (the operator only enqueues; dispatch happens in the executor's launch phase).
 - A data task whose operator quotes it a zero pull budget is left out of
   ``ray.wait``, as the standard loop leaves out a task whose operator has no
-  output budget, so the loop doesn't busy-spin under backpressure.
+  object store budget, so the loop doesn't busy-spin under backpressure.
 """
 
 from __future__ import annotations
