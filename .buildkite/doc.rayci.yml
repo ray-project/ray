@@ -57,6 +57,7 @@ steps:
       - oss
       - doc
       - skip-on-premerge
+      - skip-on-scratch
 
   # The two API checks below carry no `if:` guard on purpose. Their trigger set
   # is defined entirely by tags: the library code tags, plus "doc_api" for the
@@ -149,6 +150,7 @@ steps:
     tags:
       - oss
       - skip-on-premerge
+      - skip-on-scratch
     soft_fail: true
 
   # Credential-free PR-time gate for doc/redirects/*.yaml, which nothing validated
@@ -233,6 +235,7 @@ steps:
     tags:
       - oss
       - skip-on-premerge
+      - skip-on-scratch
     commands:
       # Same fail-closed guard as the validate step: current.yaml is the only file
       # the apply command below reads.

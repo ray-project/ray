@@ -270,6 +270,7 @@ steps:
       - linux_wheels
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - name: ray-cpp-core-build-aarch64
     label: "wanda: cpp core (aarch64)"
@@ -321,6 +322,7 @@ steps:
       - linux_wheels
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - name: ray-image-cpu-build-aarch64
     label: "wanda: ray py{{array.python}} cpu (aarch64)"
@@ -415,6 +417,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - name: ray-extra-image-cpu-build-aarch64
     label: "wanda: ray-extra py{{array.python}} cpu (aarch64)"
@@ -509,6 +512,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - name: ray-llm-image-cuda-build-aarch64
     label: "wanda: ray-llm py{{array.python}} cu{{array.cuda}} (aarch64)"
@@ -576,6 +580,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":crane: publish: ray-llm-extra py{{array.python}} {{array.platform}} (aarch64)"
     key: ray_llm_extra_images_cuda_push_aarch64
@@ -599,6 +604,7 @@ steps:
       - docker
       - oss
       - skip-on-premerge
+      - skip-on-scratch
 
   - label: ":ray: core: wheel-aarch64 tests"
     tags: linux_wheels
