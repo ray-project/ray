@@ -42,7 +42,7 @@ Follow [Deploy a KubeRay operator](kuberay-operator-deploy) to install the lates
 ## Step 2: Install Kueue
 
 ```bash
-VERSION=v0.13.4
+VERSION=v0.15.2
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/kueue/releases/download/$VERSION/manifests.yaml
 ```
 
@@ -139,7 +139,7 @@ metadata:
 ```
 
 Create two RayJob custom resources with the same priority `dev-priority`. Note these important points for RayJob custom resources:
-* The RayJob custom resource includes 1 head Pod and 1 worker Pod, with each Pod requesting 1 CPU and 2G of memory.
+* The RayJob custom resource includes 1 head Pod and 1 worker Pod. The head Pod requests 1 CPU and 2Gi of memory, and the worker Pod requests 1 CPU and 1Gi of memory. Kueue also counts the submitter Pod of the RayJob, which requests 500m CPU and 200Mi of memory.
 * The RayJob runs a simple Python script that demonstrates a loop running 600 iterations, printing the iteration number and sleeping for 1 second per iteration. Hence, the RayJob runs for about 600 seconds after the submitted Kubernetes Job starts.
 * Set `shutdownAfterJobFinishes` to true for RayJob to enable automatic cleanup. This setting triggers KubeRay to delete the RayCluster after the RayJob finishes.
   * Kueue doesn't handle the RayJob custom resource with the `shutdownAfterJobFinishes` set to false. See the [limitations of Kueue](https://kueue.sigs.k8s.io/docs/tasks/run_rayjobs/#c-limitations) for more details.
@@ -148,19 +148,21 @@ Create two RayJob custom resources with the same priority `dev-priority`. Note t
 kubectl create -f ray-job.kueue-toy-sample.yaml
 ```
 
-Each RayJob custom resource requests 2 CPUs and 4G of memory in total. However, the ClusterQueue only has 3 CPUs and 6G of memory in total. Therefore, the second RayJob custom resource remains pending, and KubeRay doesn't create Pods from the pending RayJob, even though the remaining resources are sufficient for a Pod. You can also inspect the `ClusterQueue` to see available and used quotas:
+Each RayJob custom resource requests 2.5 CPUs and around 3.4G of memory in total, including the submitter Pod. However, the ClusterQueue only has 3 CPUs and 6G of memory in total. Therefore, the second RayJob custom resource remains pending, and KubeRay doesn't create Pods from the pending RayJob, even though the remaining resources are sufficient for a Pod. You can also inspect the `ClusterQueue` to see available and used quotas:
 
 ```bash
 $ kubectl get clusterqueues.kueue.x-k8s.io
 NAME            COHORT   PENDING WORKLOADS
 cluster-queue            1
 
-$ kubectl get clusterqueues.kueue.x-k8s.io cluster-queue -o yaml
+$ kubectl describe clusterqueues.kueue.x-k8s.io cluster-queue
+...
 Status:
   Admitted Workloads:  1 # Workloads admitted by queue.
   Conditions:
-    Last Transition Time:  2024-02-28T22:41:28Z
+    Last Transition Time:  2026-12-22T04:42:25Z
     Message:               Can admit new workloads
+    Observed Generation:   1
     Reason:                Ready
     Status:                True
     Type:                  Active
@@ -169,19 +171,19 @@ Status:
     Resources:
       Borrowed:  0
       Name:      cpu
-      Total:     2
+      Total:     2500m
       Borrowed:  0
       Name:      memory
-      Total:     4Gi
+      Total:     3272Mi
   Flavors Usage:
     Name:  default-flavor
     Resources:
       Borrowed:         0
       Name:             cpu
-      Total:            2
+      Total:            2500m
       Borrowed:         0
       Name:             memory
-      Total:            4Gi
+      Total:            3272Mi
   Pending Workloads:    1
   Reserving Workloads:  1
 ```
@@ -247,7 +249,7 @@ Kueue can treat a **RayCluster** or the underlying cluster of a **RayService** a
 
 Make sure you have already:
 - Installed the [KubeRay operator](kuberay-operator-deploy).
-- Installed **Kueue** (See [Kueue Installation](https://kueue.sigs.k8s.io/docs/installation/#install-a-released-version) for more details, note that it's recommended to install Kueue version >= v0.13)
+- Installed **Kueue** (See [Kueue Installation](https://kueue.sigs.k8s.io/docs/installation/#install-a-released-version) for more details, note that it's recommended to install Kueue version >= v0.15.2)
 
 ---
 
@@ -420,7 +422,7 @@ To observe autoscaling, create load on the cluster and watch worker Pods appear.
     EOF
     ```
 
-   Because the head Pod has a single CPU, the tasks queue up and the autoscaler raises the worker replicas toward the `maxReplicas`.
+   Because the head Pod has 2 CPUs and each task needs a full CPU, the tasks queue up and the autoscaler raises the worker replicas toward the `maxReplicas`.
 
 3. **Monitor worker Pods:** in another terminal, watch the worker Pods scale up and down:
 
@@ -431,10 +433,16 @@ To observe autoscaling, create load on the cluster and watch worker Pods appear.
 
     New worker Pods should appear as the tasks run and vanish once the workload finishes and the idle timeout elapses.
 
+4. **Delete the RayCluster:**
+
+    ```bash
+    kubectl delete raycluster raycluster-kueue-autoscaler
+    ```
+
 ### Autoscaling with RayJob
 #### Step 1: Create the RayJob code ConfigMap
 
-This RayJob example fans out CPU-bound tasks, which triggers the Ray autoscaler to scale the worker group within the admitted Kueue quota. If you used a different LocalQueue name when creating Kueue resources, replace `user-queue` in the RayJob metadata with your queue name.
+This RayJob example fans out CPU-bound tasks, which triggers the Ray autoscaler to scale the worker group within the admitted Kueue quota. If you used a different LocalQueue name when creating Kueue resources, replace `ray-lq` in the RayJob metadata with your queue name.
 
 Create a ConfigMap that includes the Ray workload:
 
@@ -476,7 +484,7 @@ kind: RayJob
 metadata:
   name: rayjob-autoscaling-sample
   labels:
-    kueue.x-k8s.io/queue-name: user-queue
+    kueue.x-k8s.io/queue-name: ray-lq
   annotations:
     kueue.x-k8s.io/elastic-job: "true"
 spec:
@@ -566,7 +574,7 @@ kubectl get rayclusters
 kubectl get pods -w -l ray.io/cluster=<raycluster-name>,ray.io/node-type=worker
 ```
 
-During the workload, the worker group scales from 1 to 5 Pods, then scales back to 1 after the tasks finish and the cluster becomes idle.
+During the workload, the worker group scales from 1 to 5 Pods. The autoscaler can remove idle workers before the RayJob finishes. Because the RayJob sets `shutdownAfterJobFinishes: true`, KubeRay deletes the RayCluster and its remaining Pods after the RayJob finishes.
 
 ### Autoscaling with RayService
 #### Step 1: Configure an elastic RayService
@@ -579,7 +587,7 @@ To make a RayService work with Kueue and the Ray autoscaler:
 2. **Elastic-job annotation** `metadata.annotations.kueue.x-k8s.io/elastic-job: "true"`.  This annotation propagates to the `RayCluster` and instructs Kueue to treat it as an elastic workload.
 3. **Enable the Ray autoscaler** `spec.rayClusterConfig`, set `enableInTreeAutoscaling: true` and specify worker `minReplicas`/`maxReplicas`.
 
-The following manifest deploys a simple Ray Serve app with autoscaling. The Serve application (`demo_app`) and deployment names (`ServiceA` and `ServiceB`) are placeholders to avoid implying a specific KubeRay example. Adjust the deployments and resources for your own application.
+The following manifest deploys a simple Ray Serve app with autoscaling. The Serve applications (`fruit_app` and `math_app`) and their deployments come from the [ray-project/test_dag](https://github.com/ray-project/test_dag) repository. Adjust the deployments and resources for your own application.
 
 ```yaml
 apiVersion: ray.io/v1
@@ -592,7 +600,7 @@ metadata:
   annotations:
     kueue.x-k8s.io/elastic-job: "true"       # mark as elastic
 spec:
-  # A simple Serve config with two deployments
+  # A simple Serve config with two applications
   serveConfigV2: |
     applications:
       - name: fruit_app
@@ -706,7 +714,7 @@ Autoscaling for a `RayService` is ultimately driven by load on the managed RayCl
 
 To verify autoscaling:
 
-1. Follow the steps in [Step 2: Verify autoscaling for a RayCluster](#step-2-verify-autoscaling-for-a-raycluster), but use the RayService name in the label selector. Concretely:
+1. Follow the steps in [Step 2: Verify autoscaling for a RayCluster](#step-2-verify-autoscaling-for-a-raycluster), but use the name of the RayCluster that the RayService created in the label selector. Run `kubectl get rayclusters` to find it. Concretely:
    - when selecting the head Pod, use (remember to replace your cluster name):
       ```bash
       HEAD_POD=$(kubectl get pod \
@@ -737,10 +745,10 @@ To verify autoscaling:
    - in another terminal, watch the worker Pods with:
       ```bash
       kubectl get pods -w \
-        -l ray.io/cluster=rayservice-kueue-autoscaler,ray.io/node-type=worker
+        -l ray.io/cluster=rayservice-kueue-autoscaler-9xvcr,ray.io/node-type=worker
       ```
 
-As in the RayCluster case, the worker Pods scale up toward `maxReplicas` while the CPU-bound tasks are running and scale back down toward `minReplicas` after the tasks finish and the idle timeout elapses. The only difference is that the `ray.io/cluster` label now matches the RayService name (`rayservice-kueue-autoscaler-9xvcr`) instead of the stand-alone `RayCluster` name (`raycluster-kueue-autoscaler`).
+As in the RayCluster case, the worker Pods scale up toward `maxReplicas` while the CPU-bound tasks are running and scale back down toward `minReplicas` after the tasks finish and the idle timeout elapses. The only difference is that the `ray.io/cluster` label now matches the name of the RayCluster that the RayService created (`rayservice-kueue-autoscaler-9xvcr`) instead of the stand-alone `RayCluster` name (`raycluster-kueue-autoscaler`).
 
 ### Limitations
 
