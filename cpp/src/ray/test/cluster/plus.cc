@@ -36,6 +36,15 @@ std::tuple<int, std::string> GetTuple(std::tuple<int, std::string> tp) { return 
 
 std::string GetNamespaceInTask() { return ray::GetNamespace(); }
 
+std::vector<std::string> GetRuntimeContextInTask() {
+  return {ray::GetJobId(),
+          ray::GetNodeId(),
+          ray::GetWorkerId(),
+          ray::GetTaskId(),
+          ray::GetActorId(),
+          ray::GetPlacementGroupId()};
+}
+
 Student GetStudent(Student student) { return student; }
 
 std::map<int, Student> GetStudents(std::map<int, Student> students) { return students; }
@@ -51,5 +60,6 @@ RAY_REMOTE(Return1,
            GetList,
            GetTuple,
            GetNamespaceInTask,
+           GetRuntimeContextInTask,
            GetStudent,
            GetStudents);

@@ -192,6 +192,33 @@ bool WasCurrentActorRestarted();
 /// Get the namespace of this job.
 std::string GetNamespace();
 
+// The following functions return IDs as hex strings, the same format as Python's
+// ray.get_runtime_context(). Handles in this API, such as ActorHandle::ID() and
+// PlacementGroup::GetID(), hold binary IDs instead. In local mode only the job ID
+// and the worker ID are set; the other functions return an empty string.
+// As in Python, the task ID, and the placement group ID of a normal task, come from
+// the task running on the calling thread. Call these functions from the thread that
+// runs the task or actor method, not from a thread that the task started.
+
+/// Get the ID of the current job.
+std::string GetJobId();
+
+/// Get the ID of the node that the current process runs on.
+std::string GetNodeId();
+
+/// Get the ID of the current worker or driver.
+std::string GetWorkerId();
+
+/// Get the ID of the task that is running. Empty in the driver, which runs no task.
+std::string GetTaskId();
+
+/// Get the ID of the current actor. Empty outside an actor.
+std::string GetActorId();
+
+/// Get the ID of the placement group that the current task or actor was scheduled in.
+/// Empty if it was not scheduled in a placement group.
+std::string GetPlacementGroupId();
+
 // --------- inline implementation ------------
 
 template <typename T>
@@ -397,6 +424,30 @@ inline bool WasCurrentActorRestarted() {
 
 inline std::string GetNamespace() {
   return ray::internal::GetRayRuntime()->GetNamespace();
+}
+
+inline std::string GetJobId() {
+  return ray::internal::GetRayRuntime()->GetCurrentJobIdHex();
+}
+
+inline std::string GetNodeId() {
+  return ray::internal::GetRayRuntime()->GetCurrentNodeIdHex();
+}
+
+inline std::string GetWorkerId() {
+  return ray::internal::GetRayRuntime()->GetCurrentWorkerIdHex();
+}
+
+inline std::string GetTaskId() {
+  return ray::internal::GetRayRuntime()->GetCurrentTaskIdHex();
+}
+
+inline std::string GetActorId() {
+  return ray::internal::GetRayRuntime()->GetCurrentActorIdHex();
+}
+
+inline std::string GetPlacementGroupId() {
+  return ray::internal::GetRayRuntime()->GetCurrentPlacementGroupIdHex();
 }
 
 }  // namespace ray
