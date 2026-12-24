@@ -4,7 +4,7 @@ Fake-driven: the hatch only reads a handful of operator methods and one
 ResourceBank field, so the fakes implement exactly that surface.
 """
 from types import SimpleNamespace
-from typing import Any, Collection, cast
+from typing import Any, Collection, Dict, cast
 
 import pytest
 from typing_extensions import override
@@ -336,50 +336,60 @@ def test_budget_check_counts_only_working_actors():
     assert check(cast(Any, _op({"idle": idle}, {}))) is True
 
 
+_BACKED_TRIES = [
+    ("stuck1", "within_node_budget"),
+    ("stuck2", "within_node_budget"),
+    ("stuck_n2", "within_node_budget"),
+    ("stuck_n3", "within_node_budget"),
+]
+
+
 @pytest.mark.parametrize(
-    "free_bytes, expected",
+    "free_bytes_by_node, expected_unbacked",
     [
+        pytest.param({"n1": 100, "n2": 100, "n3": 100}, [], id="free_store_funds_all"),
         pytest.param(
-            100,
-            [
-                ("stuck1", 15, "within_node_budget"),
-                ("stuck2", 15, "within_node_budget"),
-            ],
-            id="free_store_funds_every_stuck_actor",
+            {"n1": 0, "n2": 0, "n3": 100},
+            [("stuck1", "immediate")],
+            id="node_without_room_falls_back_while_another_node_is_funded",
         ),
         pytest.param(
-            0,
-            [
-                ("stuck1", 15, "within_node_budget"),
-                ("stuck2", 15, "within_node_budget"),
-                ("stuck1", 15, "immediate"),
-            ],
-            id="else_one_unbacked_grant_per_node_without_one",
+            {"n1": 0, "n2": 0, "n3": 0},
+            [("stuck1", "immediate"), ("stuck_n3", "immediate")],
+            id="one_unbacked_grant_per_node_without_one",
         ),
     ],
 )
-def test_undrainable_budget_deadlock_grants(free_bytes, expected):
+def test_undrainable_budget_deadlock_grants(free_bytes_by_node, expected_unbacked):
     """Actors whose moved inputs and prebuffered outputs fill their budget are
     granted the shortfall plus one output within their node's budget (free
-    store and peers' unused budget), even while
-    other actors have room. Only when none can be funded that way does one
-    actor per node get it unbacked, and never on a node where an actor already
-    holds such a grant."""
-    input_bytes = {"ok": 50, "stuck1": 90, "stuck2": 90, "stuck_n2": 90}
+    store, then peers' unused budget), even while other actors have room. On a
+    node where none can be funded that way, one actor gets it unbacked, and
+    never on a node where an actor already holds such a grant (n2's holder)."""
+    node_by_actor = {
+        "copied": "n1",
+        "ok": "n1",
+        "stuck1": "n1",
+        "stuck2": "n1",
+        "holder": "n2",
+        "stuck_n2": "n2",
+        "stuck_n3": "n3",
+    }
+    input_bytes = {"ok": 50, "stuck1": 90, "stuck2": 90, "stuck_n2": 90, "stuck_n3": 90}
     grants = []
 
     def grant(actor_id, *, num_bytes, funding, **kwargs):
-        grants.append((actor_id, num_bytes, funding.value))
-        return (
-            num_bytes if funding.value == "immediate" or num_bytes <= free_bytes else 0
-        )
+        assert num_bytes == 15  # 90 inputs + 20 prebuffered - 100 budget + 5
+        grants.append((actor_id, funding.value))
+        free = free_bytes_by_node[node_by_actor[actor_id]]
+        return num_bytes if funding.value == "immediate" or num_bytes <= free else 0
 
+    states_by_node: Dict[str, Dict[str, None]] = {}
+    for actor_id, node_id in node_by_actor.items():
+        states_by_node.setdefault(node_id, {})[actor_id] = None
     op = SimpleNamespace(
         actor_pool=SimpleNamespace(
-            alive_actor_states_by_node=lambda: {
-                "n1": {"copied": None, "ok": None, "stuck1": None, "stuck2": None},
-                "n2": {"holder": None, "stuck_n2": None},
-            },
+            alive_actor_states_by_node=lambda: states_by_node,
             input_bytes_charged_to_object_store_budget=lambda actor_id: (
                 input_bytes.get(actor_id, 0)
             ),
@@ -397,9 +407,7 @@ def test_undrainable_budget_deadlock_grants(free_bytes, expected):
 
     relieve = ExperimentalActorPoolMapOperator.relieve_undrainable_budget_deadlock
     assert relieve(cast(Any, op)) is True
-    # stuck_n2's node already has a grant holder, so it only gets a free-store
-    # try.
-    assert [g for g in grants if g[0] != "stuck_n2"] == expected
+    assert grants == _BACKED_TRIES + expected_unbacked
 
 
 class _RemoteBundleSplitter(OutputSplitter):
