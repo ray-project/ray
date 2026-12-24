@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from ray.data._internal import video_decode
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.util import _check_import
 from ray.data.datasource.file_based_datasource import FileBasedDatasource
@@ -51,22 +52,8 @@ class VideoDatasource(FileBasedDatasource):
 
         _check_import(self, module="decord", package="decord")
 
-        if fps is not None and (not isinstance(fps, int) or fps <= 0):
-            raise ValueError(
-                f"Expected `fps` to be a positive integer, but got {fps} instead."
-            )
-
-        if resize is not None:
-            if len(resize) != 2 or not all(isinstance(dim, int) for dim in resize):
-                raise ValueError(
-                    "Expected `resize` to contain two integers for height and "
-                    f"width, but got {resize} instead."
-                )
-            if resize[0] <= 0 or resize[1] <= 0:
-                raise ValueError(
-                    "Expected `resize` to contain positive integers, but got "
-                    f"{resize} instead."
-                )
+        video_decode.validate_fps(fps)
+        video_decode.validate_resize(resize)
 
         self.include_timestamps = include_timestamps
         self.fps = fps
@@ -94,11 +81,7 @@ class VideoDatasource(FileBasedDatasource):
 
         reader = VideoReader(f, **decord_load_args)
 
-        stride = 1
-        if self.fps is not None:
-            source_fps = reader.get_avg_fps()
-            if source_fps:
-                stride = max(1, round(source_fps / self.fps))
+        stride = video_decode.frame_stride(reader.get_avg_fps(), self.fps)
 
         for frame_index, frame in enumerate(reader):
             if frame_index % stride != 0:

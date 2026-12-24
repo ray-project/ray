@@ -1,0 +1,9 @@
+# g6.12xlarge nodes: 48 vCPUs and 4 NVIDIA L4 GPUs each, so CPU and GPU
+# decoding run on the same hardware.
+cloud: {{env["ANYSCALE_CLOUD_NAME"]}}
+
+advanced_instance_config:
+    IamInstanceProfile: {"Name": "ray-autoscaler-v1"}
+
+head_node:
+    instance_type: g6.12xlarge
