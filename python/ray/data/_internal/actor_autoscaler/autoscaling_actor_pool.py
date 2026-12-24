@@ -1,10 +1,12 @@
+import math
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from ray import ObjectRef
 from ray.actor import ActorHandle
-from ray.data._internal.execution.interfaces.common import NodeIdStr
+from ray.data._internal.execution.interfaces.common import LogicalActorId, NodeIdStr
 from ray.data._internal.execution.interfaces.execution_options import ExecutionResources
 from ray.data._internal.execution.interfaces.ref_bundle import RefBundle
 from ray.util.annotations import DeveloperAPI
@@ -42,21 +44,29 @@ class AutoscalingActorConfig:
         no new work is available for scheduling in the actor pool (ie
         when operator completes execution).
     max_size: The maximum number of running actors to be maintained
-        in the pool.
+        in the pool. Typed ``float`` only so ``float("inf")`` can mean
+        unbounded (what ``ActorPoolStrategy`` passes when ``max_size`` is
+        unset); finite values are whole numbers.
     initial_size: The initial number of actors to start with.
     max_actor_concurrency: The maximum number of concurrent tasks a
         single actor can execute (derived from `ray_remote_args`
         passed to the operator).
     max_tasks_in_flight_per_actor: The maximum number of tasks that can
         be submitted to a single actor at any given time.
+    max_num_output_bytes_per_actor: Per-actor cap on outstanding output
+        bytes, used by the actor-only backend's output backpressure.
+    max_num_outputs_per_actor: Per-actor cap on outstanding output
+        blocks, used by the actor-only backend's output backpressure.
     """
 
     min_size: int
-    max_size: int
+    max_size: float
     initial_size: int
     max_tasks_in_flight_per_actor: int
     max_actor_concurrency: int
     per_actor_resource_usage: ExecutionResources
+    max_num_output_bytes_per_actor: Optional[int] = None
+    max_num_outputs_per_actor: Optional[int] = None
 
     def __post_init__(self):
         assert self.min_size >= 1
@@ -73,15 +83,20 @@ class ActorPoolInfo:
     running: int
     pending: int
     restarting: int
+    draining: int = 0
     active: int = 0
     idle: int = 0
     pool_utilization: float = 0.0
     tasks_in_flight: int = 0
+    # Serving actors whose output budget is used up (see
+    # ``num_output_backpressured_actors``); 0 for pools that do not track it.
+    output_backpressured: int = 0
 
     def __str__(self):
         return (
             f"running={self.running}, restarting={self.restarting}, "
             f"pending={self.pending}, active={self.active}, idle={self.idle}, "
+            f"draining={self.draining}, "
             f"util={self.pool_utilization:.3f}, tasks_in_flight={self.tasks_in_flight}"
         )
 
@@ -103,12 +118,29 @@ class AutoscalingActorPool(ABC):
 
     @abstractmethod
     def num_running_actors(self) -> int:
-        """Number of running actors."""
+        """Number of running actors: serving actors plus draining actors."""
         ...
+
+    def num_serving_actors(self) -> int:
+        """Number of running actors that take new tasks (idle or active).
+
+        Leaves out draining actors.
+        """
+        return self.num_running_actors() - self.num_draining_actors()
 
     @abstractmethod
     def num_restarting_actors(self) -> int:
         """Number of restarting actors"""
+        ...
+
+    @abstractmethod
+    def num_draining_actors(self) -> int:
+        """Number of actors draining prior to release.
+
+        These actors still hold their resources but accept no new tasks, so
+        they count towards ``num_running_actors`` and ``total_size`` but not
+        ``num_serving_actors`` or ``committed_size``.
+        """
         ...
 
     @abstractmethod
@@ -127,9 +159,16 @@ class AutoscalingActorPool(ABC):
         submitted to the actor pool)."""
         ...
 
-    def can_schedule_task(self) -> bool:
+    def can_schedule_task(
+        self, bundle: Optional[RefBundle], actor_locality_enabled: bool
+    ) -> bool:
         """Returns `True` iff the actor pool has an available actor that can run a task."""
-        return self.select_actors() is not None
+        return (
+            self.select_actors(
+                bundle=bundle, actor_locality_enabled=actor_locality_enabled
+            )
+            is not None
+        )
 
     @abstractmethod
     def scale(self, req: ActorPoolScalingRequest) -> Optional[int]:
@@ -143,12 +182,12 @@ class AutoscalingActorPool(ABC):
         ...
 
     @abstractmethod
-    def on_task_submitted(self, actor: ActorHandle):
+    def on_task_submitted(self, actor: ActorHandle, input_bundle: RefBundle):
         """Callback when an actor is picked for running a task"""
         ...
 
     @abstractmethod
-    def on_task_completed(self, actor: ActorHandle):
+    def on_task_completed(self, actor: ActorHandle, input_bundle: RefBundle):
         """Called when a task completes. Returns the provided actor to the pool."""
         ...
 
@@ -207,6 +246,30 @@ class AutoscalingActorPool(ABC):
         """
         ...
 
+    @abstractmethod
+    def get_logical_ids(self) -> List[LogicalActorId]:
+        """Get the logical IDs for pending and running actors in the actor pool.
+
+        We can't use Ray Core actor IDs because we need to identify actors by labels,
+        but labels must be set before creation, and actor IDs aren't available until
+        after.
+        """
+        ...
+
+    @abstractmethod
+    def current_logical_usage(self) -> ExecutionResources:
+        # Both pending and running actors count towards our current resource usage.
+        ...
+
+    @abstractmethod
+    def pending_logical_usage(self) -> ExecutionResources:
+        # Both pending and restarting actors count towards pending processor usage.
+        ...
+
+    @abstractmethod
+    def get_actor_logical_id(self, actor: ActorHandle) -> LogicalActorId:
+        ...
+
     def get_logical_id_label_key(self) -> str:
         """Get the label key for the logical actor ID.
 
@@ -222,13 +285,18 @@ class AutoscalingActorPool(ABC):
             pool_util = self._DEFAULT_POOL_UTILIZATION
 
         return ActorPoolInfo(
-            running=self.num_alive_actors(),
+            # ``ActorPoolInfo`` splits actors into disjoint buckets, and
+            # ``draining`` has its own, so ``running`` here leaves draining
+            # actors out.
+            running=self.num_serving_actors() - self.num_restarting_actors(),
             pending=self.num_pending_actors(),
             restarting=self.num_restarting_actors(),
+            draining=self.num_draining_actors(),
             active=self.num_active_actors(),
             idle=self.num_idle_actors(),
             pool_utilization=pool_util,
             tasks_in_flight=self.num_tasks_in_flight(),
+            output_backpressured=self.num_output_backpressured_actors(),
         )
 
     def num_alive_actors(self) -> int:
@@ -252,6 +320,11 @@ class AutoscalingActorPool(ABC):
         """
         return []
 
+    def num_output_backpressured_actors(self) -> int:
+        """Serving actors whose output budget is used up. 0 unless the pool
+        tracks per-actor output budgets."""
+        return 0
+
     def max_actor_concurrency(self) -> int:
         """Returns max number of tasks single actor could run concurrently."""
         return self._config.max_actor_concurrency
@@ -263,22 +336,51 @@ class AutoscalingActorPool(ABC):
     def initial_size(self) -> int:
         return self._config.initial_size
 
-    def current_size(self) -> int:
+    def total_size(self) -> int:
+        """Total actors this pool holds resources for.
+
+        Includes draining actors: they keep their CPU/GPU/memory (and their
+        placement-group bundle) reserved until they are actually dead, so
+        anything reasoning about *resource footprint* -- cluster capacity,
+        placement, PG accounting -- must count them.
+
+        Sizing decisions want :meth:`committed_size` instead.
+        """
         return self.num_pending_actors() + self.num_running_actors()
+
+    def committed_size(self) -> int:
+        """Actors committed to serving work: serving actors plus pending ones.
+
+        Pending actors count because they will serve once they start. Draining
+        actors don't count because they never take another task.
+        Sizing decisions want this number: ``scale()`` only adds to or removes
+        from this set, so clamping a delta against ``total_size`` would let
+        draining actors crowd out serving ones.
+        """
+        return self.num_pending_actors() + self.num_serving_actors()
 
     def min_size(self) -> int:
         """Min size of the actor pool."""
         return self._config.min_size
 
-    def max_size(self) -> int:
-        """Max size of the actor pool."""
+    def max_size(self) -> float:
+        """Max size of the actor pool (``inf`` when unbounded)."""
         return self._config.max_size
+
+    def bounded_max_size(self) -> int:
+        """``max_size`` as an int; an unbounded pool (``inf``) reads as
+        ``sys.maxsize`` so cap arithmetic stays integral."""
+        max_size = self.max_size()
+        return int(max_size) if math.isfinite(max_size) else sys.maxsize
 
     def get_pool_util(self) -> float:
         """Calculate the utilization of the given actor pool."""
 
-        # If there are no running actors, we set the utilization to indicate that the pool should be scaled up immediately.
-        if self.current_size() == 0:
+        # If there are no serving actors, we set the utilization to indicate that the pool should be scaled up immediately.
+        # NOTE: This is deliberately `committed_size`: a pool whose actors are all
+        #       draining has no capacity to run the work it is holding, and must
+        #       read as saturated so it gets replenished.
+        if self.committed_size() == 0:
             return float("inf")
         else:
             # We compute utilization as a ratio of
@@ -289,5 +391,5 @@ class AutoscalingActorPool(ABC):
             # to queue tasks (to pipeline task execution by overlapping block
             # fetching with the execution of the previous task)
             return self.num_tasks_in_flight() / (
-                self.max_actor_concurrency() * self.current_size()
+                self.max_actor_concurrency() * self.committed_size()
             )

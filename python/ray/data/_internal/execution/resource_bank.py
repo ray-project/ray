@@ -8,6 +8,7 @@ are safe anytime on the executor thread.
 
     set_node_view                  # once per scheduling tick
     drain_consumed_blocks          # once per tick; applies queued consumptions
+    release_taken_sink_outputs     # when a consumer waits for output
          |
          |  maybe_register_actor   # first sighting of an actor on a node
          |       |
@@ -16,6 +17,8 @@ are safe anytime on the executor thread.
          |       |       |-- on_new_output          # each pulled block
          |       |       |-- on_block_consumed      # consumer thread (queued)
          |       |       |                          # or submit-time input withdraw
+         |       |       |-- on_output_taken_from_sink_operator
+         |       |       |                          # consumer thread (queued)
          |       |       |
          |       |  on_task_completed               # drops in-flight inputs
          |       |
@@ -23,15 +26,13 @@ are safe anytime on the executor thread.
          |
     finalize_dataset               # end of the execution
 
-When an actor restarts on a different node, `maybe_register_actor` moves its
-whole entry there, in-flight tasks and their inputs included, because Ray Core
-retries those tasks on the new node. The blocks it produced on the old node may
-still sit in that node's object store, but no task can reach them any more, so
-we stop counting them.
+An actor lives on one node for its whole life. A dead actor is deregistered
+like a downscaled one.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import threading
@@ -39,8 +40,10 @@ from abc import ABC
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    Callable,
     Dict,
     List,
+    NamedTuple,
     Optional,
     Protocol,
     Set,
@@ -51,6 +54,7 @@ from typing import (
 from typing_extensions import override
 
 import ray
+from ray._private.worker import global_worker
 from ray.data._internal.execution.execution_flags import (
     CORE_ACTOR_BACKPRESSURE_NUM_OBJECTS_PER_YIELD,
     actor_only_backend_enabled,
@@ -60,11 +64,12 @@ from ray.data._internal.execution.interfaces import (
     NodeIdStr,
     PhysicalOperator,
 )
-from ray.data._internal.execution.interfaces.common import LogicalActorId
+from ray.data._internal.execution.interfaces.common import ActorId
 from ray.data._internal.execution.interfaces.distribution_tracker import (
     DistributionTracker,
 )
 from ray.data.block import Block, BlockMetadata
+from ray.data.context import DataContext
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
@@ -99,6 +104,11 @@ class ActorPoolAccounting(Protocol):
     def max_actor_concurrency(self) -> int:
         ...
 
+    def estimate_bytes_per_output(self, node_id: NodeIdStr) -> float | None:
+        """Expected bytes per output block from the pool's actors on
+        ``node_id``, before any output is measured; None if unknown."""
+        ...
+
 
 @runtime_checkable
 class ActorPoolOperator(Protocol):
@@ -123,6 +133,9 @@ class UniqueBlockMetadata:
     op: PhysicalOperator
     bm: BlockMetadata
     task_id: ray.TaskID | None = None
+    # Held back by Ray Data lineage reconstruction until the child task's whole
+    # input set is re-produced (see ``ResourceBank.on_output_withheld``).
+    withheld_for_reconstruction: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -231,6 +244,12 @@ class LiveObjStore:
     num_pulled_output_bytes: int = 0
     num_pulled_output_rows: int = 0
 
+    # The part of the pulled outputs withheld by lineage reconstruction: no
+    # consumer can drain them until their child's whole input set is back.
+    num_withheld_output_blocks: int = 0
+    num_withheld_output_bytes: int = 0
+    num_withheld_output_rows: int = 0
+
     def on_input_submitted(
         self,
         *,
@@ -259,16 +278,6 @@ class LiveObjStore:
         self.num_input_blocks -= task_info.live.num_input_blocks
         self.num_input_bytes -= task_info.live.num_input_bytes
 
-    def clear_outputs(self) -> None:
-        """Drop pulled / prebuffered outputs. Inputs stay, because
-        the in-flight tasks holding them are retried along with the actor."""
-        self.num_prebuffered_output_blocks = 0
-        self.num_prebuffered_output_bytes = 0
-        self.num_prebuffered_output_rows = 0
-        self.num_pulled_output_blocks = 0
-        self.num_pulled_output_bytes = 0
-        self.num_pulled_output_rows = 0
-
     def add(self, other: "LiveObjStore") -> None:
         """Add in place"""
         self.num_input_blocks += other.num_input_blocks
@@ -279,6 +288,9 @@ class LiveObjStore:
         self.num_pulled_output_blocks += other.num_pulled_output_blocks
         self.num_pulled_output_bytes += other.num_pulled_output_bytes
         self.num_pulled_output_rows += other.num_pulled_output_rows
+        self.num_withheld_output_blocks += other.num_withheld_output_blocks
+        self.num_withheld_output_bytes += other.num_withheld_output_bytes
+        self.num_withheld_output_rows += other.num_withheld_output_rows
 
     def subtract(self, other: "LiveObjStore") -> None:
         """Subtract in place"""
@@ -290,6 +302,16 @@ class LiveObjStore:
         self.num_pulled_output_blocks -= other.num_pulled_output_blocks
         self.num_pulled_output_bytes -= other.num_pulled_output_bytes
         self.num_pulled_output_rows -= other.num_pulled_output_rows
+        self.num_withheld_output_blocks -= other.num_withheld_output_blocks
+        self.num_withheld_output_bytes -= other.num_withheld_output_bytes
+        self.num_withheld_output_rows -= other.num_withheld_output_rows
+
+    def charge_withheld_block(self, *, bm: BlockMetadata, delta: int) -> None:
+        """Charge (``delta=1``) or uncharge (``delta=-1``) one pulled output to
+        the withheld counts. It stays counted as pulled either way."""
+        self.num_withheld_output_blocks += delta
+        self.num_withheld_output_bytes += delta * (bm.size_bytes or 0)
+        self.num_withheld_output_rows += delta * (bm.num_rows or 0)
 
     def on_output_consumed(
         self,
@@ -324,11 +346,33 @@ class LiveObjStore:
             + other.num_prebuffered_output_rows,
             num_input_blocks=self.num_input_blocks + other.num_input_blocks,
             num_input_bytes=self.num_input_bytes + other.num_input_bytes,
+            num_withheld_output_blocks=self.num_withheld_output_blocks
+            + other.num_withheld_output_blocks,
+            num_withheld_output_bytes=self.num_withheld_output_bytes
+            + other.num_withheld_output_bytes,
+            num_withheld_output_rows=self.num_withheld_output_rows
+            + other.num_withheld_output_rows,
         )
 
     def clone(self) -> "LiveObjStore":
-        """A detached snapshot, so query APIs never hand out live state."""
-        return LiveObjStore() + self
+        """A detached snapshot, so query APIs never hand out live state.
+
+        Spells out every field: about 3x faster than ``dataclasses.replace``,
+        which matters because the scheduling loop copies these constantly.
+        """
+        return LiveObjStore(
+            num_input_blocks=self.num_input_blocks,
+            num_input_bytes=self.num_input_bytes,
+            num_prebuffered_output_blocks=self.num_prebuffered_output_blocks,
+            num_prebuffered_output_bytes=self.num_prebuffered_output_bytes,
+            num_prebuffered_output_rows=self.num_prebuffered_output_rows,
+            num_pulled_output_blocks=self.num_pulled_output_blocks,
+            num_pulled_output_bytes=self.num_pulled_output_bytes,
+            num_pulled_output_rows=self.num_pulled_output_rows,
+            num_withheld_output_blocks=self.num_withheld_output_blocks,
+            num_withheld_output_bytes=self.num_withheld_output_bytes,
+            num_withheld_output_rows=self.num_withheld_output_rows,
+        )
 
     def total_bytes(self) -> int:
         return self.get_input_bytes() + self.get_output_bytes()
@@ -361,7 +405,7 @@ class TracksObjStore(Protocol):
     def on_task_submitted(
         self,
         *,
-        target_actor_id: LogicalActorId | None,
+        target_actor_id: ActorId | None,
         task_id: ray.TaskID | None,
         target_node_id: NodeIdStr,
         bms: List[BlockMetadata],
@@ -378,17 +422,49 @@ class TracksObjStore(Protocol):
         ...
 
 
+class ActorOutputCounts(NamedTuple):
+    """The output counts of one actor's ``live_object_store`` estimate that
+    its pull budget and drain check read, without copying a ``LiveObjStore``.
+    ``pulled_*`` include the withheld outputs (Creating many dataclass objects
+    like LiveObjStore can be slow, but a named tuple is faster)"""
+
+    pulled_bytes: int = 0
+    pulled_blocks: int = 0
+    withheld_bytes: int = 0
+    withheld_blocks: int = 0
+    prebuffered_bytes: int = 0
+    prebuffered_blocks: int = 0
+
+    @classmethod
+    def from_live(cls, live: LiveObjStore) -> "ActorOutputCounts":
+        return cls(
+            live.num_pulled_output_bytes,
+            live.num_pulled_output_blocks,
+            live.num_withheld_output_bytes,
+            live.num_withheld_output_blocks,
+            live.num_prebuffered_output_bytes,
+            live.num_prebuffered_output_blocks,
+        )
+
+    def output_blocks(self) -> int:
+        """Output blocks still counted against the actor: pulled but not yet
+        consumed, or prebuffered (``LiveObjStore.get_output_blocks``)."""
+        return self.pulled_blocks + self.prebuffered_blocks
+
+
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
 class TaskInfo:
     # None for actorless ops (read/input/limit). They generate
     # output through ray.put, or other means
-    actor_id: LogicalActorId | None
+    actor_id: ActorId | None
     task_id: ray.TaskID | None
     node_id: NodeIdStr
     # Set once the task's generator is exhausted. The task -> actor mapping is
     # only safe to drop once the task has completed AND every output block it
     # produced has been consumed downstream.
     completed: bool = False
+    # Output blocks this task has produced so far, consumed or not.
+    num_outputs_generated: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
@@ -397,33 +473,30 @@ class TaskInfo:
 class ActorInfo:
     node_id: NodeIdStr
     # NOTE: This is supposed to act like a immutable
-    # reference, so don't update it in this class
-    op_stats: "PerOpStats"
+    # reference, so don't update it in this class. Scoped to the actor's
+    # operator on its node, because output block sizes differ by node.
+    op_node_stats: "PerOpNodeStats"
 
     downscaled: bool
 
     # Number of tasks currently running on this actor.
     num_tasks_in_flight: int = 0
+    # Output blocks produced so far by the tasks in flight on this actor:
+    #   num_outputs_from_tasks_in_flight
+    #       == sum(t.num_outputs_generated for t in this actor's tasks
+    #              if not t.completed)
+    num_outputs_from_tasks_in_flight: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
-    def clone(self, *, node_id: NodeIdStr | None = None) -> "ActorInfo":
-        """A copy of this entry for another scope, sharing `op_stats`.
-
-        The in-flight task count and the live store are copied over: an entry
-        registered for the first time has neither, and an entry for an actor
-        that just restarted on another node has both. In that second case Ray
-        Core copies the retried tasks' inputs to the new node, and any outputs
-        still counted here were produced on that node too (the caller dropped
-        the rest), so the whole store belongs on the new node.
-
-        Pass `node_id` to place the copy on a different node than this entry.
-        """
+    def clone(self) -> "ActorInfo":
+        """A copy of this entry for another scope, sharing `op_node_stats`."""
         return ActorInfo(
-            node_id=node_id if node_id is not None else self.node_id,
-            op_stats=self.op_stats,
+            node_id=self.node_id,
+            op_node_stats=self.op_node_stats,
             downscaled=self.downscaled,
             num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
             live=self.live.clone(),
         )
 
@@ -436,27 +509,60 @@ class ActorInfo:
         self.live.num_pulled_output_blocks = 0
         self.live.num_pulled_output_bytes = 0
         self.live.num_pulled_output_rows = 0
+        self.live.num_withheld_output_blocks = 0
+        self.live.num_withheld_output_bytes = 0
+        self.live.num_withheld_output_rows = 0
+
+    def _prebuffered_counts(self) -> Tuple[int, int, int]:
+        """The estimated blocks, bytes and rows of this actor's prebuffered
+        (generated-but-not-yet-pulled) outputs."""
+        if self.num_tasks_in_flight == 0:
+            return 0, 0, 0
+        prebuffered = self.op_node_stats.estimate_npo_per_actor(
+            num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
+        )
+        bpo = self.op_node_stats.bytes_per_output_estimate()
+        rpo = self.op_node_stats.average_rows_per_output() or 1
+        return prebuffered, int(prebuffered * bpo), int(prebuffered * rpo)
 
     def prebuffered_obj_store_estimate(self) -> LiveObjStore:
         """The estimated object store contribution of this actor's
         prebuffered (generated-but-not-yet-pulled) outputs."""
-        if self.num_tasks_in_flight == 0:
-            return LiveObjStore()
-
-        prebuffered = self.op_stats.estimate_npo_per_actor()
-        bpo = self.op_stats.bytes_per_output_estimate()
-        rpo = self.op_stats.average_rows_per_output() or 1
+        blocks, num_bytes, rows = self._prebuffered_counts()
         return LiveObjStore(
-            num_prebuffered_output_blocks=prebuffered,
-            num_prebuffered_output_bytes=int(prebuffered * bpo),
-            num_prebuffered_output_rows=int(prebuffered * rpo),
+            num_prebuffered_output_blocks=blocks,
+            num_prebuffered_output_bytes=num_bytes,
+            num_prebuffered_output_rows=rows,
         )
 
     def live_obj_store_estimate(self) -> LiveObjStore:
         """This actor's estimated live object store usage: its pulled ``.live``
-        plus its prebuffered estimate (see ``prebuffered_obj_store_estimate``)."""
+        plus its prebuffered estimate (see ``prebuffered_obj_store_estimate``).
 
-        return self.live + self.prebuffered_obj_store_estimate()
+        Called for every actor's pull budget, several times a step, so it
+        builds one ``LiveObjStore`` rather than adding two.
+        """
+        blocks, num_bytes, rows = self._prebuffered_counts()
+        estimate = self.live.clone()
+        estimate.num_prebuffered_output_blocks += blocks
+        estimate.num_prebuffered_output_bytes += num_bytes
+        estimate.num_prebuffered_output_rows += rows
+        return estimate
+
+    def get_output_counts(self) -> ActorOutputCounts:
+        """``live_obj_store_estimate``'s output counts, read without building
+        the estimate."""
+        blocks, num_bytes, _ = self._prebuffered_counts()
+        live = self.live
+        return ActorOutputCounts(
+            live.num_pulled_output_bytes,
+            live.num_pulled_output_blocks,
+            live.num_withheld_output_bytes,
+            live.num_withheld_output_blocks,
+            live.num_prebuffered_output_bytes + num_bytes,
+            live.num_prebuffered_output_blocks + blocks,
+        )
 
 
 @dataclass(kw_only=True)
@@ -465,13 +571,12 @@ class ActorRegistry(TracksObjStore):
 
     # Currently-registered actors. An entry leaves `live` either when the
     # actor is downscaled (moved to `downscaled`).
-    actor_info_map: Dict[LogicalActorId, ActorInfo] = field(default_factory=dict)
+    actor_info_map: Dict[ActorId, ActorInfo] = field(default_factory=dict)
     # NOTE: Although an actor-pool operator should not support downscaling an actor
     # until its inputs are dropped, that concept is something that is bound to
     # Ray Data, meaning it is perfectly feasible to have a downscaled actor with
-    # unconsumed outputs. In rare cases where actors die unexpectedly, we track
-    # them here.
-    downscaled_actors: Dict[LogicalActorId, ActorInfo] = field(default_factory=dict)
+    # unconsumed outputs. Actors that die unexpectedly are tracked here too.
+    downscaled_actors: Dict[ActorId, ActorInfo] = field(default_factory=dict)
 
     # When None, technically there is no task , but it's to represent
     # the input operators that use ray.put (InputDataBuffer)
@@ -480,7 +585,7 @@ class ActorRegistry(TracksObjStore):
     def on_register_actor(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
         actor_info: ActorInfo,
     ):
         assert actor_id not in self.actor_info_map
@@ -490,48 +595,18 @@ class ActorRegistry(TracksObjStore):
     def on_deregister_actor(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
     ):
         if actor_id in self.actor_info_map:
             actor_info = self.actor_info_map.pop(actor_id)
             actor_info.to_downscaled()
             self.downscaled_actors[actor_id] = actor_info
 
-    def evict_actor(self, *, actor_id: LogicalActorId) -> ActorInfo | None:
-        """Drop this actor and its tasks from the registry, returning its entry.
-
-        The returned entry holds just this scope's share of the actor, which is
-        what the caller subtracts from the scope's totals.
-        """
-        actor_info = self.actor_info_map.pop(actor_id, None)
-        if actor_info is None:
-            actor_info = self.downscaled_actors.pop(actor_id, None)
-        for task_id, task_info in list(self.task_info_map.items()):
-            if task_info.actor_id == actor_id:
-                self.task_info_map.pop(task_id)
-        return actor_info
-
-    def adopt_actor(
-        self,
-        *,
-        actor_id: LogicalActorId,
-        actor_info: ActorInfo,
-        task_infos: List[TaskInfo],
-    ) -> None:
-        """Take over an actor (and its in-flight tasks) evicted from elsewhere."""
-        if actor_info.downscaled:
-            self.downscaled_actors[actor_id] = actor_info
-        else:
-            self.actor_info_map[actor_id] = actor_info
-        for task_info in task_infos:
-            task_info.node_id = actor_info.node_id
-            self.task_info_map[task_info.task_id] = task_info
-
     @override
     def on_task_submitted(
         self,
         *,
-        target_actor_id: LogicalActorId | None,
+        target_actor_id: ActorId | None,
         task_id: ray.TaskID | None,
         target_node_id: NodeIdStr,
         bms: List[BlockMetadata],
@@ -562,9 +637,16 @@ class ActorRegistry(TracksObjStore):
     def on_new_output(self, *, bm: BlockMetadata, task_id: ray.TaskID | None):
         task_info = self.task_info_map[task_id]
         task_info.live.on_new_output(bm=bm)
+        task_info.num_outputs_generated += 1
         actor_info = self._actor_for_task(task_info=task_info)
         if actor_info is not None:
+            # A task reports every output before it completes; completion then
+            # takes all of them back out of the actor's in-flight count.
+            assert (
+                not task_info.completed
+            ), f"Task {task_id} reported an output after it completed"
             actor_info.live.on_new_output(bm=bm)
+            actor_info.num_outputs_from_tasks_in_flight += 1
 
     @override
     def on_task_completed(self, *, task_id: ray.TaskID):
@@ -579,6 +661,11 @@ class ActorRegistry(TracksObjStore):
                 # drained must not drive it negative.
                 actor_info.num_tasks_in_flight = max(
                     0, actor_info.num_tasks_in_flight - 1
+                )
+                actor_info.num_outputs_from_tasks_in_flight = max(
+                    0,
+                    actor_info.num_outputs_from_tasks_in_flight
+                    - task_info.num_outputs_generated,
                 )
             else:
                 # else: the actor was released before its last task reported in
@@ -617,6 +704,20 @@ class ActorRegistry(TracksObjStore):
         ):
             self.task_info_map.pop(task_info.task_id, None)
 
+    def charge_withheld_block(
+        self, *, bm: BlockMetadata, task_id: ray.TaskID | None, delta: int
+    ) -> None:
+        task_info = self.get_task_info(task_id=task_id)
+        if task_info is None:
+            return
+        actor_info = self._actor_for_task(task_info=task_info)
+        if actor_info is None:
+            return
+        if delta < 0 and actor_info.live.num_withheld_output_blocks == 0:
+            # `to_downscaled` already dropped this actor's outputs.
+            return
+        actor_info.live.charge_withheld_block(bm=bm, delta=delta)
+
     def get_task_info(self, *, task_id: ray.TaskID | None) -> TaskInfo | None:
         if task_id is None:
             return None
@@ -631,13 +732,13 @@ class ActorRegistry(TracksObjStore):
             return None
         return self.get_actor_info(actor_id=task_info.actor_id)
 
-    def get_actor_info(self, *, actor_id: LogicalActorId) -> ActorInfo | None:
+    def get_actor_info(self, *, actor_id: ActorId) -> ActorInfo | None:
         actor_info = self.actor_info_map.get(actor_id, None)
         if actor_info is None:
             return self.downscaled_actors.get(actor_id, None)
         return actor_info
 
-    def task_to_actor(self, *, task_id: ray.TaskID | None) -> LogicalActorId | None:
+    def task_to_actor(self, *, task_id: ray.TaskID | None) -> ActorId | None:
         task_info = self.get_task_info(task_id=task_id)
         if task_info is None:
             return None
@@ -660,7 +761,7 @@ class PerScopeStats(TracksObjStore):
     def on_task_submitted(
         self,
         *,
-        target_actor_id: LogicalActorId | None,
+        target_actor_id: ActorId | None,
         task_id: ray.TaskID | None,
         target_node_id: NodeIdStr,
         bms: List[BlockMetadata],
@@ -702,7 +803,7 @@ class PerScopeStats(TracksObjStore):
         if self.actors.has_task_info(task_id=task_id):
             self.actors.on_output_consumed(bm=bm, task_id=task_id)
 
-    def actor_ids(self) -> Set[LogicalActorId]:
+    def actor_ids(self) -> Set[ActorId]:
         """All actor ids tracked by this scope (live + downscaled)."""
         return self.actors.actor_info_map.keys() | self.actors.downscaled_actors.keys()
 
@@ -739,9 +840,18 @@ class PerScopeStats(TracksObjStore):
         two disagree, since the pool tracks its actors separately from what this
         bank was told.
         """
-        estimate = self.live.clone()
+        # O(actors in this scope): sum plain counts, then build one object,
+        # rather than a ``LiveObjStore`` per actor.
+        blocks = num_bytes = rows = 0
         for actor_info in self.actor_info():
-            estimate += actor_info.prebuffered_obj_store_estimate()
+            actor_blocks, actor_bytes, actor_rows = actor_info._prebuffered_counts()
+            blocks += actor_blocks
+            num_bytes += actor_bytes
+            rows += actor_rows
+        estimate = self.live.clone()
+        estimate.num_prebuffered_output_blocks += blocks
+        estimate.num_prebuffered_output_bytes += num_bytes
+        estimate.num_prebuffered_output_rows += rows
         return estimate
 
 
@@ -758,21 +868,36 @@ class PerOpStats(PerScopeStats):
     # Num_Prebuffered_Objects, static
     npo: int
 
-    def estimate_npo_per_actor(self) -> int:
-        """Estimating the number of prebuffered objects (npo), by assuming
-        worst case its filled with objects"""
+    def estimate_npo_per_actor(
+        self, *, num_tasks_in_flight: int, num_outputs_from_tasks_in_flight: int
+    ) -> int:
+        """Estimate an actor's prebuffered objects (npo), assuming its
+        generator buffer is full.
+
+        With a generator backpressure cap, that is the cap. Without one, it is
+        what the actor's tasks in flight have left to produce: the average
+        outputs of a finished task, times the tasks in flight, minus what they
+        have already produced, and at least 1. The average excludes tasks in
+        flight, whose outputs so far are partly pulled already; counting them
+        would charge a long uncapped task's whole output as prebuffered.
+
+        Args:
+            num_tasks_in_flight: Tasks running on the actor.
+            num_outputs_from_tasks_in_flight: Outputs those tasks have produced.
+
+        Returns:
+            The estimated number of prebuffered output blocks on the actor.
+        """
         if self.npo >= 0:
             return self.npo
-        # TODO(Justin): Probably can unify parts of OpRuntimeMetrics
-        num_blocks = self.op.metrics.num_task_outputs_generated
-        num_tasks_submitted = self.op.metrics.num_tasks_submitted
-        if num_tasks_submitted > 0:
-            return max(1, math.ceil(num_blocks / num_tasks_submitted))
-        return 1
-
-    def bytes_per_output_estimate(self) -> float:
-        """Average bytes one output block of this operator produces"""
-        return self.average_bytes_per_output() or DEFAULT_BYTES_PER_OUTPUT
+        outputs_per_task = self.op.metrics.average_num_outputs_per_task
+        if outputs_per_task is None:
+            return 1
+        remaining = (
+            math.ceil(outputs_per_task * num_tasks_in_flight)
+            - num_outputs_from_tasks_in_flight
+        )
+        return max(1, remaining)
 
 
 @dataclass(kw_only=True)
@@ -786,6 +911,16 @@ class PerOpNodeStats(PerOpStats):
 
     node_id: NodeIdStr
 
+    def bytes_per_output_estimate(self) -> float:
+        """Expected bytes of one output block of this operator on this node.
+
+        Uses the mean measured on this node. Before the first output, see
+        ``cold_bytes_per_output``.
+        """
+        return self.average_bytes_per_output() or cold_bytes_per_output(
+            op=self.op, node_id=self.node_id
+        )
+
 
 @dataclass(kw_only=True)
 class ClusterStats:
@@ -795,7 +930,7 @@ class ClusterStats:
     per_op_node: Dict[Tuple[PhysicalOperator, NodeIdStr], PerOpNodeStats] = field(
         default_factory=dict
     )
-    actor_to_operator: Dict[LogicalActorId, PerOpStats] = field(default_factory=dict)
+    actor_to_operator: Dict[ActorId, PerOpStats] = field(default_factory=dict)
 
     def on_register_node(self, *, node_id: NodeIdStr) -> PerNodeStats:
         node_stats = self.per_node.get(node_id)
@@ -833,7 +968,7 @@ class ClusterStats:
         *,
         node_id: NodeIdStr,
         op: PhysicalOperator,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
     ):
 
         node_stats = self.on_register_node(node_id=node_id)
@@ -842,117 +977,32 @@ class ClusterStats:
         actor_info = op_stats.actors.get_actor_info(actor_id=actor_id)
         self.actor_to_operator[actor_id] = op_stats
 
-        if actor_info is None:
-            # 1) First sighting -> register the actor on its node.
-            actor_info = ActorInfo(
-                node_id=node_id,
-                op_stats=op_stats,
-                downscaled=False,
-            )
-            op_stats.actors.on_register_actor(actor_id=actor_id, actor_info=actor_info)
-            node_stats.actors.on_register_actor(
-                actor_id=actor_id, actor_info=actor_info.clone()
-            )
-            op_node_stats.actors.on_register_actor(
-                actor_id=actor_id, actor_info=actor_info.clone()
+        if actor_info is not None:
+            # Already registered; actors never change nodes.
+            assert actor_info.node_id == node_id, (
+                f"actor {actor_id} registered on {actor_info.node_id} "
+                f"was seen on {node_id}"
             )
             return
 
-        old_node_id = actor_info.node_id
-
-        # 2) Already registered
-        if old_node_id == node_id:
-            return
-
-        # 3) The actor restarted on a different node. The only way this
-        # happens is the old node dying or being preempted. Ray Core retries
-        # the actor's in-flight tasks on the new node, which re-fetches their
-        # inputs there, so the actor keeps its tasks and inputs and its whole
-        # entry moves. The blocks it produced on the old node may still sit in
-        # that node's object store, but no task can reach them any more, so we
-        # stop counting them rather than charge a node for objects nobody
-        # will use.
-        #
-        # 3a) Take the actor off the old node. `maybe_register_actor` already
-        # subtracted its outputs there, so its entry now holds only the inputs
-        # of its in-flight tasks.
-        for old_scope in (
-            self.per_node.get(old_node_id),
-            self.per_op_node.get((op_stats.op, old_node_id)),
-        ):
-            if old_scope is None:
-                continue
-            old_entry = old_scope.actors.evict_actor(actor_id=actor_id)
-            if old_entry is None:
-                continue
-            # Subtract the entry belonging to THIS scope, we assume unconsumed
-            # outputs will be dropped.
-            old_scope.live.subtract(old_entry.live)
-
-        # 3b) Point the operator-level entry and its tasks at the new node.
-        # Anything that maps a task back to its node scopes reads
-        # `TaskInfo.node_id`, so it has to move too.
-        #
-        # Their outputs are left alone on purpose. Step 3a already dropped the
-        # ones on the old node. Anything still counted here was produced on the
-        # node the actor is moving to, by a retry that finished before we saw
-        # the actor there, and those blocks really are still in that node's
-        # object store.
-        actor_info.node_id = node_id
-        retried_tasks = [
-            task_info
-            for task_info in op_stats.actors.task_info_map.values()
-            if task_info.actor_id == actor_id
-        ]
-        for task_info in retried_tasks:
-            task_info.node_id = node_id
-
-        # 3c) Add the actor and its retried tasks to the new node, carrying
-        # the inputs and the in-flight task count across.
-        for new_scope in (node_stats, op_node_stats):
-            migrated = actor_info.clone(node_id=node_id)
-            new_scope.actors.adopt_actor(
-                actor_id=actor_id,
-                actor_info=migrated,
-                task_infos=[
-                    self._migrated_task_info(task_info=task_info, node_id=node_id)
-                    for task_info in retried_tasks
-                ],
-            )
-            # Only the inputs are new to this scope: Ray Core copies them onto
-            # this node along with the retried tasks. Any outputs the entry
-            # carries were already counted here when they were produced (see
-            # step 3b), so adding them again would count them twice.
-            new_inputs = migrated.live.clone()
-            new_inputs.clear_outputs()
-            new_scope.live.add(new_inputs)
-
-        logger.warning(
-            f"Actor on old_node_id={old_node_id} is relocating to new_node_id={node_id}. "
-            "This can only happen if the node dies or is preempted, so if that did not happen "
-            "then please contact the ray team with the full logs."
-        )
-
-    @staticmethod
-    def _migrated_task_info(*, task_info: TaskInfo, node_id: NodeIdStr) -> TaskInfo:
-        """A per-node copy of an operator-level task, moved onto ``node_id``.
-
-        Keeps the task's remaining outputs, which by this point are only ones a
-        retry produced on `node_id`, so the new scope can subtract them when
-        they are consumed.
-        """
-        return TaskInfo(
-            actor_id=task_info.actor_id,
-            task_id=task_info.task_id,
+        # First sighting -> register the actor on its node.
+        actor_info = ActorInfo(
             node_id=node_id,
-            completed=task_info.completed,
-            live=task_info.live.clone(),
+            op_node_stats=op_node_stats,
+            downscaled=False,
+        )
+        op_stats.actors.on_register_actor(actor_id=actor_id, actor_info=actor_info)
+        node_stats.actors.on_register_actor(
+            actor_id=actor_id, actor_info=actor_info.clone()
+        )
+        op_node_stats.actors.on_register_actor(
+            actor_id=actor_id, actor_info=actor_info.clone()
         )
 
     def on_task_submitted(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
     ):
@@ -998,7 +1048,7 @@ class ClusterStats:
     def maybe_release_actor(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
         actor_info: ActorInfo,
         op_stats: PerOpStats,
     ):
@@ -1082,7 +1132,26 @@ class ClusterStats:
                     actor_id=actor_id, actor_info=actor_info, op_stats=op_stats
                 )
 
-    def on_deregister_actor(self, *, actor_id: LogicalActorId):
+    def charge_withheld_block(
+        self,
+        *,
+        bm: BlockMetadata,
+        op: PhysicalOperator,
+        task_id: ray.TaskID | None,
+        delta: int,
+    ) -> None:
+        node_id = bm.node_id
+        for scope in (
+            self.per_operator.get(op),
+            self.per_node.get(node_id),
+            self.per_op_node.get((op, node_id)),
+        ):
+            if scope is None:
+                continue
+            scope.live.charge_withheld_block(bm=bm, delta=delta)
+            scope.actors.charge_withheld_block(bm=bm, task_id=task_id, delta=delta)
+
+    def on_deregister_actor(self, *, actor_id: ActorId):
         """Mark the actor into the deregistered state. However, we may continue
         to track the downscaled actor, because its outputs may still be alive. In this
         case, we rely on maybe_release_actor to fully stop tracking that actor"""
@@ -1098,7 +1167,7 @@ class ClusterStats:
             # is nothing tracked to deregister.
             return
 
-        assert op_stats is not None and op_stats is actor_info.op_stats
+        assert op_stats is not None and op_stats.op is actor_info.op_node_stats.op
         node_id = actor_info.node_id
         for scope in (
             op_stats,
@@ -1135,15 +1204,15 @@ class ResourceBankBase(ABC):
         self,
         *,
         op: PhysicalOperator,
-        actor_id: LogicalActorId,
-        new_node_id: NodeIdStr,
+        actor_id: ActorId,
+        node_id: NodeIdStr,
     ) -> None:
         raise NotImplementedError
 
     def on_task_submitted(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
     ) -> None:
@@ -1165,15 +1234,45 @@ class ResourceBankBase(ABC):
     def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
 
+    def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
+        raise NotImplementedError
+
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
-    def deregister_actor(self, *, actor_id: LogicalActorId) -> None:
+    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time one of its
+        outputs is consumed, which frees that much of its output budget.
+
+        A no-op by default, unlike the other methods: a pool registers with
+        whatever bank it gets, and a test double that never consumes a block
+        has nothing to report.
+        """
+
+    def release_taken_sink_outputs(self) -> None:
+        raise NotImplementedError
+
+    def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
+        raise NotImplementedError
+
+    def reserve_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> int:
+        raise NotImplementedError
+
+    def release_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> None:
+        raise NotImplementedError
+
+    def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
+        raise NotImplementedError
+
+    def on_output_released(self, *, ref: ObjectRef[Block]) -> None:
+        raise NotImplementedError
+
+    def deregister_actor(self, *, actor_id: ActorId) -> None:
         raise NotImplementedError
 
     def get_actor_id_from_task_id(
         self, *, op: PhysicalOperator, task_id: ray.TaskID | None
-    ) -> LogicalActorId | None:
+    ) -> ActorId | None:
         raise NotImplementedError
 
     def node_capacity(self, *, node_id: NodeIdStr) -> ExecutionResources:
@@ -1187,9 +1286,16 @@ class ResourceBankBase(ABC):
         *,
         op: PhysicalOperator | None = None,
         node_id: NodeIdStr | None = None,
-        actor_id: LogicalActorId | None = None,
+        actor_id: ActorId | None = None,
     ) -> LiveObjStore:
         raise NotImplementedError
+
+    def get_actor_output_counts(self, *, actor_id: ActorId) -> ActorOutputCounts:
+        """The output counts of ``live_object_store(actor_id=actor_id)``.
+        Avoids that call because it can be expensive to create a copy of the LiveObjectStore
+        object. Instead, wrapping it in a tuple makes it immutable and 3x faster.
+        """
+        return ActorOutputCounts.from_live(self.live_object_store(actor_id=actor_id))
 
     def cumulative_object_store(
         self,
@@ -1197,6 +1303,11 @@ class ResourceBankBase(ABC):
         op: PhysicalOperator | None = None,
         node_id: NodeIdStr | None = None,
     ) -> CumulativeObjStore:
+        raise NotImplementedError
+
+    def bytes_per_output_estimate(
+        self, *, op: PhysicalOperator, node_id: NodeIdStr
+    ) -> float:
         raise NotImplementedError
 
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
@@ -1216,95 +1327,86 @@ class ResourceBank(ResourceBankBase):
     Scoped to a single dataset execution, owned by the streaming executor.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        data_context: DataContext,
+        has_external_consumer: bool = False,
+        add_object_out_of_scope_callback: Optional[
+            Callable[[ObjectRef[Block], Callable[[bytes], None]], bool]
+        ] = None,
+    ):
+        """Create a bank for one dataset execution.
+
+        Args:
+            data_context: The dataset's context. Its actor-only backend
+                override, if set, decides whether the backend is on.
+            has_external_consumer: Whether an iterator reads the executor's
+                output. If so, an output it takes stays unconsumed until Ray
+                Core frees it (see ``on_output_taken_from_sink_operator``).
+            add_object_out_of_scope_callback: Registers a callback for when Ray
+                Core frees an object. Defaults to the core worker's.
+        """
+        self._data_context = data_context
+        # Read once: the backend can't change during an execution, and the
+        # guards below run on every accounting call.
+        self._actor_only_backend = actor_only_backend_enabled(data_context)
         self.stats: ClusterStats = ClusterStats()
         # Key by ObjectRef hex string so ResourceBank accounting never keeps an
         # extra Python ObjectRef alive and delays Ray Core ref-count cleanup.
         self.live_block_refs: Dict[str, UniqueBlockMetadata] = {}
-        # This class should only be double-threaded, one thread for the
-        # streaming executor loop, the other is the consumer thread (get_output_blocking)
-        # Rather than creating a lock to guard each public method of the ResourceBank,
-        # I decided to only protect the consumed_refs, since it's the only method that
-        # should be called in the consumer thread.
-        self._consumed_refs: List[str] = []
+        # Only the executor thread writes `stats` and `live_block_refs`. Consumer
+        # threads and Ray Core's free callback only touch state under this lock.
         self._consumed_refs_lock: threading.Lock = threading.Lock()
+        # Called with the producing actor's id when one of its outputs is
+        # consumed (see ``add_output_consumed_listener``).
+        self._output_consumed_listeners: List[Callable[[ActorId], None]] = []
+        # Refs to consume. A Ray Core free carries its UniqueBlockMetadata, so a free
+        # for an output since rebuilt under the same ref is skipped.
+        self._consumed_refs: List[Tuple[str, Optional[UniqueBlockMetadata]]] = []
+        self._has_external_consumer = has_external_consumer
+        self._add_object_out_of_scope_callback = add_object_out_of_scope_callback
+        # Set by ``finalize_dataset``; later reports are dropped.
+        self._finalized = False
+        # Outputs an iterator took, counted as pulled until Ray Core frees them or
+        # a consumer waits. Under the lock: consumer threads add to it.
+        self._taken_sink_refs: Set[str] = set()
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
         self._node_view: Optional[Dict[NodeIdStr, ExecutionResources]] = None
+        # Object-store bytes escape hatches have granted from each node's free
+        # space and not yet given back (see ``free_object_store_bytes``).
+        self._reserved_headroom_bytes: Dict[NodeIdStr, int] = {}
 
     @override
     def maybe_register_actor(
         self,
         *,
         op: PhysicalOperator,
-        actor_id: LogicalActorId,
-        new_node_id: NodeIdStr,
+        actor_id: ActorId,
+        node_id: NodeIdStr,
     ) -> None:
-        """Register ``actor_id`` on first sighting, or move it to ``new_node_id``.
-
-        Seeing it on a different node means it restarted there. Stop counting
-        what it left on the old node, then move it across with its in-flight
-        tasks and their inputs, which Ray Core retries on the new node. Seeing it
-        on the node it is already on does nothing.
-        """
-        if not actor_only_backend_enabled():
+        """Register ``actor_id`` on ``node_id`` on first sighting; later
+        sightings do nothing (actors never change nodes)."""
+        if not self._actor_only_backend:
             raise NotImplementedError
 
-        op_stats = self.stats.per_operator.get(op)
-        existing = (
-            op_stats.actors.get_actor_info(actor_id=actor_id)
-            if op_stats is not None
-            else None
-        )
-        if existing is not None and existing.node_id != new_node_id:
-            self._release_refs_on_node(
-                op=op, actor_id=actor_id, node_id=existing.node_id
-            )
-
         self.stats.on_maybe_register_actor(
-            node_id=new_node_id,
+            node_id=node_id,
             actor_id=actor_id,
             op=op,
         )
-
-    def _release_refs_on_node(
-        self,
-        *,
-        op: PhysicalOperator,
-        actor_id: LogicalActorId,
-        node_id: NodeIdStr,
-    ) -> None:
-        """Stop counting ``actor_id``'s outstanding outputs on ``node_id``.
-
-        Subtracts them exactly as a real consumption would, and forgets their
-        refs, so that a consumption report arriving later does nothing and a
-        retry is free to produce the same ObjectRef again.
-
-        Only blocks on this node are dropped. Blocks the actor already produced
-        on the node it is moving to are still in that node's object store, so
-        they keep being counted.
-        """
-        to_release = [
-            ref_key
-            for ref_key, unique_bm in self.live_block_refs.items()
-            if unique_bm.op is op
-            and unique_bm.bm.node_id == node_id
-            and self.get_actor_id_from_task_id(op=op, task_id=unique_bm.task_id)
-            == actor_id
-        ]
-        for ref_key in to_release:
-            self._apply_consumed_ref(ref_key=ref_key)
 
     @override
     def on_task_submitted(
         self,
         *,
-        actor_id: LogicalActorId,
+        actor_id: ActorId,
         task_id: ray.TaskID,
         input_bms: List[BlockMetadata],
     ) -> None:
         """Keep track of which task belongs to which actor."""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         self.stats.on_task_submitted(
@@ -1323,15 +1425,15 @@ class ResourceBank(ResourceBankBase):
         task_id: ray.TaskID | None = None,
     ):
         """Called whenever there is new output from a task."""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
         if ref_key in self.live_block_refs:
             # A streaming generator derives its return ids from (task_id,
-            # put_index), so a task that gets retried yields the very same
-            # ObjectRefs again. That is still one object, just rebuilt, possibly
-            # on a different node. Subtract the previous one before adding this
+            # put_index), so a task that Ray Core retries on the same (live)
+            # actor yields the very same ObjectRefs again. That is still one
+            # object, just rebuilt. Subtract the previous one before adding this
             # one, or the block would be counted twice.
             self._apply_consumed_ref(ref_key=ref_key)
         self.stats.on_new_output(op=op, bm=bm, task_id=task_id)
@@ -1344,7 +1446,7 @@ class ResourceBank(ResourceBankBase):
     @override
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID):
         """Called whenever task_id is completed"""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         op_stats = self.stats.per_operator.get(op)
@@ -1365,13 +1467,42 @@ class ResourceBank(ResourceBankBase):
         an actor takes over a local input at submit time, and again when the
         task finishes. The second report is ignored.
         """
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         with self._consumed_refs_lock:
             self._consumed_refs.append(
-                input_ref.hex()  # pyrefly: ignore[missing-attribute]
+                (input_ref.hex(), None)  # pyrefly: ignore[missing-attribute]
             )
+
+    @override
+    def on_output_taken_from_sink_operator(self, *, ref: ObjectRef[Block]) -> None:
+        """Report that the executor's consumer took ``ref`` from the output
+        queue. Called from consumer threads, so it only updates lock-guarded state.
+
+        An iterator drops each output once read, so if one reads the output,
+        ``ref`` stays unconsumed (counted as pulled) until Ray Core frees it or
+        a consumer waits (``release_taken_sink_outputs``). Otherwise, as with
+        ``materialize``, which keeps every output, it is consumed at once.
+        """
+        if not self._actor_only_backend:
+            raise NotImplementedError
+
+        ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
+        # A dict read, atomic under the GIL; only the executor thread writes it.
+        unique_bm = self.live_block_refs.get(ref_key)
+        # Registered here, while the consumer still holds ``ref``, so the free
+        # can't come before the callback exists or before the take is recorded.
+        watched = (
+            self._has_external_consumer
+            and unique_bm is not None
+            and self._register_freed_callback(ref=ref, unique_bm=unique_bm)
+        )
+        with self._consumed_refs_lock:
+            if watched:
+                self._taken_sink_refs.add(ref_key)
+            else:
+                self._consumed_refs.append((ref_key, None))
 
     @override
     def drain_consumed_blocks(self) -> None:
@@ -1381,33 +1512,174 @@ class ResourceBank(ResourceBankBase):
         further locking, which is safe because the executor thread is the only
         thing that writes `stats` and `live_block_refs`.
         """
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         with self._consumed_refs_lock:
             if not self._consumed_refs:
                 return
-            refs = self._consumed_refs
-            self._consumed_refs = []
+            refs, self._consumed_refs = self._consumed_refs, []
 
-        for ref_key in refs:
+        for ref_key, freed_bm in refs:
+            # Skip a free report for an output that a rebuilt one has replaced.
+            if freed_bm is None or self.live_block_refs.get(ref_key) is freed_bm:
+                self._apply_consumed_ref(ref_key=ref_key)
+
+    @override
+    def release_taken_sink_outputs(self) -> None:
+        """Consume every output an iterator took. Call when a consumer waits
+        for output: its caller may keep what it took (a list of batches), so no
+        free would come. Executor thread ONLY."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+
+        with self._consumed_refs_lock:
+            taken, self._taken_sink_refs = self._taken_sink_refs, set()
+        for ref_key in taken:
             self._apply_consumed_ref(ref_key=ref_key)
+
+    def _register_freed_callback(
+        self, *, ref: ObjectRef[Block], unique_bm: UniqueBlockMetadata
+    ) -> bool:
+        """Ask Ray Core to report when ``ref``'s object is freed. False when it
+        can't: no Ray runtime, a ref this process doesn't own, or an object
+        already freed."""
+        add_callback = self._add_object_out_of_scope_callback
+        if add_callback is None:
+            # Resolved on first use: the bank can be built before Ray starts
+            # (unit tests do), and the core worker only exists after.
+            if not ray.is_initialized():
+                return False
+            add_callback = (
+                global_worker.core_worker.add_object_out_of_scope_callback  # pyrefly: ignore[missing-attribute]
+            )
+            self._add_object_out_of_scope_callback = add_callback
+        try:
+            return add_callback(
+                ref, functools.partial(self._on_object_freed, unique_bm)
+            )
+        except ValueError:
+            # Core only reports frees to the object's owner and raises for
+            # other refs; such an output is consumed when taken.
+            return False
+
+    def _on_object_freed(self, unique_bm: UniqueBlockMetadata, id_bytes: bytes):
+        """Ray Core's callback thread. Must be O(1) and non-blocking, so it
+        only queues the report for the executor thread."""
+        with self._consumed_refs_lock:
+            if not self._finalized:
+                self._consumed_refs.append((id_bytes.hex(), unique_bm))
+
+    @override
+    def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
+        """Mark an already-registered output as withheld by lineage
+        reconstruction. It stays counted as pulled (the bytes are still in the
+        object store), and is also counted as withheld, so callers can tell
+        output a consumer can drain from output that waits on its siblings."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        self._set_withheld(ref_key=ref.hex(), withheld=True)  # pyrefly: ignore
+
+    @override
+    def reserve_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> int:
+        """Set aside up to ``num_bytes`` of ``node_id``'s free object store for
+        an escape-hatch grant, so later grants don't count it as free again.
+        Capped at the node's free bytes, so reservations never exceed the
+        object store. Returns the bytes reserved."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        free = max(0, int(self.free_object_store_bytes(node_id=node_id)))
+        reserved = max(0, min(num_bytes, free))
+        if reserved < num_bytes:
+            logger.warning(
+                "Headroom reservation on node %s capped at its free object store: "
+                "asked for %d bytes, reserved %d.",
+                node_id,
+                num_bytes,
+                reserved,
+            )
+        if reserved:
+            self._reserved_headroom_bytes[node_id] = (
+                self._reserved_headroom_bytes.get(node_id, 0) + reserved
+            )
+        return reserved
+
+    @override
+    def release_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> None:
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        remaining = self._reserved_headroom_bytes.get(node_id, 0) - num_bytes
+        if remaining > 0:
+            self._reserved_headroom_bytes[node_id] = remaining
+        else:
+            self._reserved_headroom_bytes.pop(node_id, None)
+
+    @override
+    def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
+        """Object store on ``node_id`` that neither holds Data blocks (pulled,
+        prebuffered, or task inputs) nor is reserved by an escape hatch."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        usage = self.live_object_store(node_id=node_id)
+        return (
+            self.node_capacity(node_id=node_id).object_store_memory
+            - usage.num_pulled_output_bytes
+            - usage.num_prebuffered_output_bytes
+            - usage.num_input_bytes
+            - self._reserved_headroom_bytes.get(node_id, 0)
+        )
+
+    @override
+    def on_output_released(self, *, ref: ObjectRef[Block]) -> None:
+        """Clear the withheld mark: the child's input set is complete and the
+        block is queued for it."""
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        self._set_withheld(ref_key=ref.hex(), withheld=False)  # pyrefly: ignore
+
+    def _set_withheld(self, *, ref_key: str, withheld: bool) -> None:
+        unique_bm = self.live_block_refs.get(ref_key)
+        if unique_bm is None or unique_bm.withheld_for_reconstruction == withheld:
+            return
+        unique_bm.withheld_for_reconstruction = withheld
+        self.stats.charge_withheld_block(
+            bm=unique_bm.bm,
+            op=unique_bm.op,
+            task_id=unique_bm.task_id,
+            delta=1 if withheld else -1,
+        )
 
     def _apply_consumed_ref(self, *, ref_key: str) -> None:
         """Subtract one tracked ref. Unknown or already-dropped refs do nothing."""
-        unique_bm = self.live_block_refs.pop(ref_key, None)
+        unique_bm = self.live_block_refs.get(ref_key)
         if unique_bm is None:
             return
+        self._set_withheld(ref_key=ref_key, withheld=False)
+        with self._consumed_refs_lock:
+            self._taken_sink_refs.discard(ref_key)
+        del self.live_block_refs[ref_key]
+        actor_id = self.get_actor_id_from_task_id(
+            op=unique_bm.op, task_id=unique_bm.task_id
+        )
         self.stats.on_block_consumed(
             bm=unique_bm.bm,
             op=unique_bm.op,
             task_id=unique_bm.task_id,
         )
+        if actor_id is not None:
+            for listener in self._output_consumed_listeners:
+                listener(actor_id)
 
     @override
-    def deregister_actor(self, *, actor_id: LogicalActorId) -> None:
+    def add_output_consumed_listener(self, listener: Callable[[ActorId], None]) -> None:
+        """Call ``listener`` with the producing actor's id each time one of its
+        outputs is consumed, as ``drain_consumed_blocks`` applies it."""
+        self._output_consumed_listeners.append(listener)
+
+    @override
+    def deregister_actor(self, *, actor_id: ActorId) -> None:
         """Drop a downscaled actor from the live indexes."""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         self.stats.on_deregister_actor(actor_id=actor_id)
@@ -1415,9 +1687,9 @@ class ResourceBank(ResourceBankBase):
     @override
     def get_actor_id_from_task_id(
         self, *, op: PhysicalOperator, task_id: ray.TaskID | None
-    ) -> LogicalActorId | None:
+    ) -> ActorId | None:
         """Given a task_id, returns the actor_id that generated that task_id"""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         op_stats = self.stats.per_operator.get(op)
@@ -1432,14 +1704,14 @@ class ResourceBank(ResourceBankBase):
         Called once at the top of each scheduling step so the bank and the sizer
         agree on the node view for the whole tick.
         """
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         self._node_view = node_view
 
     @override
     def node_capacity(self, *, node_id: NodeIdStr) -> ExecutionResources:
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         if self._node_view is not None:
@@ -1453,17 +1725,30 @@ class ResourceBank(ResourceBankBase):
         return get_alive_nodes_uncached().get(node_id, ExecutionResources.zero())
 
     @override
+    def get_actor_output_counts(self, *, actor_id: ActorId) -> ActorOutputCounts:
+        if not self._actor_only_backend:
+            raise NotImplementedError
+        op_stats = self.stats.actor_to_operator.get(actor_id)
+        # Protect against pending actors.
+        if op_stats is None:
+            return ActorOutputCounts()
+        actor_info = op_stats.actors.get_actor_info(actor_id=actor_id)
+        if actor_info is None:
+            return ActorOutputCounts()
+        return actor_info.get_output_counts()
+
+    @override
     def live_object_store(
         self,
         *,
         op: PhysicalOperator | None = None,
         node_id: NodeIdStr | None = None,
-        actor_id: LogicalActorId | None = None,
+        actor_id: ActorId | None = None,
     ) -> LiveObjStore:
         """Returns the object store based on the scope.
         Will go from most scoped (actor_id) to least scoped (op).
         This function does not validate requests (ie actor_id on wrong node_id)"""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         if actor_id is not None:
@@ -1512,7 +1797,7 @@ class ResourceBank(ResourceBankBase):
         sketch per field and metrics export calls this once per (operator, node)
         on every scheduling tick.
         """
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         if node_id is not None and op is not None:
@@ -1538,9 +1823,20 @@ class ResourceBank(ResourceBankBase):
             return bytes_output
 
     @override
+    def bytes_per_output_estimate(
+        self, *, op: PhysicalOperator, node_id: NodeIdStr
+    ) -> float:
+        """Expected bytes of one output block of ``op`` on ``node_id``. See
+        ``PerOpNodeStats.bytes_per_output_estimate``."""
+        op_node_stats = self.stats.per_op_node.get((op, node_id))
+        if op_node_stats is None:
+            return cold_bytes_per_output(op=op, node_id=node_id)
+        return op_node_stats.bytes_per_output_estimate()
+
+    @override
     def finalize_dataset(self, *, ops: Set[PhysicalOperator]) -> None:
         """Clear the space in the ResourceBank"""
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         # Apply any buffered consumptions before tearing down. Runs on the
@@ -1550,15 +1846,19 @@ class ResourceBank(ResourceBankBase):
         # all tracked stats and refs regardless of which operators are passed in.
         self.stats.clear()
         self.live_block_refs = {}
+        self._reserved_headroom_bytes = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
-        # accumulate unbounded across executions.
+        # accumulate unbounded across executions. Ray Core keeps reporting frees
+        # for outputs a consumer still holds; those are dropped from now on.
         with self._consumed_refs_lock:
             self._consumed_refs = []
+            self._taken_sink_refs = set()
+            self._finalized = True
 
     @override
     def node_ids(self) -> Set[NodeIdStr]:
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         return set(self.stats.per_node.keys())
@@ -1570,7 +1870,7 @@ class ResourceBank(ResourceBankBase):
         Sparse: a pair appears once the operator first places an actor or lands
         an output on that node, and then stays for the rest of the execution.
         """
-        if not actor_only_backend_enabled():
+        if not self._actor_only_backend:
             raise NotImplementedError
 
         return set(self.stats.per_op_node.keys())
@@ -1607,6 +1907,25 @@ def _prebuffer_blocks_from_object_cap(*, raw: Any) -> int:
             "block. Rounding up to the next whole block."
         )
     return math.ceil(raw / objects_per_yield)
+
+
+def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
+    """Expected bytes of one output block of ``op`` on ``node_id`` before any
+    output is measured.
+
+    Uses the actor pool's estimate for that node, then the operator's target
+    block size, then ``DEFAULT_BYTES_PER_OUTPUT``. The pool has no estimate
+    when every actor on the node has an unlimited output budget.
+    """
+    estimate = None
+    if isinstance(op, ActorPoolOperator):
+        estimate = op.actor_pool.estimate_bytes_per_output(node_id=node_id)
+    return (
+        estimate
+        or op.target_max_block_size_override
+        or op.data_context.target_max_block_size
+        or DEFAULT_BYTES_PER_OUTPUT
+    )
 
 
 def num_prebuffered_objects(*, op: PhysicalOperator) -> int:

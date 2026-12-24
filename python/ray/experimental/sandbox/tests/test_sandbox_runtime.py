@@ -13,15 +13,25 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
+import warnings
+from typing import List
 from unittest.mock import Mock
 
 import pytest
 
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
+from ray.experimental.sandbox.backend import gvisor
 from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
 from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
+from ray.experimental.sandbox.exceptions import (
+    SandboxCreationError,
+    SandboxError,
+    SandboxFileTooLargeError,
+    SandboxTimeoutError,
+)
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.annotations import RayDeprecationWarning
 
 
 class _FakeImageManager:
@@ -51,6 +61,7 @@ class _FakeBackend:
         shell=None,
         user=None,
         combine_output=False,
+        max_output_bytes=None,
     ):
         self.exec_options = {
             "timeout": timeout,
@@ -59,6 +70,7 @@ class _FakeBackend:
             "shell": shell,
             "user": user,
             "combine_output": combine_output,
+            "max_output_bytes": max_output_bytes,
         }
         return ExecResult(
             exit_code=0,
@@ -71,7 +83,8 @@ class _FakeBackend:
     def write_file(self, sandbox_id, path, content):
         pass
 
-    def read_file(self, sandbox_id, path):
+    def read_file(self, sandbox_id, path, max_bytes=None):
+        self.read_max_bytes = max_bytes
         return b""
 
     def get_status(self, sandbox_id):
@@ -137,7 +150,6 @@ def test_create_forwards_config_fields_to_backend():
         dns=["10.0.0.2"],
         capabilities=["CAP_CHOWN"],
         rootless=True,
-        readonly=False,
         shell="/bin/bash",
         oom_score_adj=0,
     )
@@ -150,9 +162,55 @@ def test_create_forwards_config_fields_to_backend():
     assert config.dns == ["10.0.0.2"]
     assert config.capabilities == ["CAP_CHOWN"]
     assert config.rootless is True
-    assert config.readonly is False
     assert config.shell == "/bin/bash"
     assert config.oom_score_adj == 0
+
+
+def test_create_ignores_readonly_false():
+    """Callers written for the removed readonly option still pass
+    readonly=False. It warns and changes nothing: every sandbox is writable."""
+    runtime = _fake_runtime()
+    with pytest.warns(RayDeprecationWarning, match="'readonly' option was removed"):
+        runtime.create(image="fake:latest", readonly=False)
+    (config,) = runtime._backend.configs
+    assert not hasattr(config, "readonly")
+
+    # Other unknown options still fail.
+    with pytest.raises(TypeError, match="writable"):
+        runtime.create(image="fake:latest", writable=True)
+
+
+def test_create_ignores_readonly_none():
+    """A wrapper that forwards its own unset readonly passes None. That
+    isn't a use of the option, so it doesn't warn."""
+    runtime = _fake_runtime()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RayDeprecationWarning)
+        runtime.create(image="fake:latest", readonly=None)
+    (config,) = runtime._backend.configs
+    assert not hasattr(config, "readonly")
+
+
+def test_create_refuses_readonly_true():
+    """readonly=True asked for a root filesystem the sandbox can't write.
+    No sandbox has one now, so the call fails instead of starting a writable
+    sandbox."""
+    runtime = _fake_runtime()
+    with pytest.raises(ValueError, match="readonly=True is no longer supported"):
+        runtime.create(image="fake:latest", readonly=True)
+    assert runtime._backend.configs == []
+
+
+def test_restore_handles_the_removed_readonly_option():
+    runtime = _fake_runtime()
+    runtime._backend.restore_sandbox = Mock(return_value="restored-1")
+    with pytest.raises(ValueError, match="readonly=True is no longer supported"):
+        runtime.restore("/ckpt", readonly=True)
+    runtime._backend.restore_sandbox.assert_not_called()
+
+    with pytest.warns(RayDeprecationWarning, match="'readonly' option was removed"):
+        assert runtime.restore("/ckpt", readonly=False) == "restored-1"
+    assert "readonly" not in runtime._backend.restore_sandbox.call_args.kwargs
 
 
 def _fake_running_backend(tmp_path):
@@ -214,6 +272,153 @@ def test_runtime_exec_forwards_combine_output(
         result = runtime.exec(instance_id, ["true"], combine_output=combine_output)
     assert runtime._backend.exec_options["combine_output"] is combine_output
     assert result.output == (b"\xff" if combine_output else None)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_runtime_forwards_output_and_read_limits(asynchronous: bool) -> None:
+    runtime = _fake_runtime()
+    instance_id = runtime.create(image="fake:latest")
+    if asynchronous:
+        asyncio.run(runtime.exec_async(instance_id, ["true"], max_output_bytes=5))
+    else:
+        runtime.exec(instance_id, ["true"], max_output_bytes=5)
+    assert runtime._backend.exec_options["max_output_bytes"] == 5
+    runtime.read_file(instance_id, "/f", max_bytes=7)
+    assert runtime._backend.read_max_bytes == 7
+
+
+@pytest.mark.parametrize("limit", [-1, -2])
+def test_gvisor_rejects_negative_byte_limits_before_launch(
+    tmp_path, monkeypatch, limit
+):
+    backend = _fake_running_backend(tmp_path)
+    launch = Mock(side_effect=AssertionError("unexpected launch"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(ValueError, match="max_output_bytes"):
+        backend.exec_command("sandbox", ["true"], max_output_bytes=limit)
+    with pytest.raises(ValueError, match="max_bytes"):
+        backend.read_file("sandbox", "/tmp/output", max_bytes=limit)
+    launch.assert_not_called()
+
+
+def _exec_locally(monkeypatch) -> List[subprocess.Popen]:
+    """Run each `runsc exec` command on this host; returns their processes."""
+    popen = subprocess.Popen
+    started = []
+
+    def local_popen(args, **kwargs):
+        started.append(popen(args[args.index("sandbox") + 1 :], **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", local_popen)
+    return started
+
+
+@pytest.mark.parametrize(
+    "fds, combine_output",
+    [((1,), False), ((2,), False), ((1, 2), False), ((1, 2), True)],
+)
+def test_gvisor_exec_keeps_at_most_max_output_bytes(
+    tmp_path, monkeypatch, fds, combine_output: bool
+) -> None:
+    """Output far over the cap, on either stream or both, is read and dropped
+    as it comes: the command writes all of it and exits, and the exec keeps
+    the cap plus one byte, which tells the caller the output was cut."""
+    backend = _fake_running_backend(tmp_path)
+    _exec_locally(monkeypatch)
+    # 32 MiB to each stream in turn: if a stream stopped being read at the
+    # cap, the command would block on its full pipe.
+    code = (
+        "import os\n"
+        f"for fd in {fds}:\n"
+        "    for _ in range(512):\n"
+        "        os.write(fd, b'AB'[fd - 1 : fd] * 65536)\n"
+        "os._exit(3)\n"
+    )
+    tracemalloc.start()
+    try:
+        result = backend.exec_command(
+            "sandbox",
+            [sys.executable, "-c", code],
+            timeout=60,
+            combine_output=combine_output,
+            max_output_bytes=1024,
+        )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result.exit_code == 3
+    assert peak < 4 * 1024 * 1024
+    if combine_output:
+        assert result.output == b"A" * 1025
+        assert result.stdout == result.stderr == ""
+    else:
+        assert result.stdout == ("A" * 1025 if 1 in fds else "")
+        assert result.stderr == ("B" * 1025 if 2 in fds else "")
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+def test_gvisor_exec_timeout_drops_endless_output(
+    tmp_path, monkeypatch, escapes: bool
+) -> None:
+    """A command that never stops writing times out as before, and its
+    output is dropped past the cap throughout: before the timeout, while
+    the exec drains the pipes after the kill, and when a process that
+    escaped the kill keeps them open."""
+    monkeypatch.setattr(gvisor, "_EXEC_KILL_GRACE_SECONDS", 1.0)
+    backend = _fake_running_backend(tmp_path)
+    _exec_locally(monkeypatch)
+    write = "import os\nwhile True:\n    os.write(1, b'x' * 65536)\n"
+    code = write
+    if escapes:
+        # It dies of EPIPE once the exec gives up and closes the pipe.
+        code = (
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-c', {write!r}])\n" + write
+        )
+    start = time.monotonic()
+    tracemalloc.start()
+    try:
+        with pytest.raises(SandboxTimeoutError):
+            backend.exec_command(
+                "sandbox",
+                [sys.executable, "-c", code],
+                timeout=1,
+                max_output_bytes=1024,
+            )
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert time.monotonic() - start < 10
+    assert peak < 4 * 1024 * 1024
+
+
+def test_communicate_requires_a_stdout_pipe():
+    with subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL
+    ) as proc:
+        with pytest.raises(ValueError, match="stdout"):
+            gvisor._communicate(proc, max_bytes=4)
+
+
+def test_gvisor_read_file_stops_at_max_bytes(tmp_path, monkeypatch) -> None:
+    """A read keeps at most max_bytes + 1 of a file, then stops `cat` and
+    refuses the file, so even an endless one can't hold up the read."""
+    backend = _fake_running_backend(tmp_path)
+    started = _exec_locally(monkeypatch)
+    fits = tmp_path / "fits"
+    fits.write_bytes(b"x" * 1024)
+    assert backend.read_file("sandbox", str(fits)) == b"x" * 1024
+    assert backend.read_file("sandbox", str(fits), max_bytes=1024) == b"x" * 1024
+    with pytest.raises(SandboxFileTooLargeError, match="larger than 1023 bytes"):
+        backend.read_file("sandbox", str(fits), max_bytes=1023)
+    with pytest.raises(SandboxFileTooLargeError):
+        backend.read_file("sandbox", "/dev/zero", max_bytes=1024 * 1024)
+    assert all(proc.poll() is not None for proc in started)
+    # A missing file is still reported as missing, however small the cap.
+    with pytest.raises(SandboxError) as err:
+        backend.read_file("sandbox", str(tmp_path / "missing"), max_bytes=4)
+    assert not isinstance(err.value, SandboxFileTooLargeError)
 
 
 @pytest.mark.parametrize(
@@ -335,20 +540,18 @@ def test_concurrent_exports_of_one_sandbox_run_one_at_a_time(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "readonly, target, cached_base, match",
+    "target, cached_base, match",
     [
-        (True, "registry.example/target:new", True, "readonly=False"),
         (
-            False,
             f"registry.example/target@sha256:{'0' * 64}",
             True,
             "needs a tag, not a digest",
         ),
-        (False, "registry.example/target:new", False, "Cannot commit base image"),
+        ("registry.example/target:new", False, "Cannot commit base image"),
     ],
 )
 def test_commit_fails_before_exporting_the_rootfs(
-    tmp_path, readonly: bool, target: str, cached_base: bool, match: str
+    tmp_path, target: str, cached_base: bool, match: str
 ) -> None:
     base = "registry.example/source:old"
     if cached_base:
@@ -359,9 +562,7 @@ def test_commit_fails_before_exporting_the_rootfs(
     runtime = _fake_runtime()
     runtime._image_manager = Mock(images_dir=str(tmp_path))
     runtime._backend = Mock()
-    runtime._backend.get_config.return_value = SandboxConfig(
-        image=base, readonly=readonly
-    )
+    runtime._backend.get_config.return_value = SandboxConfig(image=base)
 
     with pytest.raises(SandboxError, match=match):
         runtime.commit("sandbox", target)
@@ -399,6 +600,31 @@ def test_no_ttl_by_default():
     (config,) = runtime._backend.configs
     assert config.ttl_seconds is None
     assert config.shell == "/bin/bash"
+
+
+def test_a_failed_pull_fails_the_create_as_raised(tmp_path, monkeypatch):
+    """With the pull left to the backend, a pull's error still reaches the
+    caller as raised, and the failed create leaves no sandbox directory."""
+    from ray.experimental.sandbox.backend import gvisor
+
+    class _NoSuchImage:
+        def pull_image(self, image, timeout_seconds=120.0, instance_id=None):
+            raise SandboxCreationError(f"no such image: {image}")
+
+        def release_image(self, image, instance_id):
+            pass
+
+    monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(gvisor, "_RAY_SANDBOX_DIR", str(tmp_path))
+    # Start no background reclaim pass, which could outlive this test.
+    monkeypatch.setattr(
+        gvisor.GVisorSandboxBackend, "_maybe_reclaim_unowned_bundles", lambda self: None
+    )
+    runtime = SandboxRuntime(backend=gvisor.GVisorSandboxBackend(_NoSuchImage()))
+    with pytest.raises(SandboxCreationError) as err:
+        runtime.create(image="nope:latest")
+    assert str(err.value) == "no such image: nope:latest"
+    assert not list(tmp_path.glob("ray-sandbox-*"))
 
 
 def test_checkpoint_and_restore_forward_to_backend():
