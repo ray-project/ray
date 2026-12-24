@@ -2562,7 +2562,8 @@ def read_json(
             ``ValueError``: ``country=US/a.jsonl`` with rows containing
             ``country=CA`` fails.
         include_paths: If ``True``, include the path to each file. File paths are
-            stored in the ``'path'`` column.
+            stored in the ``'path'`` column. Must be a boolean; string column
+            names are not supported and raise ``TypeError``.
         ignore_missing_paths: If True, ignores any file paths in ``paths`` that are not
             found. Defaults to False.
         shuffle: If setting to "files", randomly shuffle input files order before read.
@@ -2597,6 +2598,13 @@ def read_json(
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """  # noqa: E501
+
+    if not isinstance(include_paths, bool):
+        raise TypeError(
+            "`include_paths` must be a boolean for `read_json`. Custom path "
+            "column names are only supported on `read_parquet` with "
+            "DataSourceV2."
+        )
 
     if lines:
         incompatible_params = {
@@ -2860,7 +2868,8 @@ def read_csv(
             ``ValueError``: ``country=US/a.csv`` with rows containing
             ``country=CA`` fails.
         include_paths: If ``True``, include the path to each file. File paths are
-            stored in the ``'path'`` column.
+            stored in the ``'path'`` column. Must be a boolean; string column
+            names are not supported and raise ``TypeError``.
         ignore_missing_paths: If True, ignores any file paths in ``paths`` that are not
             found. Defaults to False.
         shuffle: If setting to "files", randomly shuffle input files order before read.
@@ -2907,6 +2916,13 @@ def read_csv(
 
     if not isinstance(validate_chunk_boundaries, bool):
         raise TypeError("validate_chunk_boundaries must be a bool")
+
+    if not isinstance(include_paths, bool):
+        raise TypeError(
+            "`include_paths` must be a boolean for `read_csv`. Custom path "
+            "column names are only supported on `read_parquet` with "
+            "DataSourceV2."
+        )
 
     if DataContext.get_current().use_datasource_v2:
         datasource_v2 = CsvDatasourceV2(
