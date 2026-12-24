@@ -67,6 +67,55 @@
       s3://ray-benchmark-data-internal-us-west-2/large-parquet/ --format parquet
       --iter-bundles --memory 3650722201 --sf 10
 
+# TPC-H sf10 lineitem as CSV and JSONL, written by
+# derive_and_gen_benchmark_data.py and read 10 times (--sf 10). Only
+# plain-text files on DataSourceV2 run weekly; gzip files (streamed, not split,
+# by V2) and V1 runs are manual.
+- name: "read_{{format}}_{{encoding}}_{{size}}_{{reader}}"
+  group: data-reads
+  python: "3.11"
+  frequency: "{{frequency}}"
+
+  matrix:
+    setup:
+      format: []
+      encoding: []
+      size: []
+      reader: []
+      use_v2: []
+      frequency: []
+      path: []
+    adjustments:
+      - with: {format: csv, encoding: plain, size: 512mib, reader: v2, use_v2: "1", frequency: weekly, path: csv/sf10/lineitem_512mib}
+      - with: {format: csv, encoding: plain, size: 2gib, reader: v2, use_v2: "1", frequency: weekly, path: csv/sf10/lineitem_2gib}
+      - with: {format: json, encoding: plain, size: 512mib, reader: v2, use_v2: "1", frequency: weekly, path: jsonl/sf10/lineitem_512mib}
+      - with: {format: json, encoding: plain, size: 2gib, reader: v2, use_v2: "1", frequency: weekly, path: jsonl/sf10/lineitem_2gib}
+      - with: {format: csv, encoding: gzip, size: 512mib, reader: v2, use_v2: "1", frequency: manual, path: csv_gzip/sf10/lineitem_512mib}
+      - with: {format: csv, encoding: gzip, size: 2gib, reader: v2, use_v2: "1", frequency: manual, path: csv_gzip/sf10/lineitem_2gib}
+      - with: {format: json, encoding: gzip, size: 512mib, reader: v2, use_v2: "1", frequency: manual, path: jsonl_gzip/sf10/lineitem_512mib}
+      - with: {format: json, encoding: gzip, size: 2gib, reader: v2, use_v2: "1", frequency: manual, path: jsonl_gzip/sf10/lineitem_2gib}
+      - with: {format: csv, encoding: plain, size: 512mib, reader: v1, use_v2: "0", frequency: manual, path: csv/sf10/lineitem_512mib}
+      - with: {format: csv, encoding: plain, size: 2gib, reader: v1, use_v2: "0", frequency: manual, path: csv/sf10/lineitem_2gib}
+      - with: {format: json, encoding: plain, size: 512mib, reader: v1, use_v2: "0", frequency: manual, path: jsonl/sf10/lineitem_512mib}
+      - with: {format: json, encoding: plain, size: 2gib, reader: v1, use_v2: "0", frequency: manual, path: jsonl/sf10/lineitem_2gib}
+      - with: {format: csv, encoding: gzip, size: 512mib, reader: v1, use_v2: "0", frequency: manual, path: csv_gzip/sf10/lineitem_512mib}
+      - with: {format: csv, encoding: gzip, size: 2gib, reader: v1, use_v2: "0", frequency: manual, path: csv_gzip/sf10/lineitem_2gib}
+      - with: {format: json, encoding: gzip, size: 512mib, reader: v1, use_v2: "0", frequency: manual, path: jsonl_gzip/sf10/lineitem_512mib}
+      - with: {format: json, encoding: gzip, size: 2gib, reader: v1, use_v2: "0", frequency: manual, path: jsonl_gzip/sf10/lineitem_2gib}
+
+  cluster:
+    anyscale_sdk_2026: true
+    cluster_compute: read_benchmark_compute.yaml
+    byod:
+      runtime_env:
+        RAY_DATA_USE_DATASOURCE_V2: "{{use_v2}}"
+
+  run:
+    timeout: 3600
+    script: >
+      python read_and_consume_benchmark.py
+      s3://ray-benchmark-data/tpch/{{path}} --format {{format}} --iter-bundles --sf 10
+
 - name: "read_images_fixed_size"
   group: data-reads
   python: "3.11"
