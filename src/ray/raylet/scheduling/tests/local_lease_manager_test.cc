@@ -533,29 +533,6 @@ TEST_F(LocalLeaseManagerTest, TestLeaseGrantingOrder) {
   ASSERT_EQ(leases_to_grant_.size(), 1);
 }
 
-TEST_F(LocalLeaseManagerTest, PassesAllocatedResourcesAsWorkerLimits) {
-  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
-  auto lease = CreateLease({{kCPU_ResourceLabel, 0.5}},
-                           "limited_worker",
-                           {},
-                           R"({"image_uri":"podman://ray:latest"})");
-  rpc::RequestWorkerLeaseReply reply;
-  auto empty_callback =
-      [](Status status, std::function<void()> success, std::function<void()> failure) {};
-  local_lease_manager_->QueueAndScheduleLease(std::make_shared<internal::Work>(
-      lease,
-      false,
-      false,
-      std::vector<internal::ReplyCallback>{
-          internal::ReplyCallback(empty_callback, &reply)},
-      internal::WorkStatus::WAITING));
-
-  ASSERT_EQ(pool_.num_pops, 1);
-  EXPECT_EQ(pool_.last_worker_resource_limits.cpu_period_us(), 100000);
-  EXPECT_EQ(pool_.last_worker_resource_limits.cpu_quota_us(), 50000);
-  EXPECT_EQ(pool_.last_worker_resource_limits.memory_bytes(), 0);
-}
-
 TEST_F(LocalLeaseManagerTest, FractionalCpuAllocationMatchesPrestartedWorkerLimits) {
   RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
   // This quantity loses another FixedPoint unit if converted through a double map.
@@ -566,7 +543,8 @@ TEST_F(LocalLeaseManagerTest, FractionalCpuAllocationMatchesPrestartedWorkerLimi
   const auto &spec = lease.GetLeaseSpecification();
   const auto prestart_limits =
       BuildWorkerResourceLimits(spec.SerializedRuntimeEnv(), spec.GetRequiredResources());
-  ASSERT_GT(prestart_limits.cpu_quota_us(), 0);
+  ASSERT_TRUE(prestart_limits.ok()) << prestart_limits.message();
+  ASSERT_GT(prestart_limits->cpu_quota_us(), 0);
   auto work = std::make_shared<internal::Work>(
       lease, false, false, std::vector<internal::ReplyCallback>{});
   local_lease_manager_->QueueAndScheduleLease(work);
@@ -574,8 +552,60 @@ TEST_F(LocalLeaseManagerTest, FractionalCpuAllocationMatchesPrestartedWorkerLimi
   ASSERT_EQ(pool_.num_pops, 1);
   ASSERT_NE(work->allocated_instances_, nullptr);
   EXPECT_EQ(work->allocated_instances_->ToResourceSet(), spec.GetRequiredResources());
+  EXPECT_EQ(pool_.last_worker_resource_limits.cpu_period_us(), 100000);
+  EXPECT_EQ(pool_.last_worker_resource_limits.memory_bytes(), 0);
   EXPECT_TRUE(
-      WorkerResourceLimitsEqual(pool_.last_worker_resource_limits, prestart_limits));
+      WorkerResourceLimitsEqual(pool_.last_worker_resource_limits, *prestart_limits));
+}
+
+TEST_F(LocalLeaseManagerTest, InvalidWorkerLimitsReleaseResourcesAndDependencies) {
+  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": true})");
+  const auto initial = scheduler_->GetLocalResourceManager().GetLocalResources();
+  const std::string env = R"({"image_uri":"podman://ray:latest"})";
+  const auto arg_id = ObjectID::FromRandom();
+  std::vector<std::unique_ptr<TaskArg>> args;
+  args.push_back(
+      std::make_unique<TaskArgByReference>(arg_id, rpc::Address{}, "call_site"));
+
+  // Unblock two leases together to exercise removal while iterating the same queue.
+  std::vector<rpc::RequestWorkerLeaseReply> replies(2);
+  size_t num_replies = 0;
+  auto callback = [&](Status status, auto, auto) {
+    EXPECT_TRUE(status.ok());
+    ++num_replies;
+  };
+  for (auto &reply : replies) {
+    local_lease_manager_->QueueAndScheduleLease(std::make_shared<internal::Work>(
+        CreateLease({{kCPU_ResourceLabel, 0.005}}, "limited_worker", args, env),
+        false,
+        false,
+        std::vector<internal::ReplyCallback>{{callback, &reply}}));
+  }
+  local_lease_manager_->LeasesUnblocked(
+      lease_dependency_manager_.HandleObjectLocal(arg_id));
+
+  ASSERT_EQ(num_replies, replies.size());
+  for (const auto &reply : replies) {
+    EXPECT_TRUE(reply.canceled());
+    EXPECT_EQ(
+        reply.failure_type(),
+        rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_RUNTIME_ENV_SETUP_FAILED);
+    EXPECT_NE(reply.scheduling_failure_message().find("at least 0.01 CPU"),
+              std::string::npos);
+  }
+  EXPECT_EQ(pool_.num_pops, 0);
+  EXPECT_TRUE(local_lease_manager_->GetLeasesToGrant().empty());
+  EXPECT_EQ(local_lease_manager_->GetPinnedLeaseArgumentsBytes(), 0);
+  EXPECT_EQ(object_manager_.cancel_pull_calls.size(), replies.size());
+  EXPECT_EQ(scheduler_->GetLocalResourceManager().GetLocalResources(), initial);
+
+  // The next lease can use every CPU on the node.
+  local_lease_manager_->QueueAndScheduleLease(std::make_shared<internal::Work>(
+      CreateLease({{kCPU_ResourceLabel, 3}}, "limited_worker", {}, env),
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{}));
+  EXPECT_EQ(pool_.num_pops, 1);
 }
 
 TEST_F(LocalLeaseManagerTest, BlockedWorkerReleasesAndReacquiresExactFractionalCpu) {

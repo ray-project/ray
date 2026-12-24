@@ -540,8 +540,6 @@ class RuntimeEnvAgent:
                 delete_runtime_env()
 
     async def _validate_worker_limits(self, limits, timeout) -> FrozenSet[str]:
-        if limits.validation_error:
-            raise ValueError(limits.validation_error)
         if not (limits.cpu_period_us or limits.cpu_quota_us or limits.memory_bytes):
             return frozenset()
         validate_worker_resource_limits(

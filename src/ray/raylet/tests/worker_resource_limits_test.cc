@@ -43,10 +43,10 @@ TEST_F(WorkerResourceLimitsTest, PreservesFractionalCpuAndExactMemory) {
     const auto limits =
         BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
 
-    EXPECT_EQ(limits.cpu_period_us(), 100000);
-    EXPECT_EQ(limits.cpu_quota_us(), expected_quota);
-    EXPECT_EQ(limits.memory_bytes(), kMemoryBytes);
-    EXPECT_TRUE(limits.validation_error().empty());
+    ASSERT_TRUE(limits.ok()) << limits.message();
+    EXPECT_EQ(limits->cpu_period_us(), 100000);
+    EXPECT_EQ(limits->cpu_quota_us(), expected_quota);
+    EXPECT_EQ(limits->memory_bytes(), kMemoryBytes);
   }
 }
 
@@ -56,10 +56,8 @@ TEST_F(WorkerResourceLimitsTest, RejectsPositiveCpuBelowMinimum) {
     const auto limits =
         BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
 
-    EXPECT_EQ(limits.cpu_period_us(), 0);
-    EXPECT_EQ(limits.cpu_quota_us(), 0);
-    EXPECT_NE(limits.validation_error().find("at least 0.01 CPU"), std::string::npos);
-    EXPECT_TRUE(HasWorkerResourceLimits(limits));
+    ASSERT_TRUE(limits.IsInvalidArgument());
+    EXPECT_NE(limits.message().find("at least 0.01 CPU"), std::string::npos);
   }
 }
 
@@ -69,10 +67,10 @@ TEST_F(WorkerResourceLimitsTest, ZeroCpuLeavesMemoryLimitIntact) {
   const auto limits =
       BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
 
-  EXPECT_EQ(limits.cpu_period_us(), 0);
-  EXPECT_EQ(limits.cpu_quota_us(), 0);
-  EXPECT_EQ(limits.memory_bytes(), 1024);
-  EXPECT_TRUE(limits.validation_error().empty());
+  ASSERT_TRUE(limits.ok()) << limits.message();
+  EXPECT_EQ(limits->cpu_period_us(), 0);
+  EXPECT_EQ(limits->cpu_quota_us(), 0);
+  EXPECT_EQ(limits->memory_bytes(), 1024);
 }
 
 TEST_F(WorkerResourceLimitsTest, DeduplicatesPlacementGroupAliases) {
@@ -86,8 +84,9 @@ TEST_F(WorkerResourceLimitsTest, DeduplicatesPlacementGroupAliases) {
 
   const auto limits =
       BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
-  EXPECT_EQ(limits.cpu_quota_us(), 150000);
-  EXPECT_EQ(limits.memory_bytes(), kMemoryBytes);
+  ASSERT_TRUE(limits.ok()) << limits.message();
+  EXPECT_EQ(limits->cpu_quota_us(), 150000);
+  EXPECT_EQ(limits->memory_bytes(), kMemoryBytes);
 }
 
 TEST_F(WorkerResourceLimitsTest, LeavesNonImageRuntimeEnvUnchanged) {
@@ -107,9 +106,9 @@ TEST_F(WorkerResourceLimitsTest, LeavesNonImageRuntimeEnvUnchanged) {
            R"({"image_uri":""})",
            "invalid json",
        }) {
-    EXPECT_FALSE(
-        HasWorkerResourceLimits(BuildWorkerResourceLimits(runtime_env, resources)))
-        << runtime_env;
+    const auto limits = BuildWorkerResourceLimits(runtime_env, resources);
+    ASSERT_TRUE(limits.ok()) << limits.message();
+    EXPECT_FALSE(HasWorkerResourceLimits(*limits)) << runtime_env;
   }
 }
 
@@ -118,8 +117,10 @@ TEST_F(WorkerResourceLimitsTest, DisabledLeavesImageRuntimeEnvUnchanged) {
   const ResourceSet resources(
       absl::flat_hash_map<std::string, double>{{"CPU", 1}, {"memory", 1024}});
 
-  EXPECT_FALSE(HasWorkerResourceLimits(
-      BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources)));
+  const auto limits =
+      BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
+  ASSERT_TRUE(limits.ok()) << limits.message();
+  EXPECT_FALSE(HasWorkerResourceLimits(*limits));
 }
 
 }  // namespace ray::raylet

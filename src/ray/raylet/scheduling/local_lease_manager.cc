@@ -395,6 +395,28 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         }
         work_it = leases_to_grant_queue.erase(work_it);
       } else {
+        const auto limits =
+            apply_limits ? BuildWorkerResourceLimits(allocated_instances->ToResourceSet())
+                         : rpc::WorkerResourceLimits();
+        if (!limits.ok()) {
+          // Cancel before recording the grant. CancelLeases would invalidate the
+          // queue iterator and could erase the scheduling class we're iterating.
+          resource_manager.ReleaseWorkerResources(allocated_instances);
+          ReleaseLeaseArgs(lease_id);
+          if (!spec.GetDependencies().empty()) {
+            lease_dependency_manager_.RemoveLeaseDependencies(lease_id);
+          }
+          work->SetStateCancelled();
+          const auto node = get_node_info_(self_node_id_);
+          const std::string address = node ? node->node_manager_address() : "unknown";
+          ReplyCancelled(
+              work,
+              rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_RUNTIME_ENV_SETUP_FAILED,
+              "[Node " + address + "] " + limits.message());
+          work_it = leases_to_grant_queue.erase(work_it);
+          continue;
+        }
+
         // Force us to recalculate the next update time the next time a task
         // comes through this queue. We should only do this when we're
         // confident we're ready to dispatch the task after all checks have
@@ -411,8 +433,7 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         // task might be hanging.
         worker_pool_.PopWorker(
             spec,
-            apply_limits ? BuildWorkerResourceLimits(allocated_instances->ToResourceSet())
-                         : rpc::WorkerResourceLimits(),
+            *limits,
             [this, lease_id, scheduling_class, work, is_detached_actor, owner_address](
                 const std::shared_ptr<WorkerInterface> worker,
                 PopWorkerStatus status,

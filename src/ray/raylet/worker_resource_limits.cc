@@ -71,26 +71,28 @@ bool ShouldApplyWorkerResourceLimits(const std::string &serialized_runtime_env) 
          !image_uri->get_ref<const std::string &>().empty();
 }
 
-rpc::WorkerResourceLimits BuildWorkerResourceLimits(
+StatusOr<rpc::WorkerResourceLimits> BuildWorkerResourceLimits(
     const std::string &serialized_runtime_env, const ResourceSet &resources) {
   if (!ShouldApplyWorkerResourceLimits(serialized_runtime_env)) {
-    return {};
+    return rpc::WorkerResourceLimits{};
   }
   return BuildWorkerResourceLimits(resources);
 }
 
-rpc::WorkerResourceLimits BuildWorkerResourceLimits(const ResourceSet &resources) {
+StatusOr<rpc::WorkerResourceLimits> BuildWorkerResourceLimits(
+    const ResourceSet &resources) {
   rpc::WorkerResourceLimits limits;
   const double cpus =
       GetNormalizedResourceQuantity(resources, scheduling::ResourceID::CPU());
   if (cpus > 0 && cpus < kMinCpus) {
-    limits.set_validation_error(
+    return Status::InvalidArgument(
         absl::StrCat("Worker container CPU limits require at least ",
                      kMinCpus,
                      " CPU. Requested ",
                      cpus,
                      " CPU."));
-  } else if (cpus > 0) {
+  }
+  if (cpus > 0) {
     limits.set_cpu_period_us(kCpuPeriodUs);
     limits.set_cpu_quota_us(std::llround(cpus * kCpuPeriodUs));
   }
@@ -107,13 +109,12 @@ bool WorkerResourceLimitsEqual(const rpc::WorkerResourceLimits &left,
                                const rpc::WorkerResourceLimits &right) {
   return left.cpu_period_us() == right.cpu_period_us() &&
          left.cpu_quota_us() == right.cpu_quota_us() &&
-         left.memory_bytes() == right.memory_bytes() &&
-         left.validation_error() == right.validation_error();
+         left.memory_bytes() == right.memory_bytes();
 }
 
 bool HasWorkerResourceLimits(const rpc::WorkerResourceLimits &limits) {
   return limits.cpu_period_us() > 0 || limits.cpu_quota_us() > 0 ||
-         limits.memory_bytes() > 0 || !limits.validation_error().empty();
+         limits.memory_bytes() > 0;
 }
 
 }  // namespace raylet

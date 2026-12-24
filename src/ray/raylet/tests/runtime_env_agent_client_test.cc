@@ -242,7 +242,6 @@ TEST(RuntimeEnvAgentClientTest, GetOrCreateRuntimeEnvOK) {
         ASSERT_EQ(req.worker_resource_limits().cpu_period_us(), 100000);
         ASSERT_EQ(req.worker_resource_limits().cpu_quota_us(), 50000);
         ASSERT_EQ(req.worker_resource_limits().memory_bytes(), 256 * 1024 * 1024);
-        ASSERT_EQ(req.worker_resource_limits().validation_error(), "validation error");
         ASSERT_EQ(req.source_process(), "raylet_no_fork_server");
         ASSERT_EQ(request.find(http::field::authorization), request.end());
 
@@ -275,7 +274,6 @@ TEST(RuntimeEnvAgentClientTest, GetOrCreateRuntimeEnvOK) {
   worker_resource_limits.set_cpu_period_us(100000);
   worker_resource_limits.set_cpu_quota_us(50000);
   worker_resource_limits.set_memory_bytes(256 * 1024 * 1024);
-  worker_resource_limits.set_validation_error("validation error");
 
   size_t called_times = 0;
   auto callback = [&](bool successful,

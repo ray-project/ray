@@ -32,10 +32,6 @@ message WorkerResourceLimits {
   int64 cpu_period_us = 1;
   int64 cpu_quota_us = 2;
   uint64 memory_bytes = 3;
-  /// Set when the requested limits cannot be represented by the container runtime.
-  /// The runtime env agent must fail worker setup instead of starting an unlimited or
-  /// less strictly limited worker.
-  string validation_error = 4;
 }
 
 message GetOrCreateRuntimeEnvRequest {

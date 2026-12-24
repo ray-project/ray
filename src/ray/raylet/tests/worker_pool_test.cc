@@ -838,20 +838,6 @@ static LeaseSpecification ImageLeaseSpec(double cpus, double memory_bytes) {
       {{"CPU", cpus}, {"memory", memory_bytes}});
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithResourceLimits) {
-  constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
-  const auto lease_spec = ImageLeaseSpec(0.5, kMemoryBytes);
-
-  worker_pool_->PrestartWorkers(lease_spec, 2);
-
-  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
-  EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.cpu_period_us(),
-            100000);
-  EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.cpu_quota_us(), 50000);
-  EXPECT_EQ(runtime_env_agent_client_->last_worker_resource_limits.memory_bytes(),
-            kMemoryBytes);
-}
-
 TEST_F(WorkerPoolDriverRegisteredTest, SingleLeaseStartsOnlyOneContainerPerProfile) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   for (int cpus : {1, 2}) {
@@ -879,6 +865,12 @@ TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits)
 
   // While registration is pending, each CPU quota needs its own worker.
   worker_pool_->PrestartWorkers(half_cpu, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
+  const auto &limits = runtime_env_agent_client_->last_worker_resource_limits;
+  EXPECT_EQ(limits.cpu_period_us(), 100000);
+  EXPECT_EQ(limits.cpu_quota_us(), 50000);
+  EXPECT_EQ(limits.memory_bytes(), kMemoryBytes);
+
   worker_pool_->PrestartWorkers(one_cpu, 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
   worker_pool_->PrestartWorkers(half_cpu, 2);

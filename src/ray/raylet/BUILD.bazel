@@ -130,6 +130,7 @@ ray_cc_library(
     visibility = [":__subpackages__"],
     deps = [
         "//src/ray/common:ray_config",
+        "//src/ray/common:status_or",
         "//src/ray/common/scheduling:placement_group_util",
         "//src/ray/common/scheduling:resource_set",
         "//src/ray/protobuf:runtime_env_agent_cc_proto",

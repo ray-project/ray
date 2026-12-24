@@ -2167,12 +2167,13 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
     return;  // Not handled.
   }
 
-  const auto limits = BuildWorkerResourceLimits(lease_spec.SerializedRuntimeEnv(),
-                                                lease_spec.GetRequiredResources());
-  if (!limits.validation_error().empty()) {
+  const auto limits_or = BuildWorkerResourceLimits(lease_spec.SerializedRuntimeEnv(),
+                                                   lease_spec.GetRequiredResources());
+  if (!limits_or.ok()) {
     // The actual lease will report the error. Don't start speculative workers.
     return;
   }
+  const auto &limits = *limits_or;
   const auto &state = GetStateForLanguage(lease_spec.GetLanguage());
   const auto key = PrestartKeyFor(lease_spec, limits);
   int64_t num_usable_workers = 0;
