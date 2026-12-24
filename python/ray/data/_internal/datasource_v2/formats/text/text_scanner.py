@@ -8,9 +8,12 @@ from pyarrow.fs import FileSystem
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.file_pruners import (
-    PartitionPredicatePruner,
+    _partition_predicate_pruner,
 )
-from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.file_scanner import (
+    FileScanner,
+    _project_schema,
+)
 from ray.data._internal.datasource_v2.formats.text.text_reader import TextReader
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
@@ -43,26 +46,14 @@ class TextScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdown):
     @override
     def _create_partition_pruner(self) -> Optional[FilePruner]:
         """Prune by path values; a file whose path lacks a key is left to the reader."""
-        if self.partitioning is None or self.partition_predicate is None:
-            return None
-        return PartitionPredicatePruner(
-            self.partitioning,
-            self.partition_predicate,
-            schema=self.schema,
-            keep_unknown=True,
+        return _partition_predicate_pruner(
+            self.partitioning, self.partition_predicate, self.schema
         )
 
     @override
     def read_schema(self) -> pa.Schema:
         """Return the dataset schema after column pruning."""
-        if self.columns is None:
-            return self.schema
-        fields = []
-        for name in self.columns:
-            idx = self.schema.get_field_index(name)
-            assert idx >= 0, f"Column {name} not found in schema"
-            fields.append(self.schema.field(idx))
-        return pa.schema(fields)
+        return _project_schema(self.schema, self.columns)
 
     @override
     def create_reader(self) -> TextReader:

@@ -13,10 +13,16 @@ import pyarrow as pa
 import pytest
 from pyarrow.fs import LocalFileSystem
 
+from ray.data._internal.datasource_v2.common.arrow_file_scanner import (
+    ArrowFileScanner,
+)
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
 from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.file_stream_scanner import (
+    FileStreamScanner,
+)
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
 )
@@ -27,6 +33,8 @@ from ray.data._internal.datasource_v2.common.synthesized_columns import (
     PathColumn,
     RowHashColumn,
 )
+from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
+from ray.data._internal.datasource_v2.formats.text.text_scanner import TextScanner
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
     FILE_SIZE_COLUMN_NAME,
@@ -49,6 +57,22 @@ PARTITIONING = Partitioning(
 class _NoopReader(Reader[FileManifest]):
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
         yield from ()
+
+
+@dataclass(frozen=True)
+class _ConcreteArrowScanner(ArrowFileScanner):
+    """A concrete ``ArrowFileScanner`` so its ``read_schema`` can be called."""
+
+    def create_reader(self) -> Reader[FileManifest]:
+        return _NoopReader()
+
+
+@dataclass(frozen=True)
+class _ConcreteFileStreamScanner(FileStreamScanner):
+    """A concrete ``FileStreamScanner`` so its methods can be called."""
+
+    def create_reader(self) -> Reader[FileManifest]:
+        return _NoopReader()
 
 
 @dataclass(frozen=True)
@@ -223,6 +247,96 @@ def test_read_pruning_does_not_depend_on_listing_hook(country, empty):
     assert isinstance(mixed, Filter)
     assert mixed.predicate_expr is not None
     assert mixed.predicate_expr.structurally_equals(col("a") > 0)
+
+
+# Characterization tests for the shared scanner helpers. Each
+# scanner class is exercised through its own method so that sharing the body
+# between them cannot change what it returns.
+
+_PRUNER_SCANNERS = [_ConcreteFileStreamScanner, TextScanner, OrcScanner]
+_PRUNER_SCANNER_IDS = ["file_stream", "text", "orc"]
+
+_READ_SCHEMA_SCANNERS = [_ConcreteArrowScanner, _ConcreteFileStreamScanner, TextScanner]
+_READ_SCHEMA_SCANNER_IDS = ["arrow", "file_stream", "text"]
+
+
+@pytest.mark.parametrize("scanner_cls", _PRUNER_SCANNERS, ids=_PRUNER_SCANNER_IDS)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"partitioning": PARTITIONING},
+        {"partition_predicate": col("country") == "US"},
+    ],
+    ids=["neither", "partitioning_only", "predicate_only"],
+)
+def test_create_partition_pruner_returns_none_without_both(scanner_cls, kwargs):
+    scanner = scanner_cls(schema=SCHEMA, **kwargs)
+
+    assert scanner._create_partition_pruner() is None
+
+
+@pytest.mark.parametrize("scanner_cls", _PRUNER_SCANNERS, ids=_PRUNER_SCANNER_IDS)
+def test_create_partition_pruner_keeps_unknown_path_values(scanner_cls):
+    scanner = scanner_cls(
+        schema=SCHEMA,
+        partitioning=PARTITIONING,
+        partition_predicate=col("country") == "US",
+    )
+
+    pruner = scanner._create_partition_pruner()
+
+    assert isinstance(pruner, PartitionPredicatePruner)
+    assert pruner.partitioning is PARTITIONING
+    assert pruner.schema is SCHEMA
+    assert pruner.should_include("/root/country=US/a.csv") is True
+    assert pruner.should_include("/root/country=CA/b.csv") is False
+    # The ``keep_unknown`` policy leaves a file whose path lacks the key to
+    # the reader rather than dropping it.
+    assert pruner.should_include("/root/root_file.csv") is True
+
+
+@pytest.mark.parametrize(
+    "scanner_cls", _READ_SCHEMA_SCANNERS, ids=_READ_SCHEMA_SCANNER_IDS
+)
+def test_read_schema_without_projection_returns_full_schema(scanner_cls):
+    scanner = scanner_cls(schema=SCHEMA)
+
+    assert scanner.read_schema() is SCHEMA
+
+
+@pytest.mark.parametrize(
+    "scanner_cls", _READ_SCHEMA_SCANNERS, ids=_READ_SCHEMA_SCANNER_IDS
+)
+def test_read_schema_projects_in_requested_order(scanner_cls):
+    scanner = scanner_cls(schema=SCHEMA, columns=("country", "a"))
+
+    projected = scanner.read_schema()
+
+    assert projected.names == ["country", "a"]
+    assert projected.types == [pa.string(), pa.int64()]
+
+
+@pytest.mark.parametrize(
+    "scanner_cls", _READ_SCHEMA_SCANNERS, ids=_READ_SCHEMA_SCANNER_IDS
+)
+def test_read_schema_empty_projection_returns_empty_schema(scanner_cls):
+    scanner = scanner_cls(schema=SCHEMA, columns=())
+
+    projected = scanner.read_schema()
+
+    assert projected.names == []
+    assert projected.types == []
+
+
+@pytest.mark.parametrize(
+    "scanner_cls", _READ_SCHEMA_SCANNERS, ids=_READ_SCHEMA_SCANNER_IDS
+)
+def test_read_schema_rejects_unknown_projected_column(scanner_cls):
+    scanner = scanner_cls(schema=SCHEMA, columns=("a", "missing"))
+
+    with pytest.raises(AssertionError, match="Column missing not found in schema"):
+        scanner.read_schema()
 
 
 if __name__ == "__main__":
