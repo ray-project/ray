@@ -222,6 +222,9 @@ class Autoscaler:
                 ray_stop_errors=ray_stop_errors,
                 autoscaling_config=autoscaling_config,
                 metrics_reporter=self._metrics_reporter,
+                refresh_cluster_resource_state=lambda: get_cluster_resource_state(
+                    self._gcs_client
+                ),
             )
         except AuthenticationError as e:
             logger.warning(f"AuthenticationError detected, restarting autoscaler: {e}")
