@@ -140,12 +140,6 @@ def _get_basic_autoscaling_config() -> dict:
                     "TPU": 4,
                     "TPU-v4-16-head": 1,
                 },
-                "replica_config": {
-                    "workers_per_replica": 2,
-                    "domain_label_key": "ray.io/tpu-slice-name",
-                    "worker_index_label_key": "ray.io/tpu-worker-id",
-                    "head_resources": ["TPU-v4-16-head"],
-                },
             },
         },
         "auth": {},
@@ -448,9 +442,6 @@ def _get_autoscaling_config_with_v7x() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v7x-16-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
-    config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
-        "TPU-v7x-16-head"
-    ]
     config["available_node_types"]["tpu-group"]["labels"].update(
         {
             "ray.io/accelerator-type": "TPU-V7X",
@@ -481,9 +472,6 @@ def _get_autoscaling_config_with_v5litepod() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v5litepod-8-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
-    config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
-        "TPU-v5litepod-8-head"
-    ]
     config["available_node_types"]["tpu-group"]["labels"].update(
         {
             "ray.io/accelerator-type": "TPU-V5LITEPOD",
@@ -949,87 +937,6 @@ def test_get_ray_resources_from_group_spec(
     assert _get_ray_resources_from_group_spec(group_spec, is_head) == expected_resources
 
 
-NEURON = "aws.amazon.com/neuroncore"
-ASCEND = "huawei.com/Ascend910B"
-
-
-@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
-@pytest.mark.parametrize(
-    "limits,requests_,ray_start_resources,top_level_resources,expected",
-    [
-        pytest.param({NEURON: "2"}, {}, None, None, {"neuron_cores": 2}, id="neuron"),
-        pytest.param({ASCEND: "1"}, {}, None, None, {"NPU": 1}, id="ascend"),
-        pytest.param({"huawei.com/npu": "4"}, {}, None, None, {"NPU": 4}, id="npu"),
-        pytest.param(
-            {ASCEND + "-memory": "32", ASCEND + "-core": "8"},
-            {},
-            None,
-            None,
-            {},
-            id="ascend-metadata-keys-ignored",
-        ),
-        pytest.param(
-            {ASCEND: "1", ASCEND + "-memory": "32"},
-            {},
-            None,
-            None,
-            {"NPU": 1},
-            id="ascend-with-metadata-key",
-        ),
-        pytest.param({NEURON: "0"}, {}, None, None, {}, id="zero-ignored"),
-        pytest.param(
-            {NEURON: "2", "huawei.com/npu": "1"},
-            {},
-            None,
-            None,
-            {"neuron_cores": 2},
-            id="first-sorted-key-wins",
-        ),
-        pytest.param(
-            {NEURON: "0", "huawei.com/npu": "1"},
-            {},
-            None,
-            None,
-            {"NPU": 1},
-            id="zero-skipped-then-next",
-        ),
-        pytest.param(
-            {NEURON: "2"},
-            {},
-            '"{"NPU": 1}"',
-            None,
-            {"NPU": 1},
-            id="ray-start-params-names-accelerator",
-        ),
-        pytest.param(
-            {"huawei.com/npu": "1"},
-            {},
-            None,
-            {"neuron_cores": 1},
-            {"neuron_cores": 1},
-            id="top-level-resources-names-accelerator",
-        ),
-        pytest.param({}, {NEURON: "2"}, None, None, {}, id="requests-ignored"),
-    ],
-)
-def test_get_ray_resources_neuron_and_npu(
-    limits, requests_, ray_start_resources, top_level_resources, expected
-):
-    """Mirrors the KubeRay operator's addWellKnownAcceleratorResources."""
-    group_spec = copy.deepcopy(get_basic_ray_cr()["spec"]["workerGroupSpecs"][0])
-    container_resources = group_spec["template"]["spec"]["containers"][0]["resources"]
-    container_resources["limits"].update(limits)
-    container_resources.setdefault("requests", {}).update(requests_)
-    if ray_start_resources is not None:
-        group_spec["rayStartParams"]["resources"] = ray_start_resources
-    if top_level_resources is not None:
-        group_spec["resources"] = top_level_resources
-
-    resources = _get_ray_resources_from_group_spec(group_spec, False)
-    actual = {k: resources[k] for k in ("neuron_cores", "NPU") if k in resources}
-    assert actual == expected
-
-
 @pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
 def test_get_ray_resources_malformed_tpu_topology_skips_head_resource():
     group_spec = copy.deepcopy(get_basic_ray_cr()["spec"]["workerGroupSpecs"][2])
@@ -1143,8 +1050,6 @@ def test_dynamic_slicing_tpu_labels_and_resources():
     autoscaling_cfg = AutoscalingConfig(configs=derived)
     nt_cfgs = autoscaling_cfg.get_node_type_configs()
 
-    from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
-
     for name in ("tpu-zero-resource", "cpu-zero-tpu"):
         assert not any(
             k.startswith("TPU-") and k.endswith("-head")
@@ -1153,7 +1058,6 @@ def test_dynamic_slicing_tpu_labels_and_resources():
         assert "ray.io/accelerator-type" not in nt_cfgs[name].labels
         assert "ray.io/tpu-topology" not in nt_cfgs[name].labels
         assert "ray.io/tpu-pod-type" not in nt_cfgs[name].labels
-        assert nt_cfgs[name].replica_config is None
     assert nt_cfgs["gpu-group"].max_worker_nodes == 8
     for name in ("tpu-group", "tpu-ds-override"):
         assert nt_cfgs[name].max_worker_nodes == 6
@@ -1163,21 +1067,8 @@ def test_dynamic_slicing_tpu_labels_and_resources():
             "ray.io/tpu-pod-type": "v7x-16",
         }
         assert nt_cfgs[name].resources["TPU-v7x-16-head"] == 1
-        assert nt_cfgs[name].replica_config == WorkerReplicaConfig(
-            workers_per_replica=2,
-            domain_label_key="ray.io/tpu-slice-name",
-            worker_index_label_key="ray.io/tpu-worker-id",
-            head_resources=("TPU-v7x-16-head",),
-        )
     assert nt_cfgs["tpu-single"].max_worker_nodes == 3
-    assert nt_cfgs["tpu-single"].replica_config == WorkerReplicaConfig(
-        workers_per_replica=1,
-        domain_label_key="ray.io/tpu-slice-name",
-        worker_index_label_key="ray.io/tpu-worker-id",
-        head_resources=("TPU-v7x-8-head",),
-    )
     assert nt_cfgs["tpu-zero-hosts"].max_worker_nodes == 0
-    assert nt_cfgs["tpu-zero-hosts"].replica_config is None
     for name in ("tpu-single", "tpu-zero-hosts"):
         assert nt_cfgs[name].labels == {
             "ray.io/accelerator-type": "TPU-V7X",
@@ -1797,10 +1688,7 @@ def test_get_pod_scheduling_metadata_malformed_inputs():
 def test_node_affinity_tpu_labels_and_resources():
     """Verify required nodeAffinity derives TPU labels and head resources,
     ignores Pod template labels, and preserves explicit overrides."""
-    from ray.autoscaler.v2.instance_manager.config import (
-        AutoscalingConfig,
-        WorkerReplicaConfig,
-    )
+    from ray.autoscaler.v2.instance_manager.config import AutoscalingConfig
 
     cr = get_basic_ray_cr()
     cr["metadata"]["namespace"] = "default"
@@ -1905,15 +1793,6 @@ def test_node_affinity_tpu_labels_and_resources():
             k.startswith("TPU-") and k.endswith("-head")
             for k in nt_cfgs[name].resources
         )
-    assert nt_cfgs["tpu-affinity"].replica_config == WorkerReplicaConfig(
-        workers_per_replica=2,
-        domain_label_key="ray.io/tpu-slice-name",
-        worker_index_label_key="ray.io/tpu-worker-id",
-        head_resources=("TPU-v6e-16-head",),
-    )
-    assert nt_cfgs["tpu-pod-labels-only"].replica_config == WorkerReplicaConfig(
-        workers_per_replica=2,
-    )
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
@@ -2006,13 +1885,6 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
                 "ray.io/alpha-only": "yes",
             }
 
-        @staticmethod
-        def get_node_group_replica_metadata(
-            resources, node_selector, annotations=None, group_name=None
-        ):
-            resources["MUTATED_BY_ALPHA_META"] = 999
-            return {"domain_label_key": "alpha/domain"}
-
     class ZetaManager(AcceleratorManager):
         @staticmethod
         def get_node_group_additional_resources(
@@ -2031,12 +1903,6 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
                 "ray.io/zeta-only": "yes",
             }
 
-        @staticmethod
-        def get_node_group_replica_metadata(
-            resources, node_selector, annotations=None, group_name=None
-        ):
-            return {"domain_label_key": "zeta/domain"}
-
     for managers in ([AlphaManager, ZetaManager], [ZetaManager, AlphaManager]):
         observed_in_zeta_res.clear()
         observed_in_zeta_lbl.clear()
@@ -2053,11 +1919,6 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
         assert nt["resources"]["ALPHA_RES"] == 1
         assert nt["resources"]["ZETA_RES"] == 1
         assert "MUTATED_BY_ALPHA" not in nt["resources"]
-        assert "MUTATED_BY_ALPHA_META" not in nt["resources"]
-        assert nt["replica_config"] == {
-            "workers_per_replica": 1,
-            "domain_label_key": "alpha/domain",
-        }
         assert nt["labels"] == {
             "ray.io/accelerator-type": "ALPHA-ACCEL",
             "ray.io/alpha-only": "yes",
@@ -2118,42 +1979,6 @@ def test_distinct_misconfigured_tpu_groups_each_log_once_with_bounded_keys():
         _derive_autoscaling_config_from_ray_cr(cr)
         assert mock_err.call_count == 2
         assert mock_warn.call_count == 1
-
-
-@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
-def test_negative_num_of_hosts_and_explicit_zero_tpu_head_override():
-    from ray.autoscaler.v2.instance_manager.config import (
-        AutoscalingConfig,
-        WorkerReplicaConfig,
-    )
-
-    cr = get_basic_ray_cr()
-    cr["metadata"]["namespace"] = "default"
-    neg_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][2])
-    neg_hosts.update(
-        groupName="neg-hosts-tpu", numOfHosts=-1, minReplicas=1, maxReplicas=4
-    )
-    cr["spec"]["workerGroupSpecs"][2]["resources"] = {"TPU": "4", "TPU-v4-16-head": "0"}
-    none_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
-    none_hosts.update(groupName="none-hosts-group", numOfHosts=None, maxReplicas=3)
-    cr["spec"]["workerGroupSpecs"].extend([neg_hosts, none_hosts])
-
-    derived = _derive_autoscaling_config_from_ray_cr(cr)
-    assert derived["available_node_types"]["neg-hosts-tpu"]["min_workers"] == 0
-    assert derived["available_node_types"]["neg-hosts-tpu"]["max_workers"] == 0
-    for key in ("neg-hosts-tpu", "headgroup", "none-hosts-group"):
-        assert "replica_config" not in derived["available_node_types"][key]
-    assert derived["available_node_types"]["none-hosts-group"]["max_workers"] == 3
-
-    nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
-    assert nt_cfgs["neg-hosts-tpu"].replica_config is None
-    assert nt_cfgs["tpu-group"].resources["TPU-v4-16-head"] == 0
-    assert nt_cfgs["tpu-group"].replica_config == WorkerReplicaConfig(
-        workers_per_replica=2,
-        domain_label_key="ray.io/tpu-slice-name",
-        worker_index_label_key="ray.io/tpu-worker-id",
-        head_resources=(),
-    )
 
 
 if __name__ == "__main__":

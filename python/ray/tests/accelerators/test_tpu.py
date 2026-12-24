@@ -9,8 +9,6 @@ import requests
 
 import ray
 from ray._private.accelerators import TPUAcceleratorManager, tpu
-from ray._private.resource_and_label_spec import ResourceAndLabelSpec
-from ray._private.test_utils import mock_accelerator_detection
 
 
 @patch("glob.glob")
@@ -163,23 +161,19 @@ def test_autodetect_num_tpus_vfio_sysfs_error_fails_closed(mock_list, mock_glob,
 
 
 @patch("os.listdir", return_value=["0000:c2:00.0"])
-def test_tpu_vfio_bdf_unicode_decode_error_fails_closed(mock_list):
+def test_is_vfio_group_a_tpu_unicode_decode_error_fails_closed(mock_list):
     open_mock = mock.mock_open()
     open_mock.return_value.__enter__.return_value.read.side_effect = UnicodeDecodeError(
         "ascii", b"\xff", 0, 1, "invalid byte"
     )
     with patch("builtins.open", open_mock):
-        assert tpu._tpu_vfio_bdf(96) is None
+        assert tpu._is_vfio_group_a_tpu(96) is False
 
 
 @pytest.fixture
 def vfio_sysfs(monkeypatch):
     """Mock a tpu7x host with 4 dual-VF chips (8 non-monotonic VFIO groups) + 1 non-TPU group."""
-    for var in (
-        tpu.TPU_VISIBLE_CHIPS_ENV_VAR,
-        tpu.TPU_VISIBLE_DEVICES_ENV_VAR,
-        tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
-    ):
+    for var in (tpu.TPU_VISIBLE_CHIPS_ENV_VAR, tpu.TPU_VISIBLE_DEVICES_ENV_VAR):
         monkeypatch.delenv(var, raising=False)
 
     # Real tpu7x PCI BDF layout (non-monotonic IOMMU groups across root buses 00 and c0)
@@ -256,16 +250,6 @@ def vfio_sysfs(monkeypatch):
             id="explicit_per_device_override_for_torchtpu",
         ),
         pytest.param(
-            {
-                tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2",
-                "TPU_VISIBLE_CHIPS": "2",
-                "TPU_VISIBLE_DEVICES": "5",
-            },
-            None,
-            ["/dev/vfio/2"],
-            id="per_device_mode_defaults_from_visible_devices",
-        ),
-        pytest.param(
             {},
             "",
             [],
@@ -291,117 +275,8 @@ def test_get_current_process_tpu_vfio_devices(
     )
 
 
-def test_autodetect_num_tpus_vfio_dual_function(vfio_sysfs, monkeypatch):
-    """VFIO detection groups dual-VF chips and scales by RAY_TPU_RESOURCE_PER_CHIP."""
-    with patch("glob.glob", return_value=[]):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
-
-        monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
-
-        monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 8
-
-
-@pytest.mark.parametrize("env_val", ["", "invalid"])
-def test_autodetect_num_tpus_no_devices_ignores_invalid_resource_per_chip(
-    monkeypatch, env_val
-):
-    """Non-TPU hosts return 0 without reading RAY_TPU_RESOURCE_PER_CHIP."""
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
-    with (
-        patch("glob.glob", return_value=[]),
-        patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")),
-    ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
-
-
-def test_set_tpu_visible_ids_whole_host_vfio_cleanup(vfio_sysfs, monkeypatch):
-    """A 4-TPU allocation in default whole-chip mode hits the full-host early return."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
-    monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "0")
-    monkeypatch.setenv(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR, "1,1,1")
-    monkeypatch.setenv(tpu.TPU_HOST_BOUNDS_ENV_VAR, "1,1,1")
-    with patch("glob.glob", return_value=[]):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
-            ["0", "1", "2", "3"]
-        )
-    assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) is None
-    assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) is None
-    assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
-    assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
-
-
-def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
-    """Whole-chip sub-host IDs scale to PCI function indices on dual-VF hosts;
-    per-device mode preserves logical device indices unscaled."""
-    with patch("glob.glob", return_value=[]):
-        # Default whole-chip mode (RAY_TPU_RESOURCE_PER_CHIP unset -> scale=2).
-        with patch.dict("os.environ", {}, clear=True):
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-            for chip_ids, expected_chips, expected_devices in [
-                (["0"], "0", "0"),
-                (["1"], "1", "2"),
-                (["1", "3"], "1,3", "2,6"),
-            ]:
-                TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
-                    chip_ids
-                )
-                assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == expected_chips
-                assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == expected_devices
-
-        # Per-device mode (RAY_TPU_RESOURCE_PER_CHIP=2 -> scale=1).
-        with patch.dict(
-            "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
-        ):
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-            TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["3"])
-            assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == "1"
-            assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == "3"
-
-
-def test_wait_for_tpu_vfio_ready_per_device_mode_ignores_busy_sibling(
-    vfio_sysfs, monkeypatch
-):
-    """Under RAY_TPU_RESOURCE_PER_CHIP=2, wait_for_tpu_vfio_ready probes only
-    TPU_VISIBLE_DEVICES so a live sibling VF on the same chip does not stall it."""
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2")
-    monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "5")  # /dev/vfio/2 only
-    opened_paths = []
-
-    def fake_os_open(path, flags):
-        opened_paths.append(path)
-        if path != "/dev/vfio/2":
-            raise AssertionError(f"must not probe sibling VFIO group {path}")
-        return 42
-
-    with (
-        patch("os.open", side_effect=fake_os_open),
-        patch("os.close"),
-    ):
-        tpu.wait_for_tpu_vfio_ready(timeout_s=1.0)
-
-    assert opened_paths == ["/dev/vfio/2"]
-
-
 def test_get_current_process_tpu_vfio_devices_missing_vfio():
     """TPU v4 (/dev/accel*) hosts without /dev/vfio return []."""
-    with patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")):
-        assert tpu.get_current_process_tpu_vfio_devices() == []
-
-
-@pytest.mark.parametrize("env_val", ["", "invalid"])
-def test_get_current_process_tpu_vfio_devices_no_devices_ignores_invalid_resource_per_chip(
-    monkeypatch, env_val
-):
-    """Hosts without TPU VFIO devices return [] without reading RAY_TPU_RESOURCE_PER_CHIP."""
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
     with patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")):
         assert tpu.get_current_process_tpu_vfio_devices() == []
 
@@ -430,7 +305,7 @@ def test_wait_for_tpu_vfio_ready_polls_busy_and_closes_fds(vfio_sysfs, monkeypat
         patch("os.close", side_effect=closed_fds.append),
         patch.object(tpu.time, "sleep", side_effect=sleep_calls.append),
     ):
-        assert tpu.wait_for_tpu_vfio_ready(timeout_s=5.0) == []
+        tpu.wait_for_tpu_vfio_ready(timeout_s=5.0)
 
     assert opened_paths == [
         "/dev/vfio/6",
@@ -443,7 +318,7 @@ def test_wait_for_tpu_vfio_ready_polls_busy_and_closes_fds(vfio_sysfs, monkeypat
 
 
 def test_wait_for_tpu_vfio_ready_timeout_warns(vfio_sysfs, propagate_logs, caplog):
-    """Logs a warning and returns still-busy paths when EBUSY persists past timeout_s."""
+    """Logs a warning and returns cleanly when EBUSY persists past timeout_s."""
     clock = [100.0]
 
     with (
@@ -455,9 +330,8 @@ def test_wait_for_tpu_vfio_ready_timeout_warns(vfio_sysfs, propagate_logs, caplo
             side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt),
         ),
     ):
-        still_busy = tpu.wait_for_tpu_vfio_ready(timeout_s=0.12, visible_devices="5")
+        tpu.wait_for_tpu_vfio_ready(timeout_s=0.12, visible_devices="5")
 
-    assert still_busy == ["/dev/vfio/2"]
     assert (
         "Timed out after 0.12s waiting for TPU VFIO devices to be released: ['/dev/vfio/2']."
         in caplog.text
@@ -1081,92 +955,6 @@ def test_get_current_process_visible_accelerator_ids(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(
-    "visible_chips, resource_per_chip, expected",
-    [
-        pytest.param("3,0,1,2", "1", ["0", "1", "2", "3"], id="unsorted_full_rpc1"),
-        pytest.param("3,1", "2", ["2", "3", "6", "7"], id="unsorted_partial_rpc2"),
-        pytest.param(" 3, 0, 1, 2, ", "1", ["0", "1", "2", "3"], id="whitespace_rpc1"),
-        pytest.param("2,0,2", "1", ["0", "2"], id="duplicates_rpc1"),
-        pytest.param("10,2", "1", ["2", "10"], id="numeric_multidigit_rpc1"),
-        pytest.param("none", "invalid", [], id="no_valid_index_skips_rpc_validation"),
-        pytest.param("-1,2,bad,0", "2", ["0", "1", "4", "5"], id="mixed_invalid_rpc2"),
-    ],
-)
-def test_get_current_process_visible_accelerator_ids_canonical(
-    monkeypatch, visible_chips, resource_per_chip, expected
-):
-    """TPU_VISIBLE_CHIPS is deduplicated, sorted numerically, and ignores non-decimal tokens."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, visible_chips)
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, resource_per_chip)
-    assert (
-        TPUAcceleratorManager.get_current_process_visible_accelerator_ids() == expected
-    )
-
-
-def test_get_current_process_visible_accelerator_ids_invalid_rpc_raises(monkeypatch):
-    """Non-empty valid TPU_VISIBLE_CHIPS still validates RAY_TPU_RESOURCE_PER_CHIP."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0")
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "0")
-    with pytest.raises(
-        ValueError, match="RAY_TPU_RESOURCE_PER_CHIP must be a positive integer"
-    ):
-        TPUAcceleratorManager.get_current_process_visible_accelerator_ids()
-
-
-def test_resource_and_label_spec_deduplicates_visible_tpu_chips(monkeypatch):
-    """Duplicate chip indices do not inflate the node's TPU count."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2,0,2")
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
-    for env_var in (
-        tpu.GKE_TPU_NAME_ENV_VAR,
-        tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR,
-        tpu.GKE_TPU_TOPOLOGY_ENV_VAR,
-        tpu.GKE_TPU_WORKER_ID_ENV_VAR,
-    ):
-        monkeypatch.delenv(env_var, raising=False)
-    monkeypatch.setattr(tpu, "_get_tpu_metadata", lambda key: None)
-
-    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=8):
-        spec = ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={}).resolve(
-            is_head=True
-        )
-        assert spec.to_resource_dict().get("TPU") == 4
-
-        # Three raw tokens x 2 devices is 6 IDs before deduplication and 4 after,
-        # so requesting 6 must exceed the visible set.
-        with pytest.raises(ValueError, match="Attempting to start raylet with 6 TPU"):
-            ResourceAndLabelSpec(num_cpus=2, num_gpus=0, resources={"TPU": 6}).resolve(
-                is_head=True
-            )
-
-
-def test_tpu_worker_unsorted_visible_chips_concurrent_half_hosts(
-    shutdown_only, monkeypatch
-):
-    """Two concurrent half-host actors receive the chip pairs {0,1} and {2,3}."""
-    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "3,0,1,2")
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
-    monkeypatch.delenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, raising=False)
-    monkeypatch.delenv(tpu.NOSET_TPU_VISIBLE_CHIPS_ENV_VAR, raising=False)
-    ray.init(resources={"TPU": 4})
-
-    @ray.remote(resources={"TPU": 2})
-    class HalfHostWorker:
-        def inspect(self):
-            return {
-                "ids": sorted(
-                    ray.get_runtime_context().get_accelerator_ids()["TPU"], key=int
-                ),
-                "chips": os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR),
-            }
-
-    actors = [HalfHostWorker.remote(), HalfHostWorker.remote()]
-    infos = ray.get([a.inspect.remote() for a in actors])
-    assert sorted(i["ids"] for i in infos) == [["0", "1"], ["2", "3"]]
-    assert sorted(i["chips"] for i in infos) == ["0,1", "2,3"]
-
-
 def test_get_tpu_resource_per_chip(monkeypatch):
     """Test get_tpu_resource_per_chip defaults to 1 and respects RAY_TPU_RESOURCE_PER_CHIP."""
     monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
@@ -1181,110 +969,6 @@ def test_get_tpu_resource_per_chip(monkeypatch):
             ValueError, match="RAY_TPU_RESOURCE_PER_CHIP must be a positive integer"
         ):
             tpu.get_tpu_resource_per_chip()
-
-
-@pytest.mark.parametrize(
-    "pod_type, expected_workers",
-    [
-        ("tpu7x-8", 1),
-        ("tpu7x-16", 2),
-        ("tpu7x-32", 4),
-    ],
-)
-def test_get_num_workers_in_current_tpu_pod_v7x_vfio(
-    vfio_sysfs, monkeypatch, pod_type, expected_workers
-):
-    """v7x hosts expose 8 VFIO groups for 4 physical chips; worker and chip counts
-    stay consistent across default and RAY_TPU_RESOURCE_PER_CHIP=2 modes.
-    """
-    monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, pod_type)
-    with patch("glob.glob", return_value=[]):
-        for env_val, expected_accels in [(None, 4), ("1", 4), ("2", 8)]:
-            if env_val is None:
-                monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
-            else:
-                monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-            assert (
-                TPUAcceleratorManager.get_current_node_num_accelerators()
-                == expected_accels
-            )
-            assert (
-                TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
-                == expected_workers
-            )
-            assert ray.util.tpu.get_num_tpu_chips_on_node() == 4
-
-    # /dev/accel* path also computes the expected worker count after clearing cache.
-    with patch("glob.glob", return_value=[f"/dev/accel{i}" for i in range(8)]):
-        with patch("os.path.isdir", return_value=False):
-            monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
-            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-            assert (
-                TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
-                == expected_workers
-            )
-
-
-def test_get_num_workers_in_current_tpu_pod_non_tpu_returns_none(monkeypatch):
-    monkeypatch.delenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, raising=False)
-    with patch.object(tpu, "_get_tpu_metadata", return_value=None):
-        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() is None
-
-
-def test_get_num_workers_in_current_tpu_pod_respects_mock_accelerator_detection(
-    vfio_sysfs, monkeypatch
-):
-    """Cached accelerator count honors mock_accelerator_detection even when VFIO devices exist."""
-    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=8):
-        monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, "v6e-8")
-        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() == 1
-
-    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=0):
-        monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, "tpu7x-16")
-        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() is None
-
-
-@pytest.mark.parametrize(
-    "pod_type, expected_workers",
-    [
-        ("v7x-8", 1),
-        ("v7x-16", 2),
-    ],
-)
-def test_get_num_workers_in_current_tpu_pod_subhost_vfio(
-    monkeypatch, pod_type, expected_workers
-):
-    """A 1-chip sub-host VFIO container still computes worker counts using 4-chip hosts."""
-    monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
-    monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, pod_type)
-    listdir_map = {
-        "/dev/vfio": ["vfio", "4", "5"],
-        "/sys/kernel/iommu_groups/4/devices": ["0000:00:03.0"],
-        "/sys/kernel/iommu_groups/5/devices": ["0000:00:03.1"],
-    }
-    with (
-        patch("glob.glob", return_value=[]),
-        patch("os.listdir", side_effect=lambda p: listdir_map[p]),
-        patch("builtins.open", mock.mock_open(read_data="0x1ae0\n")),
-    ):
-        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
-        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 1
-        assert ray.util.tpu.get_num_tpu_chips_on_node() == 1
-        assert (
-            TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
-            == expected_workers
-        )
-
-
-@pytest.mark.parametrize("env_val", ["", "invalid"])
-def test_get_num_tpu_chips_on_node_zero_ignores_invalid_resource_per_chip(
-    monkeypatch, env_val
-):
-    """Zero-TPU hosts return 0 from get_num_tpu_chips_on_node without reading RAY_TPU_RESOURCE_PER_CHIP."""
-    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
-    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=0):
-        assert ray.util.tpu.get_num_tpu_chips_on_node() == 0
 
 
 @pytest.mark.parametrize(
@@ -1361,8 +1045,6 @@ def test_get_total_chips_from_accelerator_type():
     assert (
         tpu.get_total_chips_from_accelerator_type("v7x-16") == 8
     )  # v7x has 2 cores per chip
-    assert tpu.get_total_chips_from_accelerator_type("tpu7x-16") == 8
-    assert tpu.get_tpu_cores_per_chip("tpu7x-16") == 2
     assert (
         tpu.get_total_chips_from_accelerator_type("v4-8") == 4
     )  # v4 has 2 cores per chip
@@ -1396,8 +1078,6 @@ def test_get_num_tpu_visible_chips_per_host():
     # Other TPU generations default to 4
     assert tpu.get_num_tpu_visible_chips_per_host("v4-8") == 4
     assert tpu.get_num_tpu_visible_chips_per_host("v5p-8") == 4
-    assert tpu.get_num_tpu_visible_chips_per_host("v7x-16") == 4
-    assert tpu.get_num_tpu_visible_chips_per_host("tpu7x-16") == 4
 
 
 @pytest.mark.parametrize(
@@ -1761,12 +1441,6 @@ def test_base_accelerator_manager_hooks_are_none():
         )
         is None
     )
-    assert (
-        AcceleratorManager.get_node_group_replica_metadata(
-            {"GPU": 8}, {}, {}, group_name="gpu-group"
-        )
-        is None
-    )
     assert tpu.GKE_TPU_SLICE_TOPOLOGY_ANNOTATION == (
         "cloud.google.com/gke-tpu-slice-topology"
     )
@@ -1844,15 +1518,6 @@ def test_static_tpu_labels_match_runtime_defaults(
         resources, selector, annotations
     )
     assert static_additional == runtime_head_resources
-
-    replica_meta = TPUAcceleratorManager.get_node_group_replica_metadata(
-        {**resources, **static_additional}, selector, annotations or {}
-    )
-    assert replica_meta == {
-        "domain_label_key": "ray.io/tpu-slice-name",
-        "worker_index_label_key": "ray.io/tpu-worker-id",
-        "head_resources": list(runtime_head_resources),
-    }
 
 
 @pytest.mark.parametrize(
@@ -2101,7 +1766,6 @@ def test_parse_topology_dims():
 
 def test_get_worker_dims_2d():
     """Test worker dimension lookup for 2D topologies."""
-    assert tpu._get_worker_dims_for_topology("1x1") == (1, 1)
     assert tpu._get_worker_dims_for_topology("2x2") == (1, 1)
     assert tpu._get_worker_dims_for_topology("2x4") == (1, 2)
     assert tpu._get_worker_dims_for_topology("4x4") == (2, 2)
@@ -2123,7 +1787,7 @@ def test_get_worker_dims_3d():
 @pytest.mark.parametrize(
     "topology, match",
     [
-        ("1x2", "Unknown 2D topology"),
+        ("1x1", "Unknown 2D topology"),
         ("2x8", "Unknown 2D topology"),
         ("99x99", "Unknown 2D topology"),
         ("3x3x3", "Unknown 3D topology"),
@@ -2155,8 +1819,6 @@ def test_get_default_chips_per_vm():
         # 2x2 chips. Worker (x, y): 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1).
         # A 2x4 chip subslice is 2 chips in x by 4 in y, i.e. one worker in x
         # and two in y, so it groups workers by their x position.
-        (0, "4x4", "1x1", 0),
-        (3, "4x4", "1x1", 3),
         (0, "4x4", "2x2", 0),
         (1, "4x4", "2x2", 1),
         (2, "4x4", "2x2", 2),
@@ -2260,288 +1922,40 @@ def test_get_physical_worker_id_out_of_bounds(coords, parent_topology):
 
 
 def test_query_local_tpu_chip_coordinates(monkeypatch):
-    """Returns one coordinate list per local JAX TPU device, configures
-    and restores LIBTPU_INIT_ARGS, and waits for VFIO."""
+    """Returns one coordinate list per local JAX TPU device."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
-    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
-    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
     devices = [mock.MagicMock(coords=(2, 0, 0)), mock.MagicMock(coords=(3, 0, 0))]
-    observed_init_args = []
-
-    def _fake_local_devices(backend):
-        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
-        return devices
-
     monkeypatch.setitem(
-        sys.modules, "jax", mock.MagicMock(local_devices=_fake_local_devices)
+        sys.modules, "jax", mock.MagicMock(local_devices=lambda backend: devices)
     )
-    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
-        assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
-            [2, 0, 0],
-            [3, 0, 0],
-        ]
-        mock_vfio_wait.assert_called_once_with()
-    assert observed_init_args == [
-        "--slicebuilder_use_insecure_grpc=true "
-        "--undefok=slicebuilder_use_insecure_grpc"
+    assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
+        [2, 0, 0],
+        [3, 0, 0],
     ]
-    assert "LIBTPU_INIT_ARGS" not in os.environ
-
-
-def test_query_local_tpu_chip_coordinates_respects_tls_cert_file(monkeypatch):
-    """Skips injecting --slicebuilder_use_insecure_grpc when TLS_CERT_FILE is set."""
-    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
-    monkeypatch.setenv("TLS_CERT_FILE", "/etc/ssl/tpu.pem")
-    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
-    observed_init_args = []
-
-    def _fake_local_devices(backend):
-        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
-        return [mock.MagicMock(coords=(0, 0, 0))]
-
-    monkeypatch.setitem(
-        sys.modules, "jax", mock.MagicMock(local_devices=_fake_local_devices)
-    )
-    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
-        assert tpu._query_local_tpu_chip_coordinates(num_hosts=2) == [[0, 0, 0]]
-    assert observed_init_args == [None]
-    assert "LIBTPU_INIT_ARGS" not in os.environ
-
-
-def test_query_local_tpu_chip_coordinates_single_host_no_jax_no_vfio(monkeypatch):
-    """Single-host slices return [[0, 0, 0]] without importing JAX/libtpu or VFIO."""
-    monkeypatch.setitem(sys.modules, "jax", None)
-    monkeypatch.setitem(sys.modules, "libtpu", None)
-    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "2x2")
-    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
-        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=1)
-        assert coords == [[0, 0, 0]]
-        assert tpu._get_physical_worker_id_from_coords(coords, "2x2") == 0
-        mock_vfio_wait.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "raw_args, expected",
+    "hostnames, jax_module, match",
     [
-        (
-            "",
-            "--slicebuilder_use_insecure_grpc=true "
-            "--undefok=slicebuilder_use_insecure_grpc",
-        ),
-        (
-            "--xla_tpu_enable_async_collective_fusion=true",
-            "--xla_tpu_enable_async_collective_fusion=true "
-            "--slicebuilder_use_insecure_grpc=true "
-            "--undefok=slicebuilder_use_insecure_grpc",
-        ),
-        (
-            "--undefok=foo,bar",
-            "--undefok=foo,bar,slicebuilder_use_insecure_grpc "
-            "--slicebuilder_use_insecure_grpc=true",
-        ),
-        (
-            "-undefok=foo",
-            "--undefok=foo,slicebuilder_use_insecure_grpc "
-            "--slicebuilder_use_insecure_grpc=true",
-        ),
-        (
-            "--undefok=foo --undefok=bar",
-            "--undefok=foo --undefok=bar,slicebuilder_use_insecure_grpc "
-            "--slicebuilder_use_insecure_grpc=true",
-        ),
-        (
-            "--undefok=slicebuilder_use_insecure_grpc",
-            "--undefok=slicebuilder_use_insecure_grpc "
-            "--slicebuilder_use_insecure_grpc=true",
-        ),
-        (
-            "--slicebuilder_use_insecure_grpc=false --other=1",
-            "--slicebuilder_use_insecure_grpc=false --other=1",
-        ),
-        (
-            "--noslicebuilder_use_insecure_grpc --other=1",
-            "--noslicebuilder_use_insecure_grpc --other=1",
-        ),
-        (
-            "--tpu_tls_cert_file=/etc/ssl/cert.pem --other=1",
-            "--tpu_tls_cert_file=/etc/ssl/cert.pem --other=1",
-        ),
-    ],
-)
-def test_configure_libtpu_slicebuilder_init_args(raw_args, expected):
-    """Defaults SliceBuilder to insecure gRPC and merges --undefok unless overridden."""
-    assert tpu._configure_libtpu_slicebuilder_init_args(raw_args) == expected
-
-
-@pytest.mark.parametrize(
-    "raw_coords, parent_topology, expected_coords, expected_worker_id",
-    [
-        ([(2, 0), (3, 0)], "4x4", [[2, 0], [3, 0]], 1),
-        ([(0, 0, 1), (1, 0, 1)], "2x2x2", [[0, 0, 1], [1, 0, 1]], 1),
-    ],
-)
-def test_query_local_tpu_chip_coordinates_libtpu_sdk(
-    monkeypatch, raw_coords, parent_topology, expected_coords, expected_worker_id
-):
-    """Queries libtpu.sdk.slice.get_chip_coordinates for 2D/3D coords, configures
-    and restores LIBTPU_INIT_ARGS, and waits for VFIO even when topology and
-    worker-ID env vars are set."""
-    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
-    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, parent_topology)
-    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
-    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
-    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
-    monkeypatch.setitem(sys.modules, "jax", None)
-
-    events = []
-    observed_init_args = []
-
-    class _FakeCoord:
-        def __init__(self, values):
-            self._values = values
-
-        def coordinates(self):
-            return self._values
-
-    def _fake_get_chip_coordinates():
-        events.append("get_chip_coordinates")
-        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
-        return [_FakeCoord(c) for c in raw_coords]
-
-    fake_slice = mock.MagicMock(get_chip_coordinates=_fake_get_chip_coordinates)
-    fake_sdk = mock.MagicMock(slice=fake_slice)
-    fake_libtpu = mock.MagicMock(
-        sdk=fake_sdk,
-        configure_library_path=lambda: events.append("configure_library_path"),
-    )
-    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
-    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
-
-    with patch.object(
-        tpu,
-        "wait_for_tpu_vfio_ready",
-        side_effect=lambda: events.append("wait_vfio"),
-    ):
-        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=2)
-
-    assert coords == expected_coords
-    assert all(type(v) is int for c in coords for v in c)
-    assert (
-        tpu._get_physical_worker_id_from_coords(coords, parent_topology)
-        == expected_worker_id
-    )
-    assert events == ["configure_library_path", "wait_vfio", "get_chip_coordinates"]
-    assert observed_init_args == [
-        "--slicebuilder_use_insecure_grpc=true "
-        "--undefok=slicebuilder_use_insecure_grpc"
-    ]
-    assert "LIBTPU_INIT_ARGS" not in os.environ
-
-
-def test_query_local_tpu_chip_coordinates_libtpu_restores_init_args_on_error(
-    monkeypatch,
-):
-    """Restores pre-existing LIBTPU_INIT_ARGS and wraps RuntimeError from libtpu.sdk."""
-    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
-    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--custom_flag=1")
-    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
-    monkeypatch.setitem(sys.modules, "jax", None)
-
-    observed_init_args = []
-
-    def _failing_getter():
-        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
-        raise RuntimeError("slicebuilder boom")
-
-    fake_sdk = mock.MagicMock(
-        slice=mock.MagicMock(get_chip_coordinates=_failing_getter)
-    )
-    fake_libtpu = mock.MagicMock(sdk=fake_sdk)
-    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
-    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
-
-    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
-        with pytest.raises(
-            RuntimeError,
-            match="Unable to discover TPU chip coordinates via libtpu.sdk",
-        ):
-            tpu._query_local_tpu_chip_coordinates(num_hosts=2)
-
-    assert observed_init_args == [
-        "--custom_flag=1 --slicebuilder_use_insecure_grpc=true "
-        "--undefok=slicebuilder_use_insecure_grpc"
-    ]
-    assert os.environ.get("LIBTPU_INIT_ARGS") == "--custom_flag=1"
-
-
-@pytest.mark.parametrize(
-    "hostnames, jax_module, libtpu_module, match",
-    [
-        # Without every peer hostname, PJRT/libtpu would report host-local coordinates.
+        # Without every peer hostname, PJRT would report host-local coordinates.
         (
             "10.0.0.1",
             mock.MagicMock(local_devices=lambda backend: []),
-            None,
             "requires all worker hostnames",
         ),
-        # When neither JAX nor libtpu.sdk is installed, even with topology/worker ID set.
-        (
-            "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
-            None,
-            None,
-            "neither JAX nor libtpu.sdk is installed",
-        ),
+        # A None entry in sys.modules makes `import jax` raise ImportError.
+        ("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4", None, "JAX is required"),
     ],
 )
 def test_query_local_tpu_chip_coordinates_raises(
-    monkeypatch, hostnames, jax_module, libtpu_module, match
+    monkeypatch, hostnames, jax_module, match
 ):
     """Coordinate discovery raises RuntimeError when peer hostnames are missing
-    or neither JAX nor libtpu.sdk is installed."""
+    or JAX is not installed."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
-    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "4x4")
-    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
     monkeypatch.setitem(sys.modules, "jax", jax_module)
-    monkeypatch.setitem(sys.modules, "libtpu", libtpu_module)
-    monkeypatch.setitem(sys.modules, "libtpu.sdk", None)
     with pytest.raises(RuntimeError, match=match):
         tpu._query_local_tpu_chip_coordinates(num_hosts=4)
-
-
-def test_get_node_group_replica_metadata_non_tpu_and_default_head():
-    selector = {
-        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
-        "cloud.google.com/gke-tpu-topology": "4x4",
-    }
-    assert (
-        TPUAcceleratorManager.get_node_group_replica_metadata({"CPU": 4}, selector, {})
-        is None
-    )
-    assert TPUAcceleratorManager.get_node_group_replica_metadata(
-        {"TPU": 4}, selector, {}
-    ) == {
-        "domain_label_key": "ray.io/tpu-slice-name",
-        "worker_index_label_key": "ray.io/tpu-worker-id",
-        "head_resources": ["TPU-v6e-16-head"],
-    }
-
-
-@pytest.mark.parametrize(
-    "bad_head",
-    [0, -1, True, False, "1", float("nan"), float("inf"), None],
-)
-def test_get_node_group_replica_metadata_edge_cases(bad_head):
-    selector = {
-        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
-        "cloud.google.com/gke-tpu-topology": "4x4",
-    }
-    assert TPUAcceleratorManager.get_node_group_replica_metadata(
-        {"TPU": 4, "TPU-v6e-16-head": bad_head}, selector, {}
-    ) == {
-        "domain_label_key": "ray.io/tpu-slice-name",
-        "worker_index_label_key": "ray.io/tpu-worker-id",
-        "head_resources": [],
-    }
 
 
 if __name__ == "__main__":

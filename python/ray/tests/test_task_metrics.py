@@ -31,29 +31,6 @@ def tasks_by_name_and_state(info, timeseries: PrometheusTimeseries) -> dict:
     )
 
 
-def _assert_nested_task_breakdown(
-    info, timeseries: PrometheusTimeseries, wrapper_state: str
-) -> None:
-    """Check the per-name task metrics of the nested-task tests.
-
-    The wrapper submits ten 1-CPU tasks (a, b and eight c) on a 2-CPU node.
-    Which two of them hold the CPUs depends on the order their leases are
-    granted, so this checks the totals per name and that each task is either
-    running or waiting for a node, not which names are running.
-    """
-    by_name_and_state = tasks_by_name_and_state(info, timeseries)
-    by_name = defaultdict(float)
-    for (name, state), count in by_name_and_state.items():
-        if count == 0:
-            continue
-        by_name[name] += count
-        if name == "wrapper":
-            assert state == wrapper_state, by_name_and_state
-        else:
-            assert state in ("RUNNING", "PENDING_NODE_ASSIGNMENT"), by_name_and_state
-    assert by_name == {"wrapper": 1.0, "a": 1.0, "b": 1.0, "c": 8.0}, by_name_and_state
-
-
 def tasks_by_all(info, timeseries: PrometheusTimeseries) -> dict:
     return tasks_breakdown(
         info,
@@ -277,7 +254,12 @@ ray.get(w)
         retry_interval_ms=500,
     )
     timeseries.flush()
-    _assert_nested_task_breakdown(info, timeseries, "RUNNING_IN_RAY_GET")
+    assert tasks_by_name_and_state(info, timeseries) == {
+        ("wrapper", "RUNNING_IN_RAY_GET"): 1.0,
+        ("a", "RUNNING"): 1.0,
+        ("b", "RUNNING"): 1.0,
+        ("c", "PENDING_NODE_ASSIGNMENT"): 8.0,
+    }
     proc.kill()
 
 
@@ -329,7 +311,12 @@ ray.get(w)
         retry_interval_ms=500,
     )
     timeseries.flush()
-    _assert_nested_task_breakdown(info, timeseries, "RUNNING_IN_RAY_WAIT")
+    assert tasks_by_name_and_state(info, timeseries) == {
+        ("wrapper", "RUNNING_IN_RAY_WAIT"): 1.0,
+        ("a", "RUNNING"): 1.0,
+        ("b", "RUNNING"): 1.0,
+        ("c", "PENDING_NODE_ASSIGNMENT"): 8.0,
+    }
     proc.kill()
 
 

@@ -163,19 +163,18 @@ class MockAutoscaler(StandardAutoscaler):
         super().__init__(*args, **kwargs)
         self.fail_to_find_ip_during_drain = False
 
-    def _update(self) -> bool:
+    def _update(self):
         # Only works with MockProvider or MockBatchingNodeProvider.
         assert isinstance(self.provider, MockProvider) or isinstance(
             self.provider, MockBatchingNodeProvider
         )
         start_calls = self.provider.num_non_terminated_nodes_calls
-        completed = super()._update()
+        super()._update()
         end_calls = self.provider.num_non_terminated_nodes_calls
 
         # Strict inequality if update is called twice within the throttling
         # interval `self.update_interval_s`
         assert end_calls <= start_calls + 1
-        return completed
 
     def drain_nodes_via_gcs(self, provider_node_ids_to_drain):
         if self.fail_to_find_ip_during_drain:
@@ -2232,32 +2231,6 @@ class AutoscalingTest(unittest.TestCase):
         with pytest.raises(Exception):
             autoscaler.update()
         assert mock_metrics.drain_node_exceptions.inc.call_count == 0
-
-    def testMaxFailuresResetAfterSuccessfulUpdate(self):
-        config_path = self.write_config(SMALL_CLUSTER)
-        self.provider = MockProvider()
-        self.provider.throw = True
-        autoscaler = MockAutoscaler(
-            config_path,
-            LoadMetrics(),
-            MockGcsClient(),
-            max_failures=2,
-            process_runner=MockProcessRunner(),
-            update_interval_s=0,
-        )
-
-        autoscaler.update()
-        autoscaler.update()
-        assert autoscaler.num_failures == 2
-
-        self.provider.throw = False
-        autoscaler.update()
-        assert autoscaler.num_failures == 0
-
-        self.provider.throw = True
-        autoscaler.update()
-        autoscaler.update()
-        assert autoscaler.num_failures == 2
 
     def testLaunchNewNodeOnOutOfBandTerminate(self):
         config = copy.deepcopy(SMALL_CLUSTER)
