@@ -216,12 +216,123 @@ def test_scaling_config_chips_per_vm_prerequisites():
 
 
 @pytest.mark.parametrize(
+    "topology, accelerator_type, chips_per_vm, num_workers, match",
+    [
+        # 16 chips/VM is not in TPU_VALID_CHIP_OPTIONS even on 16-chip v6e 4x4.
+        (
+            "4x4",
+            "TPU-V6E",
+            16,
+            1,
+            r"not supported for accelerator version 'v6e'.*\(1, 2, 4, 8\)",
+        ),
+        # 3 and 12 are not in TPU_VALID_CHIP_OPTIONS (3 divides 192-chip v4 4x4x12).
+        (
+            "4x4x12",
+            "TPU-V4",
+            3,
+            64,
+            r"not supported for accelerator version 'v4'.*\(1, 2, 4\)",
+        ),
+        (
+            "2x4",
+            "TPU-V6E",
+            3,
+            4,
+            r"not supported for accelerator version 'v6e'.*\(1, 2, 4, 8\)",
+        ),
+        (
+            "2x4",
+            "TPU-V6E",
+            12,
+            1,
+            r"not supported for accelerator version 'v6e'.*\(1, 2, 4, 8\)",
+        ),
+        # 8 chips/VM is only supported for v5litepod and v6e, not v4, v5p, or v7x.
+        (
+            "2x2x2",
+            "tpu7x",
+            8,
+            1,
+            r"not supported for accelerator version 'v7x'.*\(1, 2, 4\)",
+        ),
+        (
+            "2x2x2",
+            "TPU-V7X",
+            8,
+            1,
+            r"not supported for accelerator version 'v7x'.*\(1, 2, 4\)",
+        ),
+        (
+            "2x2x2",
+            "TPU-V4",
+            8,
+            1,
+            r"not supported for accelerator version 'v4'.*\(1, 2, 4\)",
+        ),
+        (
+            "2x2x1",
+            "TPU-V4",
+            8,
+            1,
+            r"not supported for accelerator version 'v4'.*\(1, 2, 4\)",
+        ),
+        (
+            "2x2x2",
+            "TPU-V5P",
+            8,
+            1,
+            r"not supported for accelerator version 'v5p'.*\(1, 2, 4\)",
+        ),
+    ],
+)
+def test_scaling_config_tpu_chips_per_vm_unsupported_options(
+    topology, accelerator_type, chips_per_vm, num_workers, match
+):
+    with pytest.raises(ValueError, match=match):
+        ScalingConfig(
+            num_workers=num_workers,
+            use_tpu=True,
+            accelerator_type=accelerator_type,
+            topology=topology,
+            chips_per_vm=chips_per_vm,
+        )
+
+
+@pytest.mark.parametrize(
+    "topology, accelerator_type, chips_per_vm, num_workers, expected_tpu",
+    [
+        ("1x1", "TPU-V6E", 1, 1, 1),
+        ("2x2", "TPU-V6E", 2, 2, 2),
+        ("2x4", "TPU-V6E", 4, 2, 4),
+        ("2x4", "TPU-V6E", 8, 1, 8),
+        ("2x4", "TPU-V5LITEPOD", 4, 2, 4),
+        ("2x4", "TPU-V5LITEPOD", 8, 1, 8),
+        ("2x2x2", "tpu7x", 4, 2, 4),
+        ("2x2x2", "TPU-V4", 4, 2, 4),
+        ("2x2x2", "TPU-V5P", 4, 2, 4),
+    ],
+)
+def test_scaling_config_tpu_chips_per_vm_supported_options(
+    topology, accelerator_type, chips_per_vm, num_workers, expected_tpu
+):
+    cfg = ScalingConfig(
+        num_workers=num_workers,
+        use_tpu=True,
+        accelerator_type=accelerator_type,
+        topology=topology,
+        chips_per_vm=chips_per_vm,
+    )
+    assert cfg.resources_per_worker == {"CPU": 1, "TPU": expected_tpu}
+
+
+@pytest.mark.parametrize(
     "topology, accelerator_type, chips_per_vm, resources_per_worker, num_workers, match",
     [
-        # chips_per_vm does not divide total physical chips (8 % 3 != 0).
-        ("2x4", "TPU-V6E", 3, {"TPU": 2}, 4, "must evenly divide the total physical"),
-        # chips_per_vm exceeds total physical chips (8 % 12 != 0).
-        ("2x4", "TPU-V6E", 12, {"TPU": 4}, 2, "must evenly divide the total physical"),
+        # Valid chips_per_vm that does not divide total physical chips (4 % 8 != 0).
+        ("2x2", "TPU-V6E", 8, {"TPU": 4}, 1, "must evenly divide the total physical"),
+        # Valid chips_per_vm that does not divide total physical chips (1 % 4 != 0).
+        ("1x1", "TPU-V6E", 4, {"TPU": 1}, 1, "must evenly divide the total physical"),
         # Per-worker TPU exceeds logical devices per host (4 % 8 != 0).
         (
             "2x4",
@@ -354,7 +465,7 @@ def _plan_worker_group(
 def test_controller_num_slices_respects_chips_per_vm(
     num_workers, chips_per_vm, expected_num_slices
 ):
-    """TrainController._start_worker_group forwards chips_per_vm when planning slices."""
+    """TrainController._start_worker_group plans slices using the TPU count resolved from chips_per_vm."""
     scaling_config = ScalingConfig(
         num_workers=num_workers,
         use_tpu=True,

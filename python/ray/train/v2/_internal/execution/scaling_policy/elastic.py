@@ -2,6 +2,11 @@ import logging
 from typing import Optional
 
 import ray
+from ray._private.accelerators.tpu import (
+    RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
+    get_chips_per_host,
+    get_tpu_resource_per_chip,
+)
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     ReservedResources,
     ReservedResourcesBreakdown,
@@ -21,6 +26,7 @@ from ray.train.v2._internal.execution.worker_group import (
 )
 from ray.train.v2._internal.util import time_monotonic
 from ray.train.v2.api.config import ScalingConfig
+from ray.util.tpu import get_tpu_version_from_type
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +132,6 @@ class ElasticScalingPolicy(ScalingPolicy):
                 accelerator_type=self.scaling_config.accelerator_type,
                 resources_per_worker=single_worker_resources,
                 num_slices=1,
-                chips_per_vm=self.scaling_config.chips_per_vm,
             )
 
             if workers_per_slice == 0:
@@ -161,6 +166,28 @@ class ElasticScalingPolicy(ScalingPolicy):
 
         return 0
 
+    def _get_tpu_host_capacity_hint(self) -> str:
+        cfg = self.scaling_config
+        if not (cfg.use_tpu and cfg.topology and cfg.accelerator_type):
+            return ""
+        chips_per_vm = (
+            cfg.chips_per_vm
+            if cfg.chips_per_vm is not None
+            else get_chips_per_host(
+                cfg.topology, get_tpu_version_from_type(cfg.accelerator_type.strip())
+            )
+        )
+        host_tpus = chips_per_vm * get_tpu_resource_per_chip()
+        tpus_per_worker = int(cfg.num_tpus_per_worker)
+        if tpus_per_worker > host_tpus:
+            return (
+                f" Requested {tpus_per_worker} TPU(s) per worker exceeds the "
+                f"{host_tpus} logical TPU(s) per host configured here; set "
+                f"{RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR} if cluster nodes expose "
+                "multiple logical TPUs per chip."
+            )
+        return ""
+
     def _effective_min_workers(self) -> int:
         # A worker group needs at least one worker, even when min_workers is 0.
         return max(self.scaling_config.min_workers, 1)
@@ -188,12 +215,16 @@ class ElasticScalingPolicy(ScalingPolicy):
                 now - self._latest_insufficient_workers_warning_time
                 >= self.INSUFFICIENT_WORKERS_WARNING_INTERVAL_S
             ):
+                tpu_hint = (
+                    self._get_tpu_host_capacity_hint() if num_workers == 0 else ""
+                )
                 logger.info(
                     f"Detected ready resources for {num_workers} workers "
                     "in the cluster. "
                     "Deciding NOT to start/restart training due to the number of workers "
                     f"falling below the minimum of {min_workers} "
                     f"(configured min_workers={self.scaling_config.min_workers})."
+                    f"{tpu_hint}"
                 )
                 self._latest_insufficient_workers_warning_time = now
             return NoopDecision()

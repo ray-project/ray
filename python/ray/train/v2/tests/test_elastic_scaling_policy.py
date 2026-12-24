@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -754,6 +755,58 @@ def test_count_possible_workers_tpu_resource_per_chip_controller_env(monkeypatch
     ):
         reserved = {n["NodeID"]: n["Resources"] for n in v7x_slice_nodes}
         assert policy._count_possible_workers(reserved) == 16
+
+
+@pytest.mark.parametrize(
+    "controller_env, tpus_per_worker, reserved_nodes, expect_hint",
+    [
+        # Unset everywhere with 8 TPUs/worker on 4-chip v7x hosts: 0 workers, emit INFO hint.
+        (None, 8, 2, True),
+        # Same mismatch when coordinator reserves 0 nodes because no 8-TPU node exists.
+        (None, 8, 0, True),
+        # Valid Direction A: controller sets RAY_TPU_RESOURCE_PER_CHIP=2 (8 logical TPUs/host).
+        ("2", 8, 0, False),
+        # Normal capacity wait: 4 TPUs/worker fits a 4-chip v7x host with env unset.
+        (None, 4, 0, False),
+    ],
+)
+def test_elastic_tpu_zero_worker_logs_resource_per_chip_hint(
+    monkeypatch,
+    caplog,
+    propagate_logs,
+    controller_env,
+    tpus_per_worker,
+    reserved_nodes,
+    expect_hint,
+):
+    """Elastic policy logs an INFO hint only when per-worker TPUs exceed host capacity."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    scaling_config = ScalingConfig(
+        use_tpu=True,
+        accelerator_type="TPU-V7X",
+        topology="2x2x2",
+        num_workers=(2, 4),
+        resources_per_worker={"TPU": tpus_per_worker},
+    )
+    if controller_env is not None:
+        monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, controller_env)
+
+    policy = ElasticScalingPolicy(scaling_config)
+    _start_scaling_policy(policy)
+    policy._autoscaling_coordinator._reserved_resources = _make_reserved(
+        {"TPU": 4.0, "CPU": 1.0, "accelerator_type:TPU-V7X": 1.0}, reserved_nodes
+    )
+
+    logger_name = "ray.train.v2._internal.execution.scaling_policy.elastic"
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        decision = policy.make_decision_for_non_running_worker_group()
+
+    assert isinstance(decision, NoopDecision)
+    records = [r for r in caplog.records if r.name == logger_name]
+    assert not any(r.levelno >= logging.WARNING for r in records)
+    assert any(r.levelno == logging.INFO for r in records)
+    has_hint = any(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR in r.getMessage() for r in records)
+    assert has_hint is expect_hint
 
 
 if __name__ == "__main__":

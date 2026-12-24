@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union
 import pyarrow.fs
 
 from ray._private.accelerators.tpu import (
+    DEFAULT_TPU_NUM_CHIPS_PER_HOST,
     RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
+    TPU_8_CHIPS_PER_HOST_TYPES,
+    TPU_VALID_CHIP_OPTIONS,
     TPUAcceleratorManager,
     get_chips_per_host,
     get_num_chips_from_topology,
@@ -105,7 +108,13 @@ class ScalingConfig(ScalingConfigV1):
         chips_per_vm: [Experimental] Optional override for the number of physical TPU
             chips per VM when ``use_tpu=True`` (for example, ``chips_per_vm=4`` for a
             two-VM ``2x4`` TPU v6e slice). Requires ``topology`` and
-            ``accelerator_type`` to also be specified.
+            ``accelerator_type`` to also be specified, must be ``1``, ``2``, ``4``,
+            or ``8`` for ``v5litepod`` and ``v6e`` (``1``, ``2``, or ``4`` for other
+            generations), and must evenly divide the total physical chips in
+            ``topology``. Mixing single-host ``1x8`` and multi-host ``2x4`` slices of
+            the same TPU pod type (for example, ``v6e-8``) in one cluster is
+            unsupported when specifying ``chips_per_vm`` because slice reservation
+            matches only the pod type and worker ID 0.
     """
 
     num_workers: Union[int, Tuple[int, int]] = 1
@@ -305,6 +314,21 @@ class ScalingConfig(ScalingConfigV1):
                     f"Invalid accelerator topology: '{norm_topology}' for "
                     f"accelerator version: '{tpu_version}'"
                 )
+            if self.chips_per_vm is not None:
+                max_chips_per_vm = (
+                    max(TPU_VALID_CHIP_OPTIONS)
+                    if tpu_version in TPU_8_CHIPS_PER_HOST_TYPES
+                    else DEFAULT_TPU_NUM_CHIPS_PER_HOST
+                )
+                valid_chips_per_vm = tuple(
+                    c for c in TPU_VALID_CHIP_OPTIONS if c <= max_chips_per_vm
+                )
+                if self.chips_per_vm not in valid_chips_per_vm:
+                    raise ValueError(
+                        f"`chips_per_vm` ({self.chips_per_vm}) is not supported for "
+                        f"accelerator version '{tpu_version}'. "
+                        f"Supported values: {valid_chips_per_vm}."
+                    )
             total_chips = get_num_chips_from_topology(norm_topology)
             resolved_chips_per_vm = (
                 self.chips_per_vm
@@ -322,7 +346,10 @@ class ScalingConfig(ScalingConfigV1):
             cores_per_chip = get_tpu_cores_per_chip(tpu_version)
             # An unset driver may submit to a controller counting each core.
             # Only try that layout if the request cannot fit in chip units.
-            # SlicePlacementGroup checks the actual host capacity at reservation.
+            # Fixed runs check actual host capacity in SlicePlacementGroup at
+            # reservation; elastic runs with RAY_TPU_RESOURCE_PER_CHIP unset
+            # everywhere never reach SlicePlacementGroup and wait at 0 workers
+            # in ElasticScalingPolicy.
             if (
                 not env_set_by_user(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
                 and resolved_chips_per_vm % self.num_tpus_per_worker != 0

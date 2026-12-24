@@ -55,7 +55,11 @@ For TPU training, use {class}`~ray.train.ScalingConfig` to define your TPU slice
 * {class}`num_workers <ray.train.ScalingConfig>`: Set this to the total number of TPU VMs across all slices. For example, one v4-32 slice with a 2x2x4 topology uses 4 VMs, so set `num_workers` to 4. If you use two v4-32 slices, set `num_workers` to 8.
 * {class}`resources_per_worker <ray.train.ScalingConfig>`: A dictionary specifying the resources each worker needs. For TPUs, you typically request the number of chips per VM, such as `{"TPU": 4}`.
 * {class}`accelerator_type <ray.train.ScalingConfig>`: For TPUs, `accelerator_type` specifies the TPU generation you're using, such as `"TPU-V6E"`, so that Ray schedules your workload on the desired TPU slice.
-* {class}`chips_per_vm <ray.train.ScalingConfig>`: An optional override for the number of physical TPU chips per VM. Set this field when a topology supports more than one VM shape, such as `chips_per_vm=4` for a two-VM `"2x4"` TPU v6e slice instead of the default single eight-chip VM. You must also set `use_tpu=True`, `topology`, and `accelerator_type`, and `chips_per_vm` must evenly divide the total physical chips in `topology`.
+* {class}`chips_per_vm <ray.train.ScalingConfig>`: An optional override for the number of physical TPU chips per VM. Set this field when a topology supports more than one VM shape, such as `chips_per_vm=4` for a two-VM `"2x4"` TPU v6e slice instead of the default single eight-chip VM. You must also set `use_tpu=True`, `topology`, and `accelerator_type`. The value must be `1`, `2`, `4`, or `8` for `v5litepod` and `v6e`, or `1`, `2`, or `4` for other generations, and it must evenly divide the total physical chips in `topology`.
+
+:::{note}
+Don't mix single-host `1x8` and multi-host `2x4` slices of the same TPU pod type, such as `v6e-8`, in one cluster when you set `chips_per_vm`. Slice reservation matches only the pod type and worker ID 0, so a multi-host run can reserve a single-host VM and fail to place.
+:::
 
 ```python
 from ray.train import ScalingConfig

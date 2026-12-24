@@ -796,12 +796,10 @@ def _get_intact_tpu_slices(
         logger.warning(f"Failed to parse TPU topology for integrity check: {e}")
         return {}
 
-    expected_hosts_per_slice: Optional[int] = None
     expected_tpus_per_node: Optional[int] = None
     if chips_per_vm is not None:
         if total_physical_chips % chips_per_vm != 0:
             return {}
-        expected_hosts_per_slice = total_physical_chips // chips_per_vm
         expected_tpus_per_node = chips_per_vm * tpu_resource_per_chip
 
     slice_to_nodes = {}
@@ -831,12 +829,11 @@ def _get_intact_tpu_slices(
         if slice_tpu_chips != total_chips_expected:
             continue
 
-        if expected_hosts_per_slice is not None and (
-            len(nodes) != expected_hosts_per_slice
-            or any(
-                (n.get("Resources") or {}).get("TPU", 0) != expected_tpus_per_node
-                for n in nodes
-            )
+        # With slice_tpu_chips == total_chips_expected > 0, matching
+        # expected_tpus_per_node on every node implies the expected host count.
+        if expected_tpus_per_node is not None and any(
+            (n.get("Resources") or {}).get("TPU", 0) != expected_tpus_per_node
+            for n in nodes
         ):
             continue
 

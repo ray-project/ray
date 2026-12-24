@@ -365,7 +365,6 @@ def test_setup_tpu_multislice():
             topology="2x4",
             accelerator_type="TPU-V6E",
             resources_per_worker={"TPU": 1},
-            chips_per_vm=None,
         )
     )
     with patch.object(ray, "get"):
@@ -382,7 +381,7 @@ def test_setup_tpu_multislice():
 
 
 def test_setup_tpu_multislice_respects_chips_per_vm():
-    """Verify _TorchBackend._setup_tpu_multislice forwards chips_per_vm."""
+    """Verify _TorchBackend._setup_tpu_multislice assigns slice IDs using the TPU count resolved from chips_per_vm."""
     # Real ScalingConfig: 4 workers across 2 two-VM v6e 2x4 slices -> [0, 0, 1, 1].
     scaling_config = ScalingConfig(
         num_workers=4,
@@ -407,30 +406,6 @@ def test_setup_tpu_multislice_respects_chips_per_vm():
         for call in worker_group.execute_single_async.call_args_list
     ]
     assert slice_ids == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
-
-    # Even when resources_per_worker omits TPU, chips_per_vm=4 resolves 2 workers/slice
-    # instead of falling back to single-host 8 chips/VM (1 worker/slice).
-    worker_group.reset_mock()
-    worker_group._train_run_context = MagicMock(
-        scaling_config=MagicMock(
-            topology="2x4",
-            accelerator_type="TPU-V6E",
-            resources_per_worker=None,
-            chips_per_vm=4,
-        )
-    )
-    with patch.object(ray, "get"):
-        _TorchBackend()._setup_tpu_multislice(
-            worker_group=worker_group,
-            master_addr="10.0.0.1",
-            num_slices=2,
-        )
-
-    slice_ids_unset_tpu = [
-        (call.args[0], call.kwargs["tpu_env_vars"]["MEGASCALE_SLICE_ID"])
-        for call in worker_group.execute_single_async.call_args_list
-    ]
-    assert slice_ids_unset_tpu == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
 
 
 def test_set_tpu_multislice_env_vars():

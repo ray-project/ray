@@ -1083,7 +1083,7 @@ def test_setup_jax_distributed_keeps_ray_assigned_gpus(
 
 
 def test_jax_backend_multislice_id_respects_chips_per_vm():
-    """Verify _JaxBackend.on_start forwards chips_per_vm when assigning slice IDs."""
+    """Verify _JaxBackend.on_start assigns slice IDs using the TPU count resolved from chips_per_vm."""
     # Real ScalingConfig: 4 workers across 2 two-VM v6e 2x4 slices -> [0, 0, 1, 1].
     scaling_config = ScalingConfig(
         num_workers=4,
@@ -1106,29 +1106,6 @@ def test_jax_backend_multislice_id_respects_chips_per_vm():
         for call in jax_wg.execute_single_async.call_args_list
     ]
     assert slice_ids == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
-
-    # Even when resources_per_worker omits TPU, chips_per_vm=4 resolves 2 workers/slice
-    # instead of falling back to single-host 8 chips/VM (1 worker/slice).
-    jax_wg.reset_mock()
-    jax_wg._train_run_context = MagicMock(
-        scaling_config=MagicMock(
-            topology="2x4",
-            accelerator_type="TPU-V6E",
-            resources_per_worker=None,
-            chips_per_vm=4,
-        )
-    )
-    jax_wg.get_worker_group_context.return_value = MagicMock(num_slices=2)
-    jax_wg.execute_single.return_value = ("10.0.0.1", 8476)
-
-    with patch("ray.train.v2.jax.config.ray.get", return_value=[]):
-        _JaxBackend().on_start(jax_wg, JaxConfig(use_tpu=True))
-
-    slice_ids_unset_tpu = [
-        (call.args[0], call.kwargs["jax_env_vars"]["MEGASCALE_SLICE_ID"])
-        for call in jax_wg.execute_single_async.call_args_list
-    ]
-    assert slice_ids_unset_tpu == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
 
 
 if __name__ == "__main__":
