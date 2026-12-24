@@ -96,6 +96,46 @@ _ENV_VAR_REF_RE = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
 
+# Env vars injected for Python workers in src/ray/raylet/worker_pool.cc
+# (BuildProcessCommandArgs) that are absent from or may differ in
+# RuntimeEnvAgent. RAY_RAYLET_PID is omitted because AgentManager::StartAgent
+# passes the same raylet PID to the agent and ForkServerProcess does not scrub it.
+_WORKER_ONLY_ENV_VARS: FrozenSet[str] = frozenset(
+    {
+        "RAY_JOB_ID",
+        "RAY_num_grpc_internal_threads",
+        "SPT_NOENV",
+        "GRPC_ENABLE_FORK_SUPPORT",
+        "GRPC_POLL_STRATEGY",
+        "RAY_start_python_gc_manager_thread",
+    }
+)
+
+
+def _needs_pre_fork_path(context: RuntimeEnvContext) -> bool:
+    """Returns True if `PATH` affects pre-fork command or interpreter resolution."""
+    return bool(context.command_prefix) or os.sep not in (
+        context.py_executable or sys.executable
+    )
+
+
+def _select_pre_fork_env_keys(
+    expanded_env_vars: Dict[str, str],
+    preload_modules: Sequence[str],
+    context: RuntimeEnvContext,
+) -> Tuple[str, ...]:
+    """Returns sorted expanded env var keys that must be baked before fork()."""
+    keys = {k for k in expanded_env_vars if is_exec_bound_env_var(k)}
+    # Bake user PYTHONPATH pre-fork when preload_modules is set so pre-fork
+    # imports can resolve it and post-fork setup does not re-append cluster dirs.
+    if preload_modules and "PYTHONPATH" in expanded_env_vars:
+        keys.add("PYTHONPATH")
+    # Bake PATH pre-fork when command_prefix runs or py_executable is a bare
+    # command so activated bin dirs or user PATH resolve the right executable.
+    if _needs_pre_fork_path(context) and "PATH" in expanded_env_vars:
+        keys.add("PATH")
+    return tuple(sorted(keys))
+
 
 def is_exec_bound_env_var(key: str) -> bool:
     """Returns True if `key` must be set before execve() to take effect.
@@ -114,11 +154,15 @@ def is_exec_bound_env_var(key: str) -> bool:
     )
 
 
-def _expand_env_vars_snapshot(env_vars: Dict[str, str]) -> Dict[str, str]:
+def _expand_env_vars_snapshot(
+    env_vars: Dict[str, str],
+    overrides: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
     """Expands `env_vars` against agent `os.environ` without mutating process state.
 
     Args:
         env_vars: Mapping of environment variable names to raw string values.
+        overrides: Optional initial values overriding `os.environ` before expansion.
 
     Returns:
         Dict of string env vars with `$VAR` / `${VAR}` references expanded.
@@ -126,6 +170,8 @@ def _expand_env_vars_snapshot(env_vars: Dict[str, str]) -> Dict[str, str]:
     if not env_vars:
         return {}
     merged = {k: v for k, v in os.environ.items() if k not in _AGENT_SCRUBBED_ENV_VARS}
+    if overrides:
+        merged.update(overrides)
     resolved: Dict[str, str] = {}
     for key, value in env_vars.items():
         if not isinstance(value, str):
@@ -327,6 +373,8 @@ class ForkServerManager:
         Args:
             serialized_env: JSON-serialized runtime env held by the raylet worker.
         """
+        if not self.enabled:
+            return
         self._raylet_env_refs[serialized_env] += 1
 
     def on_raylet_ref_removed(self, serialized_env: str) -> None:
@@ -335,6 +383,8 @@ class ForkServerManager:
         Args:
             serialized_env: JSON-serialized runtime env released by the raylet worker.
         """
+        if not self.enabled:
+            return
         cur = self._raylet_env_refs.get(serialized_env, 0)
         if cur <= 0:
             return
@@ -342,8 +392,6 @@ class ForkServerManager:
             self._raylet_env_refs[serialized_env] = cur - 1
             return
         del self._raylet_env_refs[serialized_env]
-        if not self.enabled:
-            return
         fs_key = (
             self._env_to_fs_key.get(serialized_env)
             if self._env_cache_contains(serialized_env)
@@ -470,6 +518,28 @@ class ForkServerManager:
                         user_py_exec,
                     )
                 return False
+        if context.env_vars:
+            # Probe expansion with NUL sentinels (invalid in POSIX env values) without
+            # exposing sentinels to _build_spec().
+            probed_vars = _expand_env_vars_snapshot(
+                context.env_vars,
+                overrides=dict.fromkeys(_WORKER_ONLY_ENV_VARS, "\0"),
+            )
+            tainted_keys = [
+                key
+                for key in _select_pre_fork_env_keys(
+                    probed_vars, list(runtime_env.preload_modules() or []), context
+                )
+                if "\0" in probed_vars[key]
+            ]
+            if tainted_keys:
+                if logger is not None:
+                    logger.info(
+                        "Bypassing worker fork server because pre-fork env_vars (%s) "
+                        "reference worker-only environment variables.",
+                        ", ".join(tainted_keys),
+                    )
+                return False
         return True
 
     def _build_spec(
@@ -498,25 +568,14 @@ class ForkServerManager:
                     plugin.modify_context(plugin_uris, runtime_env, pypath_ctx, logger)
 
         expanded_ctx_vars = _expand_env_vars_snapshot(context.env_vars)
-        exec_env_vars = {
-            k: expanded_ctx_vars[k]
-            for k in sorted(expanded_ctx_vars)
-            if is_exec_bound_env_var(k)
-        }
-        pre_fork_keys = list(exec_env_vars.keys())
         preload_modules = list(runtime_env.preload_modules() or [])
-        fs_env_vars = {**pypath_ctx.env_vars, **exec_env_vars}
-        # Bake user PYTHONPATH pre-fork when preload_modules is set so pre-fork
-        # imports can resolve it and post-fork setup does not re-append cluster dirs.
-        if preload_modules and "PYTHONPATH" in expanded_ctx_vars:
-            fs_env_vars["PYTHONPATH"] = expanded_ctx_vars["PYTHONPATH"]
-            pre_fork_keys.append("PYTHONPATH")
-        # Bake PATH pre-fork when command_prefix runs so activated venv/conda bin dirs
-        # remain ahead of user PATH, matching RuntimeEnvContext.exec_worker().
-        if context.command_prefix and "PATH" in expanded_ctx_vars:
-            fs_env_vars["PATH"] = expanded_ctx_vars["PATH"]
-            pre_fork_keys.append("PATH")
-        sorted_pre_fork_keys = tuple(sorted(set(pre_fork_keys)))
+        sorted_pre_fork_keys = _select_pre_fork_env_keys(
+            expanded_ctx_vars, preload_modules, context
+        )
+        fs_env_vars = {
+            **pypath_ctx.env_vars,
+            **{k: expanded_ctx_vars[k] for k in sorted_pre_fork_keys},
+        }
 
         py_exec = context.py_executable or sys.executable
         if (
@@ -971,8 +1030,11 @@ class ForkServerManager:
         """
         if not self._has_active_refs(fs_key):
             server = self._pop_server(fs_key)
-            if server is not None and not server.stopped and not server.is_alive():
-                self._record_unexpected_exit(fs_key, server)
+            if server is not None and not server.stopped:
+                if server.is_alive():
+                    self._refresh_healthy_uptime(fs_key, server)
+                else:
+                    self._record_unexpected_exit(fs_key, server)
             self._schedule_stop(server)
 
     def _resolve_default_socket(self) -> Optional[str]:

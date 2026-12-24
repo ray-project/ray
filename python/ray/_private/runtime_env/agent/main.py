@@ -277,6 +277,11 @@ if __name__ == "__main__":
     )
     app.router.add_post("/get_runtime_envs_info", get_runtime_envs_info)
 
+    async def shutdown_fork_servers(_app: web.Application) -> None:
+        agent._fork_server_manager.shutdown()
+
+    app.on_shutdown.append(shutdown_fork_servers)
+
     loop = get_or_create_event_loop()
     check_raylet_task = None
     if sys.platform not in ["win32", "cygwin"]:
