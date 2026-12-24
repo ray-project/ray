@@ -1295,6 +1295,224 @@ class TestGangControllerRecovery:
         wait_for_condition(lambda: not gang_pgs_live(), timeout=WAIT_TIMEOUT_S)
         serve.shutdown()
 
+    def test_controller_restart_during_gang_drain_barrier(self, ray_cluster):
+        """Controller restart while a gang is held at the graceful shutdown
+        barrier must not resurrect the already-destructed/quiesced member into
+        RUNNING, must not sever the draining sibling's in-flight request, and
+        must clean up the stopping gang and its PG once draining finishes."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ray.serve._private.common import ReplicaState
+        from ray.serve.schema import DeploymentStatus
+
+        cluster = ray_cluster
+        cluster.add_node(num_cpus=2)
+        cluster.wait_for_nodes()
+        ray.init(address=cluster.address)
+        serve.start()
+
+        app_name = "gang_drain_restart_app"
+        sig = SignalActor.options(name="gang_drain_restart_sig").remote()
+
+        @ray.remote
+        class DestructorTracker:
+            def __init__(self):
+                self.deleted = []
+                self.blocked_gangs = set()
+
+            def record(self, rid: str, gang_id: str, rank: int):
+                self.deleted.append((rid, gang_id, rank))
+
+            def record_blocked(self, gang_id: str):
+                self.blocked_gangs.add(gang_id)
+
+            def get(self):
+                return list(self.deleted)
+
+            def get_blocked_gangs(self):
+                return set(self.blocked_gangs)
+
+        tracker = DestructorTracker.options(name="gang_drain_restart_tracker").remote()
+
+        @serve.deployment(
+            name="GangDrainDep",
+            num_replicas=4,
+            graceful_shutdown_timeout_s=60,
+            graceful_shutdown_wait_loop_s=0.1,
+            health_check_period_s=1.0,
+            ray_actor_options={"num_cpus": 0.1},
+            gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        )
+        class GangDrainService:
+            def __init__(self):
+                ctx = serve.get_replica_context()
+                self._rid = ctx.replica_id.unique_id
+                self._gang_id = ctx.gang_context.gang_id
+                self._rank = ctx.gang_context.rank
+
+            async def __call__(self, block_rank0: bool = False):
+                if block_rank0 and self._rank == 0:
+                    t = ray.get_actor("gang_drain_restart_tracker")
+                    await t.record_blocked.remote(self._gang_id)
+                    s = ray.get_actor("gang_drain_restart_sig")
+                    await s.wait.remote()
+                return {
+                    "rid": self._rid,
+                    "gang_id": self._gang_id,
+                    "rank": self._rank,
+                }
+
+            def __del__(self):
+                try:
+                    t = ray.get_actor("gang_drain_restart_tracker")
+                    t.record.remote(self._rid, self._gang_id, self._rank)
+                except Exception:
+                    pass
+
+        dep_id = DeploymentID(name="GangDrainDep", app_name=app_name)
+        service = GangDrainService.options(_internal=True, version="v1")
+        handle = serve.run(service.bind(), name=app_name)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = []
+            # Hold an in-flight request on rank 0 of BOTH distinct gangs so
+            # whichever gang downscales has rank 0 draining and rank 1 quiescing.
+            while len(ray.get(tracker.get_blocked_gangs.remote())) < 2:
+                futs.append(
+                    pool.submit(
+                        lambda: handle.remote(block_rank0=True).result(timeout_s=60)
+                    )
+                )
+                time.sleep(0.1)
+                assert len(futs) <= 40
+
+            # Downscale 4 -> 2: one gang enters STOPPING under the drain barrier.
+            serve._run(
+                service.options(num_replicas=2).bind(),
+                name=app_name,
+                _blocking=False,
+            )
+
+            # Wait until rank 1 finishes _perform_graceful_shutdown() and runs __del__().
+            wait_for_condition(
+                lambda: len(ray.get(tracker.get.remote())) >= 1,
+                timeout=WAIT_TIMEOUT_S,
+            )
+            zombie_rid, zombie_gang_id, zombie_rank = ray.get(tracker.get.remote())[0]
+            assert zombie_rank == 1
+
+            controller = serve.context._get_global_client()._controller
+            replicas_before = ray.get(
+                controller._dump_replica_states_for_testing.remote(dep_id)
+            )
+            stopping_before = replicas_before.get([ReplicaState.STOPPING])
+            stopping_ids_before = {r.replica_id.unique_id for r in stopping_before}
+            assert zombie_rid in stopping_ids_before
+            draining_rids = [
+                r.replica_id.unique_id
+                for r in stopping_before
+                if r.replica_id.unique_id != zombie_rid
+            ]
+            assert len(draining_rids) == 1
+            draining_rid = draining_rids[0]
+
+            # Scale target back to 4 before controller crash so the restarted
+            # controller wants 4 replicas (would resurrect zombie if buggy).
+            serve._run(
+                service.options(num_replicas=4).bind(),
+                name=app_name,
+                _blocking=False,
+            )
+            time.sleep(0.5)
+
+            # Restart the real ServeController during the drain barrier.
+            original_pid = ray.get(controller.get_pid.remote())
+            ray.kill(controller, no_restart=False)
+
+            def controller_restarted():
+                try:
+                    c = serve.context._get_global_client()._controller
+                    return ray.get(c.get_pid.remote(), timeout=5) != original_pid
+                except Exception:
+                    return False
+
+            wait_for_condition(controller_restarted, timeout=WAIT_TIMEOUT_S)
+
+            # Wait until the restarted controller finishes recovering both
+            # stopping members into STOPPING (never RUNNING!). Record any
+            # resurrection explicitly so wait_for_condition cannot swallow it.
+            resurrected = []
+
+            def stopping_gang_recovered():
+                try:
+                    c = serve.context._get_global_client()._controller
+                    states = ray.get(c._dump_replica_states_for_testing.remote(dep_id))
+                    running_ids = {
+                        r.replica_id.unique_id
+                        for r in states.get([ReplicaState.RUNNING])
+                    }
+                    stopping_ids = {
+                        r.replica_id.unique_id
+                        for r in states.get([ReplicaState.STOPPING])
+                    }
+                    if zombie_rid in running_ids or draining_rid in running_ids:
+                        resurrected.append((running_ids, stopping_ids))
+                        return True
+                    return zombie_rid in stopping_ids and draining_rid in stopping_ids
+                except Exception:
+                    return False
+
+            wait_for_condition(stopping_gang_recovered, timeout=WAIT_TIMEOUT_S)
+            assert (
+                not resurrected
+            ), f"Stopping gang resurrected into RUNNING: {resurrected}"
+
+            # Release rank 0's in-flight requests: all must succeed cleanly!
+            ray.get(sig.send.remote())
+            for fut in futs:
+                res = fut.result(timeout=30)
+                assert "rid" in res
+
+        # The old stopping gang must be fully cleaned up and replaced by a
+        # healthy 4-replica deployment.
+        def converged_healthy_without_zombie():
+            st = serve.status().applications.get(app_name)
+            if (
+                st is None
+                or st.deployments["GangDrainDep"].status != DeploymentStatus.HEALTHY
+            ):
+                return False
+            c = serve.context._get_global_client()._controller
+            states = ray.get(c._dump_replica_states_for_testing.remote(dep_id))
+            running_ids = {
+                r.replica_id.unique_id for r in states.get([ReplicaState.RUNNING])
+            }
+            stopping_ids = {
+                r.replica_id.unique_id for r in states.get([ReplicaState.STOPPING])
+            }
+            return (
+                len(running_ids) == 4
+                and len(stopping_ids) == 0
+                and zombie_rid not in running_ids
+                and draining_rid not in running_ids
+            )
+
+        wait_for_condition(converged_healthy_without_zombie, timeout=WAIT_TIMEOUT_S)
+
+        # Destructor on the zombie replica must have run exactly once.
+        zombie_del_calls = [
+            entry for entry in ray.get(tracker.get.remote()) if entry[0] == zombie_rid
+        ]
+        assert len(zombie_del_calls) == 1
+
+        # All fresh replicas serve traffic cleanly.
+        for _ in range(10):
+            res = handle.remote(block_rank0=False).result(timeout_s=15)
+            assert res["rid"] != zombie_rid
+
+        serve.delete(app_name)
+        serve.shutdown()
+
     @pytest.mark.parametrize("same_gang", [True, False])
     def test_gang_replica_crash_during_controller_downtime(
         self, ray_cluster, same_gang
