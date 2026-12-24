@@ -2030,6 +2030,39 @@ def is_rename_expr(expr: Expr) -> bool:
     )
 
 
+def _duplicate_names(names: List[str]) -> List[str]:
+    seen = set()
+    duplicates = set()
+    for name in names:
+        if name in seen:
+            duplicates.add(name)
+        else:
+            seen.add(name)
+    return sorted(duplicates)
+
+
+def _raise_if_rename_collision(exprs: List[Expr]) -> None:
+    """Raise if a rename would give two output columns the same name.
+
+    ``with_column`` last-wins replacement is allowed: that path appends a
+    non-rename alias, so it is not treated as a rename collision.
+    """
+    rename_targets = {expr.name for expr in exprs if is_rename_expr(expr)}
+    if not rename_targets:
+        return
+    duplicate_names = [
+        name
+        for name in _duplicate_names(
+            [expr.name for expr in exprs if expr.name is not None]
+        )
+        if name in rename_targets
+    ]
+    if duplicate_names:
+        raise ValueError(
+            f"rename_columns would produce duplicate column names {duplicate_names}."
+        )
+
+
 @DeveloperAPI(stability="alpha")
 @dataclass(frozen=True, eq=False, repr=False)
 class StarExpr(Expr):
@@ -2278,6 +2311,9 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
     original (trailing) position so it still evaluates — and raises a
     "column not found" error — at runtime, matching ``eval_projection``.
 
+    Raises ``ValueError`` if substituting renames would give two star-expanded
+    columns the same name.
+
     When ``input_schema`` is ``None`` or the projection has no
     ``StarExpr``, the input list is returned unchanged.
     """
@@ -2302,6 +2338,7 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
             continue
         else:
             expanded.append(expr)
+    _raise_if_rename_collision(expanded)
     return expanded
 
 

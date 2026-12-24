@@ -1799,7 +1799,11 @@ class Dataset:
 
         Args:
             names: A dictionary that maps old column names to new column names, or a
-                list of new column names.
+                list of new column names. A dictionary mapping is rejected if it
+                would produce duplicate column names, unless the colliding target
+                is itself renamed in the same call. When the input has a known
+                Arrow schema, that collision is reported at the ``rename_columns``
+                call; otherwise the error surfaces during materialization.
             concurrency: The maximum number of Ray workers to use concurrently.
             num_cpus: The number of CPUs to reserve for each worker.
             num_gpus: The number of GPUs to reserve for each worker.
