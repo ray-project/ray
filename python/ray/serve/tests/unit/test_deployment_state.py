@@ -5789,6 +5789,14 @@ def test_downscale_with_stale_entries(
     (stopping,) = ds._replicas.get([ReplicaState.STOPPING])
     assert ds._rank_manager.has_replica_rank(stopping.replica_id.unique_id)
     stopping._actor.set_done_stopping()
+    if stale_rank and ds_mod.RAY_SERVE_FAIL_ON_RANK_ERROR:
+        # Strict mode reports the stale rank after the downscale completes.
+        with pytest.raises(RuntimeError, match="Rank system is in an invalid state"):
+            for _ in range(4):
+                dsm.update()
+        assert ds._replicas.get() == running
+        assert ds._rank_manager.has_replica_rank(ghost.unique_id)
+        return
     for _ in range(4):
         dsm.update()
     assert ds._replicas.get() == running
@@ -12222,7 +12230,7 @@ def rank_gate_dsm(mock_deployment_state_manager, monkeypatch):
 
 
 class TestRankConsistencyMembershipGate:
-    """The rank-consistency pass runs only when replica membership changes."""
+    """Check ranks when membership changes or the rank count disagrees."""
 
     def test_skips_while_membership_unchanged(self, rank_gate_dsm):
         dsm, _, rank_manager, _ = rank_gate_dsm
@@ -12231,14 +12239,42 @@ class TestRankConsistencyMembershipGate:
             dsm.update()
         assert rank_manager.consistency_calls == after_startup
 
-    def test_repairs_stale_rank_with_unchanged_membership(self, rank_gate_dsm):
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_detects_stale_rank_with_unchanged_membership(self, rank_gate_dsm, strict):
         dsm, _, rank_manager, _ = rank_gate_dsm
+        rank_manager._fail_on_rank_error = strict
         before = rank_manager.consistency_calls
         rank_manager.assign_rank("ghost", "worker")
-        dsm.update()
-        assert not rank_manager.has_replica_rank("ghost")
-        dsm.update()
+        if strict:
+            with pytest.raises(
+                RuntimeError, match="Rank system is in an invalid state"
+            ):
+                dsm.update()
+            assert rank_manager.has_replica_rank("ghost")
+        else:
+            dsm.update()
+            assert not rank_manager.has_replica_rank("ghost")
+            dsm.update()
         assert rank_manager.consistency_calls == before + 1
+
+    def test_releases_last_stale_rank_at_zero_replicas(
+        self, mock_deployment_state_manager
+    ):
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm = create_dsm()
+        info, _ = deployment_info(num_replicas=0, version="1")
+        dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        dsm.update()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replicas.get() == []
+
+        ds._rank_manager = ds_mod.DeploymentRankManager(fail_on_rank_error=False)
+        ds._maybe_check_rank_consistency()
+        ds._rank_manager.assign_rank("ghost", "worker")
+        ds._maybe_check_rank_consistency()
+        assert ds._rank_manager.num_ranked_replicas() == 0
+        assert ds._get_replica_ranks_mapping() == {}
 
     def test_reruns_when_a_replica_leaves(self, rank_gate_dsm):
         dsm, ds, rank_manager, timer = rank_gate_dsm
