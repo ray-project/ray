@@ -778,6 +778,8 @@ def test_responses_match_openapi_spec(job_sdk_client, openapi_spec):
     wait_for_condition(_check_job_succeeded, client=client, job_id=submission_id)
 
     check("GET", "/api/jobs", "/api/jobs/")
+    check("GET", "/api/jobs", "/api/jobs/?limit=1&offset=0")
+    check("GET", "/api/jobs", "/api/jobs/?limit=0")
     check("GET", "/api/jobs/{submission_id}", f"/api/jobs/{submission_id}")
     check("GET", "/api/jobs/{submission_id}/logs", f"/api/jobs/{submission_id}/logs")
     check("POST", "/api/jobs/{submission_id}/stop", f"/api/jobs/{submission_id}/stop")
