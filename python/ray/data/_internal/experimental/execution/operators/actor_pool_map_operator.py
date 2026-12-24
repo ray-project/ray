@@ -44,7 +44,6 @@ from typing import (
     Optional,
     Set,
     Tuple,
-    cast,
 )
 
 from typing_extensions import override
@@ -323,7 +322,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Whether tasks produce their outputs with ``_consume_once=True``, so
         # Ray Core moves them into the consumer. Set at planning time by the
         # ``ConfigureConsumeOnceOutputs`` rule.
-        self._consume_outputs_once: bool = False
+        # The actor op this op's outputs are moved into (produced with
+        # ``_consume_once=True``), or None when they are copied. Set by the
+        # planner (``ConfigureConsumeOnceOutputs``); it can sit behind a Union.
+        self._moved_outputs_consumer: Optional[
+            "ExperimentalActorPoolMapOperator"
+        ] = None
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -543,11 +547,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 "to keep block sizes stable across re-runs."
             )
         self.actor_pool.set_resource_bank(resource_bank)
-        if self._consume_outputs_once:
+        if self._moved_outputs_consumer is not None:
             logger.info(
                 "%s moves its outputs into %s",
                 self.name,
-                self.output_dependencies[0].name,
+                self._moved_outputs_consumer.name,
             )
         super().start(
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
@@ -557,7 +561,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def consume_outputs_once(self) -> bool:
         """Whether this op's outputs are moved into its consumer by Ray Core
         (produced with ``_consume_once=True``)."""
-        return self._consume_outputs_once
+        return self._moved_outputs_consumer is not None
 
     def _moves_outputs_now(self) -> bool:
         """Whether a task submitted now produces moved outputs.
@@ -567,20 +571,22 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         moved block. So this op copies its outputs until that hook has run,
         then moves them.
         """
-        if not self._consume_outputs_once:
+        consumer = self._moved_outputs_consumer
+        if consumer is None:
             return False
-        # The planner only sets the flag when the one consumer is an actor op.
-        (consumer,) = self.output_dependencies
-        consumer = cast("ExperimentalActorPoolMapOperator", consumer)
         return consumer._on_start is None or consumer._on_start_called
 
-    def set_consume_outputs_once(self, consume_outputs_once: bool) -> None:
-        """Set whether this op produces its outputs with ``_consume_once=True``.
+    def set_moved_outputs_consumer(
+        self, consumer: Optional["ExperimentalActorPoolMapOperator"]
+    ) -> None:
+        """Set the actor op this op's outputs are moved into, or None to copy
+        them. A moved output is produced with ``_consume_once=True``.
 
         Called by the planner (``ConfigureConsumeOnceOutputs``), which checks
-        that every output goes, whole, to exactly one actor task.
+        that every output goes, whole, to exactly one actor task of
+        ``consumer``.
         """
-        self._consume_outputs_once = consume_outputs_once
+        self._moved_outputs_consumer = consumer
 
     def set_inputs_moved(self, inputs_moved: bool) -> None:
         """Set whether this op's inputs are moved by Ray Core, i.e. its
@@ -1201,7 +1207,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
         if self._moves_outputs_now():
-            # Only when on: Ray Client doesn't accept the option at all.
             actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",

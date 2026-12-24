@@ -1828,10 +1828,9 @@ def test_moves_into_a_write_only_after_its_on_start(
     """A write's ``on_start`` may probe its first input in a normal task, which
     can't take a moved block, so the producer copies until the hook has run."""
     op = _make_actor_op({"num_cpus": 1})
-    op.set_consume_outputs_once(True)
-    op._output_dependencies = [
+    op.set_moved_outputs_consumer(
         cast(Any, SimpleNamespace(_on_start=on_start, _on_start_called=on_start_called))
-    ]
+    )
     op.__dict__["_data_context_ref"] = None  # Skip the cached ``ray.put``.
     actor = mock.Mock()
 

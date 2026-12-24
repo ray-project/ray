@@ -3,13 +3,14 @@
 The last rule of the physical ruleset
 (``ray.data._internal.logical.optimizers``), so it sees the final, fused DAG.
 """
-from typing import Dict, List, Type
+from typing import Dict, List, Optional, Type
 
 from ray.data._internal.execution.execution_flags import (
     actor_backend_move_enabled,
     actor_only_backend_enabled,
 )
 from ray.data._internal.execution.interfaces import PhysicalOperator
+from ray.data._internal.execution.operators.union_operator import UnionOperator
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
 )
@@ -45,15 +46,24 @@ class ConfigureConsumeOnceOutputs(Rule):
             for op in plan.dag.post_order_iter()
             if isinstance(op, ExperimentalActorPoolMapOperator)
         ]
-        moves: Dict[PhysicalOperator, bool] = {op: _can_move_outputs(op) for op in ops}
+        consumer_of: Dict[
+            PhysicalOperator, Optional[ExperimentalActorPoolMapOperator]
+        ] = {op: _move_consumer(op) for op in ops}
+        # A consumer takes either only moved inputs or only copied ones, so
+        # its pool accounts for every input the same way. If any op feeding it
+        # can't move its outputs, none of them do.
+        for consumer in {c for c in consumer_of.values() if c is not None}:
+            producers = _producers(consumer)
+            if not all(consumer_of.get(p) is consumer for p in producers):
+                for producer in producers:
+                    if producer in consumer_of:
+                        consumer_of[producer] = None
         # Set every flag, not just the true ones: the optimizer reruns the
         # ruleset until the DAG stops changing, so a flag from an earlier pass
         # may be stale.
         for op in ops:
-            op.set_consume_outputs_once(moves[op])
-            op.set_inputs_moved(
-                any(moves.get(upstream, False) for upstream in op.input_dependencies)
-            )
+            op.set_moved_outputs_consumer(consumer_of[op])
+            op.set_inputs_moved(any(consumer_of.get(p) is op for p in _producers(op)))
         return plan
 
     @classmethod
@@ -63,16 +73,22 @@ class ConfigureConsumeOnceOutputs(Rule):
         return [FuseOperators, EnsureLocalAggregateReadsWholePartitions]
 
 
-def _can_move_outputs(op: ExperimentalActorPoolMapOperator) -> bool:
-    """Whether ``op`` can produce its outputs with ``_consume_once=True``.
+def _move_consumer(
+    op: ExperimentalActorPoolMapOperator,
+) -> Optional[ExperimentalActorPoolMapOperator]:
+    """The actor op ``op`` can move its outputs into, or None if it can't
+    produce them with ``_consume_once=True``.
 
     A moved block is spent once it is passed to an actor task: Ray Core rejects
     a second submission, a normal task, or a borrow of it. So ``op`` moves its
     outputs only when each one is passed, whole, to exactly one actor task:
 
-    - ``op``'s only consumer is another actor-pool map op. This rules out the
-      last op (its outputs leave Ray Data through ``materialize`` or an
-      iterator) and ops feeding ``Limit``, ``Union`` or ``OutputSplitter``.
+    - ``op`` has one consumer, looking through ``Union`` ops, which only
+      forward bundles, and that consumer is an actor-pool map op. This rules
+      out the last op (its outputs leave Ray Data through ``materialize`` or
+      an iterator), ``Limit`` (it slices the block at the limit in a normal
+      task) and ``OutputSplitter`` (it splits blocks in normal tasks and hands
+      them to iterators).
     - Neither ``op`` nor its consumer is a streaming repartition. A strict
       repartition slices a block across two bundles, so its inputs can't move,
       and its outputs are usually handed outside Ray Data (e.g. to Train).
@@ -85,14 +101,32 @@ def _can_move_outputs(op: ExperimentalActorPoolMapOperator) -> bool:
     inputs from the seed tasks rather than resubmitting them, and seed inputs
     come from an ``InputDataBuffer`` (``ray.put``), which are never movable.
     """
-    if len(op.output_dependencies) != 1:
-        return False
-    (consumer,) = op.output_dependencies
-    return (
-        isinstance(consumer, ExperimentalActorPoolMapOperator)
-        and not _is_streaming_repartition(op)
-        and not _is_streaming_repartition(consumer)
-    )
+    if _is_streaming_repartition(op):
+        return None
+    consumer: PhysicalOperator = op
+    while True:
+        if len(consumer.output_dependencies) != 1:
+            return None
+        (consumer,) = consumer.output_dependencies
+        if not isinstance(consumer, UnionOperator):
+            break
+    if not isinstance(
+        consumer, ExperimentalActorPoolMapOperator
+    ) or _is_streaming_repartition(consumer):
+        return None
+    return consumer
+
+
+def _producers(op: PhysicalOperator) -> List[PhysicalOperator]:
+    """The ops whose outputs reach ``op`` as inputs, looking through ``Union``
+    ops."""
+    producers: List[PhysicalOperator] = []
+    for upstream in op.input_dependencies:
+        if isinstance(upstream, UnionOperator):
+            producers.extend(_producers(upstream))
+        else:
+            producers.append(upstream)
+    return producers
 
 
 def _is_streaming_repartition(op: PhysicalOperator) -> bool:
