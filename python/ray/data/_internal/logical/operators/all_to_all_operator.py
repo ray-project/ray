@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AbstractAllToAll",
     "Aggregate",
+    "DropDuplicates",
     "RandomShuffle",
     "RandomizeBlocks",
     "Repartition",
@@ -280,6 +281,15 @@ class TopN(
             input_files=input_metadata.input_files,
             exec_stats=None,
         )
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class DropDuplicates(AbstractAllToAll, LogicalOperatorPreservesSchema):
+    """Keep one input row for each distinct key."""
+
+    subset: Optional[List[str]]
+    ray_remote_args: Dict[str, Any] = field(default_factory=dict)
+    input_dependencies: List[LogicalOperator] = field(repr=False, kw_only=True)
 
 
 @dataclass(frozen=True, repr=False, eq=False)

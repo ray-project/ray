@@ -74,6 +74,7 @@ from ray.data._internal.iterator.stream_split_iterator import StreamSplitDataIte
 from ray.data._internal.logical.interfaces import LogicalPlan, SourceOperator
 from ray.data._internal.logical.operators import (
     Count,
+    DropDuplicates,
     Filter,
     FlatMap,
     InputData,
@@ -3980,6 +3981,51 @@ class Dataset:
             raise ValueError("`num_partitions` must be a positive integer")
 
         return GroupedData(self, key, num_partitions=num_partitions)
+
+    @AllToAllAPI
+    @PublicAPI(api_group=GGA_API_GROUP)
+    def drop_duplicates(
+        self, subset: Optional[Union[str, List[str]]] = None
+    ) -> "Dataset":
+        """Return a dataset with one original row per distinct key.
+
+        The result includes all input columns. The representative row and
+        output row order are unspecified. Keys are compared using Arrow grouping
+        within each shuffle partition. Different representations, such as signed
+        zeros or typed and untyped nulls, can remain separate.
+
+        This operation uses the V2 hash shuffle. It also runs on the CPU when
+        the dataset uses the GPU shuffle strategy.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.from_items([
+            ...     {"id": 1, "value": "a"},
+            ...     {"id": 1, "value": "b"},
+            ...     {"id": 2, "value": "c"},
+            ... ])
+            >>> sorted(row["id"] for row in ds.drop_duplicates("id").take_all())
+            [1, 2]
+
+        Args:
+            subset: A column name or a non-empty list of column names to use as
+                the key. If omitted, use all columns. Key columns must have
+                consistent scalar types across blocks and support Arrow grouping.
+
+        Returns:
+            A lazy dataset with duplicate rows removed.
+        """
+        keys = None
+        if subset is not None:
+            sort_key = SortKey(subset)
+            columns = sort_key.get_columns()
+            if not columns:
+                raise ValueError("`subset` must be a non-empty list of column names")
+            sort_key.validate_schema(self.schema(fetch_if_missing=False))
+            keys = list(dict.fromkeys(columns))
+
+        op = DropDuplicates(subset=keys, input_dependencies=[self._logical_plan.dag])
+        return Dataset._from_parent(self, LogicalPlan(op, self.context))
 
     @AllToAllAPI
     @ConsumptionAPI
