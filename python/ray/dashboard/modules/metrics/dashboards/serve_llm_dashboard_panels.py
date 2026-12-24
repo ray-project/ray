@@ -588,6 +588,68 @@ _nixl_panels = [
 ]
 
 # ===================================================================
+# KV Router: the load the KV-aware router scores each replica on
+# ===================================================================
+# Every router replica sees the same load, so take the max across them.
+_KV_ROUTER_FILTER = 'deployment=~"$deployment", {global_filters}'
+
+
+def _kv_router_load(metric: str) -> str:
+    return f"max by(deployment, replica) ({metric}{{{{{_KV_ROUTER_FILTER}}}}})"
+
+
+_kv_router_panels = [
+    Panel(
+        id=61,
+        title="KV Router: Queued Prefill Tokens",
+        description="Uncached prompt tokens of the requests booked on each replica that haven't finished prefill, as the KV-aware router sees them. Prefill scores replicas on this load. If it stays uneven and the busiest replica's TTFT is high, lower the prefill stage's kv_overlap_score_credit.",
+        unit="short",
+        targets=[
+            Target(
+                expr=_kv_router_load("ray_serve_llm_kv_router_queued_prefill_tokens"),
+                legend=_DEP_REPLICA,
+            )
+        ],
+        fill=1,
+        linewidth=1,
+        stack=False,
+        grid_pos=GridPos(0, 103, 8, 8),
+    ),
+    Panel(
+        id=62,
+        title="KV Router: Decode Blocks",
+        description="Prompt KV blocks of the requests booked on each replica, as the KV-aware router sees them. Decode scores replicas on this load. It doesn't count generated tokens, which Cache Utilization does.",
+        unit="short",
+        targets=[
+            Target(
+                expr=_kv_router_load("ray_serve_llm_kv_router_decode_blocks"),
+                legend=_DEP_REPLICA,
+            )
+        ],
+        fill=1,
+        linewidth=1,
+        stack=False,
+        grid_pos=GridPos(8, 103, 8, 8),
+    ),
+    Panel(
+        id=63,
+        title="KV Router: Active Requests",
+        description="Requests booked on each replica, as the KV-aware router sees them. If requests stay uneven while decode blocks are even, raise the decode stage's active_request_weight. A count that stays above the replica's ongoing requests means bookings that weren't freed.",
+        unit="short",
+        targets=[
+            Target(
+                expr=_kv_router_load("ray_serve_llm_kv_router_active_requests"),
+                legend=_DEP_REPLICA,
+            )
+        ],
+        fill=1,
+        linewidth=1,
+        stack=False,
+        grid_pos=GridPos(16, 103, 8, 8),
+    ),
+]
+
+# ===================================================================
 # Row 7: Native CPU KV Offload (collapsed)
 # ===================================================================
 _kv_offload_panels = [
@@ -1021,6 +1083,7 @@ _ALL_ROWS = [
     Row(title="Request Length", id=504, panels=_request_length_panels),
     Row(title="Scheduler", id=505, panels=_scheduler_panels),
     Row(title="NIXL", id=506, panels=_nixl_panels),
+    Row(title="KV Router", id=509, panels=_kv_router_panels),
     Row(
         title="KV Cache Offload / Reload",
         id=508,
