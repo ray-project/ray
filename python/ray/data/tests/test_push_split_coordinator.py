@@ -295,6 +295,98 @@ def test_stats_include_coordinator_overhead(ray_start_regular_shared):
     assert stats.streaming_split_coordinator_s.get() > 0
 
 
+def test_get_dataset_schema_during_active_execution_raises(ray_start_regular_shared):
+    from ray._common.test_utils import SignalActor
+    from ray.exceptions import RayTaskError
+
+    started = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+    blocker = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def blocking_fn(row):
+        ray.get(started.send.remote())
+        ray.get(blocker.wait.remote())
+        return row
+
+    split_dataset = create_streaming_split_dataset(
+        ray.data.range(10, override_num_blocks=2).map(blocking_fn), 2, equal=True
+    )
+    # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.options
+    coordinator = PushSplitCoordinator.options(max_concurrency=4).remote(
+        split_dataset, 2
+    )
+    ray.get(
+        [
+            # pyrefly: ignore[missing-attribute]  # @ray.remote hides .remote
+            coordinator.register_consumer.remote(i, _Receiver.remote(), key=f"test:{i}")
+            for i in range(2)
+        ]
+    )
+    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    ray.get(started.wait.remote())
+
+    with pytest.raises(RayTaskError, match="Cannot call schema()"):
+        _get(coordinator.get_dataset_schema.remote())
+
+    ray.get(blocker.send.remote())
+    _get(coordinator.shutdown_executor.remote())
+
+
+def test_empty_prequery_preserves_active_execution_schema_guard(
+    ray_start_regular_shared,
+):
+    import pyarrow as pa
+
+    from ray._common.test_utils import SignalActor
+    from ray.exceptions import RayTaskError
+
+    @ray.remote(num_cpus=0)
+    class _Gate:
+        def __init__(self):
+            self._open = False
+
+        def open(self):
+            self._open = True
+
+        def is_open(self) -> bool:
+            return self._open
+
+    gate = _Gate.remote()  # pyrefly: ignore[missing-attribute]
+    started = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+    blocker = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def empty_then_blocking(batch):
+        if not ray.get(gate.is_open.remote()):
+            return pa.table({})
+        ray.get(started.send.remote())
+        ray.get(blocker.wait.remote())
+        return batch
+
+    # UDF erases static schema; pre-query sees 0 rows/0 cols (None), then Epoch 0
+    # runs actively after gate opens and must still raise RuntimeError.
+    ds = ray.data.range(4, override_num_blocks=2).map_batches(
+        empty_then_blocking, batch_format="pyarrow"
+    )
+    split_dataset = create_streaming_split_dataset(ds, 1, equal=True)
+    # pyrefly: ignore[missing-attribute]
+    coordinator = PushSplitCoordinator.options(max_concurrency=4).remote(
+        split_dataset, 1
+    )
+    # pyrefly: ignore[missing-attribute]
+    ray.get(coordinator.register_consumer.remote(0, _Receiver.remote(), key="test:0"))
+
+    assert _get(coordinator.get_dataset_schema.remote()) is None
+
+    ray.get(gate.open.remote())
+    ray.get(coordinator.start_epoch.remote(0))
+    ray.get(started.wait.remote())
+
+    with pytest.raises(RayTaskError, match="Cannot call schema()"):
+        _get(coordinator.get_dataset_schema.remote())
+
+    ray.get(blocker.send.remote())
+    _get(coordinator.shutdown_executor.remote())
+
+
 if __name__ == "__main__":
     import sys
 
