@@ -12,19 +12,19 @@ Suppose the target value for a red channel is 100. Predictions of 98 and 102 bot
 
 In this example, you fit a three-by-three color correction matrix to 24 synthetic red, green, and blue (RGB) patches. Each trial computes 72 signed errors, one per patch and channel. Ray Tune ranks trials by a single metric, the sum of squared errors.
 
-[JANUS](https://github.com/hongyuanyu/JANUS/blob/00b348c301ddd93e4de44dec3df05753a8c9c010/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. It uses this matrix of sensitivities, the Jacobian, to propose a correction and explore other parameter combinations. You can supply the residuals without computing gradients or running the model again.
+[JANUS](https://github.com/hongyuanyu/JANUS/blob/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. After one batch, JANUS can propose a correction along the parameter directions the trials cover. Once the trials span all nine directions, JANUS also uses the Jacobian to guide exploration. You can supply the residuals without computing gradients or running the model again.
 
 :::::{tab-set}
 
 ::::{tab-item} 100-D search in 3D
 
-![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/00b348c301ddd93e4de44dec3df05753a8c9c010/assets/search_3d.gif)
+![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/assets/search_3d.gif)
 
 ::::
 
 ::::{tab-item} How JANUS works
 
-![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/00b348c301ddd93e4de44dec3df05753a8c9c010/assets/how_janus_works.gif)
+![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/assets/how_janus_works.gif)
 
 ::::
 
@@ -35,7 +35,7 @@ In this example, you fit a three-by-three color correction matrix to 24 syntheti
 In a Python 3.12 environment with Git, install the versions used in this example.
 
 ```bash
-python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@00b348c301ddd93e4de44dec3df05753a8c9c010" \
+python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23" \
     "optuna==5.1.0" \
     "ray[tune]==2.61.0" \
     "cmaes==0.13.1" \
@@ -97,9 +97,7 @@ def fit(search, budget):
     return results
 
 
-sampler = JanusSampler(
-    seed=0, n_startup_trials=10, cma_opts={"popsize": 10}, gn_window=80
-)
+sampler = JanusSampler(seed=0, n_startup_trials=10, cma_opts={"popsize": 10})
 search = JanusSearch(metric="loss", mode="min", sampler=sampler)
 results = fit(search, 60)
 best = results.get_best_result(metric="loss", mode="min")
@@ -135,7 +133,7 @@ def make_search(method, seed):
     elif method == "CMA-ES":
         sampler = optuna.samplers.CmaEsSampler(**common, popsize=10)
     elif method == "JANUS":
-        sampler = JanusSampler(**common, cma_opts={"popsize": 10}, gn_window=80)
+        sampler = JanusSampler(**common, cma_opts={"popsize": 10})
     else:
         raise ValueError(method)
     adapter = JanusSearch if method == "JANUS" else OptunaSearch
@@ -158,7 +156,9 @@ for seed in range(10):
 print(dict(zip(methods, np.median(losses, axis=0))))
 ```
 
-![Convergence curves and paired losses for TPE, CMA-ES, and JANUS on a color calibration task.](janus-ray-comparison.png)
+![JANUS reaches near-zero loss on this linear calibration task. TPE and CMA-ES reduce loss more gradually.](janus-ray-comparison.png)
+
+The synthetic targets are exact linear combinations of the input channels. Ten starting configurations can determine all nine matrix entries when their differences span the search space. With noisy measurements or a nonlinear model, expect a nonzero error and compare the methods on your own data.
 
 ## Adapt the example to your measurements
 
