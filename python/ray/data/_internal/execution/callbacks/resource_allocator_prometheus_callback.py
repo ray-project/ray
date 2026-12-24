@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from ray.data._internal.execution.execution_callback import ExecutionCallback
 from ray.data._internal.execution.interfaces import ExecutionResources, PhysicalOperator
+from ray.data._internal.stats import _to_metric_tag_value
 from ray.util.metrics import Gauge
 
 if TYPE_CHECKING:
@@ -84,7 +85,7 @@ class ResourceAllocatorPrometheusCallback(ExecutionCallback):
         for op, op_state in topology.items():
             tags = {
                 "dataset": dataset_id,
-                "operator": op_state.op_tag(),
+                "operator": _to_metric_tag_value(op_state.op_tag()),
             }
             if executor._actor_only_backend:
                 # The actor-only backend has no resource budgets; the
