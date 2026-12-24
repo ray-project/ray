@@ -62,6 +62,7 @@ from ray.data._internal.execution.execution_flags import (
     SIZER_BOTTLENECK_ARROW_MARGIN,
     SIZER_BOTTLENECK_MIN_SEVERITY,
     SIZER_BOTTLENECK_WINDOW_S,
+    SIZER_DOWNSCALE_PEAK_WINDOW_S,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +76,10 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+# An op's recent peak is the average of this fraction of its busy readings,
+# highest first, so that a single high reading does not set it alone.
+_PEAK_READINGS_FRACTION = 0.1
 
 K = TypeVar("K", bound=Hashable)
 
@@ -147,6 +152,10 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
+    # The actors' worth of work each op did in its busiest readings lately (see
+    # ``BottleneckObserver._record_busy_actors``). A downscale keeps enough
+    # actors for it.
+    peak_busy_actors: Dict[K, float] = field(default_factory=dict)
     # How many more actors' worth of slot time each op spent not starved in
     # this window than in the one before it, at least 0. An op is missing
     # until it has two full windows. An idle downscale expects the same rise
@@ -561,6 +570,13 @@ class OpShareWindow:
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
+    def busy_slots(self) -> Optional[float]:
+        """Return the average number of busy slots over the window, or None
+        until a full window has been seen."""
+        if self._span_s < self.window_s:
+            return None
+        return sum(sample.non_obp_busy_s for sample in self._samples) / self._span_s
+
     def unstarved_slots(self) -> Optional[float]:
         """Return the average number of slots not starved over the window, or
         None until a full window has been seen."""
@@ -662,13 +678,17 @@ class BottleneckObserver:
         clock: Callable[[], float] = time.monotonic,
         window_s: float = SIZER_BOTTLENECK_WINDOW_S,
         min_severity: float = SIZER_BOTTLENECK_MIN_SEVERITY,
+        peak_window_s: float = SIZER_DOWNSCALE_PEAK_WINDOW_S,
     ):
         self.window_s = window_s
+        self._peak_window_s = peak_window_s
         self._profiles = profiles
         self._clock = clock
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
+        # Each op's (tick time, busy actors) over the last ``peak_window_s``.
+        self._busy_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
         # Each op's (tick time, actors not starved), back to the newest record
         # at least ``window_s`` old. That record covers the previous window.
         self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
@@ -684,6 +704,7 @@ class BottleneckObserver:
         warmup)."""
         self._windows.clear()
         self._edge_windows.clear()
+        self._busy_actors.clear()
         self._unstarved_actors.clear()
 
     def observe(self, topology: "Topology") -> None:
@@ -700,6 +721,7 @@ class BottleneckObserver:
                 for per_op in (
                     self._windows,
                     self._last_integrals,
+                    self._busy_actors,
                     self._unstarved_actors,
                 ):
                     per_op.pop(op, None)
@@ -820,7 +842,27 @@ class BottleneckObserver:
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
-        return replace(snapshot, unstarved_actors_rise=self._unstarved_actors_rise())
+        return replace(
+            snapshot,
+            peak_busy_actors={
+                op: _average_of_highest([busy for _, busy in history])
+                for op, history in self._busy_actors.items()
+            },
+            unstarved_actors_rise=self._unstarved_actors_rise(),
+        )
+
+    def _record_busy_actors(self) -> None:
+        """Record how many actors' worth of work each op did over its window,
+        and drop the records older than ``peak_window_s``."""
+        now = self._clock()
+        for op, window in self._windows.items():
+            busy_slots = window.busy_slots()
+            if busy_slots is None:
+                continue
+            history = self._busy_actors.setdefault(op, deque())
+            history.append((now, busy_slots / op.actor_pool.slots_per_actor()))
+            while history[0][0] < now - self._peak_window_s:
+                history.popleft()
 
     def _record_unstarved_actors(self) -> None:
         """Record how many actors' worth of slot time each op spent not
@@ -853,6 +895,7 @@ class BottleneckObserver:
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
+        self._record_busy_actors()
         self._record_unstarved_actors()
         snapshot = self.snapshot()
         logger.debug(
@@ -866,6 +909,22 @@ class BottleneckObserver:
             ),
         )
         return snapshot
+
+
+def _average_of_highest(readings: Sequence[float]) -> float:
+    """Return the average of the highest ``_PEAK_READINGS_FRACTION`` of
+    ``readings``, and of at least one reading.
+
+    One high reading then raises the result less than a sustained one does.
+
+    Args:
+        readings: At least one value, in any order.
+
+    Returns:
+        The average. With few readings, this is the highest one.
+    """
+    num_highest = max(1, round(len(readings) * _PEAK_READINGS_FRACTION))
+    return sum(sorted(readings, reverse=True)[:num_highest]) / num_highest
 
 
 def _display_names(

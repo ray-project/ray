@@ -124,6 +124,12 @@ SIZER_BOTTLENECK_WINDOW_S: float = env_float("RAY_DATA_SIZER_BOTTLENECK_WINDOW_S
 # downscales to make room for a short op. While the cluster still adds nodes,
 # the short op may fit on them without removing anyone.
 SIZER_ALLOCATION_SETTLE_S: float = env_float("RAY_DATA_SIZER_ALLOCATION_SETTLE_S", 60.0)
+# A downscale keeps enough actors for the average of an operator's busiest
+# readings in this many seconds, so a short lull does not cost it the actors it
+# is about to need again.
+SIZER_DOWNSCALE_PEAK_WINDOW_S: float = env_float(
+    "RAY_DATA_SIZER_DOWNSCALE_PEAK_WINDOW_S", 60.0
+)
 # How far output-backpressured(producer) and starved(consumer) must differ
 # before an edge's arrow picks a side; closer than this, the edge is a tie.
 SIZER_BOTTLENECK_ARROW_MARGIN: float = env_float(

@@ -42,7 +42,9 @@ window later, whether to keep going. An op the policy stepped cools down
 until its window
 describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
-straight back into an upscale. An idle downscale also leaves room for work that is
+straight back into an upscale. It also keeps enough for the op's busiest
+readings lately, so a short lull does not cost the op actors it needs again.
+An idle downscale also leaves room for work that is
 still arriving: if the op's work rose over the last window, it expects the same
 rise again.
 
@@ -471,7 +473,11 @@ class SizingPolicy:
                 rule=OpRule.DOWNSCALE_BLOCKED,
                 reason=f"blocked by its consumer {blocked:.2f}",
                 ctx=ctx,
-                floor=_downscale_floor(op=op, wasted=blocked),
+                floor=_downscale_floor(
+                    op=op,
+                    wasted=blocked,
+                    peak_busy_actors=bottleneck_snapshot.peak_busy_actors.get(op, 0.0),
+                ),
             )
             if decision.rule is not OpRule.NONE:
                 return decision
@@ -497,6 +503,7 @@ class SizingPolicy:
             floor=_downscale_floor(
                 op=op,
                 wasted=shares.starved,
+                peak_busy_actors=snapshot.peak_busy_actors.get(op, 0.0),
                 expected_rise=snapshot.unstarved_actors_rise.get(op, 0.0),
             ),
         )
@@ -622,10 +629,11 @@ def _downscale_floor(
     *,
     op: "ExperimentalActorPoolMapOperator",
     wasted: float,
+    peak_busy_actors: float,
     expected_rise: float = 0.0,
 ) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
-    enough to upscale again.
+    enough to upscale again, now or at its recent peak.
 
     ``wasted`` is the share of slot time the op spent not doing useful work
     (starved, or output-backpressured). The op's useful work is then
@@ -639,13 +647,16 @@ def _downscale_floor(
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
 
+    ``peak_busy_actors`` is the same useful work, averaged over ``op``'s
+    busiest readings lately, so it sets a floor the same way.
+
     ``expected_rise`` is how much more useful work, in actors, to expect over
     the next window. For example, 10 actors with ``wasted = 0.4`` do 6 actors'
     worth of work. If that is up 2 from the window before, expect 8, which
     floors at 9 actors rather than 7.
     """
     size = op.actor_pool.committed_size()
-    useful = size * (1.0 - wasted) + expected_rise
+    useful = max(size * (1.0 - wasted) + expected_rise, peak_busy_actors)
     return math.ceil(useful / _UPSCALE_BUSY_SHARE)
 
 
