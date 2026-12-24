@@ -491,10 +491,18 @@ class ResourceManager:
           - "cur_map->downstream_map" will return an empty list.
           - "cur_map->limit1->limit2->downstream_map" will return [limit1, limit2].
         """
-        for next_op in op.output_dependencies:
-            if not self.is_op_eligible(next_op):
+        # Paths from an operator with several consumers can rejoin downstream.
+        seen = {op}
+
+        def visit(current: PhysicalOperator) -> Iterable[PhysicalOperator]:
+            for next_op in current.output_dependencies:
+                if next_op in seen or self.is_op_eligible(next_op):
+                    continue
+                seen.add(next_op)
                 yield next_op
-                yield from self._get_downstream_ineligible_ops(next_op)
+                yield from visit(next_op)
+
+        yield from visit(op)
 
     def get_downstream_eligible_ops(
         self, op: PhysicalOperator
@@ -506,11 +514,20 @@ class ResourceManager:
           - "cur_map->downstream_map" will return [downstream_map].
           - "cur_map->limit1->limit2->downstream_map" will return [downstream_map].
         """
-        for next_op in op.output_dependencies:
-            if self.is_op_eligible(next_op):
-                yield next_op
-            else:
-                yield from self.get_downstream_eligible_ops(next_op)
+        # Paths from an operator with several consumers can rejoin downstream.
+        seen = {op}
+
+        def visit(current: PhysicalOperator) -> Iterable[PhysicalOperator]:
+            for next_op in current.output_dependencies:
+                if next_op in seen:
+                    continue
+                seen.add(next_op)
+                if self.is_op_eligible(next_op):
+                    yield next_op
+                else:
+                    yield from visit(next_op)
+
+        yield from visit(op)
 
     def max_task_output_bytes_to_read(self, op: PhysicalOperator) -> Optional[int]:
         if self._op_resource_allocator is not None:

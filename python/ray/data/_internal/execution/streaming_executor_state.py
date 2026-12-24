@@ -20,6 +20,7 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    Union,
 )
 
 import ray
@@ -379,6 +380,87 @@ class OpBufferQueue:
         return self._queues[target_output_split_idx]
 
 
+class _FanoutQueue(OpBufferQueue):
+    """The output queue of an operator that several consumers read.
+
+    Every consumer gets every bundle, in its own queue, so each drains at its
+    own pace. Only references are duplicated; a block stays charged to the
+    operator that produced it until the last consumer drops it.
+    """
+
+    def __init__(self, consumers: List[PhysicalOperator]):
+        super().__init__(num_splits=len(consumers))
+        self._consumers = consumers
+        # Whether the consumer at each position has claimed its queue.
+        self._claimed = [False] * len(consumers)
+
+    # Each queue holds the part of the same sequence that its consumer hasn't
+    # taken yet, so the longest one covers every block still held.
+    @property
+    def memory_usage(self) -> int:
+        return max(q.estimate_size_bytes() for q in self._queues)
+
+    @property
+    def num_blocks(self) -> int:
+        return max(q.num_blocks() for q in self._queues)
+
+    def append_to_running_consumers(self, bundle: RefBundle) -> List[PhysicalOperator]:
+        """Queue ``bundle`` for each consumer that can still take it.
+
+        Args:
+            bundle: The bundle the shared operator produced.
+
+        Returns:
+            The consumers the bundle was queued for.
+        """
+        queued_for = []
+        for queue, consumer in zip(self._queues, self._consumers):
+            # A finished consumer (e.g. a reached limit) never drains its queue.
+            if not consumer.has_execution_finished():
+                queue.add(dataclasses.replace(bundle))
+                queued_for.append(consumer)
+        return queued_for
+
+    def claim_consumer_queue(self, consumer: PhysicalOperator) -> "_ConsumerQueue":
+        """Return a queue of ``consumer`` that no input of it reads yet."""
+        for index, candidate in enumerate(self._consumers):
+            if candidate is consumer and not self._claimed[index]:
+                self._claimed[index] = True
+                return _ConsumerQueue(self._queues[index])
+        raise ValueError(f"{consumer} is not an unconnected consumer of this operator.")
+
+
+class _ConsumerQueue:
+    """One consumer's queue of a ``_FanoutQueue``.
+
+    Implements the part of ``OpBufferQueue`` that the consuming operator's
+    ``OpState`` uses on its input queues.
+    """
+
+    def __init__(self, queue: ThreadSafeBundleQueue):
+        self._queue = queue
+
+    @property
+    def memory_usage(self) -> int:
+        return self._queue.estimate_size_bytes()
+
+    @property
+    def num_blocks(self) -> int:
+        return self._queue.num_blocks()
+
+    def __len__(self) -> int:
+        return len(self._queue)
+
+    def pop(self) -> Optional[RefBundle]:
+        try:
+            return self._queue.get_next()
+        except IndexError:
+            return None
+
+    def clear(self) -> None:
+        self._queue.clear()
+
+
 @dataclass
 class OpSchedulingStatus:
     """The scheduling status of an operator.
@@ -406,17 +488,25 @@ class OpState:
     operator queues to be shared across threads.
     """
 
-    def __init__(self, op: PhysicalOperator, inqueues: List[OpBufferQueue], index: int):
+    def __init__(
+        self,
+        op: PhysicalOperator,
+        inqueues: List[Union[OpBufferQueue, _ConsumerQueue]],
+        index: int,
+    ):
         # Each input queue is connected to another operator's output queue.
         assert len(inqueues) == len(op.input_dependencies), (op, inqueues)
-        self.input_queues: List[OpBufferQueue] = inqueues
-        # The output queue is connected to another operator's input queue (same object).
+        self.input_queues: List[Union[OpBufferQueue, _ConsumerQueue]] = inqueues
+        # The output queue is connected to another operator's input queue (same
+        # object), or fans out to one queue per consumer when there are several.
         #
         # Note: this queue is also accessed concurrently from the consumer thread.
         # (in addition to the streaming executor thread). Hence, it must be a
         # thread-safe type such as `deque`.
-        self.output_queue: OpBufferQueue = OpBufferQueue(
-            num_splits=op.num_output_splits()
+        self.output_queue: OpBufferQueue = (
+            _FanoutQueue(op.output_dependencies)
+            if len(op.output_dependencies) > 1
+            else OpBufferQueue(num_splits=op.num_output_splits())
         )
         self.op = op
         self.num_completed_tasks = 0
@@ -537,16 +627,31 @@ class OpState:
             self._schema = ref.schema
             self._warned_on_schema_divergence |= diverged
 
-        self.output_queue.append(ref)
+        if isinstance(self.output_queue, _FanoutQueue):
+            queued_for = self.output_queue.append_to_running_consumers(ref)
+            num_queued = len(queued_for)
+        else:
+            self.output_queue.append(ref)
+            queued_for = self.op.output_dependencies
+            num_queued = 1
         self.num_completed_tasks += 1
 
         # Near zero under the actor-only backend, which moves inputs into the
         # operator as soon as they arrive.
-        for next_op in self.op.output_dependencies:
+        for next_op in queued_for:
             next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
             next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
-        self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
-        self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
+        # Each consumer takes its own reference off this operator's outqueue.
+        self.op.metrics.num_external_outqueue_blocks += num_queued * len(ref.blocks)
+        self.op.metrics.num_external_outqueue_bytes += num_queued * ref.size_bytes()
+
+    def output_queue_for(
+        self, consumer: PhysicalOperator
+    ) -> Union[OpBufferQueue, _ConsumerQueue]:
+        """The queue that one input of ``consumer`` reads this operator's output from."""
+        if isinstance(self.output_queue, _FanoutQueue):
+            return self.output_queue.claim_consumer_queue(consumer)
+        return self.output_queue
 
     def refresh_actor_metrics(self) -> None:
         """Copy the operator's actor-pool counts into its runtime metrics."""
@@ -699,13 +804,19 @@ def build_streaming_topology(
     # DFS walk to wire up operator states.
     def setup_state(op: PhysicalOperator) -> OpState:
         if op in topology:
-            raise ValueError("An operator can only be present in a topology once.")
+            # Reached again through another of its consumers.
+            if len(op.output_dependencies) < 2:
+                raise ValueError(
+                    "An operator with one consumer can only be present in a "
+                    "topology once."
+                )
+            return topology[op]
 
         # Wire up the input outqueues to this op's inqueues.
         inqueues = []
         for parent in op.input_dependencies:
             parent_state = setup_state(parent)
-            inqueues.append(parent_state.output_queue)
+            inqueues.append(parent_state.output_queue_for(op))
 
         # Create state.
         op_state = OpState(op, inqueues, index=len(topology))
@@ -1370,7 +1481,9 @@ def update_operator_states(topology: Topology) -> None:
             continue
         all_inputs_done = True
         for idx, dep in enumerate(op.input_dependencies):
-            if dep.has_completed() and not topology[dep].output_queue:
+            # The op's own queue: a shared ``dep`` may still hold bundles for
+            # its other consumers.
+            if dep.has_completed() and len(op_state.input_queues[idx]) == 0:
                 if not op_state.input_done_called[idx]:
                     op.input_done(idx)
                     op_state.input_done_called[idx] = True

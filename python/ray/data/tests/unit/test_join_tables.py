@@ -247,6 +247,14 @@ def make_logical_join():
     return make_join
 
 
+def test_join_infers_its_schema_once(make_logical_join):
+    schema = pa.schema([("id", pa.int64()), ("v", pa.int64())])
+    join = make_logical_join(schema, schema)
+
+    # Inference builds a new schema object, so the same object means no rerun.
+    assert join.infer_schema() is join.infer_schema()
+
+
 def test_join_tables_explicit_suffix_allows_payload_filter_pushdown(make_logical_join):
     join = make_logical_join(
         pa.schema([("id", pa.int64()), ("v", pa.list_(pa.int64()))]),

@@ -519,8 +519,16 @@ class Join(
         utility on empty tables built from the input schemas. The same
         utility runs at execution time, so plan-time and runtime schemas
         agree by construction.
+
+        That join is slow next to the rest of planning, and optimizer rules
+        ask every join in a chain for its schema repeatedly, so an inferred
+        schema is cached on the operator.
         """
         import pyarrow as pa
+
+        cached = self.__dict__.get("_inferred_schema")
+        if cached is not None:
+            return cached
 
         from ray.data._internal.execution.operators.join import join_tables
 
@@ -571,4 +579,6 @@ class Join(
                 if isinstance(exc, PolarsError):
                     return None
             raise
-        return joined.schema
+        schema = joined.schema
+        object.__setattr__(self, "_inferred_schema", schema)
+        return schema

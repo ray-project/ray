@@ -50,6 +50,7 @@ from ray.data._internal.logical.operators import (
     Project,
     Read,
     ReadFiles,
+    SharedSubplanInput,
     ShuffleBatches,
     StreamingRepartition,
     StreamingSplit,
@@ -105,6 +106,17 @@ def plan_input_data_op(
         data_context,
         input_data=logical_op.input_data,
     )
+
+
+def plan_shared_subplan_input_op(
+    logical_op: SharedSubplanInput,
+    physical_children: List[PhysicalOperator],
+    data_context: DataContext,
+) -> PhysicalOperator:
+    """Plan a stand-in that the subplan's physical operator later replaces."""
+    assert len(physical_children) == 0
+
+    return InputDataBuffer(data_context, input_data=[], name=logical_op.name)
 
 
 def plan_from_op(
@@ -329,6 +341,7 @@ class Planner:
         ReadFiles: plan_read_files_op,
         ListFiles: plan_list_files_op,
         InputData: plan_input_data_op,
+        SharedSubplanInput: plan_shared_subplan_input_op,
         Write: plan_write_op,
         AbstractFrom: plan_from_op,
         Filter: plan_filter_op,

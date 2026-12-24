@@ -69,6 +69,55 @@ Many {class}`~ray.data.DataContext` options are for advanced use cases or debugg
 
 For more details on each of the preceding options, see {class}`~ray.data.DataContext`.
 
+(experimental-plan-dag-cse)=
+
+### Share a repeated subplan experimentally
+
+`DataContext._enable_plan_dag_cse` is an experimental option that's off by default.
+When several consumers in one execution read the same intermediate dataset, Ray Data
+runs an eligible subplan once and streams its output to every consumer, instead of
+running it once per consumer. The whole plan still runs in one streaming execution,
+and Ray Data doesn't materialize the shared output.
+
+For example, the following query runs the join once for both branches of the union:
+
+```python
+import ray
+from ray.data.expressions import col
+
+ctx = ray.data.DataContext.get_current()
+ctx._enable_plan_dag_cse = True
+
+suppliers = ray.data.from_items([{"id": 1, "price": 10}, {"id": 2, "price": 20}])
+regions = ray.data.from_items([{"id": 1, "region": "west"}, {"id": 2, "region": "east"}])
+joined = suppliers.join(regions, join_type="inner", num_partitions=2, on=("id",))
+result = joined.union(joined.filter(expr=col("price") < 15))
+rows = result.take_all()
+```
+
+Ray Data decides what to share after it optimizes the plan:
+
+- Consumers that push different filters or projections into the subplan each keep
+  their own copy, because the narrower copies cost less than one full subplan.
+- If one consumer needs the subplan's full output, as the first branch in the example
+  does, every consumer reads that output and applies its own filters to it.
+
+A subplan is eligible when it contains an inner join and only reads in-memory inputs,
+selects columns, and filters with column expressions. Ray Data doesn't assume that
+user-defined functions are deterministic, so it never shares them. External Parquet
+sources require `_plan_dag_cse_assume_immutable_inputs=True`.
+
+Sharing has two costs:
+
+- A consumer that reads more slowly than the others keeps the blocks that it hasn't
+  read yet in the object store. These blocks count against the shared operator's
+  budget, so backpressure applies as usual.
+- Ray Data doesn't fuse a consumer's operators into a shared subplan. A consumer that
+  starts with an expensive map can run slower than it does without sharing.
+
+Checkpointing, lineage reconstruction, executions that set `max_errored_blocks`, and
+the actor-only backend keep one copy of the subplan per consumer.
+
 (job-level-checkpointing)=
 
 ### Configure job-level checkpointing

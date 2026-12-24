@@ -9,6 +9,7 @@ from ray.data.block import BlockMetadata
 
 __all__ = [
     "InputData",
+    "SharedSubplanInput",
 ]
 
 
@@ -62,3 +63,38 @@ class InputData(LogicalOperator, SourceOperator):
     def is_lineage_serializable(self) -> bool:
         # This operator isn't serializable because it contains ObjectRefs.
         return False
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class SharedSubplanInput(LogicalOperator, SourceOperator):
+    """One consumer's read of a subplan that several consumers share.
+
+    Planning replaces each consumer edge of a shared subplan with its own
+    instance, so the consumer and the subplan are planned as separate trees and
+    connected afterwards. The instance never runs; it only answers the planner's
+    questions about the subplan's output.
+    """
+
+    subplan: LogicalOperator
+    _input_dependencies: list[LogicalOperator] = field(
+        init=False, repr=False, default_factory=list
+    )
+
+    def __post_init__(self):
+        object.__setattr__(self, "_name", self.subplan.name)
+
+    def output_data(self) -> Optional[List[RefBundle]]:
+        return None
+
+    @property
+    def num_outputs(self) -> Optional[int]:
+        return self.subplan.num_outputs
+
+    def estimated_num_outputs(self) -> Optional[int]:
+        return self.subplan.estimated_num_outputs()
+
+    def infer_metadata(self) -> BlockMetadata:
+        return self.subplan.infer_metadata()
+
+    def infer_schema(self):
+        return self.subplan.infer_schema()

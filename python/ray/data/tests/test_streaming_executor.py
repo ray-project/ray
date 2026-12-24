@@ -151,9 +151,9 @@ def test_build_streaming_topology(verbose_progress, ray_start_regular_shared):
     assert list(topo) == [o1, o2, o3]
 
 
-def test_disallow_non_unique_operators(ray_start_regular_shared):
+def _operator_with_two_consumers():
+    """Build ``o1 -> (o2, o3) -> o4``."""
     inputs = make_ref_bundles([[x] for x in range(20)])
-    # An operator [o1] cannot used in the same DAG twice.
     o1 = InputDataBuffer(DataContext.get_current(), inputs)
     o2 = MapOperator.create(
         make_map_transformer(lambda block: [b * -1 for b in block]),
@@ -170,6 +170,41 @@ def test_disallow_non_unique_operators(ray_start_regular_shared):
         [o2, o3],
         DataContext.get_current(),
     )
+    return inputs, o1, o2, o3, o4
+
+
+def test_operator_with_two_consumers_gives_each_every_bundle(
+    ray_start_regular_shared,
+):
+    inputs, o1, o2, o3, o4 = _operator_with_two_consumers()
+    topo = build_streaming_topology(
+        o4, ExecutionOptions(verbose_progress=True), noop_counter()
+    )
+
+    topo[o1].add_output(inputs[0])
+
+    assert len(topo[o2].input_queues[0]) == 1
+    assert len(topo[o3].input_queues[0]) == 1
+    # Both consumers reference the same block, which is held once.
+    assert topo[o1].output_queue_bytes() == inputs[0].size_bytes()
+    assert o1.metrics.num_external_outqueue_blocks == 2
+    assert o2.metrics.num_external_inqueue_blocks == 1
+    assert o3.metrics.num_external_inqueue_blocks == 1
+
+    # A finished consumer never drains its queue, so it gets nothing more.
+    o3.mark_execution_finished()
+    topo[o1].add_output(inputs[1])
+
+    assert len(topo[o2].input_queues[0]) == 2
+    assert len(topo[o3].input_queues[0]) == 1
+    assert o3.metrics.num_external_inqueue_blocks == 1
+
+
+def test_disallow_operator_shared_by_an_undeclared_consumer(ray_start_regular_shared):
+    _, o1, o2, _, o4 = _operator_with_two_consumers()
+    # [o1] feeds two operators but only declares [o2] as its consumer.
+    o1._output_dependencies = [o2]
+
     with pytest.raises(ValueError):
         build_streaming_topology(
             o4, ExecutionOptions(verbose_progress=True), noop_counter()
