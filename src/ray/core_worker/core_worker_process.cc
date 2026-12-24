@@ -15,6 +15,7 @@
 #include "ray/core_worker/core_worker_process.h"
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -86,7 +87,51 @@ std::string GetWorkerOutputFilepath(WorkerType worker_type,
   return absl::StrFormat("%s-%s-%d.%s", worker_name, worker_id.Hex(), GetPID(), suffix);
 }
 
+// Both callback threads may enter Python. Match worker.io's stack size on
+// macOS and leave SIGINT and SIGTERM to the main thread.
+boost::thread StartCallbackThread(std::function<void()> run) {
+  boost::thread::attributes attrs;
+#if defined(__APPLE__)
+  attrs.set_stack_size(16777216);
+#endif
+  return boost::thread(attrs, [run = std::move(run)]() {
+#ifndef _WIN32
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+#endif
+    run();
+  });
+}
+
 }  // namespace
+
+LocalGCService::LocalGCService()
+    : service_(std::make_shared<instrumented_io_context>(
+          /*emit_metrics=*/false, /*running_on_single_thread=*/true)),
+      thread_(StartCallbackThread([service = service_] {
+        SetThreadName("worker.gc_notify");
+        auto work = boost::asio::make_work_guard(*service);
+        service->run();
+      })) {}
+
+LocalGCService::~LocalGCService() { Stop(); }
+
+void LocalGCService::Stop() {
+  service_->stop();
+  if (!thread_.joinable()) {
+    return;
+  }
+  if (thread_.get_id() == boost::this_thread::get_id()) {
+    // Python can call ray.shutdown() from inside a LocalGC callback. The thread
+    // owns the stopped context until the current handler returns and run() exits.
+    thread_.detach();
+  } else {
+    thread_.join();
+  }
+}
 
 void CoreWorkerProcess::Initialize(const CoreWorkerOptions &options) {
   RAY_CHECK(!core_worker_process)
@@ -199,25 +244,17 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
     RAY_LOG(INFO) << "Core worker main io service stopped.";
   });
 
-  // Start the dedicated callback thread for user-registered object-freed callbacks.
-  // Python code invoked from callbacks may call into numpy or other libraries that
-  // need a large stack; give it the same 16 MB as the IO thread on Mac.
-  boost::thread::attributes obj_freed_cb_thread_attrs;
-#if defined(__APPLE__)
-  obj_freed_cb_thread_attrs.set_stack_size(16777216);
-#endif
-  object_freed_callback_thread_ = boost::thread(obj_freed_cb_thread_attrs, [this]() {
-#ifndef _WIN32
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
-#endif
+  object_freed_callback_thread_ = StartCallbackThread([this]() {
     SetThreadName("worker.user_obj_freed_callback");
     object_freed_callback_service_.run();
     RAY_LOG(INFO) << "Object-freed callback service stopped.";
   });
+
+  std::unique_ptr<LocalGCService> local_gc_service;
+  if (options.language == Language::PYTHON && options.gc_collect &&
+      RayConfig::instance().start_python_gc_manager_thread()) {
+    local_gc_service = std::make_unique<LocalGCService>();
+  }
 
   if (options.worker_type == WorkerType::DRIVER &&
       !options.serialized_job_config.empty()) {
@@ -285,7 +322,10 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
   // our assigned port from the raylet.
   core_worker_server->RegisterService(
       std::make_unique<rpc::CoreWorkerGrpcService>(
-          io_service_, *service_handler_, /*max_active_rpcs_per_handler_=*/-1),
+          io_service_,
+          *service_handler_,
+          /*max_active_rpcs_per_handler=*/-1,
+          local_gc_service ? local_gc_service->GetIoService() : io_service_),
       false /* token_auth */);
   core_worker_server->Run();
 
@@ -752,6 +792,7 @@ std::shared_ptr<CoreWorker> CoreWorkerProcessImpl::CreateCoreWorker(
                                    std::move(worker_context),
                                    io_service_,
                                    object_freed_callback_service_,
+                                   std::move(local_gc_service),
                                    std::move(core_worker_client_pool),
                                    std::move(raylet_client_pool),
                                    std::move(periodical_runner),

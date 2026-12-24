@@ -131,6 +131,21 @@ class CoreWorkerProcess {
   static void HandleAtExit();
 };
 
+/// Runs Python LocalGC RPCs serially off worker.io. Entering Python to set the
+/// background GC event can block waiting for the GIL.
+class LocalGCService {
+ public:
+  LocalGCService();
+  ~LocalGCService();
+
+  instrumented_io_context &GetIoService() const { return *service_; }
+  void Stop();
+
+ private:
+  std::shared_ptr<instrumented_io_context> service_;
+  boost::thread thread_;
+};
+
 class CoreWorkerProcessImpl {
  public:
   /// Create an `CoreWorkerProcessImpl` with proper options.
