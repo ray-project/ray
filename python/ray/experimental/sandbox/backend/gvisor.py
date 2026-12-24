@@ -240,6 +240,32 @@ class _RestoreImage(NamedTuple):
     direct: bool = False
 
 
+# Extra global runsc flags for the command that boots a sandbox on this node
+# (`runsc run`, or `runsc restore`), such as "--platform=kvm" on bare-metal
+# hosts with /dev/kvm, where gVisor's KVM platform makes system calls several
+# times cheaper than the default systrap platform. Ray reads the value from
+# the environment of the worker process that boots the sandbox.
+#
+# The value is trusted node configuration: Ray passes on every flag that it
+# doesn't set itself, without checking what the flag does, and some runsc
+# flags weaken a sandbox's isolation, such as --net-raw and --host-uds.
+_RUNSC_FLAGS_ENV = "RAY_SANDBOX_RUNSC_FLAGS"
+# The global flags that Ray gives the boot command (see _build_run_command
+# and _resolve_gpu_run_args). The node's value can't set them: runsc keeps
+# the last value of a flag, so one of the two would replace the other without
+# notice.
+_RUNSC_RESERVED_FLAGS = (
+    "root",
+    "rootless",
+    "ignore-cgroups",
+    "nvproxy",
+    "nvproxy-allowed-driver-capabilities",
+    "gofer-network-namespace",
+    "network",
+    "overlay2",
+)
+
+
 @functools.lru_cache(maxsize=None)
 def _choom() -> Optional[str]:
     """Return the path of util-linux's ``choom``, or None without it."""
@@ -255,6 +281,38 @@ def _runsc_args(rootless: bool, ignore_cgroups: bool) -> List[str]:
         args.append("--ignore-cgroups")
     args.extend(["--root", _RUNSC_ROOT])
     return args
+
+
+def _runsc_extra_flags() -> List[str]:
+    """Parse the global flags that RAY_SANDBOX_RUNSC_FLAGS adds to the runsc
+    command that boots a sandbox.
+
+    Returns:
+        The flags, in the order given.
+
+    Raises:
+        SandboxCreationError: If the value can't be split like a shell command
+            line, has a word that isn't a flag, or sets a flag that Ray sets.
+            Callers of a sandbox API see the message, so it says which word
+            or flag is wrong without quoting the node's value.
+    """
+    try:
+        flags = shlex.split(os.environ.get(_RUNSC_FLAGS_ENV, ""))
+    except ValueError as err:
+        raise SandboxCreationError(
+            f"{_RUNSC_FLAGS_ENV} isn't a valid shell command line: {err}"
+        ) from None
+    for position, flag in enumerate(flags, start=1):
+        name = flag.lstrip("-").partition("=")[0]
+        if not flag.startswith("-") or not name:
+            # runsc would read it as the subcommand.
+            raise SandboxCreationError(
+                f"{_RUNSC_FLAGS_ENV}: word {position} isn't a flag. Write a "
+                "flag's value as --flag=value."
+            )
+        if name in _RUNSC_RESERVED_FLAGS:
+            raise SandboxCreationError(f"{_RUNSC_FLAGS_ENV}: Ray sets --{name} itself.")
+    return flags
 
 
 # The egress allowlist ruleset lives in the sandbox's root_dir and is loaded
@@ -652,12 +710,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         return sandbox_id
 
     def _check_host_requirements(self, config: SandboxConfig) -> None:
-        """Fail early when the node lacks a binary that the sandbox needs."""
+        """Fail early when the node lacks a binary that the sandbox needs, or
+        sets runsc flags that Ray can't pass on."""
         if not shutil.which("runsc"):
             raise SandboxCreationError(
                 "gVisor executable 'runsc' not found in PATH. "
                 "Please install gVisor (runsc) on the node."
             )
+        # Before the image pull and the cgroup, not at the run command.
+        _runsc_extra_flags()
         if config.network == "public":
             if not config.dns:
                 # Before the image pull and the cgroup, not at the bundle.
@@ -2474,6 +2535,13 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             if disk_bytes > 0:
                 overlay2 += f",size={disk_bytes}"
             args.extend(["--overlay2", overlay2])
+        # Only this command gets the node's extra flags. The sandbox keeps the
+        # flags it boots with, and exec, kill and delete reach it through its
+        # state under --root, so a value that runsc rejects fails a create or
+        # a restore and never a teardown. They go last, so that a flag written
+        # without its value takes the subcommand for it, which fails the
+        # boot, rather than one of the flags above.
+        args.extend(_runsc_extra_flags())
         # Both commands write the pid file once the container exists, which
         # tells the start loop when to begin asking `runsc state`.
         pid_file = os.path.join(root_dir, _PID_FILE)
