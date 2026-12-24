@@ -2966,6 +2966,8 @@ void NodeManager::HandleGetSystemConfig(rpc::GetSystemConfigRequest request,
                                         rpc::GetSystemConfigReply *reply,
                                         rpc::SendReplyCallback send_reply_callback) {
   reply->set_system_config(initial_config_.raylet_config);
+  reply->set_metrics_agent_port(GetMetricsAgentPort());
+  reply->set_session_name(initial_config_.session_name);
   send_reply_callback(Status::OK(), nullptr, nullptr);
 }
 

@@ -668,6 +668,7 @@ int main(int argc, char *argv[]) {
     node_manager_config.store_socket_name = store_socket_name;
     node_manager_config.log_dir = log_dir;
     node_manager_config.session_dir = session_dir;
+    node_manager_config.session_name = session_name;
     node_manager_config.resource_dir = resource_dir;
     node_manager_config.ray_debugger_external = ray_debugger_external;
     node_manager_config.max_io_workers = RayConfig::instance().max_io_workers();

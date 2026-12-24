@@ -121,6 +121,8 @@ struct NodeManagerConfig {
   std::string log_dir;
   /// The path of this ray session dir.
   std::string session_dir;
+  /// The session name used by Ray event producers.
+  std::string session_name;
   /// The path of this ray resource dir.
   std::string resource_dir;
   /// If true make Ray debugger available externally.
