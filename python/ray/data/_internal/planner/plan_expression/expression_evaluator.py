@@ -32,6 +32,7 @@ from ray.data.expressions import (
     UnaryExpr,
     UUIDExpr,
     _ExprVisitor,
+    _raise_if_rename_collision,
     col,
     is_rename_expr,
 )
@@ -1028,19 +1029,12 @@ def _eval_projection_without_cse(projection_exprs: List[Expr], block: Block) -> 
         # instead of silently dropping the expression.
         extra_exprs = list(rename_exprs_by_source.values()) + extra_exprs
 
-        # Star expansion substitutes each rename in place. If that produces two
-        # columns with the same name, last-wins upsert would silently drop one.
-        ordered_names = [expr.name for expr in ordered_exprs]
-        duplicate_names = sorted(
-            {name for name in ordered_names if ordered_names.count(name) > 1}
-        )
-        if duplicate_names:
-            raise ValueError(
-                "rename_columns would produce duplicate column names "
-                f"{duplicate_names}."
-            )
-
         projection_exprs = ordered_exprs + extra_exprs
+
+    # Fusion can rewrite an unknown-schema rename into a star-free list such as
+    # ``[col("b"), col("a")._rename("b")]``. Last-wins upsert would then drop
+    # one of those columns, so reject the collision after star expansion too.
+    _raise_if_rename_collision(projection_exprs)
 
     names, output_cols = zip(*[(e.name, eval_expr(e, block)) for e in projection_exprs])
 

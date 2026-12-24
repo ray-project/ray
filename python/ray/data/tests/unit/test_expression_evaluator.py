@@ -371,6 +371,17 @@ def test_eval_projection_star_rename_swap():
     assert out.to_pydict() == {"b": [1, 2, 3], "a": [4, 5, 6]}
 
 
+def test_eval_projection_fused_rename_collision_raises():
+    """Fusion can emit a star-free rename collision such as
+    ``[col("b"), col("a")._rename("b")]``. That must raise rather than
+    last-wins drop one of the ``b`` columns."""
+    block = pa.table({"a": [1, 2, 3], "b": [4, 5, 6]})
+    projection = [col("b"), col("a")._rename("b")]
+
+    with pytest.raises(ValueError, match="duplicate column names"):
+        eval_projection(projection, block)
+
+
 def test_eval_projection_with_common_sub_exprs_arrow():
     block = pa.table({"a": [1, 2, 3]})
     common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")

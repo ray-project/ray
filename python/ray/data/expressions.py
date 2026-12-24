@@ -2030,6 +2030,39 @@ def is_rename_expr(expr: Expr) -> bool:
     )
 
 
+def _duplicate_names(names: List[str]) -> List[str]:
+    seen = set()
+    duplicates = set()
+    for name in names:
+        if name in seen:
+            duplicates.add(name)
+        else:
+            seen.add(name)
+    return sorted(duplicates)
+
+
+def _raise_if_rename_collision(exprs: List[Expr]) -> None:
+    """Raise if a rename would give two output columns the same name.
+
+    ``with_column`` last-wins replacement is allowed: that path appends a
+    non-rename alias, so it is not treated as a rename collision.
+    """
+    rename_targets = {expr.name for expr in exprs if is_rename_expr(expr)}
+    if not rename_targets:
+        return
+    duplicate_names = [
+        name
+        for name in _duplicate_names(
+            [expr.name for expr in exprs if expr.name is not None]
+        )
+        if name in rename_targets
+    ]
+    if duplicate_names:
+        raise ValueError(
+            f"rename_columns would produce duplicate column names {duplicate_names}."
+        )
+
+
 @DeveloperAPI(stability="alpha")
 @dataclass(frozen=True, eq=False, repr=False)
 class StarExpr(Expr):
@@ -2294,26 +2327,18 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
             rename_by_source[expr.expr.name] = expr
 
     expanded: List[Expr] = []
-    star_output_names: List[str] = []
     for expr in exprs:
         if isinstance(expr, StarExpr):
             for name in input_schema.names:
                 rename = rename_by_source.get(name)
                 expanded.append(rename if rename is not None else ColumnExpr(name))
-                star_output_names.append(rename.name if rename is not None else name)
         elif is_rename_expr(expr) and expr.expr.name in input_names:
             # Substituted in place during star expansion above; drop the
             # trailing copy so the renamed column keeps its source position.
             continue
         else:
             expanded.append(expr)
-    duplicate_names = sorted(
-        {name for name in star_output_names if star_output_names.count(name) > 1}
-    )
-    if duplicate_names:
-        raise ValueError(
-            "rename_columns would produce duplicate column names " f"{duplicate_names}."
-        )
+    _raise_if_rename_collision(expanded)
     return expanded
 
 

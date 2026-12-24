@@ -1801,8 +1801,8 @@ class Dataset:
             names: A dictionary that maps old column names to new column names, or a
                 list of new column names. A dictionary mapping is rejected if it
                 would produce duplicate column names, unless the colliding target
-                is itself renamed in the same call. When the input schema is known
-                statically, that collision is reported at the ``rename_columns``
+                is itself renamed in the same call. When the input has a known
+                Arrow schema, that collision is reported at the ``rename_columns``
                 call; otherwise the error surfaces during materialization.
             concurrency: The maximum number of Ray workers to use concurrently.
             num_cpus: The number of CPUs to reserve for each worker.
@@ -1845,31 +1845,6 @@ class Dataset:
                     "rename_columns requires both keys and values in the 'names' "
                     "to be strings."
                 )
-
-            # When the schema is known, reject a mapping that would give two
-            # columns the same name. Projection evaluation uses last-wins
-            # upsert, which would otherwise keep the original target column
-            # and silently drop the renamed source.
-            import pyarrow as pa
-
-            input_schema = self._logical_plan.dag.infer_schema()
-            if isinstance(input_schema, pa.Schema):
-                output_names = [
-                    names.get(column_name, column_name)
-                    for column_name in input_schema.names
-                ]
-                duplicate_names = sorted(
-                    {
-                        column_name
-                        for column_name in output_names
-                        if output_names.count(column_name) > 1
-                    }
-                )
-                if duplicate_names:
-                    raise ValueError(
-                        "rename_columns would produce duplicate column names "
-                        f"{duplicate_names} from mapping {names}."
-                    )
 
             exprs = [col(prev)._rename(new) for prev, new in names.items()]
 
