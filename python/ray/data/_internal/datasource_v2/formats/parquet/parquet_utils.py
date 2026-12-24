@@ -253,6 +253,21 @@ def _resolve_read_columns(
     return columns
 
 
+def _bounds_order_every_row(arrow_type: pa.DataType) -> bool:
+    """Whether a row group's footer min and max bound all its non-null values
+    of this type, in the order a sort gives them.
+
+    Narrower than ``_bounds_convert_exactly``: a float column may hold NaN,
+    which min/max skip but a sort places, and writers may truncate string and
+    binary bounds. ``timestamp[ns]`` bounds may lose their nanoseconds.
+    """
+    return (
+        pa.types.is_integer(arrow_type)
+        or pa.types.is_date32(arrow_type)
+        or (pa.types.is_timestamp(arrow_type) and arrow_type.unit != "ns")
+    )
+
+
 def _bounds_convert_exactly(arrow_type: pa.DataType) -> bool:
     """Whether ``Statistics.min``/``max`` hold this type's footer bounds exactly.
 

@@ -270,6 +270,7 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "retried_io_errors": None,
             "io_retry_max_attempts": DEFAULT_IO_RETRY_MAX_ATTEMPTS,
             "footer_answer_columns": None,
+            "top_n_column": None,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]

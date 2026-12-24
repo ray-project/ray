@@ -16,6 +16,7 @@ from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data.block import BlockColumn
 
 if TYPE_CHECKING:
+    from ray.data._internal.datasource_v2.interfaces.pushdown import TopNPushdown
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.expressions import Expr
 
@@ -52,6 +53,16 @@ class FileIndexer(ABC):
         The schema is inferred from a sample this indexer lists, so it can't be a
         constructor argument. Any format has one; an indexer that sizes files as
         they decode, such as Parquet's, overrides this.
+        """
+        return self
+
+    def with_top_n(self, top_n: "TopNPushdown") -> "FileIndexer":
+        """An indexer that leaves out what ``top_n`` can't use; ``self`` if unused.
+
+        ``top_n`` consumes every row of the read this listing feeds. Override
+        this when your indexer reads exact bounds and row counts of the pieces
+        it lists (see ``SupportsTopNPushdown``); the Parquet footer indexer
+        does. Skipping is optional, so the default lists everything.
         """
         return self
 

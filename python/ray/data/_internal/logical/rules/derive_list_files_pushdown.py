@@ -22,9 +22,10 @@ class DeriveListFilesPushdown(Rule):
     """Sync each ``ListFiles``' listing constraints from its consuming scanner.
 
     Listing-time prune (predicate / projected columns / limit) is only sound if
-    it is no stronger than what the downstream ``ReadFiles`` applies. This rule
-    derives that state from the scanner once, after the optimize loop, instead
-    of having every pushdown rule mirror onto ``ListFiles``. Non-``ReadFiles``
+    it is no stronger than what the downstream ``ReadFiles`` applies, and a
+    top-N prune only if the scanner vouches that a top-N consumes the read. This
+    rule derives that state from the scanner once, after the optimize loop,
+    instead of having every pushdown rule mirror onto ``ListFiles``. Non-``ReadFiles``
     consumers clear the constraints -- unless the ``ListFiles`` says
     ``pushdown_is_final``, which is how a rule that rewrote the consumer keeps
     the constraints it deliberately set (see ``PushdownCountFiles``).
@@ -64,6 +65,7 @@ class DeriveListFilesPushdown(Rule):
                     # expression, not a bool. Rebuilt per call, so this is
                     # unequal whenever a pruner exists.
                     or input_op.partition_pruner is not pushdown.partition_pruner
+                    or input_op.top_n != pushdown.top_n
                 ):
                     # Spelled out rather than ``**asdict(pushdown)``: that
                     # deep-copies, which would clone the pruner on every pass.
@@ -73,6 +75,7 @@ class DeriveListFilesPushdown(Rule):
                         projected_columns=pushdown.projected_columns,
                         limit=limit,
                         partition_pruner=pushdown.partition_pruner,
+                        top_n=pushdown.top_n,
                     )
                     changed = True
                 new_inputs.append(input_op)
