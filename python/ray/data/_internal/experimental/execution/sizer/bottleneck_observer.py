@@ -78,6 +78,13 @@ logger = logging.getLogger(__name__)
 
 K = TypeVar("K", bound=Hashable)
 
+# Seconds over which to compare the time an op's slots held a task with the time
+# they computed. Compute time is only known once a block is done, so a window
+# close to the time one block takes reads mostly noise.
+_INPUT_WAIT_WINDOW_S = 60.0
+# The window must cover at least this many blocks per slot, for the same reason.
+_INPUT_WAIT_MIN_BLOCKS_PER_SLOT = 4
+
 
 @dataclass(frozen=True)
 class OpShareBreakdown:
@@ -152,6 +159,9 @@ class Snapshot(Generic[K]):
     # until it has two full windows. An idle downscale expects the same rise
     # again.
     unstarved_actors_rise: Dict[K, float] = field(default_factory=dict)
+    # Share of each op's slot time spent holding a task that was not computing
+    # yet, so waiting for its input. An op is missing until it can be measured.
+    input_wait: Dict[K, float] = field(default_factory=dict)
 
 
 # --- pure analysis ---------------------------------------------------------
@@ -458,6 +468,43 @@ def _path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]
 # --- sampling --------------------------------------------------------------
 
 
+class _WorkTotals(NamedTuple):
+    """One op's running totals at time ``t``, for ``Snapshot.input_wait``."""
+
+    t: float
+    slot_s: float
+    # Slot-seconds holding a task on an actor not output-backpressured.
+    held_s: float
+    # Seconds tasks spent generating blocks, and the number of blocks.
+    compute_s: float
+    num_blocks: int
+
+
+def input_wait_share(*, start: _WorkTotals, end: _WorkTotals) -> Optional[float]:
+    """Return the share of slot time an op held a task without computing.
+
+    A slot holds a task from the moment the task is submitted to it, so that
+    time includes fetching the task's input.
+
+    Args:
+        start: The op's totals at the start of the window.
+        end: The op's totals at the end of the window.
+
+    Returns:
+        The share, at least 0. None if the op had no slot time, or its blocks
+        take too long for the window to measure.
+    """
+    slot_s = end.slot_s - start.slot_s
+    compute_s = end.compute_s - start.compute_s
+    num_blocks = end.num_blocks - start.num_blocks
+    if slot_s <= 0 or num_blocks <= 0:
+        return None
+    s_per_block = compute_s / num_blocks
+    if s_per_block * _INPUT_WAIT_MIN_BLOCKS_PER_SLOT > end.t - start.t:
+        return None
+    return max(0.0, (end.held_s - start.held_s) - compute_s) / slot_s
+
+
 class _OpSample(NamedTuple):
     """One op's slot time over one interval of ``dt`` seconds. See
     ``bottleneck_observer.md`` for how each field relates to ``SlotUsage``.
@@ -672,6 +719,10 @@ class BottleneckObserver:
         # Each op's (tick time, actors not starved), back to the newest record
         # at least ``window_s`` old. That record covers the previous window.
         self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
+        # Each op's cumulative (slot, held) seconds, and its totals at each tick,
+        # back to the newest record at least ``_INPUT_WAIT_WINDOW_S`` old.
+        self._slot_and_held_s: Dict["EAPMO", Tuple[float, float]] = {}
+        self._work_totals: Dict["EAPMO", Deque[_WorkTotals]] = {}
         # Last read of each op's cumulative (busy-slot, slot) seconds.
         self._last_integrals: Dict["EAPMO", Tuple[float, float]] = {}
         self._last_t: Optional[float] = None
@@ -685,6 +736,7 @@ class BottleneckObserver:
         self._windows.clear()
         self._edge_windows.clear()
         self._unstarved_actors.clear()
+        self._work_totals.clear()
 
     def observe(self, topology: "Topology") -> None:
         now = self._clock()
@@ -701,6 +753,8 @@ class BottleneckObserver:
                     self._windows,
                     self._last_integrals,
                     self._unstarved_actors,
+                    self._slot_and_held_s,
+                    self._work_totals,
                 ):
                     per_op.pop(op, None)
                 for edge in [e for e in self._edge_windows if op in e]:
@@ -798,6 +852,11 @@ class BottleneckObserver:
             starved_s=starved_s,
             unstaffed=usage.serving_actors == 0 and queued > 0,
         )
+        total_slot_s, total_held_s = self._slot_and_held_s.get(op, (0.0, 0.0))
+        self._slot_and_held_s[op] = (
+            total_slot_s + slot_s,
+            total_held_s + non_obp_busy_s,
+        )
         return slot_s
 
     def snapshot(self) -> Snapshot["EAPMO"]:
@@ -820,7 +879,40 @@ class BottleneckObserver:
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
-        return replace(snapshot, unstarved_actors_rise=self._unstarved_actors_rise())
+        return replace(
+            snapshot,
+            unstarved_actors_rise=self._unstarved_actors_rise(),
+            input_wait=self._input_wait(),
+        )
+
+    def _record_work_totals(self) -> None:
+        """Record each op's running totals, for ``_input_wait``."""
+        now = self._clock()
+        for op, (slot_s, held_s) in self._slot_and_held_s.items():
+            history = self._work_totals.setdefault(op, deque())
+            history.append(
+                _WorkTotals(
+                    t=now,
+                    slot_s=slot_s,
+                    held_s=held_s,
+                    compute_s=op.metrics.block_generation_time,
+                    num_blocks=op.metrics.num_task_outputs_generated,
+                )
+            )
+            while len(history) > 1 and history[1].t <= now - _INPUT_WAIT_WINDOW_S:
+                history.popleft()
+
+    def _input_wait(self) -> Dict["EAPMO", float]:
+        """Return each op's ``input_wait_share`` over the last window. An op
+        without a full window, or that cannot be measured, is missing."""
+        waits: Dict["EAPMO", float] = {}
+        for op, history in self._work_totals.items():
+            if history[-1].t - history[0].t < _INPUT_WAIT_WINDOW_S:
+                continue
+            wait = input_wait_share(start=history[0], end=history[-1])
+            if wait is not None:
+                waits[op] = wait
+        return waits
 
     def _record_unstarved_actors(self) -> None:
         """Record how many actors' worth of slot time each op spent not
@@ -854,6 +946,7 @@ class BottleneckObserver:
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
         self._record_unstarved_actors()
+        self._record_work_totals()
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",
@@ -907,6 +1000,11 @@ def format_snapshot(
         f"{name(op)} busy={s.busy:.2f} obp={s.obp:.2f} starved={s.starved:.2f} "
         f"n={sizes.get(op, 0)}"
         + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
+        + (
+            f" input_wait={snapshot.input_wait[op]:.2f}"
+            if op in snapshot.input_wait
+            else ""
+        )
         for op, s in snapshot.shares.items()
     )
     return f"bottlenecks=[{bottlenecks}] | edges=[{edges}] | ops=[{ops}]"

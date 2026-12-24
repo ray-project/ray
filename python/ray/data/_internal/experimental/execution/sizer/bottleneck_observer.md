@@ -111,6 +111,13 @@ per-interval fractions would not.
 window had no slot time (no serving actor and no queued input throughout).
 An op without shares drops out of the snapshot.
 
+`Snapshot.input_wait` splits `busy` further. A slot counts as busy from the
+moment a task is submitted to it, which includes fetching the task's input.
+`input_wait` is the share of slot time spent holding a task without computing:
+`max(0, Σ non_obp_busy_s - block generation time) / Σ slot_s`. It covers a
+longer window than the shares above, because compute time is only known once a
+block is done.
+
 ## Edges: `_EdgeSample` and `EdgeShareBreakdown`
 
 For each edge `producer -> consumer` between actor-pool ops (the consumer not

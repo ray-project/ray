@@ -16,6 +16,8 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
+    Active      feeds a named bottleneck that waits for
+                input and has room in its queue           UPSCALE_SUPPLIER
     Active      blocked by its consumer some of the time,
                 the allocation has settled, and a short
                 upscaler fits where it frees              DOWNSCALE_BLOCKED
@@ -48,7 +50,8 @@ rise again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
-tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
+tick, then bottlenecks, most severe first, then busy ops, then the ops that feed
+a waiting bottleneck, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
 downscale frees. A bottleneck or busy upscale gets at most half of the actors
 that still fit when its turn comes (``_STEP_UPSCALE_PLACEABLE_FRACTION``), so
@@ -139,18 +142,20 @@ _RULE_RANK = {
     OpRule.UPSCALE_RELEASED_HOLD: 1,
     OpRule.UPSCALE_BOTTLENECK: 2,
     OpRule.UPSCALE_BUSY: 3,
+    # Behind the bottleneck it feeds, which may still be able to upscale.
+    OpRule.UPSCALE_SUPPLIER: 4,
     # Behind UPSCALE_RELEASED_HOLD. Both ask for a warmup share in warmup. On
     # a tie, the scarcity order decides, and an op ahead in it would take the
-    # room the released op held. This rule never meets ranks 2 and 3, which
+    # room the released op held. This rule never meets ranks 2 to 4, which
     # fire only after warmup.
-    OpRule.UPSCALE_TO_WARMUP_SHARE: 4,
+    OpRule.UPSCALE_TO_WARMUP_SHARE: 5,
     # Then blocked ops, which make room for the upscales that did not fit.
-    OpRule.DOWNSCALE_BLOCKED: 5,
+    OpRule.DOWNSCALE_BLOCKED: 6,
     # Then the other downscales, which prefer the nodes the upscales still
     # short need freed: final only once every blocked op made its room.
-    OpRule.DOWNSCALE_IDLE: 6,
-    OpRule.RELEASE_POOL: 6,
-    OpRule.NONE: 7,
+    OpRule.DOWNSCALE_IDLE: 7,
+    OpRule.RELEASE_POOL: 7,
+    OpRule.NONE: 8,
 }
 
 # A step upscale gets at most this fraction of the op's actors that still fit
@@ -280,6 +285,7 @@ class SizingPolicy:
                 | OpRule.UPSCALE_RELEASED_HOLD
                 | OpRule.UPSCALE_BOTTLENECK
                 | OpRule.UPSCALE_BUSY
+                | OpRule.UPSCALE_SUPPLIER
             ):
                 return _grant_upscale(op=op, decision=decision, ctx=ctx)
             case OpRule.DOWNSCALE_BLOCKED:
@@ -434,6 +440,27 @@ class SizingPolicy:
             consumer_queue_full=True,
         )
         is_blocked = blocked >= _WASTED_SHARE_MIN
+        # A bottleneck that holds tasks without computing waits for its input.
+        # Its slots look busy, so no edge points at the op that feeds it. More
+        # actors there keep more input ready. Once the bottleneck's queue is
+        # full, more input would not help, so keep the size.
+        input_wait = max(
+            (
+                bottleneck_snapshot.input_wait.get(consumer, 0.0)
+                for consumer in next_ops.get(op, ())
+                if consumer in named
+            ),
+            default=0.0,
+        )
+        if input_wait >= _WASTED_SHARE_MIN:
+            if is_blocked:
+                return OpDecision(OpRule.NONE)
+            return self._step(
+                op=op,
+                rule=OpRule.UPSCALE_SUPPLIER,
+                reason=f"its consumer waits for input {input_wait:.2f}",
+                ctx=ctx,
+            )
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
