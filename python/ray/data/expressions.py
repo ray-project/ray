@@ -2278,6 +2278,9 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
     original (trailing) position so it still evaluates — and raises a
     "column not found" error — at runtime, matching ``eval_projection``.
 
+    Raises ``ValueError`` if substituting renames would give two star-expanded
+    columns the same name.
+
     When ``input_schema`` is ``None`` or the projection has no
     ``StarExpr``, the input list is returned unchanged.
     """
@@ -2291,17 +2294,26 @@ def expand_star_exprs(exprs: List[Expr], input_schema: "pyarrow.Schema") -> List
             rename_by_source[expr.expr.name] = expr
 
     expanded: List[Expr] = []
+    star_output_names: List[str] = []
     for expr in exprs:
         if isinstance(expr, StarExpr):
             for name in input_schema.names:
                 rename = rename_by_source.get(name)
                 expanded.append(rename if rename is not None else ColumnExpr(name))
+                star_output_names.append(rename.name if rename is not None else name)
         elif is_rename_expr(expr) and expr.expr.name in input_names:
             # Substituted in place during star expansion above; drop the
             # trailing copy so the renamed column keeps its source position.
             continue
         else:
             expanded.append(expr)
+    duplicate_names = sorted(
+        {name for name in star_output_names if star_output_names.count(name) > 1}
+    )
+    if duplicate_names:
+        raise ValueError(
+            "rename_columns would produce duplicate column names " f"{duplicate_names}."
+        )
     return expanded
 
 

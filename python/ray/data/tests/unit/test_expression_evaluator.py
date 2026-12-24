@@ -353,6 +353,24 @@ def test_eval_projection_star_rename_missing_source_raises():
         eval_projection(projection, block)
 
 
+def test_eval_projection_star_rename_collision_raises():
+    """Renaming ``a`` to ``b`` while ``b`` remains must raise rather than keep
+    the original ``b`` and drop the renamed source."""
+    block = pa.table({"a": [1, 2, 3], "b": [4, 5, 6]})
+    projection = [star(), col("a")._rename("b")]
+
+    with pytest.raises(ValueError, match="duplicate column names"):
+        eval_projection(projection, block)
+
+
+def test_eval_projection_star_rename_swap():
+    block = pa.table({"a": [1, 2, 3], "b": [4, 5, 6]})
+    projection = [star(), col("a")._rename("b"), col("b")._rename("a")]
+
+    out = eval_projection(projection, block)
+    assert out.to_pydict() == {"b": [1, 2, 3], "a": [4, 5, 6]}
+
+
 def test_eval_projection_with_common_sub_exprs_arrow():
     block = pa.table({"a": [1, 2, 3]})
     common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")

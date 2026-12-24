@@ -744,6 +744,29 @@ def test_rename_columns_error_cases(
     assert str(exc_info.value) == expected_message
 
 
+def test_rename_columns_rejects_collision_with_existing_column(
+    ray_start_regular_shared, target_max_block_size_infinite_or_default
+):
+    # Renaming ``a`` to ``b`` while ``b`` is still present used to keep the
+    # original ``b`` and silently drop ``a``.
+    ds = ray.data.from_items([{"a": 1, "b": 2, "c": 3}])
+
+    with pytest.raises(ValueError, match="duplicate column names"):
+        ds.rename_columns({"a": "b"})
+
+    # A swap is not a collision: both targets replace columns that are renamed.
+    swapped = ds.rename_columns({"a": "b", "b": "a"}).take_all()
+    assert swapped == [{"a": 2, "b": 1, "c": 3}]
+
+    # When the schema is unknown, the same collision must still fail instead of
+    # dropping a column at execution time. The error is raised in the map task,
+    # so it surfaces wrapped in ``RayTaskError``.
+    opaque = ds.map(lambda row: row)
+    with pytest.raises((ValueError, RayTaskError, UserCodeException)) as exc_info:
+        opaque.rename_columns({"a": "b"}).take_all()
+    assert "duplicate column names" in str(exc_info.value)
+
+
 def test_drop_columns(
     ray_start_regular_shared, tmp_path, target_max_block_size_infinite_or_default
 ):
