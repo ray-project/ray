@@ -1,3 +1,4 @@
+import enum
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AbstractAllToAll",
     "Aggregate",
+    "AggregateMode",
     "RandomShuffle",
     "RandomizeBlocks",
     "Repartition",
@@ -282,6 +284,16 @@ class TopN(
         )
 
 
+class AggregateMode(str, enum.Enum):
+    """What an ``Aggregate`` reads."""
+
+    # Raw rows: aggregates them from start to finish.
+    COMPLETE = "complete"
+    # The partial state of a PartialAggregate (__agg{i}_* columns):
+    # merges it by key and finalizes.
+    FINAL = "final"
+
+
 @dataclass(frozen=True, repr=False, eq=False)
 class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
     """Logical operator for aggregate."""
@@ -291,6 +303,10 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
     num_partitions: Optional[int] = None
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
     sub_progress_bar_names: Optional[List[str]] = None
+    mode: AggregateMode = AggregateMode.COMPLETE
+    # FINAL mode only: cached output schema from before EagerAggregation
+    # rewrite (raw target columns are replaced by __agg{i}_* state columns).
+    output_schema: Optional["Schema"] = field(default=None, repr=False)
     input_dependencies: List[LogicalOperator] = field(repr=False, kw_only=True)
 
     def __post_init__(self):
@@ -316,8 +332,22 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]
     ) -> Optional[List[Optional[Set[str]]]]:
-        keys = self.key if isinstance(self.key, list) else [self.key]
-        required = {key for key in keys if key is not None}
+        key_columns = SortKey(self.key).get_columns()
+        required = set(key_columns)
+        if self.mode is AggregateMode.FINAL:
+            # The keys and every aggregation's partial state.
+            from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+                _partial_state_columns,
+                _partial_state_specs,
+            )
+
+            unpacked = _partial_state_specs(tuple(key_columns), tuple(self.aggs))
+            if unpacked is None:
+                return None
+            _, specs = unpacked
+            for state_columns in _partial_state_columns(specs):
+                required.update(state_columns)
+            return [required]
         for agg in self.aggs:
             if not isinstance(agg, AggregateFnV2):
                 return None
@@ -339,6 +369,8 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
         import pyarrow as pa
 
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
+        if self.mode is AggregateMode.FINAL:
+            return self.output_schema
         input_schema = self.input_dependencies[0].infer_schema()
         if not isinstance(input_schema, pa.Schema):
             return None
