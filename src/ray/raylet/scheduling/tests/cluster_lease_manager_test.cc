@@ -35,6 +35,7 @@
 #include "ray/common/test_utils.h"
 #include "ray/gcs_rpc_client/fake_gcs_client.h"
 #include "ray/observability/fake_metric.h"
+#include "ray/raylet/fake_local_lease_manager.h"
 #include "ray/raylet/scheduling/local_lease_manager.h"
 #include "ray/raylet/scheduling/cluster_resource_scheduler.h"
 #include "ray/raylet/tests/util.h"
@@ -3517,6 +3518,401 @@ TEST_F(ClusterLeaseManagerTestWithoutCPUsAtHead, OneCpuInfeasibleLease) {
     }
     ASSERT_TRUE(one_cpu_found);
   }
+}
+
+TEST(ClusterLeaseManagerInfeasibleOptimizationTest,
+     ArrivalsAndNonCapacityTicksDoNotRescanInfeasibleClasses) {
+  instrumented_io_context io_context;
+  ray::Clock clock;
+  ray::observability::FakeGauge resource_usage_gauge;
+  int is_node_alive_calls = 0;
+
+  const NodeID self_id = NodeID::FromRandom();
+  const NodeID remote_id = NodeID::FromRandom();
+  absl::flat_hash_map<NodeID, rpc::GcsNodeAddressAndLiveness> node_infos;
+  rpc::GcsNodeAddressAndLiveness remote_info;
+  remote_info.set_node_id(remote_id.Binary());
+  remote_info.set_node_manager_address("10.0.0.2");
+  remote_info.set_node_manager_port(12345);
+  node_infos[remote_id] = remote_info;
+
+  ClusterResourceScheduler scheduler(
+      PeriodicalRunner::Create(io_context),
+      scheduling::NodeID(self_id.Binary()),
+      {{"CPU", 4.0}, {"memory", 1024.0}},
+      [&](scheduling::NodeID) {
+        is_node_alive_calls++;
+        return true;
+      },
+      resource_usage_gauge,
+      clock);
+  scheduler.GetClusterResourceManager().UpdateResourceCapacity(
+      scheduling::NodeID(remote_id.Binary()), scheduling::ResourceID::CPU(), 4.0);
+
+  FakeLocalLeaseManager local_lease_manager;
+  int announce_calls = 0;
+  ClusterLeaseManager lease_manager(
+      self_id,
+      scheduler,
+      [&](const NodeID &nid) -> std::optional<rpc::GcsNodeAddressAndLiveness> {
+        auto it = node_infos.find(nid);
+        return it != node_infos.end() ? std::optional(it->second) : std::nullopt;
+      },
+      [&](const RayLease &) { announce_calls++; },
+      local_lease_manager);
+
+  auto make_cb = [](rpc::RequestWorkerLeaseReply *reply, bool *called) {
+    return std::vector<internal::ReplyCallback>{internal::ReplyCallback(
+        [called](Status, std::function<void()>, std::function<void()>) {
+          *called = true;
+        },
+        reply)};
+  };
+
+  // Use predefined-only infeasible requests (CPU: 100) so any scan of
+  // `infeasible_leases_` is directly observable via `is_node_alive_calls`.
+  rpc::RequestWorkerLeaseReply reply1;
+  bool called1 = false;
+  lease_manager.QueueAndScheduleLease(
+      CreateLease({{"CPU", 100.0}}), false, false, make_cb(&reply1, &called1));
+  ASSERT_EQ(lease_manager.GetInfeasibleQueueSize(), 1u);
+  ASSERT_EQ(announce_calls, 1);
+
+  // 1) Arriving lease for an ALREADY infeasible class returns immediately with 0 scans.
+  is_node_alive_calls = 0;
+  rpc::RequestWorkerLeaseReply reply2;
+  bool called2 = false;
+  lease_manager.QueueAndScheduleLease(
+      CreateLease({{"CPU", 100.0}}), false, false, make_cb(&reply2, &called2));
+  EXPECT_EQ(is_node_alive_calls, 0);
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 2u);
+  EXPECT_EQ(announce_calls, 1);
+
+  // 2) Arriving lease for a NEW infeasible class scans only the new class, not the
+  // existing CPU:100 class (with 1 remote node & avoid_gpu_nodes=true, 2-pass = 2 calls
+  // for 1 class vs 4 calls if the existing infeasible class were re-scanned).
+  is_node_alive_calls = 0;
+  rpc::RequestWorkerLeaseReply reply3;
+  bool called3 = false;
+  lease_manager.QueueAndScheduleLease(
+      CreateLease({{"CPU", 200.0}}), false, false, make_cb(&reply3, &called3));
+  EXPECT_EQ(is_node_alive_calls, 2);
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 3u);
+  EXPECT_EQ(announce_calls, 2);
+
+  // 3) Add capacity on remote_id, then run a non-capacity scheduling tick
+  // (`try_schedule_infeasible=false`): infeasible classes must NOT be re-scanned.
+  scheduler.GetClusterResourceManager().UpdateResourceCapacity(
+      scheduling::NodeID(remote_id.Binary()), scheduling::ResourceID::CPU(), 250.0);
+  is_node_alive_calls = 0;
+  lease_manager.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/false);
+  EXPECT_EQ(is_node_alive_calls, 0);
+  EXPECT_FALSE(called1);
+  EXPECT_FALSE(called2);
+  EXPECT_FALSE(called3);
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 3u);
+
+  // 4) Capacity/label/liveness scheduling pass (`try_schedule_infeasible=true`)
+  // immediately reschedules all previously infeasible leases.
+  lease_manager.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
+  EXPECT_TRUE(called1);
+  EXPECT_TRUE(called2);
+  EXPECT_TRUE(called3);
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 0u);
+  EXPECT_EQ(lease_manager.GetPendingQueueSize(), 0u);
+  EXPECT_EQ(reply1.retry_at_raylet_address().node_id(), remote_id.Binary());
+  EXPECT_EQ(reply2.retry_at_raylet_address().node_id(), remote_id.Binary());
+  EXPECT_EQ(reply3.retry_at_raylet_address().node_id(), remote_id.Binary());
+}
+
+TEST(ClusterLeaseManagerInfeasibleOptimizationTest,
+     LargeClusterDeadPgBundleSchedulingComplexity) {
+  // Deterministic complexity regression test:
+  //   N = 2,000 nodes, C = 500 dead PG bundle classes, R = 10,000 arriving leases
+  //   (20 per class), followed by 500 replacement bundle commits arriving 1-by-1.
+  constexpr int kNumNodes = 2000;
+  constexpr int kNumClasses = 500;
+  constexpr int kLeasesPerClass = 20;
+  constexpr int kTotalLeases = kNumClasses * kLeasesPerClass;  // 10,000
+
+  instrumented_io_context io_context;
+  ray::Clock clock;
+  ray::observability::FakeGauge resource_usage_gauge;
+  absl::Mutex alive_mu;
+  absl::flat_hash_set<NodeID> alive_nodes;
+  absl::flat_hash_map<NodeID, rpc::GcsNodeAddressAndLiveness> node_infos;
+  std::atomic<int64_t> is_node_alive_calls{0};
+
+  const NodeID self_id = NodeID::FromRandom();
+  alive_nodes.insert(self_id);
+  ClusterResourceScheduler scheduler(
+      PeriodicalRunner::Create(io_context),
+      scheduling::NodeID(self_id.Binary()),
+      {{"CPU", 8.0}, {"memory", 1024.0}},
+      [&](scheduling::NodeID sid) {
+        is_node_alive_calls.fetch_add(1, std::memory_order_relaxed);
+        absl::MutexLock lock(&alive_mu);
+        return alive_nodes.contains(NodeID::FromBinary(sid.Binary()));
+      },
+      resource_usage_gauge,
+      clock);
+
+  std::vector<NodeID> remote_nodes;
+  remote_nodes.reserve(kNumNodes - 1);
+  for (int i = 0; i < kNumNodes - 1; ++i) {
+    NodeID nid = NodeID::FromRandom();
+    remote_nodes.push_back(nid);
+    alive_nodes.insert(nid);
+    rpc::GcsNodeAddressAndLiveness info;
+    info.set_node_id(nid.Binary());
+    info.set_node_manager_address("10.0.0.1");
+    info.set_node_manager_port(10000 + (i % 10000));
+    node_infos[nid] = info;
+    const auto sid = scheduling::NodeID(nid.Binary());
+    auto &crm = scheduler.GetClusterResourceManager();
+    crm.UpdateResourceCapacity(sid, scheduling::ResourceID::CPU(), 64.0);
+    crm.UpdateResourceCapacity(sid, scheduling::ResourceID::GPU(), 8.0);
+    crm.UpdateResourceCapacity(sid, scheduling::ResourceID::Memory(), 1024.0);
+    crm.UpdateResourceCapacity(
+        sid,
+        scheduling::ResourceID("node:10.0." + std::to_string(i / 256) + "." +
+                               std::to_string(i % 256)),
+        1.0);
+  }
+
+  FakeLocalLeaseManager local_lease_manager;
+  int64_t spilled = 0;
+  ClusterLeaseManager lease_manager(
+      self_id,
+      scheduler,
+      [&](const NodeID &nid) -> std::optional<rpc::GcsNodeAddressAndLiveness> {
+        auto it = node_infos.find(nid);
+        return it != node_infos.end() ? std::optional(it->second) : std::nullopt;
+      },
+      /*announce_infeasible_lease=*/[](const RayLease &) {},
+      local_lease_manager);
+
+  std::vector<std::string> bundle_res_names;
+  bundle_res_names.reserve(kNumClasses);
+  for (int c = 0; c < kNumClasses; ++c) {
+    bundle_res_names.push_back("bundle_group_0_" +
+                               PlacementGroupID::Of(JobID::FromInt(1)).Hex());
+  }
+
+  std::vector<RayLease> leases;
+  leases.reserve(kTotalLeases);
+  for (int r = 0; r < kTotalLeases; ++r) {
+    leases.push_back(
+        CreateLease({{"CPU", 1.0}, {bundle_res_names[r % kNumClasses], 1.0}}));
+  }
+  std::vector<rpc::RequestWorkerLeaseReply> replies(kTotalLeases);
+
+  // Phase 1: 10,000 leases arrive across 500 dead PG bundle classes.
+  for (int r = 0; r < kTotalLeases; ++r) {
+    lease_manager.QueueAndScheduleLease(
+        std::move(leases[r]),
+        false,
+        false,
+        {internal::ReplyCallback(
+            [&](Status, std::function<void()>, std::function<void()>) { spilled++; },
+            &replies[r])});
+  }
+  const int64_t alive_calls_phase1 = is_node_alive_calls.load();
+
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), static_cast<size_t>(kTotalLeases));
+  EXPECT_EQ(spilled, 0);
+  // With the inverted index and early return for already-infeasible classes,
+  // dead PG bundle arrivals perform zero node liveness checks.
+  EXPECT_EQ(alive_calls_phase1, 0);
+
+  // Phase 2: 500 replacement bundles commit 1-by-1.
+  for (int c = 0; c < kNumClasses; ++c) {
+    const auto &target_nid = remote_nodes[c % remote_nodes.size()];
+    scheduler.GetClusterResourceManager().UpdateResourceCapacity(
+        scheduling::NodeID(target_nid.Binary()),
+        scheduling::ResourceID(bundle_res_names[c]),
+        100.0);
+    lease_manager.ScheduleAndGrantLeases(/*try_schedule_infeasible=*/true);
+  }
+  const int64_t alive_calls_phase2 = is_node_alive_calls.load() - alive_calls_phase1;
+
+  EXPECT_EQ(spilled, kTotalLeases);
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 0u);
+  EXPECT_EQ(lease_manager.GetPendingQueueSize(), 0u);
+  // Verify leases landed on the exact node holding their committed bundle.
+  for (int c = 0; c < kNumClasses; ++c) {
+    EXPECT_EQ(replies[c].retry_at_raylet_address().node_id(),
+              remote_nodes[c % remote_nodes.size()].Binary());
+  }
+  // Deterministic complexity bound: each committed bundle targets a single node
+  // via the inverted index, keeping liveness checks O(R) instead of O(R * C * N).
+  EXPECT_LE(alive_calls_phase2, kTotalLeases * 6);
+}
+
+TEST(ClusterLeaseManagerInfeasibleOptimizationTest,
+     CancelFrontInfeasibleActorReclassifiesDifferentPlacementResources) {
+  // Reproduces the report_actor_placement_resources=false edge case where two
+  // actor creation leases share a SchedulingClass (both have empty lifetime
+  // resources) but have different placement resources ({CPU: 1} vs {}).
+  // Cancelling the infeasible front actor must re-evaluate and schedule the
+  // feasible successor without re-scanning unrelated infeasible classes.
+  const bool prev_report_placement =
+      RayConfig::instance().report_actor_placement_resources();
+  RayConfig::instance().report_actor_placement_resources() = false;
+
+  auto restore_config = [&]() {
+    RayConfig::instance().report_actor_placement_resources() = prev_report_placement;
+  };
+
+  instrumented_io_context io_context;
+  ray::Clock clock;
+  ray::observability::FakeGauge resource_usage_gauge;
+  int is_node_alive_calls = 0;
+
+  const NodeID self_id = NodeID::FromRandom();
+  const NodeID remote_id = NodeID::FromRandom();
+  absl::flat_hash_map<NodeID, rpc::GcsNodeAddressAndLiveness> node_infos;
+  rpc::GcsNodeAddressAndLiveness remote_info;
+  remote_info.set_node_id(remote_id.Binary());
+  remote_info.set_node_manager_address("10.0.0.3");
+  remote_info.set_node_manager_port(12346);
+  node_infos[remote_id] = remote_info;
+
+  // 0-CPU cluster (both head and remote node have 0 CPU).
+  ClusterResourceScheduler scheduler(
+      PeriodicalRunner::Create(io_context),
+      scheduling::NodeID(self_id.Binary()),
+      {{"memory", 1024.0}},
+      [&](scheduling::NodeID) {
+        is_node_alive_calls++;
+        return true;
+      },
+      resource_usage_gauge,
+      clock);
+  scheduler.GetClusterResourceManager().UpdateResourceCapacity(
+      scheduling::NodeID(remote_id.Binary()), scheduling::ResourceID::Memory(), 1024.0);
+
+  class RecordingLocalLeaseManager : public FakeLocalLeaseManager {
+   public:
+    void QueueAndScheduleLease(std::shared_ptr<internal::Work> work) override {
+      queued_leases.push_back(work->lease_.GetLeaseSpecification().LeaseId());
+    }
+    std::vector<LeaseID> queued_leases;
+  };
+  RecordingLocalLeaseManager local_lease_manager;
+  ClusterLeaseManager lease_manager(
+      self_id,
+      scheduler,
+      [&](const NodeID &nid) -> std::optional<rpc::GcsNodeAddressAndLiveness> {
+        auto it = node_infos.find(nid);
+        return it != node_infos.end() ? std::optional(it->second) : std::nullopt;
+      },
+      [](const RayLease &) {},
+      local_lease_manager);
+
+  auto make_actor_lease = [](const std::unordered_map<std::string, double> &placement_res,
+                             const LeaseID &lease_id) {
+    TaskSpecBuilder spec_builder;
+    const JobID job_id = JobID::FromInt(1);
+    const TaskID task_id = RandomTaskId();
+    const ActorID actor_id = ActorID::Of(job_id, task_id, 0);
+    rpc::Address address;
+    address.set_node_id(NodeID::FromRandom().Binary());
+    address.set_worker_id(WorkerID::FromRandom().Binary());
+    spec_builder.SetCommonTaskSpec(
+        task_id,
+        "dummy_actor",
+        Language::PYTHON,
+        FunctionDescriptorBuilder::BuildPython("mod", "Cls", "__init__", ""),
+        job_id,
+        rpc::JobConfig(),
+        TaskID::Nil(),
+        0,
+        TaskID::Nil(),
+        address,
+        0,
+        /*returns_dynamic=*/false,
+        /*is_streaming_generator=*/false,
+        /*generator_backpressure_num_objects=*/-1,
+        /*required_resources=*/{},
+        /*required_placement_resources=*/placement_res,
+        "",
+        0,
+        TaskID::Nil(),
+        "",
+        nullptr);
+    rpc::SchedulingStrategy strategy;
+    strategy.mutable_default_scheduling_strategy();
+    spec_builder.SetActorCreationTaskSpec(actor_id, "", strategy);
+    TaskSpecification spec = std::move(spec_builder).ConsumeAndBuild();
+    LeaseSpecification lease_spec(spec.GetMessage());
+    lease_spec.GetMutableMessage().set_lease_id(lease_id.Binary());
+    return RayLease(std::move(lease_spec));
+  };
+
+  // Queue 5 unrelated infeasible classes (CPU: 100..104) so any full infeasible
+  // rescan would add >= 10 extra is_node_alive calls.
+  std::vector<rpc::RequestWorkerLeaseReply> unrelated_replies(5);
+  for (int i = 0; i < 5; ++i) {
+    lease_manager.QueueAndScheduleLease(
+        CreateLease({{"CPU", 100.0 + i}}),
+        false,
+        false,
+        {internal::ReplyCallback(
+            [](Status, std::function<void()>, std::function<void()>) {},
+            &unrelated_replies[i])});
+  }
+  ASSERT_EQ(lease_manager.GetInfeasibleQueueSize(), 5u);
+
+  const LeaseID actor1_id = LeaseID::FromRandom();
+  const LeaseID actor2_id = LeaseID::FromRandom();
+  RayLease actor1 = make_actor_lease({{"CPU", 1.0}}, actor1_id);
+  RayLease actor2 = make_actor_lease({}, actor2_id);
+  ASSERT_EQ(actor1.GetLeaseSpecification().GetSchedulingClass(),
+            actor2.GetLeaseSpecification().GetSchedulingClass());
+
+  rpc::RequestWorkerLeaseReply reply1, reply2;
+  bool actor1_replied = false, actor2_replied = false;
+  lease_manager.QueueAndScheduleLease(
+      std::move(actor1),
+      false,
+      false,
+      {internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            actor1_replied = true;
+          },
+          &reply1)});
+  lease_manager.QueueAndScheduleLease(
+      std::move(actor2),
+      false,
+      false,
+      {internal::ReplyCallback(
+          [&](Status, std::function<void()>, std::function<void()>) {
+            actor2_replied = true;
+          },
+          &reply2)});
+  ASSERT_EQ(lease_manager.GetInfeasibleQueueSize(), 7u);
+  ASSERT_FALSE(actor1_replied);
+  ASSERT_FALSE(actor2_replied);
+
+  // Cancel the infeasible front actor (actor1): actor2 (zero-CPU placement) must be
+  // scheduled immediately without any capacity or liveness event.
+  is_node_alive_calls = 0;
+  ASSERT_TRUE(lease_manager.CancelLease(actor1_id));
+  EXPECT_TRUE(actor1_replied);
+  EXPECT_TRUE(reply1.canceled());
+  EXPECT_EQ(lease_manager.GetInfeasibleQueueSize(), 5u);
+  EXPECT_EQ(lease_manager.GetPendingQueueSize(), 0u);
+  // Actor2 was immediately scheduled (either locally or spilled to remote_id),
+  // while the unrelated infeasible classes were NOT re-scanned.
+  const bool actor2_scheduled_locally = !local_lease_manager.queued_leases.empty() &&
+                                        local_lease_manager.queued_leases[0] == actor2_id;
+  EXPECT_TRUE(actor2_scheduled_locally || actor2_replied);
+  // At most 3 liveness checks for actor2 (Schedule + IsSchedulableOnNode +
+  // AllocateRemoteTaskResources); 0 checks for the 5 unrelated infeasible classes.
+  EXPECT_LE(is_node_alive_calls, 3);
+
+  restore_config();
 }
 
 }  // namespace raylet

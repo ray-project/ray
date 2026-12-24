@@ -188,4 +188,109 @@ TEST_F(ClusterResourceManagerTest, SubtractAndAddNodeAvailableResources) {
   ASSERT_EQ(node_resources.GetAvailableSum(ResourceID::CPU()), 1);
 }
 
+TEST_F(ClusterResourceManagerTest, ResourceIndexConsistencyAndLookup) {
+  const auto custom_a = scheduling::ResourceID("custom_a");
+  const auto custom_b = scheduling::ResourceID("custom_b");
+  const auto pg_bundle = scheduling::ResourceID("bundle_group_0_deadbeef");
+  const auto implicit_res =
+      scheduling::ResourceID(std::string(kImplicitResourcePrefix) + "foo");
+
+  // Predefined resources are never indexed; GetCandidateNodes returns nullptr.
+  EXPECT_EQ(manager->GetNodesWithResource(scheduling::ResourceID::CPU()), nullptr);
+  EXPECT_EQ(manager->GetNodesWithResource(scheduling::ResourceID::GPU()), nullptr);
+  EXPECT_EQ(
+      manager->GetCandidateNodes(ResourceMapToResourceRequest({{"CPU", 1.0}}, false)),
+      nullptr);
+
+  // Implicit resources have default capacity 1 and must not be indexed.
+  EXPECT_EQ(manager->GetCandidateNodes(
+                ResourceMapToResourceRequest({{implicit_res.Binary(), 0.5}}, false)),
+            nullptr);
+
+  // Missing custom / PG bundle resource returns a non-null empty set.
+  const auto *missing = manager->GetCandidateNodes(
+      ResourceMapToResourceRequest({{"CPU", 1.0}, {pg_bundle.Binary(), 1.0}}, false));
+  ASSERT_NE(missing, nullptr);
+  EXPECT_TRUE(missing->empty());
+
+  // UpdateResourceCapacity: 0 -> positive indexes the node and returns true.
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, custom_a, 2.0));
+  EXPECT_FALSE(manager->UpdateResourceCapacity(node0, custom_a, 2.0));
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node1, custom_a, 1.0));
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node1, custom_b, 1.0));
+
+  const auto *nodes_a = manager->GetNodesWithResource(custom_a);
+  ASSERT_NE(nodes_a, nullptr);
+  EXPECT_EQ(nodes_a->size(), 2u);
+  EXPECT_TRUE(nodes_a->contains(node0));
+  EXPECT_TRUE(nodes_a->contains(node1));
+
+  // Multi-resource request selects the smallest candidate set (custom_b -> {node1}).
+  const auto *candidates = manager->GetCandidateNodes(ResourceMapToResourceRequest(
+      {{"CPU", 1.0}, {"custom_a", 1.0}, {"custom_b", 1.0}}, false));
+  ASSERT_NE(candidates, nullptr);
+  EXPECT_EQ(candidates->size(), 1u);
+  EXPECT_TRUE(candidates->contains(node1));
+
+  // Multi-resource request with one present and one absent indexed resource returns
+  // empty.
+  const auto *partial_missing = manager->GetCandidateNodes(ResourceMapToResourceRequest(
+      {{"custom_a", 1.0}, {pg_bundle.Binary(), 1.0}}, false));
+  ASSERT_NE(partial_missing, nullptr);
+  EXPECT_TRUE(partial_missing->empty());
+
+  // Overwriting via UpdateNode (which delegates to AddOrUpdateNode) updates the index.
+  syncer::ResourceViewSyncMessage overwrite_msg;
+  (*overwrite_msg.mutable_resources_total())["CPU"] = 1.0;
+  (*overwrite_msg.mutable_resources_total())[pg_bundle.Binary()] = 1.0;
+  (*overwrite_msg.mutable_resources_available())["CPU"] = 1.0;
+  (*overwrite_msg.mutable_resources_available())[pg_bundle.Binary()] = 1.0;
+  ASSERT_TRUE(manager->UpdateNode(node0, overwrite_msg));
+  nodes_a = manager->GetNodesWithResource(custom_a);
+  ASSERT_NE(nodes_a, nullptr);
+  EXPECT_EQ(nodes_a->size(), 1u);
+  EXPECT_FALSE(nodes_a->contains(node0));
+  EXPECT_TRUE(nodes_a->contains(node1));
+  const auto *nodes_pg = manager->GetNodesWithResource(pg_bundle);
+  ASSERT_NE(nodes_pg, nullptr);
+  EXPECT_EQ(nodes_pg->size(), 1u);
+  EXPECT_TRUE(nodes_pg->contains(node0));
+
+  // Setting capacity to 0 via UpdateResourceCapacity removes from index and erases
+  // the empty bucket.
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, pg_bundle, 0.0));
+  EXPECT_EQ(manager->GetNodesWithResource(pg_bundle), nullptr);
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node1, custom_b, 0.0));
+  EXPECT_EQ(manager->GetNodesWithResource(custom_b), nullptr);
+
+  // RemoveNode removes remaining indexed resources for that node.
+  ASSERT_TRUE(manager->RemoveNode(node1));
+  EXPECT_EQ(manager->GetNodesWithResource(custom_a), nullptr);
+
+  // SetNodeLabels reports whether labels actually changed.
+  EXPECT_TRUE(manager->SetNodeLabels(node0, {{"zone", "a"}}));
+  EXPECT_FALSE(manager->SetNodeLabels(node0, {{"zone", "a"}}));
+  EXPECT_TRUE(manager->SetNodeLabels(node0, {{"zone", "b"}}));
+  const auto new_node = scheduling::NodeID(99);
+  EXPECT_TRUE(manager->SetNodeLabels(new_node, {}));
+  EXPECT_FALSE(manager->SetNodeLabels(new_node, {}));
+}
+
+TEST_F(ClusterResourceManagerTest, UpdateResourceCapacityPreservesFixedPointPrecision) {
+  // 1.13 converts to 11,299 fixed-point units, while round-tripping through
+  // FixedPoint::Double() truncates back to 11,298 (matching 1.1298) and would
+  // miss the capacity change.
+  const auto frac_res = scheduling::ResourceID("custom_frac");
+  const FixedPoint initial_cap(1.1298);
+  const FixedPoint updated_cap(1.13);
+  ASSERT_NE(initial_cap, updated_cap);
+  ASSERT_EQ(FixedPoint(updated_cap.Double()), initial_cap);
+
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, frac_res, initial_cap));
+  EXPECT_EQ(manager->GetNodeTotalResources(node0, frac_res), initial_cap);
+  EXPECT_TRUE(manager->UpdateResourceCapacity(node0, frac_res, updated_cap));
+  EXPECT_EQ(manager->GetNodeTotalResources(node0, frac_res), updated_cap);
+  EXPECT_FALSE(manager->UpdateResourceCapacity(node0, frac_res, updated_cap));
+}
+
 }  // namespace ray

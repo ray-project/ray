@@ -35,14 +35,18 @@ class CompositeSchedulingPolicy : public ISchedulingPolicy {
   CompositeSchedulingPolicy(scheduling::NodeID local_node_id,
                             ClusterResourceManager &cluster_resource_manager,
                             std::function<bool(scheduling::NodeID)> is_node_available)
-      : hybrid_policy_(
-            local_node_id, cluster_resource_manager.GetResourceView(), is_node_available),
+      : hybrid_policy_(local_node_id,
+                       cluster_resource_manager.GetResourceView(),
+                       is_node_available,
+                       &cluster_resource_manager),
         random_policy_(
             local_node_id, cluster_resource_manager.GetResourceView(), is_node_available),
         spread_policy_(
             local_node_id, cluster_resource_manager.GetResourceView(), is_node_available),
-        node_affinity_policy_(
-            local_node_id, cluster_resource_manager.GetResourceView(), is_node_available),
+        node_affinity_policy_(local_node_id,
+                              cluster_resource_manager.GetResourceView(),
+                              is_node_available,
+                              &cluster_resource_manager),
         node_label_scheduling_policy_(local_node_id,
                                       cluster_resource_manager.GetResourceView(),
                                       is_node_available) {}

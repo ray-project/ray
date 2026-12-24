@@ -749,7 +749,10 @@ int main(int argc, char *argv[]) {
         node_manager_config.worker_commands,
         node_manager_config.native_library_path,
         /*starting_worker_timeout_callback=*/
-        [&] { cluster_lease_manager->ScheduleAndGrantLeases(); },
+        [&] {
+          cluster_lease_manager->ScheduleAndGrantLeases(
+              /*try_schedule_infeasible=*/false);
+        },
         node_manager_config.ray_debugger_external,
         /*clock=*/clock,
         worker_pool_metrics,
