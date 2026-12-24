@@ -136,8 +136,8 @@ def contention_by_node(
 
     An unconstrained op can use every node, so it would add the same amount
     everywhere and never change an ordering; only constrained ops tell nodes
-    apart. The ledger fills the least contended nodes first, held room packs
-    the same way, and placement breaks ties with it.
+    apart. The ledger fills the least contended nodes first, held room takes
+    them first too, and placement breaks ties with it.
     """
     contention: ContentionByNode = {}
     for op, nodes in schedulable_nodes_by_op.items():

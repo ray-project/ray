@@ -17,6 +17,7 @@ after it launches tasks.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import time
 from collections import Counter
@@ -46,6 +47,7 @@ from ray.data._internal.experimental.execution.operators.actor_pool_models impor
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     ActorPlacementStrategy,
     pack_actors,
+    spread_actors,
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     BottleneckObserver,
@@ -469,7 +471,11 @@ class OperatorSizer:
         3. Each held op keeps the room it held last tick, on the same nodes,
            where it still fits, so held ops do not trade nodes every tick.
         4. Each tops up what it still lacks on the least contended nodes
-           (``ClusterStateSnapshot.contention_by_node``).
+           (``ClusterStateSnapshot.contention_by_node``), spread over the
+           nodes that are equally contended. Ops that start earlier keep off
+           this room, so if it filled a few nodes, those nodes would be the
+           emptiest when the op starts, and most of its actors would land on
+           them.
 
         Steps 2-4 go scarcest op first (``ClusterStateSnapshot.ordered_ops``),
         so an op with few nodes to choose from claims them before an op that
@@ -601,13 +607,18 @@ class OperatorSizer:
                     key=lambda n: (contention.get(n, 0.0), n),
                 )
                 per_actor = op.actor_pool.per_actor_resource_usage()
-                for node_id in pack_actors(
-                    free=free,
-                    slots=nodes,
-                    per_actor=per_actor,
-                    count=lacking,
+                for _, equally_contended in itertools.groupby(
+                    nodes, key=lambda n: contention.get(n, 0.0)
                 ):
-                    held[node_id] = held.get(node_id, 0) + 1
+                    added = spread_actors(
+                        free=free,
+                        slots=equally_contended,
+                        per_actor=per_actor,
+                        count=lacking,
+                    )
+                    lacking -= len(added)
+                    for node_id in added:
+                        held[node_id] = held.get(node_id, 0) + 1
             num_held = sum(held.values())
             self._statuses.set_reserved(
                 op=op, n=op.actor_pool.committed_size() + num_held, by_node=held

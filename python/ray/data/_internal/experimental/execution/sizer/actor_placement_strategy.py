@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import heapq
 import math
 from dataclasses import dataclass, field
 from typing import (
@@ -80,6 +81,46 @@ def pack_actors(
         if n > 0:
             free[slot] = free[slot].subtract(per_actor.scale(n))
             placed.extend([slot] * n)
+    return placed
+
+
+def spread_actors(
+    *,
+    free: Dict[SlotT, ExecutionResources],
+    slots: Iterable[SlotT],
+    per_actor: ExecutionResources,
+    count: int,
+) -> List[SlotT]:
+    """Spread up to ``count`` actors over ``slots`` (nodes/bundles).
+
+    Each actor goes to the slot that fits the most actors at that point. On a
+    tie, it goes to the slot given the fewest actors so far, then to the
+    earliest in ``slots``.
+
+    Args:
+        free: Free capacity per slot. MUTATED in place: each actor's resources
+            are deducted.
+        slots: The slots to choose from.
+        per_actor: Resources one actor takes.
+        count: The most actors to place.
+
+    Returns:
+        One slot per placed actor, fewer than ``count`` if no more fit.
+    """
+    heap = []
+    for order, slot in enumerate(slots):
+        fit = max_placeable_actors(free[slot], per_actor)
+        if fit >= 1:
+            heap.append((-fit, 0, order, slot))
+    heapq.heapify(heap)
+    placed: List[SlotT] = []
+    while heap and len(placed) < count:
+        _, num_placed, order, slot = heapq.heappop(heap)
+        placed.append(slot)
+        free[slot] = free[slot].subtract(per_actor)
+        fit = max_placeable_actors(free[slot], per_actor)
+        if fit >= 1:
+            heapq.heappush(heap, (-fit, num_placed + 1, order, slot))
     return placed
 
 
