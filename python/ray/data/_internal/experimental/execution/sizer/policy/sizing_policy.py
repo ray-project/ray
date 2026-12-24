@@ -52,7 +52,9 @@ tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So
 pipeline gets free capacity before any other op, including the room a
 downscale frees. A bottleneck or busy upscale gets at most half of the actors
 that still fit when its turn comes (``_STEP_UPSCALE_PLACEABLE_FRACTION``), so
-the ops after it in the order still find room that tick. See
+the ops after it in the order still find room that tick. The cap never cuts the
+upscale below a tenth of the op's size (``_STEP_UPSCALE_MIN_SIZE_FRACTION``), so
+a large op doesn't grow one actor at a time as the free room shrinks. See
 ``ConstraintAwareCapacityLedger._actor_upscale_cap`` for how the actors that
 fit are counted.
 """
@@ -162,6 +164,10 @@ _RULE_RANK = {
 # double an op, so without this cap the first op in priority order could take all
 # the free room and leave none for the next.
 _STEP_UPSCALE_PLACEABLE_FRACTION = 0.5
+# ``_STEP_UPSCALE_PLACEABLE_FRACTION`` never cuts a step upscale below this
+# fraction of the op's committed size, rounded up. The free room halves each time,
+# so without this floor a large op's steps shrink to one actor while room is left.
+_STEP_UPSCALE_MIN_SIZE_FRACTION = 0.1
 # ``_STEP_UPSCALE_PLACEABLE_FRACTION`` caps every step upscale. It does not cap a
 # min size, a released hold or a warmup share: those rules take no step, and the
 # op is owed each of them in full.
@@ -692,18 +698,25 @@ def _grant_upscale(
     ledger, as a ``ScaleUpRequest`` on the nodes the ledger placed its new
     actors on, and the part that did not fit kept as ``unmet``. An upscale
     with no room left keeps its rule but drops its request. A step upscale
-    takes at most ``_STEP_UPSCALE_PLACEABLE_FRACTION`` of the free room left."""
+    takes at most ``_STEP_UPSCALE_PLACEABLE_FRACTION`` of the free room left, or
+    ``_STEP_UPSCALE_MIN_SIZE_FRACTION`` of the op's committed size if that is
+    more."""
     want = decision.request
     if want is None:
         return decision
     assert want.delta > 0, f"{op.name}: upscale rule downscales {want}"
-    fraction_of_placeable_actors = (
-        _STEP_UPSCALE_PLACEABLE_FRACTION
-        if decision.rule in _CAPPED_UPSCALE_RULES
-        else None
-    )
+    capped = decision.rule in _CAPPED_UPSCALE_RULES
     granted = ctx.capacity.grant_op_up_to(
-        op, want, fraction_of_placeable_actors=fraction_of_placeable_actors
+        op,
+        want,
+        fraction_of_placeable_actors=(
+            _STEP_UPSCALE_PLACEABLE_FRACTION if capped else None
+        ),
+        min_capped_actors=(
+            math.ceil(_STEP_UPSCALE_MIN_SIZE_FRACTION * op.actor_pool.committed_size())
+            if capped
+            else 0
+        ),
     )
     if granted is None:
         return OpDecision(decision.rule, unmet=want.delta)

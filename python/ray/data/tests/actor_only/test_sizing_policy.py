@@ -896,6 +896,34 @@ def test_decide_caps_a_step_upscale_at_half_of_the_free_room(free_cpu, expected)
     assert (_delta(decisions[op]), decisions[op].unmet) == (expected, 5 - expected)
 
 
+@pytest.mark.parametrize(
+    "free_cpu, expected",
+    [
+        # Half of the 6 that fit is 3, under a tenth of the op's 40.
+        pytest.param(6, 4, id="a-tenth-of-the-size"),
+        # A tenth is 4, but only 2 fit.
+        pytest.param(2, 2, id="fewer-fit"),
+        # Half of the 12 that fit is over a tenth of the size.
+        pytest.param(12, 6, id="half-of-what-fits"),
+    ],
+)
+def test_decide_keeps_a_step_upscale_at_a_tenth_of_the_size(free_cpu, expected):
+    """The cap on a step upscale never cuts it below a tenth of the op's size,
+    but the actors that fit still limit it."""
+    op = _op("op", current=40)
+    steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
+    policy, _ = _policy([op], steps=steps)
+    bottleneck_snapshot = _bottleneck_snapshot(
+        {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
+    )
+
+    decisions = policy.decide(
+        ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot, free_cpu=free_cpu)
+    )
+
+    assert (_delta(decisions[op]), decisions[op].unmet) == (expected, 20 - expected)
+
+
 def test_decide_does_not_cap_an_upscale_to_min_size():
     """An op below its min size is owed the whole gap, not a step, so the
     step upscale cap does not cut it."""

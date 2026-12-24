@@ -158,7 +158,10 @@ class ConstraintAwareCapacityLedger:
         return [node for node in self.free if node in schedulable]
 
     def _actor_upscale_cap(
-        self, op: ExperimentalActorPoolMapOperator, fraction_of_placeable_actors: float
+        self,
+        op: ExperimentalActorPoolMapOperator,
+        fraction_of_placeable_actors: float,
+        min_actors: int,
     ) -> Optional[int]:
         """Count the whole actors of ``op`` that fit in each schedulable
         node's free resources, summed over the nodes.
@@ -166,11 +169,13 @@ class ConstraintAwareCapacityLedger:
         Args:
             op: The operator whose actors to count.
             fraction_of_placeable_actors: The fraction of the count to return.
+            min_actors: The fewest actors to return. It can exceed the count,
+                since placement still cuts the grant to the actors that fit.
 
         Returns:
-            ``fraction_of_placeable_actors`` of the count, at least one. None
-            when ``op``'s actors request no resources, since free room doesn't
-            limit them.
+            ``fraction_of_placeable_actors`` of the count, at least
+            ``min_actors`` and at least one. None when ``op``'s actors request
+            no resources, since free room doesn't limit them.
         """
         per_actor = op.actor_pool.per_actor_resource_usage()
         fits = sum(
@@ -179,7 +184,9 @@ class ConstraintAwareCapacityLedger:
         )
         if math.isinf(fits):
             return None
-        return max(1, math.floor(fits * fraction_of_placeable_actors + FIT_EPS))
+        return max(
+            1, min_actors, math.floor(fits * fraction_of_placeable_actors + FIT_EPS)
+        )
 
     def _schedulable_slots(
         self, op: ExperimentalActorPoolMapOperator
@@ -204,6 +211,7 @@ class ConstraintAwareCapacityLedger:
         request: ActorPoolScalingRequest,
         *,
         fraction_of_placeable_actors: Optional[float] = None,
+        min_capped_actors: int = 0,
     ) -> Optional[ScaleUpRequest]:
         """Grant as many of ``request``'s actors as fit, and debit them so
         later grants see less room.
@@ -222,6 +230,9 @@ class ConstraintAwareCapacityLedger:
             fraction_of_placeable_actors: The most of ``op``'s fitting actors
                 one grant may take (``_actor_upscale_cap``). None takes every
                 actor that fits.
+            min_capped_actors: The fewest new actors that
+                ``fraction_of_placeable_actors`` may cut the grant to. The
+                grant is still cut to the actors that fit.
 
         Returns:
             The granted actors, on named nodes for a non-PG op. None when no
@@ -261,7 +272,9 @@ class ConstraintAwareCapacityLedger:
             )
         else:
             actor_upscale_cap = (
-                self._actor_upscale_cap(op, fraction_of_placeable_actors)
+                self._actor_upscale_cap(
+                    op, fraction_of_placeable_actors, min_capped_actors
+                )
                 if fraction_of_placeable_actors is not None
                 else None
             )
