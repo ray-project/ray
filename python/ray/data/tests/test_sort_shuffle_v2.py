@@ -487,6 +487,146 @@ def test_key_range_sources_string_keys(tmp_path, descending):
         assert rows(None, boundary) + rows(boundary, None) == run
 
 
+@pytest.mark.parametrize(
+    "dtype, base",
+    [
+        pytest.param(pa.int64(), 2**60, id="int64_pos"),
+        pytest.param(pa.int64(), -(2**63), id="int64_min"),
+        pytest.param(pa.uint64(), 2**63, id="uint64_high"),
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+def test_key_range_sources_large_nullable_ints(tmp_path, dtype, base, descending):
+    """Nullable int64/uint64 chunk indexes keep integer precision above 2**53
+    instead of rounding through float64."""
+    sort_key = SortKey("k", descending=descending)
+    non_null = [base + i for i in range(6)]
+    block = pa.table({"k": pa.array(non_null + [None], type=dtype)})
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
+        handle = _write_sort_run([block], sort_key, str(tmp_path), num_partitions=3)
+
+    expected_non_null = list(reversed(non_null)) if descending else list(non_null)
+    expected_run = expected_non_null + [None]
+    assert _fetch_range(handle, sort_key, None, None) == expected_run
+
+    for b in [base + 1, base + 3, base + 5, None]:
+        if b is None:
+            expected_below, expected_above = expected_non_null, [None]
+        elif descending:
+            expected_below = [k for k in expected_non_null if k >= b]
+            expected_above = [k for k in expected_non_null if k < b] + [None]
+        else:
+            expected_below = [k for k in expected_non_null if k < b]
+            expected_above = [k for k in expected_non_null if k >= b] + [None]
+        assert _fetch_range(handle, sort_key, None, (b,)) == expected_below
+        assert _fetch_range(handle, sort_key, (b,), None) == expected_above
+
+    # Three-way partition split: catches both dropped rows and cross-partition
+    # misrouting when consecutive boundaries round to the same float64.
+    b_lo, b_hi = (base + 4, base + 2) if descending else (base + 2, base + 4)
+    p0 = _fetch_range(handle, sort_key, None, (b_lo,))
+    p1 = _fetch_range(handle, sort_key, (b_lo,), (b_hi,))
+    p2 = _fetch_range(handle, sort_key, (b_hi,), None)
+    assert p0 + p1 + p2 == expected_run
+    if descending:
+        assert (p0, p1, p2) == (
+            [base + 5, base + 4],
+            [base + 3, base + 2],
+            [base + 1, base + 0, None],
+        )
+    else:
+        assert (p0, p1, p2) == (
+            [base + 0, base + 1],
+            [base + 2, base + 3],
+            [base + 4, base + 5, None],
+        )
+
+    # All-null integer chunks: every non-null boundary places all nulls above.
+    all_null_dir = tmp_path / "all_null"
+    all_null_dir.mkdir()
+    all_null_block = pa.table({"k": pa.array([None, None, None, None], type=dtype)})
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
+        all_null_handle = _write_sort_run(
+            [all_null_block], sort_key, str(all_null_dir), num_partitions=2
+        )
+    assert _fetch_range(all_null_handle, sort_key, None, (base + 1,)) == []
+    assert _fetch_range(all_null_handle, sort_key, (base + 1,), None) == [None] * 4
+    assert _fetch_range(all_null_handle, sort_key, None, (None,)) == []
+    assert _fetch_range(all_null_handle, sort_key, (None,), None) == [None] * 4
+
+
+@pytest.mark.parametrize(
+    "descending",
+    [[False, False], [False, True], [True, False], [True, True]],
+)
+def test_key_range_sources_string_and_large_nullable_int(tmp_path, descending):
+    """Mixed Arrow string + nullable int64 > 2**53 chunk index exercises the
+    mixed-column search loop with null-starting integer chunks."""
+    base = 2**60
+    sort_key = SortKey(["s", "k"], descending=descending)
+    block = pa.table(
+        {
+            "s": ["a"] * 8 + ["b"] * 4,
+            "k": pa.array(
+                [
+                    base + 0,
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4,
+                    base + 5,
+                    None,
+                    None,
+                    base + 0,
+                    base + 1,
+                    base + 2,
+                    None,
+                ],
+                type=pa.int64(),
+            ),
+        }
+    )
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
+        handle = _write_sort_run([block], sort_key, str(tmp_path), num_partitions=3)
+
+    index = _read_run_index(handle["path"])
+    assert isinstance(index.key_columns["s"], pa.Array)
+
+    rows = lambda lower, upper: [  # noqa: E731
+        tuple(r.values())
+        for t in _fetch_tables(handle, sort_key, lower, upper)
+        for r in t.to_pylist()
+    ]
+    run = rows(None, None)
+    assert len(run) == block.num_rows
+
+    def _sorts_before(row, boundary):
+        s, k = row
+        bs, bk = boundary
+        if s != bs:
+            return s > bs if descending[0] else s < bs
+        if bk is None:
+            return k is not None
+        if k is None:
+            return False
+        if k != bk:
+            return k > bk if descending[1] else k < bk
+        return descending[0]
+
+    for boundary in [
+        ("a", base + 1),
+        ("a", base + 2),
+        ("a", base + 3),
+        ("a", None),
+        ("b", base + 1),
+        ("b", None),
+    ]:
+        expected_below = [r for r in run if _sorts_before(r, boundary)]
+        expected_above = [r for r in run if not _sorts_before(r, boundary)]
+        assert rows(None, boundary) == expected_below
+        assert rows(boundary, None) == expected_above
+
+
 def test_plan_range_partitions_weights_samples_by_run_size():
     sort_key = SortKey("k")
     # Run A: 90 rows sampled every 10th; run B: 10 rows sampled every 1st.
@@ -545,6 +685,65 @@ def test_plan_range_partitions_weights_samples_by_run_size():
     )
     assert boundaries == [(3,)]
     assert rows.tolist() == [2, 2]
+
+
+@pytest.mark.parametrize(
+    "dtype, base",
+    [
+        pytest.param(pa.int64(), 2**60, id="int64_pos"),
+        pytest.param(pa.int64(), -(2**63), id="int64_min"),
+        pytest.param(pa.uint64(), 2**63, id="uint64_high"),
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+def test_plan_range_partitions_preserves_large_nullable_int_boundaries(
+    dtype, base, descending
+):
+    """Range boundaries extracted from nullable int64/uint64 samples keep
+    exact integer values (> 2**53) and map nulls to None."""
+    sample = pa.table(
+        {
+            "k": pa.array(
+                [base + 0, base + 1, base + 2, base + 3, None, None],
+                type=dtype,
+            )
+        }
+    )
+    boundaries, rows, _ = plan_range_partitions(
+        [sample], [1.0], [8.0], SortKey("k", descending=descending), 3
+    )
+
+    # Sorted ASC:  [base+0, base+1, base+2, base+3, None, None]
+    #   targets = [2, 4]; rows_through = [0, 1, 2, 3, 4, 5] -> indices [2, 4]
+    #   boundaries = [(base+2,), (None,)]
+    # Sorted DESC: [base+3, base+2, base+1, base+0, None, None]
+    #   targets = [2, 4]; rows_through = [1, 2, 3, 4, 5, 6] -> indices [1, 3]
+    #   boundaries = [(base+2,), (base+0,)]
+    expected_boundaries = (
+        [(base + 2,), (base + 0,)] if descending else [(base + 2,), (None,)]
+    )
+
+    assert boundaries == expected_boundaries
+    for (val,) in boundaries:
+        if val is not None:
+            assert isinstance(val, (int, np.integer))
+            assert not isinstance(val, (float, np.floating))
+    assert rows.tolist() == [2, 2, 2]
+
+    # Multi-column (string, nullable int64) boundary extraction.
+    multi = pa.table(
+        {
+            "s": ["a", "a", "a", "a"],
+            "k": pa.array([base + 1, base + 2, base + 3, None], type=dtype),
+        }
+    )
+    multi_bounds, multi_rows, _ = plan_range_partitions(
+        [multi], [1.0], [16.0], SortKey(["s", "k"], descending=[False, descending]), 2
+    )
+    expected_multi_k = base + 1 if descending else base + 3
+    assert multi_bounds == [("a", expected_multi_k)]
+    assert isinstance(multi_bounds[0][1], (int, np.integer))
+    assert multi_rows.tolist() == [2, 2]
 
 
 def test_disk_range_regroup_computes_boundaries_from_handles(
