@@ -68,6 +68,7 @@ from ray.data.datasource.path_util import _resolve_paths_and_filesystem
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
+    import pyarrow.parquet
     from pyarrow.fs import FileSystem
 
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
@@ -87,7 +88,7 @@ def _read_parquet_metadata(
     size: Optional[int],
     *,
     context: Optional[DataContext] = None,
-):
+) -> "pyarrow.parquet.FileMetaData":
     import pyarrow.dataset as pds
     import pyarrow.parquet as pq
 
@@ -107,7 +108,9 @@ def _read_parquet_metadata(
     )
 
 
-def _read_parquet_schema(path: str, filesystem: "FileSystem", size: Optional[int]):
+def _read_parquet_schema(
+    path: str, filesystem: "FileSystem", size: Optional[int]
+) -> pa.Schema:
     if filesystem is None:
         import pyarrow.parquet as pq
 
