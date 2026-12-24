@@ -642,8 +642,8 @@ def test_decide_grants_a_released_op_after_min_sizes_before_other_upscales():
         ),
         pytest.param(
             dict(current=4),
-            0.7,
-            0.3,
+            0.55,
+            0.45,
             0.0,
             False,
             (OpRule.DOWNSCALE_BLOCKED, -1),
