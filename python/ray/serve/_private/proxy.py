@@ -489,9 +489,9 @@ class GenericProxy(ABC):
         if response_handler_info.should_increment_ongoing_requests:
             self._ongoing_requests_start()
 
+        # The final message yielded must always be the `ResponseStatus`.
+        status: Optional[ResponseStatus] = None
         try:
-            # The final message yielded must always be the `ResponseStatus`.
-            status: Optional[ResponseStatus] = None
             async for message in response_handler_info.response_generator:
                 if isinstance(message, ResponseStatus):
                     status = message
