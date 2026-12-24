@@ -340,6 +340,8 @@ workerGroupSpecs:
 
 ::::
 
+To create these worker groups with the kubectl plugin instead of YAML, see {ref}`Create a TPU worker group <kubectl-plugin-tpu>`.
+
 (kuberay-tpu-webhook-config)=
 
 ### What the KubeRay TPU webhook configures
