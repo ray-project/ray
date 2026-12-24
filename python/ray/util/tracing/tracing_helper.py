@@ -2,6 +2,7 @@ import importlib
 import inspect
 import logging
 import os
+import sys
 from contextlib import contextmanager
 from functools import wraps
 from inspect import Parameter
@@ -129,7 +130,15 @@ def _sort_params_list(params_list: List[Parameter]):
 
 def _add_param_to_signature(function: Callable, new_param: Parameter):
     """Add additional Parameter to function signature."""
-    old_sig = inspect.signature(function)
+    if sys.version_info >= (3, 14):
+        # The signature travels with the tracing wrapper. Evaluated annotations
+        # can contain ForwardRef objects whose slots differ across Python patch
+        # releases (3.14.4 and 3.14.5). Argument binding only needs the shape.
+        from annotationlib import Format
+
+        old_sig = inspect.signature(function, annotation_format=Format.STRING)
+    else:
+        old_sig = inspect.signature(function)
     old_sig_list_repr = list(old_sig.parameters.values())
     # If new_param is already in signature, do not add it again.
     if any(param.name == new_param.name for param in old_sig_list_repr):
@@ -137,6 +146,18 @@ def _add_param_to_signature(function: Callable, new_param: Parameter):
     new_params = _sort_params_list(old_sig_list_repr + [new_param])
     new_sig = old_sig.replace(parameters=new_params)
     return new_sig
+
+
+def _set_string_annotations(wrapper: Callable, wrapped: Callable):
+    """Give a tracing wrapper the annotations of the wrapped function as strings.
+
+    wraps also copies the annotation provider. On Python 3.14+, cloudpickle
+    evaluates it independently of __signature__ when serializing the wrapper.
+    """
+    if sys.version_info >= (3, 14):
+        from annotationlib import Format
+
+        wrapper.__annotations__ = inspect.get_annotations(wrapped, format=Format.STRING)
 
 
 class _ImportFromStringError(Exception):
@@ -380,6 +401,7 @@ def _inject_tracing_into_function(function):
         ):
             return function(*args, **kwargs)
 
+    _set_string_annotations(_function_with_tracing, function)
     return _function_with_tracing
 
 
@@ -589,6 +611,8 @@ def _inject_tracing_into_class(_cls):
             wrapped_method = wraps(method)(async_span_wrapper(method))
         else:
             wrapped_method = wraps(method)(span_wrapper(method))
+
+        _set_string_annotations(wrapped_method, method)
 
         # Mark the wrapped method so we don't re-wrap it if this class
         # is processed again (e.g., after cloudpickle round-trip).
