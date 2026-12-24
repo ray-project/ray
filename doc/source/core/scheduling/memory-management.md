@@ -273,7 +273,7 @@ The `ray memory` output shows the second object as a normal `LOCAL_REFERENCE` an
 By default, Ray doesn't take the potential memory usage of a task or actor into account when scheduling, because it can't estimate ahead of time how much memory the task or actor requires. If you know how much memory a task or actor requires, specify it in the resource requirements of its `ray.remote` decorator for memory-aware scheduling.
 
 :::{important}
-Specifying a memory requirement doesn't limit memory usage. Ray uses the requirement only for admission control during scheduling, similar to how CPU scheduling works in Ray. Make sure the task doesn't use more memory than it requests.
+By default, Ray uses `memory` only for admission control during scheduling. If you enable {ref}`worker container limits <worker-container-resource-limits>` for `image_uri` workers, a positive memory request also limits the whole container's memory usage in bytes. Include the worker's own memory usage in your request.
 :::
 
 To tell the Ray scheduler a task or actor requires a certain amount of available memory to run, set the `memory` argument in bytes. The Ray scheduler then reserves the specified amount of available memory during scheduling, similar to how it handles CPU and GPU resources:

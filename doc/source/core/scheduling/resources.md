@@ -22,8 +22,8 @@ Ray resources are *logical* and don't need a one-to-one mapping with physical re
 
 Because resources are logical, the following implications apply:
 
-- Resource requirements of tasks or actors don't limit actual physical resource usage. For example, Ray doesn't prevent a `num_cpus=1` task from launching multiple threads and using multiple physical CPUs. You're responsible for making sure tasks or actors use no more resources than their resource requirements specify.
-- Ray doesn't provide CPU isolation for tasks or actors. For example, Ray doesn't reserve a physical CPU exclusively and pin a `num_cpus=1` task to it. Instead, Ray leaves scheduling and running the task to the operating system. If needed, use operating system APIs such as `sched_setaffinity` to pin a task to a physical CPU.
+- By default, resource requirements don't limit physical resource usage. For example, a `num_cpus=1` task can launch multiple threads and use multiple physical CPUs. For tasks and actors that use `image_uri`, you can opt in to {ref}`worker container limits <worker-container-resource-limits>`.
+- Ray doesn't pin tasks or actors to specific physical CPUs. If needed, use operating system APIs such as `sched_setaffinity` to pin a task to a physical CPU.
 - Ray does provide {ref}`GPU <gpu-support>` isolation in the form of *visible devices*. It automatically sets the `CUDA_VISIBLE_DEVICES` environment variable, which most machine learning frameworks respect for GPU assignment.
 
 (omp-num-thread-note)=
@@ -167,4 +167,23 @@ GPU resource requirements greater than 1 must be whole numbers. For example, `nu
 
 :::{tip}
 Besides resource requirements, you can specify a runtime environment for a task or actor to run in. A runtime environment can include Python packages, local files, environment variables, and more. See {ref}`Runtime environments <runtime-environments>`.
+:::
+
+(worker-container-resource-limits)=
+### Limit CPU and memory for worker containers
+
+To enable experimental limits, set `RAY_worker_resource_limits_enabled=1` on each node before starting Ray. This setting applies only to tasks and actors whose runtime environment specifies `image_uri`. Ray still schedules them using logical resources. It also applies their CPU and memory allocations as Linux control group (cgroup) limits on the worker container.
+
+For example, with `num_cpus=0.5` and `memory=256 * 1024 * 1024`, the container gets half a CPU's worth of processing time and a 256 MiB memory limit. Setting `num_cpus=0` or `memory=0` adds no limit for that resource. An actor that reserves a CPU only for scheduling gets no CPU quota.
+
+Ray can reuse an idle worker only if its CPU and memory limits match the new request. Using many different limits can increase the number of containers Ray starts.
+
+In addition to the {ref}`Podman prerequisites for image_uri <runtime-environments-api-ref>`, Podman needs access to the requested `cpu` and `memory` controllers through `cgroupfs`. Rootful Podman can use cgroup v1 or v2. Rootless Podman requires cgroup v2 with the requested controllers delegated to the Podman user. Runtime environment setup fails if Podman can't enforce the limits.
+
+:::{caution}
+Linux throttles a worker that uses up its CPU quota until the next 100 ms period. Ray rejects positive CPU allocations below 0.01 CPU. Small quotas can slow imports, so Ray allows up to twice the configured worker registration timeout. If workers still time out, increase the CPU allocation or set `RAY_worker_register_timeout_seconds` before starting Ray.
+
+Budget memory for the entire container, including worker startup. Linux can charge shared memory pages to the worker when it writes objects to the Plasma store through `ray.put()` or returns large results. The charge can vary when the store reuses pages. Ray sets Podman's `--memory` option and leaves swap at the Podman default.
+
+If Linux can't reclaim enough memory, it can kill the worker. Ray may report a registration timeout during startup or a worker crash during execution. Check the container's out-of-memory events and increase `memory` if necessary.
 :::

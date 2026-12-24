@@ -20,7 +20,7 @@ For actor tasks, the number of running actors limits the number of actor tasks t
 
 ## Example use case
 
-You have a data processing workload that processes each input file independently using Ray {ref}`remote functions <ray-remote-functions>`. Because each task loads the input data into heap memory and processes it, running too many tasks at once can cause OOM errors. In this case, use the `memory` resource to limit the number of concurrently running tasks. Other resources, such as `num_cpus`, can achieve the same goal. Like `num_cpus`, the `memory` resource requirement is *logical*, meaning that Ray doesn't enforce the physical memory usage of each task if it exceeds this amount.
+You have a data processing workload that processes each input file independently using Ray {ref}`remote functions <ray-remote-functions>`. Because each task loads the input data into heap memory and processes it, running too many tasks at once can cause OOM errors. In this case, use the `memory` resource to limit the number of concurrently running tasks. Other resources, such as `num_cpus`, can achieve the same goal. Like `num_cpus`, the `memory` resource requirement is *logical*. By default, Ray doesn't enforce the physical memory usage of each task if it exceeds this amount.
 
 ## Code example
 

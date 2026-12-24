@@ -332,17 +332,29 @@ class WorkerPool : public WorkerPoolInterface {
   void PopWorker(const LeaseSpecification &lease_spec,
                  const PopWorkerCallback &callback) override;
 
+  /**
+   * @brief Get or start a worker matching the lease and its resource limits.
+   * @param lease_spec Lease the worker must be able to execute.
+   * @param worker_resource_limits Limits required for startup and worker reuse.
+   * @param callback Callback invoked when a worker is available or startup fails.
+   */
+  void PopWorker(const LeaseSpecification &lease_spec,
+                 const rpc::WorkerResourceLimits &worker_resource_limits,
+                 const PopWorkerCallback &callback) override;
+
   /// Try to prestart a number of workers suitable the given lease spec. Prestarting
   /// is needed since core workers request one lease at a time, if starting is slow,
   /// then it means it takes a long time to scale up.
   ///
   /// \param lease_spec The returned worker must be able to execute this lease.
-  /// \param backlog_size The number of leases in the client backlog of this shape.
+  /// \param backlog_size The client queue size for this shape, including this lease.
   /// We aim to prestart 1 worker per CPU, up to the backlog size.
   void PrestartWorkers(const LeaseSpecification &lease_spec,
                        int64_t backlog_size) override;
 
-  void PrestartWorkersInternal(const LeaseSpecification &lease_spec, int64_t num_needed);
+  void PrestartWorkersInternal(const LeaseSpecification &lease_spec,
+                               int64_t num_needed,
+                               const rpc::WorkerResourceLimits &worker_resource_limits);
 
   /// Return the current size of the worker pool for the requested language. Counts only
   /// idle workers.
@@ -410,28 +422,25 @@ class WorkerPool : public WorkerPoolInterface {
   /// Clock for getting current time.
   ClockInterface &clock_;
 
-  /// Asynchronously start a new worker process. Once the worker process has
-  /// registered with an external server, the process should create and
-  /// register N workers, then add them to the pool.
-  /// Failure to start the worker process is a fatal error. If too many workers
-  /// are already being started, then this function will return without starting
-  /// any workers.
-  ///
-  /// \param language Which language this worker process should be.
-  /// \param worker_type The type of the worker. This worker type is internal to
-  ///                             worker pool abstraction. Outside this class, workers
-  ///                             will have rpc::WorkerType instead.
-  /// \param job_id The ID of the job to which the started worker process belongs.
-  /// \param status The output status of work process starting.
-  /// \param dynamic_options The dynamic options that we should add for worker command.
-  /// \param runtime_env_hash The hash of runtime env.
-  /// \param serialized_runtime_env_context The context of runtime env.
-  /// \param runtime_env_info The raw runtime env info.
-  /// \param worker_startup_keep_alive_duration If set, the worker will be kept alive for
-  ///   this duration even if it's idle. This is only applicable before a lease is
-  ///   assigned to the worker.
-  /// \return The process that we started and the worker ID assigned to it. If the worker
-  /// ID is nil, we didn't start a process.
+  /**
+   * @brief Asynchronously start a new worker process.
+   * Once registered with an external server, the process should create and register
+   * N workers, then add them to the pool. Failure to start the process is fatal.
+   * If too many workers are already starting, this returns without starting a process.
+   * @param language Language of the worker process.
+   * @param worker_type Internal worker pool type of the process.
+   * @param job_id Job to which the process belongs.
+   * @param[out] status Status of starting the process.
+   * @param dynamic_options Additional worker command options.
+   * @param runtime_env_hash Hash of the runtime environment.
+   * @param serialized_runtime_env_context Serialized runtime environment context.
+   * @param runtime_env_info Raw runtime environment information.
+   * @param worker_startup_keep_alive_duration If set, keep the worker alive for this
+   * duration even when idle, before a lease is assigned.
+   * @param worker_resource_limits Limits associated with the process for worker reuse
+   * matching.
+   * @return The started process and its worker ID. A nil ID means no process started.
+   */
   std::tuple<const ProcessInterface &, WorkerID> StartWorkerProcess(
       const Language &language,
       rpc::WorkerType worker_type,
@@ -441,7 +450,9 @@ class WorkerPool : public WorkerPoolInterface {
       int runtime_env_hash = 0,
       const std::string &serialized_runtime_env_context = "{}",
       const rpc::RuntimeEnvInfo &runtime_env_info = rpc::RuntimeEnvInfo(),
-      std::optional<absl::Duration> worker_startup_keep_alive_duration = std::nullopt);
+      std::optional<absl::Duration> worker_startup_keep_alive_duration = std::nullopt,
+      const rpc::WorkerResourceLimits &worker_resource_limits =
+          rpc::WorkerResourceLimits());
 
   /// The implementation of how to start a new worker process with command arguments.
   /// The lifetime of the process is tied to that of the returned object,
@@ -464,11 +475,6 @@ class WorkerPool : public WorkerPoolInterface {
   void PopWorkerCallbackInternal(const PopWorkerCallback &callback,
                                  std::shared_ptr<WorkerInterface> worker,
                                  PopWorkerStatus status);
-
-  /// Look up worker's dynamic options by worker ID.
-  /// TODO(scv119): replace dynamic options by runtime_env.
-  const std::vector<std::string> &LookupWorkerDynamicOptions(
-      const WorkerID &worker_id) const;
 
   struct IOWorkerState {
     /// The pool of idle I/O workers.
@@ -494,6 +500,8 @@ class WorkerPool : public WorkerPoolInterface {
     SteadyTimePoint start_time;
     /// The runtime env Info.
     rpc::RuntimeEnvInfo runtime_env_info;
+    /// Operating-system resource limits used to start this worker process.
+    rpc::WorkerResourceLimits worker_resource_limits;
     /// The dynamic_options.
     std::vector<std::string> dynamic_options;
     /// The duration to keep the newly created worker alive before it's assigned a lease.
@@ -524,17 +532,15 @@ class WorkerPool : public WorkerPoolInterface {
     /// same with worker process PID, except worker process in container.
     absl::flat_hash_map<WorkerID, WorkerProcessInfo> worker_processes;
     /// FIFO queue of pending requests with workers STARTED but pending registration.
-    /// If a request stays in this status for >= worker_register_timeout_seconds, we'll
-    /// fail the request and kill the worker process.
+    /// The request and its worker process share a CPU-adjusted registration timeout.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_registration_requests;
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_start_requests;
-    /// Number of prestarted workers still waiting for the runtime env agent to
-    /// create their runtime env. They have no process yet, so `PrestartWorkers` counts
-    /// them separately; otherwise every lease request that arrives before the agent
-    /// replies would prestart the same workers again.
-    int64_t num_prestarts_pending_runtime_env = 0;
+    /// Prestarts waiting for the agent have no process yet. Count them by runtime
+    /// env hash, CPU period, quota and memory. Unlimited workers share one bucket.
+    using PrestartKey = std::tuple<int, int64_t, int64_t, uint64_t>;
+    absl::flat_hash_map<PrestartKey, int64_t> pending_prestarts;
     /// We'll push a warning to the user every time a multiple of this many
     /// worker processes has been started.
     int multiple_for_warning;
@@ -575,9 +581,11 @@ class WorkerPool : public WorkerPoolInterface {
   /// (due to worker process crash or any other reasons), remove them
   /// from `worker_processes`. Otherwise if we'll mistakenly
   /// think there are unregistered workers, and won't start new workers.
-  void MonitorStartingWorkerProcess(const WorkerID &worker_id,
-                                    const Language &language,
-                                    rpc::WorkerType worker_type);
+  void MonitorStartingWorkerProcess(
+      const WorkerID &worker_id,
+      const Language &language,
+      rpc::WorkerType worker_type,
+      const rpc::WorkerResourceLimits &worker_resource_limits);
 
   /// Start a timer to monitor the starting worker process.
   /// Called when a worker process is started and waiting for registration for the
@@ -679,6 +687,7 @@ class WorkerPool : public WorkerPoolInterface {
   /// \param serialized_runtime_env JSON-serialized runtime env specification.
   /// \param runtime_env_config Setup configuration (such as timeouts and eager install).
   /// \param job_id ID of the job requesting the runtime env.
+  /// \param worker_resource_limits Limits applied only to this worker context.
   /// \param callback Invoked on completion with success flag, serialized context, and
   ///     error message.
   /// \param source_process Caller tag used for reference tracking and fork server gating
@@ -686,6 +695,7 @@ class WorkerPool : public WorkerPoolInterface {
   void GetOrCreateRuntimeEnv(const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
                              const JobID &job_id,
+                             const rpc::WorkerResourceLimits &worker_resource_limits,
                              const GetOrCreateRuntimeEnvCallback &callback,
                              const std::string &source_process = "raylet");
 
@@ -706,6 +716,7 @@ class WorkerPool : public WorkerPoolInterface {
       const rpc::RuntimeEnvInfo &runtime_env_info,
       const std::vector<std::string> &dynamic_options,
       std::optional<absl::Duration> worker_startup_keep_alive_duration,
+      const rpc::WorkerResourceLimits &worker_resource_limits,
       bool started_via_fork_server);
 
   void RemoveWorkerProcess(State &state, const WorkerID &worker_id);

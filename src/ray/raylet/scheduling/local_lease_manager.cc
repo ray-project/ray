@@ -26,6 +26,7 @@
 
 #include "ray/common/scheduling/cluster_resource_data.h"
 #include "ray/common/scheduling/placement_group_util.h"
+#include "ray/raylet/worker_resource_limits.h"
 #include "ray/util/logging.h"
 
 namespace ray {
@@ -363,12 +364,21 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
 
       // Check if the node is still schedulable. It may not be if dependency resolution
       // took a long time.
-      auto allocated_instances = std::make_shared<TaskResourceInstances>();
-      bool schedulable =
-          !cluster_resource_scheduler_.GetLocalResourceManager().IsLocalNodeDraining() &&
-          cluster_resource_scheduler_.GetLocalResourceManager()
-              .AllocateLocalTaskResources(spec.GetRequiredResources().GetResourceMap(),
-                                          allocated_instances);
+      // Keep a non-null allocation locally while scheduling and building worker limits.
+      // Allocation and cancellation handlers cannot reset this shared_ptr.
+      const auto allocated_instances = std::make_shared<TaskResourceInstances>();
+      auto &resource_manager = cluster_resource_scheduler_.GetLocalResourceManager();
+      const auto &required = spec.GetRequiredResources();
+      const bool apply_limits =
+          ShouldApplyWorkerResourceLimits(spec.SerializedRuntimeEnv());
+      // Prestarts use the lease's FixedPoint quantities. Converting them through a
+      // double map can truncate fractional CPUs a second time during allocation.
+      const bool schedulable =
+          !resource_manager.IsLocalNodeDraining() &&
+          (apply_limits ? resource_manager.AllocateLocalTaskResources(
+                              ResourceRequest(required.Resources()), allocated_instances)
+                        : resource_manager.AllocateLocalTaskResources(
+                              required.GetResourceMap(), allocated_instances));
       if (!schedulable) {
         ReleaseLeaseArgs(lease_id);
         // The local node currently does not have the resources to grant the lease, so we
@@ -385,6 +395,28 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         }
         work_it = leases_to_grant_queue.erase(work_it);
       } else {
+        const auto limits =
+            apply_limits ? BuildWorkerResourceLimits(allocated_instances->ToResourceSet())
+                         : rpc::WorkerResourceLimits();
+        if (!limits.ok()) {
+          // Cancel before recording the grant. CancelLeases would invalidate the
+          // queue iterator and could erase the scheduling class we're iterating.
+          resource_manager.ReleaseWorkerResources(allocated_instances);
+          ReleaseLeaseArgs(lease_id);
+          if (!spec.GetDependencies().empty()) {
+            lease_dependency_manager_.RemoveLeaseDependencies(lease_id);
+          }
+          work->SetStateCancelled();
+          const auto node = get_node_info_(self_node_id_);
+          const std::string address = node ? node->node_manager_address() : "unknown";
+          ReplyCancelled(
+              work,
+              rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_RUNTIME_ENV_SETUP_FAILED,
+              "[Node " + address + "] " + limits.message());
+          work_it = leases_to_grant_queue.erase(work_it);
+          continue;
+        }
+
         // Force us to recalculate the next update time the next time a task
         // comes through this queue. We should only do this when we're
         // confident we're ready to dispatch the task after all checks have
@@ -401,6 +433,7 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         // task might be hanging.
         worker_pool_.PopWorker(
             spec,
+            *limits,
             [this, lease_id, scheduling_class, work, is_detached_actor, owner_address](
                 const std::shared_ptr<WorkerInterface> worker,
                 PopWorkerStatus status,
@@ -664,6 +697,10 @@ bool LocalLeaseManager::PoppedWorkerHandler(
 
       auto max_retries = RayConfig::instance().pop_worker_max_retries();
       if (max_retries >= 0 && work->GetPopWorkerRetries() > max_retries) {
+        const auto &spec = lease.GetLeaseSpecification();
+        const auto limits = BuildWorkerResourceLimits(spec.SerializedRuntimeEnv(),
+                                                      spec.GetRequiredResources());
+        const bool limited = limits.ok() && HasWorkerResourceLimits(*limits);
         // In case of too many retries, we cancel this task
         // directly and raise a `RaySystemError` exception to user
         // eventually. The task will be removed from dispatch queue in
@@ -673,15 +710,20 @@ bool LocalLeaseManager::PoppedWorkerHandler(
               return lease_id == w->lease_.GetLeaseSpecification().LeaseId();
             },
             rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_WORKER_STARTUP_FAILED,
-            absl::StrCat("Failed to startup worker after retrying ",
-                         RayConfig::instance().pop_worker_max_retries(),
-                         " times. This is most often caused by errors in the worker's "
-                         "Python environment setup. For example, pip / uv install "
-                         "failures, a broken py_executable, or a dependency conflict in "
-                         "the cluster image. For additional context, please look at the "
-                         "raylet.err on node ",
-                         self_node_id_.Hex(),
-                         "."));
+            absl::StrCat(
+                "Failed to startup worker after retrying ",
+                RayConfig::instance().pop_worker_max_retries(),
+                " times. ",
+                limited ? "Check whether the container CPU quota delayed worker "
+                          "registration or the memory limit killed the worker. "
+                        : "This is most often caused by errors in the worker's "
+                          "Python environment setup. For example, pip / uv install "
+                          "failures, a broken py_executable, or a dependency conflict "
+                          "in the cluster image. ",
+                "For additional context, please look at the "
+                "raylet.err on node ",
+                self_node_id_.Hex(),
+                "."));
       } else {
         work->SetStateWaiting(cause);
       }
@@ -1128,12 +1170,11 @@ bool LocalLeaseManager::ReleaseCpuResourcesFromBlockedWorker(
   }
 
   bool cpu_resources_released = false;
-  if (worker->GetAllocatedInstances() != nullptr) {
-    for (const auto &resource_id : worker->GetAllocatedInstances()->ResourceIds()) {
+  if (const auto allocated_instances = worker->GetAllocatedInstances()) {
+    for (const auto &resource_id : allocated_instances->ResourceIds()) {
       if (IsCPUOrPlacementGroupCPUResource(resource_id)) {
-        auto cpu_instances = worker->GetAllocatedInstances()->GetDouble(resource_id);
         cluster_resource_scheduler_.GetLocalResourceManager().AddResourceInstances(
-            resource_id, cpu_instances);
+            resource_id, allocated_instances->Get(resource_id));
         cpu_resources_released = true;
 
         // Cannot break since we need to release
@@ -1157,15 +1198,16 @@ bool LocalLeaseManager::ReturnCpuResourcesToUnblockedWorker(
   }
 
   bool cpu_resources_returned = false;
-  if (worker->GetAllocatedInstances() != nullptr) {
-    for (const auto &resource_id : worker->GetAllocatedInstances()->ResourceIds()) {
+  if (const auto allocated_instances = worker->GetAllocatedInstances()) {
+    for (const auto &resource_id : allocated_instances->ResourceIds()) {
       if (IsCPUOrPlacementGroupCPUResource(resource_id)) {
-        auto cpu_instances = worker->GetAllocatedInstances()->GetDouble(resource_id);
         // Important: we allow going negative here, since otherwise you can use infinite
         // CPU resources by repeatedly blocking / unblocking a task. By allowing it to go
         // negative, at most one task can "borrow" this worker's resources.
         cluster_resource_scheduler_.GetLocalResourceManager().SubtractResourceInstances(
-            resource_id, cpu_instances, /*allow_going_negative=*/true);
+            resource_id,
+            allocated_instances->Get(resource_id),
+            /*allow_going_negative=*/true);
         cpu_resources_returned = true;
 
         // Cannot break since we need to return

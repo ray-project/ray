@@ -457,6 +457,7 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
+                             const rpc::WorkerResourceLimits &worker_resource_limits,
                              GetOrCreateRuntimeEnvCallback callback,
                              const std::string &source_process) override {
     RetryInvokeOnNotFoundWithDeadline<rpc::GetOrCreateRuntimeEnvReply>(
@@ -465,6 +466,7 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
           return TryGetOrCreateRuntimeEnv(job_id,
                                           serialized_runtime_env,
                                           runtime_env_config,
+                                          worker_resource_limits,
                                           source_process,
                                           succ_callback,
                                           fail_callback);
@@ -511,6 +513,7 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
       const JobID &job_id,
       const std::string &serialized_runtime_env,
       const rpc::RuntimeEnvConfig &runtime_env_config,
+      const rpc::WorkerResourceLimits &worker_resource_limits,
       const std::string &source_process,
       std::function<void(rpc::GetOrCreateRuntimeEnvReply)> succ_callback,
       std::function<void(ray::Status)> fail_callback) {
@@ -518,6 +521,7 @@ class HttpRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
     request.set_job_id(job_id.Hex());
     request.set_serialized_runtime_env(serialized_runtime_env);
     request.mutable_runtime_env_config()->CopyFrom(runtime_env_config);
+    request.mutable_worker_resource_limits()->CopyFrom(worker_resource_limits);
     request.set_source_process(source_process);
     std::string payload = request.SerializeAsString();
 

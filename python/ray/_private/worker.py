@@ -3919,6 +3919,12 @@ def remote(
 
     If you want to kill actors immediately, you can also call ``ray.kill(actor)``.
 
+    By default, ``num_cpus`` and ``memory`` reserve logical resources. If you
+    enable :ref:`worker container limits <worker-container-resource-limits>`
+    for ``image_uri`` workers, positive execution allocations also cap CPU
+    time and memory for the container. A zero allocation adds no limit for
+    that resource. The smallest positive CPU quota is 0.01 CPU.
+
     .. tip::
         Avoid repeatedly passing in large arguments to remote task or method calls.
 

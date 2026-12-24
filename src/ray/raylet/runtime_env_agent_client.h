@@ -26,6 +26,7 @@
 #include "ray/common/ray_config.h"
 #include "ray/util/clock.h"
 #include "src/ray/protobuf/public/runtime_environment.pb.h"
+#include "src/ray/protobuf/runtime_env_agent.pb.h"
 
 namespace ray {
 namespace raylet {
@@ -66,24 +67,31 @@ class RuntimeEnvAgentClient {
   /// \param[in] job_id The job id which the runtime env belongs to.
   /// \param[in] serialized_runtime_env The runtime
   /// environment serialized in JSON as from `RuntimeEnv::Serialize` method.
+  /// \param[in] runtime_env_config Runtime environment setup configuration.
+  /// \param[in] worker_resource_limits Per-worker limits applied only to the returned
+  /// context, leaving the cached base context intact.
   /// \param[in] callback The callback function.
   /// \param[in] source_process The caller identifier (e.g., "raylet" or
   /// "raylet_eager_install").
-  virtual void GetOrCreateRuntimeEnv(const JobID &job_id,
-                                     const std::string &serialized_runtime_env,
-                                     const rpc::RuntimeEnvConfig &runtime_env_config,
-                                     GetOrCreateRuntimeEnvCallback callback,
-                                     const std::string &source_process) = 0;
+  virtual void GetOrCreateRuntimeEnv(
+      const JobID &job_id,
+      const std::string &serialized_runtime_env,
+      const rpc::RuntimeEnvConfig &runtime_env_config,
+      const rpc::WorkerResourceLimits &worker_resource_limits,
+      GetOrCreateRuntimeEnvCallback callback,
+      const std::string &source_process) = 0;
 
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
-                             GetOrCreateRuntimeEnvCallback callback) {
+                             GetOrCreateRuntimeEnvCallback callback,
+                             const std::string &source_process = "raylet") {
     GetOrCreateRuntimeEnv(job_id,
                           serialized_runtime_env,
                           runtime_env_config,
+                          rpc::WorkerResourceLimits(),
                           std::move(callback),
-                          "raylet");
+                          source_process);
   }
 
   /// Request agent to decrease the runtime env reference. This API is not idempotent. The

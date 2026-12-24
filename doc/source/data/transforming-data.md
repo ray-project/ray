@@ -327,7 +327,7 @@ You can optionally specify logical resources per transformation by using one of 
 * `memory`: The amount of memory to use for the transformation. This is useful for avoiding out-of-memory errors by telling Ray how much memory your function uses, and preventing Ray from scheduling too many tasks on a node.
 * `resources`: A dictionary of resources to use for the transformation. This is useful for specifying custom resources.
 
-Note that these are logical resources and don't impose limits on actual physical resource usage.
+These logical resources don't impose limits on physical resource usage by default.
 
 Also, both `num_cpus` and `num_gpus` support fractional values less than 1. For example, specifying `num_cpus=0.5` on a cluster with 4 CPUs allows 8 concurrent tasks/actors to run. You can read more about resources in Ray here: {ref}`resource-requirements`.
 
