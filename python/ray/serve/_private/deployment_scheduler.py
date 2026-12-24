@@ -535,6 +535,20 @@ class DeploymentScheduler:
 
         del self._deployments[deployment_id]
 
+    def reconcile_replica_ids(
+        self, deployment_id: DeploymentID, active_replica_ids: Set[ReplicaID]
+    ) -> None:
+        """Discard stale entries before scheduling a downscale."""
+        tracked: Set[ReplicaID] = set().union(
+            self._pending_replicas[deployment_id],
+            self._launching_replicas[deployment_id],
+            self._recovering_replicas[deployment_id],
+            self._running_replicas[deployment_id],
+        )
+        for replica_id in tracked - active_replica_ids:
+            logger.warning("Discarding stale scheduler entry for %s.", replica_id)
+            self.on_replica_stopping(replica_id)
+
     def on_replica_stopping(self, replica_id: ReplicaID) -> None:
         """Called whenever a deployment replica is being stopped."""
         deployment_id = replica_id.deployment_id
