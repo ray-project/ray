@@ -304,7 +304,7 @@ async def test_pd_router_splits_generation_routes(path, split):
     async def tokenize(payload, request_path):
         return [1, 2, 3]
 
-    async def run_prefill(path, payload, token_ids, session_id):
+    async def run_prefill(path, payload, token_ids, multiplexed_model_id, session_id):
         prefills.append(path)
         return {"remote_engine_id": "prefill-1"}
 
@@ -314,7 +314,7 @@ async def test_pd_router_splits_generation_routes(path, split):
     router._tokenize = tokenize
     router._run_prefill = run_prefill
     router._pick_replica = pick_replica
-    router._build_request_headers = lambda **kwargs: {}
+    router._build_request_headers = lambda *args, **kwargs: {}
 
     async def body():
         return json.dumps(

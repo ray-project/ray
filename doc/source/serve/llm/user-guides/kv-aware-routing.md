@@ -322,14 +322,17 @@ For each chat, completions or messages request, a router replica:
 1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
 1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
 
+### Multi-LoRA and data parallel attention
+
+Prefill/decode disaggregation with `KVAwareRouter` supports {doc}`multi-LoRA <multi-lora>` and {ref}`data parallel attention <data-parallel-attention-guide>` deployments. The router tracks KV cache overlap per adapter, and selects each data-parallel rank as its own replica.
+
 ## Router availability
 
 If the ingress router fails to route a request, Ray Serve LLM can send it to an available model replica. These requests may not follow KV-aware routing, reducing cache reuse until the router recovers. Fallback is automatic. Set `RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED=1` to monitor router failures and fallback requests.
 
 ## Limitations
 
-- **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application and no LoRA- or multiplex-aware routing. See {ref}`direct-streaming-limitations`.
-- **No data-parallel deployments.** The router doesn't yet score individual data-parallel ranks. Support is planned.
+- **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application. See {ref}`direct-streaming-limitations`.
 
 ## See also
 
