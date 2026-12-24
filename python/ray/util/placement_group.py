@@ -266,6 +266,37 @@ def get_placement_group(placement_group_name: str) -> PlacementGroup:
         )
 
 
+@PublicAPI
+@client_mode_wrap
+def get_placement_group_by_id(placement_group_id: str) -> PlacementGroup:
+    """Get a placement group object by its ID.
+
+    Args:
+        placement_group_id: Hex ID of the placement group to look up.
+
+    Returns:
+        The placement group object.
+
+    Raises:
+        ValueError: If the placement group ID is empty, invalid, or not found.
+    """
+    if not placement_group_id:
+        raise ValueError("Please supply a non-empty value to get_placement_group_by_id")
+    worker = ray._private.worker.global_worker
+    worker.check_connected()
+    try:
+        pg_id = PlacementGroupID(hex_to_binary(placement_group_id))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid placement group ID: {placement_group_id}") from exc
+
+    placement_group_info = ray._private.state.state.placement_group_table(pg_id)
+    if not placement_group_info or placement_group_info.get("state") == "REMOVED":
+        raise ValueError(
+            f"Failed to look up placement group with ID: {placement_group_id}"
+        )
+    return PlacementGroup(pg_id)
+
+
 @DeveloperAPI
 @client_mode_wrap
 def placement_group_table(placement_group: PlacementGroup = None) -> dict:
