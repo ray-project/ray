@@ -619,7 +619,9 @@ def test_the_facades_warm_pool_reaches_the_node_hosts(monkeypatch) -> None:
 
         def remote(self, *args: Any) -> Any:
             sent.append(args)
-            configure = types.SimpleNamespace(remote=lambda *a: sent.append(a))
+            configure = types.SimpleNamespace(
+                remote=lambda *a, **settings: sent.append(a)
+            )
             return types.SimpleNamespace(configure=configure)
 
     node_id = "a" * 56
