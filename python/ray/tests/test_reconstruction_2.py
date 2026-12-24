@@ -603,5 +603,53 @@ def test_object_reconstruction_pending_creation(config, ray_start_cluster):
         ray.get(obj, timeout=10)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Failing on Windows.")
+def test_reexecuted_task_does_not_reuse_copy_being_freed(config, ray_start_cluster):
+    """A re-executed task must not keep a return copy whose free already arrived.
+
+    Regression test for https://github.com/ray-project/ray/issues/68241: the
+    re-executed task finds its old return copy still in plasma, but the raylet has
+    already handled the owner's free and refuses the pin. If the task reported the
+    copy anyway, the owner would record it as the primary copy, and the delayed
+    delete would leave the consumer unable to fetch it.
+    """
+    free_period_s = 20
+    config["health_check_initial_delay_ms"] = 0
+    config["free_objects_period_milliseconds"] = free_period_s * 1000
+    config["fetch_fail_timeout_milliseconds"] = 15000
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=0, _system_config=config)
+    ray.init(address=cluster.address)
+    cluster.add_node(num_cpus=1, resources={"producer": 1}, object_store_memory=10**8)
+    consumer_node = cluster.add_node(
+        num_cpus=1, resources={"consumer": 1}, object_store_memory=10**8
+    )
+    cluster.wait_for_nodes()
+
+    @ray.remote(num_cpus=0, resources={"producer": 1}, max_retries=-1)
+    def produce():
+        return np.ones(10**7, dtype=np.uint8)
+
+    @ray.remote(num_cpus=0, resources={"consumer": 1}, max_retries=-1)
+    def consume(x):
+        return x + 1
+
+    x = produce.remote()
+    y = consume.remote(x)
+    ray.wait([y], fetch_local=False)
+    # X goes out of scope while Y's lineage keeps it reconstructable. The producer's
+    # raylet handles the free at once but deletes the copy only free_period_s later.
+    del x
+
+    # Losing Y re-executes produce on the producer's node while the old copy of X is
+    # still in plasma but pending deletion.
+    cluster.remove_node(consumer_node, allow_graceful=False)
+    # Let the delayed delete run before consume is retried.
+    time.sleep(free_period_s + 5)
+    cluster.add_node(num_cpus=1, resources={"consumer": 1}, object_store_memory=10**8)
+
+    assert np.all(ray.get(y, timeout=60) == 2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
