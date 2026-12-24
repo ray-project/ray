@@ -8,16 +8,19 @@ This module encapsulates:
 """
 
 import dataclasses
+import errno
 import json
 import logging
 import os
 import posixpath
 import shutil
+import stat
 import subprocess
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ray.experimental.sandbox._internal.image_utils import is_local_image
 from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
@@ -229,30 +232,165 @@ def create_manifest(
     }
 
 
-def load_checkpoint_manifest(checkpoint_path: str) -> Tuple[Dict[str, Any], str]:
+# Caps on the checkpoint files restore reads into memory.
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_HOSTS_BYTES = 1024 * 1024
+
+
+def _check_owned(path: str, st: os.stat_result) -> None:
+    """Refuse a checkpoint entry that someone other than this user or root
+    can write.
+
+    ``StagedCheckpoint.harden_permissions`` leaves every top-level entry of a
+    checkpoint owned by the user that took it, with no group or other write
+    permission. Anything else was written or can be changed by someone else.
+    """
+    if st.st_uid not in (os.geteuid(), 0) or st.st_mode & 0o022:
+        raise SandboxError(
+            f"Refusing to restore from '{path}': it is owned by uid {st.st_uid} "
+            f"with mode {stat.filemode(st.st_mode)}. A checkpoint restores "
+            "only from files that the restoring user or root owns and that no "
+            "group or other user can write, as checkpoint() leaves them."
+        )
+
+
+def read_checkpoint_file(
+    checkpoint_path: str,
+    name: str,
+    max_bytes: int,
+    require_owned: bool = False,
+) -> Optional[bytes]:
+    """Read a regular file at the top of a checkpoint, never through a link.
+
+    Args:
+        checkpoint_path: The checkpoint directory.
+        name: The file's name in it.
+        max_bytes: The largest file to read.
+        require_owned: Also refuse a file that the restoring user or root
+            doesn't own, or that a group or other user can write.
+
+    Returns:
+        The file's contents, or None if the checkpoint has no such entry.
+
+    Raises:
+        SandboxError: If the entry is a symbolic link or not a regular file,
+            is larger than ``max_bytes``, or, with ``require_owned``, isn't
+            owned and protected as ``checkpoint()`` leaves it.
+    """
+    path = os.path.join(checkpoint_path, name)
+    try:
+        # O_NONBLOCK keeps a FIFO from stalling the open.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise SandboxError(
+                f"Refusing to restore from '{path}': it is a symbolic link."
+            ) from err
+        raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise SandboxError(
+                f"Refusing to restore from '{path}': it is not a regular file."
+            )
+        if require_owned:
+            _check_owned(path, st)
+        data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise SandboxError(
+            f"Refusing to restore from '{path}': it is larger than "
+            f"{max_bytes} bytes."
+        )
+    return data
+
+
+def checkpoint_subdir(
+    checkpoint_path: str, *names: str, require_owned: bool = False
+) -> Optional[str]:
+    """A directory inside a checkpoint, reached without following links.
+
+    Args:
+        checkpoint_path: The checkpoint directory.
+        *names: The path's components below it.
+        require_owned: Also refuse a directory on the way that the restoring
+            user or root doesn't own, or that a group or other user can
+            write.
+
+    Returns:
+        The directory's path, or None if the checkpoint has no such entry.
+
+    Raises:
+        SandboxError: If a component is a symbolic link or not a directory,
+            or, with ``require_owned``, isn't owned and protected as
+            ``checkpoint()`` leaves it.
+    """
+    path = checkpoint_path
+    for name in names:
+        path = os.path.join(path, name)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            kind = "a symbolic link" if stat.S_ISLNK(st.st_mode) else "not a directory"
+            raise SandboxError(f"Refusing to restore from '{path}': it is {kind}.")
+        if require_owned:
+            _check_owned(path, st)
+    return path
+
+
+def load_checkpoint_manifest(
+    checkpoint_path: str, require_owned: bool = False
+) -> Tuple[Dict[str, Any], str]:
     """Validate and load the manifest from a checkpoint bundle directory.
+
+    The manifest and the state directory are reached without following
+    symbolic links.
 
     Args:
         checkpoint_path: Path to the checkpoint bundle directory.
+        require_owned: Also refuse a checkpoint directory, manifest or state
+            directory that the restoring user or root doesn't own, or that a
+            group or other user can write. Restore passes it: it runs as
+            root and acts on what the checkpoint says.
 
     Returns:
         A tuple of (manifest_dict, state_dir_path).
-    """
-    manifest_file = os.path.join(checkpoint_path, "manifest.json")
-    state_dir = os.path.join(checkpoint_path, "state")
 
-    if not os.path.isfile(manifest_file):
+    Raises:
+        SandboxError: If the checkpoint is incomplete, malformed, or, with
+            ``require_owned``, writable by someone else.
+    """
+    if require_owned:
+        _check_owned(checkpoint_path, os.stat(checkpoint_path))
+    manifest_data = read_checkpoint_file(
+        checkpoint_path,
+        "manifest.json",
+        MAX_MANIFEST_BYTES,
+        require_owned=require_owned,
+    )
+    if manifest_data is None:
         raise SandboxError(
             f"Missing manifest.json in checkpoint directory '{checkpoint_path}'."
         )
-    if not os.path.isdir(state_dir):
+    state_dir = checkpoint_subdir(checkpoint_path, "state", require_owned=require_owned)
+    if state_dir is None:
         raise SandboxError(
             f"Missing state directory in checkpoint directory '{checkpoint_path}'."
         )
-
-    with open(manifest_file, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-
+    try:
+        manifest = json.loads(manifest_data.decode("utf-8"))
+    except ValueError as err:
+        raise SandboxError(
+            f"Malformed manifest.json in checkpoint directory '{checkpoint_path}': "
+            f"{err}"
+        ) from err
+    if not isinstance(manifest, dict):
+        raise SandboxError(
+            f"Malformed manifest.json in checkpoint directory '{checkpoint_path}'."
+        )
     return manifest, state_dir
 
 
@@ -277,11 +415,14 @@ def _same_saved_value(field: str, override: Any, recorded: Any) -> bool:
     """Whether a restore override means the value the checkpoint recorded.
 
     A size and a path have more than one spelling: ``disk=67108864`` is
-    ``disk="64Mi"``, and ``workdir="/workspace/"`` is ``workdir="/workspace"``.
+    ``disk="64Mi"``, ``workdir="/workspace/"`` is ``workdir="/workspace"``,
+    and a local image archive is recorded by its absolute path.
     """
     if override == recorded:
         return True
     try:
+        if field == "image" and is_local_image(override) and is_local_image(recorded):
+            return os.path.abspath(override) == os.path.abspath(recorded)
         if field == "disk":
             return (parse_memory_bytes(override) or 0) == (
                 parse_memory_bytes(recorded) or 0
