@@ -1,9 +1,9 @@
 import argparse
 import functools
 import uuid
-from typing import Callable, List
+from typing import Callable, List, Optional
 
-from benchmark import Benchmark
+from benchmark import Benchmark, BenchmarkMetric
 
 import ray
 from ray.data import DataContext, SaveMode
@@ -83,12 +83,13 @@ def main(args):
         consume_fn = get_consume_fn(args)
 
         ds = read_fn([args.path] * args.sf)
-        consume_fn(ds)
+        num_rows = consume_fn(ds)
 
         # Report arguments for the benchmark.
         return {
             **vars(args),
             "use_datasource_v2": DataContext.get_current().use_datasource_v2,
+            BenchmarkMetric.NUM_ROWS: num_rows,
         }
 
     if args.write_delta and args.write_delta_mode == "overwrite":
@@ -121,12 +122,16 @@ def get_read_fn(args: argparse.Namespace) -> Callable[[List[str]], ray.data.Data
     return functools.partial(read_fn, memory=args.memory)
 
 
-def get_consume_fn(args: argparse.Namespace) -> Callable[[ray.data.Dataset], None]:
+def get_consume_fn(
+    args: argparse.Namespace,
+) -> Callable[[ray.data.Dataset], Optional[int]]:
     if args.iter_bundles:
 
         def consume_fn(ds):
-            for _ in ds.iter_internal_ref_bundles():
-                pass
+            # Block metadata carries the row count, so a read that drops or
+            # repeats rows shows up in the result without fetching a block.
+            counts = [b.num_rows() for b in ds.iter_internal_ref_bundles()]
+            return None if None in counts else sum(counts)
 
     elif args.iter_batches:
 
