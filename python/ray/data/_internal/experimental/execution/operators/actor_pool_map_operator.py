@@ -1436,10 +1436,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         and the sizes are estimates.
 
         Each stuck actor is granted the shortfall plus one output from its
-        node's free object store and its peers' unused budget
-        (``HeadroomFunding.WITHIN_NODE_BUDGET``). Only if no stuck actor
-        anywhere could be granted that way, one stuck actor per node is granted
-        what's left unbacked, on a node where no actor holds such a grant yet: a
+        node's free object store, then its peers' unused budget
+        (``HeadroomFunding.WITHIN_NODE_BUDGET``). On a node where neither can
+        fund any stuck actor and no actor holds such a grant yet, one stuck
+        actor is granted the rest unbacked, accepting the risk of a spill: a
         node full of stuck actors then works through them one at a time instead
         of spilling for all of them. A grant is given back once its
         actor has no tasks in flight, and admission leaves grants out
@@ -1472,9 +1472,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 )
                 stuck.append((node_id, actor_id, num_bytes))
 
+        nodes_with_grant = {
+            node_id
+            for node_id, states in pool.alive_actor_states_by_node().items()
+            if any(pool.holds_headroom(actor_id, reason) for actor_id in states)
+        }
         granted = False
-        for _, actor_id, num_bytes in stuck:
-            granted |= (
+        for node_id, actor_id, num_bytes in stuck:
+            if (
                 pool.grant_output_headroom(
                     actor_id,
                     reason=reason,
@@ -1483,15 +1488,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     funding=HeadroomFunding.WITHIN_NODE_BUDGET,
                 )
                 > 0
-            )
-        if granted:
-            return True
+            ):
+                nodes_with_grant.add(node_id)
+                granted = True
 
-        nodes_with_grant = {
-            node_id
-            for node_id, states in pool.alive_actor_states_by_node().items()
-            if any(pool.holds_headroom(actor_id, reason) for actor_id in states)
-        }
         for node_id, actor_id, num_bytes in stuck:
             if node_id in nodes_with_grant:
                 continue
