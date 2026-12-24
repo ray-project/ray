@@ -23,8 +23,8 @@ class Distribution(abc.ABC):
         >>> action_logits = model(torch.Tensor([[1]]))
         >>> action_dist = TorchCategorical.from_logits(action_logits)
         >>> action = action_dist.sample()
-        >>> # Create another distribution from a dummy Tensor
-        >>> action_dist2 = TorchCategorical.from_logits(torch.Tensor([0]))
+        >>> # Create a uniform distribution over the same actions
+        >>> action_dist2 = TorchCategorical.from_logits(torch.zeros_like(action_logits))
         >>> # Compute some common metrics
         >>> logp = action_dist.logp(action)
         >>> kl = action_dist.kl(action_dist2)
