@@ -4,12 +4,14 @@ its blocked downscales for the upscales that did not fit."""
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from typing import (
     AbstractSet,
     Dict,
     Hashable,
     Iterable,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -89,6 +91,31 @@ class LedgerPlacement(Protocol):
         ...
 
 
+@dataclass
+class _RoomDonor:
+    """A blocked op while ``make_room`` picks which of its actors to remove."""
+
+    op: ExperimentalActorPoolMapOperator
+    # The most actors it may lose this tick.
+    most: int
+    # Its actors above the fewest it needs, before the downscale.
+    num_spare: int
+    # Its actors left on each node.
+    serving_by_node: CountByNode
+    # The node of each actor to remove.
+    removed: List[NodeIdStr] = field(default_factory=list)
+
+    def spare_share(self) -> float:
+        """Return the share of its remaining actors the op can spare."""
+        left = max(1, sum(self.serving_by_node.values()))
+        return (self.num_spare - len(self.removed)) / left
+
+    def remove(self, node_id: NodeIdStr, *, count: int) -> None:
+        """Remove ``count`` of the op's actors from ``node_id``."""
+        self.removed.extend([node_id] * count)
+        self.serving_by_node[node_id] = self.serving_by_node.get(node_id, 0) - count
+
+
 class ConstraintAwareCapacityLedger:
     """Free capacity for one tick's decisions, and where each one adds or
     removes actors, in three phases:
@@ -96,8 +123,8 @@ class ConstraintAwareCapacityLedger:
     1. Upscales (``grant_op_up_to``) spend free capacity in priority order, so
        no upscale this tick takes capacity another one was granted. The part
        of an upscale that does not fit is its shortfall.
-    2. Blocked downscales (``make_room``) remove actors where the
-       shortfalls would then fit. The first downscale ends phase 1.
+    2. Blocked downscales (``make_room``) share the removal of actors where
+       the shortfalls would then fit. The first downscale ends phase 1.
     3. Other downscales (``place_downscale``: idle ops, completed ops'
        pools) prefer nodes where an upscale still short would then fit.
 
@@ -294,70 +321,113 @@ class ConstraintAwareCapacityLedger:
     # --- making room ----------------------------------------------------------
 
     def make_room(
-        self, op: ExperimentalActorPoolMapOperator, request: ActorPoolScalingRequest
-    ) -> Optional[ScaleDownRequest]:
-        """Remove up to ``-request.delta`` of ``op``'s actors to make room for
-        the upscales that did not fit, as a request naming the node of each,
-        or None if removing ``op``'s actors makes room for none. The pool
-        picks which of ``op``'s actors on each node goes.
+        self,
+        requests: Mapping[ExperimentalActorPoolMapOperator, ActorPoolScalingRequest],
+        *,
+        num_spare_by_op: Mapping[ExperimentalActorPoolMapOperator, int],
+    ) -> Dict[ExperimentalActorPoolMapOperator, ScaleDownRequest]:
+        """Remove the blocked ops' actors to make room for the upscales that
+        did not fit. The pool picks which of an op's actors on each node goes.
 
         We fit the missing actors one at a time, in the order their ops won
-        room. Each missing actor tries nodes in the order placement would put
-        it there (``rank_nodes``), so the room is where the next tick places
-        it. On each node, we remove only enough of ``op``'s actors for one
-        missing actor to fit there. Freeing CPUs does not help an actor that
-        also needs a GPU when the node's GPU is busy.
+        room. The blocked op with the largest share of spare actors makes room
+        for the next one. An op that is close to the fewest actors it needs
+        then keeps them while another has more to spare. One op makes all the
+        room for a missing actor.
 
-        The first call adds the room that draining actors will free. That way
-        we do not remove more actors for room a drain already makes. If an
-        upscale took a draining actor back this tick, its room stays busy.
+        Each missing actor tries nodes in the order placement would put it
+        there (``rank_nodes``), so the room is where the next tick places it.
+        On each node, we remove only enough actors for one missing actor to fit
+        there. Freeing CPUs does not help an actor that also needs a GPU when
+        the node's GPU is busy.
+
+        We count the room that draining actors will free. That way we do not
+        remove more actors for room a drain already makes. If an upscale took a
+        draining actor back this tick, its room stays busy.
+
+        Args:
+            requests: Each blocked op's downscale. Its delta is the most actors
+                to remove. On a tie, the op listed first goes first.
+            num_spare_by_op: The actors each blocked op has above the fewest
+                it needs. The step can keep its request smaller.
+
+        Returns:
+            Each op's downscale, naming the node of each actor to remove. An op
+            that makes no room is missing.
         """
-        nodes = self._nodes_to_free(op, most=-request.delta)
-        if not nodes:
-            return None
-        return ScaleDownRequest.on_nodes(
-            nodes, force=request.force, reason=request.reason
-        )
-
-    def _nodes_to_free(
-        self, op: ExperimentalActorPoolMapOperator, *, most: int
-    ) -> List[NodeIdStr]:
-        """The node of each of ``op``'s actors ``make_room`` removes."""
         self._finish_upscales()
-        per_actor = op.actor_pool.per_actor_resource_usage()
-        serving_left = _num_serving_actors_by_node(op)
-        nodes_to_free: List[NodeIdStr] = []
+        donors = [
+            _RoomDonor(
+                op=op,
+                most=-request.delta,
+                num_spare=num_spare_by_op[op],
+                serving_by_node=_num_serving_actors_by_node(op),
+            )
+            for op, request in requests.items()
+        ]
         for unmet_op in self._num_unmet_actors_by_op:
-            unmet_per_actor = unmet_op.actor_pool.per_actor_resource_usage()
             nodes = self._placement.rank_nodes(
                 unmet_op, self._capacity.schedulable_nodes_by_op.get(unmet_op, ())
             )
+            while self._num_unmet_actors_by_op[unmet_op] > 0:
+                if not self._make_room_for_one(
+                    unmet_op=unmet_op, nodes=nodes, donors=donors
+                ):
+                    break
+                self._num_unmet_actors_by_op[unmet_op] -= 1
+        return {
+            donor.op: ScaleDownRequest.on_nodes(
+                donor.removed,
+                force=requests[donor.op].force,
+                reason=requests[donor.op].reason,
+            )
+            for donor in donors
+            if donor.removed
+        }
+
+    def _make_room_for_one(
+        self,
+        *,
+        unmet_op: ExperimentalActorPoolMapOperator,
+        nodes: Sequence[NodeIdStr],
+        donors: Sequence["_RoomDonor"],
+    ) -> bool:
+        """Remove one donor's actors from a node so that one more of
+        ``unmet_op``'s actors fits there.
+
+        Args:
+            unmet_op: The op whose upscale did not fit.
+            nodes: The nodes it may run on, best first.
+            donors: The blocked ops. The chosen one is updated in place.
+
+        Returns:
+            Whether a donor made the room.
+        """
+        unmet_per_actor = unmet_op.actor_pool.per_actor_resource_usage()
+        for donor in sorted(donors, key=_RoomDonor.spare_share, reverse=True):
+            per_actor = donor.op.actor_pool.per_actor_resource_usage()
             for node_id in nodes:
-                while self._num_unmet_actors_by_op[unmet_op] > 0:
-                    room = self.free.get(node_id, ExecutionResources.zero())
-                    cost = _actors_to_fit(
-                        room=room,
-                        per_actor=per_actor,
-                        unmet_per_actor=unmet_per_actor,
-                    )
-                    if cost is None or cost > serving_left.get(node_id, 0):
-                        break
-                    if len(nodes_to_free) + cost > most:
-                        return nodes_to_free
-                    nodes_to_free.extend([node_id] * cost)
-                    serving_left[node_id] = serving_left.get(node_id, 0) - cost
-                    self.free[node_id] = room.add(per_actor.scale(cost)).subtract(
-                        unmet_per_actor
-                    )
-                    self._num_unmet_actors_by_op[unmet_op] -= 1
-        return nodes_to_free
+                room = self.free.get(node_id, ExecutionResources.zero())
+                cost = _actors_to_fit(
+                    room=room, per_actor=per_actor, unmet_per_actor=unmet_per_actor
+                )
+                if cost is None or cost > donor.serving_by_node.get(node_id, 0):
+                    continue
+                if cost > donor.most - len(donor.removed):
+                    break
+                donor.remove(node_id, count=cost)
+                self.free[node_id] = room.add(per_actor.scale(cost)).subtract(
+                    unmet_per_actor
+                )
+                return True
+        return False
 
     def place_downscale(
         self, op: ExperimentalActorPoolMapOperator, request: ActorPoolScalingRequest
     ) -> Optional[ScaleDownRequest]:
         """Place a downscale that isn't making room (an idle op, or a
         completed op releasing its pool), or None if it finds no actor to
-        remove. Call it after every ``make_room``: it prefers the nodes where
+        remove. Call it after ``make_room``: it prefers the nodes where
         the upscales still short this tick would fit once ``op``'s actors
         there are gone."""
         self._finish_upscales()

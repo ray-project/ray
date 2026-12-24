@@ -80,3 +80,6 @@ class OpDecision:
     # [Logging Only] Actors an upscale wanted that free capacity could not hold this tick,
     # for the decision log. The ledger tracks what is still short itself.
     unmet: int = 0
+    # On a downscale: the actors the op has above the fewest it needs. The
+    # step can make the request smaller.
+    num_spare: int = 0

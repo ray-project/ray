@@ -199,8 +199,10 @@ class SizingPolicy:
            (``ConstraintAwareCapacityLedger.make_room``). Its actors have
            queued work, so removing them when no op needs the room only
            costs drains, and they are needed again once the consumer speeds
-           up. Every upscale's ``unmet`` part is known by then. Blocked ops share the room still needed, so two of
-           them do not both make the same room. Its request names the nodes
+           up. Every upscale's ``unmet`` part is known by then. The blocked
+           ops are placed together: the one with the largest share of spare
+           actors goes next, so an op close to its floor keeps its actors,
+           and two of them do not make the same room. Its request names the nodes
            to remove actors from, where the room helps. It waits until the allocation
            has not changed for ``SIZER_ALLOCATION_SETTLE_S``: while the cluster
            adds nodes, the short upscalers may fit on them. A blocked op that
@@ -241,10 +243,20 @@ class SizingPolicy:
             """
             return (_RULE_RANK[wanted[op].rule], -severity.get(op, 0.0), order[op])
 
-        decisions: OpDecisions = {
-            op: self._fit_to_ledger(op=op, decision=wanted[op], ctx=ctx)
-            for op in sorted(wanted, key=priority)
-        }
+        ordered = sorted(wanted, key=priority)
+        blocked = [op for op in ordered if wanted[op].rule is OpRule.DOWNSCALE_BLOCKED]
+        decisions: OpDecisions = {}
+        for op in ordered:
+            if op in decisions:
+                continue
+            if op in blocked:
+                # Blocked ops are next to each other in the order, so deciding
+                # them all at the first one keeps it.
+                decisions.update(
+                    self._make_room(wanted={b: wanted[b] for b in blocked}, ctx=ctx)
+                )
+            else:
+                decisions[op] = self._fit_to_ledger(op=op, decision=wanted[op], ctx=ctx)
         for op, decision in decisions.items():
             if decision.rule in STEP_RULE_DIRECTION and decision.request is not None:
                 size = op.actor_pool.committed_size()
@@ -270,9 +282,9 @@ class SizingPolicy:
         ctx: DecisionContext,
     ) -> OpDecision:
         """``decision`` fitted to the tick's ledger, by its rule: an upscale is
-        cut to the capacity left, a blocked downscale goes where it makes room
-        (or becomes an idle downscale), and every request gets its nodes.
-        ``decide`` calls it for each op in priority order."""
+        cut to the capacity left, and every request gets its nodes. ``decide``
+        calls it for each op in priority order, except the blocked ones
+        (``_make_room``)."""
         match decision.rule:
             case (
                 OpRule.UPSCALE_TO_MIN
@@ -282,39 +294,48 @@ class SizingPolicy:
                 | OpRule.UPSCALE_BUSY
             ):
                 return _grant_upscale(op=op, decision=decision, ctx=ctx)
-            case OpRule.DOWNSCALE_BLOCKED:
-                return self._make_room(op=op, decision=decision, ctx=ctx)
             case OpRule.DOWNSCALE_IDLE | OpRule.RELEASE_POOL:
                 return _place_downscale(op=op, decision=decision, ctx=ctx)
             case OpRule.NONE:
                 return decision
         raise AssertionError(f"{op.name}: unknown rule {decision.rule}")
 
-    def _make_room(
-        self,
-        *,
-        op: "ExperimentalActorPoolMapOperator",
-        decision: OpDecision,
-        ctx: DecisionContext,
-    ) -> OpDecision:
-        """A blocked op's downscale, on the nodes where removing its actors
-        makes room for the upscales that did not fit. If that makes no room,
-        the op may still downscale as idle."""
-        request = decision.request
-        if request is None:
-            return decision
-        assert request.delta < 0, f"{op.name}: blocked op upscales {request}"
-        placed = ctx.capacity.make_room(op, request)
-        if placed is not None:
-            return OpDecision(decision.rule, placed)
-        logger.debug(
-            "SizingPolicy: %s not downscaled as blocked: no short "
-            "upscaler would fit where it frees actors",
-            op.name,
+    def _make_room(self, *, wanted: OpDecisions, ctx: DecisionContext) -> OpDecisions:
+        """Place the blocked ops' downscales together, on the nodes where
+        removing their actors makes room for the upscales that did not fit.
+        An op that makes no room may still downscale as idle.
+
+        Args:
+            wanted: Each blocked op's decision, in priority order.
+            ctx: This tick's context.
+
+        Returns:
+            Each blocked op's placed decision, in the same order.
+        """
+        requests: Dict["ExperimentalActorPoolMapOperator", ActorPoolScalingRequest] = {}
+        for op, decision in wanted.items():
+            request = decision.request
+            assert (
+                request is not None and request.delta < 0
+            ), f"{op.name}: blocked op wants {request}"
+            requests[op] = request
+        placed = ctx.capacity.make_room(
+            requests, num_spare_by_op={op: d.num_spare for op, d in wanted.items()}
         )
-        return _place_downscale(
-            op=op, decision=self._downscale_idle(op=op, ctx=ctx), ctx=ctx
-        )
+        decisions: OpDecisions = {}
+        for op, decision in wanted.items():
+            if op in placed:
+                decisions[op] = OpDecision(decision.rule, placed[op])
+                continue
+            logger.debug(
+                "SizingPolicy: %s not downscaled as blocked: no short "
+                "upscaler would fit where it frees actors",
+                op.name,
+            )
+            decisions[op] = _place_downscale(
+                op=op, decision=self._downscale_idle(op=op, ctx=ctx), ctx=ctx
+            )
+        return decisions
 
     def record_landed_upscales(
         self,
@@ -517,7 +538,8 @@ class SizingPolicy:
                     else OpDecision(OpRule.NONE)
                 )
             case Direction.DOWN:
-                delta = max(delta, pool.min_size() - cur_size, floor - cur_size)
+                num_spare = cur_size - max(pool.min_size(), floor)
+                delta = max(delta, -num_spare)
                 if delta >= 0:
                     return OpDecision(OpRule.NONE)
                 return OpDecision(
@@ -525,6 +547,7 @@ class SizingPolicy:
                     ActorPoolScalingRequest.downscale(
                         delta=delta, force=True, reason=reason
                     ),
+                    num_spare=num_spare,
                 )
         raise AssertionError(f"unknown direction for {direction} to scale")
 

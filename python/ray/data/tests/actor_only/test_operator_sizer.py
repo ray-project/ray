@@ -2117,8 +2117,9 @@ def test_make_room_frees_the_node_placement_ranks_first():
 
     assert _granted(ledger, short, 1) == 0
     assert ledger.make_room(
-        blocked, ActorPoolScalingRequest.downscale(delta=-2, force=True)
-    ) == ScaleDownRequest.on_nodes(["n2"], force=True)
+        {blocked: ActorPoolScalingRequest.downscale(delta=-2, force=True)},
+        num_spare_by_op={blocked: 2},
+    ) == {blocked: ScaleDownRequest.on_nodes(["n2"], force=True)}
 
 
 def test_next_and_prev_actor_pool_ops_look_through_non_pool_ops():
