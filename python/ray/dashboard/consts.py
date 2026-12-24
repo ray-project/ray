@@ -86,6 +86,10 @@ DASHBOARD_METRIC_PORT = env_integer("DASHBOARD_METRIC_PORT", 44227)
 # for backward compatibility for user-customized dashboards that might rely on it
 NODE_TAG_KEYS = ["ip", "Version", "SessionName", "IsHeadNode", "RayNodeType"]
 GPU_TAG_KEYS = NODE_TAG_KEYS + ["GpuDeviceName", "GpuIndex", "GpuUuid"]
+GPU_ECC_ERRORS_TAG_KEYS = GPU_TAG_KEYS + ["ErrorType", "Counter"]
+GPU_RETIRED_PAGES_TAG_KEYS = GPU_TAG_KEYS + ["Cause"]
+GPU_REMAPPED_ROWS_TAG_KEYS = GPU_TAG_KEYS + ["ErrorType"]
+GPU_CLOCK_EVENT_REASON_TAG_KEYS = GPU_TAG_KEYS + ["Reason"]
 NPU_TAG_KEYS = NODE_TAG_KEYS + [
     "NpuDeviceName",
     "NpuIndex",
