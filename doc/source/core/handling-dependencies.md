@@ -592,6 +592,8 @@ The `runtime_env` is a Python dictionary or a {class}`ray.runtime_env.RuntimeEnv
   - Configure rootful Podman. Ray requires this mode because it uses the host network, PID, and IPC namespaces for worker containers.
   - If Ray runs as a non-root user, configure a `podman` wrapper that invokes rootful Podman with narrowly scoped `sudo` permission and removes the rootless-only `--userns=keep-id` argument. The wrapper must preserve all other arguments exactly.
   - Allow outbound network access from the worker so Podman can pull the requested image.
+  - If the wrapper limits which `podman` subcommands `sudo` allows, also allow `podman ps` and `podman rm`. Ray removes a worker's container when the worker doesn't register with the raylet within `worker_register_timeout_seconds`. Ray also removes the worker containers that earlier Ray sessions left on a node when it starts there.
+  - Run one Ray cluster per node. When Ray starts on a node, it removes every worker container from other Ray sessions in the same Podman container store, including the containers of another Ray cluster running on that node.
 
 - `config` (dict | {class}`ray.runtime_env.RuntimeEnvConfig <ray.runtime_env.RuntimeEnvConfig>`): Configuration for the runtime environment, as either a dict or a `RuntimeEnvConfig`. It supports the following fields:
 

@@ -509,6 +509,47 @@ TEST(RuntimeEnvAgentClientTest, DeleteRuntimeEnvIfPossibleOK) {
   ASSERT_EQ(called_times, 1);
 }
 
+TEST(RuntimeEnvAgentClientTest, RemoveWorkerContainerSendsWorkerIdAndRuntimeEnv) {
+  int port = GetFreePort();
+  const WorkerID worker_id = WorkerID::FromRandom();
+  std::atomic<int> received_requests = 0;
+  HttpServerThread http_server_thread(
+      [&](const http::request<http::string_body> &request,
+          http::response<http::string_body> &response) {
+        ASSERT_EQ(request.target(), "/remove_worker_container");
+        rpc::RemoveWorkerContainerRequest req;
+        ASSERT_TRUE(req.ParseFromString(request.body()));
+        ASSERT_EQ(req.worker_id(), worker_id.Hex());
+        ASSERT_EQ(req.serialized_runtime_env(), "serialized_runtime_env");
+        received_requests++;
+
+        rpc::RemoveWorkerContainerReply reply;
+        reply.set_status(rpc::AGENT_RPC_STATUS_OK);
+        response.body() = reply.SerializeAsString();
+        response.content_length(response.body().size());
+        response.result(http::status::ok);
+      },
+      "127.0.0.1",
+      port);
+  http_server_thread.start();
+
+  instrumented_io_context ioc;
+
+  auto client =
+      raylet::RuntimeEnvAgentClient::Create(ioc,
+                                            "127.0.0.1",
+                                            port,
+                                            delay_after(ioc),
+                                            clock,
+                                            /*agent_register_timeout_ms=*/10000,
+                                            /*agent_manager_retry_interval_ms=*/100);
+
+  client->RemoveWorkerContainer(worker_id, "serialized_runtime_env");
+
+  ioc.run();
+  ASSERT_EQ(received_requests, 1);
+}
+
 TEST(RuntimeEnvAgentClientTest, DeleteRuntimeEnvIfPossibleApplicationError) {
   int port = GetFreePort();
   HttpServerThread http_server_thread(
