@@ -175,6 +175,38 @@ def test_concurrent_worker_limits_share_only_the_base_context(agent, monkeypatch
     assert cached.container["run_options"] == []
 
 
+def test_limited_setup_failure_is_cached_per_env_and_controllers(agent, monkeypatch):
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", AsyncMock()
+    )
+    monkeypatch.setattr(
+        runtime_env_agent.runtime_env_consts, "RUNTIME_ENV_RETRY_TIMES", 1
+    )
+
+    async def run():
+        image_uri._create_impl.side_effect = RuntimeError("bad image")
+        for size in (256, 512):
+            reply = await agent.GetOrCreateRuntimeEnv(_request(memory_bytes=size << 20))
+            assert reply.status == rpc.AGENT_RPC_STATUS_FAILED
+            assert "bad image" in reply.error_message
+        image_uri._create_impl.assert_awaited_once()
+
+        image_uri._create_impl.side_effect = None
+        other = _request(memory_bytes=256 << 20)
+        other.serialized_runtime_env = RuntimeEnv(image_uri="other:latest").serialize()
+        cpu = _request(cpu_period_us=100000, cpu_quota_us=50000)
+        for request in (other, _request(), cpu):
+            reply = await agent.GetOrCreateRuntimeEnv(request)
+            assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+        # Evicting the successful base env must not revive the old failure.
+        for request in (_request(), cpu):
+            await agent.DeleteRuntimeEnvIfPossible(request)
+        reply = await agent.GetOrCreateRuntimeEnv(_request(memory_bytes=256 << 20))
+        assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+
+    asyncio.run(run())
+
+
 def test_timeout_does_not_cancel_shared_podman_check(agent, monkeypatch):
     async def run():
         finish = asyncio.Event()
@@ -224,6 +256,36 @@ def test_podman_probe_and_setup_share_timeout(agent, monkeypatch):
     assert request.serialized_runtime_env not in agent._env_cache
     assert request.serialized_runtime_env not in agent._reference_table.runtime_env_refs
     image_uri._create_impl.assert_awaited_once()
+
+    # A short request deadline doesn't make the environment invalid.
+    request.runtime_env_config.setup_timeout_seconds = 3
+    image_uri._create_impl.side_effect = None
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(request))
+    assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
+
+
+def test_setup_timeout_excludes_env_lock_wait(agent, monkeypatch):
+    monkeypatch.setattr(
+        runtime_env_agent, "validate_worker_resource_limits_support", AsyncMock()
+    )
+    monkeypatch.setattr(
+        runtime_env_agent.runtime_env_consts, "RUNTIME_ENV_RETRY_TIMES", 1
+    )
+    request = _request(memory_bytes=256 << 20)
+    request.runtime_env_config.setup_timeout_seconds = 2
+    clock = Mock(wraps=runtime_env_agent.time)
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(runtime_env_agent, "time", clock)
+
+    async def acquire():
+        # Another request holds the env lock longer than our setup budget.
+        clock.monotonic.return_value = 3
+
+    lock = AsyncMock()
+    lock.__aenter__.side_effect = acquire
+    agent._env_locks[request.serialized_runtime_env] = lock
+    reply = asyncio.run(agent.GetOrCreateRuntimeEnv(request))
+    assert reply.status == rpc.AGENT_RPC_STATUS_OK, reply.error_message
 
 
 def test_eager_env_checks_missing_controllers_once(agent, monkeypatch):

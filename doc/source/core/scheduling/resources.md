@@ -174,10 +174,16 @@ Besides resource requirements, you can specify a runtime environment for a task 
 
 To enable experimental limits, set `RAY_worker_resource_limits_enabled=1` on each node before starting Ray. This setting applies only to tasks and actors whose runtime environment specifies `image_uri`. Ray still schedules them using logical resources. It also applies their CPU and memory allocations as Linux control group (cgroup) limits on the worker container.
 
-For example, with `num_cpus=0.5` and `memory=256 * 1024 * 1024`, the container gets half a CPU's worth of processing time and a 256 MiB memory limit. The memory limit covers the whole container, including worker startup. Setting `num_cpus=0` or `memory=0` adds no limit for that resource. An actor that reserves a CPU only for scheduling gets no CPU quota.
+For example, with `num_cpus=0.5` and `memory=256 * 1024 * 1024`, the container gets half a CPU's worth of processing time and a 256 MiB memory limit. Setting `num_cpus=0` or `memory=0` adds no limit for that resource. An actor that reserves a CPU only for scheduling gets no CPU quota.
+
+Ray can reuse an idle worker only if its CPU and memory limits match the new request. Using many different limits can increase the number of containers Ray starts.
 
 In addition to the {ref}`Podman prerequisites for image_uri <runtime-environments-api-ref>`, Podman needs access to the requested `cpu` and `memory` controllers through `cgroupfs`. Rootful Podman can use cgroup v1 or v2. Rootless Podman requires cgroup v2 with the requested controllers delegated to the Podman user. Runtime environment setup fails if Podman can't enforce the limits.
 
 :::{caution}
-Worker containers use a 100 ms CPU period. With container limits enabled, Ray rejects positive CPU allocations below 0.01 CPU during runtime environment setup. Quotas below one CPU can slow imports, so Ray allows up to twice the configured worker registration timeout. If workers still time out, increase the CPU allocation or set `RAY_worker_register_timeout_seconds` before starting Ray.
+Linux throttles a worker that uses up its CPU quota until the next 100 ms period. Ray rejects positive CPU allocations below 0.01 CPU. Small quotas can slow imports, so Ray allows up to twice the configured worker registration timeout. If workers still time out, increase the CPU allocation or set `RAY_worker_register_timeout_seconds` before starting Ray.
+
+Budget memory for the entire container, including worker startup. Linux can charge shared memory pages to the worker when it writes objects to the Plasma store through `ray.put()` or returns large results. The charge can vary when the store reuses pages. Ray sets Podman's `--memory` option and leaves swap at the Podman default.
+
+If Linux can't reclaim enough memory, it can kill the worker. Ray may report a registration timeout during startup or a worker crash during execution. Check the container's out-of-memory events and increase `memory` if necessary.
 :::

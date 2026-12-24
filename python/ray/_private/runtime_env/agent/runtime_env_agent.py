@@ -421,6 +421,10 @@ class RuntimeEnvAgent:
         # Cache the results of creating envs to avoid repeatedly calling into
         # conda and other slow calls.
         self._env_cache: Dict[str, CreatedEnvResult] = dict()
+        # A failed container setup can be specific to the requested controllers.
+        self._limited_setup_failures: Dict[
+            str, Dict[FrozenSet[str], CreatedEnvResult]
+        ] = {}
         # Maps a serialized runtime env to a lock that is used
         # to prevent multiple concurrent installs of the same env.
         self._env_locks: Dict[str, asyncio.Lock] = dict()
@@ -538,6 +542,20 @@ class RuntimeEnvAgent:
                 )
             else:
                 delete_runtime_env()
+
+    def _cache_limited_failure(self, env: str, failure: CreatedEnvResult) -> None:
+        failures = self._limited_setup_failures.setdefault(env, {})
+        failures[failure.checked_controllers] = failure
+
+        def expire():
+            failures.pop(failure.checked_controllers, None)
+            # A successful setup may have replaced this set of failures.
+            if not failures and self._limited_setup_failures.get(env) is failures:
+                del self._limited_setup_failures[env]
+
+        asyncio.get_running_loop().call_later(
+            runtime_env_consts.BAD_RUNTIME_ENV_CACHE_TTL_SECONDS, expire
+        )
 
     async def _validate_worker_limits(self, limits, timeout) -> FrozenSet[str]:
         if not (limits.cpu_period_us or limits.cpu_quota_us or limits.memory_bytes):
@@ -682,7 +700,7 @@ class RuntimeEnvAgent:
             runtime_env: RuntimeEnv,
             setup_timeout_seconds: Optional[float],
             runtime_env_config: RuntimeEnvConfig,
-        ) -> Tuple[bool, Optional[str], Optional[str], float]:
+        ) -> Tuple[bool, Optional[str], Optional[str], float, bool]:
             """Create runtime env with retry times. This function won't raise exceptions."""
             self._logger.info(
                 f"Creating runtime env: {redacted_serialized_env} "
@@ -691,6 +709,7 @@ class RuntimeEnvAgent:
             )
             num_retries = runtime_env_consts.RUNTIME_ENV_RETRY_TIMES
             error_message = None
+            timed_out = False
             base_serialized_context = None
             attempt_start = time.monotonic()
             for i in range(num_retries):
@@ -720,7 +739,8 @@ class RuntimeEnvAgent:
                     error_message = "".join(
                         traceback.format_exception(type(e), e, e.__traceback__)
                     )
-                    if isinstance(e, asyncio.TimeoutError):
+                    timed_out = isinstance(e, asyncio.TimeoutError)
+                    if timed_out:
                         hint = (
                             f"Failed to install runtime_env within the "
                             f"timeout of {setup_timeout_seconds} seconds. Consider "
@@ -738,9 +758,9 @@ class RuntimeEnvAgent:
                     "runtime_env creation failed %d times, giving up.",
                     num_retries,
                 )
-                return False, None, error_message, attempt_start
+                return False, None, error_message, attempt_start, timed_out
             else:
-                return True, base_serialized_context, None, attempt_start
+                return True, base_serialized_context, None, attempt_start, False
 
         try:
             serialized_env = request.serialized_runtime_env
@@ -765,9 +785,11 @@ class RuntimeEnvAgent:
             runtime_env_config = RuntimeEnvConfig.from_proto(request.runtime_env_config)
             timeout = runtime_env_config["setup_timeout_seconds"]
             setup_timeout_seconds = None if timeout == -1 else timeout
+            check_start = time.monotonic()
             controllers = await self._validate_worker_limits(
                 request.worker_resource_limits, setup_timeout_seconds
             )
+            check_duration = time.monotonic() - check_start
         except (ValueError, RuntimeError) as e:
             return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                 status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,
@@ -790,6 +812,10 @@ class RuntimeEnvAgent:
         try:
             async with self._env_locks[serialized_env]:
                 result = self._env_cache.get(serialized_env)
+                if result is None and controllers:
+                    result = self._limited_setup_failures.get(serialized_env, {}).get(
+                        controllers
+                    )
                 # Eager installation may have discovered the image without
                 # exercising the controllers needed by this worker.
                 if result and (
@@ -816,12 +842,10 @@ class RuntimeEnvAgent:
                         self._logger.info(f"Sleeping for {SLEEP_FOR_TESTING_S}s.")
                         time.sleep(int(SLEEP_FOR_TESTING_S))
 
-                    # Deduct Podman validation from the per-attempt budget
-                    # without changing the normal runtime env retry policy.
+                    # Charge the Podman check, excluding time waiting for the env lock.
                     if controllers and setup_timeout_seconds is not None:
                         setup_timeout_seconds = max(
-                            0,
-                            setup_timeout_seconds - (time.monotonic() - request_start),
+                            0, setup_timeout_seconds - check_duration
                         )
                     start = time.perf_counter()
                     (
@@ -829,6 +853,7 @@ class RuntimeEnvAgent:
                         base_serialized_context,
                         error_message,
                         budget_start,
+                        timed_out,
                     ) = await _create_runtime_env_with_retry(
                         runtime_env,
                         setup_timeout_seconds,
@@ -839,17 +864,21 @@ class RuntimeEnvAgent:
                     )
                     if not successful:
                         _recover_failed_ref()
-                    # A cgroup failure must not poison the unlimited base env.
                     if successful and result:
                         result.checked_controllers |= controllers
                         base_serialized_context = result.result
-                    elif successful or not controllers:
-                        self._env_cache[serialized_env] = CreatedEnvResult(
+                    elif result is None:
+                        created = CreatedEnvResult(
                             successful,
                             base_serialized_context if successful else error_message,
                             creation_time_ms,
                             controllers,
                         )
+                        if successful or not controllers:
+                            self._limited_setup_failures.pop(serialized_env, None)
+                            self._env_cache[serialized_env] = created
+                        elif not timed_out:
+                            self._cache_limited_failure(serialized_env, created)
                     if not successful:
                         return runtime_env_agent_pb2.GetOrCreateRuntimeEnvReply(
                             status=runtime_env_agent_pb2.AGENT_RPC_STATUS_FAILED,

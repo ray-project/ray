@@ -2222,9 +2222,9 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
     // is preparing their runtime envs and no process has been started yet.
     num_needed =
         std::min(num_needed, maximum_startup_concurrency_ - num_starting_workers);
-    // The submitter includes this lease in its queue size. PopWorker can use
-    // an idle worker, but cannot adopt an in-flight prestart. Reserve one
-    // startup slot for the current lease when it needs a new container.
+    // The backlog includes this lease. Without a matching idle worker, PopWorker
+    // tries to start one immediately, so reserve a slot for it. PushWorker can
+    // still satisfy a pending request when a prestarted worker registers.
     if (limited && !has_matching_idle_worker) {
       --num_needed;
     }

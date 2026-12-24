@@ -74,7 +74,8 @@ ray_cc_library(
     visibility = [
         ":__subpackages__",
         "//src/ray/common:__pkg__",
-        "//src/ray/raylet:__subpackages__",
+        "//src/ray/raylet:__pkg__",
+        "//src/ray/raylet/tests:__pkg__",
     ],
     deps = [
         ":fixed_point",

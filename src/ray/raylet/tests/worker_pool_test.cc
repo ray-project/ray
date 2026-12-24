@@ -501,14 +501,17 @@ class FakeWorkerPoolForTest : public WorkerPool {
 
 class WorkerPoolTest : public ::testing::Test {
  public:
+  virtual bool WorkerResourceLimitsEnabled() const { return false; }
+
   void SetUp() override {
     RayConfig::instance().initialize(
         R"({"worker_register_timeout_seconds": )" +
         std::to_string(WORKER_REGISTER_TIMEOUT_SECONDS) +
         R"(, "object_spilling_config": "dummy", "max_io_workers": )" +
         std::to_string(MAX_IO_WORKER_SIZE) + R"(, "kill_idle_workers_interval_ms": 0)" +
-        R"(, "enable_worker_prestart": true)" +
-        R"(, "worker_resource_limits_enabled": true)" + "}");
+        R"(, "enable_worker_prestart": true)" + "}");
+    RayConfig::instance().worker_resource_limits_enabled() =
+        WorkerResourceLimitsEnabled();
     SetWorkerCommands({{Language::PYTHON, {"dummy_py_worker_command"}},
                        {Language::JAVA,
                         {"java", "RAY_WORKER_DYNAMIC_OPTION_PLACEHOLDER", "MainClass"}}});
@@ -643,6 +646,11 @@ class WorkerPoolDriverRegisteredTest : public WorkerPoolTest {
     rpc::JobConfig job_config;
     RegisterDriver(Language::PYTHON, JOB_ID, job_config);
   }
+};
+
+class WorkerPoolResourceLimitsTest : public WorkerPoolDriverRegisteredTest {
+ public:
+  bool WorkerResourceLimitsEnabled() const override { return true; }
 };
 
 static inline rpc::RuntimeEnvInfo ExampleRuntimeEnvInfo(
@@ -838,7 +846,7 @@ static LeaseSpecification ImageLeaseSpec(double cpus, double memory_bytes) {
       {{"CPU", cpus}, {"memory", memory_bytes}});
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, SingleLeaseStartsOnlyOneContainerPerProfile) {
+TEST_F(WorkerPoolResourceLimitsTest, SingleLeaseStartsOnlyOneContainerPerProfile) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   for (int cpus : {1, 2}) {
     const auto processes_before = worker_pool_->GetProcessSize();
@@ -858,7 +866,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, SingleLeaseStartsOnlyOneContainerPerProfi
   }
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits) {
+TEST_F(WorkerPoolResourceLimitsTest, PrestartsCountOnlyMatchingResourceLimits) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
   const auto one_cpu = ImageLeaseSpec(1, kMemoryBytes);
@@ -888,7 +896,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, PrestartsCountOnlyMatchingResourceLimits)
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 2);
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, PendingRuntimeEnvPrestartsMatchResourceLimits) {
+TEST_F(WorkerPoolResourceLimitsTest, PendingRuntimeEnvPrestartsMatchResourceLimits) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   const auto half_cpu = ImageLeaseSpec(0.5, kMemoryBytes);
   hold_runtime_env_replies = true;
@@ -900,7 +908,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, PendingRuntimeEnvPrestartsMatchResourceLi
   ASSERT_EQ(num_held_runtime_env_requests, 3);
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, LimitedPrestartsShareStartupConcurrency) {
+TEST_F(WorkerPoolResourceLimitsTest, LimitedPrestartsShareStartupConcurrency) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   worker_pool_->PrestartWorkers(ImageLeaseSpec(1, kMemoryBytes), 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
@@ -912,7 +920,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, LimitedPrestartsShareStartupConcurrency) 
   EXPECT_EQ(num_held_runtime_env_requests, MAXIMUM_STARTUP_CONCURRENCY - 2);
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, InvalidLimitsDoNotPrestartWorkers) {
+TEST_F(WorkerPoolResourceLimitsTest, InvalidLimitsDoNotPrestartWorkers) {
   hold_runtime_env_replies = true;
   worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0099, 0), 2);
   EXPECT_EQ(num_held_runtime_env_requests, 0);
@@ -920,7 +928,6 @@ TEST_F(WorkerPoolDriverRegisteredTest, InvalidLimitsDoNotPrestartWorkers) {
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, PrestartsShareWorkersWhenLimitsDisabled) {
-  RayConfig::instance().initialize(R"({"worker_resource_limits_enabled": false})");
   worker_pool_->PrestartWorkers(ImageLeaseSpec(0.5, 256 * 1024 * 1024), 1);
   worker_pool_->PrestartWorkers(ImageLeaseSpec(1, 512 * 1024 * 1024), 1);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 1);
@@ -2433,7 +2440,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, CacheWorkersByRuntimeEnvHash) {
   worker_pool_->ClearProcesses();
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, WorkerResourceLimitsParticipateInReuse) {
+TEST_F(WorkerPoolResourceLimitsTest, WorkerResourceLimitsParticipateInReuse) {
   const LeaseSpecification lease_spec = ExampleLeaseSpec();
   rpc::WorkerResourceLimits one_cpu;
   one_cpu.set_cpu_period_us(100000);
@@ -2589,7 +2596,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
   worker_pool_->ClearProcesses();
 }
 
-TEST_F(WorkerPoolDriverRegisteredTest, CpuQuotaExtendsProcessAndRequestRegistration) {
+TEST_F(WorkerPoolResourceLimitsTest, CpuQuotaExtendsProcessAndRequestRegistration) {
   rpc::WorkerResourceLimits limits;
   limits.set_cpu_period_us(100000);
   limits.set_cpu_quota_us(1000);

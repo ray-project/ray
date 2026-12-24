@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 
@@ -70,6 +71,7 @@ def test_ray_env_vars(podman_docker_cluster, use_image_uri_api):
 def test_worker_resource_limits(podman_docker_cluster):
     """Verify cgroup v2 CPU/memory limits and profile-aware worker reuse."""
     container_id = podman_docker_cluster
+    required = os.environ.get("RAY_TEST_REQUIRE_WORKER_LIMITS") == "1"
     # The nested Podman user may lack delegated controllers even on cgroup v2.
     # Check enforcement independently of Ray before testing the worker.
     probe = [
@@ -91,14 +93,17 @@ def test_worker_resource_limits(podman_docker_cluster):
     try:
         output = run_in_container([probe], container_id)[0]
     except subprocess.CalledProcessError as exc:
-        if not any(
+        if required or not any(
             line.startswith((b"cat:", b"error:")) and b"cgroup" in line
             for line in exc.output.lower().splitlines()
         ):
             raise
         pytest.skip(f"Nested Podman cannot use cgroup v2: {exc.output!r}")
     if output.splitlines()[-2:] != ["50000 100000", "268435456"]:
-        pytest.skip(f"Nested Podman did not enforce both cgroup limits: {output}")
+        message = f"Nested Podman did not enforce both cgroup limits: {output}"
+        if required:
+            pytest.fail(message)
+        pytest.skip(message)
 
     cmd = [
         "python",

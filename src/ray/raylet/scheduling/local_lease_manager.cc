@@ -697,6 +697,10 @@ bool LocalLeaseManager::PoppedWorkerHandler(
 
       auto max_retries = RayConfig::instance().pop_worker_max_retries();
       if (max_retries >= 0 && work->GetPopWorkerRetries() > max_retries) {
+        const auto &spec = lease.GetLeaseSpecification();
+        const auto limits = BuildWorkerResourceLimits(spec.SerializedRuntimeEnv(),
+                                                      spec.GetRequiredResources());
+        const bool limited = limits.ok() && HasWorkerResourceLimits(*limits);
         // In case of too many retries, we cancel this task
         // directly and raise a `RaySystemError` exception to user
         // eventually. The task will be removed from dispatch queue in
@@ -706,15 +710,20 @@ bool LocalLeaseManager::PoppedWorkerHandler(
               return lease_id == w->lease_.GetLeaseSpecification().LeaseId();
             },
             rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_WORKER_STARTUP_FAILED,
-            absl::StrCat("Failed to startup worker after retrying ",
-                         RayConfig::instance().pop_worker_max_retries(),
-                         " times. This is most often caused by errors in the worker's "
-                         "Python environment setup. For example, pip / uv install "
-                         "failures, a broken py_executable, or a dependency conflict in "
-                         "the cluster image. For additional context, please look at the "
-                         "raylet.err on node ",
-                         self_node_id_.Hex(),
-                         "."));
+            absl::StrCat(
+                "Failed to startup worker after retrying ",
+                RayConfig::instance().pop_worker_max_retries(),
+                " times. ",
+                limited ? "Check whether the container CPU quota delayed worker "
+                          "registration or the memory limit killed the worker. "
+                        : "This is most often caused by errors in the worker's "
+                          "Python environment setup. For example, pip / uv install "
+                          "failures, a broken py_executable, or a dependency conflict "
+                          "in the cluster image. ",
+                "For additional context, please look at the "
+                "raylet.err on node ",
+                self_node_id_.Hex(),
+                "."));
       } else {
         work->SetStateWaiting(cause);
       }

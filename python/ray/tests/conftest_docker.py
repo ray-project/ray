@@ -216,6 +216,8 @@ def podman_docker_cluster():
         "run",
         "-d",
         "--privileged",
+        # Keep the container worker tests' Plasma store in shared memory.
+        "--shm-size=512m",
         "-v",
         "/var/run/docker.sock:/var/run/docker.sock",
         "-v",
