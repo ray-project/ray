@@ -268,6 +268,27 @@ def test_torchft_lighthouse_on_zero_cpu_head_node(zero_cpu_head_cluster):
     assert trainer.fit().error is None
 
 
+def test_prepare_data_loader_keeps_none_batches(ray_start_4_cpus):
+    """A None batch, e.g. from a collate_fn that skips a bad batch, must not end the epoch."""
+
+    def collate_skip_every_other(samples):
+        if int(samples[0]) % 4 == 2:
+            return None
+        return torch.utils.data.default_collate(samples)
+
+    def train_func():
+        data_loader = torch.utils.data.DataLoader(
+            torch.arange(8), batch_size=2, collate_fn=collate_skip_every_other
+        )
+        expected = [b if b is None else b.tolist() for b in data_loader]
+        assert expected == [[0, 1], None, [4, 5], None]
+        data_loader = ray.train.torch.prepare_data_loader(data_loader)
+        assert [b if b is None else b.tolist() for b in data_loader] == expected
+
+    trainer = TorchTrainer(train_func, scaling_config=ScalingConfig(num_workers=1))
+    trainer.fit()
+
+
 def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
     """prepare_data_loader must not silently drop a custom batch_sampler."""
 
