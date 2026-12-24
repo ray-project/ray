@@ -57,6 +57,7 @@ ignore-missing-imports = [
     "tensorflow_metadata.*",
     "testcontainers.*",
     "torch.*",
+    "torchcodec.*",
     "torchvision.*",
     "tqdm.*",
     "transformers.*",

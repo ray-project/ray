@@ -289,6 +289,27 @@ def test_reader_drops_partition_keys_the_schema_does_not_plan(tmp_path):
     assert table.equals(pa.table({"line": ["a"]}, schema=LINE_SCHEMA))
 
 
+def test_partition_values_are_typed_by_field_types_without_a_schema(tmp_path):
+    # A format whose schema comes from its first block, such as video, plans
+    # none; `field_types` still types its partition columns and predicates.
+    first = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    second = _write(tmp_path / "year=2025" / "b.txt", "b\n")
+    partitioning = Partitioning(
+        PartitionStyle.HIVE, base_dir=str(tmp_path), field_types={"year": int}
+    )
+    predicate = col("year") == 2024
+    reader = LineReader(partitioning=partitioning, partition_predicate=predicate)
+    scanner = LineScanner(schema=None, partitioning=partitioning)
+
+    table = pa.concat_tables(list(reader.read(_manifest(first, second))))
+    listed = scanner.prune_partitions(predicate).prune_input_split(
+        _manifest(first, second)
+    )
+
+    assert table.equals(pa.table({"line": ["a"], "year": pa.array([2024])}))
+    assert listed.paths.tolist() == [str(first)]
+
+
 def test_reader_applies_partition_predicate_before_opening(tmp_path):
     root = _write(tmp_path / "root.txt", "r\n")
     nested = _write(tmp_path / "year=2024" / "a.txt", "n\n")
