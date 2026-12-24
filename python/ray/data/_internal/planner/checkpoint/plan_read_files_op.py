@@ -13,7 +13,7 @@ plan is a ``Write`` or ``StreamingSplit`` with a ``ReadFiles`` at the
 leaf. V2's plain ``plan_read_files_op`` stays checkpoint-unaware; this
 file is the only place V2 reads pick up a checkpoint filter.
 """
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import pyarrow
 import pyarrow.fs
@@ -26,6 +26,9 @@ from ray.data._internal.planner.checkpoint.plan_read_op import (
 from ray.data._internal.planner.plan_read_files_op import plan_read_files_op
 from ray.data.context import DataContext
 
+if TYPE_CHECKING:
+    from ray.data.checkpoint.load_checkpoint_callback import CheckpointRestoreStats
+
 
 def plan_read_files_op_with_checkpoint_filter(
     data_file_dir: Optional[str],
@@ -33,6 +36,7 @@ def plan_read_files_op_with_checkpoint_filter(
     op: ReadFiles,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
+    checkpoint_restore_stats: Optional["CheckpointRestoreStats"] = None,
 ) -> PhysicalOperator:
     """Wrap a V2 ``ReadFiles`` physical op with a ``CheckpointFilter``.
 
@@ -43,5 +47,9 @@ def plan_read_files_op_with_checkpoint_filter(
     """
     physical_read_op = plan_read_files_op(op, physical_children, data_context)
     return create_checkpoint_filter_op(
-        physical_read_op, data_context, data_file_dir, data_file_filesystem
+        physical_read_op,
+        data_context,
+        data_file_dir,
+        data_file_filesystem,
+        checkpoint_restore_stats=checkpoint_restore_stats,
     )

@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 from typing import Optional
 
 from ray.data._internal.execution.execution_callback import (
@@ -10,6 +11,24 @@ from ray.data.checkpoint.generated_id import GeneratedIdCheckpoint
 from ray.data.datasource.path_util import _unwrap_protocol
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CheckpointRestoreStats:
+    """Stats about the checkpoint loaded by one dataset execution.
+
+    Loading fills in whether a checkpoint with committed rows was restored,
+    how many IDs and bytes it held, and how long the load took. Generated-ID
+    loading also records the done read units and partly committed row groups.
+    """
+
+    restored: bool = False
+    num_committed_ids: Optional[int] = None
+    committed_size_bytes: Optional[int] = None
+    load_duration_s: Optional[float] = None
+    # ``generated_id_column`` only.
+    num_done_read_units: Optional[int] = None
+    num_partial_row_groups: Optional[int] = None
 
 
 class LoadCheckpointCallback(ExecutionCallback):
@@ -28,11 +47,19 @@ class LoadCheckpointCallback(ExecutionCallback):
         config: CheckpointConfig,
         *,
         delete_on_execution_success: bool = True,
+        checkpoint_restore_stats: Optional[CheckpointRestoreStats] = None,
     ):
         assert config is not None
         self._config = config
         self._delete_on_execution_success = delete_on_execution_success
         self._generated_id_checkpoint: Optional[GeneratedIdCheckpoint] = None
+        self.checkpoint_restore_stats = checkpoint_restore_stats or (
+            CheckpointRestoreStats()
+        )
+
+    @property
+    def config(self) -> CheckpointConfig:
+        return self._config
 
     def before_execution_starts(self, executor: StreamingExecutor):
         assert self._config is executor._data_context.checkpoint_config
@@ -48,7 +75,29 @@ class LoadCheckpointCallback(ExecutionCallback):
             manager = GeneratedIdColumnCheckpointManager(
                 self._config, executor._data_context
             )
-            self._generated_id_checkpoint = manager.load_generated_id_checkpoint()
+            checkpoint = manager.load_generated_id_checkpoint()
+            self._generated_id_checkpoint = checkpoint
+            checkpoint_restore_stats = self.checkpoint_restore_stats
+            checkpoint_restore_stats.num_done_read_units = len(
+                checkpoint.done_unit_ids
+            )
+            checkpoint_restore_stats.num_partial_row_groups = (
+                checkpoint.partial_masks.num_rows
+            )
+            checkpoint_restore_stats.restored = (
+                checkpoint_restore_stats.num_done_read_units
+                + checkpoint_restore_stats.num_partial_row_groups
+                > 0
+            )
+            checkpoint_restore_stats.num_committed_ids = manager.num_checkpointed_ids
+            checkpoint_restore_stats.committed_size_bytes = (
+                manager.checkpoint_committed_size_bytes
+            )
+            load_duration_s = manager.checkpoint_load_duration_s
+            if load_duration_s is not None:
+                checkpoint_restore_stats.load_duration_s = (
+                    checkpoint_restore_stats.load_duration_s or 0.0
+                ) + load_duration_s
 
     def load_checkpoint(self) -> GeneratedIdCheckpoint:
         """Return the generated-ID checkpoint loaded when execution started."""
