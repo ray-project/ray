@@ -41,7 +41,7 @@ import enum
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -147,6 +147,11 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
+    # How many more actors' worth of slot time each op spent not starved in
+    # this window than in the one before it, at least 0. An op is missing
+    # until it has two full windows. An idle downscale expects the same rise
+    # again.
+    unstarved_actors_rise: Dict[K, float] = field(default_factory=dict)
 
 
 # --- pure analysis ---------------------------------------------------------
@@ -556,6 +561,16 @@ class OpShareWindow:
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
+    def unstarved_slots(self) -> Optional[float]:
+        """Return the average number of slots not starved over the window, or
+        None until a full window has been seen."""
+        if self._span_s < self.window_s:
+            return None
+        return (
+            sum(sample.slot_s - sample.starved_s for sample in self._samples)
+            / self._span_s
+        )
+
 
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
@@ -654,6 +669,9 @@ class BottleneckObserver:
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
+        # Each op's (tick time, actors not starved), back to the newest record
+        # at least ``window_s`` old. That record covers the previous window.
+        self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
         # Last read of each op's cumulative (busy-slot, slot) seconds.
         self._last_integrals: Dict["EAPMO", Tuple[float, float]] = {}
         self._last_t: Optional[float] = None
@@ -666,6 +684,7 @@ class BottleneckObserver:
         warmup)."""
         self._windows.clear()
         self._edge_windows.clear()
+        self._unstarved_actors.clear()
 
     def observe(self, topology: "Topology") -> None:
         now = self._clock()
@@ -678,7 +697,11 @@ class BottleneckObserver:
         dispatchable: Dict["EAPMO", bool] = {}
         for op in self._profiles.actor_pool_ops:
             if op.has_completed():
-                for per_op in (self._windows, self._last_integrals):
+                for per_op in (
+                    self._windows,
+                    self._last_integrals,
+                    self._unstarved_actors,
+                ):
                     per_op.pop(op, None)
                 for edge in [e for e in self._edge_windows if op in e]:
                     del self._edge_windows[edge]
@@ -788,7 +811,7 @@ class BottleneckObserver:
             joint = window.shares()
             if joint is not None:
                 edge_shares[edge] = joint
-        return analyze(
+        snapshot = analyze(
             shares=shares,
             prev_ops=self._profiles.prev_ops,
             next_ops=self._profiles.next_ops,
@@ -797,9 +820,40 @@ class BottleneckObserver:
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
+        return replace(snapshot, unstarved_actors_rise=self._unstarved_actors_rise())
+
+    def _record_unstarved_actors(self) -> None:
+        """Record how many actors' worth of slot time each op spent not
+        starved over its window."""
+        now = self._clock()
+        for op, window in self._windows.items():
+            unstarved_slots = window.unstarved_slots()
+            if unstarved_slots is None:
+                continue
+            history = self._unstarved_actors.setdefault(op, deque())
+            history.append((now, unstarved_slots / op.actor_pool.slots_per_actor()))
+            while len(history) > 1 and history[1][0] <= now - self.window_s:
+                history.popleft()
+
+    def _unstarved_actors_rise(self) -> Dict["EAPMO", float]:
+        """Return each op's rise in actors not starved since the previous window.
+
+        Compare actors, not the starved share. A downscale lowers the starved
+        share by itself, with no more work than before.
+
+        Returns:
+            The rise per op, 0 if it fell. An op without a record from the
+            previous window is missing.
+        """
+        return {
+            op: max(0.0, history[-1][1] - history[0][1])
+            for op, history in self._unstarved_actors.items()
+            if history[-1][0] - history[0][0] >= self.window_s
+        }
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
+        self._record_unstarved_actors()
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",

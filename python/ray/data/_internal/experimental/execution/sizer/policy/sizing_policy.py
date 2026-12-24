@@ -42,7 +42,9 @@ window later, whether to keep going. An op the policy stepped cools down
 until its window
 describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
-straight back into an upscale.
+straight back into an upscale. An idle downscale also leaves room for work that is
+still arriving: if the op's work rose over the last window, it expects the same
+rise again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
@@ -464,14 +466,18 @@ class SizingPolicy:
         ``_WASTED_SHARE_MIN`` of its slot time, else no change."""
         snapshot = ctx.bottleneck_snapshot
         shares = snapshot.shares.get(op) if snapshot is not None else None
-        if shares is None or shares.starved < _WASTED_SHARE_MIN:
+        if snapshot is None or shares is None or shares.starved < _WASTED_SHARE_MIN:
             return OpDecision(OpRule.NONE)
         return self._step(
             op=op,
             rule=OpRule.DOWNSCALE_IDLE,
             reason=f"idle (starved {shares.starved:.2f})",
             ctx=ctx,
-            floor=_downscale_floor(op=op, wasted=shares.starved),
+            floor=_downscale_floor(
+                op=op,
+                wasted=shares.starved,
+                expected_rise=snapshot.unstarved_actors_rise.get(op, 0.0),
+            ),
         )
 
     # --- requests ---------------------------------------------------------------
@@ -589,7 +595,12 @@ class SizingPolicy:
         self._last_allocation_age_s = age
 
 
-def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -> int:
+def _downscale_floor(
+    *,
+    op: "ExperimentalActorPoolMapOperator",
+    wasted: float,
+    expected_rise: float = 0.0,
+) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
     enough to upscale again.
 
@@ -604,9 +615,15 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
 
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
+
+    ``expected_rise`` is how much more useful work, in actors, to expect over
+    the next window. For example, 10 actors with ``wasted = 0.4`` do 6 actors'
+    worth of work. If that is up 2 from the window before, expect 8, which
+    floors at 9 actors rather than 7.
     """
     size = op.actor_pool.committed_size()
-    return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
+    useful = size * (1.0 - wasted) + expected_rise
+    return math.ceil(useful / _UPSCALE_BUSY_SHARE)
 
 
 def _upscale_delta(decision: OpDecision) -> int:
