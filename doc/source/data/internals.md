@@ -260,9 +260,12 @@ The following sections describe the executor, out queues, streaming execution, a
 
 The *executor* schedules tasks and moves data between physical operators.
 
-The executor and operators run on the process where dataset execution starts. For batch inference jobs, this process is usually the driver. For training jobs, the executor runs on a special actor called `SplitCoordinator`, which handles {meth}`~ray.data.Dataset.streaming_split`.
+The executor and operators run on the process where dataset execution starts. For batch inference jobs, this process is usually the driver. For datasets that Ray Train splits across workers, the executor runs on a special actor called `PushSplitCoordinator`. If you call {meth}`~ray.data.Dataset.streaming_split` directly, the executor runs on a `SplitCoordinator` actor instead.
 
-Ray schedules the tasks and actors that operators launch across the cluster and stores their outputs in Ray's distributed object store. The executor manipulates references to those objects and doesn't fetch the underlying data.
+Ray schedules the tasks and actors that operators launch across the cluster and stores their outputs in Ray's distributed object store. The executor manipulates references to those objects and doesn't fetch the underlying data. How a split delivers blocks to its consumer depends on the coordinator:
+
+* `SplitCoordinator` hands out block references, and each consumer fetches the blocks.
+* `PushSplitCoordinator` sends blocks by value to a local queue on each training worker.
 
 (out-queues)=
 
@@ -337,9 +340,9 @@ Each step covers one or more pipeline stages. The following table describes what
 * - Stage
   - What happens
 * - Production wait
-  - Waiting for the upstream pipeline to hand over the next blocks. For a plain iterator, this means waiting on the streaming executor's out queue. For an iterator from {meth}`~ray.data.Dataset.streaming_split`, it also includes a round trip to the `SplitCoordinator` actor that assigns blocks to each split.
+  - Waiting for the upstream pipeline to hand over the next blocks. For a plain iterator, this means waiting on the streaming executor's out queue. For an iterator from {meth}`~ray.data.Dataset.streaming_split`, it also includes a round trip to the `SplitCoordinator` actor that assigns blocks to each split. For a dataset that Ray Train splits across workers, this means waiting on the local queue that `PushSplitCoordinator` sends blocks to, so it includes the time to transfer blocks to the worker.
 * - Data transfer
-  - Resolving the block references with `ray.get()`, including fetching any blocks that live in another node's object store.
+  - Resolving the block references with `ray.get()`, including fetching any blocks that live in another node's object store. Datasets that Ray Train splits across workers skip this stage, because their blocks arrive by value.
 * - Batching
   - Slicing and concatenating blocks into batches of `batch_size` rows, including the local shuffle buffer if you set `local_shuffle_buffer_size`.
 * - Format
