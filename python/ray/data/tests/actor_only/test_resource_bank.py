@@ -300,16 +300,16 @@ def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOpe
     return cast(PhysicalOperator, op)
 
 
-def test_output_consumed_listener_hears_the_producer_at_drain():
-    """A listener learns which actor's output was consumed, when
-    ``drain_consumed_blocks`` applies it: that is when the actor's output
-    budget frees, not when the consumption is queued."""
+def test_object_consumed_listener_hears_the_producer_at_drain():
+    """A listener learns which actor's object was consumed, when
+    ``drain_consumed_blocks`` applies it: that is when the actor's object
+    store budget frees, not when the consumption is queued."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_uncapped_op(outputs_per_finished_task=None)
     bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
     heard: List[str] = []
-    bank.add_output_consumed_listener(heard.append)
+    bank.add_object_consumed_listener(heard.append)
     ref = _new_output(bank, op, "out-0", task_id=TASK)
 
     bank.on_block_consumed(input_ref=cast(ObjectRef[Block], ref))
@@ -402,7 +402,7 @@ def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
 
 def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
     """A block size measured on one node must not stand in for another node's,
-    whose actors have a different output budget."""
+    whose actors have a different object store budget."""
     bank = ResourceBank(data_context=DataContext.get_current())
     op = _make_op(
         prebuffered_outputs=2,
@@ -974,7 +974,7 @@ def test_consuming_a_downscaled_actors_outputs_does_not_go_negative():
     This is the ordinary graceful-downscale path: the actor still has a task
     draining, so its entry survives, and its blocks are consumed as they
     stream. Subtracting a block the entry never held would take it below zero,
-    and a negative reads as extra output budget rather than none, since the
+    and a negative reads as extra object store budget rather than none, since the
     budget is the limit minus what the entry holds.
     """
     bank = ResourceBank(data_context=DataContext.get_current())

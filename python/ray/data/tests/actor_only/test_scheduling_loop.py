@@ -460,7 +460,7 @@ def test_failed_placement_asks_for_recompute_and_holds_sizing(
 
 def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
     """Consumers launch before their producers, and consumption is drained
-    after each operator, so a producer launches against the output budget its
+    after each operator, so a producer launches against the object store budget its
     consumers just freed."""
     calls: List[str] = []
 

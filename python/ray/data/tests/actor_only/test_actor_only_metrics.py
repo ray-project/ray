@@ -97,7 +97,7 @@ def _mock_actor_pool_op(*, counts_by_node, limits_by_actor, blocked):
     metrics make. ``spec`` keeps the metrics' ``isinstance`` checks passing."""
     pool = MagicMock(spec=_ExperimentalActorPool)
     pool.get_logical_ids.return_value = list(limits_by_actor)
-    pool.output_bytes_limit.side_effect = lambda a: limits_by_actor[a][0]
+    pool.object_store_budget.side_effect = lambda a: limits_by_actor[a][0]
     pool.output_count_limit.side_effect = lambda a: limits_by_actor[a][1]
     pool.num_draining_actors.return_value = 1
 
