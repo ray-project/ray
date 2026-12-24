@@ -111,6 +111,17 @@ def test_numpy_encoding():
         json.dumps(jsonable_encoder(nested, custom_encoder=serve_encoders))
     ) == {"a": [1, 2]}
 
+    # uint64 values >= 2**63 don't fit in int64 and must not wrap around.
+    large_uints = np.array([2**63, 2**64 - 1], dtype=np.uint64)
+    assert json.loads(
+        json.dumps(jsonable_encoder(large_uints, custom_encoder=serve_encoders))
+    ) == [2**63, 2**64 - 1]
+    # The scalar encoder must keep them exact too.
+    for large_uint in (np.uint64(2**63), np.uint64(2**64 - 1)):
+        assert json.loads(
+            json.dumps(jsonable_encoder(large_uint, custom_encoder=serve_encoders))
+        ) == int(large_uint)
+
 
 @serve.deployment
 def decorated_f(*args):
