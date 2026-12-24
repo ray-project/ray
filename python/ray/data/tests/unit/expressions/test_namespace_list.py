@@ -96,6 +96,13 @@ class TestListNamespaceNegativeIndexing:
             None,
             80,
         ]
+        with pytest.raises(pa.ArrowInvalid, match="out of bounds"):
+            _eval_list(arr, col("items").list.get(-4))
+
+        all_null_fsl = pa.array([None, None], type=pa.list_(pa.int64(), 2))
+        out_null = _eval_list(all_null_fsl, col("items").list.get(-5))
+        assert out_null.to_pylist() == [None, None]
+        assert out_null.type == pa.int64()
 
     def test_list_get_negative_masked_null_and_sliced_and_chunked(self):
         """Negative get handles null rows spanning child values, slices, and chunks."""

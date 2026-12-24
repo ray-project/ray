@@ -86,6 +86,17 @@ def _list_element_negative(arr: pyarrow.Array, index: int) -> pyarrow.Array:
     if n_rows == 0:
         return pyarrow.array([], type=arr_type.value_type)
 
+    if pyarrow.types.is_fixed_size_list(arr_type):
+        list_size = arr_type.list_size
+        resolved_index = list_size + index
+        if resolved_index < 0:
+            if arr.null_count == n_rows:
+                return pyarrow.nulls(n_rows, type=arr_type.value_type)
+            raise pyarrow.lib.ArrowInvalid(
+                f"Index {index} is out of bounds: should be in [{-list_size}, {list_size})"
+            )
+        return pc.list_element(arr, resolved_index)
+
     lengths = pc.list_value_length(arr)
     is_null = arr.is_null()
     safe_lengths = pc.cast(pc.fill_null(lengths, 0), pyarrow.int64())
