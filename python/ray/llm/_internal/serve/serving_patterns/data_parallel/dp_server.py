@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import time
-from typing import List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 import ray
 from ray import serve
@@ -167,8 +167,6 @@ class DPServer(LLMServer):
             data_parallel_rpc_port=self.dp_rpc_port,
         )
 
-        engine_config = llm_config.get_engine_config()
-
         # Direct vLLM to use this replica's bundles within the gang placement group.
         # Gang placement group concatenates per-replica bundles for all ranks, so
         # rank i owns bundles [i*B, i*B+1, ..., i*B+B-1] where B is the number of
@@ -197,14 +195,21 @@ class DPServer(LLMServer):
         #   Physical rank location: ^^N0R0^^  ^^N1R1^^  ^^N0R1^^  ^^N1R0^^
         #   DP placement:           ^^DP0^^^  ^^DP1^^^  ^^DP0^^^  ^^DP1^^^
         #
-        # placement_bundles below is the gang placement group, and therefore
-        # get_current_placement_group from the actor yields the gang placement group,
-        # not the per-replica placement group.
-        bundles_per_replica = len(engine_config.placement_bundles)
+        # Derive bundles_per_replica from the actual deployed gang placement group
+        # rather than recomputing engine_config.placement_bundles in the replica,
+        # so env differences between deploy time and replica time (such as
+        # RAY_TPU_RESOURCE_PER_CHIP) cannot skew VLLM_RAY_BUNDLE_INDICES.
         pg = get_placement_group(gang_context.pg_name)
         sorted_indices = get_bundle_indices_sorted_by_node(
             pg, driver_node_id=self.dp_node_id
         )
+        if not sorted_indices or len(sorted_indices) % self.dp_size != 0:
+            raise ValueError(
+                f"Gang placement group {gang_context.pg_name!r} has "
+                f"{len(sorted_indices)} bundles, which is not a positive multiple "
+                f"of dp_size={self.dp_size}."
+            )
+        bundles_per_replica = len(sorted_indices) // self.dp_size
         os.environ["VLLM_RAY_BUNDLE_INDICES"] = self._compute_bundle_indices(
             self.dp_rank, bundles_per_replica, sorted_indices
         )
@@ -240,14 +245,79 @@ class DPServer(LLMServer):
         )
 
     @classmethod
-    def get_deployment_options(cls, llm_config: "LLMConfig"):
-        deployment_options = super().get_deployment_options(llm_config)
+    def _should_defer_placement_group(
+        cls, llm_config: "LLMConfig", engine_config
+    ) -> bool:
+        """Gang-scheduled DP deployments must supply placement_group_bundles to Serve
+        so the gang placement group reserves accelerator bundles rather than CPU-only
+        per-replica bundles.
+        """
+        dp_size = llm_config.engine_kwargs.get("data_parallel_size", 1)
+        if isinstance(dp_size, int) and dp_size > 1:
+            return False
+        return super()._should_defer_placement_group(llm_config, engine_config)
 
+    @classmethod
+    def _get_dp_deferred_engine_config(cls, llm_config: "LLMConfig"):
+        """Return engine_config when dp_size > 1 overrides deferred PG creation."""
+        dp_size = llm_config.engine_kwargs.get("data_parallel_size", 1)
+        if not (
+            isinstance(dp_size, int) and not isinstance(dp_size, bool) and dp_size > 1
+        ):
+            return None
+        engine_config = llm_config.get_engine_config()
+        if engine_config is not None and super()._should_defer_placement_group(
+            llm_config, engine_config
+        ):
+            return engine_config
+        return None
+
+    @classmethod
+    def validate_deployment_options(
+        cls, llm_config: "LLMConfig", deployment_options: Dict[str, Any]
+    ) -> None:
+        """Validate effective DP deployment options after merging or overrides."""
+        engine_config = cls._get_dp_deferred_engine_config(llm_config)
+        if engine_config is None:
+            return
+        engine_config.accelerator.validate_dp_rank_placement(
+            tensor_parallel_size=engine_config.tensor_parallel_degree,
+            pipeline_parallel_size=engine_config.pipeline_parallel_degree,
+            bundles=deployment_options.get("placement_group_bundles"),
+            accelerator_type_str=engine_config.accelerator_type,
+            ray_actor_options=deployment_options.get("ray_actor_options"),
+        )
+
+    @classmethod
+    def get_deployment_options(cls, llm_config: "LLMConfig"):
         dp_size = llm_config.engine_kwargs.get("data_parallel_size", 1)
         if not (isinstance(dp_size, int) and dp_size > 0):
             raise ValueError(
                 f"Invalid data_parallel_size: {dp_size}, expecting positive integer."
             )
+        engine_config = cls._get_dp_deferred_engine_config(llm_config)
+        if engine_config is not None:
+            # Validate parallelism degrees before evaluating placement_bundles so
+            # bool, float, NaN, or negative values fail before multiplying or
+            # generating default bundles.
+            engine_config.accelerator.validate_dp_rank_placement(
+                tensor_parallel_size=engine_config.tensor_parallel_degree,
+                pipeline_parallel_size=engine_config.pipeline_parallel_degree,
+                accelerator_type_str=engine_config.accelerator_type,
+            )
+            # Validate engine worker bundles before actor resources are merged.
+            engine_config.accelerator.validate_dp_rank_placement(
+                tensor_parallel_size=engine_config.tensor_parallel_degree,
+                pipeline_parallel_size=engine_config.pipeline_parallel_degree,
+                bundles=engine_config.placement_bundles,
+                accelerator_type_str=engine_config.accelerator_type,
+            )
+
+        deployment_options = super().get_deployment_options(llm_config)
+        if engine_config is not None:
+            # Validate effective merged bundles against host capacity and remaining
+            # worker accelerator resources after subtracting replica actor demand.
+            cls.validate_deployment_options(llm_config, deployment_options)
         if dp_size != 1:
             num_replicas = deployment_options.get("num_replicas")
             has_autoscaling = num_replicas == "auto" or (

@@ -13,7 +13,7 @@ Ray Serve LLM can run a vLLM TPU engine on single-host and multi-host TPU slices
 
 A TPU topology describes the chip grid in one physical TPU slice. For example, a v6e `4x4` slice has 16 chips. Multi-host slices spread those chips across multiple TPU hosts connected by the TPU interconnect. For v6e `4x4`, that usually means four hosts with four chips each. For visualization, check out [TPU Topology Visualizer](https://tpu-visualizer.uc.r.appspot.com/).
 
-Ray Serve LLM uses `tensor_parallel_size * pipeline_parallel_size` as the number of TPU chips that one model replica requests. When you also set a TPU topology, Ray Serve LLM computes the number of chips per host and creates one placement group bundle per TPU host:
+Ray Serve LLM uses `tensor_parallel_size * pipeline_parallel_size` as the number of logical TPU resources that one model replica requests. Each logical resource maps to one physical chip by default, or to one logical TPU device when `tpu_resource_per_chip` or `RAY_TPU_RESOURCE_PER_CHIP` is greater than 1. When you set a TPU topology, Ray Serve LLM computes the number of logical TPU resources per host and creates one placement group bundle per TPU host:
 
 ```python
 LLMConfig(
@@ -36,6 +36,33 @@ For a v6e `4x4` slice, this produces four host-level bundles:
 
 The model still spans all 16 chips because `tensor_parallel_size=16`. The bundle shape only tells Ray how to reserve the hosts that own those chips. If you need per-chip bundles, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`.
 
+You can also customize host shape and logical device scaling on `accelerator_config`:
+
+- Set `chips_per_vm` when a topology supports more than one host shape, such as a v6e `2x4` slice provisioned as two four-chip VMs instead of one eight-chip VM.
+- Set `tpu_resource_per_chip` to override the number of logical Ray TPU resources per physical chip, such as `2` on dual-chiplet TPU7x hosts. When you omit this field, Ray Serve LLM reads `RAY_TPU_RESOURCE_PER_CHIP` from the process environment and defaults to `1`. Set `tpu_resource_per_chip` in `accelerator_config` for remote deploys, data-parallel deployments, or heterogeneous clusters so deployment options and replicas use the same host resource count. Whole-chip runtimes such as vLLM-TPU require whole-chip allocations, so use an even logical resource count per host when `tpu_resource_per_chip` is `2`.
+
+```python
+# Two four-chip VMs forming a v6e 2x4 slice
+LLMConfig(
+    model_loading_config=dict(model_id="google/gemma-4-31B-it"),
+    accelerator_type="TPU-V6E",
+    accelerator_config={"kind": "tpu", "topology": "2x4", "chips_per_vm": 4},
+    engine_kwargs={"tensor_parallel_size": 8},
+)
+
+# Dual-chiplet TPU7x 2x2x2 slice with two logical resources per physical chip
+LLMConfig(
+    model_loading_config=dict(model_id="google/gemma-4-31B-it"),
+    accelerator_type="TPU-V7X",
+    accelerator_config={
+        "kind": "tpu",
+        "topology": "2x2x2",
+        "tpu_resource_per_chip": 2,
+    },
+    engine_kwargs={"tensor_parallel_size": 16},
+)
+```
+
 ```{figure} ../images/ray_serve_llm_tpu.png
 ---
 width: 100%
@@ -51,9 +78,28 @@ TPU support in Ray Serve LLM is topology-aware when you set `accelerator_config=
 
 ## `SlicePlacementGroup`
 
-For topology-aware TPU configs, Ray Serve LLM creates a {class}`~ray.util.tpu.SlicePlacementGroup` instead of a plain placement group. `SlicePlacementGroup` reserves a matching TPU slice, reads its `ray.io/tpu-slice-name` label, and creates the worker placement group with a per-bundle label selector that pins all bundles to that same physical slice.
+For non-data-parallel topology-aware TPU configs, Ray Serve LLM defers placement group creation to the replica and creates a {class}`~ray.util.tpu.SlicePlacementGroup` instead of a plain placement group. `SlicePlacementGroup` reserves a matching TPU slice, reads its `ray.io/tpu-slice-name` label, and creates the worker placement group with a per-bundle label selector that pins all bundles to that same physical slice.
 
 This makes the TPU slice an atomic scheduling unit. A replica reserves the complete slice it needs, and the placement group doesn't span unrelated slices.
+
+### Bundle label selectors
+
+You can pass `placement_group_bundle_label_selector` in `deployment_config` on deferred topology-aware TPU deployments. Ray Serve LLM strips the selector from Serve's deployment options and forwards it to `SlicePlacementGroup` at runtime, broadcasting a single-element selector across every bundle in the slice. Gang-scheduled data-parallel deployments (`DPServer` with `data_parallel_size > 1`) aren't deferred and keep `placement_group_bundle_label_selector` in Ray Serve instead of forwarding it to `SlicePlacementGroup`.
+
+:::{caution}
+On multi-host TPU slices, head reservation picks an available slice before applying custom bundle labels. If `placement_group_bundle_label_selector` omits `ray.io/tpu-slice-name` and targets labels that only some slices carry, `SlicePlacementGroup` can reserve a slice whose nodes don't match the selector, and the replica waits until the engine start timeout expires. When pinning a specific slice on a deferred deployment, set `ray.io/tpu-slice-name` to the same non-empty literal slice name on every bundle selector, without selector operators such as `!`, `in(...)`, or `!in(...)`.
+:::
+
+### Data-parallel serving on TPU topologies
+
+When `data_parallel_size` is greater than 1 on a topology-aware TPU deployment, `DPServer` populates `placement_group_bundles` in Serve's deployment options so Serve creates a gang placement group with TPU resources for all ranks instead of deferring to `SlicePlacementGroup`. Because Serve's gang placement group doesn't reserve a multi-host TPU slice atomically, data-parallel serving on a TPU topology supports only single-host per-rank configurations with one bundle per rank. Reduce `tensor_parallel_size * pipeline_parallel_size` to fit on one host, or omit data parallelism and deploy with a non-data-parallel builder such as `build_llm_deployment` or `build_openai_app` for multi-host topology-aware replicas.
+
+With `TPU_MULTIHOST_BACKEND=ray`, the engine's Ray executor supports fewer configurations:
+
+- vLLM-TorchTPU needs one bundle per logical TPU device, so set `tensor_parallel_size` and `pipeline_parallel_size` to 1. Set `data_parallel_size` to the number of logical TPU devices in the slice. On multi-host slices, also use a mixture-of-experts model with `enable_expert_parallel=True`.
+- vLLM-TPU's V2 Ray executor doesn't support ranks that share a gang placement group.
+
+For any other configuration, omit data parallelism.
 
 ## How the TPU vLLM executor uses the bundles
 

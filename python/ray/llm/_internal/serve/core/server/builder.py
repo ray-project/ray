@@ -74,6 +74,9 @@ def build_llm_deployment(
 
     if override_serve_options:
         deployment_options.update(override_serve_options)
+        validate_fn = getattr(deployment_cls, "validate_deployment_options", None)
+        if callable(validate_fn):
+            validate_fn(llm_config, deployment_options)
 
     deployment_options = maybe_apply_llm_deployment_config_defaults(
         DEFAULT_DEPLOYMENT_OPTIONS, deployment_options
