@@ -326,11 +326,18 @@ void RayletClient::PinObjectIDs(
     const std::vector<ObjectID> &object_ids,
     const ObjectID &generator_id,
     const WorkerID &producer_worker_id,
+    const std::vector<uint64_t> &pin_epochs,
     const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) {
+  RAY_CHECK(pin_epochs.empty() || pin_epochs.size() == object_ids.size())
+      << "pin_epochs must be empty or have the same size as object_ids";
   rpc::PinObjectIDsRequest request;
   request.mutable_owner_address()->CopyFrom(caller_address);
   for (const ObjectID &object_id : object_ids) {
     request.add_object_ids(object_id.Binary());
+  }
+  // An empty vector leaves the field absent for unversioned callers.
+  for (const uint64_t pin_epoch : pin_epochs) {
+    request.add_pin_epochs(pin_epoch);
   }
   if (!generator_id.IsNil()) {
     request.set_generator_id(generator_id.Binary());

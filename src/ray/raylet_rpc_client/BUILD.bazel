@@ -35,6 +35,7 @@ ray_cc_library(
         "//src/ray/core_worker:__pkg__",
         "//src/ray/gcs:__pkg__",
         "//src/ray/raylet:__pkg__",
+        "//src/ray/raylet_rpc_client/tests:__pkg__",
     ],
     deps = [
         ":raylet_client_interface",
