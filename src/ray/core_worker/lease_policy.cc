@@ -34,7 +34,11 @@ std::pair<rpc::Address, bool> LocalityAwareLeasePolicy::GetBestNodeForLease(
   // priority than locality aware scheduling.
   if (auto node_id_values = GetHardNodeAffinityValues(spec.GetLabelSelector())) {
     for (const auto &node_id_hex : *node_id_values) {
-      if (auto addr = node_addr_factory_(NodeID::FromHex(node_id_hex))) {
+      const auto node_id = NodeID::FromHex(node_id_hex);
+      if (node_id.IsNil()) {
+        continue;
+      }
+      if (auto addr = node_addr_factory_(node_id)) {
         return std::make_pair(addr.value(), false);
       }
     }
