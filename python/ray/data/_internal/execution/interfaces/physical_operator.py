@@ -389,7 +389,9 @@ class DataOpTask(OpTask):
             # metadata; retry once the pending pairs have emitted.
             return response
 
-        while response.all_fields_lt(max_to_read):
+        # Reading end-of-stream costs no budget, so do it even at 0: otherwise the
+        # finished task stays active and its pending-output estimate holds the budget.
+        while response.all_fields_lt(max_to_read) or self._at_end_of_stream():
 
             if self._pending_block_ref.is_nil():
                 assert self._pending_meta_ref.is_nil(), (
@@ -498,6 +500,14 @@ class DataOpTask(OpTask):
             metadata_fetcher.in_data_ready_done(self)
 
         return response
+
+    def _at_end_of_stream(self) -> bool:
+        """Whether only the generator's end-of-stream remains to be read."""
+        return (
+            self._pending_block_ref.is_nil()
+            and self._pending_meta_ref.is_nil()
+            and self._streaming_gen._stream_exhausted()
+        )
 
     def _track_task_output_backpressure(self, max_to_read: TaskPullRequest):
         has_unread_output = (

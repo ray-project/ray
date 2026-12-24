@@ -2118,14 +2118,7 @@ class TestDataOpTask:
         clock[0] += 10
 
         if scenario == "terminal":
-            # Give the task budget to observe EOF and finish.
-            assert (
-                task.on_data_ready(
-                    max_to_read=TaskPullRequest(bytes_to_read=1, blocks_to_read=1),
-                    metadata_fetcher=fetcher,
-                ).bytes_read
-                == 0
-            )
+            # The 0-budget call above already observed EOF, which costs no budget.
             assert task.has_finished
         else:
             # Resume consuming the unread/pending output.
@@ -2138,6 +2131,35 @@ class TestDataOpTask:
 
         expected_backpressure_s = 0 if scenario == "terminal" else 10
         assert task._total_output_backpressure_s == expected_backpressure_s
+
+    @pytest.mark.parametrize(
+        "block_nbytes", [[], [1024]], ids=["no_blocks", "one_block"]
+    )
+    def test_on_data_ready_reads_end_of_stream_at_zero_budget(
+        self, ray_start_regular_shared, block_nbytes
+    ):
+        # A task whose stream is exhausted must finish even when its output budget
+        # is 0, or it stays active and its pending-output estimate holds the budget.
+        streaming_gen = create_stub_streaming_gen(block_nbytes=block_nbytes)
+        task = DataOpTask(0, streaming_gen, BlockRefCounter(), "test_op")
+        fetcher = InlineMetadataFetcher()
+
+        # Read each block with the 1-byte budget the output backpressure guard lends.
+        for _ in block_nbytes:
+            wait_for_stub_gen(streaming_gen)
+            response = task.on_data_ready(
+                max_to_read=TaskPullRequest(bytes_to_read=1, blocks_to_read=1),
+                metadata_fetcher=fetcher,
+            )
+            assert response.blocks_read == 1
+        wait_for_condition(streaming_gen._stream_exhausted)
+        assert not task.has_finished
+
+        response = task.on_data_ready(
+            max_to_read=TaskPullRequest.zero(), metadata_fetcher=fetcher
+        )
+        assert response.bytes_read == 0
+        assert task.has_finished, "finished task stayed active at a 0-byte budget"
 
     def test_operator_name_parameter(self, ray_start_regular_shared):
         streaming_gen = create_stub_streaming_gen(block_nbytes=[1])
