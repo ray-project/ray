@@ -4,6 +4,7 @@ from typing import List
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -94,6 +95,24 @@ def test_get_boundaries_from_empty_samples():
     )
 
     assert boundaries == [None, None]
+
+
+def test_get_boundaries_from_samples_normalizes_missing_values():
+    # Pandas stores missing strings as NaN; boundaries must normalize NA to None (#68489).
+    df = pd.DataFrame(
+        {"name": ["a", "b", float("nan"), float("nan"), float("nan"), float("nan")]}
+    )
+    boundaries = SortTaskSpec.get_boundaries_from_samples(
+        [df], SortKey("name"), num_reducers=3
+    )
+    assert boundaries == [("b",), (None,)]
+
+    # Float NaN and datetime NaT boundaries are also normalized to None.
+    float_df = pd.DataFrame({"x": [3.0, 1.0, float("nan"), float("nan")]})
+    float_boundaries = SortTaskSpec.get_boundaries_from_samples(
+        [float_df], SortKey("x", descending=True), num_reducers=3
+    )
+    assert float_boundaries == [(1.0,), (None,)]
 
 
 def test_sort_sampling_starts_with_upstream_and_forwards_original_inputs(

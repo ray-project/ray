@@ -651,6 +651,30 @@ def test_find_partition_index_with_nan_and_nulls():
     assert find_partition_index(table, (2.0,), sort_key) == 1
     assert find_partition_index(table, (4.0,), sort_key) == 3
     assert find_partition_index(table, (None,), sort_key) == 3
+    assert find_partition_index(table, (float("nan"),), sort_key) == 3
+
+
+def test_find_insertion_index_missing_pivots():
+    # Regression test for #68489: NaN/NaT/pd.NA pivots must be treated like None
+    # on both object/string columns (avoiding str vs float TypeError) and
+    # descending float columns (avoiding empty partition 0 collapse).
+    str_col = np.array(["user_1", "user_2", "user_3", None, None], dtype=object)
+    for missing in (None, float("nan"), np.float32("nan"), pd.NA):
+        assert find_insertion_index([str_col], (missing,), [False]) == 3
+        assert find_insertion_index([str_col], (missing,), [True]) == 3
+
+    # Descending float column with NaN and None at the tail.
+    desc_table = pa.table({"x": [3.0, 1.0, float("nan"), None]})
+    desc_sort_key = SortKey(key=["x"], descending=[True])
+    assert find_partition_index(desc_table, (float("nan"),), desc_sort_key) == 2
+    assert find_partition_index(desc_table, (None,), desc_sort_key) == 2
+
+    # Datetime column with NaT pivot.
+    dt_col = np.array(
+        ["2024-01-01", "2024-01-02", "NaT"], dtype="datetime64[ns]"
+    )
+    assert find_insertion_index([dt_col], (pd.NaT,), [False]) == 2
+    assert find_insertion_index([dt_col], (np.datetime64("NaT", "ns"),), [True]) == 2
 
 
 def test_find_partition_index_duplicates():

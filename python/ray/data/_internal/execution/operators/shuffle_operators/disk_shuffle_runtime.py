@@ -1203,7 +1203,7 @@ def _first_keys_before(
     """
     import pandas as pd
 
-    from ray.data._internal.util import find_insertion_index
+    from ray.data._internal.util import _is_missing_pivot, find_insertion_index
 
     if all(isinstance(column, np.ndarray) for column in key_columns):
         return find_insertion_index(key_columns, bound, descending, has_nulls=has_nulls)
@@ -1216,7 +1216,7 @@ def _first_keys_before(
             view = column[left:right]
             if has_null:
                 view = view[~pd.isna(view)]
-            if value is None:
+            if _is_missing_pivot(value):
                 return left + len(view)
             if desc:
                 first = len(view) - np.searchsorted(view[::-1], value, side="right")
@@ -1230,7 +1230,7 @@ def _first_keys_before(
         end = right
         if has_null:
             end = _first_index(left, right, lambda i: not column[i].is_valid)
-        if value is None:
+        if _is_missing_pivot(value):
             return end
         if desc:
             left = _first_index(left, end, lambda i: column[i].as_py() <= value)
