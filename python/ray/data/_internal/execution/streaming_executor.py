@@ -96,7 +96,6 @@ if typing.TYPE_CHECKING:
     )
     from ray.data._internal.progress.base_progress import BaseExecutionProgressManager
     from ray.data.block import Schema
-    from ray.data.checkpoint import CheckpointConfig
 
 logger = logging.getLogger(__name__)
 
@@ -307,8 +306,6 @@ class StreamingExecutor(Executor, threading.Thread):
         # Set by IssueDetectionExecutionCallback when issue detection is registered;
         # otherwise remains None. Access via the issue_detector_manager property.
         self._issue_detector_manager: Optional["IssueDetectorManager"] = None
-        # Set by LoadCheckpointCallback when the planner enabled checkpointing.
-        self._checkpoint_config: Optional["CheckpointConfig"] = None
         # Stores if an operator is completed,
         # used for marking when an op has just completed.
         self._has_op_completed: Optional[Dict[PhysicalOperator, bool]] = None
@@ -362,13 +359,6 @@ class StreamingExecutor(Executor, threading.Thread):
         context requested it and the DAG supports it. False before ``execute``."""
         return self._lineage_tracker is not None
 
-    @property
-    def checkpoint_config(self) -> Optional["CheckpointConfig"]:
-        """The checkpoint config this execution runs with, or ``None`` when the
-        planner didn't enable checkpointing (no config, or a plan that doesn't
-        support it). ``None`` before ``execute``."""
-        return self._checkpoint_config
-
     def execute(
         self,
         dag: PhysicalOperator,
@@ -385,7 +375,6 @@ class StreamingExecutor(Executor, threading.Thread):
             self._callbacks = callbacks
         else:
             self._callbacks = []
-        self._checkpoint_config = None
 
         self._initial_stats = initial_stats
         self._start_time = time.perf_counter()

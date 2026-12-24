@@ -27,7 +27,7 @@ from ray.data._internal.planner.plan_read_files_op import plan_read_files_op
 from ray.data.context import DataContext
 
 if TYPE_CHECKING:
-    from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
+    from ray.data.checkpoint.load_checkpoint_callback import CheckpointRestoreStats
 
 
 def plan_read_files_op_with_checkpoint_filter(
@@ -36,7 +36,7 @@ def plan_read_files_op_with_checkpoint_filter(
     op: ReadFiles,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
-    checkpoint_callback: Optional["LoadCheckpointCallback"] = None,
+    checkpoint_restore_stats: Optional["CheckpointRestoreStats"] = None,
 ) -> PhysicalOperator:
     """Wrap a V2 ``ReadFiles`` physical op with a ``CheckpointFilter``.
 
@@ -51,5 +51,5 @@ def plan_read_files_op_with_checkpoint_filter(
         data_context,
         data_file_dir,
         data_file_filesystem,
-        checkpoint_callback=checkpoint_callback,
+        checkpoint_restore_stats=checkpoint_restore_stats,
     )

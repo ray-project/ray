@@ -84,7 +84,10 @@ from ray.data._internal.planner.plan_udf_map_op import (
 )
 from ray.data._internal.planner.plan_write_op import plan_write_op
 from ray.data._internal.usage import create_usage_callback
-from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
+from ray.data.checkpoint.load_checkpoint_callback import (
+    CheckpointRestoreStats,
+    LoadCheckpointCallback,
+)
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.datasource.file_datasink import _FileDatasink
 
@@ -361,6 +364,8 @@ class Planner:
         checkpoint_config = logical_plan.context.checkpoint_config
 
         callbacks = [cls() for cls in logical_plan.context.execution_callback_classes]
+        checkpoint_callback = None
+        checkpoint_restore_stats = None
 
         if checkpoint_config is not None and self._check_supports_checkpointing(
             logical_plan
@@ -372,11 +377,11 @@ class Planner:
             self._supports_checkpointing = True
             data_file_dir, data_file_fs = self._get_data_file_info(logical_plan)
 
+            checkpoint_restore_stats = CheckpointRestoreStats()
             checkpoint_callback = self._create_checkpoint_callback(
                 checkpoint_config,
+                checkpoint_restore_stats,
             )
-
-            callbacks.append(checkpoint_callback)
 
             if not checkpoint_config._should_restore:
                 # Skip loading checkpoint data and filtering rows,
@@ -396,7 +401,7 @@ class Planner:
                         data_file_dir,
                         data_file_fs,
                     )
-                    checkpoint_callback.checkpoint_load_duration_s = (
+                    checkpoint_restore_stats.load_duration_s = (
                         time.perf_counter() - clean_start_t
                     )
                 self._plan_fns_for_checkpointing = self._get_plan_fns_for_generated_id(
@@ -406,7 +411,9 @@ class Planner:
                 # Dynamically set the plan functions for checkpointing because they
                 # need to a reference to the checkpoint ref.
                 self._plan_fns_for_checkpointing = self._get_plan_fns_for_checkpointing(
-                    data_file_dir, data_file_fs, checkpoint_callback=checkpoint_callback
+                    data_file_dir,
+                    data_file_fs,
+                    checkpoint_restore_stats=checkpoint_restore_stats,
                 )
 
         elif checkpoint_config is not None:
@@ -415,9 +422,12 @@ class Planner:
                 "You've enabled checkpointing, but the logical plan doesn't support "
                 "checkpointing. Checkpointing will be disabled."
             )
-        # Appended last so its start record sees state the other callbacks set
-        # in before_execution_starts (e.g. _checkpoint_config).
-        callbacks.append(create_usage_callback(logical_plan))
+        usage_callback = create_usage_callback(logical_plan)
+        if checkpoint_callback is not None:
+            usage_callback.set_checkpoint(checkpoint_config, checkpoint_restore_stats)
+        callbacks.append(usage_callback)
+        if checkpoint_callback is not None:
+            callbacks.append(checkpoint_callback)
         physical_dag, op_map = self._plan_recursively(
             logical_plan.dag, logical_plan.context
         )
@@ -490,6 +500,7 @@ class Planner:
     def _create_checkpoint_callback(
         self,
         checkpoint_config,
+        checkpoint_restore_stats: Optional[CheckpointRestoreStats] = None,
     ) -> LoadCheckpointCallback:
         """Factory method to create the LoadCheckpointCallback.
 
@@ -497,6 +508,7 @@ class Planner:
         """
         return LoadCheckpointCallback(
             checkpoint_config,
+            checkpoint_restore_stats=checkpoint_restore_stats,
         )
 
     @staticmethod
@@ -617,20 +629,20 @@ class Planner:
         self,
         data_file_dir: Optional[str] = None,
         data_file_filesystem: Optional["pyarrow.fs.FileSystem"] = None,
-        checkpoint_callback: Optional[LoadCheckpointCallback] = None,
+        checkpoint_restore_stats: Optional[CheckpointRestoreStats] = None,
     ) -> Dict[Type[LogicalOperator], PlanLogicalOpFn]:
         plan_fns = {
             Read: partial(
                 plan_read_op_with_checkpoint_filter,
                 data_file_dir,
                 data_file_filesystem,
-                checkpoint_callback=checkpoint_callback,
+                checkpoint_restore_stats=checkpoint_restore_stats,
             ),
             ReadFiles: partial(
                 plan_read_files_op_with_checkpoint_filter,
                 data_file_dir,
                 data_file_filesystem,
-                checkpoint_callback=checkpoint_callback,
+                checkpoint_restore_stats=checkpoint_restore_stats,
             ),
             Write: plan_write_op_with_checkpoint_writer,
         }

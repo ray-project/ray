@@ -35,6 +35,10 @@ if TYPE_CHECKING:
     from ray.data._internal.execution.streaming_executor import StreamingExecutor
     from ray.data._internal.issue_detection.issue_detector import IssueType
     from ray.data._internal.logical.interfaces.logical_plan import LogicalPlan
+    from ray.data.checkpoint import CheckpointConfig
+    from ray.data.checkpoint.load_checkpoint_callback import (
+        CheckpointRestoreStats,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -214,8 +218,9 @@ OpConfigFn = Callable[[LogicalOperator], Optional[OpConfig]]
 OpNameFn = Callable[[LogicalOperator], str]
 
 
-def _checkpoint_write_num_threads(executor: "StreamingExecutor") -> Optional[int]:
-    config = executor.checkpoint_config
+def _checkpoint_write_num_threads(
+    config: Optional["CheckpointConfig"],
+) -> Optional[int]:
     # ``CheckpointConfig`` doesn't validate this argument, so record it only
     # when it's an int. Any other value could be free-form user data.
     if config is None or not isinstance(config.write_num_threads, int):
@@ -230,12 +235,17 @@ _EXECUTION_SETTINGS: Dict[str, Callable[["StreamingExecutor"], Any]] = {
     "enable_ray_data_reconstruction": lambda executor: (
         executor.ray_data_reconstruction_enabled
     ),
-    "checkpoint_enabled": lambda executor: executor.checkpoint_config is not None,
-    "checkpoint_storage_backend": lambda executor: (
-        config.backend.value if (config := executor.checkpoint_config) else None
-    ),
-    "checkpoint_write_num_threads": _checkpoint_write_num_threads,
 }
+
+
+def collect_checkpoint_settings(config: Optional["CheckpointConfig"]) -> ContextInfo:
+    return {
+        "checkpoint_enabled": config is not None,
+        "checkpoint_storage_backend": (
+            config.backend.value if config is not None else None
+        ),
+        "checkpoint_write_num_threads": _checkpoint_write_num_threads(config),
+    }
 
 
 def usage_collection_disabled() -> bool:
@@ -406,53 +416,42 @@ def _logical_op_name_with_id(
     return name
 
 
-def collect_checkpoint_info(executor: "StreamingExecutor") -> Optional[CheckpointInfo]:
+def collect_checkpoint_info(
+    config: Optional["CheckpointConfig"],
+    checkpoint_restore_stats: Optional["CheckpointRestoreStats"],
+) -> Optional[CheckpointInfo]:
     """How this execution resumed from its checkpoint, or ``None`` when the
     planner didn't enable checkpointing. Only counts, never read unit ids
     (which hold file paths)."""
-    # Lazy import: importing it at module load is circular with ``ray.data``.
-    from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
-
-    config = executor.checkpoint_config
     if config is None:
         return None
-    callback = next(
-        cb for cb in executor._callbacks if isinstance(cb, LoadCheckpointCallback)
-    )
-    if config.has_generated_id_column:
-        checkpoint = callback._generated_id_checkpoint
-        # The checkpoint isn't loaded on runs that don't restore (e.g. later
-        # epochs).
-        num_done = len(checkpoint.done_unit_ids) if checkpoint else 0
-        num_partial = checkpoint.partial_masks.num_rows if checkpoint else 0
-        restored = num_done + num_partial > 0
-        return CheckpointInfo(
-            checkpoint_restored=restored,
-            checkpoint_num_committed_ids=(
-                callback.num_checkpointed_ids if restored else 0
-            ),
-            checkpoint_committed_size_bytes=(
-                callback.checkpoint_committed_size_bytes if restored else 0
-            ),
-            checkpoint_load_duration_s=(
-                callback.checkpoint_load_duration_s if restored else 0.0
-            ),
-            checkpoint_num_done_read_units=num_done,
-            checkpoint_num_partial_row_groups=num_partial,
-        )
-    if not callback.id_checkpoint_restored:
+    if checkpoint_restore_stats is None or not checkpoint_restore_stats.restored:
+        if config.has_generated_id_column:
+            return CheckpointInfo(
+                checkpoint_restored=False,
+                checkpoint_num_committed_ids=0,
+                checkpoint_committed_size_bytes=0,
+                checkpoint_load_duration_s=0.0,
+                checkpoint_num_done_read_units=0,
+                checkpoint_num_partial_row_groups=0,
+            )
         return CheckpointInfo(
             checkpoint_restored=False,
             checkpoint_num_committed_ids=0,
             checkpoint_committed_size_bytes=0,
             checkpoint_load_duration_s=0.0,
         )
-    assert callback.id_checkpoint_restored
     return CheckpointInfo(
         checkpoint_restored=True,
-        checkpoint_num_committed_ids=callback.num_checkpointed_ids,
-        checkpoint_committed_size_bytes=callback.checkpoint_committed_size_bytes,
-        checkpoint_load_duration_s=callback.checkpoint_load_duration_s,
+        checkpoint_num_committed_ids=checkpoint_restore_stats.num_committed_ids,
+        checkpoint_committed_size_bytes=(
+            checkpoint_restore_stats.committed_size_bytes
+        ),
+        checkpoint_load_duration_s=checkpoint_restore_stats.load_duration_s,
+        checkpoint_num_done_read_units=checkpoint_restore_stats.num_done_read_units,
+        checkpoint_num_partial_row_groups=(
+            checkpoint_restore_stats.num_partial_row_groups
+        ),
     )
 
 
@@ -486,11 +485,13 @@ def collect_issues(
     ]
 
 
-def collect_env(executor: "StreamingExecutor") -> EnvInfo:
-    return EnvInfo(
-        pyarrow=_safe_version("pyarrow"),
-        context=collect_context(executor, _EXECUTION_SETTINGS),
-    )
+def collect_env(
+    executor: "StreamingExecutor",
+    checkpoint_config: Optional["CheckpointConfig"] = None,
+) -> EnvInfo:
+    context = collect_context(executor, _EXECUTION_SETTINGS)
+    context.update(collect_checkpoint_settings(checkpoint_config))
+    return EnvInfo(pyarrow=_safe_version("pyarrow"), context=context)
 
 
 def collect_context(

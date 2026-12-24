@@ -24,7 +24,6 @@ from ray.data._internal.usage.actor import (
 )
 from ray.data._internal.usage.execution_callback import UsageCallback
 from ray.data.checkpoint import CheckpointConfig
-from ray.data.checkpoint.load_checkpoint_callback import LoadCheckpointCallback
 
 
 @pytest.fixture
@@ -50,7 +49,6 @@ def executor():
     executor = MagicMock()
     executor.issue_detector_manager = None
     executor.ray_data_reconstruction_enabled = False
-    executor.checkpoint_config = None
     return executor
 
 
@@ -133,7 +131,6 @@ def test_memory_and_object_lost_stats_in_payload(reset_collector, mock_record):
     executor = MagicMock()
     executor.issue_detector_manager = None
     executor.ray_data_reconstruction_enabled = False
-    executor.checkpoint_config = None
     executor._topology = {map_op: None, shuffle_op: None}
 
     ds = ray.data.range(1).map_batches(lambda b: b)
@@ -233,16 +230,6 @@ def test_executor_reconstruction_enabled_follows_lineage_tracker():
     assert tracked.ray_data_reconstruction_enabled is True
 
 
-def test_executor_checkpoint_config_set_by_checkpoint_callback(tmp_path):
-    config = CheckpointConfig("id", str(tmp_path / "ckpt"))
-    ctx = ray.data.DataContext.get_current().copy()
-    ctx.checkpoint_config = config
-    executor = StreamingExecutor(ctx)
-    assert executor.checkpoint_config is None
-    LoadCheckpointCallback(config).before_execution_starts(executor)
-    assert executor.checkpoint_config is config
-
-
 def test_execution_setting_missing_on_executor_recorded_as_none():
     def missing(executor):
         raise AttributeError("missing")
@@ -289,7 +276,10 @@ def test_execution_settings_read_real_executor(
     _checkpointed_write(tmp_path, monkeypatch)
 
     (context,) = _recorded_contexts(mock_record)
-    assert context.keys() == collector._EXECUTION_SETTINGS.keys()
+    expected_keys = set(collector._EXECUTION_SETTINGS) | set(
+        collector.collect_checkpoint_settings(None)
+    )
+    assert context.keys() == expected_keys
     assert None not in context.values()
 
 
@@ -317,10 +307,48 @@ def test_checkpoint_settings_recorded_in_start_record(
     assert start_context["checkpoint_write_num_threads"] == 3
 
 
+def test_checkpoint_start_record_written_before_generated_load_fails(
+    reset_collector, mock_record, tmp_path, monkeypatch
+):
+    """A resume whose generated-ID checkpoint load fails still records the
+    attempted execution's start, with checkpointing enabled."""
+    from ray.data.checkpoint.checkpoint_filter import GeneratedIdColumnCheckpointManager
+
+    def fail_load(self, *args, **kwargs):
+        raise RuntimeError("broken checkpoint")
+
+    monkeypatch.setattr(
+        GeneratedIdColumnCheckpointManager, "load_generated_id_checkpoint", fail_load
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    pq.write_table(pa.table({"x": range(10)}), src / "data.parquet")
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(),
+        "checkpoint_config",
+        CheckpointConfig(
+            generated_id_column="generated_id",
+            checkpoint_path=str(tmp_path / "ckpt"),
+            delete_checkpoint_on_success=False,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="broken checkpoint"):
+        ray.data.read_parquet(str(src)).write_parquet(str(tmp_path / "out"))
+
+    payloads = [
+        json.loads(payload)
+        for _, payload in mock_record
+        if isinstance(payload, str) and payload.startswith("{")
+    ]
+    (entry,) = [e for payload in payloads for e in payload["executions"]]
+    assert entry["env"]["context"]["checkpoint_enabled"] is True
+
+
 def test_checkpoint_write_num_threads_records_only_ints():
-    executor = MagicMock()
-    executor.checkpoint_config.write_num_threads = "s3://bucket/x"
-    assert collector._checkpoint_write_num_threads(executor) is None
+    config = MagicMock()
+    config.write_num_threads = "s3://bucket/x"
+    assert collector._checkpoint_write_num_threads(config) is None
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -450,7 +478,6 @@ def test_detected_issues_in_payload(reset_collector, mock_record, monkeypatch):
         lambda operator, usage_id_map=None, op_name_fn=None: operator,
     )
     executor = MagicMock()
-    executor.checkpoint_config = None
     executor.issue_detector_manager.get_detected_issues.return_value = [
         (IssueType.HANGING, "MapBatches"),
         (IssueType.HIGH_MEMORY, "ReadRange"),
