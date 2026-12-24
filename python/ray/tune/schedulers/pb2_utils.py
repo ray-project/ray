@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.optimize import minimize
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import Hyperparameter, Kernel
+from sklearn.gaussian_process.kernels import Hyperparameter, Kernel, WhiteKernel
 from sklearn.metrics import pairwise_distances
 from sklearn.metrics.pairwise import euclidean_distances
 
@@ -203,6 +203,7 @@ def select_length(Xraw, yraw, bounds, num_f):
             y = standardize(y_len).reshape(y_len.size, 1)
 
             kernel = TV_SquaredExp(variance=1.0, lengthscale=1.0, epsilon=0.1)
+            kernel += WhiteKernel(noise_level=1.0)
             m = GaussianProcessRegressor(kernel=kernel, optimizer="fmin_l_bfgs_b")
             m.fit(X, y)
 

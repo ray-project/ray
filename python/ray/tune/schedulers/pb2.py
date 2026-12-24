@@ -28,6 +28,7 @@ has_sklearn = import_pb2_dependencies()
 
 if has_sklearn:
     from sklearn.gaussian_process import GaussianProcessRegressor
+    from sklearn.gaussian_process.kernels import WhiteKernel
 
     from ray.tune.schedulers.pb2_utils import (
         UCB,
@@ -120,7 +121,10 @@ def _select_config(
 
     fixed = normalize(newpoint, oldpoints)
 
+    # Reward changes are noisy, so the GP learns a noise variance (the sigma^2
+    # in K + sigma^2 I) instead of interpolating the noise.
     kernel = TV_SquaredExp(variance=1.0, lengthscale=1.0, epsilon=0.1)
+    kernel += WhiteKernel(noise_level=1.0)
 
     try:
         m = GaussianProcessRegressor(
@@ -149,6 +153,7 @@ def _select_config(
         ynew = np.vstack((y, ypad))
 
         kernel1 = TV_SquaredExp(variance=1.0, lengthscale=1.0, epsilon=0.1)
+        kernel1 += WhiteKernel(noise_level=1.0)
         m1 = GaussianProcessRegressor(
             kernel=kernel1, optimizer="fmin_l_bfgs_b", alpha=1e-10
         )
