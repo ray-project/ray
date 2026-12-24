@@ -3726,6 +3726,16 @@ class Dataset:
 
         Joins require the ``polars`` package.
 
+        Before joining, Ray Data fills missing non-key columns in each shuffle
+        partition with nulls of their declared types. This applies to inputs with
+        a known Arrow schema, and to pandas inputs whose join keys have a known
+        scalar type. For pandas inputs, Ray Data doesn't fill columns with the
+        ``object`` dtype, or with a nested, extension, or unknown type. If a join
+        key has one of these types, it doesn't fill any column of that input.
+        Ray Data also casts join keys that are entirely null in a partition to their
+        declared type. For inputs with a known Arrow schema, it does the same for
+        non-key columns.
+
         .. tip::
 
             Joins hash-shuffle both input datasets by key. Under
