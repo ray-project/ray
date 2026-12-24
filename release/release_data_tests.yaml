@@ -1178,6 +1178,19 @@
     # for high-memory operations, we need to manually specify the memory.
     script: python heterogeneous_memory_batch_inference.py --set-memory
 
+  variations:
+    - __suffix__: cpu8
+      run:
+        script: python heterogeneous_memory_batch_inference.py --set-memory --cpu-concurrency 8
+
+    - __suffix__: cpu10
+      run:
+        script: python heterogeneous_memory_batch_inference.py --set-memory --cpu-concurrency 10
+
+    - __suffix__: cpu14
+      run:
+        script: python heterogeneous_memory_batch_inference.py --set-memory --cpu-concurrency 14
+
 
 ######################
 # Random shuffle tests
