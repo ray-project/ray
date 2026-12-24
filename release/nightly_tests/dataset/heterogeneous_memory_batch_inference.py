@@ -100,6 +100,7 @@ def build_and_run_pipeline(
     set_memory: bool,
     subcluster: Optional[str] = None,
     all_to_all_shuffle: bool = False,
+    cpu_concurrency: Optional[int] = None,
 ):
     with _DATASET_CREATION_LOCK:
         if set_memory:
@@ -144,6 +145,7 @@ def build_and_run_pipeline(
         batch_size=cpu_batch_size,
         memory=cpu_memory,
         label_selector=cpu_nodes,
+        concurrency=cpu_concurrency,
     )
 
     ds = ds.map_batches(
@@ -179,6 +181,12 @@ def parse_args():
     p.add_argument("--gpu-batch-size", type=int, default=256)
     p.add_argument("--gpu-concurrency", type=int, default=8)
     p.add_argument(
+        "--cpu-concurrency",
+        type=int,
+        default=None,
+        help="Fix the size of the cpu_process stage. Otherwise, Ray Data sizes it.",
+    )
+    p.add_argument(
         "--set-memory",
         action="store_true",
         help=(
@@ -203,6 +211,7 @@ if __name__ == "__main__":
         gpu_batch_size=args.gpu_batch_size,
         gpu_concurrency=args.gpu_concurrency,
         set_memory=args.set_memory,
+        cpu_concurrency=args.cpu_concurrency,
     )
     benchmark.result["heterogeneous-memory-batch-inference"].update(
         {
