@@ -267,8 +267,8 @@ class _ExperimentalActorState:
     actor_location: NodeIdStr
 
     # Per-actor limits on the blocks the actor holds. ``object_store_budget``
-    # is the live cap on the bytes it holds in the object store (today, its
-    # outputs): it starts at ``default_object_store_budget`` (below), goes up
+    # is the live cap on the bytes it holds in the object store (its outputs,
+    # plus its tasks' inputs when they are moved): it starts at ``default_object_store_budget`` (below), goes up
     # by each escape-hatch grant in ``grants`` and down by what the actor lends
     # (``lent_bytes``). ``max_num_outputs`` caps the number of outputs.
     max_num_outputs: float

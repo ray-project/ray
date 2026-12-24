@@ -42,6 +42,7 @@ from ray.data._internal.execution.resource_bank import (
     ActorOutputCounts,
     LiveObjStore,
     ResourceBankBase,
+    TaskBytesEstimate,
 )
 from ray.data._internal.experimental.execution.operators import (
     actor_pool as pool_mod,
@@ -104,6 +105,12 @@ class _RecordingResourceBank(ResourceBankBase):
         # Free object store per node, for escape-hatch grants; reservations
         # come out of it.
         self.free_bytes_by_node: Dict[str, float] = {}
+        # What ``task_bytes_estimate`` reports for every actor.
+        self.task_estimate = TaskBytesEstimate()
+
+    @override
+    def task_bytes_estimate(self, *, actor_id: str) -> TaskBytesEstimate:
+        return self.task_estimate
 
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
@@ -575,6 +582,47 @@ class TestExperimentalActorPool(unittest.TestCase):
                 expected = list(remote.block_refs) if inputs_moved else []
                 assert bank.consumed == expected
 
+    def test_moved_inputs_count_against_the_object_store_budget(self):
+        """With moved inputs, an actor's tasks' inputs count against its object
+        store budget: they shrink its pull budget, and it takes another task
+        only if the budget fits one more input and output. An idle actor takes
+        any input. A backpressure-deadlock grant lets it pull more but not take
+        more input."""
+        for inputs_moved in (False, True):
+            with self.subTest(inputs_moved=inputs_moved):
+                pool = self._create_pool(max_tasks_in_flight=3)
+                pool.set_inputs_moved(inputs_moved)
+                bank = cast(_RecordingResourceBank, pool.resource_bank)
+                bank.task_estimate = TaskBytesEstimate(
+                    input_bytes=600, output_bytes=400
+                )
+                bank.free_bytes_by_node["node1"] = 10**9
+                actor = self._add_ready_actor(pool)
+                actor_id = pool.get_actor_logical_id(actor)
+                budget = int(pool.object_store_budget(actor_id))
+
+                big = _make_bundle(budget - 500)
+                assert self._select_and_submit(pool, big) == actor
+                charged = big.size_bytes() if inputs_moved else 0
+                pull_budget = pool.output_pull_budget(actor_id).bytes_to_read
+                assert pull_budget == budget - charged
+                admitted = pool.select_actors(bundle=_make_bundle(100))
+                assert (admitted is None) is inputs_moved
+
+                pool.grant_output_headroom(
+                    actor_id,
+                    reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+                    num_bytes=5000,
+                    num_outputs=1,
+                )
+                pull_budget = pool.output_pull_budget(actor_id).bytes_to_read
+                assert pull_budget == budget + 5000 - charged
+                admitted = pool.select_actors(bundle=_make_bundle(100))
+                assert (admitted is None) is inputs_moved
+
+                pool.on_task_completed(actor, big)
+                assert self._select_and_submit(pool, _make_bundle(100)) == actor
+
     # ---- max_tasks_in_flight tests ----
 
     def test_cap_blocks_actor_at_max_tasks_in_flight(self):
@@ -620,7 +668,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         with mock.patch.object(
             pool,
             "_recompute_output_backpressure",
-            lambda _id: (backpressured["value"], backpressured["value"]),
+            lambda _id, _counts: (backpressured["value"], backpressured["value"]),
         ):
             # An idle actor's budget changes only through its outputs, which
             # report it; ``refresh_actor_state`` re-syncs only busy actors.
@@ -721,7 +769,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         with mock.patch.object(
             pool,
             "_recompute_output_backpressure",
-            lambda actor_id: (actor_id == busy_id, actor_id == busy_id),
+            lambda actor_id, _counts: (actor_id == busy_id, actor_id == busy_id),
         ):
             pool.on_task_submitted(busy, _make_bundle(100))
             pool.refresh_actor_state()
@@ -2553,10 +2601,13 @@ def test_output_pull_budget_with_and_without_withheld_outputs(count_withheld, ex
     )
     pool.object_store_budget = lambda actor_id: 100
     pool.output_count_limit = lambda actor_id: 4
+    pool._inputs_moved = False
 
     budget = pool.output_pull_budget("a", count_withheld=count_withheld)
     assert (budget.bytes_to_read, budget.blocks_to_read) == expected
-    backpressured, without_withheld = pool._recompute_output_backpressure("a")
+    backpressured, without_withheld = pool._recompute_output_backpressure(
+        "a", ActorOutputCounts.from_live(live)
+    )
     assert (backpressured if count_withheld else without_withheld) is (
         expected == (0, 0)
     )

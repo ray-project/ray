@@ -1422,6 +1422,56 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
 
+    def relieve_undrainable_budget_deadlock(self) -> bool:
+        """Give one actor room to pull past its object store budget when its
+        moved inputs and prebuffered outputs fill it.
+
+        Consuming an actor's outputs frees only its pulled outputs. Its moved
+        inputs (``input_bytes_charged_to_object_store_budget``) and prebuffered
+        outputs stay counted until its tasks complete, and a task may need to
+        hand off outputs to complete. Once those two fill the budget, waiting
+        never frees it, so this doesn't wait for the operator's other actors to
+        stall as ``relieve_backpressure_deadlock`` does. Admission gives a task
+        room for its input and one output, but an idle actor takes any input,
+        and the sizes are estimates. The grant covers the shortfall plus one
+        output in one go. Admission leaves grants out
+        (``_ExperimentalActorPool._fits_another_task``), so the actor takes no
+        new input meanwhile. Returns whether anything was granted.
+        """
+        pool = self.actor_pool
+        for node_id, states in pool.alive_actor_states_by_node().items():
+            for actor_id in states:
+                input_bytes = pool.input_bytes_charged_to_object_store_budget(actor_id)
+                if input_bytes == 0:
+                    continue
+                counts = self.resource_bank.get_actor_output_counts(actor_id=actor_id)
+                shortfall_bytes = (
+                    input_bytes
+                    + counts.prebuffered_bytes
+                    - self.object_store_budget_for_actor(actor_id=actor_id)
+                )
+                if shortfall_bytes < 0:
+                    continue
+                granted = pool.grant_output_headroom(
+                    actor_id,
+                    reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+                    num_bytes=int(
+                        math.ceil(
+                            shortfall_bytes
+                            + self.resource_bank.bytes_per_output_estimate(
+                                op=self, node_id=node_id
+                            )
+                        )
+                    ),
+                    num_outputs=0,
+                )
+                if granted > 0:
+                    if (metrics := self._actor_only_metrics) is not None:
+                        assert self._metrics_op_tag is not None
+                        metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
+                    return True
+        return False
+
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
         all its drainable outputs are consumed: what is left (withheld plus
@@ -1772,8 +1822,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
         """With low object store, the operator may not have enough budget
         for prebuffered outputs. Returns True if at least one actor with tasks
-        in flight has more budget than its prebuffered outputs; False if every
-        working actor is stalled on them.
+        in flight has more budget than its prebuffered outputs and charged
+        inputs (``input_bytes_charged_to_object_store_budget``); False if every working actor is
+        stalled on them.
 
         Only working actors count: an idle actor (say, one the sizer just
         added) has a full budget and no prebuffered outputs, but its spare
@@ -1794,7 +1845,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     blocks_to_read=self.max_outputs_for_actor(actor_id=actor_id),
                 )
                 usage = TaskPullRequest(
-                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes,
+                    bytes_to_read=actor_object_store.num_prebuffered_output_bytes
+                    + self.actor_pool.input_bytes_charged_to_object_store_budget(
+                        actor_id
+                    ),
                     blocks_to_read=actor_object_store.num_prebuffered_output_blocks,
                 )
                 if limit.all_fields_gt(usage):

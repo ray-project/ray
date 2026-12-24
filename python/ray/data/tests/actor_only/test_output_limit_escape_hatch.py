@@ -14,7 +14,11 @@ from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.output_splitter import OutputSplitter
-from ray.data._internal.execution.resource_bank import LiveObjStore, ResourceBankBase
+from ray.data._internal.execution.resource_bank import (
+    ActorOutputCounts,
+    LiveObjStore,
+    ResourceBankBase,
+)
 from ray.data._internal.execution.util import make_ref_bundles
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
@@ -120,6 +124,10 @@ class _FakeActorPoolOp(_FakeQueueOp, ExperimentalActorPoolMapOperator):
     @override
     def relieve_withheld_deadlock(self) -> bool:
         return self.withheld_wedge
+
+    @override
+    def relieve_undrainable_budget_deadlock(self) -> bool:
+        return False
 
     @property
     # pyrefly: ignore[bad-override]  # partial test double
@@ -288,9 +296,10 @@ def test_budget_check_counts_only_working_actors():
     """Condition (b) of the hatch reads the operator's budget check. Only
     actors with tasks in flight count: an idle actor (e.g. one the sizer just
     added) keeps a full, untouched budget that relieves nothing, so a stall on
-    the working actors must still read as "not enough budget"."""
+    the working actors must still read as "not enough budget". Inputs charged
+    to an actor's budget (moved inputs) take room like prebuffered outputs."""
 
-    def _op(states, prebuffered_bytes):
+    def _op(states, prebuffered_bytes, charged_input_bytes=None):
         bank = SimpleNamespace(
             live_object_store=lambda actor_id: LiveObjStore(
                 num_prebuffered_output_bytes=prebuffered_bytes.get(actor_id, 0),
@@ -299,7 +308,10 @@ def test_budget_check_counts_only_working_actors():
         )
         return SimpleNamespace(
             actor_pool=SimpleNamespace(
-                alive_actor_states_by_node=lambda: {"n1": states}
+                alive_actor_states_by_node=lambda: {"n1": states},
+                input_bytes_charged_to_object_store_budget=lambda actor_id: (
+                    charged_input_bytes or {}
+                ).get(actor_id, 0),
             ),
             resource_bank=bank,
             object_store_budget_for_actor=lambda actor_id: 100,
@@ -317,8 +329,45 @@ def test_budget_check_counts_only_working_actors():
     ok = SimpleNamespace(num_tasks_in_flight=1)
     stalled_and_ok = _op({"busy": busy, "ok": ok}, {"busy": 300, "ok": 10})
     assert check(cast(Any, stalled_and_ok)) is True
+    # Its moved inputs fill the rest of its budget: stalled.
+    ok_but_full = _op({"busy": busy, "ok": ok}, {"busy": 300, "ok": 10}, {"ok": 90})
+    assert check(cast(Any, ok_but_full)) is False
     # Nothing working: nothing is stalled.
     assert check(cast(Any, _op({"idle": idle}, {}))) is True
+
+
+def test_undrainable_budget_deadlock_grants_the_shortfall_at_once():
+    """An actor whose moved inputs and prebuffered outputs fill its budget is
+    granted the shortfall plus one output at once, even while the operator's
+    other actors still have room."""
+    input_bytes = {"ok": 50, "stuck": 90}
+    grants = []
+    op = SimpleNamespace(
+        actor_pool=SimpleNamespace(
+            alive_actor_states_by_node=lambda: {
+                "n1": {"copied": None, "ok": None, "stuck": None}
+            },
+            input_bytes_charged_to_object_store_budget=lambda actor_id: (
+                input_bytes.get(actor_id, 0)
+            ),
+            grant_output_headroom=lambda actor_id, **kwargs: grants.append(
+                (actor_id, kwargs["num_bytes"])
+            )
+            or kwargs["num_bytes"],
+        ),
+        resource_bank=SimpleNamespace(
+            get_actor_output_counts=lambda actor_id: ActorOutputCounts(
+                prebuffered_bytes=20
+            ),
+            bytes_per_output_estimate=lambda op, node_id: 5,
+        ),
+        object_store_budget_for_actor=lambda actor_id: 100,
+        _actor_only_metrics=None,
+    )
+
+    relieve = ExperimentalActorPoolMapOperator.relieve_undrainable_budget_deadlock
+    assert relieve(cast(Any, op)) is True
+    assert grants == [("stuck", 15)]
 
 
 class _RemoteBundleSplitter(OutputSplitter):
