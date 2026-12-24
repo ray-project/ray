@@ -387,7 +387,8 @@ class ExperimentAnalysis:
             mode: One of [None, "min", "max"].
 
         Returns:
-            pd.DataFrame: Constructed from a result dict of each trial.
+            pd.DataFrame: Constructed from a result dict of each trial. The
+            ``trial_name`` column holds the name of each trial.
         """
         # Do not validate metric/mode here or set from default metric/mode!
         # Otherwise we will get confusing results as the lowest ever observed
@@ -403,10 +404,11 @@ class ExperimentAnalysis:
 
         rows = self._retrieve_rows(metric=metric, mode=mode)
         all_configs = self.get_all_configs(prefix=True)
+        trial_names = {trial.trial_id: str(trial) for trial in self.trials}
         for path, config in all_configs.items():
             if path in rows:
                 rows[path].update(config)
-                rows[path].update(logdir=path)
+                rows[path].update(logdir=path, trial_name=trial_names[path])
         return pd.DataFrame(list(rows.values()))
 
     def _get_trial_checkpoints_with_metric(

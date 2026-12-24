@@ -177,6 +177,8 @@ def test_result_grid_df(ray_start_2_cpus):
     # Last result
     df = result_grid.get_dataframe()
     assert sorted(df["metric"]) == [3, 6]
+    # Without `trial_name_creator`, the default trial names are used.
+    assert (df["trial_name"] == "f_" + df["trial_id"]).all()
 
     # Best result (max)
     df = result_grid.get_dataframe(filter_metric="metric", filter_mode="max")
@@ -209,6 +211,32 @@ def test_result_grid_df_all_nan_metric(ray_start_2_cpus):
     # Without a mode, the last result of every trial is still returned.
     df = result_grid.get_dataframe(filter_metric="metric")
     assert sorted(df["config/diverged"]) == [False, True]
+
+
+def test_result_grid_df_trial_name(ray_start_2_cpus, tmp_path):
+    """The dataframe has the trial names set by `trial_name_creator`."""
+
+    def train_fn(config):
+        tune.report({"score": config["id"]})
+
+    tuner = tune.Tuner(
+        train_fn,
+        param_space={"id": tune.grid_search([1, 2])},
+        tune_config=tune.TuneConfig(
+            trial_name_creator=lambda trial: f"trial_{trial.config['id']}"
+        ),
+        run_config=tune.RunConfig(storage_path=str(tmp_path), name="exp"),
+    )
+    result_grid = tuner.fit()
+
+    expected = [(1, "trial_1"), (2, "trial_2")]
+    df = result_grid.get_dataframe()
+    assert sorted(zip(df["config/id"], df["trial_name"])) == expected
+
+    # The names are kept when the results are loaded from storage.
+    restored = tune.Tuner.restore(str(tmp_path / "exp"), trainable=train_fn)
+    df = restored.get_results().get_dataframe()
+    assert sorted(zip(df["config/id"], df["trial_name"])) == expected
 
 
 def test_num_errors_terminated(ray_start_2_cpus, tmp_path):
