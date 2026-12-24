@@ -586,8 +586,8 @@ class TestExperimentalActorPool(unittest.TestCase):
         """With moved inputs, an actor's tasks' inputs count against its object
         store budget: they shrink its pull budget, and it takes another task
         only if the budget fits one more input and output. An idle actor takes
-        any input. A backpressure-deadlock grant lets it pull more but not take
-        more input."""
+        any input. An undrainable-budget grant lets it pull more but not take
+        more input, and is given back once the actor is idle."""
         for inputs_moved in (False, True):
             with self.subTest(inputs_moved=inputs_moved):
                 pool = self._create_pool(max_tasks_in_flight=3)
@@ -611,7 +611,7 @@ class TestExperimentalActorPool(unittest.TestCase):
 
                 pool.grant_output_headroom(
                     actor_id,
-                    reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+                    reason=HeadroomReason.UNDRAINABLE_BUDGET,
                     num_bytes=5000,
                     num_outputs=1,
                 )
@@ -621,6 +621,8 @@ class TestExperimentalActorPool(unittest.TestCase):
                 assert (admitted is None) is inputs_moved
 
                 pool.on_task_completed(actor, big)
+                # Idle again: the grant is given back.
+                assert pool.object_store_budget(actor_id) == budget
                 assert self._select_and_submit(pool, _make_bundle(100)) == actor
 
     # ---- max_tasks_in_flight tests ----

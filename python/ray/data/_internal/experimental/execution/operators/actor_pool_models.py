@@ -195,6 +195,11 @@ class HeadroomReason(str, Enum):
     # (``relieve_withheld_deadlock``). Given back once the actor holds no
     # withheld outputs.
     WITHHELD_DEADLOCK = "withheld_deadlock"
+    # Undrainable-budget deadlock: an actor's moved inputs and prebuffered
+    # outputs fill its budget, which consuming its outputs can't free
+    # (``relieve_undrainable_budget_deadlock``). Given back once the actor has
+    # no tasks in flight, which releases those inputs.
+    UNDRAINABLE_BUDGET = "undrainable_budget"
 
 
 class HeadroomFunding(str, Enum):

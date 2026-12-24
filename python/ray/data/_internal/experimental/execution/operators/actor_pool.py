@@ -941,6 +941,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             # last task keeps its status; it is not schedulable.
             if state.status is ActorStatus.ACTIVE:
                 self._set_status(state, ActorStatus.IDLE)
+            # Its tasks' inputs are released, so it no longer needs room past
+            # them.
+            self.release_output_headroom(
+                state.actor_id, reason_filter=HeadroomReason.UNDRAINABLE_BUDGET
+            )
         self._update_busy_slots(state)
 
         # Reconcile both heaps: the completed task decreased
