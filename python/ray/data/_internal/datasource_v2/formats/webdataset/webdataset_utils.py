@@ -135,8 +135,8 @@ def _tar_file_iterator(
 
     Args:
         fileobj: file object
-        fileselect: patterns or function selecting
-            files to be selected
+        fileselect: Glob patterns or a function matching tar member names
+            to select.
         filerename: patterns or function used to rename selected files
             before yielding them.
         verbose_open: if ``True``, print progress messages when starting
@@ -157,7 +157,15 @@ def _tar_file_iterator(
                 continue
             fname = _apply_list(filerename, fname)
             assert isinstance(fname, str)
-            if not _check_suffix(fname, fileselect):
+            # Keep everything `_check_suffix` selected before, and also match
+            # patterns against the full member name.
+            if not _check_suffix(fname, fileselect) and not (
+                not callable(fileselect)
+                and any(
+                    fname == pattern or fnmatch.fnmatch(fname, pattern)
+                    for pattern in fileselect
+                )
+            ):
                 continue
 
             member = stream.extractfile(tarinfo)
