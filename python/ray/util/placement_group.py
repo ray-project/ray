@@ -268,32 +268,48 @@ def get_placement_group(placement_group_name: str) -> PlacementGroup:
 
 @PublicAPI
 @client_mode_wrap
-def get_placement_group_by_id(placement_group_id: str) -> PlacementGroup:
+def get_placement_group_by_id(
+    placement_group_id: Union[str, PlacementGroupID],
+) -> PlacementGroup:
     """Get a placement group object by its ID.
 
     Args:
-        placement_group_id: Hex ID of the placement group to look up.
+        placement_group_id: Hex ID of the placement group to look up, or a
+            ``PlacementGroupID``.
 
     Returns:
         The placement group object.
 
     Raises:
+        TypeError: If ``placement_group_id`` is not a string or
+            ``PlacementGroupID``.
         ValueError: If the placement group ID is empty, invalid, or not found.
     """
-    if not placement_group_id:
-        raise ValueError("Please supply a non-empty value to get_placement_group_by_id")
+    if isinstance(placement_group_id, PlacementGroupID):
+        pg_id = placement_group_id
+    elif isinstance(placement_group_id, str):
+        if not placement_group_id:
+            raise ValueError(
+                "Please supply a non-empty value to get_placement_group_by_id"
+            )
+        try:
+            pg_id = PlacementGroupID(hex_to_binary(placement_group_id))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid placement group ID: {placement_group_id}"
+            ) from exc
+    else:
+        raise TypeError(
+            "placement_group_id must be a string or PlacementGroupID, "
+            f"got {type(placement_group_id).__name__}"
+        )
+
     worker = ray._private.worker.global_worker
     worker.check_connected()
-    try:
-        pg_id = PlacementGroupID(hex_to_binary(placement_group_id))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid placement group ID: {placement_group_id}") from exc
 
     placement_group_info = ray._private.state.state.placement_group_table(pg_id)
     if not placement_group_info or placement_group_info.get("state") == "REMOVED":
-        raise ValueError(
-            f"Failed to look up placement group with ID: {placement_group_id}"
-        )
+        raise ValueError(f"Failed to look up placement group with ID: {pg_id.hex()}")
     return PlacementGroup(pg_id)
 
 

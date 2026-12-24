@@ -409,6 +409,8 @@ ray.shutdown()
     recovered_pg = ray.util.get_placement_group_by_id(pg_id)
     assert recovered_pg.id.hex() == pg_id
     assert recovered_pg.wait(10)
+    recovered_from_id = ray.util.get_placement_group_by_id(recovered_pg.id)
+    assert recovered_from_id == recovered_pg
 
     ray.util.remove_placement_group(recovered_pg)
     wait_for_condition(lambda: is_placement_group_removed(recovered_pg))
@@ -420,6 +422,10 @@ ray.shutdown()
         ray.util.get_placement_group_by_id("")
     with pytest.raises(ValueError, match="Invalid placement group ID"):
         ray.util.get_placement_group_by_id("not-a-valid-id")
+    with pytest.raises(
+        TypeError, match="placement_group_id must be a string or PlacementGroupID"
+    ):
+        ray.util.get_placement_group_by_id(123)
 
 
 def test_placement_group_synchronous_registration(ray_start_cluster):
