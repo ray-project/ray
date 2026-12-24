@@ -1,12 +1,19 @@
 import math
-from typing import Iterator, List, Optional, Sequence
+from contextlib import ExitStack, closing
+from functools import partial
+from itertools import groupby
+from typing import Any, Dict, Iterator, List, Optional, Sequence, cast
 
 import pyarrow as pa
 import pyarrow.dataset as pds
-from pyarrow.fs import FileSystem
+from pyarrow.fs import FileSystem, LocalFileSystem
 from typing_extensions import override
 
-from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray._common.retry import call_with_retry
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -21,13 +28,28 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
     estimate_batch_size,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
+    OrcFileMetadata,
+    OrcStripeMetadata,
+    orc_read_unit_id,
+    physical_columns,
+    read_orc_layout,
+)
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    FileManifest,
+)
+from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+    ReadUnitPosition,
     SynthesizedColumn,
 )
+from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
+from ray.data._internal.util import iterate_with_retry
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
@@ -37,8 +59,8 @@ from ray.util.annotations import DeveloperAPI
 class OrcFileReader(FileReader):
     """Read ORC files in batches using PyArrow Dataset fragments.
 
-    Each fragment covers a whole file. PyArrow applies row filters to the
-    scanned batches; this reader does not provide ORC-native stripe pruning.
+    Manifest chunks select physical stripes. Whole files retain Arrow batch
+    streaming; selected stripes use Arrow's existing stripe decoder.
     Path-derived partition values take precedence over same-named file columns
     and are synthesized before filtering and projection.
     """
@@ -136,6 +158,126 @@ class OrcFileReader(FileReader):
             yield table
 
     @override
+    def _read_fragment_batches(self, dataset, scanner_kwargs, manifest):
+        if all(m is None for m in manifest.file_chunk_metadatas):
+            yield from super()._read_fragment_batches(dataset, scanner_kwargs, manifest)
+            return
+        fragments = {f.path: f for f in dataset.get_fragments()}
+        entries = zip(manifest.paths, manifest.file_chunk_metadatas)
+        for (path, whole), group in groupby(
+            entries, key=lambda item: (item[0], item[1] is None)
+        ):
+            if whole:
+                yield from super()._read_fragments_sequential(
+                    (self._get_whole_file_fragment(fragments[path]) for _ in group),
+                    scanner_kwargs,
+                )
+            else:
+                yield from self._read_stripes(
+                    path, (metadata for _, metadata in group), scanner_kwargs
+                )
+
+    def _read_stripes(self, path, metadatas, scanner_kwargs):
+        import pyarrow.orc as orc
+
+        filesystem = self._filesystem or LocalFileSystem()
+        reader = layout = None
+        ctx = DataContext.get_current()
+        with ExitStack() as inputs:
+
+            def open_reader():
+                nonlocal reader, layout
+                if reader is None:
+                    try:
+                        source = inputs.enter_context(filesystem.open_input_file(path))
+                        owner = orc.ORCFile(source)
+                        actual = read_orc_layout(owner, path, source.size())
+                        if layout is not None and actual != layout:
+                            raise ValueError(f"ORC layout changed for {path}")
+                        reader, layout = owner, actual
+                    except BaseException:
+                        inputs.close()
+                        raise
+                return reader
+
+            def read(stripe):
+                nonlocal reader
+                try:
+                    yield from self._iter_stripe_tables(
+                        open_reader(), path, stripe, scanner_kwargs
+                    )
+                except BaseException:
+                    inputs.close()
+                    reader = None
+                    raise
+
+            call_with_retry(
+                open_reader,
+                description=f"open ORC {path}",
+                match=ctx.retried_io_errors,
+                max_attempts=ctx.io_retry_max_attempts,
+            )
+            layout = cast(OrcFileMetadata, layout)
+            stripes = layout.stripes
+            assert stripes is not None
+            for metadata in metadatas:
+                run = FileChunk.from_metadata(metadata)
+                indices = run.unit_ids
+                if any(not 0 <= i < len(stripes) for i in indices):
+                    raise ValueError(f"Invalid ORC stripe assignment for {path}")
+                if sum(stripes[i].num_rows for i in indices) != run.num_rows:
+                    raise ValueError(f"ORC layout changed for {path}")
+                if len(set(indices)) != len(indices):
+                    raise ValueError(f"Duplicate ORC stripe assignments for {path}")
+                for index in indices:
+                    stripe = stripes[index]
+                    unit = ReadUnit(
+                        id=orc_read_unit_id(path, index),
+                        source=path,
+                        index=index,
+                        count=len(stripes),
+                        num_rows=stripe.num_rows,
+                    )
+                    cursor = 0
+                    with closing(
+                        iterate_with_retry(
+                            partial(read, stripe),
+                            f"read ORC unit {unit.id}",
+                            match=ctx.retried_io_errors,
+                            max_attempts=ctx.io_retry_max_attempts,
+                        )
+                    ) as batches:
+                        for table in batches:
+                            if table.num_rows:
+                                yield table, ReadUnitPosition(
+                                    unit, cursor, stripe.row_offset
+                                )
+                                cursor += table.num_rows
+
+    def _iter_stripe_tables(
+        self, reader, path, stripe: OrcStripeMetadata, scanner_kwargs
+    ):
+        def scan(schema, kwargs):
+            columns = physical_columns(reader.schema, kwargs["columns"])
+            # Empty read_stripe projections lose row counts on released Arrow.
+            # Use the validated footer count without decoding any file column.
+            if columns:
+                try:
+                    batch = reader.read_stripe(stripe.index, columns=columns)
+                except (AttributeError, NotImplementedError) as error:
+                    raise RuntimeError(f"Cannot read ORC stripe for {path}") from error
+                table = pa.Table.from_batches([batch])
+            else:
+                table = pa.table(
+                    {_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stripe.num_rows)}
+                )
+            raise_on_pickle_object_columns(table)
+            fragment = next(pds.dataset(table).get_fragments())
+            yield from fragment.scanner(schema=schema, **kwargs).scan_batches()
+
+        yield from self._scan_tables(path, reader.schema, scanner_kwargs, scan)
+
+    @override
     def _iter_fragment_tables(
         self, fragment: pds.Fragment, scanner_kwargs: dict
     ) -> Iterator[pa.Table]:
@@ -149,12 +291,30 @@ class OrcFileReader(FileReader):
             yield from super()._iter_fragment_tables(fragment, scanner_kwargs)
             return
 
-        partitions = self._get_partition_values(fragment.path)
-        physical_schema = fragment.physical_schema
+        yield from self._scan_tables(
+            fragment.path,
+            fragment.physical_schema,
+            scanner_kwargs,
+            lambda schema, kwargs: fragment.scanner(
+                schema=schema, **kwargs
+            ).scan_batches(),
+        )
+
+    def _scan_tables(
+        self,
+        path: str,
+        physical_schema: pa.Schema,
+        scanner_kwargs: Dict[str, Any],
+        scan,
+    ) -> Iterator[pa.Table]:
+        partitions = self._get_partition_values(path)
+        synthesized = {column.name for column in self._synthesized_columns}
         schema = self._schema
+        if self._partition_parser is None:
+            # Follow FileReader's whole-file schema fallback for unpartitioned reads.
+            schema = self._file_dataset_schema
         if schema is None:
             schema = physical_schema
-        synthesized = {column.name for column in self._synthesized_columns}
         schema = pa.schema([field for field in schema if field.name not in synthesized])
 
         for name, value in partitions.items():
@@ -194,14 +354,14 @@ class OrcFileReader(FileReader):
                     split.partition_predicate,
                     partitions,
                     self._schema,
-                    path=fragment.path,
+                    path=path,
                 )
                 is False
             ):
                 return
 
         # The shared kwargs are also used by concurrent fragment reads.
-        scan_kwargs = dict(scanner_kwargs)
+        scan_kwargs: Dict[str, Any] = dict(scanner_kwargs)
 
         required_names = set(required_columns)
         # Partition fields come from the path, so only read physical columns.
@@ -217,8 +377,7 @@ class OrcFileReader(FileReader):
         file_schema = pa.schema(
             [field for field in schema if field.name not in partitions]
         )
-        scanner = fragment.scanner(**scan_kwargs, schema=file_schema)
-        for tagged in scanner.scan_batches():
+        for tagged in scan(file_schema, scan_kwargs):
             table = pa.Table.from_batches([tagged.record_batch])
             table = self._apply_partition_values(
                 table, partitions, required_columns=required_names

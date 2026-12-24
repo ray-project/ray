@@ -3327,6 +3327,12 @@ def read_orc(
         Ray. This shared setting also affects ``read_parquet()`` and
         ``read_delta()``.
 
+        With ``DataContext.get_current().set_config("enable_orc_stripe_reads", True)``,
+        DataSourceV2 may schedule a multi-stripe
+        file across read tasks. Selected stripes use ``ORCFile.read_stripe()`` and
+        may be fully materialized before batched output. Memory estimates and batch
+        sizes are not memory bounds. The default uses whole-file streaming.
+
     Examples:
         Read an ORC file in remote storage or local storage.
 
