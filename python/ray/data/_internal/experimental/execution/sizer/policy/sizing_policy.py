@@ -16,9 +16,10 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
-    Active      blocked by its consumer some of the time,
-                the allocation has settled, and a short
-                upscaler fits where it frees              DOWNSCALE_BLOCKED
+    Active      blocked by its consumer at least half the
+                time, the allocation has settled, and a
+                short upscaler fits where blocked ops
+                free, now or after more downscales        DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
 
@@ -42,7 +43,8 @@ window later, whether to keep going. An op the policy stepped cools down
 until its window
 describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
-straight back into an upscale.
+straight back into an upscale. It also keeps enough for the op's busiest
+moment lately, so a short lull does not cost the op actors it needs again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
@@ -59,7 +61,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.execution.execution_flags import (
@@ -115,12 +117,16 @@ OpDecisions = Dict["ExperimentalActorPoolMapOperator", OpDecision]
 # upscales: the stages are balanced, so each of them limits the pipeline.
 _UPSCALE_BUSY_SHARE = 1.0 - SIZER_BOTTLENECK_ARROW_MARGIN
 
-# An op that wastes at least this share of its slot time downscales. Two
-# kinds of time count as waste: time its consumer blocks it (its actors hold
-# full output budgets and add no throughput) and time it is starved (idle
-# with nothing queued). The margin is the same noise margin as for busy.
+# An op that is starved (idle with nothing queued) at least this share of its
+# slot time downscales. The margin is the same noise margin as for busy.
 # ``_downscale_floor`` keeps a downscale from overshooting into a busy op.
-_WASTED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
+_STARVED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
+
+# An op that its consumer blocks at least this share of its slot time downscales
+# to make room. A blocked op has queued work, and it needs its actors again once
+# its consumer catches up. So the bar is higher than for a starved op: a consumer
+# that falls behind for a moment does not cost the op its actors.
+_BLOCKED_SHARE_MIN = 0.5
 
 # A blocked op does not downscale while an op it feeds starves at least this
 # share of its slot time: its actors' output budgets are that op's supply.
@@ -193,7 +199,9 @@ class SizingPolicy:
            other downscales. Upscales take free capacity, each cut to what
            the ledger still has.
         3. A blocked op downscales only to make room for upscalers that
-           are short (``unmet``), and by no more than that room
+           are short (``unmet``), and by no more than that room. One
+           downscale need not free enough by itself, if the blocked ops
+           together can
            (``ConstraintAwareCapacityLedger.make_room``). Its actors have
            queued work, so removing them when no op needs the room only
            costs drains, and they are needed again once the consumer speeds
@@ -296,13 +304,15 @@ class SizingPolicy:
         ctx: DecisionContext,
     ) -> OpDecision:
         """A blocked op's downscale, on the nodes where removing its actors
-        makes room for the upscales that did not fit. If that makes no room,
-        the op may still downscale as idle."""
+        makes room for the upscales that did not fit, or starts to. If it
+        helps no upscale, the op may still downscale as idle."""
         request = decision.request
         if request is None:
             return decision
         assert request.delta < 0, f"{op.name}: blocked op upscales {request}"
-        placed = ctx.capacity.make_room(op, request)
+        placed = ctx.capacity.make_room(
+            op, request, blocked_ops=self._blocked_ops(ctx=ctx)
+        )
         if placed is not None:
             return OpDecision(decision.rule, placed)
         logger.debug(
@@ -421,17 +431,8 @@ class SizingPolicy:
                 reason=f"busy {shares.busy:.2f} with no bottleneck named",
                 ctx=ctx,
             )
-        # Count only the time the consumer had no open position: a consumer
-        # with a free queue position would take more input, so it still
-        # needs this op's actors.
-        blocked = blocked_by_consumer_share(
-            op=op,
-            shares=bottleneck_snapshot.shares,
-            next_ops=next_ops,
-            edge_shares=bottleneck_snapshot.edge_shares,
-            consumer_queue_full=True,
-        )
-        is_blocked = blocked >= _WASTED_SHARE_MIN
+        blocked = self._blocked_share(op=op, bottleneck_snapshot=bottleneck_snapshot)
+        is_blocked = blocked >= _BLOCKED_SHARE_MIN
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
@@ -448,7 +449,11 @@ class SizingPolicy:
                 rule=OpRule.DOWNSCALE_BLOCKED,
                 reason=f"blocked by its consumer {blocked:.2f}",
                 ctx=ctx,
-                floor=_downscale_floor(op=op, wasted=blocked),
+                floor=_downscale_floor(
+                    op=op,
+                    wasted=blocked,
+                    peak_busy_actors=bottleneck_snapshot.peak_busy_actors.get(op, 0.0),
+                ),
             )
             if decision.rule is not OpRule.NONE:
                 return decision
@@ -461,17 +466,21 @@ class SizingPolicy:
         ctx: DecisionContext,
     ) -> OpDecision:
         """A downscale of ``op`` if it is starved at least
-        ``_WASTED_SHARE_MIN`` of its slot time, else no change."""
+        ``_STARVED_SHARE_MIN`` of its slot time, else no change."""
         snapshot = ctx.bottleneck_snapshot
         shares = snapshot.shares.get(op) if snapshot is not None else None
-        if shares is None or shares.starved < _WASTED_SHARE_MIN:
+        if snapshot is None or shares is None or shares.starved < _STARVED_SHARE_MIN:
             return OpDecision(OpRule.NONE)
         return self._step(
             op=op,
             rule=OpRule.DOWNSCALE_IDLE,
             reason=f"idle (starved {shares.starved:.2f})",
             ctx=ctx,
-            floor=_downscale_floor(op=op, wasted=shares.starved),
+            floor=_downscale_floor(
+                op=op,
+                wasted=shares.starved,
+                peak_busy_actors=snapshot.peak_busy_actors.get(op, 0.0),
+            ),
         )
 
     # --- requests ---------------------------------------------------------------
@@ -562,6 +571,41 @@ class SizingPolicy:
 
     # --- signals ----------------------------------------------------------------
 
+    def _blocked_share(
+        self,
+        *,
+        op: "ExperimentalActorPoolMapOperator",
+        bottleneck_snapshot: Snapshot["ExperimentalActorPoolMapOperator"],
+    ) -> float:
+        """Return the share of ``op``'s slot time its consumer blocked it.
+
+        Count only the time the consumer had no open position. A consumer with
+        a free queue position would take more input, so it still needs
+        ``op``'s actors.
+        """
+        return blocked_by_consumer_share(
+            op=op,
+            shares=bottleneck_snapshot.shares,
+            next_ops=self._profiles.next_ops,
+            edge_shares=bottleneck_snapshot.edge_shares,
+            consumer_queue_full=True,
+        )
+
+    def _blocked_ops(
+        self, *, ctx: DecisionContext
+    ) -> List["ExperimentalActorPoolMapOperator"]:
+        """Return every op blocked enough to downscale. Include the ops still
+        cooling down, because they can downscale again on a later tick."""
+        snapshot = ctx.bottleneck_snapshot
+        if snapshot is None:
+            return []
+        return [
+            op
+            for op in snapshot.shares
+            if self._blocked_share(op=op, bottleneck_snapshot=snapshot)
+            >= _BLOCKED_SHARE_MIN
+        ]
+
     def _feeds_starving_op(
         self,
         *,
@@ -589,9 +633,14 @@ class SizingPolicy:
         self._last_allocation_age_s = age
 
 
-def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -> int:
+def _downscale_floor(
+    *,
+    op: "ExperimentalActorPoolMapOperator",
+    wasted: float,
+    peak_busy_actors: float,
+) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
-    enough to upscale again.
+    enough to upscale again, now or at its busiest moment lately.
 
     ``wasted`` is the share of slot time the op spent not doing useful work
     (starved, or output-backpressured). The op's useful work is then
@@ -604,9 +653,13 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
 
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
+
+    ``peak_busy_actors`` is the same useful work at ``op``'s busiest moment
+    lately, so it sets a floor the same way.
     """
     size = op.actor_pool.committed_size()
-    return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
+    useful = max(size * (1.0 - wasted), peak_busy_actors)
+    return math.ceil(useful / _UPSCALE_BUSY_SHARE)
 
 
 def _upscale_delta(decision: OpDecision) -> int:

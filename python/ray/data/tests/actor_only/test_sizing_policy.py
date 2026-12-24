@@ -180,6 +180,7 @@ def _bottleneck_snapshot(
     *,
     bottlenecks: Sequence[Tuple[Any, float]] = (),
     edge_shares: Optional[Dict[Tuple[Any, Any], EdgeOBPShareBreakdown]] = None,
+    peak_busy_actors: Optional[Dict[Any, float]] = None,
 ) -> Snapshot:
     """A bottleneck snapshot over ``shares``: op -> (busy, obp, starved)."""
     return Snapshot(
@@ -194,6 +195,7 @@ def _bottleneck_snapshot(
         edges=(),
         bottlenecks=tuple(bottlenecks),
         edge_shares=dict(edge_shares or {}),
+        peak_busy_actors=dict(peak_busy_actors or {}),
     )
 
 
@@ -639,6 +641,15 @@ def test_decide_grants_a_released_op_after_min_sizes_before_other_upscales():
         ),
         pytest.param(
             dict(current=4),
+            0.55,
+            0.45,
+            0.0,
+            False,
+            (OpRule.NONE, 0),
+            id="blocked-less-than-half-the-time",
+        ),
+        pytest.param(
+            dict(current=4),
             0.02,
             0.0,
             0.98,
@@ -793,6 +804,36 @@ def test_wanted_change_downscales_no_further_than_keeps_the_op_below_busy(
         op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
     )
     assert (decision.rule, _delta(decision)) == (OpRule.DOWNSCALE_IDLE, delta)
+
+
+@pytest.mark.parametrize(
+    "peak_busy_actors, rule, delta",
+    [
+        pytest.param(0.0, None, -20, id="no-recent-peak"),
+        # The floor ceil(81 / 0.9) = 90 cuts the x0.8 step.
+        pytest.param(81.0, None, -10, id="peak-cuts-the-step"),
+        pytest.param(100.0, OpRule.NONE, 0, id="fully-busy-lately"),
+    ],
+)
+@pytest.mark.parametrize(
+    "shares, downscale_rule",
+    [
+        pytest.param((0.1, 0.9, 0.0), OpRule.DOWNSCALE_BLOCKED, id="blocked"),
+        pytest.param((0.1, 0.0, 0.9), OpRule.DOWNSCALE_IDLE, id="starved"),
+    ],
+)
+def test_wanted_change_keeps_the_actors_the_recent_peak_needs(
+    shares, downscale_rule, peak_busy_actors, rule, delta
+):
+    op = _op("op", current=100, max_size=200)
+    policy, _ = _policy([op])
+    bottleneck_snapshot = _bottleneck_snapshot(
+        {op: shares}, peak_busy_actors={op: peak_busy_actors}
+    )
+    decision = policy.wanted_change(
+        op=op, ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot)
+    )
+    assert (decision.rule, _delta(decision)) == (rule or downscale_rule, delta)
 
 
 # --- decide: priority, capacity and cooldown -----------------------------------

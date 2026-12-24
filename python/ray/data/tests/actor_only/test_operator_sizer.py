@@ -2121,6 +2121,47 @@ def test_make_room_frees_the_node_placement_ranks_first():
     ) == ScaleDownRequest.on_nodes(["n2"], force=True)
 
 
+@pytest.mark.parametrize(
+    "short_cpu, most, other_on_n1, expected",
+    [
+        # The short actor needs 2 CPUs, and one removal frees 1. Start on n1,
+        # where ``blocked`` has the actors to finish later.
+        pytest.param(2, 1, 0, ["n1"], id="step-too-small"),
+        # Neither blocked op frees 3 CPUs on n1 alone, but together they do.
+        pytest.param(3, 2, 1, ["n1", "n1"], id="blocked-ops-free-it-together"),
+        # Removing every blocked actor on a node still frees too little.
+        pytest.param(3, 2, 0, None, id="never-fits"),
+    ],
+)
+def test_make_room_starts_on_a_node_that_needs_more_downscales(
+    short_cpu, most, other_on_n1, expected
+):
+    """n1 has 2 of ``blocked``'s actors and n2 has 1, each with 1 CPU."""
+    short = cast(Any, _LedgerOp(ExecutionResources(cpu=short_cpu)))
+    blocked = cast(
+        Any, _LedgerOp(ExecutionResources(cpu=1), actors_by_node={"n1": 2, "n2": 1})
+    )
+    other = cast(
+        Any,
+        _LedgerOp(ExecutionResources(cpu=1), actors_by_node={"n1": other_on_n1}),
+    )
+    free = {"n1": ExecutionResources(cpu=0), "n2": ExecutionResources(cpu=0)}
+    snapshot = _snapshot(free, {short: None, blocked: None, other: None})
+    ledger = ConstraintAwareCapacityLedger(
+        snapshot, placement=_SpreadOnePerNode(snapshot)
+    )
+
+    assert _granted(ledger, short, 1) == 0
+    request = ledger.make_room(
+        blocked,
+        ActorPoolScalingRequest.downscale(delta=-most, force=True),
+        blocked_ops=[blocked, other],
+    )
+    assert request == (
+        ScaleDownRequest.on_nodes(expected, force=True) if expected else None
+    )
+
+
 def test_next_and_prev_actor_pool_ops_look_through_non_pool_ops():
     # read -> limit -> write: write is next for read, read is previous for
     # write; the limit in between has no actors and is skipped.
