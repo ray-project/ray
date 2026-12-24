@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import ray
@@ -111,6 +112,13 @@ class DashboardAgent:
                 "Retrying until this GCS is promoted."
             ),
             action_desc_promoted="GCS was promoted to leader. Registered the agent address.",
+        )
+
+        # Shared thread pool for modules to offload blocking IO off the
+        # asyncio event loop. See `dashboard_consts.RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS`.
+        self._executor = ThreadPoolExecutor(
+            max_workers=dashboard_consts.RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS,
+            thread_name_prefix="dashboard_agent_executor",
         )
 
         if not self.minimal:
@@ -344,6 +352,7 @@ class DashboardAgent:
 
         if self.http_server:
             await self.http_server.cleanup()
+        self._executor.shutdown(wait=False)
 
 
 if __name__ == "__main__":

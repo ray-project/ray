@@ -50,6 +50,11 @@ HEAD_PROMOTION_REPLAY_KEYS = (
     (CLUSTER_METADATA_KEY, ray_constants.KV_NAMESPACE_CLUSTER),
     (b"tracing_startup_hook", ray_constants.KV_NAMESPACE_TRACING),
 )
+# Size of the shared thread pool used by DashboardAgent modules to offload
+# blocking IO (e.g. reading job log files) off the asyncio event loop.
+RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS = env_integer(
+    "RAY_DASHBOARD_AGENT_TPE_MAX_WORKERS", 8
+)
 # aiohttp_cache
 AIOHTTP_CACHE_TTL_SECONDS = 2
 AIOHTTP_CACHE_MAX_SIZE = 128

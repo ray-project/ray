@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -578,6 +579,10 @@ async def check_job_succeeded(job_manager, job_id):
     )
 
 
+async def check_logs_contain(job_manager, job_id, needle):
+    return needle in await job_manager.get_job_logs(job_id)
+
+
 async def _check_job_succeeded(*, get_job_info, job_id: str):
     data = await get_job_info(job_id)
 
@@ -763,7 +768,7 @@ class TestShellScriptExecution:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
-        assert "hello\n" in job_manager.get_job_logs(job_id)
+        assert "hello\n" in await job_manager.get_job_logs(job_id)
 
     async def test_submit_stderr(self, job_manager):
         job_id = await job_manager.submit_job(entrypoint="echo error 1>&2")
@@ -771,7 +776,7 @@ class TestShellScriptExecution:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
-        assert "error\n" in job_manager.get_job_logs(job_id)
+        assert "error\n" in await job_manager.get_job_logs(job_id)
 
     async def test_submit_ls_grep(self, job_manager):
         grep_cmd = f"ls {os.path.dirname(__file__)} | grep test_job_manager.py"
@@ -780,7 +785,7 @@ class TestShellScriptExecution:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
-        assert "test_job_manager.py\n" in job_manager.get_job_logs(job_id)
+        assert "test_job_manager.py\n" in await job_manager.get_job_logs(job_id)
 
     async def test_subprocess_exception(self, job_manager):
         """
@@ -813,7 +818,7 @@ class TestShellScriptExecution:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
-        assert "Executing main() from script.py !!\n" in job_manager.get_job_logs(
+        assert "Executing main() from script.py !!\n" in await job_manager.get_job_logs(
             job_id
         )
 
@@ -830,8 +835,9 @@ class TestShellScriptExecution:
             await async_wait_for_condition(
                 check_job_succeeded, job_manager=job_manager, job_id=job_id
             )
-            assert "Executing main() from script.py !!\n" in job_manager.get_job_logs(
-                job_id
+            assert (
+                "Executing main() from script.py !!\n"
+                in await job_manager.get_job_logs(job_id)
             )
 
 
@@ -849,7 +855,7 @@ class TestRuntimeEnv:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
-        assert "233\n" in job_manager.get_job_logs(job_id)
+        assert "233\n" in await job_manager.get_job_logs(job_id)
 
     async def test_niceness(self, job_manager):
         job_id = await job_manager.submit_job(
@@ -860,7 +866,7 @@ class TestRuntimeEnv:
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
 
-        logs = job_manager.get_job_logs(job_id)
+        logs = await job_manager.get_job_logs(job_id)
         assert "driver 0" in logs
         assert "worker 15" in logs
 
@@ -876,7 +882,7 @@ class TestRuntimeEnv:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id_1
         )
-        logs = job_manager.get_job_logs(job_id_1)
+        logs = await job_manager.get_job_logs(job_id_1)
         assert "'TEST_SUBPROCESS_JOB_CONFIG_ENV_VAR': 'JOB_1_VAR'" in logs
 
         job_id_2 = await job_manager.submit_job(
@@ -889,7 +895,7 @@ class TestRuntimeEnv:
         await async_wait_for_condition(
             check_job_succeeded, job_manager=job_manager, job_id=job_id_2
         )
-        logs = job_manager.get_job_logs(job_id_2)
+        logs = await job_manager.get_job_logs(job_id_2)
         assert "'TEST_SUBPROCESS_JOB_CONFIG_ENV_VAR': 'JOB_2_VAR'" in logs
 
     async def test_failed_runtime_env_validation(self, job_manager):
@@ -951,7 +957,7 @@ class TestRuntimeEnv:
         )
         assert dict_to_str(
             {JOB_NAME_METADATA_KEY: job_id, JOB_ID_METADATA_KEY: job_id}
-        ) in job_manager.get_job_logs(job_id)
+        ) in await job_manager.get_job_logs(job_id)
 
         # Check that we can pass custom metadata.
         job_id = await job_manager.submit_job(
@@ -968,7 +974,7 @@ class TestRuntimeEnv:
                 "key1": "val1",
                 "key2": "val2",
             }
-        ) in job_manager.get_job_logs(job_id)
+        ) in await job_manager.get_job_logs(job_id)
 
         # Check that we can override job name.
         job_id = await job_manager.submit_job(
@@ -981,7 +987,7 @@ class TestRuntimeEnv:
         )
         assert dict_to_str(
             {JOB_NAME_METADATA_KEY: "custom_name", JOB_ID_METADATA_KEY: job_id}
-        ) in job_manager.get_job_logs(job_id)
+        ) in await job_manager.get_job_logs(job_id)
 
     @pytest.mark.parametrize(
         "env_vars",
@@ -1345,7 +1351,10 @@ while True:
     job_id = await job_manager.submit_job(entrypoint=entrypoint)
 
     await async_wait_for_condition(
-        lambda: "Waiting..." in job_manager.get_job_logs(job_id)
+        check_logs_contain,
+        job_manager=job_manager,
+        job_id=job_id,
+        needle="Waiting...",
     )
 
     assert job_manager.stop_job(job_id) is True
@@ -1354,7 +1363,7 @@ while True:
         check_job_stopped, job_manager=job_manager, job_id=job_id
     )
 
-    assert "SIGTERM signal handled!" in job_manager.get_job_logs(job_id)
+    assert "SIGTERM signal handled!" in await job_manager.get_job_logs(job_id)
 
 
 @pytest.mark.asyncio
@@ -1423,7 +1432,10 @@ while True:
 
     job_id = await job_manager.submit_job(entrypoint=stream_logs_cmd)
     await async_wait_for_condition(
-        lambda: "STREAMED" in job_manager.get_job_logs(job_id)
+        check_logs_contain,
+        job_manager=job_manager,
+        job_id=job_id,
+        needle="STREAMED",
     )
 
     job_manager.stop_job(job_id)
@@ -1448,7 +1460,7 @@ async def test_bootstrap_address(job_manager, monkeypatch):
     await async_wait_for_condition(
         check_job_succeeded, job_manager=job_manager, job_id=job_id
     )
-    assert "SUCCESS!" in job_manager.get_job_logs(job_id)
+    assert "SUCCESS!" in await job_manager.get_job_logs(job_id)
 
 
 @pytest.mark.asyncio
@@ -1473,7 +1485,10 @@ async def test_job_runs_with_no_resources_available(job_manager):
             check_job_running, job_manager=job_manager, job_id=job_id
         )
         await async_wait_for_condition(
-            lambda: "Hanging..." in job_manager.get_job_logs(job_id)
+            check_logs_contain,
+            job_manager=job_manager,
+            job_id=job_id,
+            needle="Hanging...",
         )
 
         # Signal the hanging task to exit and release its CPUs.
@@ -1484,7 +1499,10 @@ async def test_job_runs_with_no_resources_available(job_manager):
             check_job_succeeded, job_manager=job_manager, job_id=job_id
         )
         await async_wait_for_condition(
-            lambda: "Success!" in job_manager.get_job_logs(job_id)
+            check_logs_contain,
+            job_manager=job_manager,
+            job_id=job_id,
+            needle="Success!",
         )
     finally:
         # Just in case the test fails.
@@ -1533,7 +1551,7 @@ async def test_simultaneous_drivers(job_manager):
     await async_wait_for_condition(
         check_job_succeeded, job_manager=job_manager, job_id=job_id
     )
-    assert "done" in job_manager.get_job_logs(job_id)
+    assert "done" in await job_manager.get_job_logs(job_id)
 
 
 @pytest.mark.asyncio
@@ -1699,11 +1717,29 @@ async def test_no_task_events_exported(shared_ray_instance, tmp_path):
         check_job_succeeded, job_manager=job_manager, job_id=job_id
     )
 
-    assert "hello" in job_manager.get_job_logs(job_id)
+    assert "hello" in await job_manager.get_job_logs(job_id)
 
     # Assert no task events for the JobSupervisor are exported.
     for t in list_tasks():
         assert "JobSupervisor" not in t.name
+
+
+@pytest.mark.asyncio
+async def test_job_manager_with_shared_executor(shared_ray_instance, tmp_path):
+    executor = ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="test_job_manager_executor"
+    )
+    try:
+        gcs_client = ray._private.worker.global_worker.gcs_client
+        job_manager = JobManager(gcs_client, tmp_path, executor=executor)
+        job_id = await job_manager.submit_job(entrypoint="echo hello")
+
+        await async_wait_for_condition(
+            check_job_succeeded, job_manager=job_manager, job_id=job_id
+        )
+        assert "hello\n" in await job_manager.get_job_logs(job_id)
+    finally:
+        executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":
