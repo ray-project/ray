@@ -1,6 +1,9 @@
 import json
+from pathlib import Path
 from typing import Callable, Dict, Iterator, List, cast
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -8,7 +11,7 @@ from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.streaming_executor import StreamingExecutor
 from ray.data._internal.execution.streaming_executor_state import Topology
 from ray.data.context import DataContext
-from ray.data.expressions import col
+from ray.data.expressions import col, lit
 from ray.data.tests.conftest import *  # noqa
 
 NUM_ROWS = 200
@@ -128,21 +131,45 @@ def test_self_join_shares_both_sides(
     assert _num_shared_operators(executed_dags[0]) == 1
 
 
-def test_consumers_with_different_filters_keep_their_pushdown(
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda joined: joined.filter(expr=col("a") == 0).union(
+                joined.filter(expr=col("b") == 0)
+            ),
+            id="filters",
+        ),
+        pytest.param(
+            lambda joined: joined.select_columns(["id"]).join(
+                joined.select_columns(["id", "b"]),
+                join_type="inner",
+                num_partitions=2,
+                on=("id",),
+            ),
+            id="projections",
+        ),
+        # Literals that compare equal but compute different values.
+        pytest.param(
+            lambda joined: joined.with_column("x", col("a") * lit(0.0)).union(
+                joined.with_column("x", col("a") * lit(-0.0))
+            ),
+            id="signed_zeros",
+        ),
+    ],
+)
+def test_consumers_that_use_different_parts_of_the_join_share_it(
     ray_start_regular_shared,
     context: DataContext,
     executed_dags: List[PhysicalOperator],
+    build: Callable[[ray.data.Dataset], ray.data.Dataset],
 ) -> None:
-    def build() -> ray.data.Dataset:
-        joined = _joined()
-        return joined.filter(expr=col("a") == 0).union(
-            joined.filter(expr=col("b") == 0)
-        )
-
-    shared_rows, unshared_rows = _run_with_and_without_sharing(context, build)
+    shared_rows, unshared_rows = _run_with_and_without_sharing(
+        context, lambda: build(_joined())
+    )
 
     assert shared_rows == unshared_rows
-    assert _num_shared_operators(executed_dags[0]) == 0
+    assert _num_shared_operators(executed_dags[0]) == 1
 
 
 def test_consumer_that_needs_the_whole_join_shares_it(
@@ -190,6 +217,51 @@ def test_stopping_early_drops_the_bundles_queued_for_every_consumer(
     assert _num_shared_operators(executed_dags[0]) == 1
     topology = cast(Topology, executor._topology)
     assert all(len(state.output_queue) == 0 for state in topology.values())
+
+
+def test_every_execution_of_a_dataset_shares_the_join(
+    ray_start_regular_shared,
+    context: DataContext,
+    executed_dags: List[PhysicalOperator],
+) -> None:
+    joined = _joined()
+    ds = joined.union(joined.filter(expr=col("a") == 0))
+
+    assert _sorted_rows(ds) == _sorted_rows(ds)
+    assert [_num_shared_operators(dag) for dag in executed_dags] == [1, 1]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize("assume_immutable_inputs", [True, False])
+def test_parquet_join_is_shared_only_if_its_files_are_declared_immutable(
+    ray_start_regular_shared,
+    context: DataContext,
+    datasource_v2: bool,
+    executed_dags: List[PhysicalOperator],
+    tmp_path: Path,
+    assume_immutable_inputs: bool,
+) -> None:
+    context._plan_dag_cse_assume_immutable_inputs = assume_immutable_inputs
+    ids = list(range(NUM_ROWS))
+    pq.write_table(
+        pa.table({"id": ids, "a": [i % 7 for i in ids]}), tmp_path / "left.parquet"
+    )
+    pq.write_table(
+        pa.table({"id": ids, "b": [i % 3 for i in ids]}), tmp_path / "right.parquet"
+    )
+    joined = ray.data.read_parquet(str(tmp_path / "left.parquet")).join(
+        ray.data.read_parquet(str(tmp_path / "right.parquet")),
+        join_type="inner",
+        num_partitions=2,
+        on=("id",),
+    )
+
+    ds = joined.filter(expr=col("a") == 0).union(joined.filter(expr=col("a") == 0))
+
+    assert _sorted_rows(ds) == sorted(
+        2 * [json.dumps({"a": 0, "b": i % 3, "id": i}) for i in ids if i % 7 == 0]
+    )
+    assert _num_shared_operators(executed_dags[0]) == int(assume_immutable_inputs)
 
 
 def test_user_defined_function_runs_once_per_consumer(

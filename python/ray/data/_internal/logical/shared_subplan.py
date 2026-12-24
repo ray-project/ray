@@ -3,273 +3,75 @@
 A Dataset built from one intermediate Dataset more than once (``j.union(j)``,
 ``j.join(j)``) holds that intermediate's logical operators once, but planning
 expands the logical DAG into a tree and runs them once per consumer. This
-module finds the subplans to run once instead and cuts the plan around them::
+module cuts the plan around the subplans to run once instead::
 
-    optimized plan                 split plan
+    plan as built                  split plan
 
     Union                          Union
-    ├── Join ── A, B      ==>      ├── SharedSubplanInput ──┐
-    └── Join ── A, B               └── SharedSubplanInput ──┴──> Join ── A, B
+    ├── Join ── A, B      ==>      ├── SharedSubplanInput ───────┐
+    └── Filter                     └── Filter                    │
+        └── (same Join)                └── SharedSubplanInput ───┴──> Join ── A, B
 
-Each piece of the split plan is a tree, so the planner and the physical
-optimizer handle it unchanged. The caller connects the pieces afterwards and
-the streaming executor hands the subplan's output to every consumer.
+Each piece of the split plan is a tree, so the optimizer, the planner and the
+physical optimizer handle it unchanged. The caller connects the pieces
+afterwards and the streaming executor hands the subplan's output to every
+consumer.
 
-How sharing is decided:
+How it works:
 
-1. On the optimized plan. Consumers push their own filters and projections
-   into their copy of a subplan. Copies that are still equal afterwards are
-   merged; copies that differ stay separate, which keeps the pushdown.
-2. Unless a consumer needs the subplan as it is. If the optimized plan still
-   contains the subplan with nothing pushed into it, that copy has to run in
-   full anyway, so the other consumers read it and filter its output instead
-   of running a narrower copy of their own.
-3. Only for deterministic subplans that contain a join. Running a subplan once
-   instead of once per consumer must not change the result, and sharing a
-   subplan without a join costs more in lost operator fusion than it saves.
+1. Cut before optimizing. A subplan is shared when it is one operator object
+   with several consumers in the plan as built, so no two operators are ever
+   compared for equality.
+2. Optimize every tree before the subplans it reads. A ``SharedSubplanInput``
+   takes pushed-down filters and projections like a file read does, so after
+   optimization each one says which rows and columns its consumer uses.
+3. Widen each subplan to cover all its reads: the union of their columns and
+   the ``OR`` of their filters, placed on top of the subplan and optimized into
+   it. A consumer that uses less than that filters and projects what it reads.
 
 Design choices:
 
-- Equality is proven per operator type. Operators this module can't compare
-  are never merged, so an unknown operator falls back to one run per consumer.
-- Sharing needs no size estimate: nothing is retained, the executor streams
-  the subplan's output to its consumers under the usual backpressure.
+- A subplan with several consumers is always shared, without a cost estimate.
+  The widened subplan never reads or shuffles more rows or columns than the
+  consumers' own copies would in total. Its join can output more, when the
+  consumers filter on columns from different inputs of the join: no filter
+  runs below the join then, where each copy would run its own.
+  Less work isn't always less time: on a cluster with idle CPUs, a query whose
+  consumers each filter the join down to a small part ran up to 15% slower
+  shared than as copies, with half the join tasks.
+- Only deterministic subplans that contain a join are shared. Running a subplan
+  once instead of once per consumer must not change the result, and sharing a
+  subplan without a join costs more in lost operator fusion than it saves.
+- Sharing retains nothing: the executor streams the subplan's output to its
+  consumers under the usual backpressure.
 """
 
 import dataclasses
-from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, cast
+import functools
+import operator
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple, cast
 
-from ray.data._internal.compute import ComputeStrategy
-from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
+from ray.data._internal.logical.determinism import is_deterministic_expr
+from ray.data._internal.logical.interfaces import LogicalOperator
 from ray.data._internal.logical.operators import (
     Filter,
-    FromArrow,
-    FromBlocks,
-    FromItems,
-    FromNumpy,
-    InputData,
     Join,
-    JoinType,
-    ListFiles,
     Project,
-    ReadFiles,
     SharedSubplanInput,
 )
-from ray.data._internal.logical.operators.read_operator import _no_file_shuffle
-from ray.data.context import DataContext
-from ray.data.expressions import (
-    AliasExpr,
-    BinaryExpr,
-    ColumnExpr,
-    Expr,
-    LiteralExpr,
-    Operation,
-    StarExpr,
-    UnaryExpr,
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
 )
+from ray.data.context import DataContext
+from ray.data.expressions import col
 
 if TYPE_CHECKING:
     import pyarrow as pa
-    from pyarrow.fs import FileSystem
-
-    from ray.data.block import Schema
 
 __all__ = [
     "SplitPlan",
     "split_shared_subplans",
-    "validate_shared_subplan",
 ]
-
-# Operators whose fields ``_same_operator`` knows how to compare.
-_MERGEABLE_TYPES = (Filter, Join, Project)
-# Fields that hold an operator's inputs, which are compared by identity.
-_INPUT_FIELDS = ("_input_dependencies", "input_dependencies")
-
-
-def _safe_expression(expr: Optional[Expr]) -> bool:
-    if type(expr) in (ColumnExpr, StarExpr):
-        return True
-    if type(expr) is LiteralExpr:
-        return type(expr.value) in (type(None), bool, int, float, str, bytes)
-    if type(expr) is AliasExpr:
-        return _safe_expression(expr.expr)
-    if type(expr) is UnaryExpr:
-        return type(expr.op) is Operation and _safe_expression(expr.operand)
-    if type(expr) is BinaryExpr:
-        return (
-            type(expr.op) is Operation
-            and _safe_expression(expr.left)
-            and _safe_expression(expr.right)
-        )
-    return False
-
-
-def _safe_schema(schema: Optional["Schema"]) -> bool:
-    import pyarrow as pa
-
-    def safe_type(data_type: "pa.DataType") -> bool:
-        if isinstance(data_type, pa.ExtensionType):
-            return False
-        if pa.types.is_struct(data_type) or pa.types.is_union(data_type):
-            return all(safe_type(child.type) for child in data_type)
-        if (
-            pa.types.is_list(data_type)
-            or pa.types.is_large_list(data_type)
-            or pa.types.is_fixed_size_list(data_type)
-        ):
-            return safe_type(data_type.value_type)
-        if pa.types.is_map(data_type):
-            return safe_type(data_type.key_type) and safe_type(data_type.item_type)
-        if pa.types.is_dictionary(data_type):
-            return safe_type(data_type.value_type)
-        return True
-
-    return isinstance(schema, pa.Schema) and all(
-        safe_type(field.type) for field in schema
-    )
-
-
-def _safe_filesystem(filesystem: "FileSystem") -> bool:
-    import pyarrow.fs as fs
-
-    from ray.data._internal.util import (
-        RetryingPyFileSystem,
-        RetryingPyFileSystemHandler,
-    )
-
-    if type(filesystem) is RetryingPyFileSystem:
-        if type(filesystem.handler) is not RetryingPyFileSystemHandler:
-            return False
-        filesystem = filesystem.unwrap()
-    return type(filesystem) in (fs.LocalFileSystem, fs.S3FileSystem)
-
-
-def validate_shared_subplan(
-    root: LogicalOperator,
-    context: DataContext,
-) -> Optional[str]:
-    """Return why ``root`` can't run once for all its consumers, if it can't.
-
-    A shared subplan runs once instead of once per consumer, so it must produce
-    the same rows on every run and have no side effects.
-    """
-    from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
-        NonSamplingFileIndexer,
-    )
-    from ray.data._internal.datasource_v2.common.online_bin_packer import (
-        OnlineBinPacker,
-    )
-    from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
-        RoundRobinPartitioner,
-    )
-    from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
-        FooterFileIndexer,
-    )
-    from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
-        ParquetScanner,
-    )
-    from ray.data._internal.datasource_v2.formats.parquet.parquet_size_estimator import (
-        ParquetInMemorySizeEstimator,
-    )
-    from ray.data.datasource.partitioning import Partitioning
-
-    source_types = (FromArrow, FromBlocks, FromItems, FromNumpy, InputData)
-
-    seen = set()
-
-    def visit(op: LogicalOperator) -> Optional[str]:
-        if op in seen:
-            return None
-        seen.add(op)
-
-        if type(op) is Project:
-            if op.ray_remote_args_fn is not None or not all(
-                _safe_expression(expr) for expr in op.get_all_exprs()
-            ):
-                return "projection contains unsupported user code"
-        elif type(op) is Filter:
-            if (
-                op.fn is not None
-                or op.ray_remote_args_fn is not None
-                or not _safe_expression(op.predicate_expr)
-            ):
-                return "filter contains unsupported user code"
-        elif type(op) is Join:
-            if op.join_type != JoinType.INNER or (
-                op.condition is not None and not _safe_expression(op.condition)
-            ):
-                return "join is not a supported deterministic inner join"
-        elif type(op) is ReadFiles:
-            if (
-                type(op.scanner) is not ParquetScanner
-                or op.block_udf is not None
-                or not context._plan_dag_cse_assume_immutable_inputs
-                or op.scanner.synthesized_columns
-                or not _safe_filesystem(op.scanner.filesystem)
-                or not _safe_schema(op.scanner.schema)
-                or (
-                    op.scanner.partitioning is not None
-                    and (
-                        type(op.scanner.partitioning) is not Partitioning
-                        or any(
-                            not any(
-                                value is allowed for allowed in (int, float, str, bool)
-                            )
-                            for value in (
-                                op.scanner.partitioning.field_types or {}
-                            ).values()
-                        )
-                    )
-                )
-                or (
-                    op.scanner.predicate is not None
-                    and not _safe_expression(op.scanner.predicate)
-                )
-                or (
-                    op.scanner.partition_predicate is not None
-                    and not _safe_expression(op.scanner.partition_predicate)
-                )
-            ):
-                return "file reader is not a declared immutable Parquet input"
-        elif type(op) is ListFiles:
-            if (
-                not context._plan_dag_cse_assume_immutable_inputs
-                or op.partition_filter is not None
-                or op.has_file_shuffle is not False
-                or op.shuffle_config_factory is not _no_file_shuffle
-                or not _safe_filesystem(op.filesystem)
-                or type(op.file_indexer)
-                not in (NonSamplingFileIndexer, FooterFileIndexer)
-                or type(op.file_partitioner)
-                not in (type(None), OnlineBinPacker, RoundRobinPartitioner)
-                or (
-                    type(op.file_partitioner) is RoundRobinPartitioner
-                    and (
-                        type(op.file_partitioner._in_memory_size_estimator)
-                        is not ParquetInMemorySizeEstimator
-                        or type(
-                            op.file_partitioner._in_memory_size_estimator._encoding_ratio
-                        )
-                        not in (int, float)
-                    )
-                )
-                or op.partition_pruner is not None
-                or (op.predicate is not None and not _safe_expression(op.predicate))
-            ):
-                return "file listing is mutable, shuffled, or uses a callback"
-        elif type(op) not in source_types:
-            return f"unsupported producer operator {type(op).__name__}"
-        elif not _safe_schema(op.infer_schema()):
-            return "input schema contains unsupported or unknown Python objects"
-
-        for child in op.input_dependencies:
-            reason = visit(child)
-            if reason:
-                return reason
-        return None
-
-    return visit(root)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -285,102 +87,138 @@ class SplitPlan:
 
 
 def split_shared_subplans(
-    original_dag: LogicalOperator,
-    optimized_plan: LogicalPlan,
+    dag: LogicalOperator,
+    context: DataContext,
     optimize: Callable[[LogicalOperator], LogicalOperator],
 ) -> Optional[SplitPlan]:
-    """Cut ``optimized_plan`` around the subplans that its consumers can share.
+    """Cut ``dag`` around the subplans its consumers share and optimize the pieces.
 
     Args:
-        original_dag: The plan before optimization, in which a subplan with
-            several consumers is still one operator object.
-        optimized_plan: The same plan after logical optimization.
-        optimize: Runs logical optimization on a DAG.
+        dag: The plan before optimization, in which a subplan with several
+            consumers is still one operator object.
+        context: The context of the execution being planned.
+        optimize: Runs logical optimization on a tree.
 
     Returns:
-        The split plan, or ``None`` if no subplan is shared.
+        The optimized split plan, or ``None`` if no subplan is shared.
     """
-    context = optimized_plan.context
-    dag = _keep_needed_subplans_whole(
-        original_dag, optimized_plan.dag, context, optimize
-    )
-    dag = _merge_equal_subtrees(dag, [])
     shared = _find_shared_subplans(dag, context)
     if not shared:
         return None
-    return _cut(dag, shared)
+    cut = _cut(dag, shared)
 
+    root = optimize(cut.root)
+    trees: Dict[LogicalOperator, LogicalOperator] = {}
+    # What each subplan's tree yields: enough for every read of it.
+    shared_reads: Dict[LogicalOperator, SharedSubplanInput] = {}
+    for subplan in _readers_first(cut):
+        reads = [
+            read
+            for tree in (root, *trees.values())
+            for read in _reads(tree)
+            if read.subplan is subplan
+        ]
+        if not reads:
+            # Optimization removed every read of it.
+            continue
+        shared_read = _covering_read(reads)
+        tree = cut.subplans[subplan]
+        if shared_read.predicate is not None:
+            tree = Filter(
+                predicate_expr=shared_read.predicate, input_dependencies=[tree]
+            )
+        if shared_read.columns is not None:
+            tree = Project(
+                exprs=[col(name) for name in shared_read.columns],
+                input_dependencies=[tree],
+            )
+        trees[subplan] = optimize(tree)
+        shared_reads[subplan] = shared_read
 
-def _values_equal(a: object, b: object) -> bool:
-    """Whether two operator field values are provably the same."""
-    if a is b:
-        return True
-    if isinstance(a, Expr) and isinstance(b, Expr):
-        return a.structurally_equals(b)
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, (list, tuple)):
-        b = cast(Sequence[object], b)
-        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict):
-        b = cast(Dict[object, object], b)
-        return a.keys() == b.keys() and all(_values_equal(a[k], b[k]) for k in a)
-    if isinstance(a, (bool, int, float, str, bytes, Enum, ComputeStrategy)):
-        return a == b
-    # Anything else (e.g. a callable) is only equal to itself.
-    return False
+    def narrow_reads(op: LogicalOperator) -> LogicalOperator:
+        if isinstance(op, SharedSubplanInput):
+            return _narrow(op, shared_reads[op.subplan])
+        return op
 
-
-def _same_operator(a: LogicalOperator, b: LogicalOperator) -> bool:
-    """Whether two operators compute the same output from the same inputs."""
-    return (
-        type(a) is type(b)
-        and len(a.input_dependencies) == len(b.input_dependencies)
-        and all(x is y for x, y in zip(a.input_dependencies, b.input_dependencies))
-        and all(
-            _values_equal(getattr(a, f.name), getattr(b, f.name))
-            for f in dataclasses.fields(a)
-            if f.name not in _INPUT_FIELDS
-        )
+    return SplitPlan(
+        root=root._apply_transform(narrow_reads),
+        subplans={
+            subplan: tree._apply_transform(narrow_reads)
+            for subplan, tree in trees.items()
+        },
     )
+
+
+def _reads(tree: LogicalOperator) -> List[SharedSubplanInput]:
+    return [op for op in tree.post_order_iter() if isinstance(op, SharedSubplanInput)]
+
+
+def _readers_first(split: SplitPlan) -> List[LogicalOperator]:
+    """Order the subplans so that each one follows every subplan that reads it."""
+    # Each subplan after the subplans that it reads.
+    read_first: List[LogicalOperator] = []
+    seen: Set[LogicalOperator] = set()
+
+    def visit(tree: LogicalOperator) -> None:
+        for read in _reads(tree):
+            if read.subplan not in seen:
+                seen.add(read.subplan)
+                visit(split.subplans[read.subplan])
+                read_first.append(read.subplan)
+
+    visit(split.root)
+    return read_first[::-1]
+
+
+def _covering_read(reads: List[SharedSubplanInput]) -> SharedSubplanInput:
+    """Return the narrowest read that yields every row and column ``reads`` yield."""
+    subplan = reads[0].subplan
+
+    predicate = None
+    # The predicate runs on the subplan's output and again for its consumer, so
+    # it must select the same rows both times.
+    if all(
+        read.predicate is not None and is_deterministic_expr(read.predicate)
+        for read in reads
+    ):
+        # Distinct by identity: ``Expr.structurally_equals`` takes literals that
+        # compare equal, such as ``0.0`` and ``-0.0``, for the same value.
+        distinct = {id(read.predicate): read.predicate for read in reads}
+        predicate = functools.reduce(operator.or_, distinct.values())
+
+    columns = None
+    if all(read.columns is not None for read in reads):
+        needed: Set[str] = set()
+        for read in reads:
+            needed.update(cast(Tuple[str, ...], read.columns))
+            if read.predicate is not None:
+                needed.update(get_column_references(read.predicate))
+        # A read only takes a projection if the subplan has an Arrow schema.
+        names = cast("pa.Schema", subplan.infer_schema()).names
+        if not needed.issuperset(names):
+            columns = tuple(name for name in names if name in needed)
+
+    return SharedSubplanInput(subplan=subplan, columns=columns, predicate=predicate)
+
+
+def _narrow(
+    read: SharedSubplanInput, shared_read: SharedSubplanInput
+) -> LogicalOperator:
+    """Return a read of what the subplan yields, cut down to what ``read`` yields."""
+    # Each consumer reads through its own leaf.
+    op: LogicalOperator = dataclasses.replace(shared_read)
+    if read.predicate is not shared_read.predicate:
+        op = Filter(predicate_expr=read.predicate, input_dependencies=[op])
+    if read.columns != shared_read.columns:
+        columns = cast(Tuple[str, ...], read.columns)
+        op = Project(exprs=[col(name) for name in columns], input_dependencies=[op])
+    return op
 
 
 def _with_inputs(op: LogicalOperator, inputs: List[LogicalOperator]) -> LogicalOperator:
     if all(x is y for x, y in zip(op.input_dependencies, inputs)):
         return op
     return op._with_new_input_dependencies(inputs)
-
-
-def _merge_equal_subtrees(
-    root: LogicalOperator, merged: List[LogicalOperator]
-) -> LogicalOperator:
-    """Make every group of equal subtrees one operator object.
-
-    Args:
-        root: The DAG to rewrite.
-        merged: The operators that equal subtrees are merged into. Subtrees
-            found here are reused, and new ones are appended.
-
-    Returns:
-        ``root`` with each group of equal subtrees replaced by one operator.
-    """
-    result: Dict[LogicalOperator, LogicalOperator] = {}
-
-    def visit(op: LogicalOperator) -> LogicalOperator:
-        if op in result:
-            return result[op]
-        candidate = _with_inputs(op, [visit(c) for c in op.input_dependencies])
-        if type(candidate) in _MERGEABLE_TYPES:
-            for other in merged:
-                if _same_operator(other, candidate):
-                    candidate = other
-                    break
-            else:
-                merged.append(candidate)
-        result[op] = candidate
-        return candidate
-
-    return visit(root)
 
 
 def _find_shared_subplans(
@@ -393,9 +231,12 @@ def _find_shared_subplans(
     def visit(op: LogicalOperator) -> None:
         for child in op.input_dependencies:
             if child not in shareable:
-                shareable[child] = (
-                    any(type(x) is Join for x in child.post_order_iter())
-                    and validate_shared_subplan(child, context) is None
+                # Running a subplan once instead of once per consumer must not
+                # change the result, and only a join is worth giving up operator
+                # fusion with the consumers for.
+                operators = list(child.post_order_iter())
+                shareable[child] = any(type(op) is Join for op in operators) and all(
+                    op.is_deterministic(context) for op in operators
                 )
             if not shareable[child]:
                 # Runs once per consumer, and so reads its own inputs that often.
@@ -425,45 +266,3 @@ def _cut(root: LogicalOperator, shared: Set[LogicalOperator]) -> SplitPlan:
         return _with_inputs(op, inputs)
 
     return SplitPlan(root=cut(root), subplans=subplans)
-
-
-def _keep_needed_subplans_whole(
-    original_dag: LogicalOperator,
-    optimized_dag: LogicalOperator,
-    context: DataContext,
-    optimize: Callable[[LogicalOperator], LogicalOperator],
-) -> LogicalOperator:
-    """Undo pushdown into the copies of a subplan that one consumer needs whole.
-
-    Returns ``optimized_dag``, or the plan re-optimized with those subplans as
-    one operator object each, so nothing is pushed into them.
-    """
-    merged: List[LogicalOperator] = []
-    _merge_equal_subtrees(optimized_dag, merged)
-    in_optimized_dag = set(merged)
-    needed_whole = {
-        subplan
-        for subplan in _find_shared_subplans(original_dag, context)
-        if _merge_equal_subtrees(optimize(subplan), merged) in in_optimized_dag
-    }
-    if not needed_whole:
-        return optimized_dag
-
-    # Optimize each piece on its own, so pushdown stops at the subplans.
-    split = _cut(original_dag, needed_whole)
-    optimized_subplans: Dict[LogicalOperator, LogicalOperator] = {}
-
-    def reconnect(op: LogicalOperator) -> LogicalOperator:
-        inputs = []
-        for child in op.input_dependencies:
-            if not isinstance(child, SharedSubplanInput):
-                inputs.append(reconnect(child))
-                continue
-            if child.subplan not in optimized_subplans:
-                optimized_subplans[child.subplan] = reconnect(
-                    optimize(split.subplans[child.subplan])
-                )
-            inputs.append(optimized_subplans[child.subplan])
-        return _with_inputs(op, inputs)
-
-    return reconnect(optimize(split.root))

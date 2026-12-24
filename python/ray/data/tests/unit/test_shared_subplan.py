@@ -1,4 +1,4 @@
-from typing import Callable, Iterator, Optional, cast
+from typing import Callable, Iterator, List, Optional, cast
 
 import pyarrow as pa
 import pytest
@@ -23,12 +23,11 @@ from ray.data._internal.logical.optimizers import (
 from ray.data._internal.logical.shared_subplan import (
     SplitPlan,
     split_shared_subplans,
-    validate_shared_subplan,
 )
 from ray.data.block import Block, BlockMetadata
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.context import DataContext
-from ray.data.expressions import col, lit
+from ray.data.expressions import Expr, col, lit
 from ray.types import ObjectRef
 
 
@@ -79,13 +78,17 @@ def _try_split(dag: LogicalOperator, context: DataContext) -> Optional[SplitPlan
         optimized = LogicalOptimizer().optimize(LogicalPlan(dag, context)).dag
         return cast(LogicalOperator, optimized)
 
-    return split_shared_subplans(dag, LogicalPlan(optimize(dag), context), optimize)
+    return split_shared_subplans(dag, context, optimize)
 
 
 def _split(dag: LogicalOperator, context: DataContext) -> SplitPlan:
     split = _try_split(dag, context)
     assert split is not None
     return split
+
+
+def _column_names(op: LogicalOperator) -> List[str]:
+    return cast(pa.Schema, op.infer_schema()).names
 
 
 def _is_read_of(op: LogicalOperator, subplan: LogicalOperator) -> bool:
@@ -126,13 +129,26 @@ def test_ineligible_subplan_runs_once_per_consumer(
     assert _try_split(Union([subplan, subplan]), context) is None
 
 
-def test_consumers_keep_their_own_pushed_down_filters(context: DataContext) -> None:
+def test_consumers_with_different_filters_share_rows_that_pass_either(
+    context: DataContext,
+) -> None:
     join = _join()
 
-    split = _try_split(Union([_filter(join, "a"), _filter(join, "b")]), context)
+    split = _split(Union([_filter(join, "a"), _filter(join, "b")]), context)
 
-    # Each filter moved below its own copy of the join, so the copies differ.
-    assert split is None
+    (subplan,) = split.subplans
+    tree = split.subplans[subplan]
+    assert type(tree) is Filter and type(tree.input_dependencies[0]) is Join
+    assert cast(Expr, tree.predicate_expr).structurally_equals(
+        (col("a") < lit(1)) | (col("b") < lit(1))
+    )
+    # Each consumer still applies its own filter to what it reads.
+    for consumer, column in zip(split.root.input_dependencies, "ab"):
+        assert type(consumer) is Filter
+        assert cast(Expr, consumer.predicate_expr).structurally_equals(
+            col(column) < lit(1)
+        )
+        assert _is_read_of(consumer.input_dependencies[0], subplan)
 
 
 def test_consumer_that_needs_the_whole_subplan_shares_it(context: DataContext) -> None:
@@ -148,18 +164,25 @@ def test_consumer_that_needs_the_whole_subplan_shares_it(context: DataContext) -
     assert _is_read_of(filtered.input_dependencies[0], subplan)
 
 
-def test_copies_that_are_equal_after_optimization_are_shared(
+def test_consumers_with_different_projections_share_the_columns_either_uses(
     context: DataContext,
 ) -> None:
     join = _join()
 
-    def project() -> Project:
-        return Project(exprs=[col("id"), col("a")], input_dependencies=[join])
+    def project(*columns: str) -> Project:
+        return Project(
+            exprs=[col(column) for column in columns], input_dependencies=[join]
+        )
 
-    split = _split(Union([project(), project()]), context)
+    split = _split(Union([project("id", "a"), project("id")]), context)
 
     (subplan,) = split.subplans
-    assert all(_is_read_of(op, subplan) for op in split.root.input_dependencies)
+    # Nobody reads ``b``, so the shared join doesn't produce it.
+    assert _column_names(split.subplans[subplan]) == ["id", "a"]
+    wide, narrow = split.root.input_dependencies
+    assert _is_read_of(wide, subplan)
+    assert type(narrow) is Project and _column_names(narrow) == ["id"]
+    assert _is_read_of(narrow.input_dependencies[0], subplan)
 
 
 def test_input_of_an_ineligible_consumer_read_twice_is_shared(
@@ -216,10 +239,15 @@ def test_shared_subplan_can_read_another_shared_subplan(context: DataContext) ->
     ],
     ids=["join", "column_filter", "outer_join", "udf", "is_in", "union"],
 )
-def test_validate_shared_subplan(
+def test_only_a_deterministic_subplan_is_shared(
     context: DataContext, build: Callable[[], LogicalOperator], rejected: bool
 ) -> None:
-    assert (validate_shared_subplan(build(), context) is not None) == rejected
+    subplan = build()
+
+    split = _try_split(Union([subplan, subplan]), context)
+
+    # A rejected subplan's inputs can still be shared.
+    assert (split is None or subplan not in split.subplans) == rejected
 
 
 def test_shared_subplans_are_enabled_by_the_flag(context: DataContext) -> None:

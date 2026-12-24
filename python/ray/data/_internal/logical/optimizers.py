@@ -149,24 +149,25 @@ def get_execution_plan(
     (3) physical optimization: optimize physical operators.
     """
     context = logical_plan.context
-    original_dag = logical_plan.dag
-
-    # 1. Logical -> Logical (Optimized)
-    optimized_logical_plan = LogicalOptimizer().optimize(logical_plan)
-
-    # 2. Rewire Logical -> Logical (Optimized)
-    logical_plan._dag = optimized_logical_plan.dag
-
     if _can_share_subplans(context):
+        # Splits the plan as built, in which a subplan with several consumers is
+        # still one operator object. That plan stays on ``logical_plan``, so
+        # that every execution of it finds the same subplans.
         split_plan = split_shared_subplans(
-            original_dag,
-            optimized_logical_plan,
+            logical_plan.dag,
+            context,
             optimize=lambda dag: LogicalOptimizer()
             .optimize(LogicalPlan(dag, context))
             .dag,
         )
         if split_plan is not None:
             return _plan_split_plan(split_plan, context)
+
+    # 1. Logical -> Logical (Optimized)
+    optimized_logical_plan = LogicalOptimizer().optimize(logical_plan)
+
+    # 2. Rewire Logical -> Logical (Optimized)
+    logical_plan._dag = optimized_logical_plan.dag
 
     # 3. Logical (Optimized) -> Physical
     physical_plan, callbacks = create_planner().plan(optimized_logical_plan)

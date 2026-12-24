@@ -95,25 +95,29 @@ result = joined.union(joined.filter(expr=col("price") < 15))
 rows = result.take_all()
 ```
 
-Ray Data decides what to share after it optimizes the plan:
+Ray Data shares a subplan when the same intermediate dataset, such as `joined` in the example, appears more than once in the query. A subplan that you build twice from the same inputs runs once for each time you build it.
 
-- Consumers that push different filters or projections into the subplan each keep
-  their own copy, because the narrower copies cost less than one full subplan.
-- If one consumer needs the subplan's full output, as the first branch in the example
-  does, every consumer reads that output and applies its own filters to it.
+The shared subplan produces the rows and columns that at least one consumer uses:
+
+- If consumers select different columns, the subplan produces every column that a consumer selects.
+- If every consumer filters the subplan's output, the subplan keeps the rows that pass at least one consumer's filter.
+- A consumer that uses fewer rows or columns than the subplan produces, as the second branch in the example does, applies its own filter and column selection to what it reads.
 
 A subplan is eligible when it contains an inner join and only reads in-memory inputs,
 selects columns, and filters with column expressions. Ray Data doesn't assume that
 user-defined functions are deterministic, so it never shares them. External Parquet
 sources require `_plan_dag_cse_assume_immutable_inputs=True`.
 
-Sharing has two costs:
+Sharing runs fewer tasks, which doesn't always make a query faster. A query whose consumers each filter the join down to a small part can run slower with sharing than without it.
+
+Sharing has three costs:
 
 - A consumer that reads more slowly than the others keeps the blocks that it hasn't
   read yet in the object store. These blocks count against the shared operator's
   budget, so backpressure applies as usual.
 - Ray Data doesn't fuse a consumer's operators into a shared subplan. A consumer that
   starts with an expensive map can run slower than it does without sharing.
+- If consumers filter on columns from different inputs of the join, Ray Data can't apply either filter before the shared join. The join then produces rows that each consumer's own copy would've skipped.
 
 Checkpointing, lineage reconstruction, executions that set `max_errored_blocks`, and
 the actor-only backend keep one copy of the subplan per consumer.

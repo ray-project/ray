@@ -2,6 +2,7 @@ from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from ray.data._internal.logical.determinism import is_deterministic_expr
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
@@ -14,6 +15,7 @@ from ray.data.expressions import BinaryExpr, ColumnExpr, Expr, Operation
 
 if TYPE_CHECKING:
     from ray.data.block import Schema as BlockSchema
+    from ray.data.context import DataContext
     from ray.data.dataset import Schema
 
 __all__ = [
@@ -512,6 +514,11 @@ class Join(
         return (
             {name: c for name, c in left.items() if name not in emitted_by_both},
             {name: c for name, c in right.items() if name not in emitted_by_both},
+        )
+
+    def is_deterministic(self, context: "DataContext") -> bool:
+        return self.join_type == JoinType.INNER and (
+            self.condition is None or is_deterministic_expr(self.condition)
         )
 
     def infer_schema(self) -> Optional["Schema"]:

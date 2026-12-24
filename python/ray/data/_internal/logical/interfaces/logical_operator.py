@@ -19,6 +19,7 @@ from ray.data.expressions import Expr
 
 if TYPE_CHECKING:
     from ray.data.block import Schema
+    from ray.data.context import DataContext
 
 
 @dataclass(frozen=True, repr=False, eq=False)
@@ -133,6 +134,15 @@ class LogicalOperator(Operator, ABC):
         efficiently return metadata.
         """
         return BlockMetadata(None, None, None, None)
+
+    def is_deterministic(self, context: "DataContext") -> bool:
+        """Returns whether this operator yields the same rows from the same inputs
+        on every run, and has no side effects.
+
+        Only such an operator can run once for several consumers instead of once
+        per consumer. An operator is taken not to be, unless it says otherwise.
+        """
+        return False
 
     def is_lineage_serializable(self) -> bool:
         """Returns whether the lineage of this operator can be serialized.
