@@ -161,8 +161,8 @@ _RULE_RANK = {
 
 # A step upscale gets at most this fraction of the op's actors that still fit
 # in the tick (``ConstraintAwareCapacityLedger._actor_upscale_cap``). A step can
-# double an op, so without this cap the first op in priority order could take all
-# the free room and leave none for the next.
+# grow an op by half, so without this cap the first op in priority order could take
+# all the free room and leave none for the next.
 _STEP_UPSCALE_PLACEABLE_FRACTION = 0.5
 # ``_STEP_UPSCALE_PLACEABLE_FRACTION`` never cuts a step upscale below this
 # fraction of the op's committed size, rounded up. The free room halves each time,

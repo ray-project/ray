@@ -373,10 +373,11 @@ def test_status_a_held_op_cannot_cool():
     [
         # x1.5 up, x0.8 down.
         pytest.param((), 10, {Direction.UP: 5, Direction.DOWN: -2}, id="first-step"),
-        # The same direction again doubles the step, up to x2 / x0.5.
-        pytest.param((Direction.UP,), 10, {Direction.UP: 10}, id="up-again-doubles"),
+        # The same direction again doubles the step, up to x1.5 / x0.5.
+        pytest.param((Direction.UP,), 10, {Direction.UP: 5}, id="up-capped-at-x1.5"),
+        # A turn halves the upscale step to x1.25, and the next one doubles it back.
         pytest.param(
-            (Direction.UP, Direction.UP), 10, {Direction.UP: 10}, id="up-capped-at-x2"
+            (Direction.DOWN, Direction.UP), 8, {Direction.UP: 4}, id="up-again-doubles"
         ),
         pytest.param(
             (Direction.DOWN,), 10, {Direction.DOWN: -4}, id="down-again-doubles"
@@ -429,27 +430,27 @@ def test_step_sizes_settle_when_an_op_keeps_turning_around():
 @pytest.mark.parametrize(
     "after, next_delta",
     [
-        # All +5 landed: the step doubles, to x2.
-        pytest.param(15, 10, id="all-landed"),
-        # Cut from +5 to +1: the next upscale keeps the 0.5 step it asked for.
-        pytest.param(11, 5, id="one-landed"),
+        # All +5 landed: the step doubles, to x1.5.
+        pytest.param(25, 10, id="all-landed"),
+        # Cut from +5 to +1: the next upscale keeps the 0.25 step it asked for.
+        pytest.param(21, 5, id="one-landed"),
         # Nothing landed: the next try uses the same step.
-        pytest.param(10, 5, id="nothing-landed"),
+        pytest.param(20, 5, id="nothing-landed"),
     ],
 )
 def test_upscale_keeps_the_step_it_asked_for(after, next_delta):
     op = _op("op")
-    steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
-    steps.record(op=op, direction=Direction.UP, before=10, after=after)
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == next_delta
+    steps = StepSizes(upscale_step=0.25, downscale_step=0.2)
+    steps.record(op=op, direction=Direction.UP, before=20, after=after)
+    assert steps.delta(op=op, direction=Direction.UP, size=20) == next_delta
 
 
 def test_step_sizes_reset():
     op = _op("op")
     steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
-    _take_step(steps, op, Direction.UP, 10)
+    _take_step(steps, op, Direction.DOWN, 10)
     steps.reset()
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
+    assert steps.delta(op=op, direction=Direction.DOWN, size=10) == -2
 
 
 # --- wanted_change: one rule per op from its status and signals --------------------
@@ -936,8 +937,8 @@ def test_decide_does_not_cap_an_upscale_to_min_size():
 
 
 def test_decide_adapts_the_step_only_for_a_resize_it_made():
-    op = _op("op", current=10)
-    steps = StepSizes(upscale_step=0.5, downscale_step=0.2)
+    op = _op("op", current=20)
+    steps = StepSizes(upscale_step=0.25, downscale_step=0.2)
     policy, statuses = _policy([op], steps=steps)
     bottleneck_snapshot = _bottleneck_snapshot(
         {op: (1.0, 0, 0)}, bottlenecks=[(op, 0.5)]
@@ -946,17 +947,17 @@ def test_decide_adapts_the_step_only_for_a_resize_it_made():
     # No room: no resize, so the step stays and the op does not cool.
     policy.decide(ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot, free_cpu=0))
     assert statuses.kind(op) is OpStatusKind.ACTIVE
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
+    assert steps.delta(op=op, direction=Direction.UP, size=20) == 5
 
     policy.decide(ctx=_ctx([op], bottleneck_snapshot=bottleneck_snapshot))
-    assert statuses.status(op) == Cooling(until=None, upscale_from=10)
+    assert statuses.status(op) == Cooling(until=None, upscale_from=20)
     # The step adapts once the actors land, not at the decision.
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
+    assert steps.delta(op=op, direction=Direction.UP, size=20) == 5
 
-    # 3 of the 5 actors started: the cut upscale keeps its 0.5 step.
-    op.actor_pool.current = 13
+    # 3 of the 5 actors started: the cut upscale keeps its 0.25 step.
+    op.actor_pool.current = 23
     policy.record_landed_upscales(landed=statuses.on_tick(now=1.0))
-    assert steps.delta(op=op, direction=Direction.UP, size=10) == 5
+    assert steps.delta(op=op, direction=Direction.UP, size=20) == 5
 
 
 def test_decide_records_a_downscale_at_the_decision():

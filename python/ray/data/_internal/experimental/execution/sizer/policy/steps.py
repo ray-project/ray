@@ -7,7 +7,7 @@ multiplies the op's size by ``1 + upscale step``; a downscale multiplies it by
 
 Each op adapts its own steps from its last resize:
 
-- Same direction as the last resize: the step doubles, up to x2 for an
+- Same direction as the last resize: the step doubles, up to x1.5 for an
   upscale and x0.5 for a downscale.
 - Opposite direction: the step halves, so an op that overshoots settles.
 
@@ -44,9 +44,12 @@ if TYPE_CHECKING:
         ExperimentalActorPoolMapOperator,
     )
 
-# The largest steps: an upscale at most doubles an op, a downscale at most
-# halves it.
-UPSCALE_STEP_MAX = 1.0
+# The largest steps: an upscale grows an op by at most half, a downscale at most
+# halves it. The upscale maximum is also the default starting step, so an upscale
+# step only doubles to recover from a change of direction. A larger ask rarely
+# lands more actors when room is short, and the ledger downscales blocked
+# producers to make room for the actors that don't fit.
+UPSCALE_STEP_MAX = 0.5
 DOWNSCALE_STEP_MAX = 0.5
 
 
