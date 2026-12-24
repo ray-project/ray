@@ -321,8 +321,8 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
                     and pa.types.is_float32(left_type)
                     and pa.types.is_float64(right.type)
                 ):
-                    # Ray's row filter casts the values to the column's type.
-                    # Left float64, PyArrow's statistics check reads a float32
+                    # On a block, ``pc.is_in`` casts the values to the column's
+                    # type. Left float64, PyArrow's statistics check reads a float32
                     # minimum like 0.1 as just above 0.1 and skips its row group.
                     right = right.cast(left_type)
             else:

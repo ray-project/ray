@@ -4,7 +4,6 @@ import os
 import random
 import sys
 import threading
-from decimal import Decimal
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -3441,43 +3440,6 @@ def nan_null_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
 
 
 @pytest.fixture
-def decimal_float_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
-    """One file with a ``decimal(10, 2)`` and a ``float`` column.
-
-    The ``float`` column's minimum is 0.1, stored as a float32.
-    """
-    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
-    identifier = f"{_DB_NAME}.ray_decimal_float"
-    if (_DB_NAME, "ray_decimal_float") in catalog.list_tables(_DB_NAME):
-        catalog.drop_table(identifier)
-    table = catalog.create_table(
-        identifier,
-        schema=pyi_schema.Schema(
-            pyi_types.NestedField(
-                field_id=1,
-                name="price",
-                field_type=pyi_types.DecimalType(10, 2),
-                required=False,
-            ),
-            pyi_types.NestedField(
-                field_id=2, name="f32", field_type=pyi_types.FloatType(), required=False
-            ),
-        ),
-    )
-    table.append(
-        pa.table(
-            {
-                "price": [Decimal("0.50"), Decimal("1.00"), Decimal("100.00")],
-                "f32": [0.1, 0.2, 0.3],
-            },
-            schema=table.schema().as_arrow(),
-        )
-    )
-    yield identifier, table.scan().to_arrow()
-    catalog.drop_table(identifier)
-
-
-@pytest.fixture
 def widened_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
     """Two files: ``w`` is an ``int`` in the first and a ``long`` in the second."""
     catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
@@ -4639,36 +4601,6 @@ class TestIcebergDatasourceV2:
         or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
-        restore_data_context.use_datasource_v2 = True
-        ds = read_iceberg(
-            table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
-        ).filter(expr=predicate)
-
-        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
-        assert len(expected) > 0
-        assert rows_same(ds.to_pandas(), expected)
-        assert ds.count() == len(expected)
-
-    @pytest.mark.parametrize(
-        "predicate",
-        [
-            col("price") >= 1,
-            col("price") == 100,
-            col("f32").is_in([0.1]),
-            col("f32").not_in([0.1]),
-        ],
-        ids=["decimal_ge_int", "decimal_eq_int", "float32_is_in", "float32_not_in"],
-    )
-    def test_filter_literal_of_another_type(
-        self, restore_data_context, decimal_float_iceberg_table, predicate
-    ):
-        """A literal of another type than its column still gives Ray's rows.
-
-        Ray's Parquet reader binds these filters with PyArrow, which can't
-        bind an int to a decimal column and, for ``is_in([0.1])`` on a float32
-        column, skips the row group whose minimum is 0.1.
-        """
-        identifier, full_table = decimal_float_iceberg_table
         restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()

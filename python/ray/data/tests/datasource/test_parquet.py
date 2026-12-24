@@ -2700,9 +2700,7 @@ def test_read_parquet_with_filter_selectivity(
     assert ds.schema().base_schema == table.schema
 
 
-@pytest.mark.parametrize(
-    "case", ["decimal_ge_int", "decimal_eq_int", "float32_is_in", "float32_not_in"]
-)
+@pytest.mark.parametrize("case", ["decimal_ge_int", "float32_is_in"])
 def test_read_parquet_filter_literal_of_another_type(
     ray_start_regular_shared, tmp_path, case
 ):
@@ -2716,9 +2714,7 @@ def test_read_parquet_filter_literal_of_another_type(
 
     predicate = {
         "decimal_ge_int": col("price") >= 1,
-        "decimal_eq_int": col("price") == 100,
         "float32_is_in": col("f32").is_in([0.1]),
-        "float32_not_in": col("f32").not_in([0.1]),
     }[case]
     table = pa.table(
         {

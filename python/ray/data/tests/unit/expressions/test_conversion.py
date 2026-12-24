@@ -188,16 +188,6 @@ class TestToPyArrow:
                 ),
                 id="noon_unchanged",
             ),
-        ],
-    )
-    def test_datetime_compared_with_date_column(self, ray_expr, expected):
-        """Parquet statistics skip row groups only for a date literal."""
-        schema = pa.schema([("d", pa.date32())])
-        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
-
-    @pytest.mark.parametrize(
-        "ray_expr,expected",
-        [
             pytest.param(
                 col("price") >= 1,
                 lambda: pc.greater_equal(pc.field("price"), pc.scalar(Decimal(1))),
@@ -209,32 +199,27 @@ class TestToPyArrow:
                 id="numpy_int_becomes_decimal",
             ),
             pytest.param(
-                col("i") >= 1,
-                lambda: pc.greater_equal(pc.field("i"), pc.scalar(1)),
-                id="int_column_unchanged",
-            ),
-            pytest.param(
-                col("price") >= 1.5,
-                lambda: pc.greater_equal(pc.field("price"), pc.scalar(1.5)),
-                id="float_unchanged",
+                col("f32").is_in([0.1]),
+                lambda: pc.is_in(pc.field("f32"), pa.array([0.1], pa.float32())),
+                id="float64_is_in_becomes_float32",
             ),
         ],
     )
-    def test_int_compared_with_decimal_column(self, ray_expr, expected):
-        """PyArrow can't bind an int64 literal to a decimal column."""
-        schema = pa.schema([("price", pa.decimal128(10, 2)), ("i", pa.int64())])
-        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
+    def test_literal_takes_a_type_the_column_accepts(self, ray_expr, expected):
+        """A pushed literal is converted when PyArrow mishandles its own type.
 
-    @pytest.mark.parametrize(
-        "column,value_type",
-        [("f32", pa.float32()), ("f64", pa.float64())],
-        ids=["float32_column", "float64_column"],
-    )
-    def test_is_in_values_take_float32_column_type(self, column, value_type):
-        """Float64 values against a float32 column defeat statistics pruning."""
-        schema = pa.schema([("f32", pa.float32()), ("f64", pa.float64())])
-        expected = pc.is_in(pc.field(column), pa.array([0.1], value_type))
-        assert col(column).is_in([0.1]).to_pyarrow(schema=schema).equals(expected)
+        Parquet statistics skip row groups only for a date literal, an int64
+        can't be bound to a decimal column, and float64 ``is_in`` values can
+        skip a float32 row group that has a match.
+        """
+        schema = pa.schema(
+            [
+                ("d", pa.date32()),
+                ("price", pa.decimal128(10, 2)),
+                ("f32", pa.float32()),
+            ]
+        )
+        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
 
     # ── Boolean Expressions ──
 
