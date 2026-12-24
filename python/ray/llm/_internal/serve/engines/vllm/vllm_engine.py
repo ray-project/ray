@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -421,7 +422,7 @@ class VLLMEngine(LLMEngine):
         try:
             await self._start()
         except BaseException:
-            # Release the ZMQ sockets and any accelerator-owned placement group.
+            # Release the ZMQ sockets, engine client, and any accelerator-owned placement group.
             try:
                 await self.shutdown()
             except Exception:
@@ -535,6 +536,16 @@ class VLLMEngine(LLMEngine):
 
         logger.info("Started vLLM engine.")
 
+    def _shutdown_engine_client(self) -> None:
+        """Stop the vLLM engine client before removing any placement group."""
+        engine_client = self._engine_client
+        self._engine_client = None
+        self._running = False
+        if engine_client is not None:
+            # Call synchronously on the event-loop thread so vLLM's AsyncLLM
+            # cancels output_handler before yielding back to the loop.
+            engine_client.shutdown()
+
     def _shutdown_accelerator(self) -> None:
         """Release any accelerator-owned placement groups and clear cached callback."""
         engine_config = self.llm_config._engine_config
@@ -543,16 +554,15 @@ class VLLMEngine(LLMEngine):
         self.llm_config._callback_instance = None
 
     async def shutdown(self) -> None:
-        """Release the prompt-token and lifecycle ZMQ sockets and accelerator resources."""
-        try:
+        """Release ZMQ sockets, the vLLM engine client, and accelerator resources."""
+        async with contextlib.AsyncExitStack() as stack:
+            # Unwinds LIFO so the engine client stops before removing any deferred PG.
+            stack.callback(self._shutdown_accelerator)
+            stack.callback(self._shutdown_engine_client)
+            if self._lifecycle_publisher is not None:
+                stack.callback(self._lifecycle_publisher.close)
             if self._token_receiver is not None:
                 await self._token_receiver.close()
-        finally:
-            try:
-                if self._lifecycle_publisher is not None:
-                    self._lifecycle_publisher.close()
-            finally:
-                self._shutdown_accelerator()
 
     def routing_stats(self) -> Dict[str, Any]:
         """Returns KV event and prompt-token endpoints for KV-aware routing."""

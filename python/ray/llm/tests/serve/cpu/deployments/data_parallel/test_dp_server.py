@@ -12,6 +12,9 @@ import pytest
 from ray.llm._internal.serve.core.configs.accelerators import TPUConfig
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.server.builder import build_llm_deployment
+from ray.llm._internal.serve.serving_patterns.data_parallel.builder import (
+    build_dp_deployment,
+)
 from ray.llm._internal.serve.serving_patterns.data_parallel.dp_server import (
     DPServer,
     GangMasterInfoRegistry,
@@ -21,7 +24,6 @@ from ray.serve.config import (
     GangRuntimeFailurePolicy,
     GangSchedulingConfig,
 )
-from ray.serve.llm import build_dp_deployment
 
 
 class TestGetDeploymentOptions:

@@ -1,6 +1,7 @@
 import asyncio
 import math
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -830,6 +831,199 @@ def test_vllm_engine_shutdown_cleans_up_accelerator_on_lifecycle_publisher_error
     fake_wrapper.shutdown.assert_called_once()
     assert engine_config.accelerator._slice_pg_wrapper is None
     assert llm_config._callback_instance is None
+
+
+def test_vllm_engine_shutdown_stops_engine_client_before_accelerator():
+    """VLLMEngine.shutdown closes ZMQ resources, stops _engine_client before
+    removing the deferred TPU slice PG, resets engine state, and is idempotent.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+
+    events = []
+    engine._running = True
+    engine._token_receiver = MagicMock()
+    engine._token_receiver.close = AsyncMock(
+        side_effect=lambda: events.append("token_receiver.close")
+    )
+    engine._lifecycle_publisher = MagicMock()
+    engine._lifecycle_publisher.close.side_effect = lambda: events.append(
+        "lifecycle_publisher.close"
+    )
+    fake_client = MagicMock()
+    fake_client.shutdown.side_effect = lambda: events.append("engine_client.shutdown")
+    engine._engine_client = fake_client
+
+    fake_wrapper = MagicMock()
+    fake_wrapper.shutdown.side_effect = lambda: events.append("accelerator.shutdown")
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+    llm_config._callback_instance = MagicMock()
+
+    asyncio.run(engine.shutdown())
+
+    assert events == [
+        "token_receiver.close",
+        "lifecycle_publisher.close",
+        "engine_client.shutdown",
+        "accelerator.shutdown",
+    ]
+    assert engine._engine_client is None
+    assert engine._running is False
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+    # A second shutdown (e.g. after start() cleanup and again in __del__) must not
+    # stop the engine client or slice wrapper twice.
+    asyncio.run(engine.shutdown())
+    fake_client.shutdown.assert_called_once()
+    fake_wrapper.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "client_exc",
+    [RuntimeError("engine shutdown err"), asyncio.CancelledError()],
+)
+def test_vllm_engine_shutdown_cleans_up_accelerator_on_engine_client_error(client_exc):
+    """VLLMEngine.shutdown still releases the TPU slice PG, clears cached state,
+    and re-raises when _engine_client.shutdown() fails or is cancelled.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+
+    events = []
+    engine._running = True
+    engine._token_receiver = None
+    engine._lifecycle_publisher = None
+
+    def _failing_client_shutdown():
+        events.append("engine_client.shutdown")
+        raise client_exc
+
+    fake_client = MagicMock()
+    fake_client.shutdown.side_effect = _failing_client_shutdown
+    engine._engine_client = fake_client
+
+    fake_wrapper = MagicMock()
+    fake_wrapper.shutdown.side_effect = lambda: events.append("accelerator.shutdown")
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+    llm_config._callback_instance = MagicMock()
+
+    with pytest.raises(type(client_exc)):
+        asyncio.run(engine.shutdown())
+
+    assert events == ["engine_client.shutdown", "accelerator.shutdown"]
+    assert engine._engine_client is None
+    assert engine._running is False
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+    # Subsequent shutdown succeeds without retrying the cleared failing client.
+    asyncio.run(engine.shutdown())
+    fake_client.shutdown.assert_called_once()
+    fake_wrapper.shutdown.assert_called_once()
+
+
+def test_vllm_engine_shutdown_stops_client_before_accelerator_on_publisher_error():
+    """VLLMEngine.shutdown still stops _engine_client before the TPU slice PG
+    when closing _lifecycle_publisher raises.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+
+    events = []
+    engine._token_receiver = None
+    engine._lifecycle_publisher = MagicMock()
+    engine._lifecycle_publisher.close.side_effect = RuntimeError("publisher err")
+
+    fake_client = MagicMock()
+    fake_client.shutdown.side_effect = lambda: events.append("engine_client.shutdown")
+    engine._engine_client = fake_client
+
+    fake_wrapper = MagicMock()
+    fake_wrapper.shutdown.side_effect = lambda: events.append("accelerator.shutdown")
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+
+    with pytest.raises(RuntimeError, match="publisher err"):
+        asyncio.run(engine.shutdown())
+
+    assert events == ["engine_client.shutdown", "accelerator.shutdown"]
+    assert engine._engine_client is None
+    assert engine_config.accelerator._slice_pg_wrapper is None
+
+
+def test_vllm_engine_start_failure_after_client_creation_stops_client_before_pg():
+    """If VLLMEngine.start fails after _start_async_llm_engine returns a client,
+    cleanup stops the client before removing the TPU slice PG and a follow-up
+    shutdown() is a no-op.
+    """
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-tpu-model"),
+        accelerator_type="TPU-V6E",
+        accelerator_config=TPUConfig(kind="tpu", topology="4x4"),
+    )
+    engine = VLLMEngine(llm_config)
+    engine_config = llm_config.get_engine_config()
+    assert engine_config is not None
+
+    events = []
+    fake_wrapper = MagicMock()
+    fake_wrapper.shutdown.side_effect = lambda: events.append("accelerator.shutdown")
+    engine_config.accelerator._slice_pg_wrapper = fake_wrapper
+
+    fake_callback = MagicMock()
+    fake_callback.run_callback = AsyncMock()
+    fake_callback.ctx.run_init_node = False
+    fake_callback.ctx.placement_group = MagicMock()
+    llm_config._callback_instance = fake_callback
+
+    fake_client = MagicMock()
+    fake_client.shutdown.side_effect = lambda: events.append("engine_client.shutdown")
+    fake_api_server = MagicMock(
+        init_app_state=AsyncMock(side_effect=RuntimeError("app state boom"))
+    )
+
+    with (
+        patch.object(
+            engine,
+            "_prepare_engine_config",
+            return_value=(SimpleNamespace(), SimpleNamespace(), MagicMock()),
+        ),
+        patch.object(LLMConfig, "apply_checkpoint_info"),
+        patch.object(engine, "_start_async_llm_engine", return_value=fake_client),
+        patch.dict(
+            sys.modules, {"vllm.entrypoints.openai.api_server": fake_api_server}
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="app state boom"):
+            asyncio.run(engine.start())
+
+    assert events == ["engine_client.shutdown", "accelerator.shutdown"]
+    assert engine._engine_client is None
+    assert engine._running is False
+    assert engine_config.accelerator._slice_pg_wrapper is None
+    assert llm_config._callback_instance is None
+
+    asyncio.run(engine.shutdown())
+    fake_client.shutdown.assert_called_once()
+    fake_wrapper.shutdown.assert_called_once()
 
 
 @pytest.mark.parametrize(
