@@ -151,11 +151,28 @@ class GeneralAdvantageEstimation(ConnectorV2):
             # Drop vf-preds, not needed in loss. Note that in the DefaultPPORLModule,
             # vf-preds are recomputed with each `forward_train` call anyway to compute
             # the vf loss.
-            # Standardize advantages (used for more stable and better weighted
-            # policy gradient computations).
-            module_advantages = (module_advantages - module_advantages.mean()) / max(
-                1e-4, module_advantages.std()
-            )
+            # Bootstrap-only timesteps do not contribute to the loss and should
+            # not affect the statistics used to standardize advantages.
+            loss_mask = batch[module_id].get(Columns.LOSS_MASK)
+            valid_advantages = module_advantages
+            if loss_mask is not None:
+                loss_mask = unpad_data_if_necessary(
+                    episode_lens, convert_to_numpy(loss_mask)
+                ).astype(bool, copy=False)
+                valid_advantages = module_advantages[loss_mask]
+
+            if valid_advantages.size:
+                valid_advantages = (valid_advantages - valid_advantages.mean()) / max(
+                    1e-4, valid_advantages.std()
+                )
+
+            if loss_mask is None:
+                module_advantages = valid_advantages
+            else:
+                # The loss computes its objective before discarding masked rows.
+                # Leave excluded advantages zero even when the valid scale is tiny.
+                module_advantages = np.zeros_like(module_advantages)
+                module_advantages[loss_mask] = valid_advantages
 
             # Zero-pad the new computations, if necessary.
             if module.is_stateful():
