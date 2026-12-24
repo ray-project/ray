@@ -12,19 +12,19 @@ Suppose the target value for a red channel is 100. Predictions of 98 and 102 bot
 
 In this example, you fit a three-by-three color correction matrix to 24 synthetic red, green, and blue (RGB) patches. Each trial computes 72 signed errors, one per patch and channel. Ray Tune ranks trials by a single metric, the sum of squared errors.
 
-[JANUS](https://github.com/hongyuanyu/JANUS/blob/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. After one batch, JANUS can propose a correction along the parameter directions the trials cover. Once the trials span all nine directions, JANUS also uses the Jacobian to guide exploration. You can supply the residuals without computing gradients or running the model again.
+[JANUS](https://github.com/hongyuanyu/JANUS/blob/186e2b0be61ba2fa9200d47b5171e5232d7c045c/janus_optuna/ray_tune.py), a third-party search algorithm, reuses the errors from previous trials to estimate how each of the nine matrix entries affects each residual. After one batch, JANUS can propose a correction along the parameter directions the trials cover. Once the trials span all nine directions, JANUS also uses the Jacobian to guide exploration. You can supply the residuals without computing gradients or running the model again.
 
 :::::{tab-set}
 
 ::::{tab-item} 100-D search in 3D
 
-![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/assets/search_3d.gif)
+![JANUS and CMA-ES search paths projected from 100 dimensions into 3D.](https://raw.githubusercontent.com/hongyuanyu/JANUS/186e2b0be61ba2fa9200d47b5171e5232d7c045c/assets/search_3d.gif)
 
 ::::
 
 ::::{tab-item} How JANUS works
 
-![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23/assets/how_janus_works.gif)
+![JANUS fits a Jacobian from residuals and proposes a batch of candidates.](https://raw.githubusercontent.com/hongyuanyu/JANUS/186e2b0be61ba2fa9200d47b5171e5232d7c045c/assets/how_janus_works.gif)
 
 ::::
 
@@ -35,7 +35,7 @@ In this example, you fit a three-by-three color correction matrix to 24 syntheti
 In a Python 3.12 environment with Git, install the versions used in this example.
 
 ```bash
-python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@d00c32c2f1e8d8ea1b19e9567d7841a61bb75d23" \
+python -m pip install "janus-optuna[ray] @ git+https://github.com/hongyuanyu/JANUS.git@186e2b0be61ba2fa9200d47b5171e5232d7c045c" \
     "optuna==5.1.0" \
     "ray[tune]==2.61.0" \
     "cmaes==0.13.1" \
@@ -48,7 +48,6 @@ Report the scalar loss and the signed residuals in the same final call to `tune.
 
 ```python
 import numpy as np
-from janus_optuna import JanusSampler
 from janus_optuna.ray_tune import JanusSearch
 from ray import tune
 from ray.tune.search import ConcurrencyLimiter
@@ -74,7 +73,9 @@ def calibrate(config):
 
 ## Run trials in batches
 
-Use `ConcurrencyLimiter` with `batch=True` to let the search algorithm update after a batch completes. Set the batch size to the population size of ten. With fewer resources, Tune can run fewer trials at once.
+Use `ConcurrencyLimiter` with `batch=True` to let the search algorithm update after a batch completes. For nine parameters, JANUS uses a population of ten by default. Tune can run fewer trials at once if you have fewer resources.
+
+Start with the identity matrix to measure the error before color correction. Pass it to `points_to_evaluate` so Tune scores it as the first of 60 trials. If you already have a calibration matrix, use its entries instead.
 
 ```python
 def fit(search, budget):
@@ -97,8 +98,8 @@ def fit(search, budget):
     return results
 
 
-sampler = JanusSampler(seed=0, n_startup_trials=10, cma_opts={"popsize": 10})
-search = JanusSearch(metric="loss", mode="min", sampler=sampler)
+identity = {f"m{i}{j}": float(i == j) for i in range(3) for j in range(3)}
+search = JanusSearch(seed=0, points_to_evaluate=[identity])
 results = fit(search, 60)
 best = results.get_best_result(metric="loss", mode="min")
 print(best.metrics["loss"])
@@ -118,6 +119,7 @@ This optional comparison runs 4,800 trials. Each search starts with the same ten
 
 ```python
 import optuna
+from janus_optuna import JanusSampler
 from ray.tune.search.optuna import OptunaSearch
 
 
