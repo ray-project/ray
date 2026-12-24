@@ -15,8 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 class RayBackend(MultiprocessingBackend):
-    """Ray backend uses ray, a system for scalable distributed computing.
-    More info about Ray is available here: https://docs.ray.io.
+    """Run Joblib batches on a Ray multiprocessing pool.
+
+    The pool has a fixed size by default. Set ``min_size``, ``max_size``, or
+    ``idle_timeout_s`` to adjust capacity with demand. With ``n_jobs=-1``, an
+    explicit ``max_size`` sets the concurrency limit even if the cluster starts
+    with no worker CPUs. Joblib runs sequentially with ``n_jobs=1``.
     """
 
     def __init__(
@@ -29,8 +33,18 @@ class RayBackend(MultiprocessingBackend):
         idle_timeout_s: Optional[float] = None,
         **kwargs,
     ):
-        """``ray_remote_args`` will be used to configure Ray Actors
-        making up the pool."""
+        """Set defaults for pools created by this backend.
+
+        Args:
+            nesting_level: Joblib's nesting depth for this backend.
+            inner_max_num_threads: Thread limit passed to Joblib's base backend.
+            ray_remote_args: Ray actor options, including per-actor resources.
+            min_size: Minimum actor count to retain when idle.
+            max_size: Maximum actor count, capped by a positive ``n_jobs``.
+            idle_timeout_s: Seconds an idle actor above ``min_size`` can stay alive.
+            **kwargs: Backend options forwarded to ``configure()``, including
+                ``initializer``, ``initargs``, and ``maxtasksperchild``.
+        """
         usage_lib.record_library_usage("util.joblib")
 
         self.ray_remote_args = ray_remote_args

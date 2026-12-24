@@ -208,6 +208,13 @@ class _ActorSlot:
 
 @dataclass
 class _Work:
+    """Track the undispatched batches of one submission.
+
+    Queued batches have no assigned actor. Dispatch consumes a batch even if
+    submission fails. The pool never requeues it, since replay could repeat
+    side effects. Ray handles any configured actor task retries.
+    """
+
     func: ray.ObjectRef
     chunks: Iterator
     remaining: int
@@ -226,8 +233,12 @@ class _Scheduler(threading.Thread):
     """Own all slot transitions and dispatch one batch per execution slot.
 
     Producers and Ray callbacks enqueue events. Only this thread changes the
-    backlog or actors. A close event removes the capacity floor while accepted
-    work drains. Termination interrupts dispatch even with events still queued.
+    backlog or actors. A successful submission moves a batch from the backlog
+    to the in-flight count until its result or error arrives.
+
+    Closing removes the capacity floor but still permits new actors for queued
+    batches. The scheduler exits when no batches or actors remain. Termination
+    or a scheduler failure aborts unfinished work instead.
     """
 
     def __init__(
@@ -443,6 +454,12 @@ def _stop_scheduler(stop, inbox):
 
 
 class _ActorSlotSet:
+    """Own the scheduler on behalf of the pool and its pending results.
+
+    Releasing the last owner stops the scheduler, even if an actor is still
+    waiting for resources.
+    """
+
     def __init__(
         self,
         create_actor: Callable,
@@ -532,7 +549,12 @@ class _TaskResult:
 
 
 class _BatchResults:
-    """The scheduler delivers batches here without a waiting thread per request."""
+    """Collect one asynchronous operation's indexed batches in input order.
+
+    The first observed failure triggers the error callback. Once all batches
+    finish, get() reports the first error in input order. A shutdown error
+    ends collection without waiting for undispatched batches.
+    """
 
     def __init__(self, handle, count, callback, error_callback, single):
         self.handle = weakref.ref(handle)
@@ -772,12 +794,16 @@ _LEGACY_ACTOR_OPTION_DEFAULTS = {
 
 # https://docs.python.org/3/library/multiprocessing.html#module-multiprocessing.pool
 class Pool:
-    """A pool of actor processes that is used to process tasks in parallel.
+    """Run tasks in parallel on Ray actors.
+
+    By default, construction waits for all actors to start. Set ``min_size``,
+    ``max_size``, or ``idle_timeout_s`` to adjust capacity with demand. An
+    adjustable pool accepts work before actors start. Both modes dispatch
+    batches only to ready actors.
 
     Args:
-        processes: number of actor processes to start in the pool. Defaults to
-            the number of cores in the Ray cluster if one is already running,
-            otherwise the number of cores on this machine.
+        processes: Number of actors in a fixed pool or the default maximum for
+            an adjustable pool. Defaults to the cluster CPU count.
         initializer: function to be run in each actor when it starts up.
         initargs: iterable of arguments to the initializer function.
         maxtasksperchild: maximum number of Pool task batches accepted by each
@@ -1163,14 +1189,10 @@ class Pool:
         )
 
     def imap(self, func: Callable, iterable: Iterable, chunksize: Optional[int] = 1):
-        """Same as `map`, but only submits one batch of tasks to each actor
-        process at a time.
+        """Yield results in input order with bounded prefetching.
 
-        This can be useful if the iterable of arguments is very large or each
-        task's arguments consumes a large amount of resources.
-
-        The results are returned in the order corresponding to their arguments
-        in the iterable.
+        The iterator prefetches up to ``max_size`` batches. Completed batches
+        waiting for earlier results count toward this limit.
 
         Args:
             func: Function to apply to each element of ``iterable``.
@@ -1187,13 +1209,10 @@ class Pool:
     def imap_unordered(
         self, func: Callable, iterable: Iterable, chunksize: Optional[int] = 1
     ):
-        """Same as `map`, but only submits one batch of tasks to each actor
-        process at a time.
+        """Yield individual results as each batch completes.
 
-        This can be useful if the iterable of arguments is very large or each
-        task's arguments consumes a large amount of resources.
-
-        The results are returned in the order that they finish.
+        The iterator uses the same prefetch limit as ``imap`` and preserves
+        input order within each batch.
 
         Args:
             func: Function to apply to each element of ``iterable``.
@@ -1219,10 +1238,10 @@ class Pool:
         self.terminate()
 
     def close(self) -> None:
-        """Close the pool.
+        """Reject new submissions and let accepted batches finish.
 
-        Prevents any more tasks from being submitted on the pool but allows
-        outstanding work to finish.
+        The pool can still start actors for queued batches. Existing ``imap``
+        and ``imap_unordered`` iterators stop fetching new input.
         """
 
         with self._pool_lock:
@@ -1235,10 +1254,10 @@ class Pool:
         gc.collect()
 
     def terminate(self) -> None:
-        """Close the pool.
+        """Abort outstanding work and stop the scheduler.
 
-        Prevents any more tasks from being submitted on the pool and stops
-        outstanding work.
+        You can call this after ``close()`` to interrupt a drain, for example
+        when no actor can acquire the resources needed to run queued work.
         """
 
         with self._pool_lock:
@@ -1248,12 +1267,14 @@ class Pool:
         self._actor_set.terminate()
 
     def join(self) -> None:
-        """Wait for the actors in a closed pool to exit.
+        """Wait for the scheduler to stop after ``close()`` or ``terminate()``.
 
-        If the pool was closed using `close`, this will return once all
-        outstanding work is completed.
+        After ``close()``, this can block indefinitely if queued work needs
+        resources that never become available.
 
-        If the pool was closed using `terminate`, this will return quickly.
+        Raises:
+            ValueError: If the pool is still open.
+            RuntimeError: If the scheduler failed.
         """
 
         if not self._closed:
