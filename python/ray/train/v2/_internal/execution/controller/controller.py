@@ -519,7 +519,11 @@ class TrainController:
 
         # Calculate num_slices for the worker group if using TPU.
         num_slices = 1
-        if scaling_config.use_tpu:
+        if (
+            scaling_config.use_tpu
+            and scaling_config.topology
+            and scaling_config.accelerator_type
+        ):
             num_slices = get_tpu_num_slices_for_workers(
                 topology=scaling_config.topology,
                 accelerator_type=scaling_config.accelerator_type,

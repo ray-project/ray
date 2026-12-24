@@ -380,6 +380,34 @@ def test_setup_tpu_multislice():
         assert tpu_env_vars["MEGASCALE_SLICE_ID"] == ("0" if rank < 8 else "1")
 
 
+def test_setup_tpu_multislice_respects_chips_per_vm():
+    """Verify _TorchBackend._setup_tpu_multislice assigns slice IDs using the TPU count resolved from chips_per_vm."""
+    # Real ScalingConfig: 4 workers across 2 two-VM v6e 2x4 slices -> [0, 0, 1, 1].
+    scaling_config = ScalingConfig(
+        num_workers=4,
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        topology="2x4",
+        chips_per_vm=4,
+    )
+    worker_group = MagicMock(spec=WorkerGroup)
+    worker_group.__len__.return_value = 4
+    worker_group._train_run_context = MagicMock(scaling_config=scaling_config)
+
+    with patch.object(ray, "get"):
+        _TorchBackend()._setup_tpu_multislice(
+            worker_group=worker_group,
+            master_addr="10.0.0.1",
+            num_slices=2,
+        )
+
+    slice_ids = [
+        (call.args[0], call.kwargs["tpu_env_vars"]["MEGASCALE_SLICE_ID"])
+        for call in worker_group.execute_single_async.call_args_list
+    ]
+    assert slice_ids == [(0, "0"), (1, "0"), (2, "1"), (3, "1")]
+
+
 def test_set_tpu_multislice_env_vars():
     with patch.dict(os.environ, {"LOCAL_RANK": "2"}, clear=True):
         _set_tpu_multislice_env_vars(
