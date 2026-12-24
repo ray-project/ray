@@ -13,13 +13,14 @@ from grpc_reflection.v1alpha.proto_reflection_descriptor_database import (
 
 import ray
 from ray import serve
-from ray._common.test_utils import SignalActor
+from ray._common.test_utils import SignalActor, wait_for_condition
 from ray.serve._private.constants import (
     RAY_SERVE_ENABLE_DIRECT_INGRESS,
     SERVE_NAMESPACE,
 )
 from ray.serve._private.test_utils import (
     get_application_url,
+    get_metric_dictionaries,
     ping_fruit_stand,
     ping_grpc_another_method,
     ping_grpc_call_method,
@@ -1620,6 +1621,75 @@ def test_grpc_streaming_client_closes_channel_mid_stream(ray_instance):
 
     # Verify the server received the cancellation
     ray.get(server_cancelled_signal.wait.remote(), timeout=5)
+
+
+@pytest.mark.skipif(
+    RAY_SERVE_ENABLE_DIRECT_INGRESS,
+    reason="Direct ingress bypasses the Python proxy where this accounting lives.",
+)
+@pytest.mark.parametrize("method_name", ["Streaming", "BidiStreaming"])
+def test_grpc_cancellation_while_proxy_is_sending(ray_instance, method_name: str):
+    """Test that cancelling while the proxy is blocked on a send is handled.
+
+    The client stops reading, so flow control suspends the proxy mid-send. The
+    cancelled request should still be recorded and cancelled on the replica.
+    """
+    serve.start(
+        grpc_options=gRPCOptions(
+            port=9000,
+            grpc_servicer_functions=[
+                "ray.serve.generated.serve_pb2_grpc.add_UserDefinedServiceServicer_to_server",
+            ],
+        ),
+    )
+    streamed_signal = SignalActor.remote()
+    cancelled_signal = SignalActor.remote()
+
+    @serve.deployment
+    class Streamer:
+        async def _stream(self):
+            async with send_signal_on_cancellation(cancelled_signal):
+                # Send far more than the flow control window, then stay in-flight.
+                for _ in range(200):
+                    yield serve_pb2.UserDefinedResponse(greeting="x" * 100_000)
+                await streamed_signal.send.remote()
+                await asyncio.sleep(10000)
+
+        async def Streaming(self, request):
+            async for response in self._stream():
+                yield response
+
+        async def BidiStreaming(self, request_stream: gRPCInputStream):
+            async for response in self._stream():
+                yield response
+
+    app_name = "grpc_cancel_app"
+    serve.run(Streamer.bind(), name=app_name)
+
+    with grpc.insecure_channel(
+        get_application_url("gRPC", use_localhost=True, app_name=app_name)
+    ) as channel:
+        method = getattr(serve_pb2_grpc.UserDefinedServiceStub(channel), method_name)
+        request = serve_pb2.UserDefinedMessage(name="foo", num=1, foo="bar")
+        call = method(
+            request if method_name == "Streaming" else iter([request]),
+            metadata=(("application", app_name),),
+        )
+        next(call)
+        ray.get(streamed_signal.wait.remote(), timeout=10)
+        call.cancel()
+        ray.get(cancelled_signal.wait.remote(), timeout=10)
+
+    def request_recorded() -> bool:
+        requests = get_metric_dictionaries(
+            "ray_serve_num_grpc_requests_total", wait=False
+        )
+        assert [m["status_code"] for m in requests if m["application"] == app_name] == [
+            "CANCELLED"
+        ], requests
+        return True
+
+    wait_for_condition(request_recorded, timeout=20)
 
 
 @pytest.mark.parametrize("enable_reflection", [False, True])

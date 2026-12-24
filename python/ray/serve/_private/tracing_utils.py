@@ -2,6 +2,7 @@ import inspect
 import logging
 import os
 import threading
+from contextlib import aclosing
 from contextvars import ContextVar, Token
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
@@ -220,9 +221,12 @@ def tracing_decorator_factory(
                 async for item in func(*args, **kwargs):
                     yield item
                 return
+            # Close func's generator before the span ends so its cleanup can set
+            # span attributes when the consumer stops early.
             with TraceContextManager(trace_name, span_kind):
-                async for item in func(*args, **kwargs):
-                    yield item
+                async with aclosing(func(*args, **kwargs)) as agen:
+                    async for item in agen:
+                        yield item
 
         is_generator = _is_generator_function(func)
         is_async = _is_async_function(func)
