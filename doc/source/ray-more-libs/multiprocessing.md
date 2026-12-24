@@ -34,6 +34,26 @@ The `context` argument in the `Pool` constructor is ignored when using Ray.
 :::
 
 
+## Scale the actor pool with demand
+
+By default, `Pool` waits for all `processes` actors to start. Set `min_size`, `max_size`, or `idle_timeout_s` to start processing batches as soon as an actor is ready. Use `ray_remote_args` to request resources for each actor so pending actors can trigger cluster autoscaling.
+
+```python
+from ray.util.multiprocessing import Pool
+
+with Pool(
+    min_size=1, max_size=8, idle_timeout_s=60,
+    ray_remote_args={"num_cpus": 1},
+) as pool:
+    results = pool.map(abs, range(-100, 0))
+```
+
+This pool requests up to eight actors. If only one can start, it can finish the entire queue. When work finishes, the pool cancels excess pending actors. After 60 seconds of inactivity, the pool releases idle actors down to one.
+
+`close()` drains accepted batches, including those waiting for an actor. For `imap` and `imap_unordered`, the pool accepts only the chunks it has prefetched. If no actor can start, `join()` can wait indefinitely. Use `terminate()` to abort outstanding work.
+
+Use a fixed pool if you need non-default values for `max_concurrency`, `max_restarts`, `max_task_retries`, or `get_if_exists`.
+
 ## Run on a Cluster
 
 This section assumes that you have a running Ray cluster. To start a Ray cluster, see the {ref}`cluster setup <cluster-index>` instructions.

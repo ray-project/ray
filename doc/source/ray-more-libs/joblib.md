@@ -50,6 +50,26 @@ with joblib.parallel_backend('ray', ray_remote_args=dict(num_gpus=1)):
     search.fit(digits.data, digits.target)
 ```
 
+## Scale the actor pool with demand
+
+By default, the Ray backend starts a fixed pool. To grow the pool with demand and release idle actors, set `min_size` below `n_jobs`. Each actor in this example requests one CPU, so pending actors can trigger cluster autoscaling.
+
+```python
+import joblib
+from ray.util.joblib import register_ray
+
+register_ray()
+with joblib.parallel_backend(
+    "ray", n_jobs=8, min_size=1, idle_timeout_s=60,
+    ray_remote_args={"num_cpus": 1},
+):
+    results = joblib.Parallel()(joblib.delayed(abs)(i) for i in range(-100, 0))
+```
+
+The pool sends batches only to ready actors. It releases idle actors above `min_size` after `idle_timeout_s` seconds. Use `max_size` to lower the concurrency limit set by `n_jobs`. Joblib 1.5 and later also accept these options in `joblib.Parallel(backend="ray", ...)`, where they override the backend defaults for that pool.
+
+If the cluster starts with zero CPUs, set `n_jobs` to a positive value greater than one, or use `n_jobs=-1` with `max_size` greater than one. Joblib runs sequentially with `n_jobs=1`.
+
 ## Run on a Cluster
 
 This section assumes that you have a running Ray cluster. To start a Ray cluster, see the {ref}`cluster setup <cluster-index>` instructions.
