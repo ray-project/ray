@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 from dataclasses import replace
+from datetime import date
 from typing import Any, List
 
 import lance
@@ -423,6 +424,101 @@ def test_derived_predicate_skips_row_groups(
     )
 
     assert _num_listed_pieces(ds) == 1
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "write_statistics, expected_groups",
+    [
+        pytest.param(True, 1, id="with_stats"),
+        pytest.param(False, 2, id="no_stats"),
+    ],
+)
+def test_year_equality_skips_row_groups(
+    ray_start_regular_shared, tmp_path, datasource_v2, write_statistics, expected_groups
+):
+    """A year comparison on a renamed column skips the same groups as its range."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "d": [
+                date(2023, 1, 1),
+                date(2023, 12, 31),
+                date(2024, 1, 1),
+                date(2024, 2, 29),
+            ],
+        }
+    )
+    pq.write_table(
+        table.rename_columns(["id", "raw_date"]),
+        tmp_path / "data.parquet",
+        row_group_size=2,
+        write_statistics=write_statistics,
+    )
+    ds = ray.data.read_parquet(str(tmp_path)).rename_columns({"raw_date": "d"})
+    expr = col("d").dt.year() == 2024
+    in_year = (col("d") >= date(2024, 1, 1)) & (col("d") < date(2025, 1, 1))
+    filtered = ds.filter(expr=expr)
+    assert _num_listed_pieces(ds.filter(expr=in_year)) == expected_groups
+    assert _num_listed_pieces(filtered) == expected_groups
+    expected = table.filter(eval_expr(expr=expr, block=table))
+    assert (
+        sorted(filtered.take_all(), key=operator.itemgetter("id"))
+        == expected.to_pylist()
+    )
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(col("d").dt.year() == 2024, id="year"),
+        pytest.param(~(col("d").dt.year() == 2024), id="not_year"),
+    ],
+)
+def test_year_equality_extreme_dates(
+    ray_start_regular_shared, tmp_path, datasource_v2, expr
+):
+    """An extreme date32 group can match even when its entire range is outside 2024."""
+    dates = pa.array(
+        [
+            23956255,
+            23956256,
+            -23916809,
+            -23916808,
+            None,
+            date(2023, 12, 31),
+            date(2024, 1, 1),
+            date(2025, 1, 1),
+        ],
+        pa.date32(),
+    )
+    table = pa.table({"id": range(len(dates)), "d": dates})
+    pq.write_table(table, tmp_path / "data.parquet", row_group_size=2)
+    expected = table.filter(eval_expr(expr=expr, block=table))["id"].to_pylist()
+    # Keep dates outside Python's supported range in Arrow.
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=expr).select_columns(["id"])
+    assert ds.count() == len(expected)
+    assert sorted(row["id"] for row in ds.limit(len(expected)).take_all()) == expected
+    assert sorted(row["id"] for row in ds.take_all()) == expected
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_year_equality_with_partition_or_and_missing_column(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    """The Hive branch can match a file missing the date column."""
+    dated, missing = tmp_path / "part=dated", tmp_path / "part=missing"
+    dated.mkdir()
+    missing.mkdir()
+    pq.write_table(
+        pa.table({"id": [0, 1], "d": [date(2023, 1, 1), date(2024, 1, 1)]}),
+        dated / "data.parquet",
+    )
+    pq.write_table(pa.table({"id": [2]}), missing / "data.parquet")
+    expr = (col("d").dt.year() == 2024) | (col("part") == "missing")
+    ds = ray.data.read_parquet(str(tmp_path), merge_schema=True).filter(expr=expr)
+    assert sorted(row["id"] for row in ds.take_all()) == [1, 2]
 
 
 _COMPARISONS = {

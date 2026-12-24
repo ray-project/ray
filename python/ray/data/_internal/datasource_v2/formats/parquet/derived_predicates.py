@@ -7,6 +7,7 @@ column that keep exactly the same rows, nulls included. Read tasks filter rows
 with the original.
 """
 
+import datetime
 import sys
 from typing import Optional
 
@@ -21,10 +22,14 @@ from ray.data.expressions import (
     Operation,
     PyArrowComputeUDFExpr,
     UnaryExpr,
+    lit,
 )
 from ray.data.util.expression_utils import _combine_predicate_chain
 
 __all__ = ["rewrite_derived_predicates"]
+
+_MIN_PYTHON_DATE = datetime.date.min
+_MAX_PYTHON_DATE = datetime.date.max
 
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 # Ray adds integers in int64, so a sum wraps modulo ``1 << 64``. Each wrap shifts
@@ -48,16 +53,78 @@ def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     # Only through ``&``, ``|`` and ``~``, where min/max skipping still composes.
     match expr:
         case BinaryExpr(op=Operation.AND | Operation.OR as op, left=left, right=right):
+            if op == Operation.AND and _is_guarded_year_equality(left, right):
+                return expr
             left = rewrite_derived_predicates(expr=left, schema=schema)
             right = rewrite_derived_predicates(expr=right, schema=schema)
             return left & right if op == Operation.AND else left | right
         case UnaryExpr(op=Operation.NOT, operand=operand):
             return ~rewrite_derived_predicates(expr=operand, schema=schema)
-    for rewrite_leaf in (_rewrite_shifted_comparison, _rewrite_starts_with):
+    for rewrite_leaf in (
+        _rewrite_shifted_comparison,
+        _rewrite_starts_with,
+        _rewrite_year_equality,
+    ):
         rewritten = rewrite_leaf(expr=expr, schema=schema)
         if rewritten is not None:
             return rewritten
     return expr
+
+
+def _outside_python_date_domain(column: ColumnExpr) -> Expr:
+    """Dates that Arrow can store but Python's datetime.date can't represent."""
+    return (column < lit(_MIN_PYTHON_DATE)) | (column > lit(_MAX_PYTHON_DATE))
+
+
+def _match_year_equality(expr: Expr) -> Optional[tuple[ColumnExpr, int]]:
+    """The column and year in ``d.dt.year() == Y`` or ``Y == d.dt.year()``."""
+    match expr:
+        case BinaryExpr(op=Operation.EQ, left=udf, right=LiteralExpr(value=year)):
+            pass
+        case BinaryExpr(op=Operation.EQ, left=LiteralExpr(value=year), right=udf):
+            pass
+        case _:
+            return None
+    if type(year) is not int or not datetime.MINYEAR <= year < datetime.MAXYEAR:
+        return None
+    match udf:
+        case PyArrowComputeUDFExpr(pc_func=func, args=[ColumnExpr() as column],) if (
+            # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
+            func is pc.year
+            and not udf.pc_positional
+            and not udf.pc_kwargs
+            and not udf.kwargs
+            and not udf.pc_positional_operands
+        ):
+            return column, year
+    return None
+
+
+def _is_guarded_year_equality(left: Expr, right: Expr) -> bool:
+    """Recognize the fallback so a second pass doesn't expand it again."""
+    matched = _match_year_equality(right)
+    return matched is not None and left.structurally_equals(
+        _outside_python_date_domain(matched[0])
+    )
+
+
+def _rewrite_year_equality(expr: Expr, schema: pa.Schema) -> Optional[Expr]:
+    """Rewrites ``d.dt.year() == 2024`` to the date32 range [2024-01-01, 2025-01-01).
+
+    Outside Python's date range Arrow's year can wrap back to 2024. Keep the
+    original comparison there so even a negated filter gives exact counts.
+    """
+    matched = _match_year_equality(expr)
+    if matched is None:
+        return None
+    column, year = matched
+    column_type = column.get_type(input_schema=schema)
+    if column_type is None or not pa.types.is_date32(column_type):
+        return None
+    in_year = (column >= lit(datetime.date(year, 1, 1))) & (
+        column < lit(datetime.date(year + 1, 1, 1))
+    )
+    return in_year | (_outside_python_date_domain(column) & expr)
 
 
 def _rewrite_shifted_comparison(expr: Expr, schema: pa.Schema) -> Optional[Expr]:
