@@ -133,7 +133,7 @@ def _read_schema_batch(
     if read_metadata is not None and format_name != "Parquet":
         raise ValueError(f"Unsupported schema format: {format_name}")
 
-    def read_file(item: Tuple[int, str]):
+    def read_file(item: Tuple[int, str]) -> Tuple[pa.Schema, bytes, Optional[int], Any]:
         index, path = item
         size = sizes[index]
         try:
@@ -154,7 +154,7 @@ def _read_schema_batch(
                 f"Failed to read {format_name} schema from {path!r}: {error}"
             ) from error
 
-    def encode_original_metadata(metadata) -> bytes:
+    def encode_original_metadata(metadata: Any) -> bytes:
         output = pa.BufferOutputStream()
         metadata.write_metadata_file(output)
         return output.getvalue().to_pybytes()

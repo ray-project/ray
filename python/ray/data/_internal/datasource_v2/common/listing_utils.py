@@ -60,7 +60,9 @@ def partition_files_per_task(
     files the same way as the first listing, as a task-pool task does.
     """
 
-    def partition_task_files(blocks: Iterable[Block], ctx: TaskContext):
+    def partition_task_files(
+        blocks: Iterable[Block], ctx: TaskContext
+    ) -> Iterable[Block]:
         return partition_files(blocks, ctx, copy.deepcopy(partitioner))
 
     return partition_task_files
