@@ -25,6 +25,7 @@ from ray.serve._private import autoscaling_metrics_codec
 from ray.serve._private.common import (
     DeploymentHandleSource,
     DeploymentID,
+    DeploymentTargetInfo,
     ReplicaID,
     ReplicaQueueLengthInfo,
     RequestMetadata,
@@ -49,6 +50,7 @@ from ray.serve._private.router import (
     AsyncioRouter,
     CurrentLoopRouter,
     RouterMetricsManager,
+    SharedRouterLongPollClient,
     SingletonThreadRouter,
 )
 from ray.serve._private.test_utils import FakeCounter, FakeGauge, MockTimer
@@ -3302,6 +3304,24 @@ class TestSingletonThreadRouter:
         assert assign_request_future.cancelled() is True
         with pytest.raises(concurrent.futures.CancelledError):
             assign_request_future.exception()
+
+
+@pytest.mark.asyncio
+async def test_shared_long_poll_client_updates_new_router(
+    setup_router: Tuple[AsyncioRouter, FakeRequestRouter],
+):
+    """A router that registers late gets the targets and config sent before it did."""
+    router, _ = setup_router
+    shared_client = SharedRouterLongPollClient(Mock(), get_or_create_event_loop())
+    targets = DeploymentTargetInfo(is_available=False, running_replicas=[])
+    config = DeploymentConfig()
+    shared_client.update_deployment_targets(targets, router.deployment_id)
+    shared_client.update_deployment_config(config, router.deployment_id)
+
+    shared_client._register(router)
+
+    assert not router._deployment_available
+    assert router._metrics_manager._deployment_config is config
 
 
 @pytest.mark.asyncio
