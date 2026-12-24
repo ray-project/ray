@@ -730,7 +730,20 @@ def get_address_for_submission_client(address: Optional[str]) -> str:
             address = ray_client_address_to_api_server_url(address)
     else:
         # User specified a non-Ray-Client Ray cluster address.
-        address = ray_address_to_api_server_url(address)
+        try:
+            address = ray_address_to_api_server_url(address)
+        except ConnectionError as e:
+            # A bare host:port is read as a GCS address. If it uses the default
+            # dashboard port, the user probably gave the dashboard address.
+            if address and address.rpartition(":")[2] == str(
+                ray_constants.DEFAULT_DASHBOARD_PORT
+            ):
+                raise ConnectionError(
+                    f"{e} The address '{address}' is treated as a GCS address "
+                    f"because it has no scheme. If it is the dashboard address, "
+                    f"use 'http://{address}'."
+                ) from e
+            raise
     logger.debug(f"Using API server address {address}.")
     return address
 
