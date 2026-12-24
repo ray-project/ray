@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple, Type
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray.data._internal.arrow_ops.transform_pyarrow import combine_chunks
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.hash_shuffle import (
     HashShufflingOperatorBase,
@@ -262,8 +263,6 @@ def _join_tables_iter(
     both columns stay in the output with their own values, as with a SQL
     ``ON left.a = right.b``.
     """
-    import pyarrow as pa
-
     pl = _require_polars()
 
     left_on = list(left_key_col_names)
@@ -458,13 +457,9 @@ def _join_tables_iter(
         chunk_size=_JOIN_BATCH_NUM_ROWS, engine="streaming"
     ):
         has_output = True
-        batch = batch.to_arrow()
         # Output blocks are cut by ``nbytes``, which counts the padding of every chunk
         # and slice. Copy each column into one array, so equal batches have equal sizes.
-        batch = pa.Table.from_arrays(
-            [pa.concat_arrays(column.chunks) for column in batch.columns],
-            schema=batch.schema,
-        )
+        batch = combine_chunks(batch.to_arrow(), copy=True)
         yield _postprocess(batch, deferred_l, deferred_r)
 
     # Streaming collect can return no batches for a 0-row join. Yield a
