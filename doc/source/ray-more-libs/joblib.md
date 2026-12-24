@@ -66,7 +66,9 @@ with joblib.parallel_backend(
     results = joblib.Parallel()(joblib.delayed(abs)(i) for i in range(-100, 0))
 ```
 
-The pool sends batches only to ready actors. It releases idle actors above `min_size` after `idle_timeout_s` seconds. Use `max_size` to lower the concurrency limit set by `n_jobs`. Joblib 1.5 and later also accept these options in `joblib.Parallel(backend="ray", ...)`, where they override the backend defaults for that pool.
+Joblib shares the {ref}`actor slot lifecycle <pool-actor-lifecycle>` with Ray's multiprocessing pool. A slot normally moves from `EMPTY` to `STARTING`, then to `ACTIVE`. Only `ACTIVE` actors accept batches. When an actor retires, its slot stays in `DRAINING` until Ray confirms exit and the slot returns to `EMPTY`.
+
+The pool releases idle actors above `min_size` after `idle_timeout_s` seconds. Use `max_size` to lower the concurrency limit set by `n_jobs`. Joblib 1.5 and later also accept these options in `joblib.Parallel(backend="ray", ...)`, where they override the backend defaults for that pool.
 
 If the cluster starts with zero CPUs, set `n_jobs` to a positive value greater than one, or use `n_jobs=-1` with `max_size` greater than one. Joblib runs sequentially with `n_jobs=1`.
 

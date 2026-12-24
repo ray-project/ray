@@ -177,9 +177,17 @@ class PoolTaskError(Exception):
 
 
 class _ActorSlotState(Enum):
-    """Only ACTIVE actors accept batches. STARTING and DRAINING count toward
-    the ceiling until readiness or confirmed exit. EMPTY is implicit in the
-    difference between the ceiling and the number of tracked actors.
+    """Four logical states per actor slot, shared by fixed and adjustable pools.
+
+    EMPTY -> STARTING: request an actor to meet demand or maintain min_size.
+    STARTING -> ACTIVE: the readiness ping succeeds. Only ACTIVE accepts work.
+    STARTING -> DRAINING: the scheduler cancels an unneeded actor request.
+    ACTIVE -> DRAINING: retire an idle actor on timeout above min_size,
+        after maxtasksperchild batches, or during close().
+    DRAINING -> EMPTY: Ray confirms exit. Confirmed death releases a slot
+        directly from any occupied state.
+
+    EMPTY is implicit. All tracked slots count toward max_size until released.
     """
 
     EMPTY = auto()

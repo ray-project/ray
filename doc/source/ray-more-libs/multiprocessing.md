@@ -50,9 +50,23 @@ with Pool(
 
 This pool requests up to eight actors. If only one can start, it can finish the entire queue. When work finishes, the pool cancels excess pending actors. After 60 seconds of inactivity, the pool releases idle actors down to one.
 
-`close()` drains accepted batches, including those waiting for an actor. For `imap` and `imap_unordered`, the pool accepts only the chunks it has prefetched. If no actor can start, `join()` can wait indefinitely. Use `terminate()` to abort outstanding work.
-
 Use a fixed pool if you need non-default values for `max_concurrency`, `max_restarts`, `max_task_retries`, or `get_if_exists`.
+
+(pool-actor-lifecycle)=
+### When can an actor accept work?
+
+Fixed and adjustable pools use the same four slot states. Only `ACTIVE` actors can accept batches. Every occupied slot counts toward `max_size`, including actors that are starting or exiting.
+
+| State | Next state and trigger |
+|---|---|
+| `EMPTY` | `STARTING` when the pool requests an actor to meet demand or maintain `min_size`. |
+| `STARTING` | `ACTIVE` when the readiness check succeeds, or `DRAINING` if the pool cancels a surplus request. |
+| `ACTIVE` | `DRAINING` when an idle actor above `min_size` reaches `idle_timeout_s`. Actors also retire once idle after reaching `maxtasksperchild` or during `close()`. |
+| `DRAINING` | `EMPTY` when Ray confirms exit. |
+
+If Ray confirms an actor's death, its slot returns to `EMPTY` from any occupied state. Temporary unavailability during a batch fails that batch and keeps the slot reserved.
+
+`close()` drains accepted batches, including those waiting for an actor. For `imap` and `imap_unordered`, the pool accepts only the chunks it has prefetched. If no actor can start, `join()` can wait indefinitely. Use `terminate()` to abort outstanding work.
 
 ## Run on a Cluster
 
