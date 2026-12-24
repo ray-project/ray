@@ -372,6 +372,68 @@ def test_detached_actor_restarts(ray_start_regular_with_external_redis):
             continue
 
 
+@pytest.mark.parametrize(
+    "ray_start_regular_with_external_redis",
+    [
+        generate_system_config_map(
+            maximum_gcs_finished_job_cached_count=0,
+            gcs_finished_job_eviction_interval_ms=100,
+        )
+    ],
+    indirect=True,
+)
+def test_finished_job_eviction_keeps_jobs_with_live_detached_actors(
+    ray_start_regular_with_external_redis,
+):
+    """A finished job whose detached actor is alive stays in the job table, so the
+    actor can still create placement groups, also after a GCS restart. Once the actor
+    is gone, the job is evicted."""
+    address = ray_start_regular_with_external_redis["address"]
+
+    def job_ids():
+        return {job["JobID"] for job in ray._private.state.jobs()}
+
+    keeper_job = run_string_as_driver(
+        f"""
+import ray
+ray.init(address="{address}", namespace="retention")
+
+@ray.remote(num_cpus=0)
+class Keeper:
+    def create_placement_group(self):
+        from ray.util.placement_group import placement_group, remove_placement_group
+        pg = placement_group([{{"CPU": 0.01}}])
+        ray.get(pg.ready(), timeout=30)
+        remove_placement_group(pg)
+        return True
+
+keeper = Keeper.options(name="keeper", lifetime="detached").remote()
+assert ray.get(keeper.create_placement_group.remote())
+print(ray.get_runtime_context().get_job_id())
+"""
+    ).splitlines()[-1]
+    plain_job = run_string_as_driver(
+        f"""
+import ray
+ray.init(address="{address}")
+print(ray.get_runtime_context().get_job_id())
+"""
+    ).splitlines()[-1]
+
+    wait_for_condition(lambda: plain_job not in job_ids())
+    assert keeper_job in job_ids()
+    keeper = ray.get_actor("keeper", namespace="retention")
+    assert ray.get(keeper.create_placement_group.remote(), timeout=60)
+
+    ray._private.worker._global_node.kill_gcs_server()
+    ray._private.worker._global_node.start_gcs_server()
+    assert ray.get(keeper.create_placement_group.remote(), timeout=60)
+    assert keeper_job in job_ids()
+
+    ray.kill(keeper)
+    wait_for_condition(lambda: keeper_job not in job_ids())
+
+
 def test_gcs_client_reconnect(ray_start_regular_with_external_redis):
     """Tests reconnect behavior on GCS restart for sync and asyncio clients."""
     gcs_client = ray._private.worker.global_worker.gcs_client

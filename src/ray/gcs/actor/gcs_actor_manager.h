@@ -101,6 +101,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// \param gcs_publisher Used to publish gcs message.
   /// \param is_placement_group_registered Returns whether a placement group exists and
   /// has not been removed.
+  /// \param is_job_registered Returns whether the GCS still has a job's metadata, i.e.
+  /// the job has not been evicted.
   /// \param observability_publisher If non-null, used for `PublishError`.
   GcsActorManager(
       std::unique_ptr<GcsActorSchedulerInterface> scheduler,
@@ -111,6 +113,7 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
       GCSFunctionManager &function_manager,
       std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed,
       std::function<bool(const PlacementGroupID &)> is_placement_group_registered,
+      std::function<bool(const JobID &)> is_job_registered,
       rpc::RayletClientPool &raylet_client_pool,
       rpc::CoreWorkerClientPool &worker_client_pool,
       observability::RayEventRecorderInterface &ray_event_recorder,
@@ -236,6 +239,9 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
 
   /// Collect stats from gcs actor manager in-memory data structures.
   void RecordMetrics() const;
+
+  /// IDs of the jobs that own at least one actor that is not DEAD.
+  absl::flat_hash_set<JobID> GetJobsWithLiveActors() const;
 
   void SetUsageStatsClient(UsageStatsClient *usage_stats_client) {
     usage_stats_client_ = usage_stats_client;
@@ -562,6 +568,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   std::function<void(const ActorID &)> destroy_owned_placement_group_if_needed_;
   /// Whether a placement group exists and has not been removed.
   const std::function<bool(const PlacementGroupID &)> is_placement_group_registered_;
+  /// Whether the GCS still has a job's metadata.
+  const std::function<bool(const JobID &)> is_job_registered_;
   /// Runtime environment manager for GC purpose
   RuntimeEnvManager &runtime_env_manager_;
   /// Function manager for GC purpose
@@ -607,6 +615,7 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
 
   FRIEND_TEST(GcsActorManagerTest, TestKillActorWhenActorIsCreating);
   FRIEND_TEST(GcsActorManagerTest, TestBasic);
+  FRIEND_TEST(GcsActorManagerTest, TestRejectsActorOfEvictedJob);
   FRIEND_TEST(GcsActorManagerTest, TestDeadCount);
   FRIEND_TEST(GcsActorManagerTest, TestNonDeadEntryEvictionDecrementsCounter);
   FRIEND_TEST(GcsActorManagerTest, TestSchedulingFailed);
