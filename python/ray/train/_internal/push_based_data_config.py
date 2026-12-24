@@ -67,9 +67,6 @@ class PushBasedDataConfig(DataConfig):
         )
         self._equal = equal
 
-    def _use_push_based_streaming_split(self) -> bool:
-        return True
-
     def _streaming_split(
         self,
         ds: "Dataset",

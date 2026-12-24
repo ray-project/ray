@@ -15,6 +15,14 @@ class DataConfig:
 
     For advanced use cases, this class can be subclassed and the `configure()` method
     overridden for custom data preprocessing.
+
+    Ray Train V2 splits datasets with a push-based streaming split by default: a
+    coordinator actor sends each block to the train worker that consumes it. Iterate
+    over a split dataset's shard inside its train worker. Passing the shard to a Ray
+    task or to another actor and iterating over it there raises an error. To use the
+    pull-based :meth:`Dataset.streaming_split <ray.data.Dataset.streaming_split>`
+    instead, set the ``RAY_TRAIN_USE_PUSH_BASED_STREAMING_SPLIT=0`` environment
+    variable. Ray Train V1 always uses the pull-based split.
     """
 
     def __init__(

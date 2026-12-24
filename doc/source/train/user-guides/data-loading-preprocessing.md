@@ -346,7 +346,13 @@ data_loader = DataLoader(
 (train-datasets-split)=
 
 ## Split datasets
-By default, Ray Train splits all datasets across workers with {meth}`Dataset.streaming_split <ray.data.Dataset.streaming_split>`. Each worker sees a disjoint subset of the data instead of iterating over the entire dataset.
+By default, Ray Train splits all datasets across workers. Each worker sees a disjoint subset of the data instead of iterating over the entire dataset.
+
+Ray Train V2 uses a push-based streaming split: a coordinator actor runs the Ray Data pipeline and sends each block to the worker that consumes it.
+
+:::{note}
+Iterate over the shard of a split dataset inside its training worker. If you pass the shard to a Ray task or to another actor and iterate over it there, Ray Train raises an error. To support that pattern, set the environment variable `RAY_TRAIN_USE_PUSH_BASED_STREAMING_SPLIT=0` in your driver script before you call `trainer.fit()`. Ray Train then uses the pull-based {meth}`Dataset.streaming_split <ray.data.Dataset.streaming_split>`, whose iterators you can pass to tasks and actors.
+:::
 
 To customize which datasets Ray Train splits, pass a {class}`DataConfig <ray.train.DataConfig>` to the trainer constructor.
 
@@ -394,8 +400,8 @@ my_trainer.fit()
 For use cases that the default configuration class doesn't cover, you can fully customize how Ray Train splits your input datasets. Define a custom {class}`DataConfig <ray.train.DataConfig>` class, which is a developer API. The {class}`DataConfig <ray.train.DataConfig>` class is responsible for shared setup and for splitting data across nodes.
 
 ```{testcode}
-# Note that this example class is doing the same thing as the basic DataConfig
-# implementation included with Ray Train.
+# This example class is a simplified, pull-based version of the DataConfig
+# implementation included with Ray Train, which uses a push-based split by default.
 from typing import Optional, Dict, List
 
 import ray
@@ -616,9 +622,9 @@ Check **Percentage Data Loading Breakdown by Stage**. This stacked chart shows t
 * - Stage
   - What it covers
 * - Production Wait
-  - Waiting for the upstream Ray Data pipeline to produce the next block. Time in this stage points at the data pipeline rather than at the training worker.
+  - Waiting for the upstream Ray Data pipeline to produce the next block. For datasets that Ray Train splits across workers, this stage also includes the time to transfer blocks to the training worker.
 * - Data Transfer
-  - Resolving and transferring blocks to the training worker, including cross-node object store transfers.
+  - Resolving and transferring blocks to the training worker, including cross-node object store transfers. Only datasets that you exclude from splitting, or that use the pull-based split, spend time in this stage.
 * - Batching
   - Building batches out of blocks, including slicing and local shuffle buffer operations.
 * - Format
@@ -629,7 +635,7 @@ Check **Percentage Data Loading Breakdown by Stage**. This stacked chart shows t
   - Finalizing the batch. For GPU training, this is the host-to-device transfer.
 ```
 
-Look for the stage with the largest share of data loading time. A large **Production Wait** percentage means the upstream Ray Data pipeline can't produce data fast enough. A large percentage in any other stage means the bottleneck is last-mile batch preparation on the training worker itself.
+Look for the stage with the largest share of data loading time. A large **Production Wait** percentage means the upstream Ray Data pipeline can't produce data fast enough or, for a split dataset, that transferring blocks to the worker is slow. A large percentage in any other stage means the bottleneck is last-mile batch preparation on the training worker itself.
 
 ```{figure} ../images/data_ingestion/data_loading_by_stage.png
 :align: center
@@ -693,7 +699,7 @@ The following table maps each drill-down result to the performance tips that add
 * - Data Transfer or Format dominates the breakdown
   - {ref}`prefetching-batches`
 * - Production Wait dominates the breakdown
-  - {ref}`adding-cpu-only-nodes` and {ref}`dataset_cache_performance`
+  - {ref}`adding-cpu-only-nodes`, {ref}`dataset_cache_performance`, and, if block transfer is slow, {ref}`prefetching-batches`
 * - A single rank straggles
   - {ref}`isolating-ray-data-worker-processes`
 * - Batching dominates and you use a large local shuffle buffer
@@ -712,6 +718,8 @@ For lower-level, per-operator timings that these panels don't cover, see the {re
 When you iterate over a dataset for training, you can increase `prefetch_batches` in {meth}`iter_batches <ray.data.DataIterator.iter_batches>` or {meth}`iter_torch_batches <ray.data.DataIterator.iter_torch_batches>` to improve performance. While training runs on the current batch, Ray Data launches background threads to fetch and process the next `N` batches.
 
 Prefetching can help if training is bottlenecked on cross-node data transfer or on last-mile preprocessing, such as converting batches to tensors or running `collate_fn`. However, a higher `prefetch_batches` value holds more data in heap memory. The default `prefetch_batches` value is `1`.
+
+For datasets that Ray Train splits across workers, `prefetch_batches * batch_size` sets how many rows Ray Train sends ahead to each worker's memory. Ray Train sends whole blocks, so the worker can hold more rows than this value.
 
 For example, the following code prefetches 10 batches at a time for each training worker:
 
