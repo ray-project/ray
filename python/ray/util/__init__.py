@@ -14,6 +14,7 @@ from ray.util.helpers import as_completed, map_unordered
 from ray.util.placement_group import (
     get_current_placement_group,
     get_placement_group,
+    get_placement_group_by_id,
     placement_group,
     placement_group_table,
     remove_placement_group,
@@ -69,6 +70,7 @@ __all__ = [
     "placement_group",
     "placement_group_table",
     "get_placement_group",
+    "get_placement_group_by_id",
     "get_current_placement_group",
     "get_node_instance_id",
     "get_node_ip_address",

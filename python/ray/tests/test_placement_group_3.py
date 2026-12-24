@@ -383,6 +383,51 @@ ray.shutdown()
     assert error_count == 1
 
 
+def test_get_placement_group_by_id(ray_start_cluster, tmp_path):
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=2)
+    cluster.wait_for_nodes()
+    info = ray.init(address=cluster.address)
+    pg_id_file = tmp_path / "pg_id"
+
+    driver_code = f"""
+import ray
+
+ray.init(address="{info["address"]}")
+
+pg = ray.util.placement_group([{{"CPU": 1}}], lifetime="detached")
+assert pg.wait(10)
+
+with open({str(pg_id_file)!r}, "w") as f:
+    f.write(pg.id.hex())
+
+ray.shutdown()
+    """
+    run_string_as_driver(driver_code)
+
+    pg_id = pg_id_file.read_text()
+    recovered_pg = ray.util.get_placement_group_by_id(pg_id)
+    assert recovered_pg.id.hex() == pg_id
+    assert recovered_pg.wait(10)
+    recovered_from_id = ray.util.get_placement_group_by_id(recovered_pg.id)
+    assert recovered_from_id == recovered_pg
+
+    ray.util.remove_placement_group(recovered_pg)
+    wait_for_condition(lambda: is_placement_group_removed(recovered_pg))
+
+    nonexistent_pg_id = ray.util.placement_group.PlacementGroup.empty().id.hex()
+    with pytest.raises(ValueError, match="Failed to look up placement group"):
+        ray.util.get_placement_group_by_id(nonexistent_pg_id)
+    with pytest.raises(ValueError, match="Please supply a non-empty value"):
+        ray.util.get_placement_group_by_id("")
+    with pytest.raises(ValueError, match="Invalid placement group ID"):
+        ray.util.get_placement_group_by_id("not-a-valid-id")
+    with pytest.raises(
+        TypeError, match="placement_group_id must be a string or PlacementGroupID"
+    ):
+        ray.util.get_placement_group_by_id(123)
+
+
 def test_placement_group_synchronous_registration(ray_start_cluster):
     cluster = ray_start_cluster
     # One node which only has one CPU.
