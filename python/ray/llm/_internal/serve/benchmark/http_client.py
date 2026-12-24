@@ -76,6 +76,13 @@ async def send_chat_completion(
             except json.JSONDecodeError:
                 continue
 
+            # A server can report a generation error after starting the HTTP 200 stream.
+            error = data.get("error")
+            if error is not None:
+                if isinstance(error, dict):
+                    error = error.get("message") or error
+                raise RuntimeError(f"Streaming error: {str(error)[:500]}")
+
             usage = data.get("usage")
             if usage:
                 input_tokens = usage.get("prompt_tokens", input_tokens)
