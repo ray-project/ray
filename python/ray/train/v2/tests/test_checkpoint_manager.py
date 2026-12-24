@@ -135,8 +135,11 @@ async def test_save_load_state_equivalence(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("score", [float("nan"), float("inf")])
-async def test_non_finite_score_survives_restore(tmp_path, score):
+@pytest.mark.parametrize(
+    "score,is_best",
+    [(float("nan"), False), (float("inf"), False), (float("-inf"), True)],
+)
+async def test_non_finite_score_survives_restore(tmp_path, score, is_best):
     storage_context = StorageContext(
         storage_path=tmp_path,
         experiment_dir_name="non_finite_score_experiment",
@@ -163,7 +166,11 @@ async def test_non_finite_score_survives_restore(tmp_path, score):
 
     # Ranking the next checkpoint also reads the restored score.
     restored.register_checkpoint(second_report)
-    assert restored.best_checkpoint_result.checkpoint == second_report.checkpoint
+    best_report = first_report if is_best else second_report
+    # The restored checkpoint is a new object, so compare the paths.
+    assert (
+        restored.best_checkpoint_result.checkpoint.path == best_report.checkpoint.path
+    )
 
 
 @pytest.mark.parametrize(
