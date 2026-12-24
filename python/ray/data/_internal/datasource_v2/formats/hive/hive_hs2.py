@@ -49,7 +49,7 @@ def _arrow_type(hive_type: str) -> pa.DataType:
     raise ValueError("HiveServer2 table has an unsupported column type")
 
 
-def _connect(connection_factory: Callable[[], Any]):
+def _connect(connection_factory: Callable[[], Any]) -> Any:
     try:
         return connection_factory()
     except Exception as exc:
@@ -150,7 +150,7 @@ def _statement(spec: HiveReadSpec) -> str:
     return statement
 
 
-def _result_arrow_type(column) -> pa.DataType:
+def _result_arrow_type(column: Tuple[Any, ...]) -> pa.DataType:
     """Map Impyla's result metadata to the supported Arrow scalar type."""
     try:
         type_name = column[1]
@@ -168,7 +168,9 @@ def _result_arrow_type(column) -> pa.DataType:
 
 
 def _check_result_schema(
-    description, schema: pa.Schema, table_name: Optional[str] = None
+    description: Optional[List[Tuple[Any, ...]]],
+    schema: pa.Schema,
+    table_name: Optional[str] = None,
 ) -> None:
     if description is None:
         raise ValueError("HiveServer2 statement did not return a result set")
@@ -193,7 +195,7 @@ def _check_result_schema(
         raise ValueError("HiveServer2 result types do not match the read schema")
 
 
-def _to_arrow(rows, schema: pa.Schema) -> pa.Table:
+def _to_arrow(rows: List[Tuple[Any, ...]], schema: pa.Schema) -> pa.Table:
     try:
         arrays = [
             pa.array([row[index] for row in rows], type=field.type)
