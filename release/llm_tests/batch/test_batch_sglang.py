@@ -1,3 +1,4 @@
+import json
 import sys
 
 import numpy as np
@@ -312,6 +313,71 @@ def test_sglang_score_extraction(score_tokenizer, label_token_ids, enable_mis):
     _assert_scores_close(
         [*extracted[0], *extracted[1]], [reference[0], reference[1], reference[2]]
     )
+
+
+EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+EMBED_PROMPTS = ["What is the capital of France?", "Ray scales Python.", "Hi"]
+EMBED_DIMENSIONS = 256
+EMBED_ENGINE_KWARGS = dict(
+    context_length=2048,
+    # Leave room for the reference engine, which starts right after the
+    # processor's.
+    mem_fraction_static=0.4,
+    # Qwen3-Embedding supports Matryoshka dimensions, but its HF config doesn't
+    # say so, and SGLang rejects `dimensions` without it.
+    json_model_override_args=json.dumps(
+        {"is_matryoshka": True, "matryoshka_dimensions": [EMBED_DIMENSIONS]}
+    ),
+)
+
+
+@ray.remote(num_gpus=1)
+def _embed_with_engine(prompts, dimensions):
+    """Embed `prompts` with `sglang.Engine` directly, as a reference."""
+    import sglang
+
+    engine = sglang.Engine(
+        model_path=EMBED_MODEL, is_embedding=True, **EMBED_ENGINE_KWARGS
+    )
+    try:
+        outputs = [engine.encode(prompt=p, dimensions=dimensions) for p in prompts]
+        return [
+            (output["embedding"], output["meta_info"]["prompt_tokens"])
+            for output in outputs
+        ]
+    finally:
+        engine.shutdown()
+
+
+def test_sglang_embed_matches_engine():
+    """The embed task returns the embeddings `Engine.encode` returns."""
+    rows = [
+        {"id": i, "prompt": prompt, "embed_params": {"dimensions": EMBED_DIMENSIONS}}
+        for i, prompt in enumerate(EMBED_PROMPTS)
+    ]
+    config = SGLangEngineProcessorConfig(
+        model_source=EMBED_MODEL,
+        task_type="embed",
+        engine_kwargs=EMBED_ENGINE_KWARGS,
+        batch_size=4,
+        concurrency=1,
+    )
+    outputs = build_processor(config)(ray.data.from_items(rows)).take_all()
+    outputs = sorted(outputs, key=lambda row: row["id"])
+    expected = ray.get(_embed_with_engine.remote(EMBED_PROMPTS, EMBED_DIMENSIONS))
+
+    assert len(outputs) == len(expected)
+    for output, (expected_embedding, expected_tokens) in zip(outputs, expected):
+        actual = output["embeddings"]
+        expected_embedding = np.asarray(expected_embedding, dtype=np.float32)
+        assert actual.dtype == np.float32
+        assert actual.shape == expected_embedding.shape == (EMBED_DIMENSIONS,)
+        # Batching changes bf16 kernels slightly, so compare directions.
+        cosine = np.dot(actual, expected_embedding) / (
+            np.linalg.norm(actual) * np.linalg.norm(expected_embedding)
+        )
+        assert cosine > 0.999
+        assert output["num_input_tokens"] == expected_tokens
 
 
 if __name__ == "__main__":

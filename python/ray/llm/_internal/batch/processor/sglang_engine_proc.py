@@ -49,11 +49,12 @@ class SGLangEngineProcessorConfig(OfflineProcessorConfig):
     )
     task_type: TypeSGLangTaskType = Field(
         default=SGLangTaskType.GENERATE,
-        description="The task type to use: 'generate' (default) or 'score'.",
+        description="The task type to use: 'generate' (default), 'score', or 'embed'.",
     )
     task_kwargs: Dict[str, Any] = Field(
         default_factory=dict,
-        description="Options for the task type. The 'generate' task takes none.",
+        description="Options for the task type. The 'generate' and 'embed' tasks "
+        "take none.",
     )
 
     @root_validator(pre=True)
@@ -62,7 +63,8 @@ class SGLangEngineProcessorConfig(OfflineProcessorConfig):
         if task_type not in SGLangTaskType.values():
             raise ValueError(f"Invalid task type: {task_type}")
 
-        engine_kwargs = values.get("engine_kwargs", {})
+        # Copy so setting "task" below doesn't modify the caller's dict.
+        engine_kwargs = dict(values.get("engine_kwargs") or {})
         engine_kwargs_task = engine_kwargs.get("task", "")
         if engine_kwargs_task != task_type:
             logger.warning(
