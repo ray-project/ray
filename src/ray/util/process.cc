@@ -36,10 +36,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,6 +51,7 @@
 #include "ray/util/logging.h"
 #include "ray/util/macros.h"
 #include "ray/util/subreaper.h"
+#include "ray/util/windows_utf8.h"
 
 #ifdef __APPLE__
 extern char **environ;
@@ -220,22 +223,46 @@ std::pair<pid_t, intptr_t> Process::Spawnvpe(const char *argv[],
   pid_t pid;
   ec = std::error_code();
   ProcessEnvironment new_env;
+#ifdef _WIN32
+  // The narrow `environ` is in the ANSI code page, which silently replaces characters
+  // it can't represent, such as a non-ASCII virtualenv path in PATH. Read the wide
+  // environment instead and keep it as UTF-8, like the rest of Ray's strings.
+  wchar_t *const wide_env = GetEnvironmentStringsW();
+  RAY_CHECK(wide_env != nullptr)
+      << "GetEnvironmentStringsW failed with error " << GetLastError();
+  for (const wchar_t *e = wide_env; *e != L'\0'; e += wcslen(e) + 1) {
+    // Search from e + 1: Windows has hidden variables whose names start with '=',
+    // such as "=C:=C:\dir".
+    const wchar_t *key_end = wcschr(e + 1, L'=');
+    RAY_CHECK(key_end) << "environment variable value is absent";
+    new_env[WideToUtf8(std::wstring_view(e, static_cast<size_t>(key_end - e)))] =
+        WideToUtf8(key_end + 1);
+  }
+  FreeEnvironmentStringsW(wide_env);
+#else
   for (char *const *e = environ; *e; ++e) {
     RAY_CHECK(*e && **e != '\0') << "environment variable name is absent";
     const char *key_end = strchr(*e + 1 /* +1 is needed for Windows */, '=');
     RAY_CHECK(key_end) << "environment variable value is absent: " << e;
     new_env[std::string(*e, static_cast<size_t>(key_end - *e))] = key_end + 1;
   }
+#endif
   for (const auto &item : env) {
     new_env[item.first] = item.second;
-  }
-  std::string new_env_block;
-  for (const auto &item : new_env) {
-    new_env_block += item.first + '=' + item.second + '\0';
   }
 #ifdef _WIN32
 
   (void)decouple;  // Windows doesn't require anything particular for decoupling.
+  // A UTF-16 environment block for CREATE_UNICODE_ENVIRONMENT: "key=value\0" entries,
+  // ended by an extra '\0'.
+  std::wstring new_env_block;
+  for (const auto &item : new_env) {
+    new_env_block += Utf8ToWide(item.first);
+    new_env_block += L'=';
+    new_env_block += Utf8ToWide(item.second);
+    new_env_block += L'\0';
+  }
+  new_env_block += L'\0';
   std::vector<std::string> args;
   for (size_t i = 0; argv[i]; ++i) {
     args.push_back(argv[i]);
@@ -251,14 +278,23 @@ std::pair<pid_t, intptr_t> Process::Spawnvpe(const char *argv[],
   bool succeeded = false;
   PROCESS_INFORMATION pi = {};
   for (int attempt = 0; attempt < sizeof(cmds) / sizeof(*cmds); ++attempt) {
-    std::string &cmd = cmds[attempt];
+    const std::string &cmd = cmds[attempt];
     if (!cmd.empty()) {
-      (void)cmd.c_str();  // We'll need this to be null-terminated (but mutable) below
-      TCHAR *cmdline = &*cmd.begin();
-      STARTUPINFO si = {sizeof(si)};
-      RAY_UNUSED(new_env_block.c_str());  // Ensure there's a final terminator for Windows
-      char *const envp = &new_env_block[0];
-      if (CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, envp, NULL, &si, &pi)) {
+      // Use the wide API: CreateProcessA would re-encode the UTF-8 command line in the
+      // ANSI code page and lose non-ASCII characters. CreateProcessW may write to the
+      // command-line buffer, so it gets its own mutable copy.
+      std::wstring cmdline = Utf8ToWide(cmd);
+      STARTUPINFOW si = {sizeof(si)};
+      if (CreateProcessW(NULL,
+                         cmdline.data(),
+                         NULL,
+                         NULL,
+                         FALSE,
+                         CREATE_UNICODE_ENVIRONMENT,
+                         new_env_block.data(),
+                         NULL,
+                         &si,
+                         &pi)) {
         succeeded = true;
         break;
       }
@@ -273,6 +309,10 @@ std::pair<pid_t, intptr_t> Process::Spawnvpe(const char *argv[],
     return std::pair<pid_t, intptr_t>(-1, -1);
   }
 #else
+  std::string new_env_block;
+  for (const auto &item : new_env) {
+    new_env_block += item.first + '=' + item.second + '\0';
+  }
   std::vector<char *> new_env_ptrs;
   for (size_t i = 0; i < new_env_block.size(); i += strlen(&new_env_block[i]) + 1) {
     new_env_ptrs.push_back(&new_env_block[i]);

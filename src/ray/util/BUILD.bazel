@@ -200,6 +200,7 @@ ray_cc_library(
         ":macros",
         ":process_interface",
         ":process_utils",
+        ":windows_utf8",
         "//src/ray/common:status",
         "//src/ray/common:status_or",
         "@boost//:asio",
@@ -413,6 +414,22 @@ ray_cc_library(
         ":logging",
         "//src/ray/common:status",
     ],
+)
+
+ray_cc_library(
+    name = "windows_utf8",
+    srcs = ["windows_utf8.cc"],
+    hdrs = ["windows_utf8.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DefaultLib:shell32.lib"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/gcs:__pkg__",
+        "//src/ray/raylet:__pkg__",
+    ],
+    deps = [":logging"],
 )
 
 ray_cc_library(

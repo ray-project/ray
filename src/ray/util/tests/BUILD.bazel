@@ -155,6 +155,7 @@ ray_cc_test(
     deps = [
         "//src/ray/util:process",
         "//src/ray/util:process_utils",
+        "//src/ray/util:windows_utf8",
         "@boost//:process",
     ],
 )
@@ -360,5 +361,15 @@ ray_cc_test(
     deps = [
         "//src/ray/common:status_or",
         "//src/ray/util:string_utils",
+    ],
+)
+
+ray_cc_test(
+    name = "windows_utf8_test",
+    size = "small",
+    srcs = ["windows_utf8_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/util:windows_utf8",
     ],
 )

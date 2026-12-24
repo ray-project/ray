@@ -38,6 +38,7 @@
 #include "ray/util/raii.h"
 #include "ray/util/stream_redirection.h"
 #include "ray/util/stream_redirection_options.h"
+#include "ray/util/windows_utf8.h"
 #include "src/ray/protobuf/gcs_service.pb.h"
 
 DEFINE_string(redis_address, "", "The ip address of redis.");
@@ -59,6 +60,10 @@ DEFINE_string(ray_commit, "", "The commit hash of Ray.");
 DEFINE_string(session_dir, "", "The path of this ray session directory.");
 
 int main(int argc, char *argv[]) {
+  // On Windows, argv arrives in the ANSI code page, which corrupts non-ASCII paths
+  // such as the log and session directories. Use UTF-8 instead.
+  ray::Utf8CommandLineArgs utf8_args;
+  utf8_args.ReplaceArgv(&argc, &argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
 
   if (!FLAGS_stdout_filepath.empty()) {
