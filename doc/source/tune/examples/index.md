@@ -87,6 +87,7 @@ Bayesopt Example <bayesopt-example>
 BOHB Example <bohb-example>
 Nevergrad Example <nevergrad-example>
 Optuna Example <optuna-example>
+Use signed residuals for color calibration with JANUS <janus-example>
 ```
 
 Tune integrates with a wide variety of hyperparameter optimization frameworks and their respective search algorithms. See the following detailed examples for each integration:
@@ -98,6 +99,7 @@ Tune integrates with a wide variety of hyperparameter optimization frameworks an
 * - {doc}`bohb-example`
 * - {doc}`nevergrad-example`
 * - {doc}`optuna-example`
+* - {doc}`janus-example`
 ```
 
 (tune-examples-others)=
