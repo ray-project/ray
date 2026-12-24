@@ -155,6 +155,10 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             lora_name=pending_request.metadata.multiplexed_model_id or None,
             session_id=pending_request.metadata.session_id or None,
         )
+        if selection is None:
+            # Serve lists a new replica before the tracker registers it. Return no
+            # ranks so the caller backs off and retries.
+            return []
         return [[worker_id_to_replica[selection["worker_id"]]]]
 
 

@@ -447,6 +447,22 @@ async def test_raising_autoscaling_callback_does_not_fail_selection():
         await tracker.shutdown()
 
 
+def _kv_aware_router(tracker: KVTokenTracker, replicas) -> KVAwareRouter:
+    """A KVAwareRouter that scores ``replicas`` with ``tracker``."""
+    router = KVAwareRouter(
+        deployment_id=_ENGINE_DEPLOYMENT_ID,
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        initial_backoff_s=0.05,
+        backoff_multiplier=1,
+        max_backoff_s=0.05,
+    )
+    router.initialize_state()
+    router._kv_token_tracker = tracker
+    router.update_replicas(replicas)
+    return router
+
+
 @pytest.mark.asyncio
 async def test_full_replica_waits_and_books_once():
     """While the picked replica is full, Serve keeps asking KVAwareRouter again,
@@ -459,17 +475,7 @@ async def test_full_replica_waits_and_books_once():
         FakeRunningReplica("full-r0", max_ongoing_requests=1),
         FakeRunningReplica("full-r1", max_ongoing_requests=1),
     ]
-    router = KVAwareRouter(
-        deployment_id=_ENGINE_DEPLOYMENT_ID,
-        handle_source=DeploymentHandleSource.REPLICA,
-        self_actor_id="fake-actor-id",
-        initial_backoff_s=0.05,
-        backoff_multiplier=1,
-        max_backoff_s=0.05,
-    )
-    router.initialize_state()
-    router._kv_token_tracker = tracker
-    router.update_replicas(replicas)
+    router = _kv_aware_router(tracker, replicas)
     picks = 0
     select_worker = tracker.select_worker
 
@@ -501,6 +507,52 @@ async def test_full_replica_waits_and_books_once():
         assert _active_requests(tracker, routed_worker) == 1
         assert _active_requests(tracker, _other(worker_ids, routed_worker)) == 0
     finally:
+        await tracker.shutdown()
+
+
+@pytest.mark.parametrize("old_worker_registered", [False, True])
+@pytest.mark.parametrize("pick_only", [False, True])
+@pytest.mark.asyncio
+async def test_request_waits_for_workers_to_register(pick_only, old_worker_registered):
+    """Serve lists new replicas before the selection service has them, both on a
+    first start and when every replica is replaced at once. A request in between
+    waits without a booking, then goes to a new replica and is booked once."""
+    pytest.importorskip("dynamo.llm")
+    tracker = _NoLongPollTracker()
+    if old_worker_registered:
+        await _register_workers(tracker, ["old-r0"])
+    replicas = [FakeRunningReplica("new-r0"), FakeRunningReplica("new-r1")]
+    for replica in replicas:
+        replica.set_queue_len_response(0)
+    router = _kv_aware_router(tracker, replicas)
+    pending = PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: _turn(1)},
+        metadata=RequestMetadata(request_id="a", internal_request_id="a"),
+    )
+
+    async def pick():
+        if not pick_only:
+            return await router._choose_replica_for_request(pending)
+        # What choose_replica(_reserve=False) runs.
+        candidates = router._choose_replicas_with_backoff(pending)
+        try:
+            return (await candidates.__anext__())[0]
+        finally:
+            await candidates.aclose()
+
+    try:
+        routing = asyncio.ensure_future(pick())
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(routing), timeout=0.3)
+
+        worker_ids = await _register_workers(tracker, ["new-r0", "new-r1"])
+        routed = await asyncio.wait_for(routing, timeout=5)
+        routed_worker = get_worker_id(routed.replica_id.unique_id)
+        assert _active_requests(tracker, routed_worker) == 1
+        assert _active_requests(tracker, _other(worker_ids, routed_worker)) == 0
+    finally:
+        routing.cancel()
         await tracker.shutdown()
 
 
