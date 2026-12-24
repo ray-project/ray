@@ -197,8 +197,10 @@ class WorkerPool : public WorkerPoolInterface {
   ///
   /// \param job_id ID of the started job.
   /// \param job_config The config of the started job.
-
-  void HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) override;
+  /// \param is_dead Whether the job is already dead (skips eager runtime env install).
+  void HandleJobStarted(const JobID &job_id,
+                        const rpc::JobConfig &job_config,
+                        bool is_dead) override;
 
   /// Handles the event that a job is finished.
   ///
@@ -804,6 +806,10 @@ class WorkerPool : public WorkerPoolInterface {
 
   /// Set of jobs whose drivers have exited.
   absl::flat_hash_set<JobID> finished_jobs_;
+
+  /// Jobs that actually had eager runtime env installed (needed to correctly
+  /// decrement the ref count in HandleJobFinished).
+  absl::flat_hash_set<JobID> eager_runtime_env_installed_jobs_;
 
   /// Failed or timed-out fork server sockets keyed by path and inode;
   /// replacing a socket changes its inode and clears cooldown immediately.

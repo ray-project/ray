@@ -70,7 +70,9 @@ class FakeWorkerPool : public WorkerPoolInterface {
     return registered_driver_by_connection;
   }
 
-  void HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) override {
+  void HandleJobStarted(const JobID &job_id,
+                        const rpc::JobConfig &job_config,
+                        bool is_dead) override {
     started_jobs.push_back(job_id);
   }
 

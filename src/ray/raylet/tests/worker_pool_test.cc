@@ -887,7 +887,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, StartWorkerWithDynamicOptionsCommand) {
   job_config.add_jvm_options("-Xms500m");
   job_config.add_jvm_options("-Dmy-job.hello=world");
   job_config.add_jvm_options("-Dmy-job.foo=bar");
-  worker_pool_->HandleJobStarted(job_id, job_config);
+  worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
 
   ASSERT_NE(worker_pool_->PopWorkerSync(lease_spec), nullptr);
   std::vector<std::string> real_command =
@@ -2123,7 +2123,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, RuntimeEnvUriReferenceJobLevel) {
     rpc::JobConfig job_config;
     job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
     // Start job.
-    worker_pool_->HandleJobStarted(job_id, job_config);
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
     ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 1);
     // Finish the job.
     worker_pool_->HandleJobFinished(job_id);
@@ -2138,9 +2138,30 @@ TEST_F(WorkerPoolDriverRegisteredTest, RuntimeEnvUriReferenceJobLevel) {
     rpc::JobConfig job_config;
     job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
     // Start job.
-    worker_pool_->HandleJobStarted(job_id, job_config);
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
     ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
     // Finish the job.
+    worker_pool_->HandleJobFinished(job_id);
+    ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
+  }
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, DeadJobSkipsEagerRuntimeEnvInstall) {
+  // A dead job should have its config persisted (for detached actors) but
+  // should NOT trigger eager runtime env download.
+  {
+    JobID job_id = JobID::FromInt(11111);
+    std::string uri = "s3://dead_job_uri";
+    rpc::RuntimeEnvInfo runtime_env_info = ExampleRuntimeEnvInfo({uri}, true);
+    rpc::JobConfig job_config;
+    job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
+    // Start job as dead — simulates node recovery receiving a dead job from GCS.
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/true);
+    // No runtime env reference should be incremented.
+    ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
+    // Job config should still be persisted (for detached actors).
+    ASSERT_TRUE(worker_pool_->GetJobConfig(job_id).has_value());
+    // Finishing should not attempt to decrement a ref that was never incremented.
     worker_pool_->HandleJobFinished(job_id);
     ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
   }
@@ -2155,7 +2176,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, RuntimeEnvUriReferenceWorkerLevel) {
     rpc::JobConfig job_config;
     job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
     // Start job with eager installed runtime env.
-    worker_pool_->HandleJobStarted(job_id, job_config);
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
     ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 1);
     // Start actor with runtime env.
     ActorID actor_creation_id = ActorID::Of(job_id, TaskID::ForDriverTask(job_id), 1);
@@ -2203,7 +2224,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, RuntimeEnvUriReferenceWorkerLevel) {
     job_config.mutable_runtime_env_info()->CopyFrom(
         runtime_env_info_without_eager_install);
     // Start job without eager installed runtime env.
-    worker_pool_->HandleJobStarted(job_id, job_config);
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
     ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
     // Start actor with runtime env.
     ActorID actor_creation_id = ActorID::Of(job_id, TaskID::ForDriverTask(job_id), 2);
@@ -2748,7 +2769,7 @@ class WorkerPoolExplicitZeroPortTest : public WorkerPoolTest {
                       /*max_worker_port=*/0,
                       /*worker_ports=*/{0});
     worker_pool_->SetRuntimeEnvAgentClient(std::make_unique<FakeRuntimeEnvAgentClient>());
-    worker_pool_->HandleJobStarted(JOB_ID, rpc::JobConfig());
+    worker_pool_->HandleJobStarted(JOB_ID, rpc::JobConfig(), /*is_dead=*/false);
   }
 };
 
