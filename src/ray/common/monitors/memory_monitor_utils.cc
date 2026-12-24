@@ -996,6 +996,10 @@ MemoryMonitorUtils::TakePerProcessMemorySnapshot(const std::string proc_dir) {
 const std::string MemoryMonitorUtils::TruncateString(const std::string value,
                                                      uint32_t max_length) {
   if (value.length() > max_length) {
+    // Step back to the start of a character, so a multi-byte one isn't split.
+    while (max_length > 0 && (value[max_length] & 0xC0) == 0x80) {
+      --max_length;
+    }
     return value.substr(0, max_length) + "...";
   }
   return value;
