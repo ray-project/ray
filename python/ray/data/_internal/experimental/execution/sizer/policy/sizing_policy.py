@@ -16,10 +16,10 @@ rule (``OpRule``):
     Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
-    Active      blocked by its consumer at least half the
-                time, the allocation has settled, and a
-                short upscaler fits where blocked ops
-                free, now or after more downscales        DOWNSCALE_BLOCKED
+    Active      blocked by its consumer some of the time,
+                the allocation has settled, and a short
+                upscaler fits where blocked ops free, now
+                or after more downscales                  DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
 
@@ -119,16 +119,12 @@ OpDecisions = Dict["ExperimentalActorPoolMapOperator", OpDecision]
 # upscales: the stages are balanced, so each of them limits the pipeline.
 _UPSCALE_BUSY_SHARE = 1.0 - SIZER_BOTTLENECK_ARROW_MARGIN
 
-# An op that is starved (idle with nothing queued) at least this share of its
-# slot time downscales. The margin is the same noise margin as for busy.
+# An op that wastes at least this share of its slot time downscales. Two
+# kinds of time count as waste: time its consumer blocks it (its actors hold
+# full output budgets and add no throughput) and time it is starved (idle
+# with nothing queued). The margin is the same noise margin as for busy.
 # ``_downscale_floor`` keeps a downscale from overshooting into a busy op.
-_STARVED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
-
-# An op that its consumer blocks at least this share of its slot time downscales
-# to make room. A blocked op has queued work, and it needs its actors again once
-# its consumer catches up. So the bar is higher than for a starved op: a consumer
-# that falls behind for a moment does not cost the op its actors.
-_BLOCKED_SHARE_MIN = 0.5
+_WASTED_SHARE_MIN = SIZER_BOTTLENECK_ARROW_MARGIN
 
 # A blocked op does not downscale while an op it feeds starves at least this
 # share of its slot time: its actors' output budgets are that op's supply.
@@ -438,7 +434,7 @@ class SizingPolicy:
                 ctx=ctx,
             )
         blocked = self._blocked_share(op=op, bottleneck_snapshot=bottleneck_snapshot)
-        is_blocked = blocked >= _BLOCKED_SHARE_MIN
+        is_blocked = blocked >= _WASTED_SHARE_MIN
         # While the allocation still changes, the cluster may be adding
         # nodes the short ops fit on. Wait for it to settle before removing
         # a blocked op's actors to make room.
@@ -472,10 +468,10 @@ class SizingPolicy:
         ctx: DecisionContext,
     ) -> OpDecision:
         """A downscale of ``op`` if it is starved at least
-        ``_STARVED_SHARE_MIN`` of its slot time, else no change."""
+        ``_WASTED_SHARE_MIN`` of its slot time, else no change."""
         snapshot = ctx.bottleneck_snapshot
         shares = snapshot.shares.get(op) if snapshot is not None else None
-        if snapshot is None or shares is None or shares.starved < _STARVED_SHARE_MIN:
+        if snapshot is None or shares is None or shares.starved < _WASTED_SHARE_MIN:
             return OpDecision(OpRule.NONE)
         return self._step(
             op=op,
@@ -609,7 +605,7 @@ class SizingPolicy:
             op
             for op in snapshot.shares
             if self._blocked_share(op=op, bottleneck_snapshot=snapshot)
-            >= _BLOCKED_SHARE_MIN
+            >= _WASTED_SHARE_MIN
         ]
 
     def _feeds_starving_op(
