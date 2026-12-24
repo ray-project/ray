@@ -663,6 +663,7 @@ The credentials stay out of sandboxes. The Ray worker that pulls an image holds 
 
 * **Ray checks credentials when it pulls, not when a sandbox starts.** Every sandbox on a node can use any image that the node already holds in its cache.
 * **A sandbox with network access can reach whatever its node can.** That can include the source a credential helper draws on, such as a cloud's instance metadata service. On Amazon EKS, require Instance Metadata Service Version 2 (IMDSv2) with a hop limit of 1 so that Pods and the sandboxes they run can't reach it.
+* **A registry can't send a pull to internal services.** A registry names the token service its pulls authenticate with, and redirects requests for layers. The node pulls images itself, outside any sandbox, so Ray fetches a token service only over HTTPS, or over HTTP for a registry that you name with `http://`. A pull's connections, redirects included, never reach the destinations that the [denylist](#networking-and-dns) keeps `public` sandboxes from, such as instance metadata, loopback, and `RAY_SANDBOX_EGRESS_DENY`. The exception is a registry that runs at such an address itself, such as one on the node's loopback: its pull can reach the addresses that the registry does.
 
 For example, to pull from Amazon ECR with the IAM role of the Ray Pods, through IAM roles for service accounts (IRSA) or EKS Pod Identity, add `docker-credential-ecr-login` to the Ray image. Then give every Ray container that runs sandboxes the following configuration:
 

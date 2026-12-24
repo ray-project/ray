@@ -25,6 +25,10 @@ from functools import lru_cache
 from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from ray.experimental.sandbox._internal import docker_config, layer_cache
+from ray.experimental.sandbox._internal.registry_guard import (
+    RegistryDestinationError,
+    RegistryGuard,
+)
 from ray.experimental.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
@@ -245,6 +249,7 @@ def get_registry_auth_headers(
     timeout: float = 30.0,
     scopes: Optional[List[str]] = None,
     action: str = "pull",
+    guard: Optional[RegistryGuard] = None,
 ) -> Dict[str, str]:
     """Answer a registry's authentication challenge for pulling ``repo``.
 
@@ -265,6 +270,8 @@ def get_registry_auth_headers(
         scopes: Override the challenge's scopes, such as pull,push on the
             target repository and pull on the source repository.
         action: What the headers are for, "pull" or "push", named in errors.
+        guard: The ``RegistryGuard`` of the pull these headers are for; a
+            new one for ``registry`` if None.
 
     Returns:
         The ``Authorization`` header for the pull's registry requests, or no
@@ -274,10 +281,12 @@ def get_registry_auth_headers(
         SandboxCreationError: If the registry demands credentials that the
             node's Docker config lacks, or turns down the ones it has.
     """
+    if guard is None:
+        guard = RegistryGuard(registry_base_url(registry))
     url = f"{registry_base_url(registry)}/v2/{repo}/manifests/{reference}"
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     try:
-        urllib.request.urlopen(req, timeout=timeout)
+        guard.open(req, timeout=timeout)
         return {}
     except urllib.error.HTTPError as err:
         if err.code != 401:
@@ -303,6 +312,10 @@ def get_registry_auth_headers(
         if not realm_m:
             return {}
         realm = realm_m.group(1)
+        # The registry picks the realm: keep the node from fetching a local
+        # file or an internal service for it and handing the registry the
+        # result as a token.
+        guard.check_realm(realm)
 
         service_m = re.search(
             r'service=["\']?([^"\',\s]+)["\']?', auth_hdr, re.IGNORECASE
@@ -343,12 +356,14 @@ def get_registry_auth_headers(
                 basic = creds.basic_authorization()
             auth_req = _registry_request(auth_url, {"User-Agent": _USER_AGENT}, basic)
         try:
-            with urllib.request.urlopen(auth_req, timeout=timeout) as resp:
+            with guard.open(auth_req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 token = data.get("token") or data.get("access_token")
                 if token:
                     return {"Authorization": f"Bearer {token}"}
         except Exception as auth_err:
+            if isinstance(auth_err, RegistryDestinationError):
+                raise
             if creds is not None:
                 raise SandboxCreationError(
                     f"Failed to get a {action} token for '{registry}' from "
@@ -360,6 +375,8 @@ def get_registry_auth_headers(
                 f"Failed to obtain registry auth token from '{auth_url}': {auth_err}"
             )
             return {}
+    except RegistryDestinationError:
+        raise
     except Exception as err:
         logger.debug(f"Failed to query registry '{url}' for auth challenge: {err}")
         return {}
@@ -1697,6 +1714,7 @@ def _download_blobs(
     auth_header: Optional[str],
     timeout_seconds: float,
     blob_dir: str,
+    guard: RegistryGuard,
 ) -> Iterator[BinaryIO]:
     """Yield cached layers in manifest order while later layers download.
 
@@ -1710,6 +1728,7 @@ def _download_blobs(
         auth_header: Optional Authorization header value for registry requests.
         timeout_seconds: Network request timeout.
         blob_dir: Image cache directory, whose layer cache keeps the blobs.
+        guard: The pull's ``RegistryGuard``, which opens every request.
 
     Yields:
         BinaryIO: Cached layer blobs in manifest order; the caller closes each blob.
@@ -1726,6 +1745,7 @@ def _download_blobs(
             _registry_request(base_url + digest, headers, auth_header),
             timeout_seconds,
             stop,
+            guard.open,
         )
         for digest in digests
     ]
@@ -1803,11 +1823,13 @@ def _extract_image_layers(
     try:
         registry, repo, reference = parse_image_ref(image)
         registry, repo = apply_registry_mirror(registry, repo)
+        guard = RegistryGuard(registry_base_url(registry))
         auth_headers = get_registry_auth_headers(
             registry,
             repo,
             reference=reference,
             timeout=timeout_seconds,
+            guard=guard,
         )
         headers = {
             "User-Agent": _USER_AGENT,
@@ -1822,7 +1844,7 @@ def _extract_image_layers(
 
         manifest_url = f"{registry_base_url(registry)}/v2/{repo}/manifests/{reference}"
         req = _registry_request(manifest_url, headers, auth_header)
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with guard.open(req, timeout=timeout_seconds) as resp:
             manifest_data = json.loads(resp.read().decode("utf-8"))
 
         # Resolve multi-architecture manifest list / OCI index
@@ -1845,7 +1867,7 @@ def _extract_image_layers(
                 headers,
                 auth_header,
             )
-            with urllib.request.urlopen(sub_req, timeout=timeout_seconds) as resp:
+            with guard.open(sub_req, timeout=timeout_seconds) as resp:
                 manifest_data = json.loads(resp.read().decode("utf-8"))
         with open(os.path.join(image_dir, ".manifest.json"), "w") as f:
             json.dump(manifest_data, f)
@@ -1859,15 +1881,15 @@ def _extract_image_layers(
             )
             config_req = _registry_request(config_url, headers, auth_header)
             try:
-                with urllib.request.urlopen(
-                    config_req, timeout=timeout_seconds
-                ) as resp:
+                with guard.open(config_req, timeout=timeout_seconds) as resp:
                     config_bytes = resp.read()
                     with open(
                         os.path.join(image_dir, ".image_config.json"),
                         "wb",
                     ) as f_cfg:
                         f_cfg.write(config_bytes)
+            except RegistryDestinationError:
+                raise
             except Exception as e:
                 logger.warning(f"Failed to fetch image config blob: {e}")
 
@@ -1881,7 +1903,13 @@ def _extract_image_layers(
         base_url = f"{registry_base_url(registry)}/v2/{repo}/blobs/"
         with contextlib.closing(
             _download_blobs(
-                digests, base_url, headers, auth_header, timeout_seconds, blob_dir
+                digests,
+                base_url,
+                headers,
+                auth_header,
+                timeout_seconds,
+                blob_dir,
+                guard,
             )
         ) as blobs:
             dir_attrs: Dict[str, Tuple[int, int]] = {}
