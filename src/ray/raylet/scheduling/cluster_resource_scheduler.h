@@ -131,6 +131,13 @@ class ClusterResourceScheduler {
                            const LabelSelector &label_selector,
                            bool requires_object_store_memory);
 
+  /// Check whether a lease is schedulable on the local node right now, using only the
+  /// local resource view. It is if the local node isn't draining and has the available
+  /// resources and labels for the lease's label selector or any of its fallbacks.
+  ///
+  /// \param lease_spec Lease to be scheduled.
+  bool IsSchedulableOnLocalNode(const LeaseSpecification &lease_spec);
+
   LocalResourceManager &GetLocalResourceManager() { return *local_resource_manager_; }
 
   ClusterResourceManager &GetClusterResourceManager() {
