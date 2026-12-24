@@ -1,6 +1,6 @@
 import copy
 from dataclasses import dataclass, is_dataclass, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
@@ -24,6 +24,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
+    ReadFiles,
     Repartition,
     Union,
 )
@@ -86,7 +87,26 @@ class PredicatePushdown(Rule):
 
     @classmethod
     def _is_valid_filter_operator(cls, op: LogicalOperator) -> bool:
-        return isinstance(op, Filter) and op.is_expression_based()
+        # Don't retry a read residual or fuse it back into the downstream filter.
+        return (
+            isinstance(op, Filter)
+            and op.is_expression_based()
+            and not op.is_read_residual
+        )
+
+    @classmethod
+    def _copy_filter(
+        cls, filter_op: Filter, *, predicate_expr: Expr, input_op: LogicalOperator
+    ) -> Filter:
+        """Copy filter_op onto input_op with its options and reset positional state."""
+        return replace(
+            filter_op,
+            predicate_expr=predicate_expr,
+            input_dependencies=[input_op],
+            per_block_limit=None,
+            processed_join_conjuncts=(),
+            is_read_residual=False,
+        )
 
     @classmethod
     def _try_fuse_filters(cls, op: LogicalOperator) -> LogicalOperator:
@@ -110,12 +130,26 @@ class PredicatePushdown(Rule):
         # Combine predicates
         combined_predicate = op.predicate_expr & input_op.predicate_expr
 
+        # Fall back to defaults on conflicts so fusion still exposes pushable predicates.
+        execution_options: Dict[str, Any] = {}
+        if (
+            op.compute == input_op.compute
+            and op.ray_remote_args == input_op.ray_remote_args
+            and op.ray_remote_args_fn is input_op.ray_remote_args_fn
+        ):
+            execution_options = {
+                "compute": op.compute,
+                "ray_remote_args": op.ray_remote_args,
+                "ray_remote_args_fn": op.ray_remote_args_fn,
+            }
+
         # Create new filter on the input of the lower filter
         return Filter(
             predicate_expr=combined_predicate,
             input_dependencies=[input_op.input_dependencies[0]],
             processed_join_conjuncts=op.processed_join_conjuncts
             + input_op.processed_join_conjuncts,
+            **execution_options,
         )
 
     @classmethod
@@ -275,9 +309,16 @@ class PredicatePushdown(Rule):
         # by an ``AliasExpr`` in a ``Project`` operator above the read), so
         # the predicate above the read is already in the same column
         # namespace the scanner sees — no rebinding is required here.
+        # Push new conjuncts past a previous split without resubmitting its residual.
+        read = input_op
+        read_residual = None
+        if isinstance(input_op, Filter) and input_op.is_read_residual:
+            read = input_op.input_dependencies[0]
+            read_residual = input_op.predicate_expr
+
         if (
-            isinstance(input_op, LogicalOperatorSupportsPredicatePushdown)
-            and input_op.supports_predicate_pushdown()
+            isinstance(read, LogicalOperatorSupportsPredicatePushdown)
+            and read.supports_predicate_pushdown()
         ):
             # Datasources evaluate pushed predicates via PyArrow. A predicate
             # that can't be lowered to PyArrow (e.g. it contains a UDF) must
@@ -286,24 +327,48 @@ class PredicatePushdown(Rule):
             # a Filter above the read.
             split = cls._split_by_convertibility(
                 predicate=predicate_expr,
-                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
+                pushes_arithmetic=read.supports_arithmetic_pushdown(),
             )
 
             if split.convertible is None:
                 return filter_op
 
-            result_op = input_op.apply_predicate(split.convertible)
+            result_op = read.apply_predicate(split.convertible)
 
             # If the operator is unchanged (e.g., predicate references partition columns
             # that can't be pushed down), keep the Filter operator
-            if result_op is input_op:
+            if result_op is read:
                 return filter_op
 
-            # Convertible conjuncts were pushed into the read. Re-apply any
-            # residual (non-convertible) conjuncts as a Filter above it.
+            if isinstance(result_op, Filter) and result_op.predicate_expr is not None:
+                read_residual = (
+                    result_op.predicate_expr
+                    if read_residual is None
+                    else read_residual & result_op.predicate_expr
+                )
+                result_op = result_op.input_dependencies[0]
+
+            if read_residual is not None:
+                if split.residual is not None and isinstance(result_op, ReadFiles):
+                    # Let the read task filter rows before the downstream filter runs.
+                    result_op = Filter(
+                        predicate_expr=read_residual,
+                        input_dependencies=[result_op],
+                        compute=result_op.compute,
+                        ray_remote_args=result_op.ray_remote_args,
+                        is_read_residual=True,
+                    )
+                else:
+                    result_op = cls._copy_filter(
+                        filter_op, predicate_expr=read_residual, input_op=result_op
+                    )
             if split.residual is None:
                 return result_op
-            return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
+            return cls._copy_filter(
+                filter_op,
+                predicate_expr=split.residual,
+                input_op=result_op,
+            )
 
         # Case 2: Check if operator allows predicates to pass through
         if isinstance(input_op, LogicalOperatorSupportsPredicatePassThrough):
@@ -338,10 +403,10 @@ class PredicatePushdown(Rule):
                             predicate_expr, rename_map
                         )
 
-                # Push filter through and recursively try to push further
-                new_filter = Filter(
+                new_filter = cls._copy_filter(
+                    filter_op,
                     predicate_expr=predicate_expr,
-                    input_dependencies=[input_op.input_dependencies[0]],
+                    input_op=input_op.input_dependencies[0],
                 )
                 pushed_filter = cls._try_push_down_predicate(new_filter)
 
@@ -353,8 +418,10 @@ class PredicatePushdown(Rule):
                 # Apply filter to each branch and recursively push down
                 new_inputs = []
                 for branch_op in input_op.input_dependencies:
-                    branch_filter = Filter(
-                        predicate_expr=predicate_expr, input_dependencies=[branch_op]
+                    branch_filter = cls._copy_filter(
+                        filter_op,
+                        predicate_expr=predicate_expr,
+                        input_op=branch_op,
                     )
                     pushed_branch = cls._try_push_down_predicate(branch_filter)
                     new_inputs.append(pushed_branch)
@@ -432,14 +499,10 @@ class PredicatePushdown(Rule):
         for branch_idx, conjuncts in enumerate(pushed):
             if not conjuncts:
                 continue
-            # `replace` copies every field of `filter_op`; reset the two that
-            # only make sense above the join(`per_block_limit` and `processed_join_conjuncts`).
-            branch_filter = replace(
+            branch_filter = cls._copy_filter(
                 filter_op,
                 predicate_expr=_combine_predicate_chain(conjuncts, Operation.AND),
-                input_dependencies=[new_inputs[branch_idx]],
-                per_block_limit=None,
-                processed_join_conjuncts=(),
+                input_op=new_inputs[branch_idx],
             )
             branch_filter = cls._try_fuse_filters(branch_filter)
             new_inputs[branch_idx] = cls._try_push_down_predicate(branch_filter)
