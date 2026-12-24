@@ -115,7 +115,7 @@ const useEventTable = (props: EventTableProps) => {
     severityOptions: Array.from(new Set(events.map((e) => e.severity))),
     loading,
     reverseEvents: () => {
-      setEvents([...events.reverse()]);
+      setEvents([...events].reverse());
     },
   };
 };
