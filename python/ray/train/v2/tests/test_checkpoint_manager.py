@@ -134,6 +134,38 @@ async def test_save_load_state_equivalence(
         assert _checkpoint_managers_equal(checkpoint_manager, loaded_checkpoint_manager)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score", [float("nan"), float("inf")])
+async def test_non_finite_score_survives_restore(tmp_path, score):
+    storage_context = StorageContext(
+        storage_path=tmp_path,
+        experiment_dir_name="non_finite_score_experiment",
+    )
+    checkpoint_config = CheckpointConfig(
+        checkpoint_score_attribute="score", checkpoint_score_order="min"
+    )
+    first_report, second_report = create_dummy_training_reports(
+        num_results=2, storage_context=storage_context
+    )
+    first_report.metrics = {"score": score}
+    second_report.metrics = {"score": 1.0}
+
+    CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    ).register_checkpoint(first_report)
+
+    restored = CheckpointManager(
+        storage_context=storage_context, checkpoint_config=checkpoint_config
+    )
+    assert restored.latest_checkpoint_result.metrics == {
+        "score": pytest.approx(score, nan_ok=True)
+    }
+
+    # Ranking the next checkpoint also reads the restored score.
+    restored.register_checkpoint(second_report)
+    assert restored.best_checkpoint_result.checkpoint == second_report.checkpoint
+
+
 @pytest.mark.parametrize(
     "json_state,match",
     [
