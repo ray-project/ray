@@ -9,6 +9,7 @@ srcs:
   - ci/suppress_output
   - python/requirements.txt
   - python/requirements_compiled.txt
+  - python/requirements_compiled_py$PYTHON.txt
   - python/requirements/test-requirements.txt
 build_args:
   - DOCKER_IMAGE_BASE_TEST=cr.ray.io/rayproject/oss-ci-base_test-py$PYTHON
