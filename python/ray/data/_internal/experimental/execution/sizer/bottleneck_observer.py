@@ -77,6 +77,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# An op's recent peak is the average of this fraction of its busy readings,
+# highest first, so that a single high reading does not set it alone.
+_PEAK_READINGS_FRACTION = 0.1
+
 K = TypeVar("K", bound=Hashable)
 
 
@@ -148,7 +152,7 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
-    # The most actors' worth of work each op did at once lately (see
+    # The actors' worth of work each op did in its busiest readings lately (see
     # ``BottleneckObserver._record_busy_actors``). A downscale keeps enough
     # actors for it.
     peak_busy_actors: Dict[K, float] = field(default_factory=dict)
@@ -817,7 +821,7 @@ class BottleneckObserver:
         return replace(
             snapshot,
             peak_busy_actors={
-                op: max(busy for _, busy in history)
+                op: _average_of_highest([busy for _, busy in history])
                 for op, history in self._busy_actors.items()
             },
         )
@@ -850,6 +854,22 @@ class BottleneckObserver:
             ),
         )
         return snapshot
+
+
+def _average_of_highest(readings: Sequence[float]) -> float:
+    """Return the average of the highest ``_PEAK_READINGS_FRACTION`` of
+    ``readings``, and of at least one reading.
+
+    One high reading then raises the result less than a sustained one does.
+
+    Args:
+        readings: At least one value, in any order.
+
+    Returns:
+        The average. With few readings, this is the highest one.
+    """
+    num_highest = max(1, round(len(readings) * _PEAK_READINGS_FRACTION))
+    return sum(sorted(readings, reverse=True)[:num_highest]) / num_highest
 
 
 def _display_names(

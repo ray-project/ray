@@ -17,6 +17,7 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
     OpShareBreakdown,
     OpShareWindow,
     Snapshot,
+    _average_of_highest,
     analyze,
     classify_edge_direction,
     format_snapshot,
@@ -183,6 +184,18 @@ def test_share_window_is_slot_time_weighted_and_slides():
     # Another 10s of starvation pushes the earlier samples out.
     window.record(dt=10.0, slot_s=20, non_obp_busy_s=0, obp_s=0, starved_s=20)
     assert window.shares() == _shares(0.0, 0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    "readings, expected",
+    [
+        pytest.param([10.0, 24.0, 12.0], 24.0, id="few-readings-use-the-highest"),
+        pytest.param([10.0] * 27 + [22.0, 24.0, 23.0], 23.0, id="averages-a-tenth"),
+        pytest.param([10.0] * 29 + [40.0], 20.0, id="one-spike-counts-less"),
+    ],
+)
+def test_average_of_highest(readings, expected):
+    assert _average_of_highest(readings) == pytest.approx(expected)
 
 
 def test_share_window_counts_unstaffed_time_as_one_busy_slot():

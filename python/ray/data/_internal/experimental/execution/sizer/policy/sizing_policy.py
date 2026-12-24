@@ -44,7 +44,7 @@ until its window
 describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
 straight back into an upscale. It also keeps enough for the op's busiest
-moment lately, so a short lull does not cost the op actors it needs again.
+readings lately, so a short lull does not cost the op actors it needs again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
@@ -642,7 +642,7 @@ def _downscale_floor(
     peak_busy_actors: float,
 ) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
-    enough to upscale again, now or at its busiest moment lately.
+    enough to upscale again, now or at its recent peak.
 
     ``wasted`` is the share of slot time the op spent not doing useful work
     (starved, or output-backpressured). The op's useful work is then
@@ -656,8 +656,8 @@ def _downscale_floor(
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
 
-    ``peak_busy_actors`` is the same useful work at ``op``'s busiest moment
-    lately, so it sets a floor the same way.
+    ``peak_busy_actors`` is the same useful work, averaged over ``op``'s
+    busiest readings lately, so it sets a floor the same way.
     """
     size = op.actor_pool.committed_size()
     useful = max(size * (1.0 - wasted), peak_busy_actors)
