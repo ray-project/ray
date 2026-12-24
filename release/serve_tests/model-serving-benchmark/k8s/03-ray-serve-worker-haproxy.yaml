@@ -1,0 +1,204 @@
+# Architecture C: Ray Serve Direct Ingress (:30000)
+# Request path: Client -> ClusterIP Service (port 8000) -> worker pod targetPort 30000
+#               -> Serve replica's direct-ingress HTTP server -> replica __call__
+# NOTE: In Ray 2.55.1, HAProxy listens on :8000 (http_options.port); :30000-31000 are the
+#       direct-ingress HTTP servers inside Serve replicas. This Service therefore bypasses
+#       HAProxy even though RAY_SERVE_ENABLE_HA_PROXY=1. See docs/topology-and-request-path.md.
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: ray-serve-worker-haproxy
+  namespace: model-serving-benchmark
+  labels:
+    app.kubernetes.io/name: ray-serve-worker-haproxy
+    benchmark.arch: ray-worker-haproxy
+spec:
+  serviceUnhealthyThreshold: 300
+  rayClusterConfig:
+    rayVersion: "2.55.1"
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-cpus: "0"
+        node-ip-address: "$MY_POD_IP"
+        metrics-export-port: "8080"
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ray-head-haproxy
+            benchmark.arch: ray-worker-haproxy
+        spec:
+          nodeSelector:
+            node.kubernetes.io/instance-type: c6i.2xlarge
+            topology.kubernetes.io/zone: us-east-1d
+          containers:
+            - name: ray-head
+              image: rayproject/ray:2.55.1-py311
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: MY_POD_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                - name: PYTHONPATH
+                  value: "/opt/ray_serve_app"
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: MODEL_PATH
+                  value: "/models/model.json"
+                - name: RAY_SERVE_ENABLE_HA_PROXY
+                  value: "1"
+                - name: RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD
+                  value: "0"
+                - name: RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING
+                  value: "1"
+              resources:
+                requests:
+                  cpu: "1000m"
+                  memory: "3Gi"
+                limits:
+                  cpu: "1000m"
+                  memory: "3Gi"
+              volumeMounts:
+                - name: app-code
+                  mountPath: /opt/ray_serve_app/ray_serve_app.py
+                  subPath: ray_serve_app.py
+                - name: model-volume
+                  mountPath: /models
+              ports:
+                - containerPort: 6379
+                  name: gcs
+                - containerPort: 8265
+                  name: dashboard
+                - containerPort: 8000
+                  name: serve
+                - containerPort: 8080
+                  name: metrics
+          volumes:
+            - name: app-code
+              configMap:
+                name: ray-serve-code
+            - name: model-volume
+              configMap:
+                name: benchmark-model-artifact
+    workerGroupSpecs:
+      - groupName: worker
+        replicas: 2
+        minReplicas: 2
+        maxReplicas: 2
+        rayStartParams:
+          node-ip-address: "$MY_POD_IP"
+        template:
+          metadata:
+            labels:
+              app.kubernetes.io/name: ray-worker-haproxy
+              benchmark.arch: ray-worker-haproxy
+          spec:
+            nodeSelector:
+              node.kubernetes.io/instance-type: c6i.2xlarge
+              topology.kubernetes.io/zone: us-east-1d
+            containers:
+              - name: ray-worker
+                image: rayproject/ray:2.55.1-py311
+                imagePullPolicy: IfNotPresent
+                env:
+                  - name: MY_POD_IP
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: status.podIP
+                  - name: PYTHONPATH
+                    value: "/opt/ray_serve_app"
+                  - name: OMP_NUM_THREADS
+                    value: "1"
+                  - name: MODEL_PATH
+                    value: "/models/model.json"
+                  - name: RAY_SERVE_ENABLE_HA_PROXY
+                    value: "1"
+                  - name: RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD
+                    value: "0"
+                  - name: RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING
+                    value: "1"
+                ports:
+                  - containerPort: 30000
+                    name: serve-direct
+                  - containerPort: 8080
+                    name: metrics
+                readinessProbe:
+                  exec:
+                    command:
+                      - python3
+                      - -c
+                      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:30000/readiness')
+                  initialDelaySeconds: 15
+                  periodSeconds: 5
+                  timeoutSeconds: 3
+                  failureThreshold: 20
+                resources:
+                  requests:
+                    cpu: "1000m"
+                    memory: "2Gi"
+                  limits:
+                    cpu: "1000m"
+                    memory: "2Gi"
+                volumeMounts:
+                  - name: app-code
+                    mountPath: /opt/ray_serve_app/ray_serve_app.py
+                    subPath: ray_serve_app.py
+                  - name: model-volume
+                    mountPath: /models
+            volumes:
+              - name: app-code
+                configMap:
+                  name: ray-serve-code
+              - name: model-volume
+                configMap:
+                  name: benchmark-model-artifact
+  serveConfigV2: |
+    proxy_location: EveryNode
+    http_options:
+      host: "0.0.0.0"
+      port: 8000
+    applications:
+      - name: default
+        route_prefix: /
+        import_path: ray_serve_app:app
+        runtime_env:
+          env_vars:
+            PYTHONPATH: "/opt/ray_serve_app"
+            MODEL_PATH: "/models/model.json"
+            OMP_NUM_THREADS: "1"
+            RAY_SERVE_ENABLE_HA_PROXY: "1"
+            RAY_SERVE_RUN_USER_CODE_IN_SEPARATE_THREAD: "0"
+            RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING: "1"
+          pip:
+            - "ray-haproxy==2.8.25"
+            - "xgboost==2.1.1"
+            - "orjson==3.9.0"
+        deployments:
+          - name: XGBoostDeployment
+            num_replicas: 2
+            max_ongoing_requests: 50
+            ray_actor_options:
+              num_cpus: 1.0
+---
+# Dedicated Service exposing the replica direct-ingress server (:30000) on Service port 8000.
+# The service name retains the historical "worker-haproxy" token for reproducibility.
+# HAProxy on each worker's :8000 is intentionally not used by this arm.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ray-serve-worker-haproxy-svc
+  namespace: model-serving-benchmark
+  labels:
+    app.kubernetes.io/name: ray-serve-worker-haproxy
+    benchmark.arch: ray-worker-haproxy
+spec:
+  selector:
+    app.kubernetes.io/name: ray-worker-haproxy
+    ray.io/node-type: worker
+  ports:
+    - name: http-direct
+      port: 8000
+      targetPort: 30000
+      protocol: TCP
+  type: ClusterIP
