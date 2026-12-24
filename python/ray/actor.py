@@ -1467,7 +1467,8 @@ class _ActorClassMetadata:
         label_selector: The labels required for the node on which this actor
             can be scheduled on. The label selector consist of key-value pairs, where the keys
             are label names and the value are expressions consisting of an operator with label
-            values or just a value to indicate equality.
+            values or just a value to indicate equality. A value can be a list of expressions
+            that a node must all match.
         fallback_strategy: If specified, expresses soft constraints through a list of decorator
             options to fall back on when scheduling on a node. Decorator options are evaluated
             together during scheduling. The first satisfied dict of options is used. Currently
@@ -1501,7 +1502,7 @@ class _ActorClassMetadata:
         memory: Optional[int],
         object_store_memory: Optional[int],
         resources: Optional[Dict[str, float]],
-        label_selector: Optional[Dict[str, str]],
+        label_selector: Optional[Dict[str, Union[str, List[str]]]],
         fallback_strategy: Optional[List[Dict[str, Any]]],
         accelerator_type: Optional[str],
         runtime_env: Optional[Dict[str, Any]],
@@ -1826,7 +1827,8 @@ class ActorClass(Generic[T]):
                   This is a dictionary mapping strings (resource names) to floats.
                 - ``label_selector``: If specified, requires that the actor run
                   on a node which meets the specified label conditions (equals,
-                  in, not in, etc.).
+                  in, not in, etc.). A value can be a list of expressions that a
+                  node must all match.
                 - ``fallback_strategy``: If specified, expresses soft constraints
                   through a list of decorator options to fall back on when
                   scheduling on a node.
