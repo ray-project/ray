@@ -1413,7 +1413,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "2x2x2",
                 "ray.io/tpu-pod-type": "v4-16",
             },
-            {"TPU-v4-16-head": 1},
+            {"TPU-v4-16-head": 1, "accelerator_type:TPU-V4": 1},
             id="v4",
         ),
         pytest.param(
@@ -1426,7 +1426,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "12x16x16",
                 "ray.io/tpu-pod-type": "v4-6144",
             },
-            {"TPU-v4-6144-head": 1},
+            {"TPU-v4-6144-head": 1, "accelerator_type:TPU-V4": 1},
             id="v4-12x16x16",
         ),
         pytest.param(
@@ -1439,7 +1439,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "2x2",
                 "ray.io/tpu-pod-type": "v5litepod-4",
             },
-            {"TPU-v5litepod-4-head": 1},
+            {"TPU-v5litepod-4-head": 1, "accelerator_type:TPU-V5LITEPOD": 1},
             id="v5e-device",
         ),
         pytest.param(
@@ -1452,7 +1452,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "2x4",
                 "ray.io/tpu-pod-type": "v5litepod-8",
             },
-            {"TPU-v5litepod-8-head": 1},
+            {"TPU-v5litepod-8-head": 1, "accelerator_type:TPU-V5LITEPOD": 1},
             id="v5e-podslice",
         ),
         pytest.param(
@@ -1465,7 +1465,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "4x4",
                 "ray.io/tpu-pod-type": "v6e-16",
             },
-            {"TPU-v6e-16-head": 1},
+            {"TPU-v6e-16-head": 1, "accelerator_type:TPU-V6E": 1},
             id="v6e",
         ),
         pytest.param(
@@ -1478,7 +1478,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "16x16",
                 "ray.io/tpu-pod-type": "v6e-256",
             },
-            {"TPU-v6e-256-head": 1},
+            {"TPU-v6e-256-head": 1, "accelerator_type:TPU-V6E": 1},
             id="v6e-16x16",
         ),
         pytest.param(
@@ -1491,7 +1491,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "2x2x2",
                 "ray.io/tpu-pod-type": "v7x-16",
             },
-            {"TPU-v7x-16-head": 1},
+            {"TPU-v7x-16-head": 1, "accelerator_type:TPU-V7X": 1},
             id="tpu7x",
         ),
         pytest.param(
@@ -1504,7 +1504,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "1x1x1",
                 "ray.io/tpu-pod-type": "v7x-2",
             },
-            {"TPU-v7x-2-head": 1},
+            {"TPU-v7x-2-head": 1, "accelerator_type:TPU-V7X": 1},
             id="tpu7x-1x1x1",
         ),
         pytest.param(
@@ -1517,7 +1517,7 @@ def test_get_num_tpu_visible_chips_per_host():
                 "ray.io/tpu-topology": "2x2x4",
                 "ray.io/tpu-pod-type": "v5p-32",
             },
-            {"TPU-v5p-32-head": 1},
+            {"TPU-v5p-32-head": 1, "accelerator_type:TPU-V5P": 1},
             id="v5p-normalized",
         ),
         pytest.param(
@@ -1810,6 +1810,7 @@ def test_static_tpu_labels_match_runtime_defaults(
     monkeypatch.setenv("TPU_TOPOLOGY", runtime_topology)
     monkeypatch.setenv("TPU_NAME", "test-tpu-slice")
     monkeypatch.setenv("TPU_WORKER_ID", "0")
+    monkeypatch.delenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, raising=False)
     monkeypatch.setattr(tpu, "_get_tpu_metadata", lambda key: None)
 
     selector = {"cloud.google.com/gke-tpu-accelerator": gke_accel}
@@ -1836,14 +1837,21 @@ def test_static_tpu_labels_match_runtime_defaults(
         )
     }
 
-    runtime_additional = TPUAcceleratorManager.get_current_node_additional_resources()
-    runtime_head_resources = {
-        k: v for k, v in runtime_additional.items() if k.startswith("TPU-")
+    runtime_resources: dict[str, float] = {}
+    runtime_spec = ResourceAndLabelSpec(
+        num_cpus=4, num_gpus=0, resources=runtime_resources
+    )
+    runtime_spec._resolve_accelerator_resources(TPUAcceleratorManager, 4)
+    runtime_head_resources = [
+        k for k in runtime_resources if k.startswith("TPU-") and k.endswith("-head")
+    ]
+    runtime_static_resources = {
+        k: v for k, v in runtime_resources.items() if k not in ("TPU", "test-tpu-slice")
     }
     static_additional = TPUAcceleratorManager.get_node_group_additional_resources(
         resources, selector, annotations
     )
-    assert static_additional == runtime_head_resources
+    assert static_additional == runtime_static_resources
 
     replica_meta = TPUAcceleratorManager.get_node_group_replica_metadata(
         {**resources, **static_additional}, selector, annotations or {}
@@ -1851,7 +1859,7 @@ def test_static_tpu_labels_match_runtime_defaults(
     assert replica_meta == {
         "domain_label_key": "ray.io/tpu-slice-name",
         "worker_index_label_key": "ray.io/tpu-worker-id",
-        "head_resources": list(runtime_head_resources),
+        "head_resources": runtime_head_resources,
     }
 
 
@@ -1867,7 +1875,7 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "ray.io/tpu-topology": "2x2x2",
                 "ray.io/tpu-pod-type": "v7x-16",
             },
-            {"TPU-v7x-16-head": 1},
+            {"TPU-v7x-16-head": 1, "accelerator_type:TPU-V7X": 1},
             id="dynamic-slicing-annotation",
         ),
         pytest.param(
@@ -1882,7 +1890,7 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "ray.io/tpu-topology": "2x2x2",
                 "ray.io/tpu-pod-type": "v7x-16",
             },
-            {"TPU-v7x-16-head": 1},
+            {"TPU-v7x-16-head": 1, "accelerator_type:TPU-V7X": 1},
             id="dynamic-slicing-overrides-pool-selector",
         ),
         pytest.param(
@@ -1908,7 +1916,7 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "ray.io/tpu-topology": "2x4",
                 "ray.io/tpu-pod-type": "v6e-8",
             },
-            {"TPU-v6e-8-head": 1},
+            {"TPU-v6e-8-head": 1, "accelerator_type:TPU-V6E": 1},
             id="blank-annotation-falls-back-to-selector",
         ),
         pytest.param(
@@ -2009,7 +2017,7 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "ray.io/tpu-topology": "2x4",
                 "ray.io/tpu-pod-type": "v6e-8",
             },
-            {"TPU-v6e-8-head": 1},
+            {"TPU-v6e-8-head": 1, "accelerator_type:TPU-V6E": 1},
             id="non-dict-annotations-falls-back-to-selector",
         ),
         pytest.param(
@@ -2021,7 +2029,7 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "ray.io/tpu-topology": "123456x1",
                 "ray.io/tpu-pod-type": "v6e-123456",
             },
-            {"TPU-v6e-123456-head": 1},
+            {"TPU-v6e-123456-head": 1, "accelerator_type:TPU-V6E": 1},
             id="max-6-digit-part-boundary-valid",
         ),
         pytest.param(
