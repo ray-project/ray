@@ -28,6 +28,7 @@ class _UnconvertibleDtype(pd.api.extensions.ExtensionDtype):
 def test_resolve_schema_preserves_arrow_fields():
     schema = pa.schema([pa.field("k", pa.int64(), nullable=False)])
     resolved = _resolve_join_input_schema(schema, ("k",))
+    assert resolved is not None
     assert resolved.restorable is schema
     assert resolved.column_names == ("k",)
 
@@ -52,6 +53,7 @@ def test_resolve_schema_matches_converted_pandas_block(values):
         PandasBlockSchema(list(df.columns), list(df.dtypes)), ("k",)
     )
     expected = pa.Table.from_pandas(df, preserve_index=False).schema
+    assert resolved is not None
     assert resolved.restorable.equals(expected, check_metadata=False)
 
 
@@ -68,6 +70,7 @@ def test_resolve_schema_skips_only_unconvertible_columns(dtype):
     int64 = np.dtype("int64")
     schema = PandasBlockSchema(["k", "skipped", "score"], [int64, dtype, int64])
     resolved = _resolve_join_input_schema(schema, ("k",))
+    assert resolved is not None
     assert resolved.restorable == pa.schema([("k", pa.int64()), ("score", pa.int64())])
     assert resolved.column_names == ("k", "skipped", "score")
     # Without a key type, the side counts as unknown.
@@ -379,3 +382,9 @@ def test_join_schema_alignment_rejects_missing_keys():
             pa.table({"payload": [1]}),
             pa.schema([("k", pa.int64()), ("payload", pa.int64())]),
         )
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))
