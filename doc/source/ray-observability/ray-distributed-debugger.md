@@ -19,6 +19,10 @@ Ray Distributed Debugger abstracts the complexities of debugging distributed sys
 The Ray Distributed Debugger frontend is only available in VS Code and other VS Code-compatible IDEs like Cursor. If you need support for other IDEs, file a feature request on [GitHub](https://github.com/ray-project/ray/issues).
 :::
 
+:::{warning}
+{ref}`Ray token authentication <token-auth>` doesn't protect the debugger. When a task pauses at a breakpoint, or fails while `RAY_DEBUG_POST_MORTEM=1` is set, its worker opens a debugger port on the node's IP address and keeps it open until the worker process exits. The port has no authentication, so anyone who can reach the node's IP address can attach to it and run arbitrary code in the worker, including reading the cluster's authentication token. Use the debugger only on clusters whose nodes are reachable by trusted users alone, and don't install `debugpy` on clusters where you don't debug.
+:::
+
 
 ```{raw} html
 <div style="position: relative; height: 0; overflow: hidden; max-width: 100%; height: auto;">
