@@ -37,7 +37,9 @@ namespace core {
 
 /// Schedules actor tasks as soon as their dependencies are resolved.
 /// Does not guarantee that tasks are executed in submission order.
-class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface {
+class UnorderedActorTaskExecutionQueue
+    : public ActorTaskExecutionQueueInterface,
+      public std::enable_shared_from_this<UnorderedActorTaskExecutionQueue> {
  public:
   UnorderedActorTaskExecutionQueue(
       instrumented_io_context &task_execution_service,
@@ -52,6 +54,7 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
       ExecuteTaskCallback execute_task,
       CancelTaskCallback cancel_task);
 
+  bool Empty() const override;
   void Stop() override;
 
   void EnqueueTask(int64_t seq_no,
@@ -94,7 +97,7 @@ class UnorderedActorTaskExecutionQueue : public ActorTaskExecutionQueueInterface
   /// will instantiate all tasks as fibers that can be yielded.
   bool is_asyncio_ = false;
   /// Mutext to protect attributes used for thread safe APIs.
-  absl::Mutex mu_;
+  mutable absl::Mutex mu_;
   /// This stores all the tasks that have previous attempts that are pending.
   /// They are queued and will be executed after the previous attempt finishes.
   /// This can happen if transient network error happens after an actor

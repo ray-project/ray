@@ -65,6 +65,18 @@ void OrderedActorTaskExecutionQueue::CancelAllQueuedTasks(const std::string &msg
   }
 }
 
+bool OrderedActorTaskExecutionQueue::Empty() const {
+  if (num_posted_requests_ != 0) {
+    return false;
+  }
+  for (const auto &[_, state] : group_states_) {
+    if (!state.pending_tasks.empty() || !state.pending_retry_tasks.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void OrderedActorTaskExecutionQueue::Stop() {
   pool_manager_->Stop();
   CancelAllQueuedTasks("Actor task execution queue stopped; canceling all queued tasks.");
@@ -138,7 +150,13 @@ void OrderedActorTaskExecutionQueue::EnqueueTask(int64_t seq_no,
         /*include_task_info=*/false);
     waiter_.OnArgsReady(
         TaskAttempt{task_spec.TaskId(), task_spec.AttemptNumber()},
-        [this, seq_no, is_retry, retry_task, group]() {
+        [this, weak_queue = weak_from_this(), seq_no, is_retry, retry_task, group]() {
+          // A stale request may have been canceled while its argument fetch
+          // was outstanding. It must not keep the caller's queue alive.
+          auto queue = weak_queue.lock();
+          if (!queue) {
+            return;
+          }
           TaskToExecute *ready_task = nullptr;
           if (is_retry) {
             // retry_task is guaranteed to be a valid pointer for retries
@@ -293,8 +311,10 @@ void OrderedActorTaskExecutionQueue::ExecuteQueuedTasks() {
       auto &group_name_in = group_name;
       auto next_seq_no = group_state.next_seq_no;
       group_state.wait_timer_.async_wait(
-          [this, group_name_in, next_seq_no](const boost::system::error_code &error) {
-            if (error == boost::asio::error::operation_aborted) {
+          [this, weak_queue = weak_from_this(), group_name_in, next_seq_no](
+              const boost::system::error_code &error) {
+            auto queue = weak_queue.lock();
+            if (!queue || error == boost::asio::error::operation_aborted) {
               return;  // Timer deadline was adjusted.
             }
             std::string error_message = absl::StrFormat(
@@ -339,9 +359,14 @@ void OrderedActorTaskExecutionQueue::ExecuteRequest(TaskToExecute &&request) {
   if (pool == nullptr) {
     AcceptRequestOrRejectIfCanceled(task_id, request);
   } else {
-    pool->Post([this, request = std::move(request), task_id]() mutable {
-      AcceptRequestOrRejectIfCanceled(task_id, request);
-    });
+    num_posted_requests_++;
+    pool->Post(
+        [weak_queue = weak_from_this(), request = std::move(request), task_id]() mutable {
+          if (auto queue = weak_queue.lock()) {
+            queue->AcceptRequestOrRejectIfCanceled(task_id, request);
+            queue->num_posted_requests_--;
+          }
+        });
   }
 }
 

@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/synchronization/mutex.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/task/task_spec.h"
@@ -162,6 +163,17 @@ class TaskReceiverTest : public ::testing::Test {
 
   void StartIOService() { task_execution_service_.run(); }
 
+  size_t ActorQueueCount() const {
+    absl::MutexLock lock(&receiver_->actor_queues_mutex_);
+    return receiver_->actor_task_execution_queues_.size();
+  }
+
+  void EnableUnorderedActorTasks() {
+    receiver_->SetupActor(/*is_asyncio=*/false,
+                          /*fiber_max_concurrency=*/1,
+                          /*allow_out_of_order_execution=*/true);
+  }
+
   void StopIOService() {
     // We must delete the receiver before stopping the IO service, since it
     // contains timers referencing the service.
@@ -176,6 +188,86 @@ class TaskReceiverTest : public ::testing::Test {
   ray::observability::FakeRayEventRecorder ray_task_event_recorder_;
   std::unique_ptr<ActorTaskExecutionArgWaiter> actor_task_execution_arg_waiter_;
 };
+
+TEST_F(TaskReceiverTest, ReclaimsIdleQueuesForDeadCallers) {
+  const auto actor_id = ActorID::Of(JobID::FromInt(0), TaskID::Nil(), 0);
+  const auto live_caller = WorkerID::FromRandom();
+  int completed = 0;
+  auto submit = [&](const WorkerID &caller, int64_t seq_no) {
+    rpc::PushTaskReply reply;
+    receiver_->QueueTaskForExecution(
+        CreatePushTaskRequestHelper(actor_id, seq_no, caller, TaskID::Nil(), 0),
+        &reply,
+        [&completed](Status status, std::function<void()>, std::function<void()>) {
+          EXPECT_TRUE(status.ok());
+          completed++;
+        });
+  };
+
+  submit(live_caller, 0);
+  for (int i = 0; i < 3; i++) {
+    const auto caller = WorkerID::FromRandom();
+    submit(caller, 0);
+    ASSERT_EQ(completed, i + 2);
+    ASSERT_EQ(ActorQueueCount(), 2);
+    receiver_->OnActorCallerDied(caller);
+    EXPECT_EQ(ActorQueueCount(), 1);
+  }
+
+  // The live caller still has its sequence checkpoint, even though its
+  // first call finished before the other callers went away.
+  submit(live_caller, 1);
+  EXPECT_EQ(completed, 5);
+  EXPECT_EQ(ActorQueueCount(), 1);
+}
+
+TEST_F(TaskReceiverTest, LetsDeadCallersPendingTasksDrain) {
+  const auto actor_id = ActorID::Of(JobID::FromInt(0), TaskID::Nil(), 0);
+  const auto caller = WorkerID::FromRandom();
+  rpc::PushTaskReply first_reply;
+  rpc::PushTaskReply second_reply;
+  std::vector<int> completed;
+  auto submit = [&](int64_t seq_no, rpc::PushTaskReply &reply) {
+    receiver_->QueueTaskForExecution(
+        CreatePushTaskRequestHelper(actor_id, seq_no, caller, TaskID::Nil(), 0),
+        &reply,
+        [&, seq_no](Status status, std::function<void()>, std::function<void()>) {
+          EXPECT_TRUE(status.ok());
+          completed.push_back(seq_no);
+        });
+  };
+
+  submit(1, second_reply);
+  receiver_->OnActorCallerDied(caller);
+  ASSERT_EQ(ActorQueueCount(), 1);
+  EXPECT_TRUE(completed.empty());
+
+  // A request already in transit can still unblock the ordered queue.
+  submit(0, first_reply);
+  EXPECT_EQ(completed, (std::vector<int>{0, 1}));
+  task_execution_service_.poll();
+  EXPECT_EQ(ActorQueueCount(), 0);
+}
+
+TEST_F(TaskReceiverTest, ReclaimsIdleUnorderedCallerQueue) {
+  EnableUnorderedActorTasks();
+  const auto actor_id = ActorID::Of(JobID::FromInt(0), TaskID::Nil(), 0);
+  const auto caller = WorkerID::FromRandom();
+  rpc::PushTaskReply reply;
+  bool completed = false;
+  receiver_->QueueTaskForExecution(
+      CreatePushTaskRequestHelper(actor_id, -1, caller, TaskID::Nil(), 0),
+      &reply,
+      [&completed](Status status, std::function<void()>, std::function<void()>) {
+        EXPECT_TRUE(status.ok());
+        completed = true;
+      });
+
+  ASSERT_TRUE(completed);
+  ASSERT_EQ(ActorQueueCount(), 1);
+  receiver_->OnActorCallerDied(caller);
+  EXPECT_EQ(ActorQueueCount(), 0);
+}
 
 TEST_F(TaskReceiverTest, TestNewTaskFromDifferentWorker) {
   TaskID current_task_id = TaskID::Nil();

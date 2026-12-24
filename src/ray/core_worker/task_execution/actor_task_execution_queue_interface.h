@@ -27,6 +27,9 @@ class ActorTaskExecutionQueueInterface {
   virtual void EnqueueTask(int64_t seq_no,
                            int64_t client_processed_up_to,
                            TaskToExecute task) = 0;
+  /// Whether this queue has any queued or running work. Call on the task
+  /// execution thread.
+  virtual bool Empty() const = 0;
   virtual void Stop() = 0;
   virtual bool CancelTaskIfFound(TaskID task_id) = 0;
 };
