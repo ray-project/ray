@@ -371,10 +371,32 @@ class LocalLeaseManagerTest : public ::testing::Test {
 
   void Shutdown() {}
 
+  int64_t IdleDurationMs() const {
+    syncer::ResourceViewSyncMessage msg;
+    scheduler_->GetLocalResourceManager().PopulateResourceViewSyncMessage(msg);
+    return msg.idle_duration_ms();
+  }
+
+  // Populate just one queue without allocating resources or requesting a worker.
+  std::shared_ptr<internal::Work> EnqueueLease(bool wait_for_args) {
+    std::vector<std::unique_ptr<TaskArg>> args;
+    if (wait_for_args) {
+      args.push_back(std::make_unique<TaskArgByReference>(
+          ObjectID::FromRandom(), rpc::Address{}, "call_site"));
+    }
+    auto work = std::make_shared<internal::Work>(
+        CreateLease({{kCPU_ResourceLabel, 1}}, "f", args),
+        false,
+        false,
+        std::vector<internal::ReplyCallback>{});
+    local_lease_manager_->WaitForLeaseArgsRequests(work);
+    return work;
+  }
+
   std::unique_ptr<gcs::FakeGcsClient> gcs_client_;
   NodeID id_;
   ray::observability::FakeGauge fake_resource_usage_gauge_;
-  ray::Clock clock_;
+  ray::FakeClock clock_;
   std::shared_ptr<ClusterResourceScheduler> scheduler_;
   FakeWorkerPool pool_;
   absl::flat_hash_map<LeaseID, std::shared_ptr<WorkerInterface>> leased_workers_;
@@ -395,6 +417,65 @@ class LocalLeaseManagerTest : public ::testing::Test {
   LeaseDependencyManager lease_dependency_manager_;
   std::shared_ptr<LocalLeaseManager> local_lease_manager_;
 };
+
+TEST_F(LocalLeaseManagerTest, EmptyCancellationPreservesIdleDuration) {
+  for (int i = 1; i <= 2; ++i) {
+    clock_.AdvanceTime(absl::Milliseconds(500));
+    ASSERT_EQ(IdleDurationMs(), i * 500);
+    auto cancelled =
+        local_lease_manager_->CancelLeasesWithoutReply([](const auto &) { return true; });
+    EXPECT_TRUE(cancelled.empty());
+    EXPECT_EQ(IdleDurationMs(), i * 500);
+  }
+}
+
+TEST_F(LocalLeaseManagerTest, CancellingOnlyGrantQueuePreservesIdleDuration) {
+  auto work = EnqueueLease(/*wait_for_args=*/false);
+  ASSERT_EQ(local_lease_manager_->GetLeasesToGrant().size(), 1);
+  clock_.AdvanceTime(absl::Milliseconds(500));
+  ASSERT_EQ(IdleDurationMs(), 500);
+  auto cancelled =
+      local_lease_manager_->CancelLeasesWithoutReply([](const auto &) { return true; });
+  ASSERT_EQ(cancelled.size(), 1);
+  EXPECT_EQ(cancelled.front(), work);
+  EXPECT_TRUE(local_lease_manager_->GetLeasesToGrant().empty());
+  EXPECT_EQ(IdleDurationMs(), 500);
+}
+
+TEST_F(LocalLeaseManagerTest, LastCancelledWaiterRestoresSpeculativeIdleTime) {
+  clock_.AdvanceTime(absl::Milliseconds(500));
+  auto first = EnqueueLease(/*wait_for_args=*/true);
+  auto second = EnqueueLease(/*wait_for_args=*/true);
+  ASSERT_EQ(object_manager_.pull_calls.size(), 2);
+  ASSERT_EQ(IdleDurationMs(), 0);
+
+  EXPECT_TRUE(
+      local_lease_manager_->CancelLeasesWithoutReply([](const auto &) { return false; })
+          .empty());
+  EXPECT_TRUE(object_manager_.cancel_pull_calls.empty());
+  EXPECT_EQ(IdleDurationMs(), 0);
+
+  auto cancelled = local_lease_manager_->CancelLeasesWithoutReply(
+      [&first](const auto &work) { return work == first; });
+  ASSERT_EQ(cancelled.size(), 1);
+  // Removing a waiting lease's dependencies cancels its pull synchronously.
+  EXPECT_EQ(object_manager_.cancel_pull_calls.size(), 1);
+  EXPECT_EQ(IdleDurationMs(), 0);
+
+  clock_.AdvanceTime(absl::Milliseconds(250));
+  cancelled = local_lease_manager_->CancelLeasesWithoutReply(
+      [&second](const auto &work) { return work == second; });
+  ASSERT_EQ(cancelled.size(), 1);
+  EXPECT_EQ(object_manager_.cancel_pull_calls.size(), 2);
+  EXPECT_EQ(IdleDurationMs(), 750);
+
+  // Restoring an implicit idle state leaves the footprint untracked again.
+  clock_.AdvanceTime(absl::Milliseconds(250));
+  EXPECT_TRUE(
+      local_lease_manager_->CancelLeasesWithoutReply([](const auto &) { return true; })
+          .empty());
+  EXPECT_EQ(IdleDurationMs(), 1000);
+}
 
 TEST_F(LocalLeaseManagerTest, TestCancelLeasesWithoutReply) {
   int num_callbacks_called = 0;

@@ -902,6 +902,7 @@ std::vector<std::shared_ptr<internal::Work>> LocalLeaseManager::CancelLeasesWith
         return true;
       });
 
+  const bool had_waiting_leases = !waiting_lease_queue_.empty();
   ray::erase_if<std::shared_ptr<internal::Work>>(
       waiting_lease_queue_, [&](const std::shared_ptr<internal::Work> &work) {
         if (!predicate(work)) {
@@ -915,7 +916,9 @@ std::vector<std::shared_ptr<internal::Work>> LocalLeaseManager::CancelLeasesWith
         cancelled_works.push_back(work);
         return true;
       });
-  if (waiting_lease_queue_.empty()) {
+  // Mark pulling idle only when the last waiter leaves. For an empty queue,
+  // marking an untracked footprint idle would reset the node's idle duration.
+  if (had_waiting_leases && waiting_lease_queue_.empty()) {
     cluster_resource_scheduler_.GetLocalResourceManager().MarkFootprintAsIdle(
         WorkFootprint::PULLING_TASK_ARGUMENTS);
   }
