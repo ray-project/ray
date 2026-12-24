@@ -95,7 +95,7 @@ def _move_consumer(
 
     A consumer with an ``on_start`` hook (a ``Datasink`` write) is allowed: the
     op copies its outputs until the hook has run on the first input
-    (``ExperimentalActorPoolMapOperator._moves_outputs_now``).
+    (``ExperimentalActorPoolMapOperator._should_move_outputs``).
 
     Ray Data lineage reconstruction stays correct: it rebuilds a failed task's
     inputs from the seed tasks rather than resubmitting them, and seed inputs

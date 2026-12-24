@@ -563,7 +563,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         (produced with ``_consume_once=True``)."""
         return self._moved_outputs_consumer is not None
 
-    def _moves_outputs_now(self) -> bool:
+    def _should_move_outputs(self) -> bool:
         """Whether a task submitted now produces moved outputs.
 
         A consumer with an ``on_start`` hook (a ``Datasink`` write) may probe
@@ -1216,7 +1216,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         input_blocks = [entry.ref for entry in bundle.blocks]
         actor_task_args = dict(self._ray_actor_task_remote_args)
         extra_labels = actor_task_args.pop("_labels", None) or {}
-        if self._moves_outputs_now():
+        if self._should_move_outputs():
             actor_task_args["_consume_once"] = True
         return actor.submit.options(
             num_returns="streaming",
