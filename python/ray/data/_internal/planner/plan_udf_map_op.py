@@ -291,13 +291,26 @@ def plan_filter_op(
             compute=compute,
         )
 
+        if inspect.iscoroutinefunction(filter_fn):
+            apply_predicate = _generate_transform_fn_for_async_map(
+                filter_fn,
+                validate_fn=lambda _: None,
+                max_concurrency=DEFAULT_ASYNC_ROW_UDF_MAX_CONCURRENCY,
+            )
+        else:
+
+            def apply_predicate(rows: Iterable[Row], _: TaskContext) -> Iterable[Any]:
+                return map(filter_fn, rows)
+
         def filter_udf_block_fn(
             blocks: Iterable[Block], ctx: TaskContext
         ) -> Iterable[Block]:
             for block in blocks:
                 block_accessor = BlockAccessor.for_block(block)
                 rows = block_accessor.iter_rows(public_row_format=True)
-                matching_indices = [i for i, row in enumerate(rows) if filter_fn(row)]
+                matching_indices = [
+                    i for i, keep in enumerate(apply_predicate(rows, ctx)) if keep
+                ]
                 # Select the matching rows directly from the original block so
                 # column types (e.g. Arrow dictionary encoding) are preserved,
                 # rather than rebuilding a block from row values, which loses them.

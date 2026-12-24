@@ -1,3 +1,5 @@
+import asyncio
+
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -541,6 +543,56 @@ def test_filter_udf_preserves_dictionary_encoded_column_type(
     )
     assert filtered_table.column("id").to_pylist() == [1, 3]
     assert filtered_table.column("category").to_pylist() == ["a", "a"]
+
+
+def test_filter_with_async_callable_class(ray_start_regular_shared):
+    """An async predicate decides about its own row, also when the calls for later
+    rows finish first."""
+
+    class IsMultiple:
+        def __init__(self, divisor):
+            self.divisor = divisor
+
+        async def __call__(self, row, delays):
+            await asyncio.sleep(delays[row["id"] % len(delays)])
+            return row["id"] % self.divisor == 0
+
+    ds = ray.data.range(40, override_num_blocks=2).filter(
+        IsMultiple,
+        fn_constructor_args=(3,),
+        fn_kwargs={"delays": [0.03, 0.02, 0.01, 0]},
+        compute=ray.data.ActorPoolStrategy(size=1),
+    )
+
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(0, 40, 3))
+
+
+async def _is_even(row):
+    return row["id"] % 2 == 0
+
+
+class _IsEven:
+    async def __call__(self, row):
+        return row["id"] % 2 == 0
+
+
+class _YieldIsEven:
+    async def __call__(self, row):
+        yield row["id"] % 2 == 0
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(_is_even, id="function"),
+        pytest.param(_IsEven(), id="instance"),
+        pytest.param(_YieldIsEven, id="async_generator"),
+    ],
+)
+def test_filter_rejects_other_async_predicates(ray_start_regular_shared, fn):
+    """These would keep every row, because what they return counts as true."""
+    with pytest.raises(ValueError, match="An async `fn` must be a callable class"):
+        ray.data.range(10).filter(fn)
 
 
 if __name__ == "__main__":
