@@ -20,6 +20,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,7 +68,10 @@ class TestRayletClient : public rpc::FakeRayletClient {
       const rpc::Address &caller_address,
       const std::vector<ObjectID> &object_ids,
       const ObjectID &generator_id,
+      const WorkerID &producer_worker_id,
       const rpc::ClientCallback<rpc::PinObjectIDsReply> &callback) override {
+    rpc::FakeRayletClient::PinObjectIDs(
+        caller_address, object_ids, generator_id, producer_worker_id, callback);
     pin_callbacks_.push_back(callback);
   }
 
@@ -85,6 +89,29 @@ class TestRayletClient : public rpc::FakeRayletClient {
   std::vector<rpc::ClientCallback<rpc::PinObjectIDsReply>> pin_callbacks_;
 };
 
+/// One UpdateGeneratorBackpressureConsumed request: executor, generator, consumed count.
+using ConsumedUpdate = std::tuple<WorkerID, ObjectID, int64_t>;
+
+/// FakeCoreWorkerClient that records the consumed-count updates sent to its worker.
+class ConsumedUpdateRecordingClient : public rpc::FakeCoreWorkerClient {
+ public:
+  ConsumedUpdateRecordingClient(WorkerID worker_id, std::vector<ConsumedUpdate> *log)
+      : worker_id_(worker_id), log_(log) {}
+
+  void UpdateGeneratorBackpressureConsumed(
+      rpc::UpdateGeneratorBackpressureConsumedRequest &&request,
+      const rpc::ClientCallback<rpc::UpdateGeneratorBackpressureConsumedReply> &callback)
+      override {
+    log_->emplace_back(worker_id_,
+                       ObjectID::FromBinary(request.generator_id()),
+                       request.total_num_object_consumed());
+  }
+
+ private:
+  WorkerID worker_id_;
+  std::vector<ConsumedUpdate> *log_;
+};
+
 class CoreWorkerTest : public ::testing::Test {
  public:
   CoreWorkerTest()
@@ -96,6 +123,9 @@ class CoreWorkerTest : public ::testing::Test {
     options.worker_type = WorkerType::WORKER;
     options.language = Language::PYTHON;
     options.node_ip_address = "127.0.0.1";
+    options.on_object_freed_callback = [this](const ObjectID &object_id) {
+      hook_calls_.push_back(object_id);
+    };
     options.task_execution_callback =
         [](const rpc::Address &caller_address,
            TaskType task_type,
@@ -109,6 +139,7 @@ class CoreWorkerTest : public ::testing::Test {
            std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *returns,
            std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_returns,
            std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+           std::shared_ptr<RayObject> *streaming_generator_completion_error,
            std::shared_ptr<LocalMemoryBuffer> &creation_task_exception_pb_bytes,
            bool *is_retryable_error,
            std::string *actor_repr_name,
@@ -128,8 +159,9 @@ class CoreWorkerTest : public ::testing::Test {
         io_service_, /*record_stats=*/false, /*local_address=*/"");
 
     auto core_worker_client_pool =
-        std::make_shared<rpc::CoreWorkerClientPool>([](const rpc::Address &) {
-          return std::make_shared<rpc::FakeCoreWorkerClient>();
+        std::make_shared<rpc::CoreWorkerClientPool>([this](const rpc::Address &addr) {
+          return std::make_shared<ConsumedUpdateRecordingClient>(
+              WorkerID::FromBinary(addr.worker_id()), &consumed_updates_);
         });
 
     test_raylet_client_ = std::make_shared<TestRayletClient>();
@@ -142,6 +174,17 @@ class CoreWorkerTest : public ::testing::Test {
     local_raylet_client_ = fake_local_raylet_rpc_client;
 
     auto fake_raylet_ipc_client = std::make_shared<ipc::FakeRayletIpcClient>();
+
+    fake_plasma_client_ = std::make_shared<plasma::FakePlasmaClient>();
+    auto plasma_store_provider = std::make_shared<CoreWorkerPlasmaStoreProvider>(
+        /*store_socket=*/"",
+        fake_raylet_ipc_client,
+        /*check_signals=*/[] { return Status::OK(); },
+        /*warmup=*/false,
+        /*store_client=*/fake_plasma_client_,
+        /*fetch_batch_size=*/1,
+        /*clock=*/clock_,
+        /*get_current_call_site=*/nullptr);
 
     auto service_handler = std::make_unique<CoreWorkerServiceHandlerProxy>();
     auto worker_context = std::make_unique<WorkerContext>(
@@ -296,8 +339,8 @@ class CoreWorkerTest : public ::testing::Test {
     auto periodical_runner = std::make_unique<FakePeriodicalRunner>();
     periodical_runner_ = periodical_runner.get();
 
-    // TODO(joshlee): Dependency inject socket into plasma_store_provider_ so we can
-    // create a real plasma_store_provider_ and mutable_object_provider_
+    // TODO(joshlee): Dependency inject socket into mutable_object_provider_ so we can
+    // create a real mutable_object_provider_
     core_worker_ = std::make_shared<CoreWorker>(
         std::move(options),
         std::move(worker_context),
@@ -315,7 +358,7 @@ class CoreWorkerTest : public ::testing::Test {
         object_freed_callback_thread_,
         reference_counter_,
         memory_store_,
-        nullptr,  // plasma_store_provider_
+        std::move(plasma_store_provider),
         nullptr,  // mutable_object_provider_
         std::move(future_resolver),
         task_manager_,
@@ -354,12 +397,16 @@ class CoreWorkerTest : public ::testing::Test {
   /// that should trigger a user-registered out-of-scope callback.
   void FlushObjectFreedCallbacks() { object_freed_callback_service_.poll(); }
 
+  /// Objects the `on_object_freed_callback` option was called with.
+  std::vector<ObjectID> hook_calls_;
+
   rpc::Address rpc_address_;
   std::unique_ptr<rpc::ClientCallManager> client_call_manager_;
   std::shared_ptr<ReferenceCounterInterface> reference_counter_;
   std::shared_ptr<CoreWorkerMemoryStore> memory_store_;
   ActorTaskSubmitter *actor_task_submitter_;
   std::shared_ptr<rpc::FakeRayletClient> local_raylet_client_;
+  std::shared_ptr<plasma::FakePlasmaClient> fake_plasma_client_;
   pubsub::Publisher *object_info_publisher_;
   std::shared_ptr<TaskManager> task_manager_;
   std::shared_ptr<gcs::FakeGcsClient> fake_gcs_client_;
@@ -382,6 +429,9 @@ class CoreWorkerTest : public ::testing::Test {
   absl::flat_hash_set<NodeID> dead_nodes_;
   std::vector<std::pair<ObjectID, ObjectLookupCallback>> object_lookup_callbacks_;
   absl::flat_hash_map<ObjectID, rpc::ErrorType> failed_recoveries_;
+
+  /// UpdateGeneratorBackpressureConsumed requests sent by core_worker_, in order.
+  std::vector<ConsumedUpdate> consumed_updates_;
 
   /// Simulates GCS responding to object location lookups. Delivers the given
   /// locations to all pending object_lookup_ callbacks, triggering
@@ -415,13 +465,15 @@ std::shared_ptr<RayObject> MakeRayObject(const std::string &data_str,
   return std::make_shared<RayObject>(data, metadata, std::vector<rpc::ObjectReference>());
 }
 
-TaskSpecification CreateStreamingGeneratorTaskSpec() {
+TaskSpecification CreateStreamingGeneratorTaskSpec(
+    int64_t generator_backpressure_num_objects = -1) {
   TaskSpecification task;
   task.GetMutableMessage().set_task_id(TaskID::FromRandom(JobID::FromInt(1)).Binary());
   task.GetMutableMessage().set_num_returns(1);
   task.GetMutableMessage().set_returns_dynamic(true);
   task.GetMutableMessage().set_streaming_generator(true);
-  task.GetMutableMessage().set_generator_backpressure_num_objects(-1);
+  task.GetMutableMessage().set_generator_backpressure_num_objects(
+      generator_backpressure_num_objects);
   return task;
 }
 
@@ -575,6 +627,156 @@ TEST_F(CoreWorkerTest, AsyncGeneratorUnblockNotifyFiresOnConsumptionUpdate) {
       generator_id, nullptr, nullptr);
   send_consumed(3);
   ASSERT_EQ(count, 1);
+}
+
+// High enough that these tests never block the executor.
+constexpr int64_t kBackpressureNumObjects = 100;
+
+/// Address of a fake executor, standing in for the worker_addr an executor puts in
+/// its reports. Only the worker id is read on this path.
+rpc::Address MakeExecutorAddress(const WorkerID &worker_id) {
+  rpc::Address address;
+  address.set_worker_id(worker_id.Binary());
+  return address;
+}
+
+/// Used in place of an executor sending ReportGeneratorItemReturns for yielded item
+/// `item_index` (CoreWorker::ReportGeneratorItemReturns). Builds that request and
+/// passes it to the owner's HandleReportGeneratorItemReturns.
+void ReportGeneratorItem(CoreWorker &core_worker,
+                         const TaskSpecification &spec,
+                         const rpc::Address &executor_address,
+                         int64_t item_index) {
+  rpc::ReportGeneratorItemReturnsRequest request;
+  request.mutable_worker_addr()->CopyFrom(executor_address);
+  request.set_generator_id(spec.ReturnId(0).Binary());
+  request.set_item_index(item_index);
+  request.set_attempt_number(0);
+  auto *returned_object = request.add_returned_objects();
+  // Stream items start at return index 2; index 1 is the generator itself.
+  returned_object->set_object_id(
+      ObjectID::FromIndex(spec.TaskId(), item_index + 2).Binary());
+  // Inline, so the owner keeps it in memory and needs no plasma or node id.
+  returned_object->set_data("x");
+  rpc::ReportGeneratorItemReturnsReply reply;
+  core_worker.HandleReportGeneratorItemReturns(
+      std::move(request),
+      &reply,
+      [](Status, std::function<void()>, std::function<void()>) {});
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesMergeWhileSendIsQueued) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  for (int64_t i = 0; i < 3; i++) {
+    ReportGeneratorItem(*core_worker_, spec, executor, i);
+  }
+
+  ObjectID object_id;
+  for (int64_t i = 0; i < 3; i++) {
+    ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+    ASSERT_FALSE(object_id.IsNil());
+  }
+  // The send is queued on io_service_, which has not run yet.
+  ASSERT_TRUE(consumed_updates_.empty());
+
+  io_service_.poll();
+  // The three reads produce a single update carrying the latest count.
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 3}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdateAfterQueuedSendRunsIsSentSeparately) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, spec, executor, 1);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  io_service_.poll();
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  io_service_.poll();
+
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 1},
+                                         {executor_id, generator_id, 2}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorStreamDeletionSendsTeardownAfterQueuedCount) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, spec, executor, 1);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+  task_manager_->TryDelObjectRefStream(generator_id);
+
+  io_service_.poll();
+  // The teardown is not merged into the queued count and is sent after it.
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, generator_id, 2},
+                                         {executor_id, generator_id, -1}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesForDifferentExecutorsAreNotMerged) {
+  auto spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto generator_id = spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, spec, "call_site");
+  const auto first_executor_id = WorkerID::FromRandom();
+  const auto second_executor_id = WorkerID::FromRandom();
+
+  ReportGeneratorItem(*core_worker_, spec, MakeExecutorAddress(first_executor_id), 0);
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+
+  // The generator now reports from another worker. A send to the first worker
+  // is still queued, but this update must reach the new one.
+  ReportGeneratorItem(*core_worker_, spec, MakeExecutorAddress(second_executor_id), 1);
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(generator_id, &object_id).ok());
+
+  io_service_.poll();
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{first_executor_id, generator_id, 1},
+                                         {second_executor_id, generator_id, 2}}));
+}
+
+TEST_F(CoreWorkerTest, GeneratorConsumedUpdatesForGeneratorsOnSameExecutorAreNotMerged) {
+  // Generator tasks running concurrently on one actor share an executor and may
+  // share its actor-wide budget, so each needs its own consumed count.
+  auto first_spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  auto second_spec = CreateStreamingGeneratorTaskSpec(kBackpressureNumObjects);
+  const auto first_generator_id = first_spec.ReturnId(0);
+  const auto second_generator_id = second_spec.ReturnId(0);
+  task_manager_->AddPendingTask(rpc_address_, first_spec, "call_site");
+  task_manager_->AddPendingTask(rpc_address_, second_spec, "call_site");
+  const auto executor_id = WorkerID::FromRandom();
+  const auto executor = MakeExecutorAddress(executor_id);
+  ReportGeneratorItem(*core_worker_, first_spec, executor, 0);
+  ReportGeneratorItem(*core_worker_, first_spec, executor, 1);
+  ReportGeneratorItem(*core_worker_, second_spec, executor, 0);
+
+  ObjectID object_id;
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(first_generator_id, &object_id).ok());
+  ASSERT_TRUE(
+      task_manager_->TryReadObjectRefStream(second_generator_id, &object_id).ok());
+  ASSERT_TRUE(task_manager_->TryReadObjectRefStream(first_generator_id, &object_id).ok());
+
+  io_service_.poll();
+  ASSERT_EQ(consumed_updates_,
+            (std::vector<ConsumedUpdate>{{executor_id, first_generator_id, 2},
+                                         {executor_id, second_generator_id, 1}}));
 }
 
 TEST_F(CoreWorkerTest, GeneratorBackpressureSubscribesToOwnerFailureOnly) {
@@ -2255,6 +2457,276 @@ TEST_F(CoreWorkerTest, LateLocationReportForFreedObjectFreesThatCopy) {
 
   report_location(object_id);
   EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+}
+
+// Tests that a primary-moved report makes the consumer's node the primary copy, so
+// losing the producer's node neither unpins the object nor starts its recovery.
+TEST_F(CoreWorkerTest, PrimaryMovedReportMovesThePrimaryCopy) {
+  const NodeID producer_node_id = NodeID::FromRandom();
+  const NodeID consumer_node_id = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::INELIGIBLE_PUT,
+                                     /*add_local_ref=*/true,
+                                     /*pinned_at_node_id=*/producer_node_id);
+
+  rpc::UpdateObjectLocationBatchRequest request;
+  request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+  request.set_node_id(consumer_node_id.Binary());
+  auto *update = request.add_object_location_updates();
+  update->set_object_id(object_id.Binary());
+  update->set_plasma_location_update(rpc::ObjectPlasmaLocationUpdate::ADDED);
+  update->set_primary_moved_to_node_id(consumer_node_id.Binary());
+  rpc::UpdateObjectLocationBatchReply reply;
+  core_worker_->HandleUpdateObjectLocationBatch(
+      request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+
+  bool owned_by_us = false;
+  bool spilled = false;
+  NodeID pinned_at;
+  ASSERT_TRUE(reference_counter_->IsPlasmaObjectPinnedOrSpilled(
+      object_id, &owned_by_us, &pinned_at, &spilled));
+  EXPECT_EQ(pinned_at, consumer_node_id);
+
+  reference_counter_->ResetObjectsOnRemovedNode(producer_node_id);
+  ASSERT_TRUE(reference_counter_->IsPlasmaObjectPinnedOrSpilled(
+      object_id, &owned_by_us, &pinned_at, &spilled));
+  EXPECT_EQ(pinned_at, consumer_node_id);
+  EXPECT_TRUE(reference_counter_->FlushObjectsToRecover().empty());
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
+}
+
+// Tests that when the primary copy moves to the consumer's node, the owner frees
+// the copy on the previous primary's node once, and a repeated update frees
+// nothing.
+TEST_F(CoreWorkerTest, PrimaryMovedFreesPreviousPrimaryCopy) {
+  const NodeID producer = core_worker_->GetCurrentNodeId();
+  const NodeID consumer = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::ELIGIBLE,
+                                     /*add_local_ref=*/true,
+                                     std::optional<NodeID>(producer));
+  auto report_primary_moved = [&]() {
+    rpc::UpdateObjectLocationBatchRequest request;
+    request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+    request.set_node_id(consumer.Binary());
+    auto *update = request.add_object_location_updates();
+    update->set_object_id(object_id.Binary());
+    update->set_plasma_location_update(rpc::ObjectPlasmaLocationUpdate::ADDED);
+    update->set_primary_moved_to_node_id(consumer.Binary());
+    rpc::UpdateObjectLocationBatchReply reply;
+    core_worker_->HandleUpdateObjectLocationBatch(
+        request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+  };
+
+  report_primary_moved();
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+  ASSERT_TRUE(local_raylet_client_->ReplyFreeLocalObjects());
+
+  report_primary_moved();
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+  EXPECT_FALSE(local_raylet_client_->ReplyFreeLocalObjects());
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
+}
+
+// Tests that when the consumer's node spills a moved object before its
+// primary-moved update leaves, so both arrive in one update, the owner keeps the
+// consumer's spill and frees the producer's copy.
+TEST_F(CoreWorkerTest, PrimaryMovedWithConsumerSpillKeepsConsumerSpill) {
+  const NodeID producer = core_worker_->GetCurrentNodeId();
+  const NodeID consumer = NodeID::FromRandom();
+  auto object_id = ObjectID::FromRandom();
+  rpc::Address owner_address;
+  owner_address.set_worker_id(core_worker_->GetWorkerID().Binary());
+  reference_counter_->AddOwnedObject(object_id,
+                                     {},
+                                     owner_address,
+                                     "",
+                                     0,
+                                     LineageReconstructionEligibility::ELIGIBLE,
+                                     /*add_local_ref=*/true,
+                                     std::optional<NodeID>(producer),
+                                     /*tensor_transport=*/std::nullopt,
+                                     MoveState::MOVABLE);
+  ASSERT_TRUE(reference_counter_->TryCommitMoves({object_id}).ok());
+
+  rpc::UpdateObjectLocationBatchRequest request;
+  request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+  request.set_node_id(consumer.Binary());
+  auto *update = request.add_object_location_updates();
+  update->set_object_id(object_id.Binary());
+  update->mutable_spilled_location_update()->set_spilled_url("s3://consumer");
+  update->mutable_spilled_location_update()->set_spilled_to_local_storage(false);
+  update->set_primary_moved_to_node_id(consumer.Binary());
+  rpc::UpdateObjectLocationBatchReply reply;
+  core_worker_->HandleUpdateObjectLocationBatch(
+      request, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+
+  rpc::WorkerObjectLocationsPubMessage object_info;
+  reference_counter_->FillObjectInformation(object_id, &object_info);
+  EXPECT_EQ(object_info.spilled_url(), "s3://consumer");
+  EXPECT_EQ(local_raylet_client_->free_local_objects_batches, (std::vector<int>{1}));
+
+  reference_counter_->RemoveLocalReference(object_id, nullptr);
+}
+
+TEST_F(CoreWorkerTest, OnObjectFreedForAnotherWorkerIsRejected) {
+  rpc::OnObjectFreedRequest request;
+  request.set_intended_worker_id(WorkerID::FromRandom().Binary());
+  request.set_object_id(ObjectID::FromRandom().Binary());
+  Status reply_status;
+  core_worker_->HandleOnObjectFreed(
+      request,
+      nullptr,
+      [&reply_status](Status status, std::function<void()>, std::function<void()>) {
+        reply_status = status;
+      });
+  ASSERT_TRUE(reply_status.IsInvalid());
+  task_execution_service_.poll();
+  ASSERT_TRUE(hook_calls_.empty());
+}
+
+TEST_F(CoreWorkerTest, OnObjectFreedRunsNothingWithoutHook) {
+  rpc::OnObjectFreedRequest request;
+  request.set_intended_worker_id(core_worker_->GetWorkerID().Binary());
+  request.set_object_id(ObjectID::FromRandom().Binary());
+  Status reply_status = Status::Invalid("not replied");
+  core_worker_->HandleOnObjectFreed(
+      request,
+      nullptr,
+      [&reply_status](Status status, std::function<void()>, std::function<void()>) {
+        reply_status = status;
+      });
+  ASSERT_TRUE(reply_status.ok());
+  task_execution_service_.poll();
+  ASSERT_TRUE(hook_calls_.empty());
+}
+
+class CoreWorkerProducerIdTest : public CoreWorkerTest {
+ protected:
+  /// Creates and pins an object the way Python's `ray.put` does.
+  ObjectID PutLikePython() {
+    ObjectID object_id;
+    std::shared_ptr<Buffer> data;
+    RAY_CHECK_OK(core_worker_->CreateOwnedAndIncrementLocalRef(
+        /*is_experimental_mutable_object=*/false,
+        metadata_,
+        /*data_size=*/8,
+        /*contained_object_ids=*/{},
+        &object_id,
+        &data));
+    RAY_CHECK_OK(core_worker_->SealOwned(object_id, /*pin_object=*/true));
+    return object_id;
+  }
+
+  /// Creates and pins an object the way a task return is stored.
+  ObjectID StoreTaskReturn() {
+    const ObjectID object_id = ObjectID::FromRandom();
+    std::shared_ptr<Buffer> data;
+    RAY_CHECK_OK(core_worker_->CreateExisting(metadata_,
+                                              /*data_size=*/8,
+                                              object_id,
+                                              owner_address_,
+                                              &data,
+                                              /*created_by_worker=*/true));
+    RAY_CHECK_OK(
+        core_worker_->SealExisting(object_id,
+                                   /*pin_object=*/true,
+                                   /*generator_id=*/ObjectID::Nil(),
+                                   std::make_unique<rpc::Address>(owner_address_)));
+    return object_id;
+  }
+
+  WorkerID CreatedProducer(const ObjectID &object_id) {
+    return fake_plasma_client_->producer_worker_ids.at(object_id);
+  }
+
+  WorkerID PinnedProducer(const ObjectID &object_id) {
+    return local_raylet_client_->pinned_producer_worker_ids.at(object_id);
+  }
+
+  std::shared_ptr<Buffer> metadata_ =
+      std::make_shared<LocalMemoryBuffer>(std::vector<uint8_t>{1}.data(), 1, true);
+  rpc::Address owner_address_ = [] {
+    rpc::Address address;
+    address.set_node_id(NodeID::FromRandom().Binary());
+    address.set_worker_id(WorkerID::FromRandom().Binary());
+    return address;
+  }();
+};
+
+TEST_F(CoreWorkerProducerIdTest, ObjectsRecordNoProducerWithoutHook) {
+  const ObjectID put_id = PutLikePython();
+  const ObjectID return_id = StoreTaskReturn();
+
+  for (const ObjectID &object_id : {put_id, return_id}) {
+    ASSERT_TRUE(CreatedProducer(object_id).IsNil());
+    ASSERT_TRUE(PinnedProducer(object_id).IsNil());
+  }
+}
+
+TEST_F(CoreWorkerProducerIdTest, HookActorRecordsItselfOnPutsAndTaskReturns) {
+  core_worker_->SetProducerFreedCallback(/*enabled=*/true, /*concurrency_group=*/"");
+  const ObjectID put_id = PutLikePython();
+  const ObjectID return_id = StoreTaskReturn();
+
+  for (const ObjectID &object_id : {put_id, return_id}) {
+    ASSERT_EQ(CreatedProducer(object_id), core_worker_->GetWorkerID());
+    ASSERT_EQ(PinnedProducer(object_id), core_worker_->GetWorkerID());
+  }
+}
+
+TEST_F(CoreWorkerProducerIdTest, HookActorRecordsNoProducerOnObjectsItDidNotCreate) {
+  core_worker_->SetProducerFreedCallback(/*enabled=*/true, /*concurrency_group=*/"");
+
+  // A copy restored from a spilled file.
+  const ObjectID restored_id = ObjectID::FromRandom();
+  std::shared_ptr<Buffer> data;
+  ASSERT_TRUE(core_worker_
+                  ->CreateExisting(metadata_,
+                                   /*data_size=*/8,
+                                   restored_id,
+                                   owner_address_,
+                                   &data,
+                                   /*created_by_worker=*/false)
+                  .ok());
+  ASSERT_TRUE(CreatedProducer(restored_id).IsNil());
+
+  // An object stored through PutInLocalPlasmaStore, as the owner does for errors and
+  // re-executed tasks' returns.
+  ObjectID stored_id;
+  ASSERT_TRUE(core_worker_
+                  ->Put(RayObject(std::make_shared<LocalMemoryBuffer>(8), nullptr, {}),
+                        /*contained_object_ids=*/{},
+                        &stored_id)
+                  .ok());
+  ASSERT_TRUE(CreatedProducer(stored_id).IsNil());
+  ASSERT_TRUE(PinnedProducer(stored_id).IsNil());
+
+  // A task return that an earlier execution already stored.
+  const ObjectID existing_return_id = ObjectID::FromRandom();
+  fake_plasma_client_->MarkLocal({existing_return_id});
+  std::shared_ptr<RayObject> return_object;
+  ASSERT_TRUE(core_worker_->PinExistingReturnObject(existing_return_id,
+                                                    &return_object,
+                                                    /*generator_id=*/ObjectID::Nil(),
+                                                    owner_address_));
+  ASSERT_TRUE(PinnedProducer(existing_return_id).IsNil());
 }
 
 }  // namespace core

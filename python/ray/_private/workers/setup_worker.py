@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 
 from ray._private.ray_constants import LOGGER_FORMAT, LOGGER_LEVEL
 from ray._private.ray_logging import setup_logger
@@ -27,7 +28,11 @@ if __name__ == "__main__":
     # NOTE(edoakes): args.serialized_runtime_env_context is only None when
     # we're starting the main Ray client proxy server. That case should
     # probably not even go through this codepath.
-    runtime_env_context = RuntimeEnvContext.deserialize(
-        args.serialized_runtime_env_context or "{}"
+    env_context = os.environ.pop("RAY_SERIALIZED_RUNTIME_ENV_CONTEXT", None)
+    serialized_context = (
+        args.serialized_runtime_env_context
+        if args.serialized_runtime_env_context is not None
+        else env_context
     )
+    runtime_env_context = RuntimeEnvContext.deserialize(serialized_context or "{}")
     runtime_env_context.exec_worker(remaining_args, Language.Value(args.language))

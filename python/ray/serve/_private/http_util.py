@@ -784,6 +784,8 @@ async def start_asgi_http_server(
     sock = socket.socket(
         socket.AF_INET6 if is_ipv6(http_options.host) else socket.AF_INET,
         socket.SOCK_STREAM,
+        # Without it, plain asyncio doesn't set TCP_NODELAY on accepted connections.
+        socket.IPPROTO_TCP,
     )
     if enable_so_reuseport:
         set_socket_reuse_port(sock)
