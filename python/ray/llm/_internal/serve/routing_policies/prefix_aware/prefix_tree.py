@@ -377,7 +377,7 @@ class PrefixTree:
                 When a prefix match is found: returns (matched_prefix, list of tenants that own the matched node)
         """
         with self.lock:
-            if available_tenants:
+            if available_tenants is not None:
                 # Filter available_tenants to only include those in the tree
                 available_tenants = [
                     tenant
