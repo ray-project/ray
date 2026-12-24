@@ -730,6 +730,15 @@ class TestProjectionFusion:
                 [("rename", {"a": "x"}), ("rename", {"x": "y"})],
                 {"y": 1, "b": 2, "c": 3},
             ),
+            # Renaming a column that shadows an input column
+            (
+                [("with_column_expr", "b", "c", 10), ("rename", {"b": "x"})],
+                {"a": 1, "x": 30, "c": 3},
+            ),
+            (
+                [("rename", {"a": "b"}), ("rename", {"b": "x"})],
+                {"x": 2, "c": 3},
+            ),
             ([("select", ["a", "b"]), ("select", ["a"])], {"a": 1}),
             (
                 [("with_column", "d", 4), ("with_column", "e", 5)],

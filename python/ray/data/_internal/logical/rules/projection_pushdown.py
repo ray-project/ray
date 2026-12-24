@@ -250,6 +250,15 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
         # it exactly once and downstream reads the materialized column.
         return downstream_project
 
+    if upstream_has_star and downstream_project.has_star_expr():
+        # Renaming an upstream-defined column drops its definition from the fused
+        # exprs. If the input has a column of the same name, the upstream
+        # ``StarExpr`` would then bring it back. The input schema is unknown here,
+        # so we can't rule that out: leave the two Projects unfused.
+        renamed_cols = _extract_input_columns_renaming_mapping(downstream_project.exprs)
+        if not upstream_output_cols.isdisjoint(renamed_cols):
+            return downstream_project
+
     # Following invariants are upheld for each ``Project`` logical op:
     #
     #   1. ``Project``s list of expressions are bound to op's input columns **only**
