@@ -109,7 +109,8 @@ class OperatorSizer:
     - ``SizerPhase`` (``_maybe_transition_to_new_phase``): WARMUP until the pipeline flows
       (every op has received input and every critical op has produced
       output) and the bottleneck observer has then measured one full window,
-      then STEADY.
+      then STEADY. Each actor takes at most ``max_concurrency`` tasks during
+      WARMUP, and up to ``max_tasks_in_flight_per_actor`` after it.
     - ``OpStatus`` per op (``op_status``): what the sizer may do to it now.
     - ``OpRule`` per op: the one action that sized it this tick.
 
@@ -376,6 +377,11 @@ class OperatorSizer:
         if self.phase is SizerPhase.WARMUP and self._warmup_complete():
             logger.info("OperatorSizer: phase warmup -> steady")
             self.phase = SizerPhase.STEADY
+            # During warmup each actor takes at most ``max_concurrency`` tasks.
+            # A task cannot move once an actor has it, so the rest wait in the
+            # operator's queue for the actors that are still starting.
+            for op in self._profiles.actor_pool_ops:
+                op.actor_pool.lift_tasks_in_flight_cap()
 
     def _warmup_complete(self) -> bool:
         """Whether the bottleneck observer has measured one full window since
