@@ -2268,8 +2268,15 @@ class DeploymentReplica:
         )
 
     def record_multiplexed_model_ids(self, multiplexed_model_ids: List[str]):
-        """Record the multiplexed model ids for this replica."""
+        """Record the multiplexed model ids for this replica.
+
+        The IDs are also exposed in the replica's ``ReplicaDetails`` (sorted,
+        since the replica reports them in no particular order).
+        """
         self._multiplexed_model_ids = multiplexed_model_ids
+        self.update_actor_details(
+            multiplexed_model_ids=tuple(sorted(multiplexed_model_ids))
+        )
 
     def record_routing_stats(self, routing_stats: Optional[Dict[str, Any]]):
         """Record the routing stats for this replica.
@@ -6253,10 +6260,15 @@ class DeploymentState:
                 # Retain replicas that allocated a log file so the dashboard can
                 # still show their logs after the actor is gone.
                 if replica.actor_details.log_file_path is not None:
+                    dead_details_update: Dict[str, Any] = {
+                        "state": ReplicaState.STOPPED
+                    }
+                    # A stopped replica holds no models, so drop its last
+                    # reported multiplexed model IDs.
+                    if replica.actor_details.multiplexed_model_ids:
+                        dead_details_update["multiplexed_model_ids"] = ()
                     self._recent_dead_replicas.append(
-                        replica.actor_details.model_copy(
-                            update={"state": ReplicaState.STOPPED}
-                        )
+                        replica.actor_details.model_copy(update=dead_details_update)
                     )
 
                 # Record shutdown duration metric.
