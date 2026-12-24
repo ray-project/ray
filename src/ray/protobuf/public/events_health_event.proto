@@ -1,0 +1,184 @@
+// Copyright 2026 The Ray Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ray.rpc.events;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+// Health events are emitted by the Ray health plane of any Ray library: the
+// built-in checkers (e.g. the NCCL hang detector), user-written checkers, and
+// the components that act on what they find.
+//
+// Upgrade rules: changes are additive only. Readers must ignore unknown fields,
+// treat an unknown enum value as its *_UNSPECIFIED default, and handle unknown
+// `kind`, `action` and `schema` strings generically (e.g. show the summary).
+//
+// Every HealthEvent carries exactly one body:
+//   - HealthFinding: an issue a checker has found. It is a full snapshot, so
+//     the newest event for a `finding_id` (by `sequence`) is its current state.
+//     The first event for a `finding_id` is the one that opened it.
+//   - HealthDecision: an action taken on one or more findings.
+//   - HealthCheckerStarted: the checker began watching.
+//   - HealthCheckerStopped: the checker stopped watching, normally or not; no
+//     further events follow from that instance.
+//
+// Fields of the RayEvent envelope:
+//   - `timestamp` is when the observation behind the event was made (e.g. when
+//     the poll's `ncclras` query returned), not when the event was built.
+//   - `severity` is how serious the event is; consumers alert on it.
+//   - `node_id` is the node that emitted the event.
+
+message HealthEvent {
+  HealthSource source = 1;
+  // Strictly increasing per `source.instance_id`; orders that instance's
+  // events. Timestamps can't: events from one poll share a timestamp, and wall
+  // clocks can step back.
+  uint64 sequence = 2;
+
+  oneof body {
+    HealthFinding finding = 10;
+    HealthDecision decision = 11;
+    HealthCheckerStarted checker_started = 12;
+    HealthCheckerStopped checker_stopped = 13;
+  }
+}
+
+// Who emitted the event, and for which workload.
+message HealthSource {
+  // The Ray library whose health plane emitted the event, e.g. "train".
+  string library = 1;
+  // A stable name for the checker, e.g. "nccl_hang_detector", a user checker's
+  // `name`, or "health_manager".
+  string checker_name = 2;
+  // Unique per checker instance. Scopes `sequence`, so a recreated checker
+  // starts a new sequence without colliding with the previous one.
+  string instance_id = 3;
+  // The Ray job the workload runs in.
+  bytes job_id = 4;
+  // Library-specific workload identity. Keys are namespaced and documented by
+  // each library, e.g. Ray Train sets "ray.train.run_id" and
+  // "ray.train.attempt_id".
+  map<string, string> labels = 5;
+}
+
+// A checker-specific payload with a named, versioned shape. Exported as a
+// nested JSON object.
+message HealthDetails {
+  // Names the payload's shape and version, e.g. "ray.train.nccl_hang/v1".
+  // Built-in schemas are documented as JSON Schema in the Ray repository.
+  string schema = 1;
+  google.protobuf.Struct data = 2;
+}
+
+// Something a finding is about or a decision acts on.
+message HealthSubject {
+  // e.g. "node", "worker_rank", "actor", "nccl_communicator".
+  string kind = 1;
+  // e.g. a hex node ID, a world rank, or an NCCL RAS communicator hash.
+  string id = 2;
+  // Defined by the checker, e.g. "SUSPECTED" or "CONFIRMED".
+  string state = 3;
+  // When the subject became affected, e.g. when an NCCL communicator stalled.
+  // Constant while the subject stays affected, even as its `state` changes.
+  google.protobuf.Timestamp since = 4;
+}
+
+// Evidence attached to a finding.
+message HealthArtifact {
+  // e.g. "ras_report", "py_spy_dump".
+  string name = 1;
+  // e.g. "s3://bucket/run/health/ras_report.txt".
+  string uri = 2;
+  // MIME type, e.g. "text/plain", so a viewer knows how to show it.
+  string content_type = 3;
+}
+
+// An issue found by a checker.
+message HealthFinding {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    // The issue is ongoing.
+    OPEN = 1;
+    // The issue cleared on its own. Final.
+    RESOLVED = 2;
+    // The issue ended through an exception or stoppage, e.g. the workload
+    // attempt ended or the checker stopped while it was ongoing. Final.
+    STOPPED = 3;
+  }
+
+  // Stable across the finding's events and globally unique.
+  string finding_id = 1;
+  State state = 2;
+  // When the underlying issue began (may be earlier than the first event).
+  // Constant across the finding's events.
+  google.protobuf.Timestamp started_at = 3;
+  // The kind of issue, e.g. "nccl_hang". Consumers group and dispatch on it.
+  // Constant across the finding's events.
+  string kind = 4;
+  // Short human-readable summary, e.g. "2 NCCL communicators stalled".
+  string summary = 5;
+  // What is affected at this event. A subject that recovers drops off.
+  repeated HealthSubject subjects = 6;
+  // Attached only on the events that produced them, not repeated on every
+  // event.
+  repeated HealthArtifact artifacts = 7;
+  HealthDetails details = 8;
+}
+
+// An action taken on one or more findings.
+message HealthDecision {
+  // Globally unique.
+  string decision_id = 1;
+  // Defined by the library, e.g. Ray Train's "DIAGNOSE", "REATTEMPT" and
+  // "EVICT".
+  string action = 2;
+  // Human-readable reason for the action.
+  string reason = 3;
+  // The findings this decision acts on.
+  repeated string finding_ids = 4;
+  // What the action targets, e.g. the nodes to evict or the ranks to diagnose.
+  repeated HealthSubject targets = 5;
+  HealthDetails details = 6;
+}
+
+// The checker began watching. Distinguishes a checker that found nothing from
+// one that never ran. Followed by a HealthCheckerStopped when it ends.
+message HealthCheckerStarted {
+  // The checker's effective configuration, e.g. its thresholds.
+  HealthDetails config = 1;
+}
+
+// The checker stopped watching; no further events follow from this instance.
+// Its open findings are STOPPED first.
+message HealthCheckerStopped {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // The workload or its health plane shut down normally.
+    SHUTDOWN = 1;
+    // An external tool or library is missing or rejects the query (e.g.
+    // `ncclras`).
+    DEPENDENCY_UNAVAILABLE = 2;
+    // The checker raised an unexpected error.
+    INTERNAL_ERROR = 3;
+    // The checker's configuration is invalid.
+    INVALID_CONFIG = 4;
+  }
+
+  Reason reason = 1;
+  // Human-readable detail, e.g. the exception message.
+  string detail = 2;
+}
