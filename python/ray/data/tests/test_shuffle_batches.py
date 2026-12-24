@@ -74,13 +74,15 @@ def _fail_once_after_shuffle(batch, seed_config, *, batch_idx=0, fail_batch_idx=
     result = _ORIGINAL_SHUFFLE(batch, seed_config, batch_idx=batch_idx)
     ctx = TaskContext.get_current()
     assert ctx is not None
-    previous = ctx.kwargs.setdefault("previous_batches", {})
+    # Kept on the context itself, as each attempt gets its own ``kwargs``.
+    memory = vars(ctx)
+    previous = memory.setdefault("previous_batches", {})
     ids = result["id"].to_pylist()
     if batch_idx in previous:
         assert ids == previous[batch_idx], "Retry changed the batch permutation"
     previous[batch_idx] = ids
-    if batch_idx == fail_batch_idx and not ctx.kwargs.get("failed_once", False):
-        ctx.kwargs["failed_once"] = True
+    if batch_idx == fail_batch_idx and not memory.get("failed_once", False):
+        memory["failed_once"] = True
         raise ValueError("Injected failure after generating the permutation")
     return result
 

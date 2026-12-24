@@ -34,7 +34,7 @@ from ray.data.context import DataContext
 from ray.data.dataset import Dataset
 from ray.data.datasource import Datasource, ReadTask
 from ray.data.exceptions import UserCodeException
-from ray.data.expressions import col
+from ray.data.expressions import col, monotonically_increasing_id
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.test_util import ConcurrencyCounter  # noqa
 from ray.data.tests.util import extract_values
@@ -381,6 +381,65 @@ def test_task_retry_true_retries_any_exception(shutdown_only, restore_data_conte
 
     result = ray.data.range(2, override_num_blocks=1).map_batches(FlakyUDF).take_all()
     assert sorted(extract_values("id", result)) == list(range(2)), result
+
+
+@pytest.fixture
+def fail_once_after_output(shutdown_only, restore_data_context):
+    """A batch UDF that raises once, after its task has yielded blocks, in a job
+    that retries the error in the task."""
+    ctx = DataContext.get_current()
+    ctx.retried_map_errors = ["transient error"]
+    ctx.max_map_retries = 1
+    # Blocks of about four rows.
+    ctx.target_max_block_size = 32
+    failed = []
+
+    def fail_once(batch):
+        if (batch["id"] >= 50).any() and not failed:
+            failed.append(True)
+            raise ValueError("transient error")
+        return batch
+
+    return fail_once
+
+
+def test_map_retry_keeps_train_and_test_rows_apart(fail_once_after_output):
+    """A retry assigns each row to the same side of a random split as the failed
+    attempt, so every row is in exactly one of the two."""
+    train, test = ray.data.range(100, override_num_blocks=1).streaming_train_test_split(
+        0.5, seed=1
+    )
+
+    rows = train.take_all() + test.map_batches(fail_once_after_output).take_all()
+
+    assert sorted(extract_values("id", rows)) == list(range(100))
+
+
+@pytest.mark.parametrize(
+    "add_seeded_step",
+    [
+        pytest.param(lambda ds: ds.random_sample(0.5, seed=1), id="random_sample"),
+        pytest.param(
+            lambda ds: ds.with_column(
+                "value",
+                ray.data.expressions.random(seed=1, reseed_after_execution=False),
+            ),
+            id="random",
+        ),
+        pytest.param(
+            lambda ds: ds.with_column("value", monotonically_increasing_id()),
+            id="monotonically_increasing_id",
+        ),
+    ],
+)
+def test_map_retry_returns_the_rows_of_a_run_without_the_error(
+    fail_once_after_output, add_seeded_step
+):
+    """A step that keeps a generator or a counter for the task starts over with
+    each attempt."""
+    ds = add_seeded_step(ray.data.range(100, override_num_blocks=1))
+
+    assert ds.map_batches(fail_once_after_output).take_all() == ds.take_all()
 
 
 def test_gpu_workers_not_reused(
