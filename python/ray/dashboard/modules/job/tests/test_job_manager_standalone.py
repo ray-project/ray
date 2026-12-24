@@ -71,7 +71,7 @@ class TestRuntimeEnvStandalone:
                 check_job_succeeded, job_manager=job_manager, job_id=job_id
             )
 
-            logs = job_manager.get_job_logs(job_id)
+            logs = await job_manager.get_job_logs(job_id)
 
             assert "Code search path is propagated" in logs, logs
             assert "0xDEEDDEED" in logs, logs
