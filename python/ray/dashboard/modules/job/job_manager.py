@@ -6,11 +6,12 @@ import random
 import string
 import time
 import traceback
-from typing import Any, AsyncIterator, Dict, Optional, Union
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, AsyncIterator, Dict, Optional, Tuple, Union
 
 import ray
 import ray._private.ray_constants as ray_constants
-from ray._common.utils import Timer, run_background_task
+from ray._common.utils import Timer, get_or_create_event_loop, run_background_task
 from ray._private.accelerators.mlu import NOSET_CN_VISIBLE_DEVICES_ENV_VAR
 from ray._private.accelerators.npu import NOSET_ASCEND_RT_VISIBLE_DEVICES_ENV_VAR
 from ray._private.accelerators.nvidia_gpu import NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR
@@ -33,7 +34,7 @@ from ray.dashboard.modules.job.common import (
 )
 from ray.dashboard.modules.job.job_log_storage_client import JobLogStorageClient
 from ray.dashboard.modules.job.job_supervisor import JobSupervisor
-from ray.dashboard.utils import close_logger_file_descriptor, get_head_node_id
+from ray.dashboard.utils import get_head_node_id
 from ray.exceptions import ActorDiedError, ActorUnschedulableError, RuntimeEnvSetupError
 from ray.job_submission import JobErrorType, JobStatus
 from ray.runtime_env import RuntimeEnvConfig
@@ -74,13 +75,18 @@ class JobManager:
         logs_dir: str,
         timeout_check_timer: Timer = None,
         session_name: str = "",
+        executor: Optional[ThreadPoolExecutor] = None,
     ):
         self._gcs_client = gcs_client
         self._logs_dir = logs_dir
+        self._executor = executor
         self._job_info_client = JobInfoStorageClient(
-            gcs_client, logs_dir, session_name=session_name
+            gcs_client,
+            logs_dir,
+            session_name=session_name,
+            executor=executor,
         )
-        self._log_client = JobLogStorageClient()
+        self._log_client = JobLogStorageClient(executor=executor)
         self._supervisor_actor_cls = ray.remote(JobSupervisor)
         self._timeout_check_timer = timeout_check_timer or Timer()
         self.monitored_jobs = set()
@@ -92,22 +98,34 @@ class JobManager:
         self._recover_running_jobs_event = asyncio.Event()
         run_background_task(self._recover_running_jobs())
 
-    def _get_job_driver_logger(self, job_id: str) -> logging.Logger:
-        """Return job driver logger to log messages to the job driver log file.
+    async def _open_job_driver_logger(
+        self, job_id: str
+    ) -> Tuple[logging.Logger, logging.FileHandler]:
+        """Attach a file handler owned by this submission to the driver logger."""
+        driver_logger = logging.getLogger(f"{__name__}.driver-{job_id}")
+        path = self._log_client.get_log_file_path(job_id)
+        if self._executor is None:
+            handler = logging.FileHandler(path)
+        else:
+            handler = await get_or_create_event_loop().run_in_executor(
+                self._executor, logging.FileHandler, path
+            )
+        handler.setFormatter(logging.Formatter(ray_constants.LOGGER_FORMAT))
+        driver_logger.addHandler(handler)
+        return driver_logger, handler
 
-        If this function is called for the first time, configure the logger.
-        """
-        job_driver_logger = logging.getLogger(f"{__name__}.driver-{job_id}")
-
-        # Configure the logger if it's not already configured.
-        if not job_driver_logger.handlers:
-            job_driver_log_path = self._log_client.get_log_file_path(job_id)
-            job_driver_handler = logging.FileHandler(job_driver_log_path)
-            job_driver_formatter = logging.Formatter(ray_constants.LOGGER_FORMAT)
-            job_driver_handler.setFormatter(job_driver_formatter)
-            job_driver_logger.addHandler(job_driver_handler)
-
-        return job_driver_logger
+    async def _close_job_driver_logger(
+        self, driver_logger: logging.Logger, handler: logging.FileHandler
+    ) -> None:
+        # A closed append-mode handler would reopen its file on the event loop
+        # the next time a submission reuses this ID.
+        driver_logger.removeHandler(handler)
+        if self._executor is None:
+            handler.close()
+        else:
+            await get_or_create_event_loop().run_in_executor(
+                self._executor, handler.close
+            )
 
     async def _recover_running_jobs(self):
         """Recovers all running jobs from the status client.
@@ -562,7 +580,9 @@ class JobManager:
                 "Please use a different submission_id."
             )
 
-        driver_logger = self._get_job_driver_logger(submission_id)
+        driver_logger, driver_handler = await self._open_job_driver_logger(
+            submission_id
+        )
         # Wait for the actor to start up asynchronously so this call always
         # returns immediately and we can catch errors with the actor starting
         # up.
@@ -636,7 +656,7 @@ class JobManager:
                 error_type=JobErrorType.JOB_SUPERVISOR_ACTOR_START_FAILURE,
             )
         finally:
-            close_logger_file_descriptor(driver_logger)
+            await self._close_job_driver_logger(driver_logger, driver_handler)
 
         return submission_id
 
@@ -682,9 +702,9 @@ class JobManager:
         """Get info for all jobs."""
         return await self._job_info_client.get_all_jobs()
 
-    def get_job_logs(self, job_id: str) -> str:
+    async def get_job_logs(self, job_id: str) -> str:
         """Get all logs produced by a job."""
-        return self._log_client.get_logs(job_id)
+        return await self._log_client.get_logs(job_id)
 
     async def tail_job_logs(self, job_id: str) -> AsyncIterator[str]:
         """Return an iterator following the logs of a job."""

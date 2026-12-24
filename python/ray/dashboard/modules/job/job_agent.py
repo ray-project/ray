@@ -160,7 +160,7 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             )
 
         resp = JobLogsResponse(
-            logs=self.get_job_manager().get_job_logs(job.submission_id)
+            logs=await self.get_job_manager().get_job_logs(job.submission_id)
         )
         return Response(
             text=json.dumps(dataclasses.asdict(resp)), content_type="application/json"
@@ -201,6 +201,7 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
                 self._dashboard_agent.gcs_client,
                 self._dashboard_agent.log_dir,
                 session_name=self._dashboard_agent.session_name,
+                executor=getattr(self._dashboard_agent, "_executor", None),
             )
         return self._job_manager
 

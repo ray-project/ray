@@ -147,6 +147,10 @@ class HttpServerAgent:
         logger.info("Registered %s routes.", len(dump_routes))
 
     async def cleanup(self) -> None:
-        # Wait for finish signal.
-        await self.runner.cleanup()
-        await self.http_session.close()
+        # Startup may have failed after creating the session but before the runner.
+        try:
+            if self.runner is not None:
+                await self.runner.cleanup()
+        finally:
+            if self.http_session is not None:
+                await self.http_session.close()
