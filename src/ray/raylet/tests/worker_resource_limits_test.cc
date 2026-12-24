@@ -37,7 +37,7 @@ class WorkerResourceLimitsTest : public ::testing::Test {
 TEST_F(WorkerResourceLimitsTest, PreservesFractionalCpuAndExactMemory) {
   constexpr uint64_t kMemoryBytes = 256 * 1024 * 1024;
   for (const auto &[cpus, expected_quota] : std::vector<std::pair<double, int64_t>>{
-           {0.5, 50000}, {1.0, 100000}, {1.5, 150000}}) {
+           {0.01, 1000}, {0.1234, 12340}, {0.5, 50000}, {1.0, 100000}, {1.5, 150000}}) {
     const ResourceSet resources(absl::flat_hash_map<std::string, double>{
         {"CPU", cpus}, {"memory", kMemoryBytes}});
     const auto limits =
@@ -46,37 +46,33 @@ TEST_F(WorkerResourceLimitsTest, PreservesFractionalCpuAndExactMemory) {
     EXPECT_EQ(limits.cpu_period_us(), 100000);
     EXPECT_EQ(limits.cpu_quota_us(), expected_quota);
     EXPECT_EQ(limits.memory_bytes(), kMemoryBytes);
+    EXPECT_TRUE(limits.validation_error().empty());
   }
 }
 
-TEST_F(WorkerResourceLimitsTest, UsesLegalCfsValuesForSmallFractionalCpu) {
-  for (const auto &[cpus, expected_quota] : std::vector<std::pair<double, int64_t>>{
-           {0.001, 1000}, {0.005, 5000}, {0.0099, 9900}}) {
+TEST_F(WorkerResourceLimitsTest, RejectsPositiveCpuBelowMinimum) {
+  for (double cpus : {0.0001, 0.001, 0.005, 0.0099}) {
     const ResourceSet resources(absl::flat_hash_map<std::string, double>{{"CPU", cpus}});
     const auto limits =
         BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
 
-    EXPECT_EQ(limits.cpu_period_us(), 1000000);
-    EXPECT_EQ(limits.cpu_quota_us(), expected_quota);
-    EXPECT_TRUE(limits.validation_error().empty());
+    EXPECT_EQ(limits.cpu_period_us(), 0);
+    EXPECT_EQ(limits.cpu_quota_us(), 0);
+    EXPECT_NE(limits.validation_error().find("at least 0.01 CPU"), std::string::npos);
+    EXPECT_TRUE(HasWorkerResourceLimits(limits));
   }
-
-  const ResourceSet resources(absl::flat_hash_map<std::string, double>{{"CPU", 0.01}});
-  const auto limits =
-      BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
-  EXPECT_EQ(limits.cpu_period_us(), 100000);
-  EXPECT_EQ(limits.cpu_quota_us(), 1000);
 }
 
-TEST_F(WorkerResourceLimitsTest, RejectsUnrepresentableCpu) {
-  const ResourceSet resources(absl::flat_hash_map<std::string, double>{{"CPU", 0.0001}});
+TEST_F(WorkerResourceLimitsTest, ZeroCpuLeavesMemoryLimitIntact) {
+  const ResourceSet resources(
+      absl::flat_hash_map<std::string, double>{{"CPU", 0}, {"memory", 1024}});
   const auto limits =
       BuildWorkerResourceLimits(R"({"image_uri":"podman://ray:latest"})", resources);
 
   EXPECT_EQ(limits.cpu_period_us(), 0);
   EXPECT_EQ(limits.cpu_quota_us(), 0);
-  EXPECT_NE(limits.validation_error().find("below 0.001 CPU"), std::string::npos);
-  EXPECT_TRUE(HasWorkerResourceLimits(limits));
+  EXPECT_EQ(limits.memory_bytes(), 1024);
+  EXPECT_TRUE(limits.validation_error().empty());
 }
 
 TEST_F(WorkerResourceLimitsTest, DeduplicatesPlacementGroupAliases) {

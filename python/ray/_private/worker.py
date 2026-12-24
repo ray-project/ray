@@ -3923,7 +3923,7 @@ def remote(
     enable :ref:`worker container limits <worker-container-resource-limits>`
     for ``image_uri`` workers, positive execution allocations also cap CPU
     time and memory for the container. A zero allocation adds no limit for
-    that resource. The smallest positive CPU quota is 0.001 CPU.
+    that resource. The smallest positive CPU quota is 0.01 CPU.
 
     .. tip::
         Avoid repeatedly passing in large arguments to remote task or method calls.

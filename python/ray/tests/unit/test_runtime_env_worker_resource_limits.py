@@ -26,7 +26,7 @@ def _request(**limits):
     )
 
 
-@pytest.mark.parametrize("cpu_quota_us", [50000, 100000, 150000])
+@pytest.mark.parametrize("cpu_quota_us", [1000, 50000, 100000, 150000])
 def test_worker_resource_limits_do_not_contaminate_cached_context(
     monkeypatch, cpu_quota_us
 ):
@@ -114,7 +114,8 @@ def agent(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "limits, error",
     [
-        ({"validation_error": "below 0.001 CPU"}, "below 0.001 CPU"),
+        ({"validation_error": "at least 0.01 CPU"}, "at least 0.01 CPU"),
+        ({"cpu_period_us": 1_000_000, "cpu_quota_us": 1000}, "period must be 100000"),
         ({"cpu_period_us": 100000, "cpu_quota_us": 999}, "quota must be at least"),
         ({"memory_bytes": 256 * 1024 * 1024}, "memory controller unavailable"),
     ],
@@ -268,7 +269,7 @@ def test_worker_resource_limits_reject_kernel_invalid_cfs_quota():
     with pytest.raises(ValueError, match="quota must be at least 1000"):
         image_uri.apply_worker_resource_limits(
             context,
-            cpu_period_us=1_000_000,
+            cpu_period_us=100_000,
             cpu_quota_us=999,
             memory_bytes=0,
         )

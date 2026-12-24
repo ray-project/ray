@@ -922,7 +922,7 @@ TEST_F(WorkerPoolDriverRegisteredTest, LimitedPrestartsShareStartupConcurrency) 
 
 TEST_F(WorkerPoolDriverRegisteredTest, InvalidLimitsDoNotPrestartWorkers) {
   hold_runtime_env_replies = true;
-  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0005, 0), 2);
+  worker_pool_->PrestartWorkers(ImageLeaseSpec(0.0099, 0), 2);
   EXPECT_EQ(num_held_runtime_env_requests, 0);
   EXPECT_EQ(worker_pool_->NumWorkersStarting(), 0);
 }
@@ -2599,12 +2599,12 @@ TEST_F(WorkerPoolDriverRegisteredTest, WorkerPendingRegistrationErasesRequest) {
 
 TEST_F(WorkerPoolDriverRegisteredTest, CpuQuotaExtendsProcessAndRequestRegistration) {
   rpc::WorkerResourceLimits limits;
-  limits.set_cpu_period_us(1000000);
+  limits.set_cpu_period_us(100000);
   limits.set_cpu_quota_us(1000);
   auto done = std::make_shared<std::promise<PopWorkerStatus>>();
   auto result = done->get_future();
   worker_pool_->PopWorker(
-      ImageLeaseSpec(0.001, 0),
+      ImageLeaseSpec(0.01, 0),
       limits,
       [done](const auto &, PopWorkerStatus status, const std::string &) {
         done->set_value(status);

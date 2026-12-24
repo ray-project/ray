@@ -83,8 +83,8 @@ def validate_worker_resource_limits(
         raise ValueError("CPU period and quota must either both be set or both be zero")
     if cpu_period_us < 0 or cpu_quota_us < 0 or memory_bytes < 0:
         raise ValueError("Worker resource limits cannot be negative")
-    if cpu_period_us > 0 and not 1000 <= cpu_period_us <= 1_000_000:
-        raise ValueError("CPU period must be between 1000 and 1000000 microseconds")
+    if cpu_period_us not in (0, 100_000):
+        raise ValueError("Worker container CPU period must be 100000 microseconds")
     if 0 < cpu_quota_us < 1000:
         raise ValueError("CPU quota must be at least 1000 microseconds")
 

@@ -29,11 +29,9 @@ namespace ray {
 namespace raylet {
 namespace {
 
-constexpr int64_t kDefaultCpuPeriodUs = 100000;
-constexpr int64_t kMaxCpuPeriodUs = 1000000;
-constexpr int64_t kMinCpuQuotaUs = 1000;
-constexpr double kMinRepresentableCpus =
-    static_cast<double>(kMinCpuQuotaUs) / kMaxCpuPeriodUs;
+constexpr int64_t kCpuPeriodUs = 100000;
+// The minimum Linux CPU quota of 1 ms corresponds to 0.01 CPU with this period.
+constexpr double kMinCpus = 1000.0 / kCpuPeriodUs;
 
 double GetNormalizedResourceQuantity(const ResourceSet &resources,
                                      const scheduling::ResourceID &target) {
@@ -85,25 +83,16 @@ rpc::WorkerResourceLimits BuildWorkerResourceLimits(const ResourceSet &resources
   rpc::WorkerResourceLimits limits;
   const double cpus =
       GetNormalizedResourceQuantity(resources, scheduling::ResourceID::CPU());
-  if (cpus > 0) {
-    if (cpus < kMinRepresentableCpus) {
-      limits.set_validation_error(
-          absl::StrCat("Per-worker container CPU limits below ",
-                       kMinRepresentableCpus,
-                       " CPU cannot be represented by Linux CFS. Requested: ",
-                       cpus,
-                       " CPU."));
-    } else {
-      // Linux CFS requires quota >= 1 ms and period <= 1 second. Use a longer
-      // period for small fractional requests so their quota remains legal without
-      // changing the requested CPU fraction.
-      const int64_t period_us =
-          cpus < static_cast<double>(kMinCpuQuotaUs) / kDefaultCpuPeriodUs
-              ? kMaxCpuPeriodUs
-              : kDefaultCpuPeriodUs;
-      limits.set_cpu_period_us(period_us);
-      limits.set_cpu_quota_us(std::llround(cpus * period_us));
-    }
+  if (cpus > 0 && cpus < kMinCpus) {
+    limits.set_validation_error(
+        absl::StrCat("Worker container CPU limits require at least ",
+                     kMinCpus,
+                     " CPU. Requested ",
+                     cpus,
+                     " CPU."));
+  } else if (cpus > 0) {
+    limits.set_cpu_period_us(kCpuPeriodUs);
+    limits.set_cpu_quota_us(std::llround(cpus * kCpuPeriodUs));
   }
 
   const double memory =

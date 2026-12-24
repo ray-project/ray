@@ -179,5 +179,5 @@ For example, with `num_cpus=0.5` and `memory=256 * 1024 * 1024`, the container g
 In addition to the {ref}`Podman prerequisites for image_uri <runtime-environments-api-ref>`, Podman needs access to the requested `cpu` and `memory` controllers through `cgroupfs`. Rootful Podman can use cgroup v1 or v2. Rootless Podman requires cgroup v2 with the requested controllers delegated to the Podman user. Runtime environment setup fails if Podman can't enforce the limits.
 
 :::{caution}
-Ray rejects positive CPU allocations below 0.001 CPU during runtime environment setup. Quotas below one CPU can slow imports, so Ray allows up to twice the configured worker registration timeout. If workers still time out, increase the CPU allocation or set `RAY_worker_register_timeout_seconds` before starting Ray.
+Worker containers use a 100 ms CPU period. With container limits enabled, Ray rejects positive CPU allocations below 0.01 CPU during runtime environment setup. Quotas below one CPU can slow imports, so Ray allows up to twice the configured worker registration timeout. If workers still time out, increase the CPU allocation or set `RAY_worker_register_timeout_seconds` before starting Ray.
 :::
