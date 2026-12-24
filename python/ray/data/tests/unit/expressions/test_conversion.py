@@ -7,7 +7,9 @@ This module tests:
 """
 
 from datetime import date, datetime
+from decimal import Decimal
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
@@ -186,11 +188,37 @@ class TestToPyArrow:
                 ),
                 id="noon_unchanged",
             ),
+            pytest.param(
+                col("price") >= 1,
+                lambda: pc.greater_equal(pc.field("price"), pc.scalar(Decimal(1))),
+                id="int_becomes_decimal",
+            ),
+            pytest.param(
+                col("price") == np.int64(100),
+                lambda: pc.equal(pc.field("price"), pc.scalar(Decimal(100))),
+                id="numpy_int_becomes_decimal",
+            ),
+            pytest.param(
+                col("f32").is_in([0.1]),
+                lambda: pc.is_in(pc.field("f32"), pa.array([0.1], pa.float32())),
+                id="float64_is_in_becomes_float32",
+            ),
         ],
     )
-    def test_datetime_compared_with_date_column(self, ray_expr, expected):
-        """Parquet statistics skip row groups only for a date literal."""
-        schema = pa.schema([("d", pa.date32())])
+    def test_literal_takes_a_type_the_column_accepts(self, ray_expr, expected):
+        """A pushed literal is converted when PyArrow mishandles its own type.
+
+        Parquet statistics skip row groups only for a date literal, an int64
+        can't be bound to a decimal column, and float64 ``is_in`` values can
+        skip a float32 row group that has a match.
+        """
+        schema = pa.schema(
+            [
+                ("d", pa.date32()),
+                ("price", pa.decimal128(10, 2)),
+                ("f32", pa.float32()),
+            ]
+        )
         assert ray_expr.to_pyarrow(schema=schema).equals(expected())
 
     # ── Boolean Expressions ──
