@@ -303,7 +303,12 @@ class _MLflowLoggerUtil:
             for key, value in metrics_to_log.items():
                 self._mlflow.log_metric(key=key, value=value, step=step)
 
-    def save_artifacts(self, dir: str, run_id: Optional[str] = None):
+    def save_artifacts(
+        self,
+        dir: str,
+        run_id: Optional[str] = None,
+        artifact_path: Optional[str] = None,
+    ):
         """Saves directory as artifact to the run specified by run_id.
 
         If no ``run_id`` is passed in, then saves to the current active run.
@@ -313,12 +318,16 @@ class _MLflowLoggerUtil:
         Args:
             dir: Path to directory containing the files to save.
             run_id: The ID of the run to log to.
+            artifact_path: The directory within the run's artifacts to save
+                the files to. Defaults to the root of the run's artifacts.
         """
         if run_id and self._run_exists(run_id):
             client = self._get_client()
-            client.log_artifacts(run_id=run_id, local_dir=dir)
+            client.log_artifacts(
+                run_id=run_id, local_dir=dir, artifact_path=artifact_path
+            )
         else:
-            self._mlflow.log_artifacts(local_dir=dir)
+            self._mlflow.log_artifacts(local_dir=dir, artifact_path=artifact_path)
 
     def end_run(self, status: Optional[str] = None, run_id: Optional[str] = None):
         """Terminates the run specified by run_id.
