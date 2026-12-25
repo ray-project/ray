@@ -501,9 +501,10 @@ def _disk_shuffle_reduce_task(
         map_task_context: TaskContext for the fused map, or None.
         data_context: DataContext to install for the fused map, or None.
         emit_empty_partition: If True (default), a single-input partition with
-            no shards yields one schema-typed empty block. Aggregations pass
-            False (the mappers' pre-finalize schema would conflict with
-            finalized partitions). Multi-input reduces always run reduce_fn.
+            no shards yields one schema-typed empty block, or nothing if no
+            mapper reported a schema. Aggregations pass False (the mappers'
+            pre-finalize schema would conflict with finalized partitions).
+            Multi-input reduces always run reduce_fn.
     """
     start_time_s = time.perf_counter()
 
@@ -574,9 +575,10 @@ def _disk_shuffle_reduce_task(
     if num_inputs == 1:
 
         def _no_input_blocks():
-            if not emit_empty_partition:
+            # No mapper saw a block (e.g. an empty aggregation upstream), so there
+            # is no schema to type an empty block with.
+            if not emit_empty_partition or output_schema is None:
                 return
-            assert output_schema is not None
             yield _create_empty_table(output_schema)
 
     else:

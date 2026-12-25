@@ -450,6 +450,31 @@ def test_repartition_empty_dataset(
     assert rows_per_block == [0, 0, 0, 0]
 
 
+@pytest.mark.parametrize(
+    "shuffle",
+    [
+        lambda ds: ds.sort("id"),
+        lambda ds: ds.repartition(4, keys=["id"]),
+        lambda ds: ds.repartition(4, shuffle=True),
+        lambda ds: ds.random_shuffle(),
+        # Fused into the reduce tasks, so it runs on their empty output.
+        lambda ds: ds.sort("id").map_batches(lambda batch: batch),
+    ],
+    ids=["sort", "repartition_keys", "repartition", "random_shuffle", "sort_map"],
+)
+def test_shuffle_after_empty_aggregation(
+    ray_start_regular_shared_2_cpus,
+    disable_fallback_to_object_extension,
+    use_disk,
+    shuffle,
+):
+    """An aggregation of an empty dataset emits no blocks at all, so the next
+    shuffle has no schema for its empty partitions."""
+    ds = ray.data.range(100, override_num_blocks=4).filter(lambda row: False)
+    counts = ds.groupby("id", num_partitions=4).count()
+    assert shuffle(counts).take_all() == []
+
+
 def test_repartition_with_sort_produces_sorted_partitions(
     ray_start_regular_shared_2_cpus,
     disable_fallback_to_object_extension,
