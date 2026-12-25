@@ -3,7 +3,17 @@ from __future__ import annotations
 import ast
 import logging
 import operator
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 import numpy as np
 import pandas as pd
@@ -722,14 +732,21 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
     mappings in shared state and returns consistent BlockColumn types.
     """
 
-    def __init__(self, block: Block):
+    def __init__(
+        self,
+        block: Block,
+        missing_columns: Optional[Mapping[str, pa.DataType]] = None,
+    ):
         """Initialize the evaluator with a block and operation mappings.
 
         Args:
             block: The Block to evaluate expressions against.
+            missing_columns: Types of columns the block lacks that evaluate as
+                nulls. Any other column the block lacks raises ``KeyError``.
         """
         self.block = block
         self.block_accessor = BlockAccessor.for_block(block)
+        self._missing_columns = missing_columns or {}
 
         # Use BlockAccessor to determine operation mappings
         block_type = self.block_accessor.block_type()
@@ -749,7 +766,24 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         Returns:
             The column data as a BlockColumn.
         """
+        if expr.name in self._missing_columns:
+            return self._make_null_column(self._missing_columns[expr.name])
         return self.block[expr.name]
+
+    def _make_null_column(self, data_type: pa.DataType) -> BlockColumn:
+        """Build a column of nulls with as many rows as the block."""
+        nulls = pa.nulls(self.block_accessor.num_rows(), type=data_type)
+        if self.block_accessor.block_type() == BlockType.ARROW:
+            return nulls
+
+        from ray.data._internal.arrow_block import ArrowBlockAccessor
+
+        # Ray's own conversion gives the nulls the dtype other pandas blocks
+        # have. The block's index lines them up with its rows.
+        table = pa.Table.from_arrays([nulls], names=["nulls"])
+        series = ArrowBlockAccessor(table).to_pandas()["nulls"]
+        series.index = self.block.index
+        return series
 
     def visit_literal(self, expr: LiteralExpr) -> Union[BlockColumn, ScalarType]:
         """Visit a literal expression and return the literal value.
@@ -953,17 +987,24 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
         )
 
 
-def eval_expr(expr: Expr, block: Block) -> Union[BlockColumn, ScalarType]:
+def eval_expr(
+    expr: Expr,
+    block: Block,
+    *,
+    missing_columns: Optional[Mapping[str, pa.DataType]] = None,
+) -> Union[BlockColumn, ScalarType]:
     """Evaluate an expression against a block using the visitor pattern.
 
     Args:
         expr: The expression to evaluate.
         block: The Block to evaluate against.
+        missing_columns: Types of columns the block lacks that evaluate as
+            nulls. Any other column the block lacks raises ``KeyError``.
 
     Returns:
         The evaluated result as a BlockColumn or a scalar value.
     """
-    evaluator = NativeExpressionEvaluator(block)
+    evaluator = NativeExpressionEvaluator(block, missing_columns=missing_columns)
     return evaluator.visit(expr)
 
 

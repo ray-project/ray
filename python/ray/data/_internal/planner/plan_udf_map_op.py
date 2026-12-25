@@ -20,7 +20,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from ray.data.expressions import _CallableClassSpec
+    from ray.data.expressions import Expr, _CallableClassSpec
 
 import numpy as np
 import pandas as pd
@@ -28,7 +28,6 @@ import pyarrow as pa
 
 import ray
 from ray._common.utils import env_integer, get_or_create_event_loop
-from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.compute import ActorPoolStrategy, ComputeStrategy, get_compute
 from ray.data._internal.execution.bundle_queue import ExactMultipleSize, RebundleQueue
 from ray.data._internal.execution.interfaces import PhysicalOperator
@@ -63,6 +62,7 @@ from ray.data.block import (
     BlockAccessor,
     CallableClass,
     DataBatch,
+    Schema,
     UserDefinedFunction,
     _is_cudf_dataframe,
 )
@@ -255,49 +255,59 @@ def plan_streaming_repartition_op(
     return operator
 
 
-def _fill_missing_filter_columns(
-    block: Block,
-    fields: Tuple[pa.Field, ...],
-    schema_names: Tuple[str, ...] = (),
-) -> Block:
-    """Treat declared predicate columns absent from a block as typed nulls.
+def _make_block_filter(
+    predicate_expr: "Expr", schema: Optional[Schema]
+) -> Callable[[Block], Block]:
+    """Build a filter that treats declared columns a block lacks as nulls.
 
-    Pandas blocks get the columns Ray's own Arrow-to-pandas conversion builds
-    for these nulls, so their dtypes match other pandas blocks. When the
-    filled block has exactly the declared columns, they follow the declared
-    order; otherwise the filled columns go last.
+    Output blocks keep their own columns: the nulls only decide which rows pass.
+    Columns the schema doesn't declare still raise.
     """
-    if not fields:
-        return block
-    accessor = BlockAccessor.for_block(block)
-    names = accessor.column_names()
-    present = set(names)
-    missing = [field for field in fields if field.name not in present]
-    if not missing:
-        return block
-    nulls = pa.Table.from_arrays(
-        [pa.nulls(accessor.num_rows(), type=field.type) for field in missing],
-        schema=pa.schema(missing),
-    )
-    filled_names = [*names, *nulls.column_names]
-    reorder = (
-        len(schema_names) == len(filled_names)
-        and set(schema_names) == set(filled_names)
-        and list(schema_names) != filled_names
-    )
-    if isinstance(block, pa.Table):
-        for field, column in zip(missing, nulls.columns):
-            block = block.append_column(field, column)
-        return block.select(list(schema_names)) if reorder else block
-    if isinstance(block, pd.DataFrame):
-        filled = ArrowBlockAccessor(nulls).to_pandas()
-        block = block.copy(deep=False)
-        for name in nulls.column_names:
-            # Assign the array, not the Series, so values line up by position
-            # with any index the block has.
-            block[name] = filled[name].array
-        return block[list(schema_names)] if reorder else block
-    return block
+    predicate_columns = get_column_references(predicate_expr)
+    declared_types: Dict[str, pa.DataType] = {}
+    if isinstance(schema, pa.Schema):
+        declared_types = {
+            name: schema.field(name).type
+            for name in predicate_columns
+            if len(schema.get_all_field_indices(name)) == 1
+        }
+    if not declared_types:
+        return lambda block: BlockAccessor.for_block(block).filter(predicate_expr)
+
+    # Null rejection doesn't check types, so without this a non-boolean
+    # predicate would skip sparse blocks but raise on the others.
+    is_boolean = predicate_expr.get_type(schema) == pa.bool_()
+
+    def filter_block(block: Block) -> Block:
+        accessor = BlockAccessor.for_block(block)
+        column_names = accessor.column_names()
+        present = set(column_names)
+        absent = [name for name in predicate_columns if name not in present]
+        if not absent or accessor.num_rows() == 0:
+            return accessor.filter(predicate_expr)
+        if (
+            is_boolean
+            and all(name in declared_types for name in absent)
+            # Evaluating a duplicated column raises, so don't skip over one.
+            and len(present) == len(column_names)
+            and predicate_expr._is_null_rejecting(absent)
+        ):
+            return accessor.slice(0, 0)
+
+        from ray.data._internal.planner.plan_expression.expression_evaluator import (
+            eval_expr,
+        )
+
+        mask = eval_expr(
+            predicate_expr,
+            block,
+            missing_columns={
+                name: declared_types[name] for name in absent if name in declared_types
+            },
+        )
+        return block.filter(mask) if isinstance(block, pa.Table) else block[mask]
+
+    return filter_block
 
 
 def plan_filter_op(
@@ -317,24 +327,15 @@ def plan_filter_op(
     if predicate_expr is not None:
         # Resolve against the final input, after all column substitutions. This
         # avoids carrying stale schemas through logical filter rewrites.
-        schema = op.input_dependencies[0].infer_schema()
-        predicate_columns = get_column_references(predicate_expr)
-        if isinstance(schema, pa.Schema):
-            fields = tuple(
-                field for field in schema if field.name in predicate_columns
-            )
-            schema_names = tuple(schema.names)
-        else:
-            fields, schema_names = (), ()
+        filter_block = _make_block_filter(
+            predicate_expr, op.input_dependencies[0].infer_schema()
+        )
 
         def filter_block_fn(
             blocks: Iterable[Block], ctx: TaskContext
         ) -> Iterable[Block]:
             for block in blocks:
-                block = _fill_missing_filter_columns(block, fields, schema_names)
-                block_accessor = BlockAccessor.for_block(block)
-                filtered_block = block_accessor.filter(predicate_expr)
-                yield filtered_block
+                yield filter_block(block)
 
         init_fn = None
         transform_fn = BlockMapTransformFn(

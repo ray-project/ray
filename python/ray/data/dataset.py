@@ -2195,8 +2195,9 @@ class Dataset:
 
         Note:
             Expression filters treat columns declared by the input schema but
-            missing from an individual block as null. References to columns
-            absent from the input schema still raise an error.
+            missing from an individual block as null, without adding them to the
+            output. References to columns absent from the input schema still
+            raise an error.
         """
         _warn_on_ray_remote_args_fn(ray_remote_args_fn)
         _warn_on_ray_remote_args(ray_remote_args)
