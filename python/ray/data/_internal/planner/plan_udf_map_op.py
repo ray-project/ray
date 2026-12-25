@@ -20,7 +20,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from ray.data.expressions import _CallableClassSpec
+    from ray.data.expressions import Expr, _CallableClassSpec
 
 import numpy as np
 import pandas as pd
@@ -53,12 +53,16 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.numpy_support import _is_valid_column_values
 from ray.data._internal.output_buffer import OutputBlockSizeOption
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
 from ray.data._internal.util import _truncated_repr
 from ray.data.block import (
     Block,
     BlockAccessor,
     CallableClass,
     DataBatch,
+    Schema,
     UserDefinedFunction,
     _is_cudf_dataframe,
 )
@@ -251,6 +255,70 @@ def plan_streaming_repartition_op(
     return operator
 
 
+def _make_block_filter(
+    predicate_expr: "Expr", schema: Optional[Schema]
+) -> Callable[[Block], Block]:
+    """Build a filter that treats declared columns a block lacks as nulls.
+
+    Output blocks keep their own columns: the nulls only decide which rows pass.
+    Columns the schema doesn't declare still raise.
+    """
+    predicate_columns = get_column_references(predicate_expr)
+    declared_types: Dict[str, pa.DataType] = {}
+    if isinstance(schema, pa.Schema):
+        declared_types = {
+            name: schema.field(name).type
+            for name in predicate_columns
+            if len(schema.get_all_field_indices(name)) == 1
+        }
+    if not declared_types:
+        return lambda block: BlockAccessor.for_block(block).filter(predicate_expr)
+
+    # Some predicates can't be skipped even if they reject nulls:
+    # - ``random(seed=...)`` and ``monotonically_increasing_id()`` count the
+    #   task's blocks or rows, so a skip would change the blocks after it.
+    # - Null rejection doesn't check types, so a non-boolean predicate would
+    #   skip sparse blocks but raise on the others.
+    can_skip = (
+        predicate_expr.is_idempotent() and predicate_expr.get_type(schema) == pa.bool_()
+    )
+
+    def filter_block(block: Block) -> Block:
+        accessor = BlockAccessor.for_block(block)
+        if accessor.num_rows() == 0:
+            return block
+        column_names = accessor.column_names()
+        present = set(column_names)
+        absent = [name for name in predicate_columns if name not in present]
+        if not absent:
+            return accessor.filter(predicate_expr)
+        if (
+            can_skip
+            and all(name in declared_types for name in absent)
+            # Evaluating a duplicated column raises, so don't skip over one.
+            and len(present) == len(column_names)
+            and predicate_expr._is_null_rejecting(absent)
+        ):
+            # Unlike ``accessor.slice``, ``iloc`` keeps a pandas block's index,
+            # as filtering with a mask does.
+            return block.slice(0, 0) if isinstance(block, pa.Table) else block.iloc[:0]
+
+        from ray.data._internal.planner.plan_expression.expression_evaluator import (
+            eval_expr,
+        )
+
+        mask = eval_expr(
+            predicate_expr,
+            block,
+            missing_columns={
+                name: declared_types[name] for name in absent if name in declared_types
+            },
+        )
+        return block.filter(mask) if isinstance(block, pa.Table) else block[mask]
+
+    return filter_block
+
+
 def plan_filter_op(
     op: Filter,
     physical_children: List[PhysicalOperator],
@@ -266,14 +334,17 @@ def plan_filter_op(
     predicate_expr = op.predicate_expr
     compute = get_compute(op.compute)
     if predicate_expr is not None:
+        # Resolve against the final input, after all column substitutions. This
+        # avoids carrying stale schemas through logical filter rewrites.
+        filter_block = _make_block_filter(
+            predicate_expr, op.input_dependencies[0].infer_schema()
+        )
 
         def filter_block_fn(
             blocks: Iterable[Block], ctx: TaskContext
         ) -> Iterable[Block]:
             for block in blocks:
-                block_accessor = BlockAccessor.for_block(block)
-                filtered_block = block_accessor.filter(predicate_expr)
-                yield filtered_block
+                yield filter_block(block)
 
         init_fn = None
         transform_fn = BlockMapTransformFn(

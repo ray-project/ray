@@ -2711,6 +2711,42 @@ def test_left_outer_sparse_right_keeps_suffixes(ray_start_regular_shared_2_cpus)
     ]
 
 
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(
+            col("score_r").is_null(),
+            [{"k": 2, "score_l": 7, "score_r": None}],
+            id="keeps_nulls",
+        ),
+        pytest.param(
+            col("score_r") > 0,
+            [{"k": 1, "score_l": 7, "score_r": 5}],
+            id="rejects_nulls",
+        ),
+    ],
+)
+def test_join_filter_missing_payload_after_rename(
+    ray_start_regular_shared_2_cpus, predicate, expected
+):
+    # Pushing the filter below the join rebinds score_r to score, which the
+    # first right block lacks. The filter leaves that block's columns alone and
+    # the join restores score.
+    left = ray.data.from_arrow(pa.table({"k": [1, 2], "score": [7, 7]}))
+    right = ray.data.from_arrow(
+        [pa.table({"k": [2]}), pa.table({"k": [1], "score": [5]})]
+    )
+    result = left.join(
+        right,
+        join_type="inner",
+        on=("k",),
+        num_partitions=2,
+        left_suffix="_l",
+        right_suffix="_r",
+    ).filter(expr=predicate)
+    assert result.take_all() == expected
+
+
 if __name__ == "__main__":
     import sys
 

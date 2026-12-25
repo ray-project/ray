@@ -6,6 +6,7 @@ import time
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -21,6 +22,7 @@ from ray.data.dataset import Dataset, MaterializedDataset
 from ray.data.datasource.util import (
     _validate_head_node_resources_for_local_scheduling,
 )
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -296,6 +298,22 @@ def test_empty_dataset(ray_start_regular_shared):
     ds = ds.filter(lambda: True)
     ds = ds.materialize()
     assert ds.count() == 0
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_pruned_scan_keeps_materialized_schema(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    # Listing prunes the only file, so materialize() gets no blocks and has
+    # to keep the schema the plan inferred.
+    pq.write_table(pa.table({"k": [1], "score": [-1]}), tmp_path / "data.parquet")
+    result = (
+        ray.data.read_parquet(str(tmp_path / "data.parquet"))
+        .filter(expr=col("score") > 0)
+        .materialize()
+    )
+    assert result.take_all() == []
+    assert result.schema().names == ["k", "score"]
 
 
 @ray.remote
