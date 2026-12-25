@@ -111,6 +111,36 @@ class TestPrioritizedEpisodeReplayBuffer(unittest.TestCase):
             {"4", "5", "6", "7", "8", "9", "G", "H", "I"},
         )
 
+    def test_only_episode_outgrows_segment_trees(self):
+        """Tests that the only episode in the buffer can grow without a limit.
+
+        The buffer never evicts its only episode. The segment trees are created with
+        256 nodes for a capacity of 100 and have to grow with the episode.
+        """
+        buffer = PrioritizedEpisodeReplayBuffer(capacity=100)
+        for i in range(6):
+            chunk = SingleAgentEpisode(
+                id_="A", observations=[float(i * 50)], t_started=i * 50
+            )
+            for t in range(i * 50, (i + 1) * 50):
+                chunk.add_env_step(float(t + 1), 0, 1.0)
+            buffer.add(chunk)
+        self.assertEqual(buffer.get_num_timesteps(), 300)
+        self.assertEqual(buffer._sum_segment.sum(), 300.0)
+        buffer.sample(batch_size_B=16, n_step=1)
+        buffer.update_priorities(np.array([0.5] * 16))
+
+        # A buffer with grown trees can be saved and restored.
+        restored = PrioritizedEpisodeReplayBuffer(capacity=100)
+        restored.set_state(buffer.get_state())
+        self.assertEqual(restored._sum_segment.sum(), buffer._sum_segment.sum())
+        restored.sample(batch_size_B=16, n_step=1)
+
+        # The next episode evicts the long one and frees its nodes.
+        restored.add(self._get_episode(id_="B", episode_len=10))
+        self.assertEqual(restored.get_num_timesteps(), 10)
+        self.assertEqual(restored._sum_segment.sum(), 10 * restored._max_priority)
+
     def test_buffer_sample_logic(self):
         buffer = PrioritizedEpisodeReplayBuffer(capacity=10000)
 

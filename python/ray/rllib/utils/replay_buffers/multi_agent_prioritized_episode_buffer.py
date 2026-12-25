@@ -757,6 +757,10 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
             ``self._indices`.
         """
         # Get an index from the free nodes in the segment trees.
+        if not self._free_nodes:
+            self._free_nodes = self._grow_segment_trees(
+                self._sum_segment, self._min_segment
+            )
         idx = self._free_nodes.popleft()
         self._max_idx = idx if idx > self._max_idx else self._max_idx
         # Add the weight to the segments.
@@ -789,6 +793,11 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
             ``self._indices`.
         """
         # Get an index from the free nodes in the segment trees.
+        if not self._module_to_free_nodes[module_id]:
+            self._module_to_free_nodes[module_id] = self._grow_segment_trees(
+                self._module_to_sum_segment[module_id],
+                self._module_to_min_segment[module_id],
+            )
         idx = self._module_to_free_nodes[module_id].popleft()
         self._module_to_max_idx[module_id] = (
             idx
