@@ -78,7 +78,13 @@ def test_no_preference_without_ray_for_archives_or_in_placement_groups(
     fake_nodes.append(_node("aa" * 28, CPU=8.0))
     assert image_scheduling_strategy("busybox:latest") is not None
     # A local archive is on one node's filesystem, so it stays unplaced.
-    for archive in ("/data/images/app.tar", "./app.tar", "app.tar"):
+    for archive in (
+        "/data/images/app.tar",
+        "./app.tar",
+        "app.tar",
+        "app.tar.gz",
+        "sub/app.tgz",
+    ):
         assert image_scheduling_strategy(archive) is None
     monkeypatch.setattr(placement, "get_current_placement_group", lambda: object())
     assert image_scheduling_strategy("busybox:latest") is None
