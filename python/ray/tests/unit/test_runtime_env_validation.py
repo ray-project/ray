@@ -628,6 +628,57 @@ class TestValidatePip:
 
 
 class TestGetPipHash:
+    @pytest.mark.parametrize("flag", ["-c ", "-c", "--constraint ", "--constraint="])
+    @pytest.mark.parametrize("install_options", [False, True])
+    def test_pip_hash_tracks_constraint_changes(self, tmp_path, flag, install_options):
+        pins = tmp_path / "constraints.txt"
+        spec = {"packages": ["demo"]}
+        if install_options:
+            spec["pip_install_options"] = (
+                [flag.strip(), str(pins)] if flag.endswith(" ") else [f"{flag}{pins}"]
+            )
+        else:
+            spec["packages"].append(f"{flag}{pins}")
+
+        pins.write_text("demo==1.0\n")
+        initial = _get_pip_hash(spec)
+        assert _get_pip_hash(spec) == initial
+        pins.write_text("demo==2.0\n")
+        assert _get_pip_hash(spec) != initial
+
+    @pytest.mark.parametrize("include", ["--constraint=", "-r "])
+    def test_pip_hash_tracks_nested_constraints(self, tmp_path, include):
+        requirements = tmp_path / "requirements.txt"
+        requirements.write_text("demo\n-c constraints.txt\n")
+        constraints = tmp_path / "constraints.txt"
+        constraints.write_text(f"{include}pins.txt\n")
+        pins = tmp_path / "pins.txt"
+        pins.write_text("demo==1.0\n-c constraints.txt\n")
+        spec = {"packages": [f"-r {requirements}"]}
+        initial = _get_pip_hash(spec)
+        pins.write_text("demo==2.0\n-c constraints.txt\n")
+        assert _get_pip_hash(spec) != initial
+
+    def test_pip_hash_distinguishes_constraints_from_requirements(self, tmp_path):
+        pins = tmp_path / "pins.txt"
+        pins.write_text("other==1.0\n")
+        # A constraint on "other" does not request its installation.
+        assert _get_pip_hash({"packages": ["demo", f"-c {pins}"]}) != _get_pip_hash(
+            {"packages": ["demo", f"-r {pins}"]}
+        )
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "${RAY_RUNTIME_ENV_CREATE_WORKING_DIR}/pins.txt",
+            "https://example.org/pins.txt",
+            "missing-pins.txt",
+        ],
+    )
+    def test_pip_hash_preserves_unresolved_constraints(self, path):
+        spec = {"packages": ["demo", f"-c {path}"]}
+        assert _get_pip_hash(spec) != _get_pip_hash({"packages": ["demo"]})
+
     def test_pip_hash_with_requirements_file(self, test_directory):
         _, requirements_file, _, _ = test_directory
         req_path = str(requirements_file)
