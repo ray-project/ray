@@ -93,6 +93,8 @@ ctx.checkpoint_config = CheckpointConfig(
 
 Job-level checkpointing suits pipelines where each input row produces one output row, such as `map`-style batch inference that ends in a file write. Ray Data processes each input row at least once. It doesn't checkpoint join or aggregation state.
 
+To resume a failed job, write with `SaveMode.APPEND`, which is the default. If the checkpoint path has checkpoints from a previous run, file writes with `SaveMode.OVERWRITE` raise an error, because overwriting would delete output that the checkpoint marks as done.
+
 #### Checkpoint without an ID column
 
 Checkpointing needs a way to identify each input row. If your dataset has a unique ID column, pass it as `id_column`. If it doesn't, set `generated_id_column` instead. Ray Data then generates an ID for every row from where the row lives in its Parquet file: the file, the row group, and the row's position in that row group.
