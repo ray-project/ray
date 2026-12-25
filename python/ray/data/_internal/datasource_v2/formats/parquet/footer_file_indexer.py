@@ -13,6 +13,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Tuple,
 )
 
 import numpy as np
@@ -34,6 +35,7 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
     _shuffle_file_infos,
 )
+from ray.data._internal.datasource_v2.common.top_n_pruner import TopNPruner
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
     FooterReaderActor,
@@ -43,6 +45,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
     FILE_SIZE_COLUMN_NAME,
     PATH_COLUMN_NAME,
+    FileChunk,
     FileManifest,
 )
 from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
 
     from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
     from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
+    from ray.data._internal.datasource_v2.interfaces.pushdown import TopNPushdown
     from ray.data.block import BlockColumn
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.datasource.partitioning import Partitioning
@@ -97,6 +101,25 @@ def _chunked_file_to_manifest(chunked_file: ChunkedFile) -> FileManifest:
         sizes=[chunked_file.file.size] * n,
         chunk_metadatas=[run.to_metadata() for run in chunked_file.row_groups],
     )
+
+
+def _files_of_runs(runs: List[Tuple[FileInfo, FileChunk]]) -> List[ChunkedFile]:
+    """Group ``runs`` by file, each file's runs in row-group order.
+
+    A top-N releases runs in key order, which interleaves files. The packer
+    seals a large file's read task whenever the file changes, so interleaved
+    runs would end up one to a task.
+    """
+    runs_by_file: Dict[FileInfo, List[FileChunk]] = {}
+    for file, run in runs:
+        runs_by_file.setdefault(file, []).append(run)
+    return [
+        ChunkedFile(
+            file=file,
+            row_groups=tuple(sorted(file_runs, key=lambda run: run.unit_ids[0])),
+        )
+        for file, file_runs in runs_by_file.items()
+    ]
 
 
 def _shuffle_row_group_runs(
@@ -246,12 +269,22 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # Reads its environment variables here, on the driver, for the footer
         # readers to size with.
         self._sizing_config = RowGroupSizingConfig()
+        # The top-N above the read; see ``with_top_n``.
+        self._top_n: Optional[TopNPushdown] = None
 
     @override
     def with_read_schema(self, schema: pa.Schema) -> "FooterFileIndexer":
         """A copy whose footer readers size files as cast to ``schema``."""
         indexer = copy.copy(self)
         indexer._read_schema = schema
+        return indexer
+
+    @override
+    def with_top_n(self, top_n: TopNPushdown) -> "FooterFileIndexer":
+        """A copy that leaves out the row-group runs whose footer statistics
+        put every key of ``top_n``'s sort column after its rows."""
+        indexer = copy.copy(self)
+        indexer._top_n = top_n
         return indexer
 
     def list_files(
@@ -391,6 +424,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
             footer_answer_columns=footer_answer_columns,
+            top_n_column=None if self._top_n is None else self._top_n.column,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
@@ -420,6 +454,10 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             )
 
         delivered_fully_matched_rows = 0
+        # Holds back the runs a top-N may not need until later footers decide.
+        pruner: Optional[TopNPruner[Tuple[FileInfo, FileChunk]]] = (
+            None if self._top_n is None else TopNPruner(self._top_n)
+        )
         # A bounded window keeps listing roughly demand-driven (matters under a
         # limit) and memory flat; the pool is killed even on an early return.
         window = max(1, self._max_inflight_batches)
@@ -431,6 +469,19 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                 # before yielding so the consumer doesn't run with the flag lifted.
                 with allow_unsafe_unpickling():
                     chunked_files = ray.get(ref)
+                if pruner is not None:
+                    chunked_files = _files_of_runs(
+                        [
+                            kept
+                            for chunked_file in chunked_files
+                            for run, bounds in zip(
+                                chunked_file.row_groups, chunked_file.key_bounds
+                            )
+                            for kept in pruner.add(
+                                unit=(chunked_file.file, run), bounds=bounds
+                            )
+                        ]
+                    )
                 for chunked_file in chunked_files:
                     yield _chunked_file_to_manifest(chunked_file)
                     if limit is not None:
@@ -445,6 +496,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                     # Stop listing; abandoned in-flight generators are
                     # cancelled when the pool is killed.
                     return
+        if pruner is not None:
+            for chunked_file in _files_of_runs(pruner.finish()):
+                yield _chunked_file_to_manifest(chunked_file)
 
     def _listed_partition_values(
         self, files: List[FileInfo]

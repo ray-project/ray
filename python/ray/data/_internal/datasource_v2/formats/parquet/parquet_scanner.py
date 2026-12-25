@@ -20,11 +20,14 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import
     ParquetFileReader,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    _bounds_order_every_row,
     check_for_legacy_tensor_type,
 )
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsMinMaxPushdown,
+    SupportsTopNPushdown,
+    TopNPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
@@ -55,7 +58,7 @@ def _has_exact_statistics(dtype: pa.DataType) -> bool:
 
 @DeveloperAPI
 @dataclass(frozen=True)
-class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
+class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown, SupportsTopNPushdown):
     """Parquet-specific scanner implementation.
 
     Inherits filter pushdown, column pruning, limit pushdown, and file
@@ -63,7 +66,9 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     path cannot determine the predicate. Reader creation keeps that predicate
     for row filtering, alongside adaptive batch sizing and the Parquet-only
     legacy-tensor-type schema check. Min/max pushdown answers a global
-    ``min()`` or ``max()`` from row group statistics.
+    ``min()`` or ``max()`` from row group statistics. Top-N pushdown has the
+    listing leave out row groups whose statistics put every sort key after the
+    top-N's rows; the reader is unchanged.
     """
 
     target_block_size: Optional[int] = None
@@ -78,6 +83,8 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
     # Columns whose min and max the reader may answer from row group statistics.
     min_max_columns: Tuple[str, ...] = ()
+    # The top-N above the read, by which the listing skips row groups.
+    top_n: Optional[TopNPushdown] = None
     # The reader ``create_reader`` builds; a format whose files are Parquet
     # can substitute a subclass.
     reader_class: ClassVar[Type[ParquetFileReader]] = ParquetFileReader
@@ -104,6 +111,26 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
         return replace(
             self.prune_columns(columns=columns), min_max_columns=tuple(columns)
         )
+
+    @override
+    def push_top_n(self, top_n: TopNPushdown) -> Optional["ParquetScanner"]:
+        if self.top_n == top_n:
+            return self
+        # A limit keeps an unknown subset of rows, so row counts say nothing.
+        if self.limit is not None:
+            return None
+        schema = self.read_schema()
+        if (
+            top_n.column in self.partition_columns | self._synthesized_column_names()
+            or top_n.column not in schema.names
+            or not _bounds_order_every_row(schema.field(top_n.column).type)
+        ):
+            return None
+        return replace(self, top_n=top_n)
+
+    @override
+    def pushed_top_n(self) -> Optional[TopNPushdown]:
+        return self.top_n
 
     @override
     def push_filters(self, predicate: Expr) -> Tuple[ArrowFileScanner, Optional[Expr]]:

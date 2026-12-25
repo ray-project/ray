@@ -56,6 +56,7 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileInfo,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.pushdown import TopNPushdown
 from ray.data._internal.util import iterate_with_retry
 from ray.data.context import DataContext
 
@@ -533,6 +534,10 @@ class _HiveParquetScanner(ParquetScanner):
     sampled_names: Tuple[Tuple[str, str], ...] = dataclass_field(
         kw_only=True, repr=False
     )
+
+    def push_top_n(self, top_n: TopNPushdown) -> Optional["_HiveParquetScanner"]:
+        # Not supported for Hive tables yet.
+        return None
 
     def create_reader(self) -> _HiveParquetSchemaValidatingReader:
         return _HiveParquetSchemaValidatingReader(

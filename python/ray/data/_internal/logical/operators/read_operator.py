@@ -12,6 +12,7 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
     SupportsPartitionPruning,
+    TopNPushdown,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -562,6 +563,10 @@ class ListFiles(LogicalOperator, SourceOperator):
     # ``DeriveListFilesPushdown`` then leaves this node alone instead of
     # clearing it. Only ``PushdownCountFiles`` sets it today.
     pushdown_is_final: bool = False
+    # The top-N that consumes every row of the downstream read. An indexer that
+    # reads bounds on its sort column (the Parquet ``FooterFileIndexer``) leaves
+    # out row groups the top-N can't use; others ignore it.
+    top_n: Optional[TopNPushdown] = None
     _name: str = field(init=False, repr=False)
     _input_dependencies: List[LogicalOperator] = field(
         init=False, repr=False, default_factory=list

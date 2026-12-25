@@ -21,6 +21,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
+from ray.data._internal.datasource_v2.interfaces.pushdown import TopNPushdown
 from ray.data.block import BlockMetadata
 from ray.util.annotations import DeveloperAPI
 
@@ -137,3 +138,8 @@ class DeltaScanner(ParquetScanner):
         if self.partitioning is None or self.partition_predicate is None:
             return None
         return DeltaPartitionPruner(self.partition_predicate, self.schema)
+
+    @override
+    def push_top_n(self, top_n: TopNPushdown) -> Optional["DeltaScanner"]:
+        # Not supported for Delta tables yet.
+        return None

@@ -29,6 +29,7 @@ from ray.data._internal.logical.rules import (
     ProjectionPushdown,
     PushdownCountFiles,
     PushdownMinMaxFiles,
+    PushdownTopNFiles,
     SetReadParallelismRule,
     TopNRewriteRule,
 )
@@ -47,6 +48,7 @@ _LOGICAL_RULESET = Ruleset(
         PushdownCountFiles,
         PushdownMinMaxFiles,
         TopNRewriteRule,
+        PushdownTopNFiles,
     ]
 )
 

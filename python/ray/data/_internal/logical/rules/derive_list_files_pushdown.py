@@ -64,6 +64,7 @@ class DeriveListFilesPushdown(Rule):
                     # expression, not a bool. Rebuilt per call, so this is
                     # unequal whenever a pruner exists.
                     or input_op.partition_pruner is not pushdown.partition_pruner
+                    or input_op.top_n != pushdown.top_n
                 ):
                     # Spelled out rather than ``**asdict(pushdown)``: that
                     # deep-copies, which would clone the pruner on every pass.
@@ -73,6 +74,7 @@ class DeriveListFilesPushdown(Rule):
                         projected_columns=pushdown.projected_columns,
                         limit=limit,
                         partition_pruner=pushdown.partition_pruner,
+                        top_n=pushdown.top_n,
                     )
                     changed = True
                 new_inputs.append(input_op)
