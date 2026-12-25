@@ -58,12 +58,16 @@ def _get_constraint_contents(paths: List[str]) -> List[List[str]]:
     """Read local constraints and their includes without fetching remote files."""
     contents = []
     seen = set()
-    pending = list(paths)
+    # Push in reverse so pop() visits files in declaration order.
+    pending = list(reversed(paths))
     while pending:
         path = pending.pop()
         if not path or _ENV_VAR_PATTERN.search(path) or "://" in path:
             continue
-        path = os.path.abspath(path)
+        try:
+            path = os.path.abspath(path)
+        except (OSError, ValueError):
+            continue
         if path in seen or not os.path.isfile(path):
             continue
         seen.add(path)
@@ -73,7 +77,7 @@ def _get_constraint_contents(paths: List[str]) -> List[List[str]]:
             # The file may only be readable by pip on the worker.
             continue
         contents.append(lines)
-        for line in lines:
+        for line in reversed(lines):
             match = _CONSTRAINT_PATTERN.match(line) or _REQUIREMENT_PATTERN.match(line)
             if match:
                 pending.append(os.path.join(os.path.dirname(path), match[1]))

@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import jsonschema
 import pytest
@@ -9,7 +10,7 @@ import yaml
 
 from ray import job_config
 from ray._private.runtime_env import validation
-from ray._private.runtime_env.pip import _get_pip_hash
+from ray._private.runtime_env.pip import _get_constraint_contents, _get_pip_hash
 from ray._private.runtime_env.plugin_schema_manager import RuntimeEnvPluginSchemaManager
 from ray._private.runtime_env.validation import (
     parse_and_validate_conda,
@@ -658,6 +659,27 @@ class TestGetPipHash:
         initial = _get_pip_hash(spec)
         pins.write_text("demo==2.0\n-c constraints.txt\n")
         assert _get_pip_hash(spec) != initial
+
+    def test_pip_hash_preserves_constraint_on_path_error(self, tmp_path):
+        spec = {"packages": [f"-c {tmp_path / 'missing.txt'}"]}
+        expected = _get_pip_hash(spec)
+        with patch("os.path.abspath", side_effect=OSError):
+            assert _get_pip_hash(spec) == expected
+
+    def test_constraint_contents_follow_declaration_order(self, tmp_path):
+        root = tmp_path / "root.txt"
+        root.write_text("-c first.txt\n-r second.txt\n")
+        (tmp_path / "first.txt").write_text("a==1\n")
+        (tmp_path / "second.txt").write_text("b==2\n")
+        last = tmp_path / "last.txt"
+        last.write_text("c==3\n")
+
+        assert _get_constraint_contents([str(root), str(last)]) == [
+            ["-c first.txt", "-r second.txt"],
+            ["a==1"],
+            ["b==2"],
+            ["c==3"],
+        ]
 
     def test_pip_hash_distinguishes_constraints_from_requirements(self, tmp_path):
         pins = tmp_path / "pins.txt"
