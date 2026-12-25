@@ -806,18 +806,17 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                     for reconstruction_plan_id, status in statuses.items():
                         # REUSED: withhold until the child reconstruction task's whole input set is
                         # re-produced, then release it as one bundle
-                        # (`_release_reconstruction_blocks_to_child`). Emitting now would run the
+                        # (`_release_child_if_ready`). Emitting now would run the
                         # child reconstruction task against part of its input.
                         if status is ObjectReuseStatus.OBJECT_REUSED:
-                            held = self._reconstruction_outputs.setdefault(
-                                reconstruction_plan_id, {}
+                            displaced = self._store_withheld_output(
+                                reconstruction_plan_id,
+                                ParentBlockOutput(
+                                    parent_lineage_task_id=lineage_task_id,
+                                    output_index=output_index,
+                                ),
+                                output,
                             )
-                            slot = ParentBlockOutput(
-                                parent_lineage_task_id=lineage_task_id,
-                                output_index=output_index,
-                            )
-                            displaced = held.get(slot)
-                            held[slot] = output
                             self._on_output_withheld(task_index, output, displaced)
                         # NEW: no earlier attempt delivered this output, so queue it now.
                         # Only the plan this task is the target of returns NEW, so this
