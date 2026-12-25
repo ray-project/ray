@@ -1348,7 +1348,8 @@ def status() -> ServeStatus:
             assert status.applications["default"].status == "RUNNING"
 
     Returns:
-        The status of Serve, or an empty status if Serve hasn't started.
+        The status of Serve, or an empty ``ServeStatus`` (with
+        ``target_capacity=None``) if Serve hasn't started.
     """
 
     client = _get_global_client(raise_if_no_controller_running=False)
