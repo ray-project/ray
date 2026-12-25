@@ -10,13 +10,13 @@ import queue
 import random
 import sys
 import tempfile
+import threading
 import time
-from collections import defaultdict
 
 import pytest
 
 import ray
-from ray._common.test_utils import SignalActor
+from ray._common.test_utils import SignalActor, wait_for_condition
 from ray.util.multiprocessing import JoinableQueue, Pool, TimeoutError
 
 
@@ -185,20 +185,30 @@ def test_map(pool_4_processes):
     results = pool_4_processes.map(f, range(100))
     assert len(results) == 100
 
-    pid_counts = defaultdict(int)
-    for i, (index, pid) in enumerate(results):
-        assert i == index
-        pid_counts[pid] += 1
-
-    # Check that the functions are spread somewhat evenly.
-    for count in pid_counts.values():
-        assert count > 20
+    assert [index for index, _ in results] == list(range(100))
+    # Each ready actor gets a first batch. Faster actors can then take more.
+    assert len({pid for _, pid in results}) == 4
 
     def bad_func(args):
         raise Exception("test_map failure")
 
     with pytest.raises(Exception, match="test_map failure"):
         pool_4_processes.map(bad_func, range(10))
+
+
+def test_map_does_not_queue_behind_busy_actor(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+
+    def run(index):
+        if index == 0:
+            ray.get(gate.wait.remote())
+        elif index == 3:
+            ray.get(gate.send.remote())
+        return os.getpid()
+
+    with Pool(processes=2) as pool:
+        pids = pool.map_async(run, range(4), chunksize=1).get(timeout=10)
+        assert pids[0] != pids[1] == pids[2] == pids[3]
 
 
 def test_map_async(pool_4_processes):
@@ -214,6 +224,7 @@ def test_map_async(pool_4_processes):
         async_result.get(timeout=0.01)
     async_result.wait(timeout=0.01)
 
+    wait_for_condition(lambda: ray.get(signal.cur_num_waiters.remote()) == 4)
     # Send the signal to finish the tasks.
     ray.get(signal.send.remote())
     async_result.wait(timeout=10)
@@ -223,14 +234,9 @@ def test_map_async(pool_4_processes):
     results = async_result.get()
     assert len(results) == 1000
 
-    pid_counts = defaultdict(int)
-    for i, (index, pid) in enumerate(results):
-        assert i == index
-        pid_counts[pid] += 1
-
-    # Check that the functions are spread somewhat evenly.
-    for count in pid_counts.values():
-        assert count > 100
+    assert [index for index, _ in results] == list(range(1000))
+    # Each ready actor gets a first batch. Faster actors can then take more.
+    assert len({pid for _, pid in results}) == 4
 
     def bad_func(index):
         if index == 50:
@@ -485,6 +491,280 @@ def test_imap_unordered_timeout(pool_4_processes):
 
     # The results should not have come back in order because index == 0 was blocking.
     assert results != list(range(10)), results
+
+
+def _block(gate):
+    ray.get(gate.wait.remote())
+    return os.getpid()
+
+
+@pytest.mark.parametrize(
+    "capacity", [dict(processes=1), dict(min_size=1, max_size=1), dict(max_size=1)]
+)
+def test_snapshot_while_busy(ray_init_4_cpu_shared, capacity):
+    gate = SignalActor.remote()
+    with Pool(**capacity) as pool:
+        first = pool.apply_async(_block, (gate,))
+        wait_for_condition(lambda: ray.get(gate.cur_num_waiters.remote()) == 1)
+        captured = [1]
+        data = {"x": [2]}
+
+        def total(nested):
+            return captured[0] + nested["x"][0]
+
+        single = pool.apply_async(total, kwargs={"nested": data})
+        mapped = pool.map_async(total, [data, data], chunksize=1)
+        starred = pool.starmap_async(total, [(data,)])
+        streamed = pool.imap(total, [data])
+        captured[0] = 10
+        data["x"][0] = 20
+        ray.get(gate.send.remote())
+        first.get(timeout=10)
+        assert single.get(timeout=10) == 3
+        assert mapped.get(timeout=10) == [3, 3]
+        assert starred.get(timeout=10) == [3]
+        assert streamed.next(timeout=10) == 3
+        assert list(streamed) == []
+
+
+def test_concurrent_actor_recycles_only_after_both_calls(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+    with Pool(
+        processes=1, maxtasksperchild=2, ray_remote_args={"max_concurrency": 2}
+    ) as pool:
+        pair = [pool.apply_async(_block, (gate,)) for _ in range(2)]
+        wait_for_condition(lambda: ray.get(gate.cur_num_waiters.remote()) == 2)
+        following = pool.apply_async(os.getpid)
+        assert not following.ready()
+        ray.get(gate.send.remote())
+        pids = [r.get(timeout=10) for r in pair]
+        assert pids[0] == pids[1] != following.get(timeout=15)
+
+
+def test_initializer_failure(ray_init_4_cpu_shared):
+    def fail():
+        raise RuntimeError("initializer failed")
+
+    with pytest.raises(ray.exceptions.ActorDiedError):
+        Pool(processes=1, initializer=fail)
+    with Pool(max_size=1, initializer=fail) as pool:
+        with pytest.raises(ray.exceptions.ActorDiedError):
+            pool.apply_async(abs, (-1,)).get(timeout=15)
+        pool.close()
+        with pytest.raises(RuntimeError, match="Pool failed"):
+            pool.join()
+
+
+def test_ray_managed_retry(ray_init_4_cpu_shared, tmp_path):
+    path = str(tmp_path / "first-attempt")
+
+    def attempt():
+        try:
+            with open(path, "x"):
+                pass
+        except FileExistsError:
+            return 42
+        os._exit(1)
+
+    with Pool(
+        processes=1, ray_remote_args={"max_restarts": 1, "max_task_retries": 1}
+    ) as pool:
+        assert pool.apply_async(attempt).get(timeout=20) == 42
+        assert pool.apply_async(abs, (-1,)).get(timeout=10) == 1
+
+
+def test_imap_bounds_prefetch_behind_slow_first_item(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+    consumed = []
+
+    def inputs():
+        for i in range(100):
+            consumed.append(i)
+            yield i
+
+    def task(i):
+        if i == 0:
+            ray.get(gate.wait.remote())
+        return i
+
+    with Pool(processes=2) as pool:
+        results = pool.imap(task, inputs())
+        with pytest.raises(TimeoutError):
+            results.next(timeout=0.5)
+        assert consumed == [0, 1]
+        ray.get(gate.send.remote())
+        assert list(results) == list(range(100))
+        for mapper in (pool.imap, pool.imap_unordered):
+            for n in (0, 10, 11):
+                assert sorted(mapper(abs, iter(range(n)), chunksize=2)) == list(
+                    range(n)
+                )
+
+
+@pytest.mark.parametrize("method", ["imap", "imap_unordered"])
+def test_imap_input_failure(ray_init_4_cpu_shared, method):
+    def inputs():
+        yield from range(3)
+        raise ValueError("producer failed")
+
+    with Pool(processes=1) as pool:
+        iterator = getattr(pool, method)(abs, inputs(), chunksize=2)
+        assert [iterator.next(timeout=10) for _ in range(3)] == [0, 1, 2]
+        with pytest.raises(ValueError, match="producer failed"):
+            next(iterator)
+        with pytest.raises(StopIteration):
+            next(iterator)
+
+        def fail_immediately():
+            raise ValueError("no input")
+            yield
+
+        with pytest.raises(ValueError, match="no input"):
+            getattr(pool, method)(abs, fail_immediately())
+        iterator = getattr(pool, method)(abs, range(10))
+        pool.close()
+        pool.join()
+        assert list(iterator) == [0]
+
+
+def test_imap_termination_precedes_pending_input_error(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+
+    def inputs():
+        yield gate
+        raise ValueError("producer failed")
+
+    with Pool(processes=1) as pool:
+        iterator = pool.imap(_block, inputs(), chunksize=2)
+        with pytest.raises(TimeoutError):
+            iterator.next(timeout=0)
+        pool.terminate()
+        with pytest.raises(ray.exceptions.RayError):
+            iterator.next(timeout=10)
+        with pytest.raises(StopIteration):
+            next(iterator)
+
+
+def test_deserialize_inputs_only_on_workers(ray_init_4_cpu_shared):
+    def restore(driver):
+        assert os.getpid() != driver
+        return -123
+
+    class Payload:
+        def __reduce__(self):
+            return restore, (os.getpid(),)
+
+    with Pool(max_size=1) as pool:
+        assert pool.apply(abs, (Payload(),)) == 123
+        assert pool.map(abs, [Payload()]) == [123]
+
+
+def test_map_consumers_do_not_share_result_list(pool_4_processes):
+    result = pool_4_processes.map_async(abs, [-2, -1], chunksize=1, callback=list.clear)
+    first = result.get(timeout=10)
+    assert first == [2, 1]
+    first.clear()
+    assert result.get() == [2, 1]
+
+
+def test_callback_thread_failure_does_not_strand_results(pool_4_processes, monkeypatch):
+    start = threading.Thread.start
+
+    def fail_callback(thread):
+        if getattr(thread._target, "__name__", "") == "invoke":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_callback)
+    values = []
+    result = pool_4_processes.apply_async(abs, (-3,), callback=values.append)
+    assert result.get(timeout=10) == 3
+    assert values == [3]
+
+
+def test_result_deserialization_can_call_ray(pool_4_processes):
+    gate = SignalActor.remote()
+    assert ray.get(gate.cur_num_waiters.remote()) == 0
+
+    def restore():
+        return ray.get(gate.cur_num_waiters.remote(), timeout=5)
+
+    class Result:
+        def __reduce__(self):
+            return restore, ()
+
+    assert pool_4_processes.apply_async(Result).get(timeout=10) == 0
+
+
+def test_pool_inherits_parent_placement_group(ray_init_4_cpu_shared):
+    from ray.util import (
+        get_current_placement_group,
+        placement_group,
+        remove_placement_group,
+    )
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+    @ray.remote(num_cpus=0)
+    def parent():
+        with Pool(1, ray_remote_args={"num_cpus": 0.5}, maxtasksperchild=1) as pool:
+            inherited = [pool.apply(get_current_placement_group) for _ in range(2)]
+        with Pool(
+            max_size=1, ray_remote_args={"scheduling_strategy": "DEFAULT"}
+        ) as pool:
+            return inherited, pool.apply(get_current_placement_group)
+
+    group = placement_group([{"CPU": 1}])
+    try:
+        ray.get(group.ready(), timeout=10)
+        strategy = PlacementGroupSchedulingStrategy(
+            group, placement_group_capture_child_tasks=True
+        )
+        assert ray.get(
+            parent.options(scheduling_strategy=strategy).remote(), timeout=20
+        ) == ([group, group], None)
+    finally:
+        remove_placement_group(group)
+
+
+def test_large_chunksize_does_not_stop_scheduler(pool_4_processes):
+    assert pool_4_processes.map(abs, range(2), chunksize=sys.maxsize + 1) == [0, 1]
+    assert pool_4_processes.apply(abs, (-3,)) == 3
+
+
+def test_default_batching_for_generators(pool_4_processes, monkeypatch):
+    counts = []
+    submit = pool_4_processes._enqueue
+
+    def capture(work):
+        counts.append(work.remaining)
+        submit(work)
+
+    monkeypatch.setattr(pool_4_processes, "_enqueue", capture)
+    data = list(range(128))
+    assert pool_4_processes.map(abs, (x for x in data)) == data
+    assert pool_4_processes.starmap(abs, ((x,) for x in data)) == data
+    assert counts == [16, 16]
+
+
+def test_map_failure_order_and_callback(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+    errors = []
+
+    def fail(i):
+        if i == 0:
+            ray.get(gate.wait.remote())
+        raise ValueError(i)
+
+    def on_error(exc):
+        errors.append(exc.args[0])
+        ray.get(gate.send.remote())
+
+    with Pool(processes=2) as pool:
+        result = pool.map_async(fail, [0, 1], chunksize=1, error_callback=on_error)
+        with pytest.raises(ValueError, match="0"):
+            result.get(timeout=10)
+        assert errors == [1]
+        assert not result.successful()
 
 
 if __name__ == "__main__":
