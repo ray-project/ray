@@ -2411,6 +2411,40 @@ def test_overwrite_with_committed_checkpoint(
         assert old_files < set(os.listdir(output_path))
 
 
+@pytest.mark.parametrize(
+    "write_method, kwargs",
+    [
+        ("write_parquet", {}),
+        ("write_csv", {}),
+        ("write_json", {}),
+        ("write_orc", {}),
+        ("write_tfrecords", {}),
+        ("write_webdataset", {}),
+        ("write_numpy", {"column": ID_COL}),
+        ("write_images", {"column": ID_COL}),
+    ],
+)
+def test_overwrite_with_committed_checkpoint_raises_for_all_file_writes(
+    ray_start_10_cpus_shared, tmp_path, checkpoint_path, write_method, kwargs
+):
+    if write_method == "write_tfrecords":
+        pytest.importorskip("crc32c")
+
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
+        id_column=ID_COL, checkpoint_path=checkpoint_path
+    )
+    os.makedirs(checkpoint_path)
+    pq.write_table(pa.table({ID_COL: [0]}), os.path.join(checkpoint_path, "0.parquet"))
+    output_file = tmp_path / "output" / "old"
+    output_file.parent.mkdir()
+    output_file.touch()
+
+    write = getattr(ray.data.range(1), write_method)
+    with pytest.raises(InvalidCheckpointingConfig, match="OVERWRITE"):
+        write(str(output_file.parent), mode=SaveMode.OVERWRITE, **kwargs)
+    assert output_file.exists()
+
+
 def test_overwrite_with_only_pending_checkpoint(
     ray_start_10_cpus_shared, tmp_path, generate_sample_data_parquet, checkpoint_path
 ):

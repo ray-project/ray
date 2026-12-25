@@ -89,7 +89,9 @@ class CheckpointConfig:
             If not set, defaults to `RAY_DATA_CHECKPOINT_PATH_BUCKET/ray_data_checkpoint`.
             If the path has checkpoints from a previous run, file writes with
             ``SaveMode.APPEND`` resume that run, and file writes with
-            ``SaveMode.OVERWRITE`` raise an error.
+            ``SaveMode.OVERWRITE`` raise an error. To let them delete the
+            checkpoint and start over instead, set the
+            ``RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE`` environment variable to ``1``.
         generated_id_column: Name of a row ID column that Ray Data generates for
             each row from where the row lives in its Parquet file (file, row
             group, position). Use it instead of ``id_column`` when the input
