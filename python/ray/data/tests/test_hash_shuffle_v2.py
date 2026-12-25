@@ -1,6 +1,7 @@
 import gc
 import glob
 import os
+import pickle
 import sys
 import tempfile
 import time
@@ -13,6 +14,7 @@ import pyarrow.compute as pc
 import pytest
 
 import ray
+from ray._common.test_utils import wait_for_condition
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
 from ray.data._internal.execution.interfaces import (
     BlockEntry,
@@ -20,6 +22,7 @@ from ray.data._internal.execution.interfaces import (
     RefBundle,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.join import _make_join_reduce_fn
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduce_operator import (  # noqa: E501
     DiskHashShuffleReduceOp,
@@ -44,6 +47,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     _encode_partition_ipc,
     _get_shard_batch,
     _ipc_write_options,
+    _shuffle_reduce_task,
     cap_polars_threads,
 )
 from ray.data._internal.execution.resource_manager import ResourceManager
@@ -51,7 +55,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
 )
 from ray.data._internal.execution.util import make_ref_bundles
-from ray.data._internal.logical.operators import DiskShuffleMap
+from ray.data._internal.logical.operators import DiskShuffleMap, JoinType
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data._internal.planner.plan_all_to_all_op import (
     plan_disk_hash_shuffle_map,
@@ -1851,6 +1855,104 @@ def test_reduce_op_emits_whole_partition_after_retry(
     )
     assert crashed.exists()
     assert outputs == [(3, [0, 1, 2])]
+
+
+@pytest.fixture(scope="module")
+def join_reduce_input_refs(ray_start_regular_shared_2_cpus):
+    """One partition of a left and a right input: duplicate, unmatched and null
+    keys, several Polars batches, and booleans, whose size in bytes also depends
+    on how Polars chunks a batch."""
+    rng = np.random.default_rng(0)
+    num_rows = 300_005  # not a multiple of 8, the values in a byte
+
+    def _shard_refs(name):
+        ids = rng.integers(0, num_rows, num_rows)
+        columns = {"id": pa.array(ids, mask=ids % 100 == 0), name: np.arange(num_rows)}
+        for i in range(8):
+            columns[f"{name}_{i}"] = pa.array(ids % (i + 2) == 0, mask=ids % 7 == 0)
+        table = pa.table(columns)
+        shards = [table.slice(0, num_rows // 3), table.slice(num_rows // 3)]
+        return [
+            ray.put(_encode_partition_ipc(shard, _ipc_write_options("none")))
+            for shard in shards
+        ]
+
+    return [_shard_refs("left"), _shard_refs("right")]
+
+
+@pytest.mark.parametrize("join_type", list(JoinType))
+def test_join_reduce_task_yields_same_blocks_on_every_run(
+    join_reduce_input_refs, join_type
+):
+    """A retry may run in a worker with another Polars thread pool."""
+    reduce_fn = _make_join_reduce_fn(
+        join_type=join_type,
+        left_key_col_names=("id",),
+        right_key_col_names=("id",),
+    )
+
+    def _run(num_polars_threads):
+        env_vars = {"POLARS_MAX_THREADS": str(num_polars_threads)}
+        refs = _shuffle_reduce_task.options(
+            num_returns="streaming", runtime_env={"env_vars": env_vars}
+        ).remote(
+            join_reduce_input_refs,
+            partition_id=0,
+            reduce_fn=reduce_fn,
+            target_max_block_size=1024**2,
+            batch_size=8,
+            get_timeout_s=0,
+            map_transformer=None,
+            map_task_context=None,
+            data_context=None,
+        )
+        # Every block is followed by its metadata. Blocks are cut by their size in
+        # bytes, so the sizes have to match as well.
+        outputs = ray.get(list(refs))
+        blocks, metadata = outputs[::2], outputs[1::2]
+        return blocks, [pickle.loads(m).size_bytes for m in metadata]
+
+    first, *others = [_run(num_threads) for num_threads in (1, 4, 4)]
+    assert len(first[0]) > 1
+    assert all(run == first for run in others)
+
+
+def test_join_returns_every_row_once_after_reduce_worker_death(
+    ray_start_regular_shared_2_cpus, tmp_path, use_disk
+):
+    """The consumer keeps the first block of the failed attempt and gets the
+    others from the retry."""
+    DataContext.get_current().target_max_block_size = 1024**2
+    num_rows = 500_000
+    first_block_read = tmp_path / "first_block_read"
+    crashed = tmp_path / "crashed"
+    num_calls = 0
+
+    def _crash_once(batch):
+        nonlocal num_calls
+        num_calls += 1
+        if num_calls == 4 and not crashed.exists():
+            wait_for_condition(first_block_read.exists, timeout=60)
+            crashed.touch()
+            os._exit(1)
+        return batch
+
+    # The same arguments on both sides fuse the UDF into the reduce task.
+    remote_args = {"runtime_env": {"env_vars": {"POLARS_MAX_THREADS": "4"}}}
+    ds = ray.data.range(num_rows)
+    joined = ds.join(
+        ds,
+        join_type="inner",
+        num_partitions=1,
+        aggregator_ray_remote_args=remote_args,
+    ).map_batches(_crash_once, batch_size=None, **remote_args)
+
+    batches = iter(joined.iter_batches(batch_size=None, prefetch_batches=0))
+    ids = [next(batches)["id"]]
+    first_block_read.touch()
+    ids.extend(batch["id"] for batch in batches)
+    assert crashed.exists()
+    assert np.array_equal(np.sort(np.concatenate(ids)), np.arange(num_rows))
 
 
 def test_reduce_op_drops_failed_partition(ray_start_regular_shared_2_cpus):
