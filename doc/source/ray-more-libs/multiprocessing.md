@@ -36,7 +36,7 @@ The `context` argument in the `Pool` constructor is ignored when using Ray.
 
 ## Scale the actor pool with demand
 
-By default, `Pool` waits for all `processes` actors to start. Set `min_size`, `max_size`, or `idle_timeout_s` to start processing batches as soon as an actor is ready. Use `ray_remote_args` to request resources for each actor so pending actors can trigger cluster autoscaling.
+By default, `Pool` waits for all `processes` actors to start. Set `min_size`, `max_size`, or `idle_timeout_s` to start processing batches as soon as an actor is ready. Each pool actor requests zero CPUs by default. Use `ray_remote_args` to request resources for each actor so pending actors can trigger cluster autoscaling.
 
 ```python
 from ray.util.multiprocessing import Pool
@@ -48,7 +48,7 @@ with Pool(
     results = pool.map(abs, range(-100, 0))
 ```
 
-This pool requests up to eight actors. If only one can start, it can finish the entire queue. When work finishes, the pool cancels excess pending actors. After 60 seconds of inactivity, the pool releases idle actors down to one.
+This pool requests up to eight actors. If only one can start, it can finish the entire queue. As the queue shrinks, the pool cancels excess pending requests even while the last batch runs. After 60 seconds of inactivity, the pool releases idle actors down to one.
 
 Use a fixed pool if you need non-default values for `max_concurrency`, `max_restarts`, `max_task_retries`, or `get_if_exists`.
 
@@ -66,7 +66,11 @@ Fixed and adjustable pools use the same four slot states. Only `ACTIVE` actors c
 
 If Ray confirms an actor's death, its slot returns to `EMPTY` from any occupied state. Temporary unavailability during a batch fails that batch and keeps the slot reserved.
 
-`close()` drains accepted batches, including those waiting for an actor. For `imap` and `imap_unordered`, the pool accepts only the chunks it has prefetched. If no actor can start, `join()` can wait indefinitely. Use `terminate()` to abort outstanding work.
+An initializer exception fails the pool. If an actor dies while a fixed pool starts, construction fails. During adjustable startup or replacement, the pool retries a failed start twice. It checks the same actor again after temporary unavailability and requests a replacement only after confirmed death. Waiting for resources doesn't use the retry budget. If retries run out, healthy actors keep working, possibly below `min_size` until new work arrives after an idle period. If all startup attempts fail and no actor can work, the pool reports the error.
+
+`close()` drains accepted batches, including those waiting for an actor. If resources never become available, `join()` can wait indefinitely. Use `terminate()` to abort outstanding work.
+
+Consume `imap` and `imap_unordered` before closing the pool to process the full input. Closing early returns only prefetched results. If the input iterator raises an exception, the pool finishes the items it already read, including a partial batch, then the result iterator raises the original exception.
 
 ## Run on a Cluster
 

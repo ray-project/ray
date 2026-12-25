@@ -52,7 +52,7 @@ with joblib.parallel_backend('ray', ray_remote_args=dict(num_gpus=1)):
 
 ## Scale the actor pool with demand
 
-By default, the Ray backend starts a fixed pool. To grow the pool with demand and release idle actors, set `min_size` below `n_jobs`. Each actor in this example requests one CPU, so pending actors can trigger cluster autoscaling.
+By default, the Ray backend starts a fixed pool and each actor requests zero CPUs. To grow the pool with demand and release idle actors, set `min_size` below `n_jobs`. Each actor in this example requests one CPU, so pending actors can trigger cluster autoscaling.
 
 ```python
 import joblib
@@ -70,7 +70,9 @@ Joblib shares the {ref}`actor slot lifecycle <pool-actor-lifecycle>` with Ray's 
 
 The pool releases idle actors above `min_size` after `idle_timeout_s` seconds. Use `max_size` to lower the concurrency limit set by `n_jobs`. Joblib 1.5 and later also accept these options in `joblib.Parallel(backend="ray", ...)`, where they override the backend defaults for that pool.
 
-If the cluster starts with zero CPUs, set `n_jobs` to a positive value greater than one, or use `n_jobs=-1` with `max_size` greater than one. Joblib runs sequentially with `n_jobs=1`.
+If the cluster starts with zero CPUs, set `n_jobs` to a positive value greater than one, or use `n_jobs=-1` with `max_size` greater than one. Joblib runs on the driver with `n_jobs=1` or with `n_jobs=-1` and `max_size=1`.
+
+Joblib uses the pool limit to size its default prefetch window. For example, with `n_jobs=8` and `max_size=2`, Joblib uses two workers to calculate that window. To run on one remote actor, set `n_jobs` greater than one and `max_size=1`. In that case the backend reports two workers to Joblib to keep parallel dispatch enabled, but creates only one actor.
 
 ## Run on a Cluster
 

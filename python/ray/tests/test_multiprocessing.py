@@ -600,6 +600,50 @@ def test_imap_bounds_prefetch_behind_slow_first_item(ray_init_4_cpu_shared):
                 )
 
 
+@pytest.mark.parametrize("method", ["imap", "imap_unordered"])
+def test_imap_input_failure(ray_init_4_cpu_shared, method):
+    def inputs():
+        yield from range(3)
+        raise ValueError("producer failed")
+
+    with Pool(processes=1) as pool:
+        iterator = getattr(pool, method)(abs, inputs(), chunksize=2)
+        assert [iterator.next(timeout=10) for _ in range(3)] == [0, 1, 2]
+        with pytest.raises(ValueError, match="producer failed"):
+            next(iterator)
+        with pytest.raises(StopIteration):
+            next(iterator)
+
+        def fail_immediately():
+            raise ValueError("no input")
+            yield
+
+        with pytest.raises(ValueError, match="no input"):
+            getattr(pool, method)(abs, fail_immediately())
+        iterator = getattr(pool, method)(abs, range(10))
+        pool.close()
+        pool.join()
+        assert list(iterator) == [0]
+
+
+def test_imap_termination_precedes_pending_input_error(ray_init_4_cpu_shared):
+    gate = SignalActor.remote()
+
+    def inputs():
+        yield gate
+        raise ValueError("producer failed")
+
+    with Pool(processes=1) as pool:
+        iterator = pool.imap(_block, inputs(), chunksize=2)
+        with pytest.raises(TimeoutError):
+            iterator.next(timeout=0)
+        pool.terminate()
+        with pytest.raises(ray.exceptions.RayError):
+            iterator.next(timeout=10)
+        with pytest.raises(StopIteration):
+            next(iterator)
+
+
 def test_deserialize_inputs_only_on_workers(ray_init_4_cpu_shared):
     def restore(driver):
         assert os.getpid() != driver
