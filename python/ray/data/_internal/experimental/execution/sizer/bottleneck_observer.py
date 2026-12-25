@@ -160,11 +160,6 @@ class Snapshot(Generic[K]):
     # Joint shares per (producer, consumer); an edge missing here falls back
     # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
-    # How many more actors' worth of slot time each op spent not starved in
-    # this window than in the one before it, at least 0. An op is missing
-    # until it has two full windows. An idle downscale expects the same rise
-    # again.
-    unstarved_actors_rise: Dict[K, float] = field(default_factory=dict)
     # How many actors' worth of slot time each op spent not starved in its
     # busiest readings lately. An idle downscale keeps enough actors for it.
     peak_unstarved_actors: Dict[K, float] = field(default_factory=dict)
@@ -901,7 +896,6 @@ class BottleneckObserver:
         )
         return replace(
             snapshot,
-            unstarved_actors_rise=self._unstarved_actors_rise(),
             peak_unstarved_actors={
                 op: _average_of_highest([actors for _, actors in history])
                 for op, history in self._unstarved_actors.items()
@@ -951,32 +945,6 @@ class BottleneckObserver:
             history.append((now, unstarved_slots / op.actor_pool.slots_per_actor()))
             while history[0][0] < now - _PEAK_WINDOW_S:
                 history.popleft()
-
-    def _unstarved_actors_rise(self) -> Dict["EAPMO", float]:
-        """Return each op's rise in actors not starved since the previous window.
-
-        Compare actors, not the starved share. A downscale lowers the starved
-        share by itself, with no more work than before.
-
-        Returns:
-            The rise per op, 0 if it fell. An op without a record from the
-            previous window is missing.
-        """
-        rises: Dict["EAPMO", float] = {}
-        for op, history in self._unstarved_actors.items():
-            latest_t, latest = history[-1]
-            # The newest record that covers only the previous window.
-            previous = next(
-                (
-                    actors
-                    for t, actors in reversed(history)
-                    if latest_t - t >= self.window_s
-                ),
-                None,
-            )
-            if previous is not None:
-                rises[op] = max(0.0, latest - previous)
-        return rises
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
