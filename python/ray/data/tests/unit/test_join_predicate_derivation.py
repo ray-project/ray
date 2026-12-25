@@ -1,12 +1,16 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Optional, Tuple, cast
+from unittest.mock import Mock
 
+import numpy as np
+import pyarrow as pa
 import pytest
 
-from ray.data._internal.logical.operators import Join, JoinSide
+from ray.data._internal.logical.interfaces import LogicalOperator
+from ray.data._internal.logical.operators import Filter, Join, JoinSide, JoinType
 from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
-from ray.data.expressions import Expr, col
+from ray.data.expressions import Expr, col, lit
 
 # Left input produces ``a`` and ``b``; right input produces ``x`` and ``y``.
 LEFT_COLUMNS = {"a": "a", "b": "b"}
@@ -171,6 +175,116 @@ def test_derive_one_sided_predicate(test_case: DerivationTestCase):
             test_case.predicate, join, output_to_input_by_side, side
         )
         _assert_predicate_matches(actual, expected, side.name, test_case.description)
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        (a == 1, x == 1),
+        (lit(1) == a, x == 1),
+        (a == np.int32(3), x == np.int32(3)),
+        (lit(np.int64(-128)) == a, x == np.int64(-128)),
+        (a == np.uint64(127), x == np.uint64(127)),
+        (a == np.uint64(128), None),
+        (a == np.int16(-129), None),
+        (a == np.bool_(True), None),
+        (a == np.timedelta64(1, "D"), None),
+        (a == -128, x == -128),
+        (a == 127, x == 127),
+        (a == 128, None),
+        (a == -129, None),
+        (a == lit(True), None),
+        (a == 1.0, None),
+        (a == lit(None), None),
+        (a > 1, None),
+        (a == b, None),
+        (b == 1, None),
+        (x == 1, None),
+        ((a + 1) == 2, None),
+        ((a == 1) | (b == 2), None),
+    ],
+)
+def test_infer_join_key_predicate(predicate, expected):
+    join = _asymmetric_join()
+    actual = PredicatePushdown._infer_join_key_predicates(
+        join, (LEFT_COLUMNS, RIGHT_COLUMNS), [predicate]
+    )
+    if expected is None:
+        assert not actual
+    else:
+        assert len(actual) == 1 and actual[0].structurally_equals(expected)
+
+
+def _asymmetric_join(dtype=pa.int8(), **kwargs):
+    left = pa.schema([("a", dtype), ("b", dtype)])
+    right = pa.schema([("x", dtype), ("y", dtype)])
+    return Join(
+        left_input_op=Mock(spec=LogicalOperator, infer_schema=lambda: left),
+        right_input_op=Mock(spec=LogicalOperator, infer_schema=lambda: right),
+        join_type=kwargs.pop("join_type", JoinType.INNER),
+        left_key_columns=kwargs.pop("left_key_columns", ("a",)),
+        right_key_columns=kwargs.pop("right_key_columns", ("x",)),
+        num_partitions=2,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        *({"join_type": t} for t in JoinType if t != JoinType.INNER),
+        {"dtype": pa.float64()},
+        {"dtype": pa.string()},
+        {"dtype": pa.uint64()},
+        {"condition": b == y},
+        {"left_condition_key_columns": ("b",), "right_condition_key_columns": ("y",)},
+        {"left_key_columns": ("a", "b"), "right_key_columns": ("x", "y")},
+    ],
+)
+def test_skip_unsupported_join_key_inference(kwargs):
+    assert not PredicatePushdown._infer_join_key_predicates(
+        _asymmetric_join(**kwargs), (LEFT_COLUMNS, RIGHT_COLUMNS), [a == 1]
+    )
+
+
+@pytest.mark.parametrize("schema", [None, pa.schema([("x", pa.int16())])])
+def test_skip_unknown_or_mismatched_key_types(schema):
+    join = _asymmetric_join()
+    join.input_dependencies[1].infer_schema = lambda: schema
+    assert not PredicatePushdown._infer_join_key_predicates(
+        join, (LEFT_COLUMNS, RIGHT_COLUMNS), [a == 1]
+    )
+
+
+def test_skip_ambiguous_output_key():
+    assert not PredicatePushdown._infer_join_key_predicates(
+        _asymmetric_join(), (LEFT_COLUMNS, {"a": "x"}), [a == 1]
+    )
+
+
+@pytest.mark.parametrize(
+    "existing,options",
+    [(x == 1, {}), (y == 2, {"ray_remote_args": {"num_cpus": 0.5}})],
+)
+def test_join_key_inference_preserves_right_filter(existing, options):
+    join = _asymmetric_join()
+    left, right = join.input_dependencies
+    filtered = Filter(predicate_expr=existing, input_dependencies=[right], **options)
+    join = join._with_new_input_dependencies([left, filtered])
+    op = Filter(predicate_expr=a == 1, input_dependencies=[join])
+    result = PredicatePushdown._push_filter_through_conditionally(op, join)
+    assert result.input_dependencies[1] is filtered
+
+
+def test_join_key_inference_adds_only_the_key_conjunct():
+    join = _asymmetric_join()
+    predicate = (a == 1) & (y > 2) & (b > y)
+    op = Filter(predicate_expr=predicate, input_dependencies=[join])
+    result = PredicatePushdown._push_filter_through_conditionally(op, join)
+    assert result.predicate_expr.structurally_equals(b > y)
+    left, right = result.input_dependencies[0].input_dependencies
+    assert left.predicate_expr.structurally_equals(a == 1)
+    assert right.predicate_expr.structurally_equals((y > 2) & (x == 1))
 
 
 if __name__ == "__main__":
