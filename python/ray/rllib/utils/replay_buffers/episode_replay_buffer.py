@@ -1356,10 +1356,6 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
         episodes are set from the state. By default, it sets `SingleAgentEpuisode`s,
         but subclasses can override this method to set episodes of a different type.
         """
-        if not self.episodes:
-            self.episodes = deque(
-                [
-                    SingleAgentEpisode.from_state(eps_data)
-                    for eps_data in state["episodes"]
-                ]
-            )
+        self.episodes = deque(
+            [SingleAgentEpisode.from_state(eps_data) for eps_data in state["episodes"]]
+        )

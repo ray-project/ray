@@ -647,8 +647,12 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
 
     @override(MultiAgentEpisodeReplayBuffer)
     def set_state(self, state) -> None:
-        MultiAgentEpisodeReplayBuffer.set_state(self, state)
-        PrioritizedEpisodeReplayBuffer.set_state(self, state)
+        # Sets the state of both parent classes.
+        super().set_state(state)
+        self._sample_idx_to_tree_idx = {
+            sample_idx: tree_idx
+            for tree_idx, sample_idx in self._tree_idx_to_sample_idx.items()
+        }
         self._module_to_max_priority = defaultdict(
             lambda: 1.0, dict(state["_module_to_max_priority"])
         )
@@ -658,7 +662,7 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
             dict(state["_module_to_sum_segment"]),
         )
         self._module_to_min_segment = defaultdict(
-            lambda: SumSegmentTree(2 * tree_capacity),
+            lambda: MinSegmentTree(2 * tree_capacity),
             dict(state["_module_to_min_segment"]),
         )
         self._module_to_free_nodes = defaultdict(
@@ -1000,7 +1004,7 @@ class MultiAgentPrioritizedEpisodeReplayBuffer(
                 # from list to `numpy.ndarray` is also complexity O(n) and we do this
                 # at many places - also in the `MultiAgentEpisode`s.
                 ma_episode_ts = ma_episode.env_t_to_agent_t[agent_id].data.index(
-                    sa_episode_ts
+                    sa_episode.t_started + sa_episode_ts
                 )
                 # Add the unique step hashes.
                 sampled_env_step_idxs.add(
