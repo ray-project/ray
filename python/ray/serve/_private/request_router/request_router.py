@@ -418,6 +418,8 @@ class FIFOMixin:
     request in the queue.
     """
 
+    _yield_after_replica_assignment = True
+
     # Provided by the composed RequestRouter.
     _pending_requests_to_fulfill: Deque[PendingRequest]
     _record_queue_wait_time: Callable[[PendingRequest], None]
@@ -523,6 +525,8 @@ class RequestRouter(ABC):
     these tasks can cause stability issue due to too much load on the local process
     and many too requests in flight to fetch replicas' queue lengths.
     """
+
+    _yield_after_replica_assignment = False
 
     def __init__(
         self,
@@ -1413,6 +1417,15 @@ class RequestRouter(ABC):
                             self._fulfill_next_pending_request(
                                 replica, request_metadata
                             )
+                            if (
+                                self._yield_after_replica_assignment
+                                and self._use_replica_queue_len_cache
+                                and self._pending_requests_by_id
+                            ):
+                                # A cache hit need not suspend this task. Give the
+                                # awakened sender a chance to update the queue length
+                                # before selecting a replica for another request.
+                                await asyncio.sleep(0)
                             # A routing policy may fulfill a different request.
                             # Keep routing until this task's request is done.
                             if pending_request.future.done():
