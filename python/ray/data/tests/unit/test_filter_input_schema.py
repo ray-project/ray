@@ -2,18 +2,23 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
+from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.planner.plan_expression import expression_evaluator
 from ray.data._internal.planner.plan_udf_map_op import _make_block_filter
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
-from ray.data.expressions import col
+from ray.data.datatype import DataType
+from ray.data.expressions import col, monotonically_increasing_id, random, udf
 
 SCHEMA = pa.schema([("k", pa.int64()), ("score", pa.int64())])
 
 SPARSE_BLOCKS = [
     pytest.param(pa.table({"k": [1, 2]}), id="arrow"),
     pytest.param(pd.DataFrame({"k": [1, 2]}), id="pandas"),
-    pytest.param(pd.DataFrame({"k": [1, 2]}, index=[4, 4]), id="pandas_index"),
+    pytest.param(
+        pd.DataFrame({"k": [1, 2]}, index=pd.Index([4, 4], name="row")),
+        id="pandas_index",
+    ),
 ]
 
 
@@ -39,6 +44,38 @@ def test_null_rejecting_filter_skips_sparse_block(block, predicate, monkeypatch)
     assert type(result) is type(block)
     assert BlockAccessor.for_block(result).num_rows() == 0
     assert BlockAccessor.for_block(result).column_names() == ["k"]
+    if isinstance(block, pd.DataFrame):
+        pd.testing.assert_index_equal(result.index, block.index[:0])
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(monotonically_increasing_id() >= 100, id="monotonic_id"),
+        pytest.param(random(seed=42) < 0.5, id="seeded_random"),
+    ],
+)
+def test_sparse_block_advances_task_counters(predicate, as_pandas):
+    # These expressions count the task's blocks or rows as they're evaluated, so
+    # skipping a block would change which rows pass in the blocks after it.
+    keys = pa.array(range(100))
+    sparse = pa.table({"k": keys})
+    null_filled = pa.table({"k": keys, "score": pa.nulls(100, pa.int64())})
+    complete = pa.table({"k": keys, "score": pa.array([1] * 100)})
+    filter_block = _make_block_filter((col("score") > 0) & predicate, SCHEMA)
+
+    def run(*blocks):
+        with TaskContext.current(TaskContext(task_idx=0, op_name="test")):
+            return [filter_block(b.to_pandas() if as_pandas else b) for b in blocks]
+
+    dropped, actual = run(sparse, complete)
+    _, expected = run(null_filled, complete)
+
+    assert BlockAccessor.for_block(dropped).column_names() == ["k"]
+    assert _column(dropped, "k") == []
+    assert _column(expected, "k")
+    assert _column(actual, "k") == _column(expected, "k")
 
 
 @pytest.mark.parametrize("arrow_backed", [True, False])
@@ -77,6 +114,19 @@ def test_filter_missing_column_without_pandas_arrow_dtype(block, data_type):
     schema = pa.schema([("k", pa.int64()), ("payload", data_type)])
     result = _make_block_filter(col("payload").is_null(), schema)(block)
     assert _column(result, "k") == [1, 2]
+
+
+def test_missing_pandas_column_keeps_its_name():
+    names = []
+
+    @udf(return_dtype=DataType.bool())
+    def is_null(column):
+        names.append(column.name)
+        return column.isna()
+
+    result = _make_block_filter(is_null(col("score")), SCHEMA)(pd.DataFrame({"k": [1]}))
+    assert names == ["score"]
+    assert _column(result, "k") == [1]
 
 
 @pytest.mark.parametrize("block", SPARSE_BLOCKS)

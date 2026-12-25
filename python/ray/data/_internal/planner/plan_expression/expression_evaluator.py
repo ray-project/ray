@@ -767,10 +767,10 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
             The column data as a BlockColumn.
         """
         if expr.name in self._missing_columns:
-            return self._make_null_column(self._missing_columns[expr.name])
+            return self._make_null_column(expr.name, self._missing_columns[expr.name])
         return self.block[expr.name]
 
-    def _make_null_column(self, data_type: pa.DataType) -> BlockColumn:
+    def _make_null_column(self, name: str, data_type: pa.DataType) -> BlockColumn:
         """Build a column of nulls with as many rows as the block."""
         nulls = pa.nulls(self.block_accessor.num_rows(), type=data_type)
         if self.block_accessor.block_type() == BlockType.ARROW:
@@ -780,8 +780,8 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
 
         # Ray's own conversion gives the nulls the dtype other pandas blocks
         # have. The block's index lines them up with its rows.
-        table = pa.Table.from_arrays([nulls], names=["nulls"])
-        series = ArrowBlockAccessor(table).to_pandas()["nulls"]
+        table = pa.Table.from_arrays([nulls], names=[name])
+        series = ArrowBlockAccessor(table).to_pandas()[name]
         series.index = self.block.index
         return series
 

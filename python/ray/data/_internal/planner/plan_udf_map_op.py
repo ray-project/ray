@@ -274,25 +274,34 @@ def _make_block_filter(
     if not declared_types:
         return lambda block: BlockAccessor.for_block(block).filter(predicate_expr)
 
-    # Null rejection doesn't check types, so without this a non-boolean
-    # predicate would skip sparse blocks but raise on the others.
-    is_boolean = predicate_expr.get_type(schema) == pa.bool_()
+    # Some predicates can't be skipped even if they reject nulls:
+    # - ``random(seed=...)`` and ``monotonically_increasing_id()`` count the
+    #   task's blocks or rows, so a skip would change the blocks after it.
+    # - Null rejection doesn't check types, so a non-boolean predicate would
+    #   skip sparse blocks but raise on the others.
+    can_skip = (
+        predicate_expr.is_idempotent() and predicate_expr.get_type(schema) == pa.bool_()
+    )
 
     def filter_block(block: Block) -> Block:
         accessor = BlockAccessor.for_block(block)
+        if accessor.num_rows() == 0:
+            return block
         column_names = accessor.column_names()
         present = set(column_names)
         absent = [name for name in predicate_columns if name not in present]
-        if not absent or accessor.num_rows() == 0:
+        if not absent:
             return accessor.filter(predicate_expr)
         if (
-            is_boolean
+            can_skip
             and all(name in declared_types for name in absent)
             # Evaluating a duplicated column raises, so don't skip over one.
             and len(present) == len(column_names)
             and predicate_expr._is_null_rejecting(absent)
         ):
-            return accessor.slice(0, 0)
+            # Unlike ``accessor.slice``, ``iloc`` keeps a pandas block's index,
+            # as filtering with a mask does.
+            return block.slice(0, 0) if isinstance(block, pa.Table) else block.iloc[:0]
 
         from ray.data._internal.planner.plan_expression.expression_evaluator import (
             eval_expr,
