@@ -17,7 +17,8 @@ rule (``OpRule``):
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
     Active      feeds a named bottleneck that waits for
-                input and has room in its queue           UPSCALE_SUPPLIER
+                input and has room in its queue, with no
+                bottleneck upstream                       UPSCALE_SUPPLIER
     Active      blocked by its consumer some of the time,
                 the allocation has settled, and a short
                 upscaler fits where it frees              DOWNSCALE_BLOCKED
@@ -74,6 +75,7 @@ from ray.data._internal.execution.execution_flags import (
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
     blocked_by_consumer_share,
+    has_upstream_bottleneck,
     why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -442,8 +444,9 @@ class SizingPolicy:
         is_blocked = blocked >= _WASTED_SHARE_MIN
         # A bottleneck that holds tasks without computing waits for its input.
         # Its slots look busy, so no edge points at the op that feeds it. More
-        # actors there keep more input ready. Once the bottleneck's queue is
-        # full, more input would not help, so keep the size.
+        # actors there keep more input ready. Keep the size instead if more
+        # actors would not help: the bottleneck's queue is full, or another
+        # bottleneck upstream limits this op's own input.
         input_wait = max(
             (
                 bottleneck_snapshot.input_wait.get(consumer, 0.0)
@@ -453,7 +456,9 @@ class SizingPolicy:
             default=0.0,
         )
         if input_wait >= _WASTED_SHARE_MIN:
-            if is_blocked:
+            if is_blocked or has_upstream_bottleneck(
+                op=op, snapshot=bottleneck_snapshot, next_ops=next_ops
+            ):
                 return OpDecision(OpRule.NONE)
             return self._step(
                 op=op,

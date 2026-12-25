@@ -309,6 +309,17 @@ def why_should_not_upscale_bottleneck(
     return None
 
 
+def has_upstream_bottleneck(
+    *, op: K, snapshot: Snapshot[K], next_ops: Adjacency[K]
+) -> bool:
+    """Return whether any op upstream of ``op`` is a named bottleneck."""
+    return any(
+        _path_between(src=other, dst=op, next_ops=next_ops) is not None
+        for other, _ in snapshot.bottlenecks
+        if other is not op
+    )
+
+
 # --- pure analysis: helpers ------------------------------------------------
 
 
