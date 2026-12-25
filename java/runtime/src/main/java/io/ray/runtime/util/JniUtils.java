@@ -1,11 +1,13 @@
 package io.ray.runtime.util;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 import com.sun.jna.NativeLibrary;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Set;
+import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -77,11 +79,19 @@ public class JniUtils {
     }
   }
 
-  /** Cache the result so that multiple calls return the same dest dir. */
-  private static synchronized String getDefaultDestDir() {
+  /**
+   * Get a newly created temp dir that only the current user can access (mode 0700), so that other
+   * local users can't plant or replace the libraries we load from it. It's deleted on JVM exit.
+   *
+   * <p>The result is cached so that multiple calls return the same dest dir.
+   */
+  @VisibleForTesting
+  static synchronized String getDefaultDestDir() {
     if (defaultDestDir == null) {
       try {
-        defaultDestDir = Files.createTempDirectory("native_libs").toString();
+        final File dir = Files.createTempDirectory("native_libs").toFile();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> FileUtils.deleteQuietly(dir)));
+        defaultDestDir = dir.getAbsolutePath();
       } catch (IOException e) {
         throw new RuntimeException(e);
       }

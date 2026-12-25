@@ -13,6 +13,9 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     float_column_names,
     is_statistics_safe,
 )
+from ray.data._internal.datasource_v2.formats.parquet.derived_predicates import (
+    rewrite_derived_predicates,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (
     ParquetFileReader,
 )
@@ -85,8 +88,9 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     def push_min_max(self, columns: List[str]) -> Optional["ParquetScanner"]:
         if self.min_max_columns == tuple(columns):
             return self
-        # Statistics cover every row only when no filter or limit drops rows.
-        if not self.metadata_row_count_is_exact():
+        # A limit keeps an unknown subset of rows, which statistics can't tell.
+        # Under a filter the reader answers only fully matched row groups.
+        if self.limit is not None:
             return None
         schema = self.read_schema()
         not_stored = self.partition_columns | self._synthesized_column_names()
@@ -118,6 +122,14 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
             return self, unsafe_predicate
         scanner, residual = super().push_filters(predicate=safe_predicate)
         return scanner, combine_predicates(residual, unsafe_predicate)
+
+    @override
+    def pushed_predicate(self) -> Optional[Expr]:
+        # Listing skips on min/max statistics, which can't use ``(x + 1) > t`` or
+        # ``starts_with``. Read tasks filter rows with ``self.predicate``.
+        if self.predicate is None:
+            return None
+        return rewrite_derived_predicates(expr=self.predicate, schema=self.schema)
 
     @override
     def prune_partitions(self, predicate: Expr) -> "ParquetScanner":
@@ -176,9 +188,5 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
             synthesized_columns=self.synthesized_columns,
             schema=self.schema,
             parquet_format_kwargs=dict(self.parquet_format_kwargs),
-            # A filter or limit pushed after the min/max would leave rows the
-            # statistics still count.
-            min_max_columns=(
-                self.min_max_columns if self.metadata_row_count_is_exact() else ()
-            ),
+            min_max_columns=self.min_max_columns,
         )

@@ -133,6 +133,7 @@ class BaseSandboxBackend(ABC):
         shell: Optional[str] = None,
         user: Optional[str] = None,
         combine_output: bool = False,
+        max_output_bytes: Optional[int] = None,
     ) -> ExecResult:
         """Execute a command synchronously inside the sandbox.
 
@@ -150,6 +151,10 @@ class BaseSandboxBackend(ABC):
                 (default: the image user).
             combine_output: Return stdout and stderr together, as raw bytes in
                 the order written, in ``ExecResult.output``.
+            max_output_bytes: Keep at most this many bytes, plus one to show
+                that there were more, of stdout and of stderr (of the
+                combined output with ``combine_output``). The rest is read
+                and dropped rather than held in memory. None keeps all of it.
 
         Returns:
             An ExecResult instance containing stdout, stderr, and exit code.
@@ -175,15 +180,22 @@ class BaseSandboxBackend(ABC):
         pass
 
     @abstractmethod
-    def read_file(self, sandbox_id: str, path: str) -> bytes:
+    def read_file(
+        self, sandbox_id: str, path: str, max_bytes: Optional[int] = None
+    ) -> bytes:
         """Read content from a file inside the sandbox.
 
         Args:
             sandbox_id: Unique string identifier of the sandbox.
             path: Target file path inside the sandbox environment.
+            max_bytes: Refuse a file larger than this rather than read all
+                of it. None reads any size.
 
         Returns:
             Raw bytes content of the requested file.
+
+        Raises:
+            SandboxFileTooLargeError: The file is larger than ``max_bytes``.
         """
         pass
 

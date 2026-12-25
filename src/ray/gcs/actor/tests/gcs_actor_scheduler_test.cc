@@ -480,7 +480,7 @@ TEST_F(GcsActorSchedulerTest, TestNodeFailedWhenLeasing) {
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(1, raylet_client_->callbacks.size());
 
-  // Grant a worker, which will influence nothing.
+  // Grant a worker.
   ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
                                                node->node_manager_port(),
                                                WorkerID::FromRandom(),
@@ -489,6 +489,8 @@ TEST_F(GcsActorSchedulerTest, TestNodeFailedWhenLeasing) {
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(0, raylet_client_->callbacks.size());
   ASSERT_EQ(0, gcs_actor_scheduler_->num_retry_leasing_count_);
+  // The granted worker should be killed because the node failed.
+  ASSERT_EQ(1, raylet_client_->killed_actors.size());
 
   ASSERT_EQ(0, success_actors_.size());
   ASSERT_EQ(0, failure_actors_.size());
@@ -517,17 +519,69 @@ TEST_F(GcsActorSchedulerTest, TestLeasingCancelledWhenLeasing) {
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(1, raylet_client_->callbacks.size());
 
-  // Grant a worker, which will influence nothing.
+  // Grant a worker.
+  const auto worker_id = WorkerID::FromRandom();
   ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
                                                node->node_manager_port(),
-                                               WorkerID::FromRandom(),
+                                               worker_id,
                                                node_id,
                                                NodeID::Nil()));
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(0, raylet_client_->callbacks.size());
   ASSERT_EQ(0, gcs_actor_scheduler_->num_retry_leasing_count_);
-
+  // The granted worker must be killed because the lease was canceled.
+  ASSERT_EQ(1, raylet_client_->killed_workers.size());
+  ASSERT_EQ(worker_id, raylet_client_->killed_workers[0]);
   ASSERT_EQ(0, success_actors_.size());
+  ASSERT_EQ(0, failure_actors_.size());
+}
+
+TEST_F(GcsActorSchedulerTest, TestRestartOnSameNodeKillsOnlyUnusedWorker) {
+  auto node = GenNodeInfo();
+  auto node_id = NodeID::FromBinary(node->node_id());
+  gcs_node_manager_->AddNode(node);
+  ASSERT_EQ(1, gcs_node_manager_->GetAllAliveNodes().size());
+
+  auto job_id = JobID::FromInt(1);
+  auto create_actor_request = GenCreateActorRequest(job_id);
+  auto actor = std::make_shared<gcs::GcsActor>(
+      create_actor_request.task_spec(), "", counter, fake_ray_event_recorder_, "");
+
+  gcs_actor_scheduler_->Schedule(actor);
+  ASSERT_EQ(1, raylet_client_->num_workers_requested);
+  ASSERT_EQ(1, raylet_client_->callbacks.size());
+
+  // Restart: cancel the in-flight lease, clear the address, and schedule again on the
+  // same node while the canceled lease's reply is still outstanding.
+  gcs_actor_scheduler_->CancelOnLeasing(
+      node_id, actor->GetActorID(), actor->GetLeaseSpecification().LeaseId());
+  actor->UpdateAddress(rpc::Address());
+  gcs_actor_scheduler_->Schedule(actor);
+  ASSERT_EQ(2, raylet_client_->num_workers_requested);
+  ASSERT_EQ(2, raylet_client_->callbacks.size());
+
+  // The canceled lease's reply arrives first; its worker is used for the actor.
+  const auto first_worker_id = WorkerID::FromRandom();
+  ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
+                                               node->node_manager_port(),
+                                               first_worker_id,
+                                               node_id,
+                                               NodeID::Nil()));
+  WaitForCondition([&]() { return worker_client_->GetNumCallbacks() == 1; }, 1000);
+  ASSERT_EQ(1, worker_client_->GetNumCallbacks());
+  ASSERT_EQ(0, raylet_client_->killed_workers.size());
+
+  // The second lease's worker is no longer needed and must be killed.
+  const auto second_worker_id = WorkerID::FromRandom();
+  ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
+                                               node->node_manager_port(),
+                                               second_worker_id,
+                                               node_id,
+                                               NodeID::Nil()));
+  ASSERT_EQ(0, raylet_client_->callbacks.size());
+  ASSERT_EQ(1, raylet_client_->killed_workers.size());
+  ASSERT_EQ(second_worker_id, raylet_client_->killed_workers[0]);
+  ASSERT_EQ(1, worker_client_->GetNumCallbacks());
   ASSERT_EQ(0, failure_actors_.size());
 }
 
