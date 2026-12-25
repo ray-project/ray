@@ -291,7 +291,13 @@ class EpisodeReplayBuffer(ReplayBufferInterface):
                         # We can stop searching further here (all following tuples
                         # will NOT be in the evicted episode).
                         elif idx_tuple[1] == evicted_eps_len - 1:
-                            assert self._indices[i + 1][0] != idx_tuple[0]
+                            # The evicted episode's last timestep may also be the
+                            # last entry in `self._indices` (e.g. if its latest
+                            # chunk was just added in this very call).
+                            assert (
+                                i + 1 == len(self._indices)
+                                or self._indices[i + 1][0] != idx_tuple[0]
+                            )
                             idx_cursor = i + 1
                             break
 
