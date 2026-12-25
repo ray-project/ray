@@ -146,12 +146,9 @@ class TestGC:
         wait_for_condition(lambda: check_local_files_gced(cluster))
         print("check_local_files_gced passed wait_for_condition block.")
 
-    # NOTE(edoakes): I tried removing the parametrization here and setting working_dir
-    # and py_modules to the same thing, but the test fails. This appears to be due to a
-    # bug in the reference counting logic: we key the reference table on URI only, not
-    # (option, URI), so there is a collision when both options have the same value.
-    # See: https://github.com/ray-project/ray/issues/52578.
-    @pytest.mark.parametrize("option", ["working_dir", "py_modules"])
+    # "both" sets working_dir and py_modules to the same URI, which used to leak one
+    # of the two copies: https://github.com/ray-project/ray/issues/52578.
+    @pytest.mark.parametrize("option", ["working_dir", "py_modules", "both"])
     def test_actor_level_gc(
         self,
         start_cluster,
@@ -174,17 +171,12 @@ class TestGC:
 
                 test_module.one()
 
-        A = A.options(
-            runtime_env={
-                "working_dir": S3_PACKAGE_URI,
-            }
-            if option == "working_dir"
-            else {
-                "py_modules": [
-                    S3_PACKAGE_URI,
-                ],
-            }
-        )
+        runtime_env = {}
+        if option in ("working_dir", "both"):
+            runtime_env["working_dir"] = S3_PACKAGE_URI
+        if option in ("py_modules", "both"):
+            runtime_env["py_modules"] = [S3_PACKAGE_URI]
+        A = A.options(runtime_env=runtime_env)
 
         num_cpus = int(ray.available_resources()["CPU"])
         print(f"{num_cpus} cpus available.")

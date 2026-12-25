@@ -100,6 +100,27 @@ def test_reference_table():
     assert not expected_unused_runtime_env
 
 
+def test_reference_table_same_uri_in_two_options():
+    """Regression test for https://github.com/ray-project/ray/issues/52578."""
+    unused_uris = []
+    reference_table = ReferenceTable(
+        lambda runtime_env: [
+            (runtime_env.working_dir(), "working_dir"),
+            *((uri, "py_modules") for uri in runtime_env.py_modules()),
+        ],
+        unused_uris.extend,
+        lambda unused_runtime_env: None,
+    )
+    uri = "s3://shared.zip"
+    runtime_env = RuntimeEnv(working_dir=uri, py_modules=[uri])
+
+    reference_table.increase_reference(runtime_env, runtime_env.serialize(), "raylet")
+    reference_table.decrease_reference(runtime_env, runtime_env.serialize(), "raylet")
+
+    # Both plugins must be told, or the other one never deletes its copy.
+    assert sorted(unused_uris) == [(uri, "py_modules"), (uri, "working_dir")]
+
+
 def search_agent(processes):
     for p in processes:
         try:
