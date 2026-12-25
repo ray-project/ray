@@ -2,11 +2,11 @@ from typing import Optional
 
 import numpy as np
 
-from ray.data._internal.datasource_v2.common.file_reader import FileReader
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
+from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data.block import BlockAccessor
 from ray.util.annotations import DeveloperAPI
@@ -26,7 +26,7 @@ class SamplingInMemorySizeEstimator(InMemorySizeEstimator):
     ratios (e.g. videos).
     """
 
-    def __init__(self, reader: "FileReader"):
+    def __init__(self, reader: Reader[FileManifest]):
         self._reader = reader
 
         self._encoding_ratio = None

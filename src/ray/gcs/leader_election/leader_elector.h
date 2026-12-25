@@ -50,7 +50,9 @@ struct LeaderElectionConfig {
   // a deadlock or use-after-free during thread joining/detaching inside Stop() or the
   // destructor. Any destruction or cleanup of the LeaderElector must be dispatched
   // asynchronously to another thread.
-  std::function<void()> on_started_leading;
+  // on_started_leading gets the epoch of the lease this candidate acquired (see
+  // LeaderLeaseClientInterface::TryAcquire): larger than that of every earlier leader.
+  std::function<void(int64_t)> on_started_leading;
   std::function<void()> on_stopped_leading;
   std::function<void(const std::string &)> on_new_leader;
 };
@@ -65,6 +67,9 @@ class LeaderElector {
 
   // Stop the leader election loop and release lease gracefully if held.
   void Stop();
+
+  // The identity this candidate competes for the lease with.
+  const std::string &HolderId() const { return config_.holder_id; }
 
   // Check if the elector currently holds the lease.
   bool IsLeader() const {
@@ -82,11 +87,16 @@ class LeaderElector {
   // Inner loop to continuously renew the lease when we are the leader.
   void Renew();
 
-  // Helper to execute either TryAcquire or Renew based on role.
+  // Helper to execute either TryAcquire or Renew based on role. On success,
+  // lease_transitions is the epoch of the lease as the operation left it.
+  // current_leader is the holder the operation reported, empty if there is none or
+  // the operation failed.
   Status TryAcquireOrRenew(
-      std::function<Status(const std::string &, int, std::string &)> lease_op,
+      std::function<Status(const std::string &, int, std::string &, int64_t &)> lease_op,
       const std::string &op_name,
-      bool &success);
+      bool &success,
+      int64_t &lease_transitions,
+      std::string &current_leader);
 
   // Watchdog loop to verify leader lease renewal deadline asynchronously.
   void WatchdogLoop();
@@ -103,6 +113,9 @@ class LeaderElector {
   mutable std::mutex mutex_;
   int64_t last_successful_renew_steady_ns_{0};
   std::string last_observed_leader_;
+  // The epoch of the lease this candidate is leading with, as passed to
+  // on_started_leading. Only used on the election thread.
+  int64_t leading_epoch_{0};
 };
 
 }  // namespace gcs

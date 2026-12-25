@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -678,8 +679,11 @@ def test_with_column_multiple_callable_class_udfs(ray_start_regular_shared):
     times_two = Multiplier(2)
     plus_ten = Adder(10)
 
-    result = ds.with_column("doubled", times_two(col("id"))).with_column(
-        "plus_ten", plus_ten(col("id"))
+    # NOTE: forcing num_cpus=0 here because we only have 1 CPU
+    # available in the test, and range also uses 1 CPU, so in total
+    # we must use at most 1 CPU.
+    result = ds.with_column("doubled", times_two(col("id")), num_cpus=0).with_column(
+        "plus_ten", plus_ten(col("id")), num_cpus=0
     )
 
     result_df = result.to_pandas()
@@ -720,8 +724,11 @@ def test_with_column_same_callable_class_different_constructor_args(
     times_two = Multiplier(2)
     times_three = Multiplier(3)
 
-    result = ds.with_column("times_two", times_two(col("id"))).with_column(
-        "times_three", times_three(col("id"))
+    # NOTE: forcing num_cpus=0 here because we only have 1 CPU
+    # available in the test, and range also uses 1 CPU, so in total
+    # we must use at most 1 CPU.
+    result = ds.with_column("times_two", times_two(col("id")), num_cpus=0).with_column(
+        "times_three", times_three(col("id")), num_cpus=0
     )
 
     print(result.explain())
@@ -762,7 +769,7 @@ def test_with_column_callable_class_udf_with_compute_strategy(
     result = ds.with_column(
         "result",
         add_five(col("id")),
-        compute=ray.data.ActorPoolStrategy(size=2),
+        compute=ray.data.ActorPoolStrategy(size=1),
     )
 
     result_df = result.to_pandas()
@@ -1032,6 +1039,112 @@ def test_with_column_output_is_sliced_to_target_block_size(
     assert len(sizes) > 1
     assert max(sizes) < 1.5 * ctx.target_max_block_size
     assert sum(meta.num_rows for b in bundles for meta in b.metadata) == num_rows
+
+
+def test_with_column_udf_returns_1d_numpy_on_arrow_blocks(ray_start_regular_shared):
+    """Verify 1D NumPy UDF outputs convert to Arrow columns per row."""
+
+    @udf(return_dtype=DataType.int64())
+    def double_numpy(x: pa.Array) -> np.ndarray:
+        return x.to_numpy() * 2
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    np_ds = ds.with_column("y", double_numpy(col("x"))).with_column(
+        "y_plus_1", double_numpy(col("x")) + 1
+    )
+    assert np_ds.take_all() == [
+        {"x": 1, "y": 2, "y_plus_1": 3},
+        {"x": 2, "y": 4, "y_plus_1": 5},
+        {"x": 3, "y": 6, "y_plus_1": 7},
+    ]
+    mat_schema = np_ds.materialize().schema()
+    assert mat_schema.types[mat_schema.names.index("y")] == pa.int64()
+
+
+def test_with_column_udf_returns_2d_numpy_tensor_on_arrow_blocks(
+    ray_start_regular_shared,
+):
+    """Verify 2D NumPy UDF outputs convert to tensor columns on Arrow blocks."""
+
+    @udf(return_dtype=DataType.tensor(shape=(2,), dtype=DataType.float64()))
+    def pair_tensor(x: pa.Array) -> np.ndarray:
+        vals = x.to_numpy().astype(np.float64)
+        return np.stack([vals, vals + 10.0], axis=1)
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    tensor_rows = ds.with_column("t", pair_tensor(col("x"))).take_all()
+    assert [row["t"].tolist() for row in tensor_rows] == [
+        [1.0, 11.0],
+        [2.0, 12.0],
+        [3.0, 13.0],
+    ]
+
+
+@pytest.mark.parametrize(
+    "return_dtype, values, series_dtype, expected",
+    [
+        (DataType.int64(), [2, None, 6], "Int64", [2, None, 6]),
+        (DataType.string(), ["v1", None, "v3"], None, ["v1", None, "v3"]),
+    ],
+)
+def test_with_column_udf_returns_pandas_series_on_arrow_blocks(
+    ray_start_regular_shared, return_dtype, values, series_dtype, expected
+):
+    """Verify pandas.Series UDF outputs with nulls convert to Arrow columns."""
+
+    @udf(return_dtype=return_dtype)
+    def series_udf(x: pa.Array) -> pd.Series:
+        return pd.Series(values, dtype=series_dtype)
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+    assert ds.with_column("s", series_udf(col("x"))).take_all() == [
+        {"x": 1, "s": expected[0]},
+        {"x": 2, "s": expected[1]},
+        {"x": 3, "s": expected[2]},
+    ]
+
+
+def test_with_column_udf_returns_arrow_on_pandas_blocks(ray_start_regular_shared):
+    """Verify pyarrow.Array UDF outputs work in composite expressions on pandas blocks."""
+
+    @udf(return_dtype=DataType.int64())
+    def double_arrow(x: pd.Series) -> pa.Array:
+        return pa.array(x.to_numpy() * 2)
+
+    df = pd.DataFrame({"x": [1, 2, 3]})
+    ds = ray.data.from_pandas(df)
+    result_df = (
+        ds.with_column("y", double_arrow(col("x")))
+        .with_column("y_plus_1", double_arrow(col("x")) + 1)
+        .to_pandas()
+    )
+    expected_df = pd.DataFrame(
+        {
+            "x": [1, 2, 3],
+            "y": [2, 4, 6],
+            "y_plus_1": [3, 5, 7],
+        }
+    )
+    assert rows_same(result_df, expected_df)
+
+
+@pytest.mark.parametrize("is_empty", [False, True])
+def test_with_column_udf_numpy_length_mismatch_raises(
+    ray_start_regular_shared, is_empty
+):
+    """Verify mismatched-length NumPy UDF outputs raise instead of broadcasting."""
+
+    @udf(return_dtype=DataType.int64())
+    def wrong_length_numpy(x: pa.Array) -> np.ndarray:
+        return np.array([10, 20], dtype=np.int64)
+
+    if is_empty:
+        ds = ray.data.from_arrow(pa.table({"x": pa.array([], type=pa.int64())}))
+    else:
+        ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+
+    with pytest.raises((RayTaskError, UserCodeException)):
+        ds.with_column("y", wrong_length_numpy(col("x"))).take_all()
 
 
 if __name__ == "__main__":

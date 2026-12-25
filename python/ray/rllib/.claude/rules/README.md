@@ -3,7 +3,7 @@
 <!-- Example:
 ---
 paths:
-  - "python/ray/rllib/**/*.py"
+  - "**/*.py"
 ---
 - Use the new RLModule API for algorithm implementations
 -->

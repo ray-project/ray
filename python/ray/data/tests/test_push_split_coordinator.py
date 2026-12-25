@@ -9,7 +9,9 @@ import pytest
 import ray
 from ray._common.test_utils import wait_for_condition
 from ray.data._internal.iterator.push_split_coordinator import (
+    UNBOUNDED_WINDOW_ROWS,
     PushSplitCoordinator,
+    _rows_to_charge,
     _SplitFlow,
 )
 from ray.data._internal.iterator.push_split_iterator import (
@@ -39,6 +41,31 @@ def test_flow_window_math():
     flow.report(target_rows=100, consumed_rows=60, consumed_bytes=600)
     assert flow.rows_to_send() == 40
     assert flow.in_flight_bytes() == 600
+
+
+@pytest.mark.parametrize(
+    "num_rows,target_rows,expected",
+    [
+        # A block of known size takes its own rows.
+        (10, 100, 10),
+        (10, UNBOUNDED_WINDOW_ROWS, 10),
+        # A block of unknown size takes the full window.
+        (None, 100, 100),
+        (None, 0, 1),
+        # An unbounded window paces nothing, so the block takes one row and
+        # doesn't hold back the blocks after it.
+        (None, UNBOUNDED_WINDOW_ROWS, 1),
+    ],
+)
+def test_rows_to_charge(num_rows, target_rows, expected):
+    assert _rows_to_charge(num_rows, target_rows) == expected
+
+
+def test_flow_unbounded_window_keeps_room_after_unknown_size_block():
+    flow = _SplitFlow()
+    flow.report(UNBOUNDED_WINDOW_ROWS, 0, 0)
+    flow.record_push(_rows_to_charge(None, flow.target_rows), 100)
+    assert flow.rows_to_send() > 0
 
 
 def test_flow_finish_clears_contribution():
