@@ -105,6 +105,7 @@ from ray.data.block import (
     to_stats,
 )
 from ray.data.context import DataContext
+from ray.data.block import _validate_block_row_count
 
 logger = logging.getLogger(__name__)
 
@@ -700,6 +701,15 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         child. ``displaced`` is an earlier copy of the same slot it replaced
         (a re-run re-produced it), which no consumer will read."""
 
+    def _expected_input_block_rows(
+        self, inputs: Optional[RefBundle]
+    ) -> Optional[tuple[Optional[int], ...]]:
+        if inputs is None or not self.data_context.get_config(
+            "execution.verify_input_block_rows", False
+        ):
+            return None
+        return tuple(entry.metadata.num_rows for entry in inputs.blocks)
+
     def _context_task_idx(self, inputs: Optional[RefBundle]) -> int:
         """The ``TaskContext.task_idx`` of the task about to be submitted on ``inputs``.
 
@@ -1064,6 +1074,17 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         return len(self._data_tasks)
 
 
+def _validate_input_block_rows(
+    blocks: tuple[Block, ...],
+    expected_rows: tuple[Optional[int], ...],
+    op_name: str,
+) -> None:
+    for index, (block, expected) in enumerate(
+        zip(blocks, expected_rows, strict=True)
+    ):
+        _validate_block_row_count(block, expected, f"{op_name}: input block {index}")
+
+
 def _map_task(
     map_transformer: MapTransformer,
     data_context: DataContext,
@@ -1092,6 +1113,11 @@ def _map_task(
         list of BlockMetadata for the blocks as the last generator return.
     """
     task_start_s = time.perf_counter()
+
+    if ctx.expected_input_block_rows is not None:
+        _validate_input_block_rows(
+            blocks, ctx.expected_input_block_rows, ctx.op_name
+        )
 
     blk_exec_stats_builder = BlockExecStats.builder()
 

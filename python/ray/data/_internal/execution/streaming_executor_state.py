@@ -63,7 +63,7 @@ from ray.data._internal.execution.util import memory_string
 from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
-from ray.data.exceptions import LineageReconstructionError
+from ray.data.exceptions import InputBlockRowCountMismatch, LineageReconstructionError
 from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
 
 if TYPE_CHECKING:
@@ -913,6 +913,10 @@ def _handle_data_op_task_exception(
     once the budget is exhausted. Returns the updated count so callers can
     keep a running total without relying on ``nonlocal``.
     """
+    # A reconstructed input changed before the user function ran.
+    if isinstance(exc, InputBlockRowCountMismatch):
+        raise exc
+
     num_errored_blocks += 1
     should_ignore = max_errored_blocks < 0 or max_errored_blocks >= num_errored_blocks
     error_message = (

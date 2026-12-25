@@ -1082,6 +1082,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             op_name=self.name,
             target_max_block_size_override=target_max_block_size,
             rerun_policy=self._actor_rerun_policy(),
+            expected_input_block_rows=self._expected_input_block_rows(inputs),
         )
 
     @override

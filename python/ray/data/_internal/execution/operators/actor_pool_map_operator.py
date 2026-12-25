@@ -684,6 +684,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             op_name=self.name,
             target_max_block_size_override=self.target_max_block_size_override,
             rerun_policy=self._actor_rerun_policy(),
+            expected_input_block_rows=self._expected_input_block_rows(inputs),
         )
 
     def _actor_rerun_policy(self) -> RerunPolicy:

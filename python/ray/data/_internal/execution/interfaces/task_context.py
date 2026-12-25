@@ -137,6 +137,9 @@ class TaskContext:
     # Additional keyword arguments passed to the task.
     kwargs: Dict[str, Any] = field(default_factory=dict)
 
+    # Counts for unsliced blocks as originally advertised to the driver.
+    expected_input_block_rows: Optional[Tuple[Optional[int], ...]] = None
+
     @classmethod
     def get_current(cls) -> Optional["TaskContext"]:
         """Get the TaskContext for the current thread.
