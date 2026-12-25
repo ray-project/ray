@@ -6,6 +6,20 @@ from ray.rllib.core.distribution.torch.torch_distribution import TorchSquashedGa
 
 
 class TestTorchSquashedGaussian(unittest.TestCase):
+    def test_deterministic_actions_squash_location(self):
+        loc = torch.tensor([[-20.0, -0.5], [0.5, 20.0]])
+        logits = torch.cat([loc, torch.zeros_like(loc)], dim=-1)
+        dist = TorchSquashedGaussian.from_logits(logits)
+
+        torch.testing.assert_close(dist.to_deterministic().sample(), loc.tanh())
+
+    def test_deterministic_actions_with_asymmetric_bounds(self):
+        dist = TorchSquashedGaussian(loc=0.5, scale=torch.ones(2), low=-2.0, high=4.0)
+
+        # The scalar location broadcasts to both actions before rescaling.
+        expected = 1.0 + 3.0 * torch.full((2,), 0.5).tanh()
+        torch.testing.assert_close(dist.to_deterministic().sample(), expected)
+
     def test_logp_is_positive_for_a_saturated_policy(self):
         # Regression test for #65036
         # A confident policy (large mean, small std) puts almost all of its mass
