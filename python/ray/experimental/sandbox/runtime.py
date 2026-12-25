@@ -6,11 +6,13 @@ import json
 import logging
 import os
 import queue
+import socket
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
+import ray
 from ray.experimental.sandbox._internal import image_push
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
 from ray.experimental.sandbox.backend.base import (
@@ -29,6 +31,12 @@ from ray.experimental.sandbox.config import (
 )
 from ray.experimental.sandbox.exceptions import SandboxCreationError, SandboxError
 from ray.experimental.sandbox.image_manager import ImageManager
+from ray.experimental.sandbox.warm_pool_store import (
+    CLAIMED,
+    READY,
+    WarmPoolEntry,
+    WarmPoolStore,
+)
 from ray.util.annotations import PublicAPI
 
 logger = logging.getLogger(__name__)
@@ -42,6 +50,19 @@ _WARM_BOOT_CONCURRENCY = 4
 # after each failure that follows, up to this long.
 _WARM_MAX_RETRY_SECONDS = 30.0
 _WARM_FIRST_RETRY_SECONDS = 1.0
+# A pool with a store publishes at least this often, and its entries go
+# stale after three periods without a publish.
+_PUBLISH_HEARTBEAT_SECONDS = 10.0
+# After a publish, the pool waits this long before the next, so a burst of
+# creates publishes a few times rather than once per create.
+_PUBLISH_COALESCE_SECONDS = 0.05
+# The (store, host) pairs that warm pools of this process publish as. Each
+# pool that publishes to a store needs a host name of its own there, since a
+# publish replaces everything the store holds for its host.
+# Registration only runs on pool startup and shutdown. Compare stores by
+# equality there so a custom store need not implement __hash__.
+_PUBLISHING_HOSTS: List[tuple] = []
+_PUBLISHING_HOSTS_LOCK = threading.Lock()
 
 
 def _boot_key(cfg: SandboxConfig) -> Optional[tuple]:
@@ -76,12 +97,48 @@ def _boot_key(cfg: SandboxConfig) -> Optional[tuple]:
     )
 
 
-# The states of a warm-pool slot.
+# The states of a warm-pool slot. Ready and claimed slots are the ones a
+# store records.
 _EMPTY = "empty"
 _BOOTING = "booting"
-_READY = "ready"
-_CLAIMED = "claimed"
+_READY = READY
+_CLAIMED = CLAIMED
 _DELETING = "deleting"
+
+
+def _default_host() -> str:
+    """The name a pool publishes under when it's given none.
+
+    Returns:
+        The current actor's name, or this host and process outside an actor.
+
+    Raises:
+        ValueError: If the current actor has no name. Callers reach a host
+            by the name it publishes, and Ray finds only named actors.
+    """
+    if ray.is_initialized():
+        context = ray.get_runtime_context()
+        # Outside an actor there is no name to ask for, and asking logs a
+        # warning in a driver.
+        if context.get_actor_id() is not None:
+            name = context.get_actor_name()
+            if not name:
+                raise ValueError(
+                    "A warm pool in an actor without a name needs a "
+                    "warm_pool_host to publish to a store: callers reach a "
+                    "host by the name it publishes, and Ray finds only named "
+                    "actors. Name the actor, or pass a warm_pool_host that "
+                    "callers can resolve."
+                )
+            return name
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _node_id() -> Optional[str]:
+    """The Ray node this process runs on, or None outside Ray."""
+    if ray.is_initialized():
+        return ray.get_runtime_context().get_node_id()
+    return None
 
 
 class _Slot:
@@ -93,12 +150,19 @@ class _Slot:
     is deleted.
     """
 
-    __slots__ = ("key", "state", "sandbox_id")
+    __slots__ = ("key", "index", "state", "sandbox_id", "since")
 
-    def __init__(self, key: tuple):
+    def __init__(self, key: tuple, index: int):
         self.key = key
+        self.index = index
         self.state = _EMPTY
         self.sandbox_id: Optional[str] = None
+        # When the slot entered its state, in seconds since the epoch.
+        self.since = 0.0
+
+    def enter(self, state: str) -> None:
+        self.state = state
+        self.since = time.time()
 
 
 class _WarmPool:
@@ -111,13 +175,25 @@ class _WarmPool:
     outside the pool.
     """
 
-    def __init__(self, runtime: "SandboxRuntime", profiles: List[Dict[str, Any]]):
+    def __init__(
+        self,
+        runtime: "SandboxRuntime",
+        profiles: List[Dict[str, Any]],
+        store: Optional[WarmPoolStore] = None,
+        host: Optional[str] = None,
+    ):
         self._runtime = runtime
         self._lock = threading.Lock()
         # Notified whenever a slot fills or empties, and on close, for wait_full.
         self._changed = threading.Condition(self._lock)
+        # Notified when what a store records changes, for the publisher.
+        self._publish_wanted = threading.Condition(self._lock)
+        self._dirty = False
         # Boot key -> the SandboxConfig its slots boot with.
         self._profiles: Dict[tuple, SandboxConfig] = {}
+        # Boot key -> the profile's name, which a store records. Only a pool
+        # with a store needs them.
+        self._names: Dict[tuple, Optional[str]] = {}
         self._slots: Dict[tuple, List[_Slot]] = {}
         # Boot key -> its ready slots, in the order they became ready.
         self._ready: Dict[tuple, collections.deque] = {}
@@ -133,6 +209,7 @@ class _WarmPool:
         for profile in profiles:
             kwargs = dict(profile)
             size = kwargs.pop("size", 0)
+            name = kwargs.pop("name", None)
             if kwargs.pop("ttl_seconds", None) is not None:
                 raise ValueError(
                     f"Invalid warm_pool profile {profile!r}: a profile takes no "
@@ -158,9 +235,50 @@ class _WarmPool:
                     "boots the same sandboxes (only env and timeout_seconds "
                     "differ)."
                 )
+            # A store lists sandboxes by profile name, on every host that
+            # publishes to it. Without a store the names go nowhere.
+            if store is not None:
+                if not name or not isinstance(name, str):
+                    raise ValueError(
+                        f"Invalid warm_pool profile {profile!r}: with a "
+                        "warm_pool_store it needs a 'name', which callers ask "
+                        "the store for. The image can't stand in for one: "
+                        "other hosts may spell it differently, or boot it "
+                        "with another cpu or memory."
+                    )
+                if name in self._names.values():
+                    raise ValueError(
+                        f"Invalid warm_pool profile {profile!r}: an earlier "
+                        f"profile is named {name!r}. Give each profile a 'name' "
+                        "of its own."
+                    )
             self._profiles[key] = cfg
-            self._slots[key] = [_Slot(key) for _ in range(size)]
+            self._names[key] = name
+            self._slots[key] = [_Slot(key, index) for index in range(size)]
             self._ready[key] = collections.deque()
+        self._store = store
+        self._host = host
+        self._node_id = None
+        self._publisher = None
+        if store is not None:
+            # Only a pool that publishes tells anyone where it is.
+            self._host = host or _default_host()
+            self._node_id = _node_id()
+            with _PUBLISHING_HOSTS_LOCK:
+                if (store, self._host) in _PUBLISHING_HOSTS:
+                    raise ValueError(
+                        f"Another warm pool in this process publishes to this "
+                        f"store as host {self._host!r}, or a closed one is "
+                        "still sending its last publish; give each pool a "
+                        "warm_pool_host of its own."
+                    )
+                _PUBLISHING_HOSTS.append((store, self._host))
+            # From here on the publisher frees the host, with its last
+            # publish, once the pool is closed.
+            self._publisher = threading.Thread(
+                target=self._publish_loop, name="sandbox-warm-pool-publish", daemon=True
+            )
+            self._publisher.start()
         # Boots queue here and run a few at a time. So do the deletes of
         # sandboxes that died while ready: a pool whose sandboxes died
         # together would otherwise delete them all at once. The threads are
@@ -174,7 +292,14 @@ class _WarmPool:
         ]
         for worker in self._workers:
             worker.start()
-        self.refill_all()
+        try:
+            self.refill_all()
+        except BaseException:
+            # Nobody gets this pool to close it, and its publisher would keep
+            # it, and its host name, for the life of the process.
+            for instance_id in self.close():
+                self._delete_quietly(instance_id, "warm-pool")
+            raise
 
     def _work(self) -> None:
         """Run queued boots and discards until close queues a None."""
@@ -200,11 +325,19 @@ class _WarmPool:
             return cfg
         return dataclasses.replace(cfg, env={**profile.env, **(cfg.env or {})})
 
-    def take(self, cfg: SandboxConfig) -> Optional[str]:
+    def take(self, cfg: SandboxConfig, prefer: Optional[str] = None) -> Optional[str]:
         """Claim a booted sandbox for ``cfg``, or return None.
 
         The sandbox's slot stays claimed until the sandbox is deleted, so
         taking one boots nothing.
+
+        Args:
+            cfg: The create's configuration.
+            prefer: A sandbox to claim before any other, if it's still ready
+                for ``cfg``: the one a caller chose from the store's records.
+
+        Returns:
+            The claimed sandbox's ID, or None if none is ready for ``cfg``.
         """
         key = _boot_key(cfg)
         if key not in self._profiles:
@@ -212,18 +345,31 @@ class _WarmPool:
         taken = None
         with self._lock:
             ready = self._ready[key]
+            preferred = self._held.get(prefer) if prefer is not None else None
+            if (
+                preferred is not None
+                and preferred.key == key
+                and preferred.state == _READY
+            ):
+                ready.remove(preferred)
+                ready.appendleft(preferred)
             while ready and taken is None:
-                slot = ready.popleft()
+                slot = ready[0]
                 if slot.state != _READY:  # deleted while it waited
+                    ready.popleft()
                     continue
-                if self._runtime.get_status(slot.sandbox_id) == SandboxStatus.RUNNING:
-                    slot.state = _CLAIMED
+                # A transient status error must leave the slot in the queue.
+                status = self._runtime.get_status(slot.sandbox_id)
+                ready.popleft()
+                if status == SandboxStatus.RUNNING:
+                    slot.enter(_CLAIMED)
                     taken = slot.sandbox_id
                 else:
                     # Died while ready: free what it holds. Queued under the
                     # lock, so none lands after close has stopped the workers.
-                    slot.state = _DELETING
+                    slot.enter(_DELETING)
                     self._jobs.put(functools.partial(self._discard, slot.sandbox_id))
+                self._mark_dirty()
         return taken
 
     def _discard(self, instance_id: str) -> None:
@@ -246,8 +392,9 @@ class _WarmPool:
             slot = self._held.pop(instance_id, None)
             if slot is None:
                 return
-            slot.state = _EMPTY
+            slot.enter(_EMPTY)
             slot.sandbox_id = None
+            self._mark_dirty()
             self._changed.notify_all()
         self.refill(slot.key)
 
@@ -291,7 +438,7 @@ class _WarmPool:
                 return
             for slot in self._slots[key]:
                 if slot.state == _EMPTY:
-                    slot.state = _BOOTING
+                    slot.enter(_BOOTING)
                     # Queued under the lock, so none lands after close has
                     # stopped the workers.
                     self._jobs.put(functools.partial(self._boot, slot))
@@ -331,13 +478,14 @@ class _WarmPool:
                 timer = self._retries.pop(slot.key, None)
                 if timer is not None:
                     timer.cancel()
-                slot.state = _READY
+                slot.enter(_READY)
                 slot.sandbox_id = instance_id
                 self._held[instance_id] = slot
                 self._ready[slot.key].append(slot)
+                self._mark_dirty()
                 instance_id = None
             else:
-                slot.state = _EMPTY
+                slot.enter(_EMPTY)
                 # Whoever empties a slot sees that it boots again: after the
                 # pause, or at once if the profile isn't paused, which a boot
                 # that worked since this one failed or was skipped may have
@@ -385,12 +533,13 @@ class _WarmPool:
                     if slot.state == _READY:
                         ready.append(slot.sandbox_id)
                         self._held.pop(slot.sandbox_id, None)
-                        slot.state = _EMPTY
+                        slot.enter(_EMPTY)
                         slot.sandbox_id = None
                 ready_slots.clear()
             retries = list(self._retries.values())
             self._retries.clear()
             self._changed.notify_all()
+            self._publish_wanted.notify_all()
         for timer in retries:
             timer.cancel()
         # Queued boots find the pool closed and boot nothing. One already
@@ -401,7 +550,82 @@ class _WarmPool:
             self._jobs.put(None)
         for worker in self._workers:
             worker.join()
+        if self._publisher is not None:
+            # Its last publish removes this host from the store.
+            self._publisher.join(timeout=_PUBLISH_HEARTBEAT_SECONDS)
         return ready
+
+    def _mark_dirty(self) -> None:
+        """Have the publisher publish soon. The caller holds the lock."""
+        if self._store is not None:
+            self._dirty = True
+            self._publish_wanted.notify()
+
+    def entries(self, expires_at: float) -> List[WarmPoolEntry]:
+        """The pool's ready and claimed sandboxes. The caller holds the lock."""
+        return [
+            WarmPoolEntry(
+                host=self._host,
+                profile=self._names[key],
+                slot=slot.index,
+                sandbox_id=slot.sandbox_id,
+                state=slot.state,
+                node_id=self._node_id,
+                since=slot.since,
+                expires_at=expires_at,
+            )
+            for key, slots in self._slots.items()
+            for slot in slots
+            if slot.state in (_READY, _CLAIMED)
+        ]
+
+    def _publish_loop(self) -> None:
+        """Publish the pool when it changes and every heartbeat; last, empty.
+
+        Only once the last publish is done does another pool in this process
+        get to publish as this host, so that no publish of this one, late
+        with a slow store, replaces the other's records.
+        """
+        try:
+            self._publish_until_closed()
+        finally:
+            with _PUBLISHING_HOSTS_LOCK:
+                _PUBLISHING_HOSTS.remove((self._store, self._host))
+
+    def _publish_until_closed(self) -> None:
+        last_warned = None
+        while True:
+            with self._lock:
+                self._publish_wanted.wait_for(
+                    lambda: self._dirty or self._closed,
+                    timeout=_PUBLISH_HEARTBEAT_SECONDS,
+                )
+                closed = self._closed
+                self._dirty = False
+                expires_at = time.time() + 3 * _PUBLISH_HEARTBEAT_SECONDS
+                entries = [] if closed else self.entries(expires_at)
+            try:
+                self._store.publish(self._host, entries)
+                if last_warned is not None:
+                    logger.info(
+                        "Publishing the warm pool of %s works again.", self._host
+                    )
+                    last_warned = None
+            except Exception as exc:
+                # Warn about the first failure, then at most once a minute.
+                if last_warned is None or time.monotonic() - last_warned > 60:
+                    logger.warning(
+                        "Failed to publish the warm pool of %s: %s", self._host, exc
+                    )
+                    last_warned = time.monotonic()
+            if closed:
+                return
+            # Let changes gather before the next publish, unless the pool
+            # closes meanwhile.
+            with self._lock:
+                self._publish_wanted.wait_for(
+                    lambda: self._closed, timeout=_PUBLISH_COALESCE_SECONDS
+                )
 
 
 def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
@@ -451,6 +675,22 @@ class SandboxRuntime:
             A profile holds at most ``size`` sandboxes, ready or in use: the
             runtime boots a new one when a sandbox it handed out is deleted,
             not when it's handed out.
+
+            With a ``warm_pool_store``, every profile also needs a
+            ``"name"``, which callers ask the store for. Give one name to
+            the profiles that boot the same sandboxes, on whichever host,
+            and to no others.
+        warm_pool_store: Where to publish the warm pool's sandboxes, ready
+            and in use, so that callers on other actors can find a runtime
+            with ready ones and send their creates there. See
+            :class:`~ray.experimental.sandbox.WarmPoolStore`; None
+            publishes nothing.
+        warm_pool_host: The name that callers use to reach this runtime,
+            recorded with each of its sandboxes in ``warm_pool_store``.
+            Defaults to the current actor's name, or the host name and
+            process ID outside an actor. An actor without a name must pass
+            one, and so must actors that share a name across namespaces:
+            a store keeps one set of records for each host name.
     """
 
     def __init__(
@@ -458,7 +698,11 @@ class SandboxRuntime:
         backend: Union[str, BaseSandboxBackend, None] = None,
         *,
         warm_pool: Optional[List[Dict[str, Any]]] = None,
+        warm_pool_store: Optional[WarmPoolStore] = None,
+        warm_pool_host: Optional[str] = None,
     ):
+        if warm_pool_store is not None and not warm_pool:
+            raise ValueError("warm_pool_store needs a warm_pool to publish.")
         if backend is None or isinstance(backend, str):
             self._backend = resolve_backend_factory(backend)()
         else:
@@ -472,7 +716,11 @@ class SandboxRuntime:
                 f"{type(self._backend).__name__} does not support warm pools."
             )
         self._ttl_timers: Dict[str, threading.Timer] = {}
-        self._warm = _WarmPool(self, warm_pool) if warm_pool else None
+        self._warm = (
+            _WarmPool(self, warm_pool, warm_pool_store, warm_pool_host)
+            if warm_pool
+            else None
+        )
 
     @property
     def image_manager(self) -> ImageManager:
@@ -548,6 +796,7 @@ class SandboxRuntime:
         _oci_spec_transform_fn: Optional[Callable[[Dict], Optional[Dict]]] = None,
         _ignore_cgroups: bool = False,
         disk: Union[str, int, float] = 0,
+        warm_sandbox: Optional[str] = None,
         **kwargs,
     ) -> str:
         """Provision the sandbox instance and return unique instance ID.
@@ -594,6 +843,14 @@ class SandboxRuntime:
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            warm_sandbox: The ``sandbox_id`` of a
+                :class:`~ray.experimental.sandbox.WarmPoolEntry` that this
+                runtime published. The create takes that sandbox if it's
+                still ready for these arguments, so the sandbox it returns
+                is the one whose record the caller picked. It reserves
+                nothing: if another create took that sandbox first, or it
+                died, the create takes any other ready sandbox, and boots
+                one cold if none is ready, as without it.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a
@@ -625,7 +882,11 @@ class SandboxRuntime:
         )
         if self._warm is not None:
             cfg = self._warm.with_profile_env(cfg)
-        instance_id = self._warm.take(cfg) if self._warm is not None else None
+        instance_id = (
+            self._warm.take(cfg, prefer=warm_sandbox)
+            if self._warm is not None
+            else None
+        )
         if instance_id is not None:
             # It booted for its profile; from here on its config, with the
             # env and the TTL, is this create's.
