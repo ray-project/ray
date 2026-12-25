@@ -13,7 +13,11 @@ from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.interfaces.distribution_tracker import (
     DistributionTracker,
 )
-from ray.data._internal.execution.resource_bank import CumulativeObjStore, LiveObjStore
+from ray.data._internal.execution.resource_bank import (
+    ActorOutputCounts,
+    CumulativeObjStore,
+    LiveObjStore,
+)
 from ray.data._internal.experimental.execution import actor_only_metrics as aom
 from ray.data._internal.experimental.execution.operators.actor_pool import (
     _ExperimentalActorPool,
@@ -266,6 +270,9 @@ def test_maybe_update_emits_every_family_and_honors_the_interval(recorders):
             # Per-actor reads get that actor's store; op/node reads get `live`.
             live_object_store=lambda actor_id=None, **kw: withheld_by_actor.get(
                 actor_id, live
+            ),
+            get_actor_output_counts=lambda actor_id: ActorOutputCounts.from_live(
+                withheld_by_actor.get(actor_id, live)
             ),
             cumulative_object_store=lambda **kw: cumulative,
         ),

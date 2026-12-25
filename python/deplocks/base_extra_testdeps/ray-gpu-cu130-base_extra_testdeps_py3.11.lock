@@ -768,7 +768,7 @@ cryptography==50.0.2 \
     #   msal
     #   pyjwt
     #   pyopenssl
-cupy-cuda13x==13.6.0 \
+cupy-cuda13x==13.6.0 ; python_full_version < '3.15' \
     --hash=sha256:015a052ec46bad154a74ff04c9c5aea2a8ab441f2d6ae3824bdfe3db0eeb4d2e \
     --hash=sha256:0c6586c28a3209b3022c4482d3020e77fca9c82095839ba95ef86e61c5be3dc8 \
     --hash=sha256:3e60748647b5bda97ece87ea75c71d1375ec6437fd1fe48a15a24b08e007b5ad \
@@ -949,7 +949,7 @@ fastjsonschema==2.21.2 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.11.txt
     #   nbformat
-fastrlock==0.8.3 \
+fastrlock==0.8.3 ; python_full_version < '3.15' or sys_platform != 'darwin' \
     --hash=sha256:001fd86bcac78c79658bac496e8a17472d64d558cd2227fdc768aa77f877fe40 \
     --hash=sha256:04bb5eef8f460d13b8c0084ea5a9d3aab2c0573991c880c0a34a56bb14951d30 \
     --hash=sha256:05029d7080c0c61a81d5fee78e842c9a1bf22552cd56129451a252655290dcef \

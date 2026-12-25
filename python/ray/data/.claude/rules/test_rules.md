@@ -1,6 +1,6 @@
 ---
 paths:
-  - "python/ray/data/tests/**/*.py"
+  - "tests/**/*.py"
 ---
 <!-- Ray Data test rules, distilled from code reviews. Add a rule by PR: general, one line, merged into an existing rule when one covers it. -->
 Fewer tests is the default; review tests as hard as code.
