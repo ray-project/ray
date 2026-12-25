@@ -109,6 +109,10 @@ def test_deployment_handle_types() -> None:
     new_handle = handle.options(method_name="get_string")
     assert_type(new_handle, DeploymentHandle[MyDeployment])
 
+    # options() accepts candidate model IDs as a tuple.
+    candidate_handle = handle.options(candidate_multiplexed_model_ids=("v7", "v6"))
+    assert_type(candidate_handle, DeploymentHandle[MyDeployment])
+
     # remote() returns Union[DeploymentResponse[Any], DeploymentResponseGenerator[Any]]
     # (until plugin is implemented to infer the actual return type)
     response = handle.remote()

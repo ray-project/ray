@@ -1,7 +1,7 @@
 import json
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from starlette.types import Scope
 
@@ -865,6 +865,10 @@ class RequestMetadata:
 
     # Multiplexed model ID.
     multiplexed_model_id: str = ""
+
+    # Ordered, highest-priority-first multiplexed model IDs that are acceptable
+    # for this request. Ray picks one of them once the request's replica is known.
+    candidate_multiplexed_model_ids: Tuple[str, ...] = ()
 
     # Session ID.
     session_id: str = ""
