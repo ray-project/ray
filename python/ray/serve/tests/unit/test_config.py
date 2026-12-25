@@ -1259,6 +1259,14 @@ def test_config_schemas_forward_compatible():
     )
 
 
+@pytest.mark.parametrize("options_type", [HTTPOptions, HTTPOptionsSchema])
+def test_websocket_message_size_config(options_type):
+    assert options_type().ws_max_size == 16 * 1024 * 1024
+    assert options_type(ws_max_size=32 * 1024 * 1024).ws_max_size == 32 * 1024 * 1024
+    with pytest.raises(ValueError, match="ws_max_size"):
+        options_type(ws_max_size=0)
+
+
 def test_http_options():
     HTTPOptions()
 
