@@ -1,3 +1,4 @@
+import functools
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -15,7 +16,6 @@ from ray.data.expressions import BinaryExpr, ColumnExpr, Expr, Operation
 
 if TYPE_CHECKING:
     from ray.data.block import Schema as BlockSchema
-    from ray.data.context import DataContext
     from ray.data.dataset import Schema
 
 __all__ = [
@@ -516,7 +516,7 @@ class Join(
             {name: c for name, c in right.items() if name not in emitted_by_both},
         )
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         return self.join_type == JoinType.INNER and (
             self.condition is None or is_deterministic_expr(self.condition)
         )
@@ -526,16 +526,14 @@ class Join(
         utility on empty tables built from the input schemas. The same
         utility runs at execution time, so plan-time and runtime schemas
         agree by construction.
-
-        That join is slow next to the rest of planning, and optimizer rules
-        ask every join in a chain for its schema repeatedly, so an inferred
-        schema is cached on the operator.
         """
-        import pyarrow as pa
+        return self._inferred_schema
 
-        cached = self.__dict__.get("_inferred_schema")
-        if cached is not None:
-            return cached
+    @functools.cached_property
+    def _inferred_schema(self) -> Optional["Schema"]:
+        # Cached because the join is slow next to the rest of planning, and
+        # optimizer rules ask every join in a chain for its schema repeatedly.
+        import pyarrow as pa
 
         from ray.data._internal.execution.operators.join import join_tables
 
@@ -586,6 +584,4 @@ class Join(
                 if isinstance(exc, PolarsError):
                     return None
             raise
-        schema = joined.schema
-        object.__setattr__(self, "_inferred_schema", schema)
-        return schema
+        return joined.schema

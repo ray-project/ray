@@ -17,13 +17,13 @@ import statistics
 import subprocess
 import tempfile
 import time
-import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Dict, Iterable, Iterator, List
 
 import numpy as np
+import polars as pl
 import pyarrow as pa
 from benchmark import ObjectStoreMemorySampler
 
@@ -52,9 +52,6 @@ Q2_COLUMNS = [
 Q2_SORT = ["s_acctbal", "n_name", "s_name", "p_partkey"]
 # The row count of the blocks that a join workload's oracle is computed from.
 ORACLE_BLOCK_ROWS = 1_000_000
-# The offset basis and prime of 64-bit FNV-1a, which hashes a row's values.
-FNV_OFFSET_BASIS = np.uint64(0xCBF29CE484222325)
-FNV_PRIME = np.uint64(0x100000001B3)
 
 
 @dataclass
@@ -66,22 +63,8 @@ class ResultDigest:
     checksum: int = 0
 
     def add(self, table: pa.Table) -> None:
-        hashes = np.full(table.num_rows, FNV_OFFSET_BASIS, dtype=np.uint64)
-        for name in sorted(table.column_names):
-            column = table.column(name)
-            if pa.types.is_floating(column.type):
-                values = column.to_numpy().astype(np.float64).view(np.uint64)
-            elif pa.types.is_integer(column.type) or pa.types.is_boolean(column.type):
-                values = column.to_numpy().astype(np.uint64)
-            else:
-                # Strings, which only the small Q2 result has. Polars emits
-                # large_string where the oracle has string, so hash the values.
-                values = np.fromiter(
-                    (zlib.crc32(value.encode()) for value in column.to_pylist()),
-                    dtype=np.uint64,
-                    count=len(column),
-                )
-            hashes = (hashes ^ values) * FNV_PRIME
+        columns = table.select(sorted(table.column_names))
+        hashes = pl.from_arrow(columns).hash_rows().to_numpy()
         self.rows += table.num_rows
         self.checksum = (self.checksum + int(hashes.sum(dtype=np.uint64))) % 2**64
 
@@ -215,6 +198,7 @@ def make_join_workload(
     for ids in id_blocks(ORACLE_BLOCK_ROWS):
         for block in expected_blocks(ids):
             expected.add(block)
+
     return Workload(
         name=name,
         readers=readers,
@@ -336,6 +320,8 @@ def make_q2_workload(suppliers: int) -> Workload:
             }
         ),
     }
+
+    # The oracle runs the same query in pandas.
     frames = {name: table.to_pandas() for name, table in tables.items()}
     regional = (
         frames["region"]
@@ -365,6 +351,7 @@ def make_q2_workload(suppliers: int) -> Workload:
         .sort_values(Q2_SORT, ascending=[False, True, True, True])
         .head(100)
     )
+
     fields = {field.name: field for table in tables.values() for field in table.schema}
     expected = ResultDigest()
     expected.add(
@@ -412,6 +399,7 @@ def build_q2_query(
         )
         .select_columns(["n_nationkey", "n_name"])
     )
+
     regional = nation_region.join(
         inputs["supplier"],
         "inner",
@@ -420,6 +408,7 @@ def build_q2_query(
         right_on=("s_nationkey",),
     )
     regional = reuse(regional)
+
     min_cost = (
         inputs["partsupp"]
         .join(
@@ -432,6 +421,7 @@ def build_q2_query(
         .groupby("ps_partkey")
         .aggregate(Min("ps_supplycost", alias_name="min_supplycost"))
     )
+
     result = (
         inputs["part"]
         .filter(expr=(col("p_size") == 15) & col("p_is_brass"))
@@ -468,6 +458,7 @@ def build_q2_query(
             condition=col("ps_supplycost") == col("min_supplycost"),
         )
     )
+
     return (
         result.select_columns(Q2_COLUMNS)
         .sort(Q2_SORT, descending=[True, False, False, False])
@@ -491,10 +482,12 @@ def run_case(
     context.execution_no_progress_timeout_s = 60
     context.custom_execution_callback_classes = [ExecutionMetrics]
     DataContext._set_current(context)
+
     inputs = {
         name: ray.data.from_arrow_refs([ray.put(block) for block in blocks])
         for name, blocks in workload.make_blocks(args.rows_per_block).items()
     }
+
     ExecutionMetrics.records = []
     gc.collect()
     state = get_state_from_address(ray.get_runtime_context().gcs_address)
@@ -507,22 +500,27 @@ def run_case(
             args.partitions,
         )
         built = time.perf_counter()
+
         actual = ResultDigest()
         digest_s = 0.0
         first_batch_s = None
         for batch in query.iter_batches(batch_format="pyarrow", batch_size=None):
             if first_batch_s is None:
                 first_batch_s = time.perf_counter() - start
+
             digest_start = time.perf_counter()
             actual.add(batch)
             digest_s += time.perf_counter() - digest_start
+
         duration = time.perf_counter() - start
     final_store = get_memory_info_reply(state).store_stats
+
     if actual != workload.expected:
         raise AssertionError(
             f"{workload.name}/{variant}: output {actual} differs from the oracle "
             f"{workload.expected}"
         )
+
     stages = ExecutionMetrics.records
     shared_operator_consumers = [
         count for stage in stages for count in stage["shared_operator_consumers"]
@@ -530,9 +528,11 @@ def run_case(
     should_share = variant == "after" and workload.readers > 1
     if bool(shared_operator_consumers) != should_share:
         raise AssertionError(f"{workload.name}/{variant}: unexpected sharing")
+
     operators = [op for stage in stages for op in stage["operators"]]
     if any(op["tasks_failed"] for op in operators):
         raise AssertionError("Benchmark run had failed tasks; do not compare timings")
+
     record = {
         "workload": workload.name,
         "variant": variant,
@@ -574,6 +574,7 @@ def summarize(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for record in records:
         if not record["warmup"]:
             groups[(record["workload"], record["variant"])].append(record)
+
     summaries = []
     for (workload, variant), runs in groups.items():
         durations = [run["duration_s"] for run in runs]
@@ -631,6 +632,7 @@ def source_metadata() -> Dict[str, Any]:
         if name.endswith(".py") and "/tests/" not in name and (root / name).exists():
             digest.update(name.encode())
             digest.update((root / name).read_bytes())
+
     return {
         "ray_commit": ray.__commit__,
         "checkout_commit": subprocess.check_output(
@@ -690,6 +692,7 @@ def main(args: argparse.Namespace) -> None:
                 }
                 for workload in workloads
             }
+
             for round_index in range(args.warmups + args.runs):
                 for workload in workloads:
                     variants = VARIANTS if workload.readers > 1 else ("before", "after")
@@ -699,6 +702,8 @@ def main(args: argparse.Namespace) -> None:
                         record["warmup"] = round_index < args.warmups
                         record["round"] = round_index
                         records.append(record)
+
+                        # Rewritten after every case, so a crash keeps the rest.
                         args.output.parent.mkdir(parents=True, exist_ok=True)
                         temporary_output = args.output.with_suffix(".json.tmp")
                         temporary_output.write_text(
@@ -731,6 +736,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+
     if (
         min(
             args.rows,

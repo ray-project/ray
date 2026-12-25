@@ -302,16 +302,12 @@ def _join_tables_iter(
             right_condition_key_col_names,
         )
 
-    # Internal names must not shadow user columns, including names created by
-    # the explicit and Polars fallback suffixes.
+    # Internal names must not shadow user columns, before the join or after Polars
+    # suffixes the remaining overlaps.
     used_names = set(left_table.schema.names) | set(right_table.schema.names)
-    for suffix in (
-        left_columns_suffix,
-        right_columns_suffix,
-        right_columns_suffix or "_right",
-    ):
-        if suffix:
-            used_names.update(f"{name}{suffix}" for name in list(used_names))
+    for suffix in (left_columns_suffix or "_right", right_columns_suffix or "_right"):
+        used_names.update([f"{name}{suffix}" for name in used_names])
+
     left_index_name = _unique_join_column_name(_index_name("left"), used_names)
     right_index_name = _unique_join_column_name(_index_name("right"), used_names)
 
@@ -335,20 +331,10 @@ def _join_tables_iter(
     right_suffix = right_columns_suffix or "_right"
     condition_match_cols = []
     if left_condition_key_col_names:
-        # A temporary key must be free both before the join and after Polars
-        # applies its suffix to any remaining overlap.
-        left_names = set(left_table.column_names)
-        right_names = set(right_table.column_names)
-        occupied = (
-            left_names
-            | right_names
-            | {name + right_suffix for name in left_names & right_names}
-        )
-        for i in range(len(left_condition_key_col_names)):
-            name = f"__ray_join_condition_key_{i}__"
-            while name in occupied:
-                name += "_"
-            condition_match_cols.append(name)
+        condition_match_cols = [
+            _unique_join_column_name(f"__ray_join_condition_key_{i}__", used_names)
+            for i in range(len(left_condition_key_col_names))
+        ]
 
         left_df = left_df.with_columns(
             [
@@ -620,11 +606,13 @@ def _index_name(suffix: str) -> str:
 
 
 def _unique_join_column_name(base: str, used_names: Set[str]) -> str:
+    """Return a name based on ``base`` that isn't in ``used_names``, and add it."""
     name = base
     i = 0
     while name in used_names:
         i += 1
         name = f"{base}_{i}"
+
     used_names.add(name)
     return name
 

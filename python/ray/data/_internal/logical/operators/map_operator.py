@@ -43,7 +43,6 @@ from ray.data.preprocessor import Preprocessor
 
 if TYPE_CHECKING:
     from ray.data.block import Schema
-    from ray.data.context import DataContext
 
 __all__ = [
     "AbstractMap",
@@ -445,7 +444,7 @@ class Filter(
     def is_expression_based(self) -> bool:
         return self.predicate_expr is not None
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         return (
             self.fn is None
             and self.ray_remote_args_fn is None
@@ -583,7 +582,7 @@ class Project(
         """Return whether every output expression of this projection is idempotent."""
         return all(expr.is_idempotent() for expr in self.exprs)
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         return self.ray_remote_args_fn is None and all(
             is_deterministic_expr(expr) for expr in self.get_all_exprs()
         )

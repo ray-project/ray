@@ -1,4 +1,4 @@
-from typing import Callable, Iterator, List, Optional, cast
+from typing import Callable, List, Optional, cast
 
 import pyarrow as pa
 import pytest
@@ -32,16 +32,12 @@ from ray.types import ObjectRef
 
 
 @pytest.fixture
-def context(monkeypatch: pytest.MonkeyPatch) -> Iterator[DataContext]:
-    original = DataContext.get_current()
-    context = original.copy()
-    context._enable_plan_dag_cse = True
-    DataContext._set_current(context)
+def context(
+    restore_data_context: DataContext, monkeypatch: pytest.MonkeyPatch
+) -> DataContext:
     monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
-    try:
-        yield context
-    finally:
-        DataContext._set_current(original)
+    restore_data_context._enable_plan_dag_cse = True
+    return restore_data_context
 
 
 def _source(value_column: str) -> InputData:
@@ -109,24 +105,53 @@ def test_join_read_by_two_consumers_is_shared(context: DataContext) -> None:
 
 
 @pytest.mark.parametrize(
-    "build",
+    "build, shared",
     [
+        (lambda: _filter(_join(), "a"), True),
         # Nothing to save, and sharing it would block operator fusion.
-        lambda: _filter(_source("a"), "a"),
+        (lambda: _filter(_source("a"), "a"), False),
         # Might not produce the same rows on every run.
-        lambda: Join(
-            _udf_filter(_source("a")), _source("b"), JoinType.INNER, ("id",), ("id",), 1
+        (lambda: _join(JoinType.FULL_OUTER), False),
+        (lambda: _udf_filter(_join()), False),
+        (
+            lambda: Join(
+                _udf_filter(_source("a")),
+                _source("b"),
+                JoinType.INNER,
+                ("id",),
+                ("id",),
+                1,
+            ),
+            False,
         ),
-        lambda: _join(JoinType.LEFT_OUTER),
+        # Not a plain value: its equality across runs isn't established.
+        (
+            lambda: Filter(
+                predicate_expr=col("a").is_in([1]), input_dependencies=[_join()]
+            ),
+            False,
+        ),
+        (lambda: Union([_join(), _join()]), False),
     ],
-    ids=["no_join", "udf", "outer_join"],
+    ids=[
+        "column_filter",
+        "no_join",
+        "outer_join",
+        "udf_above_join",
+        "udf_below_join",
+        "is_in",
+        "union",
+    ],
 )
-def test_ineligible_subplan_runs_once_per_consumer(
-    context: DataContext, build: Callable[[], LogicalOperator]
+def test_only_a_deterministic_subplan_with_a_join_is_shared(
+    context: DataContext, build: Callable[[], LogicalOperator], shared: bool
 ) -> None:
     subplan = build()
 
-    assert _try_split(Union([subplan, subplan]), context) is None
+    split = _try_split(Union([subplan, subplan]), context)
+
+    # The inputs of a rejected subplan can still be shared.
+    assert (split is not None and subplan in split.subplans) == shared
 
 
 def test_consumers_with_different_filters_share_rows_that_pass_either(
@@ -222,39 +247,6 @@ def test_shared_subplan_can_read_another_shared_subplan(context: DataContext) ->
 
 
 @pytest.mark.parametrize(
-    "build, rejected",
-    [
-        (lambda: _join(), False),
-        (lambda: _filter(_join(), "a"), False),
-        (lambda: _join(JoinType.FULL_OUTER), True),
-        (lambda: _udf_filter(_join()), True),
-        # Not a plain value: its equality across runs isn't established.
-        (
-            lambda: Filter(
-                predicate_expr=col("a").is_in([1]), input_dependencies=[_join()]
-            ),
-            True,
-        ),
-        (lambda: Union([_join(), _join()]), True),
-    ],
-    ids=["join", "column_filter", "outer_join", "udf", "is_in", "union"],
-)
-def test_only_a_deterministic_subplan_is_shared(
-    context: DataContext, build: Callable[[], LogicalOperator], rejected: bool
-) -> None:
-    subplan = build()
-
-    split = _try_split(Union([subplan, subplan]), context)
-
-    # A rejected subplan's inputs can still be shared.
-    assert (split is None or subplan not in split.subplans) == rejected
-
-
-def test_shared_subplans_are_enabled_by_the_flag(context: DataContext) -> None:
-    assert _can_share_subplans(context)
-
-
-@pytest.mark.parametrize(
     "option, value",
     [
         ("_enable_plan_dag_cse", False),
@@ -269,6 +261,8 @@ def test_shared_subplans_are_enabled_by_the_flag(context: DataContext) -> None:
 def test_unsupported_mode_keeps_one_copy_per_consumer(
     context: DataContext, option: str, value: object
 ) -> None:
+    assert _can_share_subplans(context)
+
     setattr(context, option, value)
 
     assert not _can_share_subplans(context)

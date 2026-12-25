@@ -19,7 +19,6 @@ from ray.data.expressions import Expr
 
 if TYPE_CHECKING:
     from ray.data.block import Schema
-    from ray.data.context import DataContext
 
 
 @dataclass(frozen=True, repr=False, eq=False)
@@ -135,9 +134,11 @@ class LogicalOperator(Operator, ABC):
         """
         return BlockMetadata(None, None, None, None)
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         """Returns whether this operator yields the same rows from the same inputs
         on every run, and has no side effects.
+
+        A file read may assume that its files don't change between runs.
 
         Only such an operator can run once for several consumers instead of once
         per consumer. An operator is taken not to be, unless it says otherwise.

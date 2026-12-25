@@ -401,7 +401,7 @@ class ReadFiles(
             self.scanner, (SupportsFilterPushdown, SupportsPartitionPruning)
         )
 
-    def is_deterministic(self, context: DataContext) -> bool:
+    def is_deterministic(self) -> bool:
         from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
             ParquetScanner,
         )
@@ -409,15 +409,14 @@ class ReadFiles(
 
         scanner = self.scanner
         if (
-            # Files can change between runs, unless the user says they don't.
-            not context._plan_dag_cse_assume_immutable_inputs
-            or type(scanner) is not ParquetScanner
+            type(scanner) is not ParquetScanner
             or self.block_udf is not None
             or scanner.synthesized_columns
             or not is_known_filesystem(scanner.filesystem)
             or not is_plain_arrow_schema(scanner.schema)
         ):
             return False
+
         partitioning = scanner.partitioning
         if partitioning is not None and (
             type(partitioning) is not Partitioning
@@ -427,6 +426,7 @@ class ReadFiles(
             )
         ):
             return False
+
         return all(
             predicate is None or is_deterministic_expr(predicate)
             for predicate in (scanner.predicate, scanner.partition_predicate)
@@ -552,10 +552,6 @@ class ReadFiles(
         return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
 
 
-def _no_file_shuffle():
-    return None
-
-
 @dataclass(frozen=True, repr=False, eq=False)
 class ListFiles(LogicalOperator, SourceOperator):
     """Logical source op that lists files and yields ``FileManifest`` blocks.
@@ -582,10 +578,8 @@ class ListFiles(LogicalOperator, SourceOperator):
     # A factory (not a stored config) so the shuffle seed is re-sampled
     # per execution when the config asks for it.
     shuffle_config_factory: Callable[[], Optional["FileShuffleConfig"]] = field(
-        default=_no_file_shuffle
+        default=lambda: None
     )
-    # None means that the listing's shuffle behavior is unknown.
-    has_file_shuffle: Optional[bool] = None
     # Pushed-down read constraints, populated by the optimizer rules
     # (``predicate_pushdown`` / ``projection_pushdown`` / ``limit_pushdown``).
     # A metadata-aware indexer (the Parquet ``FooterFileIndexer``) uses them to
@@ -615,45 +609,23 @@ class ListFiles(LogicalOperator, SourceOperator):
     def output_data(self) -> Optional[list]:
         return None
 
-    def is_deterministic(self, context: DataContext) -> bool:
-        from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
-            NonSamplingFileIndexer,
-        )
+    def is_deterministic(self) -> bool:
         from ray.data._internal.datasource_v2.common.online_bin_packer import (
             OnlineBinPacker,
-        )
-        from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
-            RoundRobinPartitioner,
         )
         from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
             FooterFileIndexer,
         )
-        from ray.data._internal.datasource_v2.formats.parquet.parquet_size_estimator import (
-            ParquetInMemorySizeEstimator,
-        )
 
-        partitioner = self.file_partitioner
-        if (
-            # Files can change between runs, unless the user says they don't.
-            not context._plan_dag_cse_assume_immutable_inputs
-            or self.partition_filter is not None
-            or self.partition_pruner is not None
-            or self.has_file_shuffle is not False
-            or self.shuffle_config_factory is not _no_file_shuffle
-            or not is_known_filesystem(self.filesystem)
-            or type(self.file_indexer)
-            not in (NonSamplingFileIndexer, FooterFileIndexer)
-            or type(partitioner)
-            not in (type(None), OnlineBinPacker, RoundRobinPartitioner)
-        ):
-            return False
-        if type(partitioner) is RoundRobinPartitioner:
-            size_estimator = partitioner._in_memory_size_estimator
-            if type(size_estimator) is not ParquetInMemorySizeEstimator or type(
-                size_estimator._encoding_ratio
-            ) not in (int, float):
-                return False
-        return self.predicate is None or is_deterministic_expr(self.predicate)
+        return (
+            self.partition_filter is None
+            and self.partition_pruner is None
+            and self.shuffle_config_factory() is None
+            and is_known_filesystem(self.filesystem)
+            and type(self.file_indexer) is FooterFileIndexer
+            and type(self.file_partitioner) in (type(None), OnlineBinPacker)
+            and (self.predicate is None or is_deterministic_expr(self.predicate))
+        )
 
     def infer_schema(self) -> Optional["pa.Schema"]:
         # ``FileManifest`` columns are fixed: __path, __file_size.

@@ -36,9 +36,9 @@ Design choices:
   consumers' own copies would in total. Its join can output more, when the
   consumers filter on columns from different inputs of the join: no filter
   runs below the join then, where each copy would run its own.
-  Less work isn't always less time: on a cluster with idle CPUs, a query whose
-  consumers each filter the join down to a small part ran up to 15% slower
-  shared than as copies, with half the join tasks.
+  Less work isn't always less time: a query whose consumers each filter the
+  join down to a small part took up to 24% longer shared than as copies in
+  the benchmark, with half the join tasks.
 - Only deterministic subplans that contain a join are shared. Running a subplan
   once instead of once per consumer must not change the result, and sharing a
   subplan without a join costs more in lost operator fusion than it saves.
@@ -49,6 +49,7 @@ Design choices:
 import dataclasses
 import functools
 import operator
+from collections import defaultdict
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple, cast
 
 from ray.data._internal.logical.determinism import is_deterministic_expr
@@ -56,6 +57,7 @@ from ray.data._internal.logical.interfaces import LogicalOperator
 from ray.data._internal.logical.operators import (
     Filter,
     Join,
+    ListFiles,
     Project,
     SharedSubplanInput,
 )
@@ -105,23 +107,26 @@ def split_shared_subplans(
     shared = _find_shared_subplans(dag, context)
     if not shared:
         return None
-    cut = _cut(dag, shared)
 
+    cut = _cut(dag, shared)
     root = optimize(cut.root)
+
+    reads_of: Dict[LogicalOperator, List[SharedSubplanInput]] = defaultdict(list)
+    for read in _reads(root):
+        reads_of[read.subplan].append(read)
+
     trees: Dict[LogicalOperator, LogicalOperator] = {}
     # What each subplan's tree yields: enough for every read of it.
     shared_reads: Dict[LogicalOperator, SharedSubplanInput] = {}
-    for subplan in _readers_first(cut):
-        reads = [
-            read
-            for tree in (root, *trees.values())
-            for read in _reads(tree)
-            if read.subplan is subplan
-        ]
-        if not reads:
+    # Each subplan after every subplan that reads it.
+    for subplan in reversed(cut.subplans):
+        if subplan not in reads_of:
             # Optimization removed every read of it.
             continue
-        shared_read = _covering_read(reads)
+
+        shared_read = _covering_read(reads_of[subplan])
+        shared_reads[subplan] = shared_read
+
         tree = cut.subplans[subplan]
         if shared_read.predicate is not None:
             tree = Filter(
@@ -132,8 +137,10 @@ def split_shared_subplans(
                 exprs=[col(name) for name in shared_read.columns],
                 input_dependencies=[tree],
             )
+
         trees[subplan] = optimize(tree)
-        shared_reads[subplan] = shared_read
+        for read in _reads(trees[subplan]):
+            reads_of[read.subplan].append(read)
 
     def narrow_reads(op: LogicalOperator) -> LogicalOperator:
         if isinstance(op, SharedSubplanInput):
@@ -151,23 +158,6 @@ def split_shared_subplans(
 
 def _reads(tree: LogicalOperator) -> List[SharedSubplanInput]:
     return [op for op in tree.post_order_iter() if isinstance(op, SharedSubplanInput)]
-
-
-def _readers_first(split: SplitPlan) -> List[LogicalOperator]:
-    """Order the subplans so that each one follows every subplan that reads it."""
-    # Each subplan after the subplans that it reads.
-    read_first: List[LogicalOperator] = []
-    seen: Set[LogicalOperator] = set()
-
-    def visit(tree: LogicalOperator) -> None:
-        for read in _reads(tree):
-            if read.subplan not in seen:
-                seen.add(read.subplan)
-                visit(split.subplans[read.subplan])
-                read_first.append(read.subplan)
-
-    visit(split.root)
-    return read_first[::-1]
 
 
 def _covering_read(reads: List[SharedSubplanInput]) -> SharedSubplanInput:
@@ -193,6 +183,7 @@ def _covering_read(reads: List[SharedSubplanInput]) -> SharedSubplanInput:
             needed.update(cast(Tuple[str, ...], read.columns))
             if read.predicate is not None:
                 needed.update(get_column_references(read.predicate))
+
         # A read only takes a projection if the subplan has an Arrow schema.
         names = cast("pa.Schema", subplan.infer_schema()).names
         if not needed.issuperset(names):
@@ -207,46 +198,60 @@ def _narrow(
     """Return a read of what the subplan yields, cut down to what ``read`` yields."""
     # Each consumer reads through its own leaf.
     op: LogicalOperator = dataclasses.replace(shared_read)
+
     if read.predicate is not shared_read.predicate:
         op = Filter(predicate_expr=read.predicate, input_dependencies=[op])
+
     if read.columns != shared_read.columns:
         columns = cast(Tuple[str, ...], read.columns)
         op = Project(exprs=[col(name) for name in columns], input_dependencies=[op])
     return op
 
 
-def _with_inputs(op: LogicalOperator, inputs: List[LogicalOperator]) -> LogicalOperator:
-    if all(x is y for x, y in zip(op.input_dependencies, inputs)):
-        return op
-    return op._with_new_input_dependencies(inputs)
-
-
 def _find_shared_subplans(
     root: LogicalOperator, context: DataContext
 ) -> Set[LogicalOperator]:
     """Return the shareable subplans that more than one consumer reads."""
-    shareable: Dict[LogicalOperator, bool] = {}
+    has_join: Dict[LogicalOperator, bool] = {}
+    # Whether running the subplan once for all consumers keeps the result.
+    is_deterministic: Dict[LogicalOperator, bool] = {}
+
+    def check(op: LogicalOperator) -> None:
+        if op in has_join:
+            return
+
+        inputs = op.input_dependencies
+        for child in inputs:
+            check(child)
+
+        has_join[op] = type(op) is Join or any(has_join[child] for child in inputs)
+        is_deterministic[op] = (
+            all(is_deterministic[child] for child in inputs)
+            # Files can change between runs, unless the user says they don't.
+            and (
+                context._plan_dag_cse_assume_immutable_inputs
+                or not isinstance(op, ListFiles)
+            )
+            and op.is_deterministic()
+        )
+
+    check(root)
+
     num_consumers: Dict[LogicalOperator, int] = {}
 
-    def visit(op: LogicalOperator) -> None:
+    def count_consumers(op: LogicalOperator) -> None:
         for child in op.input_dependencies:
-            if child not in shareable:
-                # Running a subplan once instead of once per consumer must not
-                # change the result, and only a join is worth giving up operator
-                # fusion with the consumers for.
-                operators = list(child.post_order_iter())
-                shareable[child] = any(type(op) is Join for op in operators) and all(
-                    op.is_deterministic(context) for op in operators
-                )
-            if not shareable[child]:
+            # Only a join is worth giving up operator fusion with the consumers for.
+            if not (has_join[child] and is_deterministic[child]):
                 # Runs once per consumer, and so reads its own inputs that often.
-                visit(child)
+                count_consumers(child)
                 continue
+
             num_consumers[child] = num_consumers.get(child, 0) + 1
             if num_consumers[child] == 1:
-                visit(child)
+                count_consumers(child)
 
-    visit(root)
+    count_consumers(root)
     return {op for op, count in num_consumers.items() if count > 1}
 
 
@@ -260,9 +265,14 @@ def _cut(root: LogicalOperator, shared: Set[LogicalOperator]) -> SplitPlan:
             if child not in shared:
                 inputs.append(cut(child))
                 continue
+
             if child not in subplans:
+                # Added after the subplans that it reads.
                 subplans[child] = cut(child)
             inputs.append(SharedSubplanInput(subplan=child))
-        return _with_inputs(op, inputs)
+
+        if all(old is new for old, new in zip(op.input_dependencies, inputs)):
+            return op
+        return op._with_new_input_dependencies(inputs)
 
     return SplitPlan(root=cut(root), subplans=subplans)

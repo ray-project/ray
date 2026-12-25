@@ -20,7 +20,6 @@ from typing import (
     Optional,
     Set,
     Tuple,
-    Union,
 )
 
 import ray
@@ -417,48 +416,21 @@ class _FanoutQueue(OpBufferQueue):
         for queue, consumer in zip(self._queues, self._consumers):
             # A finished consumer (e.g. a reached limit) never drains its queue.
             if not consumer.has_execution_finished():
-                queue.add(dataclasses.replace(bundle))
+                queue.add(bundle)
                 queued_for.append(consumer)
+
         return queued_for
 
-    def claim_consumer_queue(self, consumer: PhysicalOperator) -> "_ConsumerQueue":
+    def claim_consumer_queue(self, consumer: PhysicalOperator) -> OpBufferQueue:
         """Return a queue of ``consumer`` that no input of it reads yet."""
         for index, candidate in enumerate(self._consumers):
             if candidate is consumer and not self._claimed[index]:
                 self._claimed[index] = True
-                return _ConsumerQueue(self._queues[index])
+                queue = OpBufferQueue(num_splits=1)
+                queue._queues = [self._queues[index]]
+                return queue
+
         raise ValueError(f"{consumer} is not an unconnected consumer of this operator.")
-
-
-class _ConsumerQueue:
-    """One consumer's queue of a ``_FanoutQueue``.
-
-    Implements the part of ``OpBufferQueue`` that the consuming operator's
-    ``OpState`` uses on its input queues.
-    """
-
-    def __init__(self, queue: ThreadSafeBundleQueue):
-        self._queue = queue
-
-    @property
-    def memory_usage(self) -> int:
-        return self._queue.estimate_size_bytes()
-
-    @property
-    def num_blocks(self) -> int:
-        return self._queue.num_blocks()
-
-    def __len__(self) -> int:
-        return len(self._queue)
-
-    def pop(self) -> Optional[RefBundle]:
-        try:
-            return self._queue.get_next()
-        except IndexError:
-            return None
-
-    def clear(self) -> None:
-        self._queue.clear()
 
 
 @dataclass
@@ -488,15 +460,10 @@ class OpState:
     operator queues to be shared across threads.
     """
 
-    def __init__(
-        self,
-        op: PhysicalOperator,
-        inqueues: List[Union[OpBufferQueue, _ConsumerQueue]],
-        index: int,
-    ):
+    def __init__(self, op: PhysicalOperator, inqueues: List[OpBufferQueue], index: int):
         # Each input queue is connected to another operator's output queue.
         assert len(inqueues) == len(op.input_dependencies), (op, inqueues)
-        self.input_queues: List[Union[OpBufferQueue, _ConsumerQueue]] = inqueues
+        self.input_queues: List[OpBufferQueue] = inqueues
         # The output queue is connected to another operator's input queue (same
         # object), or fans out to one queue per consumer when there are several.
         #
@@ -634,20 +601,21 @@ class OpState:
             self.output_queue.append(ref)
             queued_for = self.op.output_dependencies
             num_queued = 1
+
         self.num_completed_tasks += 1
 
         # Near zero under the actor-only backend, which moves inputs into the
         # operator as soon as they arrive.
+        num_blocks, num_bytes = len(ref.blocks), ref.size_bytes()
         for next_op in queued_for:
-            next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
-            next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
-        # Each consumer takes its own reference off this operator's outqueue.
-        self.op.metrics.num_external_outqueue_blocks += num_queued * len(ref.blocks)
-        self.op.metrics.num_external_outqueue_bytes += num_queued * ref.size_bytes()
+            next_op.metrics.num_external_inqueue_blocks += num_blocks
+            next_op.metrics.num_external_inqueue_bytes += num_bytes
 
-    def output_queue_for(
-        self, consumer: PhysicalOperator
-    ) -> Union[OpBufferQueue, _ConsumerQueue]:
+        # Each consumer takes its own reference off this operator's outqueue.
+        self.op.metrics.num_external_outqueue_blocks += num_queued * num_blocks
+        self.op.metrics.num_external_outqueue_bytes += num_queued * num_bytes
+
+    def output_queue_for(self, consumer: PhysicalOperator) -> OpBufferQueue:
         """The queue that one input of ``consumer`` reads this operator's output from."""
         if isinstance(self.output_queue, _FanoutQueue):
             return self.output_queue.claim_consumer_queue(consumer)

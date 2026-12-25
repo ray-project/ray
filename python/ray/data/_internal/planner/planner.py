@@ -116,7 +116,7 @@ def plan_shared_subplan_input_op(
     """Plan a stand-in that the subplan's physical operator later replaces."""
     assert len(physical_children) == 0
 
-    return InputDataBuffer(data_context, input_data=[], name=logical_op.name)
+    return InputDataBuffer(data_context, input_data=[])
 
 
 def plan_from_op(

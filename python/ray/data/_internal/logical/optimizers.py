@@ -226,4 +226,5 @@ def _plan_split_plan(
                 consumer.read_input_from(
                     input_index, subplan_ops[logical_input.subplan]
                 )
+
     return PhysicalPlan(dag, op_map, context), callbacks

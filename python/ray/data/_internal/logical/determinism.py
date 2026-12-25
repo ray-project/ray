@@ -90,4 +90,5 @@ def is_known_filesystem(filesystem: "FileSystem") -> bool:
         if type(filesystem.handler) is not RetryingPyFileSystemHandler:
             return False
         filesystem = filesystem.unwrap()
+
     return type(filesystem) in (fs.LocalFileSystem, fs.S3FileSystem)

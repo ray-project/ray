@@ -2,6 +2,7 @@ import functools
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+from ray.data._internal.datasource_v2.common.pushdown_utils import combine_predicates
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.logical.determinism import is_plain_arrow_schema
 from ray.data._internal.logical.interfaces import (
@@ -17,7 +18,6 @@ from ray.data.expressions import Expr
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from ray.data.context import DataContext
 
 __all__ = [
     "InputData",
@@ -76,7 +76,7 @@ class InputData(LogicalOperator, SourceOperator):
         # This operator isn't serializable because it contains ObjectRefs.
         return False
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         # Blocks with extension types can hold Python objects.
         return is_plain_arrow_schema(self.infer_schema())
 
@@ -174,6 +174,6 @@ class SharedSubplanInput(
         return self.predicate
 
     def apply_predicate(self, predicate_expr: Expr) -> "SharedSubplanInput":
-        if self.predicate is not None:
-            predicate_expr = self.predicate & predicate_expr
-        return replace(self, predicate=predicate_expr)
+        return replace(
+            self, predicate=combine_predicates(self.predicate, predicate_expr)
+        )

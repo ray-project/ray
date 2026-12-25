@@ -799,6 +799,7 @@ def _get_normalization_factor(op: SupportsClusterAutoscaling) -> float:
                 consumer.metrics.average_num_outputs_per_task
                 / consumer.metrics.average_num_inputs_per_task
             )
+
         factor += outputs_per_input * _get_normalization_factor(consumer)
 
     return factor

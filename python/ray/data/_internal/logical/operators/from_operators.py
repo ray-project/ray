@@ -17,8 +17,6 @@ from ray.types import ObjectRef
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from ray.data.context import DataContext
-
     ArrowTable = Union["pa.Table", bytes]
 
 __all__ = [
@@ -105,7 +103,7 @@ class AbstractFrom(LogicalOperator, SourceOperator, metaclass=abc.ABCMeta):
         # This operator isn't serializable because it contains ObjectRefs.
         return False
 
-    def is_deterministic(self, context: "DataContext") -> bool:
+    def is_deterministic(self) -> bool:
         # Blocks with extension types can hold Python objects.
         return is_plain_arrow_schema(self.infer_schema())
 

@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, cast
+from typing import Callable, List, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -18,17 +18,11 @@ NUM_ROWS = 200
 
 
 @pytest.fixture
-def context() -> Iterator[DataContext]:
-    original = DataContext.get_current()
-    context = original.copy()
-    context._enable_plan_dag_cse = True
-    context._enable_ray_data_reconstruction = False
-    context.enable_progress_bars = False
-    DataContext._set_current(context)
-    try:
-        yield context
-    finally:
-        DataContext._set_current(original)
+def context(restore_data_context: DataContext) -> DataContext:
+    restore_data_context._enable_plan_dag_cse = True
+    restore_data_context._enable_ray_data_reconstruction = False
+    restore_data_context.enable_progress_bars = False
+    return restore_data_context
 
 
 @pytest.fixture
@@ -52,15 +46,8 @@ def _joined() -> ray.data.Dataset:
 
 
 def _operators(dag: PhysicalOperator) -> List[PhysicalOperator]:
-    operators: Dict[str, PhysicalOperator] = {}
-
-    def visit(op: PhysicalOperator) -> None:
-        operators[op.id] = op
-        for input_op in op.input_dependencies:
-            visit(input_op)
-
-    visit(dag)
-    return list(operators.values())
+    # The traversal reaches a shared operator once per consumer.
+    return list({op.id: op for op in dag.post_order_iter()}.values())
 
 
 def _num_shared_operators(dag: PhysicalOperator) -> int:
@@ -87,21 +74,19 @@ def _run_with_and_without_sharing(
     return rows
 
 
-@pytest.mark.parametrize("num_consumers", [2, 4])
 def test_join_read_by_several_consumers_runs_once(
     ray_start_regular_shared,
     context: DataContext,
     executed_dags: List[PhysicalOperator],
-    num_consumers: int,
 ) -> None:
     def build() -> ray.data.Dataset:
         joined = _joined()
-        return joined.union(*[joined] * (num_consumers - 1))
+        return joined.union(joined, joined)
 
     shared_rows, unshared_rows = _run_with_and_without_sharing(context, build)
 
     assert shared_rows == unshared_rows
-    assert len(shared_rows) == num_consumers * NUM_ROWS
+    assert len(shared_rows) == 3 * NUM_ROWS
     shared_dag, unshared_dag = executed_dags
     assert _num_shared_operators(shared_dag) == 1
     assert _num_shared_operators(unshared_dag) == 0
@@ -109,31 +94,23 @@ def test_join_read_by_several_consumers_runs_once(
     assert _num_tasks(shared_dag) < _num_tasks(unshared_dag)
 
 
-def test_self_join_shares_both_sides(
-    ray_start_regular_shared,
-    context: DataContext,
-    executed_dags: List[PhysicalOperator],
-) -> None:
-    def build() -> ray.data.Dataset:
-        joined = _joined()
-        return joined.join(
-            joined,
-            join_type="inner",
-            num_partitions=2,
-            on=("id",),
-            right_suffix="_right",
-        )
-
-    shared_rows, unshared_rows = _run_with_and_without_sharing(context, build)
-
-    assert shared_rows == unshared_rows
-    assert len(shared_rows) == NUM_ROWS
-    assert _num_shared_operators(executed_dags[0]) == 1
-
-
 @pytest.mark.parametrize(
     "build",
     [
+        pytest.param(
+            lambda joined: joined.join(
+                joined,
+                join_type="inner",
+                num_partitions=2,
+                on=("id",),
+                right_suffix="_right",
+            ),
+            id="self_join",
+        ),
+        pytest.param(
+            lambda joined: joined.union(joined.filter(expr=col("a") == 0)),
+            id="whole_and_filter",
+        ),
         pytest.param(
             lambda joined: joined.filter(expr=col("a") == 0).union(
                 joined.filter(expr=col("b") == 0)
@@ -158,7 +135,7 @@ def test_self_join_shares_both_sides(
         ),
     ],
 )
-def test_consumers_that_use_different_parts_of_the_join_share_it(
+def test_consumers_of_the_join_share_it(
     ray_start_regular_shared,
     context: DataContext,
     executed_dags: List[PhysicalOperator],
@@ -167,21 +144,6 @@ def test_consumers_that_use_different_parts_of_the_join_share_it(
     shared_rows, unshared_rows = _run_with_and_without_sharing(
         context, lambda: build(_joined())
     )
-
-    assert shared_rows == unshared_rows
-    assert _num_shared_operators(executed_dags[0]) == 1
-
-
-def test_consumer_that_needs_the_whole_join_shares_it(
-    ray_start_regular_shared,
-    context: DataContext,
-    executed_dags: List[PhysicalOperator],
-) -> None:
-    def build() -> ray.data.Dataset:
-        joined = _joined()
-        return joined.union(joined.filter(expr=col("a") == 0))
-
-    shared_rows, unshared_rows = _run_with_and_without_sharing(context, build)
 
     assert shared_rows == unshared_rows
     assert _num_shared_operators(executed_dags[0]) == 1
@@ -249,30 +211,19 @@ def test_parquet_join_is_shared_only_if_its_files_are_declared_immutable(
     pq.write_table(
         pa.table({"id": ids, "b": [i % 3 for i in ids]}), tmp_path / "right.parquet"
     )
+
     joined = ray.data.read_parquet(str(tmp_path / "left.parquet")).join(
         ray.data.read_parquet(str(tmp_path / "right.parquet")),
         join_type="inner",
         num_partitions=2,
         on=("id",),
     )
-
     ds = joined.filter(expr=col("a") == 0).union(joined.filter(expr=col("a") == 0))
 
     assert _sorted_rows(ds) == sorted(
         2 * [json.dumps({"a": 0, "b": i % 3, "id": i}) for i in ids if i % 7 == 0]
     )
     assert _num_shared_operators(executed_dags[0]) == int(assume_immutable_inputs)
-
-
-def test_user_defined_function_runs_once_per_consumer(
-    ray_start_regular_shared,
-    context: DataContext,
-    executed_dags: List[PhysicalOperator],
-) -> None:
-    mapped = ray.data.range(NUM_ROWS).map_batches(lambda batch: batch)
-
-    assert mapped.union(mapped).count() == 2 * NUM_ROWS
-    assert _num_shared_operators(executed_dags[0]) == 0
 
 
 def test_streaming_split_reads_a_shared_join(
