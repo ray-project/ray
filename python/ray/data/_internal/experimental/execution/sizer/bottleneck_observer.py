@@ -85,6 +85,12 @@ _INPUT_WAIT_WINDOW_S = 60.0
 # The window must cover at least this many blocks per slot, for the same reason.
 _INPUT_WAIT_MIN_BLOCKS_PER_SLOT = 4
 
+# Seconds an op's recent peak looks back. See ``Snapshot.peak_unstarved_actors``.
+_PEAK_WINDOW_S = 60.0
+# The peak is the average of this fraction of the readings, highest first, so
+# that a single high reading does not set it alone.
+_PEAK_READINGS_FRACTION = 0.1
+
 
 @dataclass(frozen=True)
 class OpShareBreakdown:
@@ -159,6 +165,9 @@ class Snapshot(Generic[K]):
     # until it has two full windows. An idle downscale expects the same rise
     # again.
     unstarved_actors_rise: Dict[K, float] = field(default_factory=dict)
+    # How many actors' worth of slot time each op spent not starved in its
+    # busiest readings lately. An idle downscale keeps enough actors for it.
+    peak_unstarved_actors: Dict[K, float] = field(default_factory=dict)
     # Share of each op's slot time spent holding a task that was not computing
     # yet, so waiting for its input. An op is missing until it can be measured.
     input_wait: Dict[K, float] = field(default_factory=dict)
@@ -727,8 +736,8 @@ class BottleneckObserver:
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
-        # Each op's (tick time, actors not starved), back to the newest record
-        # at least ``window_s`` old. That record covers the previous window.
+        # Each op's (tick time, actors not starved) over the last
+        # ``_PEAK_WINDOW_S``.
         self._unstarved_actors: Dict["EAPMO", Deque[Tuple[float, float]]] = {}
         # Each op's cumulative (slot, held) seconds, and its totals at each tick,
         # back to the newest record at least ``_INPUT_WAIT_WINDOW_S`` old.
@@ -893,6 +902,10 @@ class BottleneckObserver:
         return replace(
             snapshot,
             unstarved_actors_rise=self._unstarved_actors_rise(),
+            peak_unstarved_actors={
+                op: _average_of_highest([actors for _, actors in history])
+                for op, history in self._unstarved_actors.items()
+            },
             input_wait=self._input_wait(),
         )
 
@@ -927,7 +940,8 @@ class BottleneckObserver:
 
     def _record_unstarved_actors(self) -> None:
         """Record how many actors' worth of slot time each op spent not
-        starved over its window."""
+        starved over its window, and drop the records older than
+        ``_PEAK_WINDOW_S``."""
         now = self._clock()
         for op, window in self._windows.items():
             unstarved_slots = window.unstarved_slots()
@@ -935,7 +949,7 @@ class BottleneckObserver:
                 continue
             history = self._unstarved_actors.setdefault(op, deque())
             history.append((now, unstarved_slots / op.actor_pool.slots_per_actor()))
-            while len(history) > 1 and history[1][0] <= now - self.window_s:
+            while history[0][0] < now - _PEAK_WINDOW_S:
                 history.popleft()
 
     def _unstarved_actors_rise(self) -> Dict["EAPMO", float]:
@@ -948,11 +962,21 @@ class BottleneckObserver:
             The rise per op, 0 if it fell. An op without a record from the
             previous window is missing.
         """
-        return {
-            op: max(0.0, history[-1][1] - history[0][1])
-            for op, history in self._unstarved_actors.items()
-            if history[-1][0] - history[0][0] >= self.window_s
-        }
+        rises: Dict["EAPMO", float] = {}
+        for op, history in self._unstarved_actors.items():
+            latest_t, latest = history[-1]
+            # The newest record that covers only the previous window.
+            previous = next(
+                (
+                    actors
+                    for t, actors in reversed(history)
+                    if latest_t - t >= self.window_s
+                ),
+                None,
+            )
+            if previous is not None:
+                rises[op] = max(0.0, latest - previous)
+        return rises
 
     def tick(self) -> Snapshot["EAPMO"]:
         """This tick's snapshot, logged once. Call once per sizer tick."""
@@ -970,6 +994,20 @@ class BottleneckObserver:
             ),
         )
         return snapshot
+
+
+def _average_of_highest(readings: Sequence[float]) -> float:
+    """Return the average of the highest ``_PEAK_READINGS_FRACTION`` of
+    ``readings``, and of at least one reading.
+
+    Args:
+        readings: At least one value, in any order.
+
+    Returns:
+        The average. With few readings, this is the highest one.
+    """
+    num_highest = max(1, round(len(readings) * _PEAK_READINGS_FRACTION))
+    return sum(sorted(readings, reverse=True)[:num_highest]) / num_highest
 
 
 def _display_names(

@@ -47,7 +47,8 @@ describes its new size (``Cooling``). A downscale keeps enough actors that
 the op stays below the busy share that upscales it, so it does not turn
 straight back into an upscale. An idle downscale also leaves room for work that is
 still arriving: if the op's work rose over the last window, it expects the same
-rise again.
+rise again. It also keeps enough actors for the op's busiest readings lately, so
+a short lull does not cost the op actors it needs again.
 
 ``SizingPolicy.decide`` runs ``wanted_change`` for every op, then grants upscales
 free capacity in priority order: min sizes first, then ops leaving Held this
@@ -509,6 +510,9 @@ class SizingPolicy:
                 op=op,
                 wasted=shares.starved,
                 expected_rise=snapshot.unstarved_actors_rise.get(op, 0.0),
+                # NOTE: Only an idle downscale counts the peak. A blocked op's
+                # peak can be more output than its consumer can take.
+                recent_peak=snapshot.peak_unstarved_actors.get(op, 0.0),
             ),
         )
 
@@ -633,6 +637,7 @@ def _downscale_floor(
     op: "ExperimentalActorPoolMapOperator",
     wasted: float,
     expected_rise: float = 0.0,
+    recent_peak: float = 0.0,
 ) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
     enough to upscale again.
@@ -653,9 +658,13 @@ def _downscale_floor(
     the next window. For example, 10 actors with ``wasted = 0.4`` do 6 actors'
     worth of work. If that is up 2 from the window before, expect 8, which
     floors at 9 actors rather than 7.
+
+    ``recent_peak`` is the most useful work, in actors, the op did lately. The
+    floor keeps enough actors for it too. With a peak of 9, the same 10 actors
+    floor at 10, so the op keeps its size.
     """
     size = op.actor_pool.committed_size()
-    useful = size * (1.0 - wasted) + expected_rise
+    useful = max(size * (1.0 - wasted) + expected_rise, recent_peak)
     return math.ceil(useful / _UPSCALE_BUSY_SHARE)
 
 
