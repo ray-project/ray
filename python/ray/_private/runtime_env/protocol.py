@@ -1,11 +1,13 @@
+import hashlib
 import os
 import re
 import shutil
 from ipaddress import ip_address
+from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ray._common.runtime_env_uri import Protocol
+from ray._common.runtime_env_uri import Protocol, split_uri_sha256
 
 RAY_RUNTIME_ENV_HTTP_USER_AGENT_ENV_VAR = "RAY_RUNTIME_ENV_HTTP_USER_AGENT"
 RAY_RUNTIME_ENV_BEARER_TOKEN_ENV_VAR = "RAY_RUNTIME_ENV_BEARER_TOKEN"
@@ -274,7 +276,7 @@ class ProtocolsProvider:
                 + cls._MISSING_DEPENDENCIES_WARNING
             )
 
-        def open_file(uri, mode, *, transport_params=None):
+        def open_file(uri, mode, *, transport_params=None, **kwargs):
             params = {
                 "headers": cls._http_headers(),
                 "timeout": 60,
@@ -298,12 +300,14 @@ class ProtocolsProvider:
                         + cls._MISSING_DEPENDENCIES_WARNING
                     ) from exc
                 params["kerberos"] = True
-            return smart_open_open(uri, mode, transport_params=params)
+            return smart_open_open(uri, mode, transport_params=params, **kwargs)
 
         return open_file, None
 
     @classmethod
-    def download_remote_uri(cls, protocol: str, source_uri: str, dest_file: str):
+    def download_remote_uri(
+        cls, protocol: str, source_uri: str, dest_file: str
+    ) -> None:
         """Download file from remote URI to destination file.
 
         Args:
@@ -313,9 +317,12 @@ class ProtocolsProvider:
 
         Raises:
             ImportError: If required dependencies for the protocol are not installed.
-            ValueError: If the HTTP authentication settings are invalid or conflict.
+            ValueError: If an optional URI SHA-256 pin is invalid or doesn't match
+                the downloaded archive bytes, or if the HTTP authentication settings
+                are invalid or conflict.
         """
         assert protocol in cls.get_remote_protocols()
+        source_uri, expected_sha256 = split_uri_sha256(source_uri)
 
         tp = None
         open_file = None
@@ -346,9 +353,34 @@ class ProtocolsProvider:
                     + cls._MISSING_DEPENDENCIES_WARNING
                 )
 
-        with open_file(source_uri, "rb", transport_params=tp) as fin:
-            with open(dest_file, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
+        if expected_sha256 is None:
+            with open_file(source_uri, "rb", transport_params=tp) as fin:
+                with open(dest_file, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            return
+
+        open_kwargs = {}
+        if protocol not in ("file", "abfss"):
+            # Hash the stored archive, not smart_open's decompressed stream.
+            open_kwargs["compression"] = "disable"
+
+        with TemporaryDirectory(dir=os.path.dirname(dest_file)) as staging:
+            download_file = os.path.join(staging, "archive")
+            digest = hashlib.sha256()
+            with open_file(
+                source_uri, "rb", transport_params=tp, **open_kwargs
+            ) as fin, open(download_file, "wb") as fout:
+                while chunk := fin.read(1024 * 1024):
+                    digest.update(chunk)
+                    fout.write(chunk)
+
+            actual_sha256 = digest.hexdigest()
+            if actual_sha256 != expected_sha256:
+                raise ValueError(
+                    "Runtime environment archive SHA-256 mismatch: "
+                    + f"expected {expected_sha256}, got {actual_sha256}"
+                )
+            os.replace(download_file, dest_file)
 
 
 def _download_remote_uri(self, source_uri, dest_file):

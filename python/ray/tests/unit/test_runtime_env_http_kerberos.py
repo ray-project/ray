@@ -1,5 +1,6 @@
 """Exercise the HTTP transport without requiring a KDC or a Ray cluster."""
 
+import hashlib
 import io
 import ssl
 import sys
@@ -123,12 +124,13 @@ def test_download_without_kerberos(
     )
 
 
+@pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("scheme", ["https", "http"])
 @pytest.mark.parametrize(
     "host", ["files.example.org", "gateway.example.org", "vip.example.org"]
 )
 def test_configured_httpfs_host(
-    tmp_path, monkeypatch, kerberos, http_transport, host, scheme
+    tmp_path, monkeypatch, kerberos, http_transport, host, scheme, pinned
 ):
     hosts = " FILES.example.org, gateway.example.org "
     monkeypatch.setenv(
@@ -137,6 +139,8 @@ def test_configured_httpfs_host(
     uri = PACKAGE_URI.replace("https:", scheme + ":").replace("files.example.org", host)
     routes, sent = http_transport
     routes[uri] = (200, {}, b"package")
+    if pinned:
+        uri += "#sha256=" + hashlib.sha256(b"package").hexdigest()
 
     assert download(tmp_path, uri) == b"package"
     assert len(sent) == len(kerberos) == 1
