@@ -988,6 +988,14 @@ class DataContext:
             with ``retry_exceptions``), a failed attempt emits no rows, so the rerun
             produces each row once. This option can be useful to prevent a
             long-running job from failing due to a small number of bad blocks.
+        _enable_plan_dag_cse: Run a deterministic join subplan once when several
+            consumers in the same execution read it, and stream its output to
+            each of them, instead of running it once per consumer. Disabled by
+            default.
+        _plan_dag_cse_assume_immutable_inputs: Assert that external files used by a
+            shared subplan are immutable and their reads are deterministic and free
+            of side effects throughout the execution. Without this assertion
+            external file inputs are not shared.
         log_internal_stack_trace: Whether to write the full Ray Data/Ray Core
             internal code stack frames to the Ray Data log file when logging a
             user-code error. These internal frames are always omitted from
@@ -1370,6 +1378,8 @@ class DataContext:
         float
     ] = DEFAULT_OUTPUT_BACKPRESSURE_GUARD_RELEASE_INTERVAL_S
     max_errored_blocks: int = DEFAULT_MAX_ERRORED_BLOCKS
+    _enable_plan_dag_cse: bool = False
+    _plan_dag_cse_assume_immutable_inputs: bool = False
     execution_no_progress_timeout_s: float = DEFAULT_EXECUTION_NO_PROGRESS_TIMEOUT_S
     log_internal_stack_trace: bool = DEFAULT_LOG_INTERNAL_STACK_TRACE
     raise_original_map_exception: bool = DEFAULT_RAY_DATA_RAISE_ORIGINAL_MAP_EXCEPTION

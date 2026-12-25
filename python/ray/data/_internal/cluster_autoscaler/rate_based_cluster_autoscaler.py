@@ -782,28 +782,24 @@ def _get_normalization_factor(op: SupportsClusterAutoscaling) -> float:
     # NOTE: This will recompute values if you call this method with operators in the
     # same path. The logic is much simpler this way, and the number of operators is
     # small, so we accept the extra work instead of doing a single-pass version.
-    factor: float = 1
-    while op.output_dependencies:
-        assert len(op.output_dependencies) == 1, (
-            f"Expected exactly 1 output dependency for {op}, "
-            f"got {len(op.output_dependencies)}"
-        )
-        op = op.output_dependencies[0]
-
+    #
+    # An operator with several consumers hands each of them every block, so its
+    # contribution is the sum over its consumers.
+    factor: float = 0
+    for consumer in op.output_dependencies:
+        outputs_per_input: float = 1
         if (
-            op.metrics.average_num_outputs_per_task is None
-            or op.metrics.average_num_outputs_per_task == 0
-            or op.metrics.average_num_inputs_per_task is None
-            or op.metrics.average_num_inputs_per_task == 0
-        ):
             # Skip operators with unknown or degenerate values. None means no tasks
             # have finished yet; 0 means tasks ran but produced or consumed no data
             # (e.g. a task that filters rows might produce 0 output blocks).
-            continue
+            consumer.metrics.average_num_outputs_per_task
+            and consumer.metrics.average_num_inputs_per_task
+        ):
+            outputs_per_input = (
+                consumer.metrics.average_num_outputs_per_task
+                / consumer.metrics.average_num_inputs_per_task
+            )
 
-        factor *= (
-            op.metrics.average_num_outputs_per_task
-            / op.metrics.average_num_inputs_per_task
-        )
+        factor += outputs_per_input * _get_normalization_factor(consumer)
 
     return factor

@@ -13,6 +13,11 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
     SupportsPartitionPruning,
 )
+from ray.data._internal.logical.determinism import (
+    is_deterministic_expr,
+    is_known_filesystem,
+    is_plain_arrow_schema,
+)
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePushdown,
@@ -396,6 +401,37 @@ class ReadFiles(
             self.scanner, (SupportsFilterPushdown, SupportsPartitionPruning)
         )
 
+    def is_deterministic(self) -> bool:
+        from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
+            ParquetScanner,
+        )
+        from ray.data.datasource.partitioning import Partitioning
+
+        scanner = self.scanner
+        if (
+            type(scanner) is not ParquetScanner
+            or self.block_udf is not None
+            or scanner.synthesized_columns
+            or not is_known_filesystem(scanner.filesystem)
+            or not is_plain_arrow_schema(scanner.schema)
+        ):
+            return False
+
+        partitioning = scanner.partitioning
+        if partitioning is not None and (
+            type(partitioning) is not Partitioning
+            or any(
+                field_type not in (int, float, str, bool)
+                for field_type in (partitioning.field_types or {}).values()
+            )
+        ):
+            return False
+
+        return all(
+            predicate is None or is_deterministic_expr(predicate)
+            for predicate in (scanner.predicate, scanner.partition_predicate)
+        )
+
     def supports_arithmetic_pushdown(self) -> bool:
         # Readers type it with the read schema; partition pruning uses Ray's evaluator.
         return True
@@ -572,6 +608,24 @@ class ListFiles(LogicalOperator, SourceOperator):
 
     def output_data(self) -> Optional[list]:
         return None
+
+    def is_deterministic(self) -> bool:
+        from ray.data._internal.datasource_v2.common.online_bin_packer import (
+            OnlineBinPacker,
+        )
+        from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
+            FooterFileIndexer,
+        )
+
+        return (
+            self.partition_filter is None
+            and self.partition_pruner is None
+            and self.shuffle_config_factory() is None
+            and is_known_filesystem(self.filesystem)
+            and type(self.file_indexer) is FooterFileIndexer
+            and type(self.file_partitioner) in (type(None), OnlineBinPacker)
+            and (self.predicate is None or is_deterministic_expr(self.predicate))
+        )
 
     def infer_schema(self) -> Optional["pa.Schema"]:
         # ``FileManifest`` columns are fixed: __path, __file_size.

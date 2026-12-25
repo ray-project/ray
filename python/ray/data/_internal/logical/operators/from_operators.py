@@ -4,6 +4,7 @@ from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Union
 
 from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
+from ray.data._internal.logical.determinism import is_plain_arrow_schema
 from ray.data._internal.logical.interfaces import LogicalOperator, SourceOperator
 from ray.data._internal.util import unify_ref_bundles_schema
 from ray.data.block import (
@@ -101,6 +102,10 @@ class AbstractFrom(LogicalOperator, SourceOperator, metaclass=abc.ABCMeta):
     def is_lineage_serializable(self) -> bool:
         # This operator isn't serializable because it contains ObjectRefs.
         return False
+
+    def is_deterministic(self) -> bool:
+        # Blocks with extension types can hold Python objects.
+        return is_plain_arrow_schema(self.infer_schema())
 
 
 class FromItems(AbstractFrom):

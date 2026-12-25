@@ -69,6 +69,59 @@ Many {class}`~ray.data.DataContext` options are for advanced use cases or debugg
 
 For more details on each of the preceding options, see {class}`~ray.data.DataContext`.
 
+(experimental-plan-dag-cse)=
+
+### Share a repeated subplan experimentally
+
+`DataContext._enable_plan_dag_cse` is an experimental option that's off by default.
+When several consumers in one execution read the same intermediate dataset, Ray Data
+runs an eligible subplan once and streams its output to every consumer, instead of
+running it once per consumer. The whole plan still runs in one streaming execution,
+and Ray Data doesn't materialize the shared output.
+
+For example, the following query runs the join once for both branches of the union:
+
+```python
+import ray
+from ray.data.expressions import col
+
+ctx = ray.data.DataContext.get_current()
+ctx._enable_plan_dag_cse = True
+
+suppliers = ray.data.from_items([{"id": 1, "price": 10}, {"id": 2, "price": 20}])
+regions = ray.data.from_items([{"id": 1, "region": "west"}, {"id": 2, "region": "east"}])
+joined = suppliers.join(regions, join_type="inner", num_partitions=2, on=("id",))
+result = joined.union(joined.filter(expr=col("price") < 15))
+rows = result.take_all()
+```
+
+Ray Data shares a subplan when the same intermediate dataset, such as `joined` in the example, appears more than once in the query. A subplan that you build twice from the same inputs runs once for each time you build it.
+
+The shared subplan produces the rows and columns that at least one consumer uses:
+
+- If consumers select different columns, the subplan produces every column that a consumer selects.
+- If every consumer filters the subplan's output, the subplan keeps the rows that pass at least one consumer's filter.
+- A consumer that uses fewer rows or columns than the subplan produces, as the second branch in the example does, applies its own filter and column selection to what it reads.
+
+A subplan is eligible when it contains an inner join and only reads in-memory inputs,
+selects columns, and filters with column expressions. Ray Data doesn't assume that
+user-defined functions are deterministic, so it never shares them. External Parquet
+sources require `_plan_dag_cse_assume_immutable_inputs=True`.
+
+Sharing runs fewer tasks, which doesn't always make a query faster. A query whose consumers each filter the join down to a small part can run slower with sharing than without it.
+
+Sharing has three costs:
+
+- A consumer that reads more slowly than the others keeps the blocks that it hasn't
+  read yet in the object store. These blocks count against the shared operator's
+  budget, so backpressure applies as usual.
+- Ray Data doesn't fuse a consumer's operators into a shared subplan. A consumer that
+  starts with an expensive map can run slower than it does without sharing.
+- If consumers filter on columns from different inputs of the join, Ray Data can't apply either filter before the shared join. The join then produces rows that each consumer's own copy would've skipped.
+
+Checkpointing, lineage reconstruction, executions that set `max_errored_blocks`, and
+the actor-only backend keep one copy of the subplan per consumer.
+
 (job-level-checkpointing)=
 
 ### Configure job-level checkpointing

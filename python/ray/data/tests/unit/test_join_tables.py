@@ -116,6 +116,148 @@ def test_join_tables_right_outer_keeps_coalesced_key_when_left_shares_name(paylo
     )
 
 
+@pytest.mark.parametrize(
+    "join_type", [JoinType.INNER, JoinType.RIGHT_OUTER, JoinType.FULL_OUTER]
+)
+@pytest.mark.parametrize(
+    "left_suffix,right_suffix,extra_left",
+    [("_left", None, False), (None, "_right", False), (None, "_right", True)],
+)
+def test_join_tables_payload_named_like_other_sides_key(
+    join_type, left_suffix, right_suffix, extra_left
+):
+    left_data = {"id": [1, 2]}
+    if extra_left:
+        left_data["id_right"] = [100, 200]
+
+    results = []
+    for payload in ([10, 30], [{"value": 10}, {"value": 30}]):
+        joined = join_tables(
+            pa.table(left_data),
+            pa.table({"rid": [1, 3], "id": payload}),
+            join_type=join_type,
+            left_key_col_names=("id",),
+            right_key_col_names=("rid",),
+            left_columns_suffix=left_suffix,
+            right_columns_suffix=right_suffix,
+        )
+        results.append(joined.to_pylist())
+
+    # A struct payload is set aside during the join; a scalar one isn't.
+    scalar, struct = results
+    for row in struct:
+        for key, value in row.items():
+            if isinstance(value, dict):
+                row[key] = value["value"]
+    assert sorted(scalar, key=str) == sorted(struct, key=str)
+
+
+@pytest.mark.parametrize("payload", [10, {"value": 10}], ids=["scalar", "struct"])
+@pytest.mark.parametrize("extra_side", ["left", "right"])
+def test_join_tables_fallback_suffix_collides_with_existing_column(extra_side, payload):
+    left = {"id": [1]}
+    right = {"rid": [1], "id": [payload]}
+    (left if extra_side == "left" else right)["id_right"] = [100]
+
+    with pytest.raises(pl.exceptions.DuplicateError):
+        join_tables(
+            pa.table(left),
+            pa.table(right),
+            join_type=JoinType.INNER,
+            left_key_col_names=("id",),
+            right_key_col_names=("rid",),
+            left_columns_suffix="_left",
+        )
+
+
+@pytest.mark.parametrize("payload", [10, {"value": 10}], ids=["scalar", "struct"])
+def test_join_tables_left_suffix_creates_right_collision(payload):
+    joined = join_tables(
+        pa.table({"id": [1], "v": [payload]}),
+        pa.table({"rid": [1], "v": [20], "v_left": [30]}),
+        join_type=JoinType.INNER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+        left_columns_suffix="_left",
+    )
+
+    assert joined.to_pylist() == [
+        {"id": 1, "v_left": payload, "v": 20, "v_left_right": 30}
+    ]
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("kind", ["index", "condition"])
+@pytest.mark.parametrize("payload", [10, {"value": 10}], ids=["scalar", "struct"])
+def test_join_payload_named_like_internal_column(side, kind, payload):
+    name = (
+        f"__rd_index_level_{side}__"
+        if kind == "index"
+        else "__ray_join_condition_key_0__"
+    )
+    left = {"id": [1], "x": [7]}
+    right = {"rid": [1], "y": [7]}
+    (left if side == "left" else right)[name] = [payload]
+
+    has_condition = kind == "condition"
+    result = join_tables(
+        pa.table(left),
+        pa.table(right),
+        join_type=JoinType.INNER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+        left_condition_key_col_names=("x",) if has_condition else (),
+        right_condition_key_col_names=("y",) if has_condition else (),
+    )
+
+    assert result.to_pylist() == [{"id": 1, "x": 7, "y": 7, name: payload}]
+
+
+def test_join_internal_names_avoid_suffixed_user_columns():
+    index_name = "__rd_index_level_left__"
+    condition_name = "__ray_join_condition_key_0__"
+    left = pa.table(
+        {
+            "id": [1],
+            "x": [7],
+            index_name: [{"value": 10}],
+            condition_name: [{"value": 20}],
+        }
+    )
+    right = pa.table(
+        {
+            "rid": [1],
+            "y": [7],
+            index_name: [{"value": 30}],
+            condition_name: [{"value": 40}],
+        }
+    )
+
+    result = join_tables(
+        left,
+        right,
+        join_type=JoinType.INNER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+        left_columns_suffix="_1",
+        right_columns_suffix="_r",
+        left_condition_key_col_names=("x",),
+        right_condition_key_col_names=("y",),
+    )
+
+    assert result.to_pylist() == [
+        {
+            "id": 1,
+            "x": 7,
+            "y": 7,
+            f"{index_name}_1": {"value": 10},
+            f"{index_name}_r": {"value": 30},
+            f"{condition_name}_1": {"value": 20},
+            f"{condition_name}_r": {"value": 40},
+        }
+    ]
+
+
 @pytest.fixture
 def nested_join_tables():
     return (
@@ -231,7 +373,7 @@ def make_logical_join():
         left_on=("id",),
         right_on=("id",),
         left_suffix="_l",
-        right_suffix="_r"
+        right_suffix="_r",
     ):
         return Join(
             _SchemaInput(left_schema),
@@ -245,6 +387,14 @@ def make_logical_join():
         )
 
     return make_join
+
+
+def test_join_infers_its_schema_once(make_logical_join):
+    schema = pa.schema([("id", pa.int64()), ("v", pa.int64())])
+    join = make_logical_join(schema, schema)
+
+    # Inference builds a new schema object, so the same object means no rerun.
+    assert join.infer_schema() is join.infer_schema()
 
 
 def test_join_tables_explicit_suffix_allows_payload_filter_pushdown(make_logical_join):

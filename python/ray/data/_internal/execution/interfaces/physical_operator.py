@@ -924,6 +924,15 @@ class PhysicalOperator(Operator):
             assert isinstance(input_op, PhysicalOperator), input_op
             input_op._output_dependencies.append(self)
 
+    def read_input_from(self, input_index: int, input_op: "PhysicalOperator") -> None:
+        """Read input ``input_index`` from ``input_op``, as one more consumer of it.
+
+        Connects operators that were planned as separate trees. Must be called
+        before execution starts.
+        """
+        self._input_dependencies[input_index] = input_op
+        self._wire_output_deps([input_op])
+
     def set_logical_operators(
         self,
         *logical_ops: LogicalOperator,

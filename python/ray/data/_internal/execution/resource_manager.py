@@ -10,6 +10,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Tuple,
 )
 
 from ray._common.utils import env_bool, env_float
@@ -69,6 +70,28 @@ def terminal_operator_from_topology(topology: "Topology") -> PhysicalOperator:
         "Expected exactly one terminal operator in topology, found "
         f"{len(sinks)}: {sinks!r}"
     )
+
+
+def _walk_downstream(
+    op: PhysicalOperator, is_eligible: Callable[[PhysicalOperator], bool]
+) -> Iterable[Tuple[PhysicalOperator, bool]]:
+    """Yield each operator downstream of ``op`` and whether it's eligible.
+
+    Doesn't go past an eligible operator.
+    """
+    # Paths from an operator with several consumers can rejoin downstream.
+    seen = {op}
+    stack = op.output_dependencies[::-1]
+    while stack:
+        next_op = stack.pop()
+        if next_op in seen:
+            continue
+        seen.add(next_op)
+
+        eligible = is_eligible(next_op)
+        yield next_op, eligible
+        if not eligible:
+            stack.extend(reversed(next_op.output_dependencies))
 
 
 class ResourceManager:
@@ -491,10 +514,9 @@ class ResourceManager:
           - "cur_map->downstream_map" will return an empty list.
           - "cur_map->limit1->limit2->downstream_map" will return [limit1, limit2].
         """
-        for next_op in op.output_dependencies:
-            if not self.is_op_eligible(next_op):
+        for next_op, eligible in _walk_downstream(op, self.is_op_eligible):
+            if not eligible:
                 yield next_op
-                yield from self._get_downstream_ineligible_ops(next_op)
 
     def get_downstream_eligible_ops(
         self, op: PhysicalOperator
@@ -506,11 +528,9 @@ class ResourceManager:
           - "cur_map->downstream_map" will return [downstream_map].
           - "cur_map->limit1->limit2->downstream_map" will return [downstream_map].
         """
-        for next_op in op.output_dependencies:
-            if self.is_op_eligible(next_op):
+        for next_op, eligible in _walk_downstream(op, self.is_op_eligible):
+            if eligible:
                 yield next_op
-            else:
-                yield from self.get_downstream_eligible_ops(next_op)
 
     def max_task_output_bytes_to_read(self, op: PhysicalOperator) -> Optional[int]:
         if self._op_resource_allocator is not None:

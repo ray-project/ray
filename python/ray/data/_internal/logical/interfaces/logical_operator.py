@@ -134,6 +134,17 @@ class LogicalOperator(Operator, ABC):
         """
         return BlockMetadata(None, None, None, None)
 
+    def is_deterministic(self) -> bool:
+        """Returns whether this operator yields the same rows from the same inputs
+        on every run, and has no side effects.
+
+        A file read may assume that its files don't change between runs.
+
+        Only such an operator can run once for several consumers instead of once
+        per consumer. An operator is taken not to be, unless it says otherwise.
+        """
+        return False
+
     def is_lineage_serializable(self) -> bool:
         """Returns whether the lineage of this operator can be serialized.
 
