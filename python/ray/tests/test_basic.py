@@ -484,6 +484,21 @@ def test_submit_api(shutdown_only):
     assert ray.get([id1, id2, id3, id4]) == [0, 1, "test", 2]
 
 
+@pytest.mark.parametrize("output", [1, None])
+def test_num_returns_mismatch_with_single_value(ray_start_regular, output):
+    """Regression test for https://github.com/ray-project/ray/issues/60251."""
+
+    @ray.remote(num_returns=2)
+    def f():
+        return output
+
+    expected = (
+        f"Task returned 1 object of type {type(output).__name__}, but num_returns=2."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        ray.get(f.remote()[0])
+
+
 def test_invalid_arguments():
     def f():
         return 1

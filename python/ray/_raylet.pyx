@@ -2426,11 +2426,20 @@ cdef void execute_task(
 
             if (returns[0].size() > 0
                     and not inspect.isgenerator(outputs)
-                    and not inspect.isasyncgen(outputs)
-                    and len(outputs) != int(returns[0].size())):
-                raise ValueError(
-                    "Task returned {} objects, but num_returns={}.".format(
-                        len(outputs), returns[0].size()))
+                    and not inspect.isasyncgen(outputs)):
+                try:
+                    num_outputs = len(outputs)
+                except TypeError:
+                    # With num_returns > 1 the task must return a sequence,
+                    # but it returned a single value, like an int or None.
+                    raise ValueError(
+                        "Task returned 1 object of type {}, but num_returns={}."
+                        .format(type(outputs).__name__, returns[0].size())
+                    ) from None
+                if num_outputs != int(returns[0].size()):
+                    raise ValueError(
+                        "Task returned {} objects, but num_returns={}.".format(
+                            num_outputs, returns[0].size()))
 
             # Store the outputs in the object store.
             with core_worker.profile_event(b"task:store_outputs"):
