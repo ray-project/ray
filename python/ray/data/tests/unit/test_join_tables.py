@@ -131,6 +131,18 @@ def test_join_tables_full_outer_with_one_row_per_side_and_asymmetric_keys():
     ]
 
 
+def test_join_tables_full_outer_rejects_int64_and_uint64_keys():
+    """Floats would hold both types, but round large keys."""
+    with pytest.raises(ValueError, match="Cast them to one type first"):
+        join_tables(
+            pa.table({"id": pa.array([2**60 + 1], pa.int64())}),
+            pa.table({"id": pa.array([2**60 + 3], pa.uint64())}),
+            join_type=JoinType.FULL_OUTER,
+            left_key_col_names=("id",),
+            right_key_col_names=("id",),
+        )
+
+
 @pytest.fixture
 def nested_join_tables():
     return (

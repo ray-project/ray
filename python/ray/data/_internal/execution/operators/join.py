@@ -396,8 +396,8 @@ def _join_tables_iter(
     if join_type is JoinType.FULL_OUTER:
         # TODO: use Polars' full join once Ray Data requires Polars 2.0. Before
         # that, no ``maintain_order`` fixes the order of a full join.
-        left_names = left_df.collect_schema().names()
-        right_names = right_df.collect_schema().names()
+        left_schema, right_schema = left_df.collect_schema(), right_df.collect_schema()
+        left_names, right_names = left_schema.names(), right_schema.names()
         right_renames = {n: n + right_suffix for n in right_names if n in left_names}
         right_renames.update(zip(right_on, left_on))
         right_only = right_df.join(
@@ -407,6 +407,15 @@ def _join_tables_iter(
             right_on=left_on,
             maintain_order="left",
         ).select(pl.col(n).alias(right_renames.get(n, n)) for n in right_names)
+        for left_key, right_key in zip(left_key_col_names, right_key_col_names):
+            types = left_schema[left_key], right_schema[right_key]
+            # No integer type holds both, and ``concat`` would round them to floats.
+            if pl.UInt64 in types and any(t.is_signed_integer() for t in types):
+                raise ValueError(
+                    f"A full outer join can't combine the keys {left_key!r} "
+                    f"({types[0]}) and {right_key!r} ({types[1]}). Cast them to one "
+                    "type first."
+                )
         joined = pl.concat([joined, right_only], how="diagonal_relaxed")
 
     if join_type not in (JoinType.FULL_OUTER, JoinType.RIGHT_OUTER):
