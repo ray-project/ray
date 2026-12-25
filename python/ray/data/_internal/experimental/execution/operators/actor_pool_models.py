@@ -290,10 +290,12 @@ class _ExperimentalActorState:
 
 
 # Scheduling rank used by both the per-node (locality) heap and the global
-# fallback heap. Lower is preferred. Sort order: ascending
-# ``num_tasks_in_flight``, ``latest_task_submission_ts`` (less-loaded actor
-# first, where tiebreaks are handled by the earliest latest_task_submission_ts).
+# fallback heap. Lower is preferred. Sort order: actors not output-backpressured
+# first, then ascending ``num_tasks_in_flight``, ``latest_task_submission_ts``
+# (less-loaded actor first, where tiebreaks are handled by the earliest
+# latest_task_submission_ts).
 @dataclass(order=True)
 class _ExperimentalActorRank:
+    output_backpressured: bool
     num_tasks_in_flight: int
     latest_task_submission_ts: float

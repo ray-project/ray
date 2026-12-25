@@ -6,13 +6,14 @@
 - **Actor selection**: prefers an actor on the bundle's producing node
   (per-node locality heaps) and falls back to the globally least-loaded actor
   (``_ExperimentalActorRank``: fewest tasks in flight, earliest last
-  submission).
+  submission). Picks an output-backpressured actor only if no other actor can
+  take the task.
 
 - **Per-actor budgets**: on the input side, an actor accepts tasks while it
-  has fewer in flight than ``tasks_in_flight_limit``
-  (``_is_available_for_scheduling``). On the output side each actor carries
-  bytes/blocks budgets that bound how much of its generator output may be
-  pulled; the bytes budget is derived per node from object-store capacity,
+  has fewer in flight than ``tasks_in_flight_limit``, or than its slots while
+  it is output-backpressured (``_is_available_for_scheduling``). On the output
+  side each actor carries bytes/blocks budgets that bound how much of its
+  generator output may be pulled; the bytes budget is derived per node from object-store capacity,
   clamped into
   [``PER_ACTOR_OBJECT_STORE_MIN_BYTES``, ``PER_ACTOR_OBJECT_STORE_MAX_BYTES``],
   and can be raised at runtime by ``grant_backpressure_deadlock_headroom`` -- the deadlock
@@ -386,11 +387,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         whether the actor is output-backpressured, which it has just worked
         out: computing the pull budget is the costly part.
 
-        A DRAINING actor never may (the draining gate), nor may an
-        output-backpressured one: its outputs cannot move, so a new task could
-        not emit, and it only lengthens the actor's drain. Otherwise the actor
-        is admitted while it has fewer tasks in flight than the pool's limit
-        (``tasks_in_flight_limit``).
+        A DRAINING actor never may (the draining gate). An
+        output-backpressured one may only fill its free slots: a task there
+        prepares its first outputs, ready to pull once the budget frees up. A
+        task queued behind a full slot could not start, and would only lengthen
+        the actor's drain. Any other actor is admitted while it has fewer tasks
+        in flight than the pool's limit (``tasks_in_flight_limit``).
 
         The heaps cache this answer. It changes when the actor's task count or
         status changes, when its outputs are pulled or consumed, and when an
@@ -403,9 +405,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         if state.status == ActorStatus.DRAINING:
             return False
+        limit = self._max_tasks_in_flight_limit
         if output_backpressured:
-            return False
-        return state.num_tasks_in_flight < self._max_tasks_in_flight_limit
+            limit = min(limit, self.slots_per_actor())
+        return state.num_tasks_in_flight < limit
 
     def tasks_in_flight_limit(self) -> int:
         """Return the most tasks each actor may have in flight now.
@@ -553,6 +556,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             state, output_backpressured=output_backpressured
         ):
             rank = _ExperimentalActorRank(
+                output_backpressured=output_backpressured,
                 num_tasks_in_flight=state.num_tasks_in_flight,
                 latest_task_submission_ts=state.latest_task_submission_ts,
             )
@@ -837,22 +841,26 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             ``None``.
         """
 
-        # Locality path first: prefer an actor on a node that already holds
-        # the bundle's blocks.
-        if bundle is not None and actor_locality_enabled:
-            target_actor = self._find_actor_with_locality(bundle)
-            if target_actor is not None:
-                return target_actor
-
-        # Fallback (non-local) path: pick the actor with the lowest rank.
-        # Both heaps share the ``_is_available_for_scheduling`` membership
-        # gate, so an empty fallback heap means no actor anywhere has capacity.
+        # The actor with the lowest rank on any node. Both heaps share the
+        # ``_is_available_for_scheduling`` membership gate, so an empty
+        # fallback heap means no actor anywhere has capacity.
         if not self._available_actors_to_tasks_fallback_heap:
             return None
         (
             fallback_actor,
-            _fallback_rank,
+            fallback_rank,
         ) = self._available_actors_to_tasks_fallback_heap.peekitem()
+
+        # Locality path first: prefer an actor on a node that already holds
+        # the bundle's blocks. An output-backpressured actor ranks last, so if
+        # the lowest rank is one, every available actor is.
+        if bundle is not None and actor_locality_enabled:
+            target_actor = self._find_actor_with_locality(
+                bundle, allow_backpressured=fallback_rank.output_backpressured
+            )
+            if target_actor is not None:
+                return target_actor
+
         return fallback_actor
 
     @override
@@ -1727,7 +1735,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         else:
             self.committed_usage_by_node[node_id] = remaining
 
-    def _find_actor_with_locality(self, bundle: RefBundle) -> Optional[ActorHandle]:
+    def _find_actor_with_locality(
+        self, bundle: RefBundle, *, allow_backpressured: bool
+    ) -> Optional[ActorHandle]:
         """Find an alive actor on the most-preferred node for the bundle.
 
         Preferred nodes are visited in descending order of on-node bytes; for
@@ -1736,6 +1746,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         Args:
             bundle: The bundle to find an actor for.
+            allow_backpressured: Whether to return an output-backpressured
+                actor. If False, skip the nodes that only have those.
 
         Returns:
             The locality-preferred actor, or None if no preferred node has any
@@ -1751,7 +1763,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             node_heap = self._alive_node_to_available_actor_heap.get(node_id)
             if not node_heap:
                 continue
-            actor, _ = node_heap.peekitem()
+            actor, rank = node_heap.peekitem()
+            if rank.output_backpressured and not allow_backpressured:
+                continue
             return actor
 
         return None
