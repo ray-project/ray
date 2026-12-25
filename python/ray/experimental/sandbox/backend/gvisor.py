@@ -1,4 +1,5 @@
 import collections
+import dataclasses
 import fcntl
 import functools
 import glob
@@ -35,6 +36,7 @@ from ray.experimental.sandbox._internal import cdi, egress_guard, overlayfs
 from ray.experimental.sandbox._internal.cgroup import (
     SandboxCgroup,
     SandboxCgroupManager,
+    pids_limit,
     wrap_command,
 )
 from ray.experimental.sandbox._internal.image_utils import (
@@ -681,12 +683,39 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     "util-linux, and nftables on the node image."
                 )
 
+    def check_resources(
+        self, cpu: float = 0.0, memory: Union[str, int, float] = 0
+    ) -> None:
+        """Reject resource limits this node can't enforce, before any pull.
+
+        Checks the node's cgroups for the sandboxes that create puts in one:
+        those with limits, and on a node that sets RAY_SANDBOX_PIDS_MAX,
+        every sandbox.
+
+        Args:
+            cpu: CPU limit to enforce. Zero means no limit.
+            memory: Memory limit to enforce, such as "512Mi". Zero means none.
+        """
+        config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
+        memory_bytes = parse_memory_bytes(config.memory) or 0
+        if config.cpu > 0 or memory_bytes > 0 or pids_limit() > 0:
+            SandboxCgroupManager().check(config.cpu, memory_bytes)
+
     def _cgroup_manager_for(
         self, config: SandboxConfig
     ) -> Optional[SandboxCgroupManager]:
-        """Return the cgroup manager for a sandbox with limits, or None."""
+        """Return the cgroup manager for a sandbox with limits, or None.
+
+        A node that sets RAY_SANDBOX_PIDS_MAX limits every sandbox.
+        """
         memory = parse_memory_bytes(config.memory) or 0
-        if config.cpu <= 0 and memory <= 0:
+        try:
+            pids = pids_limit()
+        except RuntimeError as err:
+            raise SandboxCreationError(
+                f"Cannot enforce sandbox resources: {err}"
+            ) from err
+        if config.cpu <= 0 and memory <= 0 and pids <= 0:
             return None
         cgroups = SandboxCgroupManager()
         try:
@@ -742,21 +771,42 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             if cgroups is None:
                 owner_file = self._own_bundle(config, root_dir)
             else:
-                lock_path = os.path.join(_RAY_SANDBOX_DIR, _CPUS_LOCK_FILE)
-                with open(lock_path, "a", encoding="utf-8") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    cpus = cgroups.choose_cpus(config.cpu, self._cpus_in_use())
-                    owner_file = self._own_bundle(config, root_dir, cpus)
+                # The sandbox stays in Ray's cgroup for its whole life, so
+                # every runsc call for it must leave cgroups alone, whatever
+                # the node's settings are by then. On a copy, since the
+                # caller may use its config again.
+                config = dataclasses.replace(config, _ignore_cgroups=True)
+                cpus: List[int] = []
+                if config.cpu > 0:
+                    lock_path = os.path.join(_RAY_SANDBOX_DIR, _CPUS_LOCK_FILE)
+                    with open(lock_path, "a", encoding="utf-8") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        cpus = cgroups.choose_cpus(config.cpu, self._cpus_in_use())
+                        owner_file = self._own_bundle(config, root_dir, cpus)
+                else:
+                    # Only a sandbox with a CPU limit is placed on CPUs. No
+                    # other needs the node's lock, or a look at every sandbox.
+                    owner_file = self._own_bundle(config, root_dir)
                 # After the owner file, so that a reclaim removes the cgroup
                 # of an owner that dies before it starts the sandbox.
                 cgroup = cgroups.allocate(sandbox_id, config.cpu, memory, cpus)
             start(config, sandbox_id, root_dir, owner_file, cgroup)
         except Exception as err:
+            capped = cgroup is not None and cgroup.task_limit_reached()
             if _release_cgroup(sandbox_id, cgroup):
                 self._image_manager.release_image(config.image, sandbox_id)
                 shutil.rmtree(root_dir, ignore_errors=True)
             if owner_file is not None:
                 owner_file.close()
+            if capped:
+                # runsc only reports that a clone or a thread start failed.
+                raise SandboxCreationError(
+                    f"Failed to {action} sandbox: it ran into the node's limit "
+                    f"of {cgroup.limits['pids.max']} host tasks, "
+                    "RAY_SANDBOX_PIDS_MAX, while it started. A sandbox takes "
+                    "about 25 host tasks to start with a CPU limit, and more "
+                    f"without one. Cause: {err}"
+                ) from err
             if isinstance(err, SandboxError):
                 raise
             raise SandboxCreationError(f"Failed to {action} sandbox: {err}") from err
@@ -1714,9 +1764,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         meta = self._sandbox_metadata.get(sandbox_id)
         if meta is not None and self.get_status(sandbox_id) == SandboxStatus.TERMINATED:
             cgroup = meta.get("cgroup")
-            return (
-                cgroup.termination_reason() if cgroup is not None else None
-            ) or "Sandbox runtime stopped unexpectedly"
+            if cgroup is not None:
+                reason = cgroup.termination_reason()
+                if reason:
+                    return reason
+                # pids.events counts all refusals over the cgroup's lifetime.
+                # Use it only after exit, never to diagnose a live command.
+                if cgroup.task_limit_reached():
+                    return "Sandbox stopped and may have reached RAY_SANDBOX_PIDS_MAX"
+            return "Sandbox runtime stopped unexpectedly"
         return None
 
     def get_config(self, sandbox_id: str) -> SandboxConfig:
@@ -2316,7 +2372,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         return _runsc_args(
             rootless=config.rootless,
             # Ray puts a sandbox with limits in a cgroup of its own, so runsc
-            # must leave cgroups alone.
+            # must leave cgroups alone. _provision sets _ignore_cgroups on
+            # every sandbox it puts in one, which on a node that caps tasks
+            # is every sandbox.
             ignore_cgroups=(
                 config.cpu > 0
                 or (parse_memory_bytes(config.memory) or 0) > 0
