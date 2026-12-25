@@ -998,7 +998,7 @@ class Semaphore:
 
     def _wake_up_next(self):
         """Wake up the first waiter that isn't done."""
-        if not self._waiters:
+        if not self._waiters or self._value >= self.get_max_value():
             return
 
         for fut in self._waiters:
