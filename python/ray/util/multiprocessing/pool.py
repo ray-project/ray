@@ -32,6 +32,7 @@ from typing import (
 import ray
 from ray._common.usage import usage_lib
 from ray.util import log_once
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 try:
     from joblib.parallel import BatchedCalls, parallel_backend
@@ -238,6 +239,7 @@ class _Work:
 
 
 _STARTUP_BACKOFF = (0.1, 0.5)
+_WITHDRAWAL_GRACE_S = 0.1
 _Control = Literal["ready", "exit"]
 _Watch = Union[
     Tuple[_Control, _ActorSlot],
@@ -293,6 +295,10 @@ class _Scheduler(threading.Thread):
         self.retries: List[Tuple[float, int]] = []
         self.exhausted: List[BaseException] = []
         self.replacements = 0
+        self.withdrawals = collections.deque()
+        self.readers = concurrent.futures.ThreadPoolExecutor(
+            thread_name_prefix="pool-result"
+        )
         self.closing = False
         self.stop = threading.Event()
         self.started = concurrent.futures.Future()
@@ -307,7 +313,29 @@ class _Scheduler(threading.Thread):
             if events is not None:
                 events.put((*event, future))
 
-        ref.future().add_done_callback(completed)
+        if type(ref) is not ray.ObjectRef:
+            # Ray Client owns its own completion protocol and cannot use
+            # the local core worker.
+            ref.future().add_done_callback(completed)
+            return
+
+        # ObjectRef.future() deserializes on Ray's I/O thread. A user
+        # deserializer calling ray.get() there blocks its own response.
+        # Even control replies need the same deserialization lock.
+        readers = self.readers
+
+        def fetch(error: Optional[BaseException]) -> None:
+            if error is None:
+                try:
+                    readers.submit(ray.get, ref).add_done_callback(completed)
+                    return
+                except RuntimeError as exc:
+                    error = exc
+            failed = concurrent.futures.Future()
+            failed.set_exception(error)
+            completed(failed)
+
+        ref._on_ready(fetch)
 
     def create(self, failures: int = 0) -> None:
         slot = _ActorSlot(self.create_actor(), startup_failures=failures)
@@ -425,22 +453,43 @@ class _Scheduler(threading.Thread):
         target = max(floor, min(self.ceiling, self.backlog + busy))
         needed = max(0, target - len(active))
         starting = [s for s in self.slots if s.state is _ActorSlotState.STARTING]
-        for slot in starting[needed:]:
+        now = time.monotonic()
+        deadlines = []
+        # imap refills from the caller after a result arrives. Don't cancel
+        # a slow startup or forget its failures during that short gap.
+        surplus = max(
+            0, len(starting) + len(self.retries) + len(self.exhausted) - needed
+        )
+        if busy and not self.closing:
+            while len(self.withdrawals) > surplus:
+                self.withdrawals.pop()
+            while len(self.withdrawals) < surplus:
+                self.withdrawals.append(now + _WITHDRAWAL_GRACE_S)
+            while self.withdrawals and self.withdrawals[0] <= now:
+                self.withdrawals.popleft()
+            if self.withdrawals:
+                deadlines.append(self.withdrawals[0])
+        else:
+            self.withdrawals.clear()
+        retain = needed + len(self.withdrawals)
+        for slot in starting[retain:]:
             self.retire(slot)
 
         # A healthy actor can retire as demand falls. Its replacement must
         # not inherit a sibling's failed startup attempts.
         missing = max(0, needed - len(starting))
-        keep = max(0, missing - self.replacements)
-        self.replacements = 0
-        del self.retries[keep:]
-        del self.exhausted[keep - len(self.retries) :]
-        missing -= len(self.retries) + len(self.exhausted)
-        if target and len(self.exhausted) == target:
+        self.replacements = min(self.replacements, needed)
+        fresh = min(missing, self.replacements)
+        keep = missing - fresh
+        reserve = max(0, retain - len(starting) - fresh)
+        del self.retries[reserve:]
+        del self.exhausted[reserve - len(self.retries) :]
+        retry_count = min(keep, len(self.retries))
+        exhausted = min(keep - retry_count, len(self.exhausted))
+        missing -= retry_count + exhausted
+        if target and exhausted == target:
             raise self.exhausted[-1]
 
-        now = time.monotonic()
-        deadlines = []
         for slot in starting[:needed]:
             if slot.retry_ping_at is None:
                 continue
@@ -454,16 +503,20 @@ class _Scheduler(threading.Thread):
             if self.stop.is_set():
                 return None
             self.create()
+            if self.replacements:
+                self.replacements -= 1
         # A draining actor still occupies its slot. Its exit wakes this loop.
-        if self.retries:
-            pending, self.retries = self.retries, []
-            for deadline, failures in pending:
+        if retry_count:
+            pending = self.retries
+            self.retries = []
+            for deadline, failures in pending[:retry_count]:
                 if len(self.slots) < self.ceiling and not self.stop.is_set():
                     if deadline <= now:
                         self.create(failures)
                         continue
                     deadlines.append(deadline)
                 self.retries.append((deadline, failures))
+            self.retries.extend(pending[retry_count:])
         return min(deadlines, default=None)
 
     def schedule(self) -> Optional[float]:
@@ -521,6 +574,7 @@ class _Scheduler(threading.Thread):
         except BaseException as exc:
             self.error = exc
         finally:
+            self.readers.shutdown(wait=False, cancel_futures=True)
             if self.error is not None or self.stop.is_set():
                 exc = self.error or ray.exceptions.RayError("Pool terminated")
                 if not self.started.done():
@@ -671,21 +725,33 @@ class _BatchResults:
         self.error = None
         self.value = None
         self.done = threading.Event()
-        self.callback_thread = None
+        self.callback_done: Optional[threading.Event] = None
+        self._readers = handle._owner.scheduler.readers
 
     def _notify(self, callback: Optional[Callable], arg: Any) -> None:
         if callback is None:
             return
+        finished = self.callback_done = threading.Event()
 
         def invoke() -> None:
             try:
                 callback(arg)
             except BaseException:
                 logger.exception("Pool callback raised")
+            finally:
+                finished.set()
 
         # Joblib callbacks can submit more work or terminate the pool.
-        self.callback_thread = threading.Thread(target=invoke, daemon=True)
-        self.callback_thread.start()
+        try:
+            threading.Thread(target=invoke, daemon=True).start()
+        except RuntimeError:
+            # Joblib waits for this notification. Reuse an existing worker
+            # if the OS won't create another thread.
+            try:
+                self._readers.submit(invoke).add_done_callback(lambda _: finished.set())
+            except RuntimeError:
+                finished.set()
+                logger.exception("Could not schedule Pool callback")
 
     def put(self, completion: _Completion) -> None:
         if self.done.is_set():
@@ -716,12 +782,17 @@ class _BatchResults:
                 else [v for i in range(len(self.batches)) for v in self.batches[i]]
             )
             self.batches.clear()
-            self._notify(self.callback, self.value)
-        self.callback = self.error_callback = None
+            if self.callback is not None:
+                self._notify(self.callback, self.result())
+        self.callback = self.error_callback = self._readers = None
         handle = self.handle()
         if handle is not None:
             handle._owner = None
         self.done.set()
+
+    def result(self) -> Any:
+        """Give each map consumer its own outer list, preserving item identity."""
+        return self.value if self.single else self.value.copy()
 
 
 class AsyncResult:
@@ -743,10 +814,10 @@ class AsyncResult:
     def wait(self, timeout: Optional[float] = None) -> None:
         """Wait for completion or until the timeout in seconds expires."""
         start = time.monotonic()
-        if self._results.done.wait(timeout) and self._results.callback_thread:
+        if self._results.done.wait(timeout) and self._results.callback_done:
             if timeout is not None:
                 timeout = max(0, timeout - (time.monotonic() - start))
-            self._results.callback_thread.join(timeout)
+            self._results.callback_done.wait(timeout)
 
     def get(self, timeout: Optional[float] = None) -> Any:
         """Return the result or raise the task error or TimeoutError."""
@@ -755,13 +826,12 @@ class AsyncResult:
             raise TimeoutError
         if self._results.error is not None:
             raise self._results.error
-        return self._results.value
+        return self._results.result()
 
     def ready(self) -> bool:
         """Return whether the result is available."""
         return self._results.done.is_set() and (
-            not self._results.callback_thread
-            or not self._results.callback_thread.is_alive()
+            not self._results.callback_done or self._results.callback_done.is_set()
         )
 
     def successful(self) -> bool:
@@ -928,6 +998,49 @@ _LEGACY_ACTOR_OPTION_DEFAULTS = {
 }
 
 
+def _pool_actor_options(options: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture the caller's placement group before starting the scheduler thread."""
+    strategy = options.get("scheduling_strategy")
+    if isinstance(strategy, PlacementGroupSchedulingStrategy):
+        group = strategy.placement_group
+        index = strategy.placement_group_bundle_index
+        capture = strategy.placement_group_capture_child_tasks
+    elif strategy is None:
+        group = options.get("placement_group", "default")
+        index = options.get("placement_group_bundle_index", -1)
+        capture = options.get("placement_group_capture_child_tasks")
+    else:
+        return options
+
+    if group == "default":
+        group = ray.util.get_current_placement_group()
+    if group is None:
+        return options
+    if capture is None:
+        capture = (
+            ray.get_runtime_context().should_capture_child_tasks_in_placement_group
+        )
+    if not capture:
+        return options
+    if strategy is None and "placement_group" in options:
+        return dict(
+            options, placement_group=group, placement_group_capture_child_tasks=True
+        )
+    return dict(
+        options,
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            group, index, placement_group_capture_child_tasks=True
+        ),
+    )
+
+
+def _validate_pool_size(name: str, value: Optional[int], minimum: int) -> None:
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int) or value < minimum
+    ):
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
 # https://docs.python.org/3/library/multiprocessing.html#module-multiprocessing.pool
 class Pool:
     """Run tasks in parallel on Ray actors.
@@ -999,14 +1112,8 @@ class Pool:
             or maxtasksperchild <= 0
         ):
             raise ValueError("maxtasksperchild must be a positive integer or None")
-        for name, value, minimum in (
-            ("min_size", min_size, 0),
-            ("max_size", max_size, 1),
-        ):
-            if value is not None and (
-                isinstance(value, bool) or not isinstance(value, int) or value < minimum
-            ):
-                raise ValueError(f"{name} must be an integer >= {minimum}")
+        _validate_pool_size("min_size", min_size, 0)
+        _validate_pool_size("max_size", max_size, 1)
         if idle_timeout_s is not None and (
             not isinstance(idle_timeout_s, (int, float))
             or not math.isfinite(idle_timeout_s)
@@ -1060,7 +1167,7 @@ class Pool:
         if not 0 <= min_size <= max_size:
             raise ValueError("min_size must be between 0 and max_size")
 
-        pool_actor = PoolActor.options(**ray_remote_args)
+        pool_actor = PoolActor.options(**_pool_actor_options(ray_remote_args))
 
         def create_actor() -> Any:
             return pool_actor.remote(initializer, initargs)
@@ -1167,6 +1274,11 @@ class Pool:
         )
         return result
 
+    def _clear_joblib_cache(self) -> None:
+        with self._pool_lock:
+            self._registry.clear()
+            self._registry_hashable.clear()
+
     def _convert_to_ray_batched_calls_if_needed(self, func: Callable) -> Callable:
         """Convert joblib's BatchedCalls to RayBatchedCalls for ObjectRef caching.
 
@@ -1180,8 +1292,8 @@ class Pool:
         If func is not a BatchedCalls instance, it is returned without changes.
 
         The ObjectRefs are cached inside two registries (_registry and
-        _registry_hashable), which are common for the entire Pool and are
-        cleaned on close."""
+        _registry_hashable). Joblib clears them before each Parallel call.
+        Closing or terminating the pool also releases them."""
         if RayBatchedCalls is None:
             return func
         orginal_func = func
@@ -1223,7 +1335,10 @@ class Pool:
             try:
                 chunksize = self._calculate_chunksize(iterable)
             except (TypeError, AttributeError):
-                chunksize = 1
+                # map already consumes the whole input before dispatch. Size
+                # generators too, so the default doesn't make one call per item.
+                iterable = list(iterable)
+                chunksize = self._calculate_chunksize(iterable)
         if not isinstance(chunksize, int) or chunksize < 1:
             raise ValueError("chunksize must be positive")
 
@@ -1240,6 +1355,7 @@ class Pool:
 
         # Snapshot mutable arguments at admission. Ray resolves top-level refs
         # on the worker, so no user deserializer runs in the driver.
+        chunksize = min(chunksize, sys.maxsize)
         if isinstance(iterable, range):
             count = div_round_up(len(iterable), chunksize)
             batches = chunks()

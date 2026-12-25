@@ -10,6 +10,7 @@ import queue
 import random
 import sys
 import tempfile
+import threading
 import time
 
 import pytest
@@ -656,6 +657,93 @@ def test_deserialize_inputs_only_on_workers(ray_init_4_cpu_shared):
     with Pool(max_size=1) as pool:
         assert pool.apply(abs, (Payload(),)) == 123
         assert pool.map(abs, [Payload()]) == [123]
+
+
+def test_map_consumers_do_not_share_result_list(pool_4_processes):
+    result = pool_4_processes.map_async(abs, [-2, -1], chunksize=1, callback=list.clear)
+    first = result.get(timeout=10)
+    assert first == [2, 1]
+    first.clear()
+    assert result.get() == [2, 1]
+
+
+def test_callback_thread_failure_does_not_strand_results(pool_4_processes, monkeypatch):
+    start = threading.Thread.start
+
+    def fail_callback(thread):
+        if getattr(thread._target, "__name__", "") == "invoke":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_callback)
+    values = []
+    result = pool_4_processes.apply_async(abs, (-3,), callback=values.append)
+    assert result.get(timeout=10) == 3
+    assert values == [3]
+
+
+def test_result_deserialization_can_call_ray(pool_4_processes):
+    gate = SignalActor.remote()
+    assert ray.get(gate.cur_num_waiters.remote()) == 0
+
+    def restore():
+        return ray.get(gate.cur_num_waiters.remote(), timeout=5)
+
+    class Result:
+        def __reduce__(self):
+            return restore, ()
+
+    assert pool_4_processes.apply_async(Result).get(timeout=10) == 0
+
+
+def test_pool_inherits_parent_placement_group(ray_init_4_cpu_shared):
+    from ray.util import (
+        get_current_placement_group,
+        placement_group,
+        remove_placement_group,
+    )
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+    @ray.remote(num_cpus=0)
+    def parent():
+        with Pool(1, ray_remote_args={"num_cpus": 0.5}, maxtasksperchild=1) as pool:
+            inherited = [pool.apply(get_current_placement_group) for _ in range(2)]
+        with Pool(
+            max_size=1, ray_remote_args={"scheduling_strategy": "DEFAULT"}
+        ) as pool:
+            return inherited, pool.apply(get_current_placement_group)
+
+    group = placement_group([{"CPU": 1}])
+    try:
+        ray.get(group.ready(), timeout=10)
+        strategy = PlacementGroupSchedulingStrategy(
+            group, placement_group_capture_child_tasks=True
+        )
+        assert ray.get(
+            parent.options(scheduling_strategy=strategy).remote(), timeout=20
+        ) == ([group, group], None)
+    finally:
+        remove_placement_group(group)
+
+
+def test_large_chunksize_does_not_stop_scheduler(pool_4_processes):
+    assert pool_4_processes.map(abs, range(2), chunksize=sys.maxsize + 1) == [0, 1]
+    assert pool_4_processes.apply(abs, (-3,)) == 3
+
+
+def test_default_batching_for_generators(pool_4_processes, monkeypatch):
+    counts = []
+    submit = pool_4_processes._enqueue
+
+    def capture(work):
+        counts.append(work.remaining)
+        submit(work)
+
+    monkeypatch.setattr(pool_4_processes, "_enqueue", capture)
+    data = list(range(128))
+    assert pool_4_processes.map(abs, (x for x in data)) == data
+    assert pool_4_processes.starmap(abs, ((x,) for x in data)) == data
+    assert counts == [16, 16]
 
 
 def test_map_failure_order_and_callback(ray_init_4_cpu_shared):

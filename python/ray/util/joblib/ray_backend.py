@@ -9,7 +9,7 @@ from joblib.pool import MemmappingPool
 
 import ray
 from ray._common.usage import usage_lib
-from ray.util.multiprocessing.pool import Pool
+from ray.util.multiprocessing.pool import Pool, _validate_pool_size
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,7 @@ class RayBackend(MultiprocessingBackend):
         """Construct a Ray Pool without mutating Joblib's global pool classes."""
         memmappingpool_args = {**self.backend_kwargs, **memmappingpool_args}
         min_size = memmappingpool_args.pop("min_size", self.min_size)
+        _validate_pool_size("min_size", min_size, 0)
         max_size = memmappingpool_args.pop("max_size", self.max_size)
         idle_timeout_s = memmappingpool_args.pop("idle_timeout_s", self.idle_timeout_s)
         if self.maxtasksperchild is not None:
@@ -126,10 +127,7 @@ class RayBackend(MultiprocessingBackend):
 
     def _job_counts(self, n_jobs: int, max_size: Optional[int]) -> Tuple[int, int]:
         """Return the local Ray CPU default and Joblib's dispatch width."""
-        if max_size is not None and (
-            isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1
-        ):
-            raise ValueError("max_size must be an integer >= 1")
+        _validate_pool_size("max_size", max_size, 1)
         if n_jobs == -1:
             if max_size is not None:
                 n_jobs = max_size
@@ -145,6 +143,12 @@ class RayBackend(MultiprocessingBackend):
         limit = self._pool._pool_size if self._pool is not None else self.max_size
         return self._job_counts(n_jobs, limit)[1]
 
+    def start_call(self) -> None:
+        """Reuse argument snapshots only within one Parallel call."""
+        pool = self._pool
+        if pool is not None:
+            pool._clear_joblib_cache()
+
 
 _RAY_POOL_PARAMETERS = inspect.signature(Pool.__init__).parameters
 _JOBLIB_MEMMAPPING_PARAMETERS = inspect.signature(MemmappingPool.__init__).parameters
@@ -156,7 +160,9 @@ def _configure_pool_args(configure_args: Dict[str, Any]) -> Dict[str, Any]:
     for key, value in configure_args.items():
         if key == "context":
             continue
-        if key in _RAY_POOL_PARAMETERS and key not in {"self", "processes"}:
+        if key == "processes":
+            raise TypeError("RayBackend uses n_jobs to set processes")
+        if key in _RAY_POOL_PARAMETERS and key != "self":
             pool_args[key] = value
         elif key not in _JOBLIB_MEMMAPPING_PARAMETERS:
             raise TypeError(f"RayBackend got an unexpected Pool argument: {key}")

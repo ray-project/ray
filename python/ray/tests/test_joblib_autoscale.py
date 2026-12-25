@@ -178,11 +178,12 @@ def test_startup_failure_with_healthy_peer(clock):
     assert len(actors) == 5
 
 
-def test_recycle_after_sibling_exhausts_startup_budget(clock):
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_recycle_after_sibling_exhausts_startup_budget(clock, late_failure):
     scheduler, actors, results = setup_work(2, limit=1, size=2)
     actors[0].ready.set_result(None)
     step(scheduler)
-    for _ in range(3):
+    for _ in range(2 if late_failure else 3):
         actors[-1].ready.set_exception(ray.exceptions.ActorDiedError())
         step(scheduler)
         clock.now += 1
@@ -191,12 +192,73 @@ def test_recycle_after_sibling_exhausts_startup_budget(clock):
     step(scheduler)
     actors[0].exit.set_result(None)
     step(scheduler)
+    if late_failure:
+        actors[-1].ready.set_exception(ray.exceptions.ActorDiedError())
+        step(scheduler)
     assert len(actors) == 5
     actors[-1].ready.set_result(None)
     step(scheduler)
     actors[-1].calls[0].set_result([1])
     step(scheduler)
     assert [results.get_nowait()[0] for _ in range(2)] == [0, 1]
+
+
+def test_refill_keeps_pending_actor_until_demand_stays_low(clock, monkeypatch):
+    killed = []
+    monkeypatch.setattr(ray, "kill", killed.append)
+    scheduler, actors, results = setup_work(2, size=2)
+    actors[0].ready.set_result(None)
+    step(scheduler)
+    for i in range(4):
+        clock.now += 0.05
+        actors[0].calls[i].set_result([i])
+        step(scheduler)
+        assert not killed
+        if i < 3:
+            scheduler.handle(("work", _Work(abs, iter([i]), 1, results)))
+            scheduler.schedule()
+    assert len(actors) == 2 and scheduler.schedule() > 0
+    clock.now += 1
+    scheduler.schedule()
+    assert killed == [actors[1]]
+
+
+def test_staggered_withdrawals_get_separate_deadlines(clock, monkeypatch):
+    killed = []
+    monkeypatch.setattr(ray, "kill", killed.append)
+    scheduler, actors, results = setup_work(3, size=3)
+    actors[0].ready.set_result(None)
+    step(scheduler)
+    actors[0].calls[0].set_result([0])
+    step(scheduler)
+    clock.now = 0.09
+    actors[0].calls[1].set_result([1])
+    step(scheduler)
+    clock.now = 0.11
+    scheduler.schedule()
+    assert killed == [actors[2]]
+    scheduler.handle(("work", _Work(abs, iter([3]), 1, results)))
+    scheduler.schedule()
+    actors[1].ready.set_result(None)
+    step(scheduler)
+    assert len(actors[1].calls) == 1
+
+
+def test_refill_preserves_startup_backoff(clock):
+    scheduler, actors, results = setup_work(2, size=2)
+    actors[0].ready.set_result(None)
+    step(scheduler)
+    actors[1].ready.set_exception(ray.exceptions.ActorDiedError())
+    step(scheduler)
+    actors[0].calls[0].set_result([0])
+    step(scheduler)
+    clock.now += 0.01
+    scheduler.handle(("work", _Work(abs, iter([2]), 1, results)))
+    assert scheduler.schedule() > 0
+    assert len(actors) == 2
+    clock.now += 1
+    scheduler.schedule()
+    assert len(actors) == 3
 
 
 def test_retry_ping_without_replacing_actor(clock):
@@ -835,6 +897,20 @@ def test_joblib_respects_capacity_and_maxtasksperchild(shutdown_only):
     assert actor_ids[0] != actor_ids[2]
 
 
+def test_managed_joblib_reads_updated_arguments(shutdown_only):
+    ray.init(num_cpus=2)
+    register_ray()
+    values = list(range(100))
+    with joblib.parallel_backend("ray", n_jobs=2, max_size=2):
+        with joblib.Parallel(batch_size=1) as parallel:
+            for increment in (0, 1000):
+                values[0] += increment
+                assert (
+                    parallel(joblib.delayed(sum)(values) for _ in range(2))
+                    == [sum(values)] * 2
+                )
+
+
 def test_joblib_backend_can_be_reused_after_task_failure(shutdown_only):
     ray.init(num_cpus=2)
     register_ray()
@@ -855,6 +931,11 @@ def test_joblib_backend_can_be_reused_after_task_failure(shutdown_only):
 
 
 def test_joblib_pool_argument_filter():
+    with pytest.raises(ValueError, match="min_size"):
+        RayBackend(min_size=2.5, max_size=1).configure(n_jobs=2)
+    with pytest.raises(TypeError, match="n_jobs"):
+        _configure_pool_args({"processes": 100})
+
     assert _configure_pool_args(
         {
             "min_size": 0,
