@@ -93,7 +93,7 @@ ctx.checkpoint_config = CheckpointConfig(
 
 Job-level checkpointing suits pipelines where each input row produces one output row, such as `map`-style batch inference that ends in a file write. Ray Data processes each input row at least once. It doesn't checkpoint join or aggregation state.
 
-To resume a failed job, write with `SaveMode.APPEND`, which is the default. If the checkpoint path has checkpoints from a previous run, file writes with `SaveMode.OVERWRITE` raise an error, because overwriting would delete output that the checkpoint marks as done.
+To resume a failed job, write with `SaveMode.APPEND`, which is the default, even if the failed job used `SaveMode.OVERWRITE`. File writes with `SaveMode.OVERWRITE` start over instead, so they raise an error if the checkpoint path has checkpoints from a previous run. To start over, delete the checkpoint first. To always delete the checkpoint when you overwrite the output, set the `RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE` environment variable to `1`.
 
 #### Checkpoint without an ID column
 

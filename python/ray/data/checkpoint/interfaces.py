@@ -87,9 +87,9 @@ class CheckpointConfig:
             If the latter, the path must be a network-mounted file system (e.g.
             `/mnt/cluster_storage/`) that is accessible to the entire cluster.
             If not set, defaults to `RAY_DATA_CHECKPOINT_PATH_BUCKET/ray_data_checkpoint`.
-            If the path has committed checkpoints from a previous run, file writes
-            with ``SaveMode.OVERWRITE`` raise an error. To resume, write with
-            ``SaveMode.APPEND``. To start over, delete the checkpoint data.
+            If the path has checkpoints from a previous run, file writes with
+            ``SaveMode.APPEND`` resume that run, and file writes with
+            ``SaveMode.OVERWRITE`` raise an error.
         generated_id_column: Name of a row ID column that Ray Data generates for
             each row from where the row lives in its Parquet file (file, row
             group, position). Use it instead of ``id_column`` when the input

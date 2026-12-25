@@ -37,6 +37,7 @@ from ray.data._internal.planner.checkpoint.plan_write_op import (
 from ray.data.block import BlockAccessor
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_filter import (
+    CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR,
     GeneratedIdColumnCheckpointManager,
     IdColumnCheckpointManager,
     NumpyArrayBasedCheckpointFilter,
@@ -2367,60 +2368,54 @@ def test_checkpoint_restore_after_full_execution(
     ), f"Expected 0 rows, got {num_rows_second}"
 
 
-@pytest.mark.parametrize("partitioned", [False, True])
-@pytest.mark.parametrize("reuse_dataset", [False, True])
-def test_overwrite_with_committed_checkpoint_raises(
-    ray_start_10_cpus_shared,
-    tmp_path,
-    generate_sample_data_parquet,
-    checkpoint_path,
-    partitioned,
-    reuse_dataset,
+@pytest.mark.parametrize("allow_overwrite", [False, True])
+def test_overwrite_with_committed_checkpoint(
+    ray_start_10_cpus_shared, tmp_path, checkpoint_path, monkeypatch, allow_overwrite
 ):
-    """Resuming with OVERWRITE must fail before it deletes checkpointed output."""
-    ctx = DataContext.get_current()
-    ctx.checkpoint_config = CheckpointConfig(
+    """OVERWRITE must not delete output that the checkpoint marks as done, unless
+    it deletes the checkpoint too."""
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
         id_column=ID_COL,
         checkpoint_path=checkpoint_path,
         delete_checkpoint_on_success=False,
     )
-    input_path = generate_sample_data_parquet()
-    output_path = str(tmp_path / "output")
-    partition_cols = ["col1"] if partitioned else None
+    input_path, output_path = tmp_path / "input", tmp_path / "output"
+    input_path.mkdir()
 
-    ds = ray.data.read_parquet(input_path)
+    def write(mode):
+        ds = ray.data.read_parquet(str(input_path))
+        ds.write_parquet(str(output_path), mode=mode)
 
-    def write(ds):
-        ds.write_parquet(
-            output_path, mode=SaveMode.OVERWRITE, partition_cols=partition_cols
-        )
-
-    def read_output_ids():
+    def output_ids():
         return sorted(pq.read_table(output_path)[ID_COL].to_pylist())
 
-    # Without committed checkpoints, OVERWRITE replaces what was there.
-    os.makedirs(output_path)
-    pq.write_table(pa.table({ID_COL: [-1]}), os.path.join(output_path, "old.parquet"))
-    write(ds)
-    expected_ids = list(range(SAMPLE_DATA_NUM_ROWS))
-    assert read_output_ids() == expected_ids
+    # Checkpoint only the first rows, as if the run failed partway.
+    pq.write_table(pa.table({ID_COL: [0, 1, 2]}), input_path / "0.parquet")
+    write(SaveMode.OVERWRITE)
+    pq.write_table(pa.table({ID_COL: [3, 4]}), input_path / "1.parquet")
+    old_files = set(os.listdir(output_path))
 
-    if not reuse_dataset:
-        ds = ray.data.read_parquet(input_path)
-    with pytest.raises(InvalidCheckpointingConfig, match="OVERWRITE"):
-        write(ds)
-    assert read_output_ids() == expected_ids
+    if allow_overwrite:
+        monkeypatch.setenv(CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR, "1")
+        write(SaveMode.OVERWRITE)
+        assert output_ids() == [0, 1, 2, 3, 4]
+        assert not old_files & set(os.listdir(output_path))
+    else:
+        with pytest.raises(InvalidCheckpointingConfig, match="OVERWRITE"):
+            write(SaveMode.OVERWRITE)
+        assert set(os.listdir(output_path)) == old_files
+
+        # The error suggests APPEND to finish the failed run.
+        write(SaveMode.APPEND)
+        assert output_ids() == [0, 1, 2, 3, 4]
+        assert old_files < set(os.listdir(output_path))
 
 
 def test_overwrite_with_only_pending_checkpoint(
-    ray_start_10_cpus_shared,
-    tmp_path,
-    generate_sample_data_parquet,
-    checkpoint_path,
+    ray_start_10_cpus_shared, tmp_path, generate_sample_data_parquet, checkpoint_path
 ):
     """A pending checkpoint marks no rows as done, so OVERWRITE is safe."""
-    ctx = DataContext.get_current()
-    ctx.checkpoint_config = CheckpointConfig(
+    DataContext.get_current().checkpoint_config = CheckpointConfig(
         id_column=ID_COL, checkpoint_path=checkpoint_path
     )
     os.makedirs(checkpoint_path)

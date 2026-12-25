@@ -5164,10 +5164,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
             **arrow_parquet_args: Options to pass to
                 `pyarrow.parquet.ParquetWriter() <https:/\
                     /arrow.apache.org/docs/python/generated/\
@@ -5347,10 +5344,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
             **pandas_json_args: These args are passed to
                 `pandas.DataFrame.to_json() <https://pandas.pydata.org/docs/reference/\
                     api/pandas.DataFrame.to_json.html>`_,
@@ -5727,10 +5721,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
         """  # noqa: E501
         datasink = ImageDatasink(
             path,
@@ -5842,10 +5833,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
             **arrow_csv_args: Options to pass to `pyarrow.write.write_csv <https://\
                 arrow.apache.org/docs/python/generated/pyarrow.csv.write_csv.html\
                     #pyarrow.csv.write_csv>`_
@@ -5969,10 +5957,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
             **arrow_orc_args: Options to pass to `pyarrow.orc.write_table <https://\
                 arrow.apache.org/docs/python/generated/pyarrow.orc.write_table.html\
                     #pyarrow.orc.write_table>`_
@@ -6091,10 +6076,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
         """
         effective_min_rows, _ = _validate_rows_per_file_args(
             num_rows_per_file=num_rows_per_file, min_rows_per_file=min_rows_per_file
@@ -6192,10 +6174,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
         """
         effective_min_rows, _ = _validate_rows_per_file_args(
             num_rows_per_file=num_rows_per_file, min_rows_per_file=min_rows_per_file
@@ -6296,10 +6275,7 @@ class Dataset:
             mode: Determines how to handle existing files. Valid modes are "overwrite", "error",
                 "ignore", "append". Defaults to "append".
                 NOTE: This method isn't atomic. "Overwrite" first deletes all the data
-                before writing to `path`. If job-level checkpointing is
-                enabled and the checkpoint already marks rows as done, "overwrite"
-                raises an error instead, because those rows would be missing from
-                the new output.
+                before writing to `path`.
         """
         effective_min_rows, _ = _validate_rows_per_file_args(
             num_rows_per_file=num_rows_per_file, min_rows_per_file=min_rows_per_file
@@ -7010,16 +6986,15 @@ class Dataset:
             if isinstance(datasink, _FileDatasink):
                 checkpoint_config = self.context.checkpoint_config
                 if (
-                    datasink.mode == SaveMode.OVERWRITE
-                    and checkpoint_config is not None
+                    checkpoint_config is not None
+                    and datasink.mode == SaveMode.OVERWRITE
                 ):
-                    # Check before `on_write_start` deletes the existing output.
-                    # Lazy import: ``checkpoint_filter`` imports ``ray.data``.
+                    # Lazy import to avoid a circular import.
                     from ray.data.checkpoint.checkpoint_filter import (
-                        validate_overwrite_with_checkpoint,
+                        prepare_checkpoint_for_overwrite,
                     )
 
-                    validate_overwrite_with_checkpoint(checkpoint_config)
+                    prepare_checkpoint_for_overwrite(checkpoint_config)
 
                 datasink.on_write_start()
                 # TODO (https://github.com/ray-project/ray/issues/59326): There should be no special handling for skipping writes.

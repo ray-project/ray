@@ -15,6 +15,7 @@ from pyarrow.fs import FileSelector, FileType
 
 import ray
 from ray._common.retry import call_with_retry
+from ray._private.ray_constants import env_bool
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.execution.interfaces.ref_bundle import RefBundle
 from ray.data.block import Block, BlockAccessor, BlockMetadata, Schema
@@ -45,6 +46,10 @@ CHECKPOINT_RECOVERY_MAX_ATTEMPTS = int(
 CHECKPOINT_RECOVERY_MAX_BACKOFF_S = int(
     os.environ.get("RAY_DATA_CHECKPOINT_RECOVERY_MAX_BACKOFF_S", "8")
 )
+
+# Set to 1 to let ``SaveMode.OVERWRITE`` delete an existing checkpoint along with
+# the output. By default, it raises an error.
+CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR = "RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE"
 
 
 def _numpy_size(array: np.ndarray) -> int:
@@ -211,37 +216,43 @@ def _list_committed_checkpoint_files(
     ]
 
 
-def validate_overwrite_with_checkpoint(checkpoint_config: CheckpointConfig) -> None:
-    """Raise if an OVERWRITE write would resume from a committed checkpoint.
+def prepare_checkpoint_for_overwrite(checkpoint_config: CheckpointConfig) -> None:
+    """Keep the checkpoint consistent with the output that OVERWRITE deletes.
 
-    OVERWRITE deletes the existing output, but the checkpoint still marks that
-    output's rows as done. The resumed write would skip those rows, so they'd be
-    missing from the new output. Call this before deleting anything.
+    A committed checkpoint makes the write skip rows whose output OVERWRITE is
+    about to delete. Raise instead, or delete the checkpoint too if the user
+    opted in. Call this before deleting the output.
 
     Args:
         checkpoint_config: The checkpoint config of the dataset being written.
 
     Raises:
-        InvalidCheckpointingConfig: if there are committed checkpoints that this
-            write would restore from.
+        InvalidCheckpointingConfig: if there are committed checkpoints and
+            ``RAY_DATA_CHECKPOINT_ALLOW_OVERWRITE`` isn't set.
     """
-    if not checkpoint_config._should_restore:
+    checkpoint_path_unwrapped = _unwrap_protocol(checkpoint_config.checkpoint_path)
+    if not _list_committed_checkpoint_files(
+        checkpoint_config.filesystem,
+        checkpoint_path_unwrapped,
+        recursive=checkpoint_config.checkpoint_path_partition_filter is not None,
+    ):
         return
 
-    committed_checkpoint_paths = _list_committed_checkpoint_files(
-        checkpoint_config.filesystem,
-        _unwrap_protocol(checkpoint_config.checkpoint_path),
-        recursive=checkpoint_config.checkpoint_path_partition_filter is not None,
-    )
-    if committed_checkpoint_paths:
+    if not env_bool(CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR, False):
         raise InvalidCheckpointingConfig(
             "Can't write with `SaveMode.OVERWRITE` because "
             f"{checkpoint_config.checkpoint_path!r} has checkpoints from a "
-            "previous run. Overwriting would delete that run's output but still "
-            "skip its checkpointed rows, so they'd be missing from the new "
-            "output. To resume the previous run, use `SaveMode.APPEND`. To start "
-            "over, delete the checkpoint or use a different `checkpoint_path`."
+            "previous run. To finish a run that failed, use `SaveMode.APPEND`. To "
+            "replace the results of a previous run, delete the checkpoint, or set "
+            f"{CHECKPOINT_ALLOW_OVERWRITE_ENV_VAR}=1 to always delete it when "
+            "overwriting."
         )
+
+    logger.warning(
+        f"Deleting the checkpoint in {checkpoint_config.checkpoint_path} because "
+        "its output is being overwritten."
+    )
+    checkpoint_config.filesystem.delete_dir(checkpoint_path_unwrapped)
 
 
 @DeveloperAPI
