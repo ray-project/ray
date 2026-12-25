@@ -106,7 +106,7 @@ c18da597e0bb1c1aecc97c77a73fed1849057fa4/torch/nn/modules/utils.py
     if "_metadata" in state_dict:
         state_dict["_metadata"] = state_dict["_metadata"].copy()
         metadata = state_dict["_metadata"]
-        for key in metadata:
+        for key in list(metadata.keys()):
             if len(key) == 0:
                 continue
             newkey = key[len(prefix) :]
