@@ -326,6 +326,73 @@ def test_custom_arrow_data_serializer(ray_start_regular_shared, data, cap_mult):
         assert buf_size / slice_buf_size - len(data) / len(post_slice) < 100
 
 
+@pytest.fixture
+def arrow_serialization_context(ray_start_regular_shared):
+    return ray._private.worker.global_worker.get_serialization_context()
+
+
+@pytest.mark.parametrize(
+    "value_type",
+    [
+        pytest.param(pa.string(), id="string"),
+        pytest.param(pa.large_string(), id="large_string"),
+    ],
+)
+def test_shared_dictionary_chunks(arrow_serialization_context, value_type):
+    ctx = arrow_serialization_context
+    values = pa.array(["x" * 16384, "y", "z"], type=value_type)
+    indices = pa.array([0, 2, None, 1] * 8, type=pa.int16())
+    arr = pa.DictionaryArray.from_arrays(indices, values, ordered=True)
+    chunks = [arr.slice(i, 4) for i in range(0, len(arr), 4)]
+    table = pa.table({"k": pa.chunked_array(chunks)})
+
+    restored = ray.get(ray.put(table))
+    restored.validate(full=True)
+    assert table.equals(restored, check_metadata=True)
+    assert restored.column(0).num_chunks == len(chunks)
+
+    # With a dictionary much larger than the indices and metadata, splitting
+    # the indices into eight batches should still cost less than two copies.
+    single = pa.table({"k": arr})
+    assert ctx.serialize(table).total_bytes < 2 * ctx.serialize(single).total_bytes
+
+
+def test_distinct_dictionary_views(arrow_serialization_context):
+    values = pa.array(["a", "b", "c", "d"])
+    _, offsets, data = values.buffers()
+    masked = pa.Array.from_buffers(
+        pa.string(), 4, [pa.py_buffer(b"\x0d"), offsets, data]
+    )
+    other = pa.Array.from_buffers(
+        pa.string(), 4, [pa.py_buffer(b"\x0b"), offsets, data]
+    )
+    dictionaries = [values.slice(0, 3), values.slice(1, 3), masked, other]
+    indices = pa.array([0, 1, 2])
+    chunks = [pa.DictionaryArray.from_arrays(indices, d) for d in dictionaries]
+    table = pa.table({"k": pa.chunked_array(chunks)})
+
+    restored = pickle.loads(pickle.dumps(table))
+    restored.validate(full=True)
+    assert table.to_pylist() == restored.to_pylist()
+
+
+def test_dictionary_buffer_mutability(arrow_serialization_context):
+    data = memoryview(bytearray(b"abc"))
+    offsets = pa.array([0, 1, 2, 3], type=pa.int32()).buffers()[1]
+    chunks = []
+    for view in (data, data.toreadonly()):
+        values = pa.Array.from_buffers(
+            pa.string(), 3, [None, offsets, pa.py_buffer(view)]
+        )
+        chunks.append(pa.DictionaryArray.from_arrays([0, 1, 2], values))
+    table = pa.table({"k": pa.chunked_array(chunks)})
+    restored = pickle.loads(pickle.dumps(table, protocol=5))
+    assert [c.dictionary.buffers()[2].is_mutable for c in restored["k"].chunks] == [
+        True,
+        False,
+    ]
+
+
 def test_custom_arrow_data_serializer_fallback(
     ray_start_regular_shared, propagate_logs, caplog
 ):
