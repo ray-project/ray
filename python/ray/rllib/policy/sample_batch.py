@@ -474,13 +474,18 @@ class SampleBatch(dict):
         else:
             permutation = np.random.permutation(len(self[SampleBatch.SEQ_LENS]))
 
-        self_as_dict = dict(self)
-        infos = self_as_dict.pop(Columns.INFOS, None)
-        shuffled = tree.map_structure(lambda v: v[permutation], self_as_dict)
+        infos = self.get(Columns.INFOS)
+        for key in list(self.keys()):
+            if key == Columns.INFOS:
+                continue
+            # Shuffle one column at a time so peak memory is one column copy, not
+            # the full batch. Copies preserve shared-array semantics vs in-place.
+            self[key] = tree.map_structure(lambda v: v[permutation], self[key])
         if infos is not None:
-            self_as_dict[Columns.INFOS] = [infos[i] for i in permutation]
-
-        self.update(shuffled)
+            if isinstance(infos, list):
+                self[Columns.INFOS] = [infos[int(i)] for i in permutation]
+            else:
+                self[Columns.INFOS] = infos[permutation]
 
         # Flush cache such that intercepted values are recalculated after the
         # shuffling.
