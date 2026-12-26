@@ -18,6 +18,7 @@ from ray.data._internal.arrow_ops.transform_pyarrow import (
     concat,
     hash_partition,
     shuffle,
+    to_numpy,
     try_combine_chunked_columns,
     unify_schemas,
 )
@@ -92,6 +93,50 @@ def test_try_combine_chunked_columns_min_chunks_to_combine():
     result = try_combine_chunked_columns(t, min_chunks_to_combine=4)
     assert result["a"].num_chunks == 3
     assert result["b"].num_chunks == 3
+
+
+@pytest.mark.parametrize(
+    "indices_chunks, dictionary, expected",
+    [
+        pytest.param(
+            [pa.array([0, None, 1], type=pa.int8())],
+            pa.array(["red", "blue"]),
+            np.array(["red", None, "blue"], dtype=object),
+            id="single_chunk",
+        ),
+        pytest.param(
+            [pa.array([0, None], type=pa.int8()), pa.array([1], type=pa.int8())],
+            pa.array(["red", "blue"]),
+            np.array(["red", None, "blue"], dtype=object),
+            id="multiple_chunks",
+        ),
+        pytest.param(
+            [pa.array([0, None, 1], type=pa.int8())],
+            pa.array([10, 20]),
+            np.array([10.0, np.nan, 20.0]),
+            id="integer_values",
+        ),
+        pytest.param(
+            [pa.array([None, None], type=pa.int8())],
+            pa.array([], type=pa.string()),
+            np.array([None, None], dtype=object),
+            id="all_null_empty_dictionary",
+        ),
+    ],
+)
+def test_to_numpy_chunked_dictionary_preserves_nulls(
+    indices_chunks, dictionary, expected
+):
+    array = pa.chunked_array(
+        [
+            pa.DictionaryArray.from_arrays(indices, dictionary)
+            for indices in indices_chunks
+        ]
+    )
+    actual = to_numpy(array, zero_copy_only=False)
+
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_hash_partitioning():

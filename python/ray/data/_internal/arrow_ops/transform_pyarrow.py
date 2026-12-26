@@ -1506,6 +1506,18 @@ def to_numpy(
                     [row for chunk in numpy_chunks for row in chunk]
                 )
             return np.vstack(numpy_chunks)
+        if pa.types.is_dictionary(array.type) and array.null_count > 0:
+            # `ChunkedArray.to_numpy()` maps null dictionary indices to the last
+            # dictionary value (https://github.com/apache/arrow/issues/56237),
+            # while `Array.to_numpy()` preserves them as null. Convert through
+            # an Array; combining chunks copies, so respect zero_copy_only.
+            if zero_copy_only and array.num_chunks > 1:
+                raise pa.ArrowInvalid(
+                    "Cannot convert chunked array to numpy with zero_copy_only=True"
+                )
+            if array.num_chunks == 1:
+                return array.chunk(0).to_numpy(zero_copy_only=zero_copy_only)
+            return array.combine_chunks().to_numpy(zero_copy_only=zero_copy_only)
         return array.to_numpy(zero_copy_only=zero_copy_only)
     else:
         raise ValueError(
