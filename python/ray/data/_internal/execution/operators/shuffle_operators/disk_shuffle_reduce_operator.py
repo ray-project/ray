@@ -61,7 +61,7 @@ from ray.data._internal.execution.operators.sort_shuffle import plan_range_parti
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
-from ray.data._internal.execution.util import merge_label_selector
+from ray.data._internal.execution.util import TaskLabelConstraint, merge_label_selector
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
 from ray.data._internal.logical.operators import DiskShuffleMap
 from ray.data._internal.stats import StatsDict
@@ -364,9 +364,45 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         self._pending_handles.clear()
         self._output_queue.clear()
 
+    def _cleanup_node_ids(self, reduce_selector: Optional[Dict[str, str]]) -> List[str]:
+        alive = [node for node in ray.nodes() if node.get("Alive")]
+        all_ids = [node["NodeID"] for node in alive]
+        if not reduce_selector or not self.input_dependencies:
+            return all_ids
+
+        # After fusion a previous reducer may also be this shuffle's writer.
+        selectors = [reduce_selector]
+        for writer in self.input_dependencies:
+            if not isinstance(writer, (TaskPoolMapOperator, DiskHashShuffleReduceOp)):
+                return all_ids
+            selector = writer.task_label_constraint.selector
+            if not selector:
+                return all_ids
+            if selector not in selectors:
+                selectors.append(selector)
+
+        # Node labels are assigned at node startup and propagated through
+        # resource-view synchronization.
+        try:
+            return [
+                node["NodeID"]
+                for node in alive
+                if not node.get("Labels")
+                or any(
+                    # pyrefly: ignore[missing-attribute]  # Cython module attribute.
+                    ray._raylet.node_labels_match_selector(node["Labels"], selector)
+                    for selector in selectors
+                )
+            ]
+        except Exception:
+            logger.warning("Could not match shuffle node labels", exc_info=True)
+            return all_ids
+
     def teardown(
         self,
         completion_refs: Tuple[ObjectRef, ...] = (),
+        *,
+        reduce_selector: Optional[Dict[str, str]] = None,
     ) -> None:
         """Kill the owned file servers and remove the mappers' shuffle files."""
         # ``no_restart=True`` goes through GCS DestroyActor, overriding
@@ -374,19 +410,17 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         for server in self._file_servers.values():
             ray.kill(server, no_restart=True)
 
-        # A mapper can create its shuffle directory before returning a handle.
-        # If it is cancelled at that point, _file_servers has no record of the
-        # node on which the directory was created.
+        # A writer can create its shuffle directory before returning a handle.
+        # If cancelled at that point, _file_servers has no record of the node.
         shuffle_nodes = set(self._file_servers)
 
-        # Clean up planned shuffles on all currently alive nodes so that
-        # cancelled mappers without returned handles are also covered.
+        # Restrict cleanup to label-matching nodes only when all writers and
+        # reducers have a known scheduling constraint; otherwise, clean all
+        # alive nodes.
         if self._planned_shuffle_ids:
-            for node in ray.nodes():
-                if node.get("Alive"):
-                    node_id = node["NodeID"]
-                    for shuffle_id in self._planned_shuffle_ids:
-                        shuffle_nodes.add((shuffle_id, node_id))
+            for node_id in self._cleanup_node_ids(reduce_selector):
+                for shuffle_id in self._planned_shuffle_ids:
+                    shuffle_nodes.add((shuffle_id, node_id))
 
         teardown_disk_shuffle(
             shuffle_nodes,
@@ -513,8 +547,12 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
     def teardown(
         self,
         completion_refs: Tuple[ObjectRef, ...] = (),
+        *,
+        reduce_selector: Optional[Dict[str, str]] = None,
     ) -> None:
-        super().teardown(completion_refs=completion_refs)
+        super().teardown(
+            completion_refs=completion_refs, reduce_selector=reduce_selector
+        )
         self._runs.clear()
 
 
@@ -574,6 +612,9 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
 
         self._reduce_ray_remote_args: Dict[str, Any] = dict(
             reduce_ray_remote_args or {}
+        )
+        self.task_label_constraint = TaskLabelConstraint(
+            self._reduce_ray_remote_args, self.data_context
         )
         self._shuffle_reduce_tasks: Dict[int, DataOpTask] = {}
         self._shutdown_completion_refs: Optional[Tuple[ObjectRef, ...]] = None
@@ -702,6 +743,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             )
             map_task_context.kwargs.update(self._fused_output_map_task_kwargs)
 
+        self.task_label_constraint.observe(reduce_options)
         block_gen = _disk_shuffle_reduce_task.options(**reduce_options).remote(
             *table_refs,  # pyrefly: ignore[bad-argument-type]
             partition_id=partition_id,
@@ -875,6 +917,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
 
             regroup_op.teardown(
                 completion_refs=self._shutdown_completion_refs,
+                reduce_selector=self.task_label_constraint.selector,
             )
 
     def _extra_metrics(self) -> Dict[str, Any]:
