@@ -9,6 +9,13 @@ from ray.data._internal.logical.operators import ReadFiles
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
+from ray.data.tests.mock_http_server import *  # noqa
+from ray.data.tests.mock_http_server import (
+    data,
+    data_file,
+    no_ranges_data,
+    no_ranges_file,
+)
 from ray.data.tests.util import extract_values, gen_bin_files
 from ray.tests.conftest import *  # noqa
 
@@ -143,6 +150,20 @@ def test_read_binary_files_input_files(
     # V2 lists files at execution time.
     expected = [] if datasource_v2 else [path]
     assert ray.data.read_binary_files(path).input_files() == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [(data_file, data), (no_ranges_file, no_ranges_data)],
+    ids=["no-size", "no-ranges"],
+)
+def test_read_binary_files_http(ray_start_regular_shared, http_server, url, expected):
+    """``no-size``: the server sends no ``Content-Length``, so the file can't
+    be opened for random access. ``no-ranges``: the server sends the size but
+    ignores range requests."""
+    ds = ray.data.read_binary_files(url)
+
+    assert extract_values("bytes", ds.take_all()) == [expected]
 
 
 if __name__ == "__main__":

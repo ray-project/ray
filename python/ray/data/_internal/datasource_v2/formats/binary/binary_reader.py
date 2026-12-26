@@ -10,6 +10,7 @@ holds exactly one row, so ``count()`` is answered from the listing through
 from typing import Iterator
 
 import pyarrow as pa
+from pyarrow.fs import LocalFileSystem
 from typing_extensions import override
 
 from ray._private.utils import INT32_MAX
@@ -18,6 +19,7 @@ from ray.data._internal.datasource_v2.common.file_stream_reader import (
     FileStreamReader,
     FixedRowsPerFileMetadata,
 )
+from ray.data._internal.datasource_v2.common.open_stream import resolve_compression
 from ray.util.annotations import DeveloperAPI
 
 BYTES_COLUMN_NAME = "bytes"
@@ -31,6 +33,11 @@ class BinaryReader(FileStreamReader, FixedRowsPerFileMetadata):
     The ``bytes`` column is ``binary``. A file over 2 GiB doesn't fit a
     ``binary`` cell, so its row is ``large_binary``, as in V1. A read that
     doesn't select ``bytes`` opens no file.
+
+    An uncompressed file is opened for random access: its size is then known,
+    so it is read into one buffer. A compressed file, or one whose size the
+    filesystem can't tell, is read as a stream, which holds about twice the
+    file's size at its peak.
     """
 
     @override
@@ -40,6 +47,19 @@ class BinaryReader(FileStreamReader, FixedRowsPerFileMetadata):
             return
         row = pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(1)})
         yield self._finish(row, path, 0)
+
+    @override
+    def _open_stream(self, path: str) -> pa.NativeFile:
+        if resolve_compression(path, self._open_stream_args) is not None:
+            return super()._open_stream(path)
+        file = (self._filesystem or LocalFileSystem()).open_input_file(path)
+        try:
+            file.size()
+        except ValueError:
+            # Unknown size, e.g. an HTTP response without ``Content-Length``.
+            file.close()
+            return super()._open_stream(path)
+        return file
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
