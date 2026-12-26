@@ -106,6 +106,53 @@ def test_packer_placement(
     assert _pack(files, max_bin) == expected_bins
 
 
+def test_open_cost_is_charged_once_per_file_per_bin() -> None:
+    # Two units of a fit exactly with one open. The next bin can fit b
+    # alongside the last unit of a, but only if we forget to charge a again.
+    files = [_units("a", [4, 4, 4]), _units("b", [3])]
+    assert _pack(files, 10, file_open_cost_bytes=2) == [
+        {"a": [0, 1]},
+        {"a": [2]},
+        {"b": [0]},
+    ]
+
+
+@pytest.mark.parametrize(
+    "isolate_heavy_files",
+    [pytest.param(True, id="heavy"), pytest.param(False, id="shared")],
+)
+def test_open_cost_splits_coalesced_runs(isolate_heavy_files: bool) -> None:
+    # The first run makes the file heavy when isolation is enabled.
+    run = _run((1, 2, 3), 9, rows=3, unit_sizes=(3, 3, 3), unit_rows=(1, 1, 1))
+    bins = _pack(
+        [_file("a", 19, [_run((0,), 10), run])],
+        10,
+        file_open_cost_bytes=4,
+        split_coalesced=True,
+        isolate_heavy_files=isolate_heavy_files,
+    )
+    assert bins == [{"a": [0]}, {"a": [1, 2]}, {"a": [3]}]
+
+
+def test_open_cost_skips_metadata_only_runs() -> None:
+    metadata = _file("a", 10, [_run((0,), 1, matched_rows=5)])
+    assert _pack([metadata, _units("b", [5])], 10, file_open_cost_bytes=4) == [
+        {"a": [0], "b": [0]}
+    ]
+
+
+def test_open_cost_larger_than_capacity_still_emits_each_unit() -> None:
+    assert _pack([_units("a", [1, 1])], 1, file_open_cost_bytes=2) == [
+        {"a": [0]},
+        {"a": [1]},
+    ]
+
+
+def test_negative_open_cost_is_rejected() -> None:
+    with pytest.raises(ValueError, match="file_open_cost_bytes"):
+        OnlineBinPacker(10, file_open_cost_bytes=-1)
+
+
 def test_packer_heavy_colour_spans_multiple_bins() -> None:
     # A file far heavier than one bin spills into several bins (exact split point
     # depends on the light->heavy threshold, so assert coverage, not layout).

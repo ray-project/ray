@@ -315,7 +315,10 @@ class ParquetDatasourceV2(FileDataSourceV2):
     ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(shuffle=self._shuffle)
+        return make_row_group_bin_packer(
+            shuffle=self._shuffle,
+            file_open_cost_bytes=DataContext.get_current().file_open_cost_bytes,
+        )
 
     @override
     def resolve_partitioning(
@@ -560,6 +563,8 @@ DEFAULT_BIN_PACKING_BYTES = 512 * MiB
 
 def make_row_group_bin_packer(
     shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]],
+    *,
+    file_open_cost_bytes: int = 0,
 ) -> "OnlineBinPacker":
     """Bin packer for the per-row-group listing rows ``FooterFileIndexer`` emits.
 
@@ -567,6 +572,7 @@ def make_row_group_bin_packer(
 
     Args:
         shuffle: The read's shuffle setting.
+        file_open_cost_bytes: Virtual bytes per distinct file in a bin.
 
     Returns:
         The ``OnlineBinPacker``, configured from the environment.
@@ -600,6 +606,7 @@ def make_row_group_bin_packer(
     )
     return OnlineBinPacker(
         max_bin_bytes=max_bin_bytes,
+        file_open_cost_bytes=file_open_cost_bytes,
         max_shared_open_bins=max_shared_open_bins,
         split_coalesced=split_coalesced,
         isolate_heavy_files=isolate_heavy_files,
