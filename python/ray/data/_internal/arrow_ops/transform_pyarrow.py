@@ -138,6 +138,39 @@ def _dictionary_decoded_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
     return dtype
 
 
+def _timestamp_hash_key(column: "pyarrow.ChunkedArray") -> "pyarrow.ChunkedArray":
+    """Return a timestamp or duration column with its unit normalized to us.
+
+    Blocks of one dataset can hold the same timestamp in different units: a
+    block of whole-second Python datetimes is ``timestamp[s]`` while a block
+    with microseconds is ``timestamp[us]``. Both hash implementations include
+    the unit in the hash, so equal values would be sent to different
+    partitions. Hash timestamps and durations in microseconds instead; the
+    cast is for hashing only, the partition slices come from the original
+    table.
+
+    The cast is unsafe so that values outside the microsecond range wrap
+    instead of failing the whole partition. For coarse units this is a
+    multiplication by a power of ten, so equal values in different units still
+    produce the same wrapped value; an out-of-range key can only collide with
+    an unrelated key in a partition. The actual keys are left untouched and
+    their own schema promotion still applies its safe cast.
+    """
+    import pyarrow as pa
+
+    dtype = column.type
+    if pa.types.is_timestamp(dtype):
+        target_type = pa.timestamp("us", tz=dtype.tz)
+    elif pa.types.is_duration(dtype):
+        target_type = pa.duration("us")
+    else:
+        return column
+
+    if dtype == target_type:
+        return column
+    return column.cast(target_type, safe=False)
+
+
 def _hash_partition_vectorized(
     projected_table: "pyarrow.Table",
     num_partitions: int,
@@ -153,15 +186,6 @@ def _hash_partition_vectorized(
     Returns:
         np.ndarray: Array of hashed values for each row.
     """
-    try:
-        import polars as pl
-        from polars.exceptions import PolarsError
-    except ImportError:
-        return _hash_partition(projected_table, num_partitions=num_partitions)
-
-    if _has_unhashable_polars_types(projected_table.schema):
-        return _hash_partition(projected_table, num_partitions=num_partitions)
-
     # Polars hashes dictionary (Categorical) values differently from the same
     # values plainly encoded, so a dict-encoded block would partition a key
     # differently from a plain-encoded block of the same dataset. Decode to
@@ -171,6 +195,23 @@ def _hash_partition_vectorized(
     )
     if decoded_schema != projected_table.schema:
         projected_table = projected_table.cast(decoded_schema)
+
+    for i, field in enumerate(projected_table.schema):
+        if pyarrow.types.is_timestamp(field.type) or pyarrow.types.is_duration(
+            field.type
+        ):
+            projected_table = projected_table.set_column(
+                i, field.name, _timestamp_hash_key(projected_table.column(i))
+            )
+
+    if _has_unhashable_polars_types(projected_table.schema):
+        return _hash_partition(projected_table, num_partitions=num_partitions)
+
+    try:
+        import polars as pl
+        from polars.exceptions import PolarsError
+    except ImportError:
+        return _hash_partition(projected_table, num_partitions=num_partitions)
 
     try:
         df: "pl.DataFrame" = pl.from_arrow(projected_table, rechunk=False)

@@ -359,6 +359,91 @@ def join_tables(
     return pa.concat_tables(blocks)
 
 
+_TEMPORAL_UNIT_RANK = {"s": 0, "ms": 1, "us": 2, "ns": 3}
+
+
+def _common_temporal_type(
+    left_type: "pa.DataType", right_type: "pa.DataType"
+) -> Optional["pa.DataType"]:
+    """Return the finer type two timestamp or duration join keys can share.
+
+    ``None`` is returned for other type pairs and for timestamps whose
+    timezones differ: those are not a unit mismatch and keep their existing
+    behavior (Polars rejects the join).
+    """
+    import pyarrow as pa
+
+    if pa.types.is_timestamp(left_type) and pa.types.is_timestamp(right_type):
+        if left_type.tz != right_type.tz:
+            return None
+        unit = max(
+            (left_type.unit, right_type.unit), key=_TEMPORAL_UNIT_RANK.__getitem__
+        )
+        return pa.timestamp(unit, tz=left_type.tz)
+    if pa.types.is_duration(left_type) and pa.types.is_duration(right_type):
+        unit = max(
+            (left_type.unit, right_type.unit), key=_TEMPORAL_UNIT_RANK.__getitem__
+        )
+        return pa.duration(unit)
+    return None
+
+
+def _unify_join_key_types(
+    left_table: "pa.Table",
+    right_table: "pa.Table",
+    left_key_names: Tuple[str, ...],
+    right_key_names: Tuple[str, ...],
+) -> Tuple["pa.Table", "pa.Table"]:
+    """Cast paired timestamp/duration join keys to their finer common unit.
+
+    Hash partitioning now hashes timestamp and duration keys in microseconds,
+    so shards whose key units differ can reach the same reducer. Polars still
+    rejects keys whose dtypes differ (e.g. ``timestamp[s]`` vs ``timestamp[us]``).
+    Cast each paired key to the finer unit before the join; that is the type
+    permissive concatenation would have chosen, without losing sub-unit
+    precision from the finer key.
+
+    A column paired more than once (for example also used by a condition key)
+    takes the finest unit among its pairs. Only the key columns are cast.
+    """
+    targets = {
+        ("left", name): left_table.schema.field(name).type for name in left_key_names
+    }
+    targets.update(
+        {
+            ("right", name): right_table.schema.field(name).type
+            for name in right_key_names
+        }
+    )
+    pairs = [
+        (("left", left_name), ("right", right_name))
+        for left_name, right_name in zip(left_key_names, right_key_names)
+    ]
+
+    # A column used by several key pairs has to satisfy all of them. Iterate
+    # until no pair asks for a finer unit than either side currently has.
+    changed = True
+    while changed:
+        changed = False
+        for left_key, right_key in pairs:
+            common = _common_temporal_type(targets[left_key], targets[right_key])
+            if common is None:
+                continue
+            for key in (left_key, right_key):
+                if targets[key] != common:
+                    targets[key] = common
+                    changed = True
+
+    def _cast(table: "pa.Table", side: str) -> "pa.Table":
+        for i, field in enumerate(table.schema):
+            target = targets.get((side, field.name))
+            if target is not None and field.type != target:
+                table = table.set_column(i, field.name, table.column(i).cast(target))
+        return table
+
+    return _cast(left_table, "left"), _cast(right_table, "right")
+
+
 def _join_tables_iter(
     left_table: "pa.Table",
     right_table: "pa.Table",
@@ -379,6 +464,13 @@ def _join_tables_iter(
     ``ON left.a = right.b``.
     """
     pl = _require_polars()
+
+    left_table, right_table = _unify_join_key_types(
+        left_table,
+        right_table,
+        tuple(left_key_col_names) + tuple(left_condition_key_col_names),
+        tuple(right_key_col_names) + tuple(right_condition_key_col_names),
+    )
 
     left_on = list(left_key_col_names)
     right_on = list(right_key_col_names)

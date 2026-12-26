@@ -1,5 +1,6 @@
 import itertools
 import re
+import sys
 import types
 from typing import Iterable
 
@@ -285,6 +286,116 @@ def test_hash_partition_dictionary_encoding_consistent():
         ),
         _hash_partition_vectorized(
             pa.table({"k": pa.ListArray.from_arrays(offsets, values)}),
+            num_partitions,
+        ),
+    )
+
+
+@pytest.mark.parametrize("use_polars", [True, False], ids=["polars", "pandas"])
+@pytest.mark.parametrize(
+    "other_type,us_type,other_values",
+    [
+        pytest.param(
+            pa.timestamp("s"),
+            pa.timestamp("us"),
+            [0, 1, -2, 1_234_567, None],
+            id="timestamp_s",
+        ),
+        pytest.param(
+            pa.timestamp("ms"),
+            pa.timestamp("us"),
+            [0, 1_000, -2_000, 1_234_567_000, None],
+            id="timestamp_ms",
+        ),
+        pytest.param(
+            pa.timestamp("ns"),
+            pa.timestamp("us"),
+            [0, 1_000_000_000, -2_000_000_000, 1_234_567_000_000_000, None],
+            id="timestamp_ns",
+        ),
+        pytest.param(
+            pa.duration("s"),
+            pa.duration("us"),
+            [0, 1, -2, 1_234_567, None],
+            id="duration_s",
+        ),
+        pytest.param(
+            pa.duration("ms"),
+            pa.duration("us"),
+            [0, 1_000, -2_000, 1_234_567_000, None],
+            id="duration_ms",
+        ),
+        pytest.param(
+            pa.duration("ns"),
+            pa.duration("us"),
+            [0, 1_000_000_000, -2_000_000_000, 1_234_567_000_000_000, None],
+            id="duration_ns",
+        ),
+    ],
+)
+def test_hash_partition_temporal_units_consistent(
+    monkeypatch, use_polars, other_type, us_type, other_values
+):
+    # Equal timestamps/durations in blocks of different units must hash to the
+    # same partition, on both the Polars and the pandas hash path.
+    if use_polars:
+        pytest.importorskip("polars")
+    else:
+        monkeypatch.setitem(sys.modules, "polars", None)
+
+    expected = _hash_partition_vectorized(
+        pa.table(
+            {
+                "k": pa.array(
+                    [0, 1_000_000, -2_000_000, 1_234_567_000_000, None],
+                    type=us_type,
+                )
+            }
+        ),
+        16,
+    )
+    actual = _hash_partition_vectorized(
+        pa.table({"k": pa.array(other_values, type=other_type)}), 16
+    )
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_hash_partition_timestamp_unit_edge_cases():
+    pytest.importorskip("polars")
+    num_partitions = 16
+    us = pa.table(
+        {"k": pa.array([0, 1_000_000, None], type=pa.timestamp("us", tz="UTC"))}
+    )
+    seconds = pa.table({"k": pa.array([0, 1, None], type=pa.timestamp("s", tz="UTC"))})
+    np.testing.assert_array_equal(
+        _hash_partition_vectorized(seconds, num_partitions),
+        _hash_partition_vectorized(us, num_partitions),
+    )
+
+    # Dictionary-encoded temporal keys are decoded before the unit cast.
+    encoded = pa.array([0, 1, None], type=pa.timestamp("s")).dictionary_encode()
+    np.testing.assert_array_equal(
+        _hash_partition_vectorized(pa.table({"k": encoded}), num_partitions),
+        _hash_partition_vectorized(
+            pa.table({"k": pa.array([0, 1_000_000, None], type=pa.timestamp("us"))}),
+            num_partitions,
+        ),
+    )
+
+    # A timestamp outside the microsecond range must not fail hashing. S and ms
+    # scale by a power of ten, so equal out-of-range values still hash alike
+    # after both casts wrap.
+    _hash_partition_vectorized(
+        pa.table({"k": pa.array([0, 10**15], type=pa.timestamp("s"))}),
+        num_partitions,
+    )
+    np.testing.assert_array_equal(
+        _hash_partition_vectorized(
+            pa.table({"k": pa.array([10**14], type=pa.timestamp("s"))}),
+            num_partitions,
+        ),
+        _hash_partition_vectorized(
+            pa.table({"k": pa.array([10**17], type=pa.timestamp("ms"))}),
             num_partitions,
         ),
     )

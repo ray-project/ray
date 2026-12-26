@@ -1,6 +1,7 @@
 import itertools
 import random
 import time
+from datetime import datetime, timedelta
 from typing import Iterator, Optional
 
 import numpy as np
@@ -1341,6 +1342,26 @@ def test_map_groups_generator_udf(
 
     assert actual_data == expected_data
     assert result_ds.count() == 6
+
+
+def test_groupby_timestamp_units_across_blocks(
+    ray_start_regular_shared_2_cpus,
+    configure_shuffle_method,
+    disable_fallback_to_object_extension,
+):
+    # Whole-second Python datetimes make a timestamp[s] block; one value with
+    # microseconds makes its block timestamp[us]. Equal keys must not form two
+    # groups.
+    days = [datetime(2024, 1, 1) + timedelta(days=i) for i in range(20)]
+    precise = datetime(2024, 5, 1, 12, 30, 0, 123456)
+
+    def table(times):
+        return ray.data.from_items(
+            [{"t": t, "v": 1} for t in times], override_num_blocks=1
+        )
+
+    ds = table(days).union(table(days + [precise]))
+    assert ds.groupby("t").count().count() == 21
 
 
 if __name__ == "__main__":
