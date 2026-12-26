@@ -64,17 +64,14 @@ def main(args):
             Mean(on="l_quantity", alias_name="avg_quantity")
         )
 
-        # Join with average quantity per part.
+        # Join with average quantity per part, keeping only the lineitems with
+        # quantity < 0.2 * avg_quantity; the join checks that on each match.
         ds = joined.join(
             avg_qty,
             join_type="inner",
             num_partitions=200,
             on=("p_partkey",),
-        )
-
-        # Filter: keep lineitems with quantity < 0.2 * avg_quantity.
-        ds = ds.filter(
-            expr=to_f64(col("l_quantity")) < 0.2 * to_f64(col("avg_quantity"))
+            condition=to_f64(col("l_quantity")) < 0.2 * to_f64(col("avg_quantity")),
         )
 
         # Aggregate: SUM(l_extendedprice) / 7.0

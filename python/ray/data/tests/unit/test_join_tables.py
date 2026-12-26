@@ -4,6 +4,7 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
+from ray.data._internal.execution.operators import join as join_module
 from ray.data._internal.execution.operators.join import join_tables
 from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
 from ray.data._internal.logical.operators import Filter, Join, JoinType
@@ -114,6 +115,35 @@ def test_join_tables_right_outer_keeps_coalesced_key_when_left_shares_name(paylo
         join_tables(left.slice(0, 0), right.slice(0, 0), **kwargs).schema
         == joined.schema
     )
+
+
+@pytest.mark.parametrize(
+    "join_type",
+    [JoinType.INNER, JoinType.LEFT_OUTER, JoinType.LEFT_SEMI, JoinType.LEFT_ANTI],
+)
+def test_join_tables_residual_reattaches_deferred_payload_to_output_rows_only(
+    monkeypatch, join_type
+):
+    # Nine key-matched pairs, one of which passes the residual.
+    left = pa.table({"id": [1, 1, 1], "v": [0, 5, 5], "emb": [[0.0], [1.0], [2.0]]})
+    right = pa.table({"id": [1, 1, 1], "w": [1, 0, 0]})
+    reattached_rows = []
+    add_back = join_module._add_back_unsupported_columns
+
+    def _spy(**kwargs):
+        reattached_rows.append(kwargs["joined_table"].num_rows)
+        return add_back(**kwargs)
+
+    monkeypatch.setattr(join_module, "_add_back_unsupported_columns", _spy)
+    joined = join_tables(
+        left,
+        right,
+        join_type=join_type,
+        left_key_col_names=("id",),
+        right_key_col_names=("id",),
+        condition=col("v") < col("w"),
+    )
+    assert sum(reattached_rows) == joined.num_rows
 
 
 @pytest.fixture

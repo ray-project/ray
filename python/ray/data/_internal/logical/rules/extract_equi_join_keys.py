@@ -18,7 +18,8 @@ class ExtractEquiJoinKeys(Rule):
     being checked after every probe match has been materialized. Unlike the
     ``on`` keys, the extracted pair isn't coalesced: ``c_nationkey`` and
     ``s_nationkey`` both stay in the output. The remainder stays on the
-    operator as the residual condition (ray-project/ray#66835).
+    operator as the residual condition, which the join evaluates on each
+    key-matched pair.
     """
 
     def apply(self, plan: LogicalPlan) -> LogicalPlan:  # pyrefly: ignore[bad-override]
