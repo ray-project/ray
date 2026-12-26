@@ -1,5 +1,6 @@
 import json
 import os
+import random
 from dataclasses import fields
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +20,241 @@ from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
 from ray.data.context import DataContext
-from ray.data.expressions import col
+from ray.data.expressions import col, lit
+
+
+@pytest.fixture
+def orc_pruning_files(tmp_path):
+    def write(name, values, **extra):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {"x": values, "payload": [str(value) for value in values], **extra}
+        orc.write_table(
+            pa.table(data),
+            str(path),
+            compression="zlib",
+            stripe_size=8192,
+            batch_size=256,
+        )
+        return path
+
+    return write
+
+
+@pytest.fixture
+def orc_pruning_trace(tmp_path, monkeypatch):
+    from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
+        OrcDatasourceV2,
+    )
+    from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
+
+    trace_path = str(tmp_path / "statistics-execution.jsonl")
+    driver_pid = os.getpid()
+    original_create_scanner = OrcDatasourceV2.create_scanner
+
+    class TracingScanner(OrcScanner):
+        def create_reader(self):
+            reader = super().create_reader()
+            original = reader._scan_with_statistics
+
+            def trace(fragment, scan_kwargs, schema, predicate):
+                def record(kind):
+                    if predicate is not None:
+                        event = (os.getpid(), kind, Path(fragment.path).name)
+                        with open(trace_path, "a") as stream:
+                            stream.write(json.dumps(event) + "\n")
+
+                class Fragment:
+                    def __getattr__(self, name):
+                        return getattr(fragment, name)
+
+                    def scanner(self, **kwargs):
+                        native = fragment.scanner(**kwargs)
+
+                        class Scanner:
+                            def scan_batches(self):
+                                record("scan")
+                                return native.scan_batches()
+
+                        return Scanner()
+
+                record("consider")
+                yield from original(Fragment(), scan_kwargs, schema, predicate)
+
+            reader._scan_with_statistics = trace
+            return reader
+
+    def create_scanner(datasource, schema, filesystem=None, **options):
+        scanner = original_create_scanner(datasource, schema, filesystem, **options)
+        return TracingScanner(
+            **{field.name: getattr(scanner, field.name) for field in fields(scanner)}
+        )
+
+    monkeypatch.setattr(OrcDatasourceV2, "create_scanner", create_scanner)
+
+    def check(paths, expected_scanned):
+        events = map(json.loads, Path(trace_path).read_text().splitlines())
+        actual = [(kind, name) for pid, kind, name in events if pid != driver_pid]
+        expected = [("consider", Path(p).name) for p in paths]
+        expected += [("scan", Path(p).name) for p in expected_scanned]
+        assert sorted(actual) == sorted(expected)
+
+    return check
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "mode,scanned_indexes,merge_schema",
+    [
+        pytest.param("off", (0, 1, 2), False, id="off-default-schema"),
+        pytest.param("file", (1, 2), False, id="file-default-schema"),
+        pytest.param("file", (1, 2), True, id="file-merged-schema"),
+    ],
+)
+def test_orc_file_statistics_pruning_public_worker(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    orc_pruning_files,
+    orc_pruning_trace,
+    mode,
+    scanned_indexes,
+    merge_schema,
+):
+    restore_data_context.orc_statistics_pruning = mode
+    rng = random.Random(66995)
+    payload = [rng.randbytes(128) for _ in range(4096)]
+    paths = [
+        orc_pruning_files("excluded.orc", [-10, -1], payload=[b"-10", b"-1"]),
+        orc_pruning_files("other.orc", [3500], payload=[b"other"]),
+        orc_pruning_files(
+            "candidate.orc", range(4096), payload=payload, extra=["a"] * 4096
+        ),
+    ]
+    assert orc.ORCFile(str(paths[2])).nstripes > 1
+    predicate = (col("x") >= 3500) & (col("x") < 3800) & (col("path") == str(paths[2]))
+    rows = (
+        ray.data.read_orc(
+            [str(path) for path in paths],
+            override_num_blocks=1,
+            include_paths=True,
+            merge_schema=merge_schema,
+        )
+        .filter(expr=predicate)
+        .select_columns(["payload", "extra"])
+        .limit(73)
+        .take_all()
+    )
+    assert rows == [{"payload": value, "extra": "a"} for value in payload[3500:3573]]
+    orc_pruning_trace(paths, [paths[index] for index in scanned_indexes])
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_orc_file_statistics_s3(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    s3_fs,
+    s3_path,
+    orc_pruning_trace,
+):
+    restore_data_context.orc_statistics_pruning = "file"
+    root = s3_path.removeprefix("s3://")
+    paths = [f"{root}/excluded.orc", f"{root}/candidate.orc"]
+    tables = [
+        pa.table({"x": [-3, -1], "flag": [False, None]}),
+        pa.table({"x": [1, 2, 3, 4], "flag": [False, True, None, True]}),
+    ]
+    for path, table in zip(paths, tables):
+        with s3_fs.open_output_stream(path) as sink:
+            orc.write_table(table, sink, compression="zlib")
+
+    predicate = col("flag").is_not_null() & ~(col("flag") != lit(True))
+    rows = ray.data.read_orc(paths, filesystem=s3_fs).filter(expr=predicate).take_all()
+    assert sorted(rows, key=lambda row: row["x"]) == [
+        {"x": 2, "flag": True},
+        {"x": 4, "flag": True},
+    ]
+    orc_pruning_trace(paths, paths[1:])
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "mode", [pytest.param("off", id="off"), pytest.param("file", id="file")]
+)
+def test_orc_pruning_preserves_division_error(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    orc_pruning_files,
+    mode,
+):
+    restore_data_context.orc_statistics_pruning = mode
+    path = orc_pruning_files("division.orc", [-6, 5], m=[2, 0])
+    predicate = (col("x") > 10) & (col("x") // col("m") == -3)
+    with pytest.raises(pa.ArrowInvalid, match="divide by zero"):
+        ray.data.read_orc(str(path)).filter(expr=predicate).take_all()
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "style,parts",
+    [
+        pytest.param("hive", ("year={}", "unused=not-an-int"), id="hive"),
+        pytest.param("dir", ("{}", "not-an-int"), id="directory"),
+    ],
+)
+def test_orc_file_statistics_pruning_with_partitions(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    orc_pruning_files,
+    orc_pruning_trace,
+    tmp_path,
+    style,
+    parts,
+):
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    restore_data_context.orc_statistics_pruning = "file"
+    restore_data_context.execution_options.preserve_order = True
+    paths = []
+    for year, name, values in (
+        (2, "partition-excluded", [100, 101]),
+        (10, "statistics-excluded", [-20, -10]),
+        # The data filter drops 99 and the mixed partition filter drops 101.
+        (10, "candidate", [99, 100, 101, 102, 103, 104]),
+    ):
+        directory = Path(*(part.format(year) for part in parts))
+        paths.append(
+            orc_pruning_files(
+                str(directory / f"{name}.orc"),
+                values,
+                year=pa.array([-1] * len(values), type=pa.int32()),
+                unused=pa.array([0] * len(values), type=pa.int32()),
+            )
+        )
+    partitioning = Partitioning(
+        PartitionStyle(style), base_dir=str(tmp_path), field_names=["year", "unused"]
+    )
+    rows = (
+        ray.data.read_orc(
+            [str(path) for path in paths],
+            partitioning=partitioning,
+            override_num_blocks=1,
+        )
+        .filter(
+            expr=(col("year") > 2)
+            & (col("x") >= 100)
+            & ((col("year") != 10) | (col("x") != 101))
+        )
+        .select_columns(["payload"])
+        .limit(3)
+        .take_all()
+    )
+    assert rows == [{"payload": str(value)} for value in (100, 102, 103)]
+    assert partitioning.field_types == {}
+    orc_pruning_trace(paths[1:], paths[2:])
 
 
 def _write_orc(path, table):
