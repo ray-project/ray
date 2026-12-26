@@ -4713,14 +4713,18 @@ def read_hive(
         read_mode: ``"hs2"`` preserves the single-query HiveServer2 path.
             ``"direct"`` uses native Parquet/ORC readers for non-ACID tables,
             including registered partitions and custom locations. Partition
-            columns appear after the data columns. Partition-column filters
-            apply as residual filters after the read in this implementation.
+            columns appear after the data columns. The driver describes every
+            registered partition before returning the Dataset, so planning time
+            grows with the partition count. Partition-column filters apply as
+            residual filters after the read and don't reduce metadata lookups.
             Queries, custom SerDes, Iceberg/Delta/Hudi, and Parquet positional
             access are unsupported. See Notes for compatibility.
         filesystem: The direct-mode filesystem, inferred from LOCATION if omitted.
-            Driver and workers need storage credentials, network access and
-            client dependencies; storage access doesn't inherit HS2 policies.
-            HDFS needs Hadoop/libhdfs; S3 uses the filesystem's credentials.
+            Every registered partition location must be accessible through this
+            same filesystem. Driver and workers need storage credentials, network
+            access and client dependencies; storage access doesn't inherit HS2
+            policies. HDFS needs Hadoop/libhdfs; S3 uses the filesystem's
+            credentials.
         merge_schema: In direct mode, ``True`` reads all eligible file schemas
             on the driver before returning the Dataset and retains their paths
             and sizes. ``False`` (default) samples up to 16 files and may miss

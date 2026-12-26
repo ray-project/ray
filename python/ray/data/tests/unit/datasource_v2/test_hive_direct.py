@@ -50,7 +50,7 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
     ]
 
 
-def _metadata_session(file_format="orc", settings=None):
+def _metadata_session(file_format="orc", settings=None, partitioned=False):
     connection = MagicMock()
     cursor = connection.cursor.return_value
     values = {
@@ -67,7 +67,11 @@ def _metadata_session(file_format="orc", settings=None):
     def fetch():
         statement = cursor.execute.call_args.args[0]
         if statement.startswith("DESCRIBE"):
-            return _metadata(file_format)
+            return (
+                _partitioned_metadata(file_format)
+                if partitioned
+                else _metadata(file_format)
+            )
         key = statement[4:]
         value = values[key]
         if isinstance(value, list):
@@ -211,7 +215,9 @@ def test_invalid_session_settings_precede_file_planning(
 ):
     from ray.data import read_api
 
-    connection, cursor = _metadata_session(file_format, {setting: value})
+    connection, cursor = _metadata_session(
+        file_format, {setting: value}, partitioned=True
+    )
     monkeypatch.setattr(
         hive_direct,
         "HiveDirectDatasource",
@@ -223,6 +229,10 @@ def test_invalid_session_settings_precede_file_planning(
         )
     cursor.close.assert_called_once()
     connection.close.assert_called_once()
+    assert not any(
+        call.args[0].startswith("SHOW PARTITIONS")
+        for call in cursor.execute.call_args_list
+    )
 
 
 @pytest.mark.parametrize(
@@ -1009,15 +1019,6 @@ def _partitioned_connection(
     return connection
 
 
-def test_metadata_parses_partition_information_with_typed_keys():
-    table = _parse_file_table(_partitioned_metadata())
-    assert [field.name for field in table.partition_fields] == ["dt", "region"]
-    assert table.partition_fields[0].type == pa.date32()
-    assert table.partition_fields[1].type == pa.string()
-    assert table.schema.names == ["id", "payload"]
-    assert table.partitions == ()
-
-
 @pytest.mark.parametrize(
     "partition_keys,match",
     [
@@ -1040,14 +1041,21 @@ def test_lookup_resolves_registered_partitions_with_typed_values():
             "s3a://bucket/custom/events-eu",
         ],
     )
-    spec = HiveReadSpec(connection_factory=lambda: connection, table="analytics.events")
+    factory = MagicMock(return_value=connection)
+    spec = HiveReadSpec(connection_factory=factory, table="analytics.events")
     table = read_file_table_metadata(spec)
     assert [field.name for field in table.partition_fields] == ["dt", "region"]
+    assert [field.type for field in table.partition_fields] == [
+        pa.date32(),
+        pa.string(),
+    ]
+    assert table.schema.names == ["id", "payload"]
     assert table.partitions[0].values == (date(2026, 9, 1), "us")
     assert table.partitions[1].values == (date(2026, 9, 2), "eu")
     assert table.partitions[1].location == "s3a://bucket/custom/events-eu"
-    assert connection.statements[:3] == [
+    assert connection.statements[:4] == [
         "DESCRIBE FORMATTED `analytics`.`events`",
+        "SET parquet.column.index.access",
         "SET hive.exec.default.partition.name",
         "SHOW PARTITIONS `analytics`.`events`",
     ]
@@ -1062,6 +1070,7 @@ def test_lookup_resolves_registered_partitions_with_typed_values():
         "DESCRIBE FORMATTED `analytics`.`events` "
         "PARTITION (`dt` = '2026-09-02', `region` = 'eu')",
     ]
+    assert factory.call_count == 1
     for cursor in connection.cursors:
         assert cursor.closed
 
@@ -1121,50 +1130,31 @@ def test_partition_descriptors_reuse_bounded_sessions_and_keep_input_order():
         spec,
         "default",
         "events",
-        metadata_cursor=None,
+        metadata_cursor=template.cursor(),
         max_connections=3,
     )
     assert result == [
         HivePartitionInfo(values, path) for values, path in zip(typed, locations)
     ]
     assert len(created) == 2
-    assert sum(len(connection.statements) for connection in created) == count
+    assert (
+        sum(len(connection.statements) for connection in created)
+        + len(template.statements)
+        == count
+    )
     for connection in created:
         connection.cursor.assert_called_once_with(user="reader")
         connection.close.assert_called_once()
         connection.cursors[0].close.assert_called_once()
 
 
-def test_partition_descriptors_reuse_table_session_by_default():
-    specs = ["dt=2026-09-01/region=us", "dt=2026-09-02/region=eu"]
-    locations = ["/data/us", "/data/eu"]
-    connection = _partitioned_connection(specs, locations)
-    metadata = _parse_file_table(connection._table_rows)
-    spec = HiveReadSpec(
-        connection_factory=MagicMock(side_effect=AssertionError("new session")),
-        table="events",
-    )
-    result = hive_direct._read_partition_locations(
-        [["2026-09-01", "us"], ["2026-09-02", "eu"]],
-        [(date(2026, 9, 1), "us"), (date(2026, 9, 2), "eu")],
-        metadata,
-        spec,
-        "default",
-        "events",
-        metadata_cursor=connection.cursor(),
-        max_connections=1,
-    )
-    assert result == [
-        HivePartitionInfo((date(2026, 9, 1), "us"), "/data/us"),
-        HivePartitionInfo((date(2026, 9, 2), "eu"), "/data/eu"),
-    ]
-    assert len(connection.cursors) == 1
-    spec.connection_factory.assert_not_called()
-
-
 @pytest.mark.parametrize("stage", ["cursor", "execute"])
 def test_partition_session_cleanup_preserves_original_failure(stage):
     error = RuntimeError("partition lookup failed")
+    template = _partitioned_connection(
+        ["dt=2026-09-01/region=us", "dt=2026-09-02/region=eu"],
+        ["/data/us", "/data/eu"],
+    )
     connection = MagicMock()
     cursor = connection.cursor.return_value
     connection.close.side_effect = RuntimeError("connection close failed")
@@ -1174,17 +1164,17 @@ def test_partition_session_cleanup_preserves_original_failure(stage):
     else:
         cursor.execute.side_effect = error
     spec = HiveReadSpec(connection_factory=lambda: connection, table="events")
-    metadata = _parse_file_table(_partitioned_metadata())
+    metadata = _parse_file_table(template._table_rows)
     with pytest.raises(RuntimeError) as caught:
         hive_direct._read_partition_locations(
-            [["2026-09-01", "us"]],
-            [(date(2026, 9, 1), "us")],
+            [["2026-09-01", "us"], ["2026-09-02", "eu"]],
+            [(date(2026, 9, 1), "us"), (date(2026, 9, 2), "eu")],
             metadata,
             spec,
             "default",
             "events",
-            metadata_cursor=None,
-            max_connections=16,
+            metadata_cursor=template.cursor(),
+            max_connections=2,
         )
     assert caught.value is error
     connection.close.assert_called_once()
@@ -1219,16 +1209,22 @@ def test_default_partition_marker_matches_hs2_types():
 
 def test_partition_specs_reverse_hive_escaping():
     connection = _partitioned_connection(
-        ["dt=2026-09-01/region=u%3Ds", "dt=2026-09-02/region=%E4%B8%AD%E6%96%87"],
+        [
+            "dt=2026-09-01/region=u%3Ds",
+            "dt=2026-09-02/region=%E4%B8%AD%E6%96%87",
+            "dt=2026-09-03/region=us%20",
+        ],
         [
             "hdfs://namenode:8020/warehouse/events/a",
             "hdfs://namenode:8020/warehouse/events/b",
+            "hdfs://namenode:8020/warehouse/events/c",
         ],
     )
     spec = HiveReadSpec(connection_factory=lambda: connection, table="analytics.events")
     table = read_file_table_metadata(spec)
     assert table.partitions[0].values == (date(2026, 9, 1), "u=s")
     assert table.partitions[1].values == (date(2026, 9, 2), "中文")
+    assert table.partitions[2].values == (date(2026, 9, 3), "us ")
 
 
 def test_decode_partition_name_rejects_ambiguous_escape():
@@ -1321,8 +1317,9 @@ def test_lookup_rejects_credentialed_partition_location():
     [
         ("-7", pa.int32(), -7),
         ("1.5", pa.float64(), 1.5),
+        ("1.0E7", pa.float64(), 10000000.0),
         ("true", pa.bool_(), True),
-        ("False", pa.bool_(), False),
+        ("false", pa.bool_(), False),
         (
             "2026-09-01 12:34:56.789",
             pa.timestamp("us"),
@@ -1347,13 +1344,14 @@ def test_partition_value_conversion_matches_declared_types(text, data_type, expe
 @pytest.mark.parametrize(
     "text,data_type",
     [
-        ("abc", pa.int32()),
         ("001", pa.int32()),
-        ("2026-13-01", pa.date32()),
-        ("nope", pa.bool_()),
-        ("2026-09-01 12:00:00+08:00", pa.timestamp("us")),
+        ("2024-1-1", pa.date32()),
+        ("False", pa.bool_()),
+        ("2024-01-01 00:00:00.000", pa.timestamp("us")),
         ("2026-09-01 12:34:56.123456+08:00", pa.timestamp("us")),
-        ("1.2.3", pa.decimal128(10, 2)),
+        ("1.50", pa.decimal128(10, 2)),
+        ("1", pa.float64()),
+        ("1e3", pa.float64()),
     ],
 )
 def test_partition_value_conversion_rejects_invalid_values(text, data_type):
@@ -1381,7 +1379,9 @@ def test_partition_resolver_matches_longest_location_prefix():
         _HivePartitionResolver,
     )
 
-    resolver = _HivePartitionResolver(_PARTITION_LOCATIONS)
+    resolver = _HivePartitionResolver(
+        _PARTITION_LOCATIONS + (("/warehouse/p1-trap", (date(2026, 9, 3), "trap")),)
+    )
     assert resolver.values_for("/warehouse/p1/file.parquet") == (
         date(2026, 9, 1),
         "us",
@@ -1391,7 +1391,10 @@ def test_partition_resolver_matches_longest_location_prefix():
         "us",
     )
     assert resolver.values_for("/warehouse/p1") == (date(2026, 9, 1), "us")
-    assert resolver.values_for("/warehouse/p1-trap/file.parquet") is None
+    assert resolver.values_for("/warehouse/p1-trap/file.parquet") == (
+        date(2026, 9, 3),
+        "trap",
+    )
     assert resolver.values_for("/warehouse/other/file.parquet") is None
     assert resolver.values_for("/warehouse/p1/") == (date(2026, 9, 1), "us")
 
@@ -1405,16 +1408,12 @@ def test_partition_descriptor_schema_mismatch_fails_during_metadata():
         file_format="parquet",
         detail_overrides={0: rows},
     )
-    with pytest.raises(ValueError, match="incompatible declared schema"):
+    with pytest.raises(
+        ValueError, match='incompatible declared schema.*read_mode="hs2"'
+    ):
         read_file_table_metadata(
             HiveReadSpec(connection_factory=lambda: connection, table="events")
         )
-
-
-def test_partition_specs_preserve_literal_whitespace():
-    assert hive_direct._parse_partition_specs(
-        [("dt=2026-09-01/region=us ",)], _PARTITION_FIELDS, "default", "events"
-    ) == [["2026-09-01", "us "]]
 
 
 def test_custom_partition_marker_preserves_literal_whitespace():
@@ -1422,7 +1421,11 @@ def test_custom_partition_marker_preserves_literal_whitespace():
         ["dt=%20__NONE__%20/region=us"], ["/data/a"], marker=" __NONE__ "
     )
     table = read_file_table_metadata(
-        HiveReadSpec(connection_factory=lambda: connection, table="events")
+        HiveReadSpec(
+            connection_factory=lambda: connection,
+            table="events",
+            metadata_max_connections=2,
+        )
     )
     assert table.partitions[0].values == (None, "us")
 
@@ -1451,20 +1454,6 @@ def test_partition_literal_uses_hive_escapes(value, expected):
 def test_partition_location_identity_rejects_aliases(locations, match):
     with pytest.raises(ValueError, match=match):
         hive_direct._validate_partition_locations(locations)
-
-
-def test_partition_resolver_handles_registered_prefix_siblings():
-    resolver = hive_direct._HivePartitionResolver(
-        _PARTITION_LOCATIONS + (("/warehouse/p1-trap", (date(2026, 9, 3), "trap")),)
-    )
-    assert resolver.values_for("/warehouse/p1/file.parquet") == (
-        date(2026, 9, 1),
-        "us",
-    )
-    assert resolver.values_for("/warehouse/p1-trap/file.parquet") == (
-        date(2026, 9, 3),
-        "trap",
-    )
 
 
 def test_partition_integer_bounds_checked_before_file_planning():

@@ -30,8 +30,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
-def direct_runtime(shutdown_only, restore_data_context):
+@pytest.fixture(scope="module")
+def direct_environment():
     with patch.dict(
         os.environ,
         {
@@ -39,11 +39,15 @@ def direct_runtime(shutdown_only, restore_data_context):
             "RAY_DATA_PARQUET_BIN_PACKING_BYTES": "1",
         },
     ):
-        ray.init(num_cpus=4, include_dashboard=False, object_store_memory=512 * 1024**2)
-        restore_data_context.use_datasource_v2 = True
-        restore_data_context.target_min_block_size = 1
-        restore_data_context.target_max_block_size = 16 * 1024
         yield
+
+
+@pytest.fixture
+def direct_runtime(direct_environment, ray_start_2_cpus_shared, restore_data_context):
+    restore_data_context.use_datasource_v2 = True
+    restore_data_context.target_min_block_size = 1
+    restore_data_context.target_max_block_size = 16 * 1024
+    yield
 
 
 def _storage(backend):
@@ -835,7 +839,7 @@ def _partitioned_file_table(
                 cursor.execute("SET hive.exec.dynamic.partition.mode=nonstrict")
                 partition_values = [
                     "NULL"
-                    if value == _DEFAULT_PARTITION_NAME
+                    if value == default_partition_name
                     else (
                         f"DATE {_hive_literal(value)}"
                         if key == "dt"
@@ -877,10 +881,12 @@ def _partitioned_file_table(
                 for row in cursor.fetchall()
                 if str(row[0]).strip() == "Location:"
             )
-            parsed = urlparse(registered_location)
-            partition_path = (
-                parsed.netloc + parsed.path if backend == "s3" else parsed.path
-            )
+            partition_path = partition.get("path")
+            if partition_path is None:
+                parsed = urlparse(registered_location)
+                partition_path = (
+                    parsed.netloc + parsed.path if backend == "s3" else parsed.path
+                )
             fs.create_dir(partition_path, recursive=True)
             rows = partition["rows"]
             if not is_default and rows is not None and len(rows):
@@ -937,13 +943,13 @@ def test_partitioned_native_read_matches_hs2(direct_runtime, backend, file_forma
                 "spec": {"dt": "2026-09-02", "region": "eu"},
                 "rows": _partitioned_rows(10),
             },
-            # Hive escapes '=' and non-ASCII characters in directory names.
+            # Cover escaped keys and literal spaces/non-ASCII path characters.
             {
                 "spec": {"dt": "2026-09-03", "region": "u=s"},
                 "rows": _partitioned_rows(20),
             },
             {
-                "spec": {"dt": "2026-09-04", "region": "中文"},
+                "spec": {"dt": "2026-09-04", "region": "中文 New York"},
                 "rows": _partitioned_rows(30),
             },
             {
@@ -962,48 +968,13 @@ def test_partitioned_native_read_matches_hs2(direct_runtime, backend, file_forma
         assert sorted(rows, key=lambda row: row["id"]) == expected
 
 
-def test_partitioned_mixed_filter_matches_hs2(direct_runtime):
+def test_partitioned_custom_location_matches_hs2(direct_runtime):
     from ray.data.expressions import col
 
-    with _partitioned_file_table(
-        "id BIGINT, name STRING, ts TIMESTAMP, amount DECIMAL(12,2)",
-        _PARTITION_COLUMNS_SQL,
-        "parquet",
-        [
-            {
-                "spec": {"dt": "2026-09-01", "region": "us"},
-                "rows": _partitioned_rows(0),
-            },
-            {
-                "spec": {"dt": "2026-09-02", "region": "eu"},
-                "rows": _partitioned_rows(10),
-            },
-            {
-                "spec": {"dt": "2026-09-03", "region": "eu"},
-                "rows": _partitioned_rows(20),
-            },
-        ],
-        backend="local",
-    ) as (fs, path, table, cursor, factory):
-        dataset = _read_direct(table, factory, fs)
-        filtered = dataset.filter(
-            expr=(col("dt") >= date(2026, 9, 2)) & (col("id") > 12)
-        ).take_all()
-        cursor.execute(
-            f"SELECT * FROM {table} WHERE dt >= DATE '2026-09-02' AND id > 12"
-        )
-        names = [column[0].split(".")[-1] for column in cursor.description]
-        expected = [dict(zip(names, row)) for row in cursor.fetchall()]
-        assert sorted(filtered, key=lambda row: row["id"]) == sorted(
-            expected, key=lambda row: row["id"]
-        )
-
-
-def test_partitioned_custom_location_matches_hs2(direct_runtime):
     backend = "local" if os.environ.get("RAY_HIVE_DIRECT_LOCAL_URI") else "hdfs"
     fs, path, location = _storage(backend)
-    custom_path = f"{path}/custom-events"
-    custom_location = f"{location}/custom-events"
+    custom_path = f"{path}/custom-events #1? 北京"
+    custom_location = f"{location}/custom-events #1? 北京"
     fs.create_dir(custom_path)
     try:
         with _partitioned_file_table(
@@ -1023,9 +994,22 @@ def test_partitioned_custom_location_matches_hs2(direct_runtime):
                 },
             ],
         ) as (fs, path, table, cursor, factory):
-            rows = _read_direct(table, factory, fs).take_all()
+            dataset = _read_direct(table, factory, None, metadata_max_connections=2)
+            rows = dataset.take_all()
             expected = _reference_rows(cursor, table)
             assert sorted(rows, key=lambda row: row["id"]) == expected
+
+            filtered = dataset.filter(
+                expr=(col("dt") >= date(2026, 9, 2)) & (col("id") < 12)
+            ).take_all()
+            cursor.execute(
+                f"SELECT * FROM {table} " "WHERE dt >= DATE '2026-09-02' AND id < 12"
+            )
+            names = [column[0].split(".")[-1] for column in cursor.description]
+            expected = [dict(zip(names, row)) for row in cursor.fetchall()]
+            assert sorted(filtered, key=lambda row: row["id"]) == sorted(
+                expected, key=lambda row: row["id"]
+            )
     finally:
         fs.delete_dir(custom_path)
 
@@ -1068,46 +1052,40 @@ def test_partitioned_default_partition_matches_hs2(direct_runtime):
         assert {row["dt"] for row in defaults if row["id"] >= 20} == {None}
 
 
-def test_partitioned_boolean_default_matches_hs2(direct_runtime):
+@pytest.mark.parametrize(
+    "default_partition_name,partitions",
+    [
+        pytest.param(
+            _DEFAULT_PARTITION_NAME,
+            [
+                {"spec": {"flag": "true"}, "rows": pa.table({"id": [0]})},
+                {"spec": {"flag": "false"}, "rows": pa.table({"id": [10]})},
+                {
+                    "spec": {"flag": _DEFAULT_PARTITION_NAME},
+                    "rows": pa.table({"id": [20]}),
+                },
+            ],
+            id="standard_marker",
+        ),
+        pytest.param(
+            "false",
+            [{"spec": {"flag": "false"}, "rows": pa.table({"id": [11]})}],
+            id="custom_marker",
+        ),
+    ],
+)
+def test_partitioned_boolean_default_matches_hs2(
+    direct_runtime, default_partition_name, partitions
+):
     with _partitioned_file_table(
         "id BIGINT",
         "flag BOOLEAN",
         "parquet",
-        [
-            {
-                "spec": {"flag": "true"},
-                "rows": pa.table({"id": pa.array([0], type=pa.int64())}),
-            },
-            {
-                "spec": {"flag": "false"},
-                "rows": pa.table({"id": pa.array([10], type=pa.int64())}),
-            },
-            {
-                "spec": {"flag": _DEFAULT_PARTITION_NAME},
-                "rows": pa.table({"id": pa.array([20], type=pa.int64())}),
-            },
-        ],
+        partitions,
+        default_partition_name=default_partition_name,
     ) as (fs, path, table, cursor, factory):
         rows = _read_direct(table, factory, fs).take_all()
         assert sorted(rows, key=lambda row: row["id"]) == _reference_rows(cursor, table)
-
-
-def test_partitioned_boolean_custom_marker_matches_hs2(direct_runtime):
-    with _partitioned_file_table(
-        "id BIGINT",
-        "flag BOOLEAN",
-        "parquet",
-        [
-            {
-                "spec": {"flag": "false"},
-                "rows": pa.table({"id": pa.array([11], type=pa.int64())}),
-            }
-        ],
-        default_partition_name="false",
-    ) as (fs, path, table, cursor, factory):
-        rows = _read_direct(table, factory, fs).take_all()
-        assert rows == [{"id": 11, "flag": False}]
-        assert _reference_rows(cursor, table) == [{"id": 11, "flag": False}]
 
 
 if __name__ == "__main__":

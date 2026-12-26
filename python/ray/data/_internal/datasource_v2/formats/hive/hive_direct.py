@@ -4,6 +4,7 @@ import copy
 import datetime
 import decimal
 import logging
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -26,7 +27,7 @@ from typing import (
     Union,
     cast,
 )
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import pyarrow as pa
 import pyarrow.dataset as pds
@@ -105,9 +106,10 @@ class HiveFileTable:
     ``schema`` holds the data columns. ``partition_fields`` declares the
     registered partition keys (empty for nonpartitioned tables) and
     ``partitions`` carries each registered partition's location and typed
-    values. The default-partition marker stays literal for string keys,
-    becomes True for boolean keys, and maps to NULL for other key types,
-    matching the supported HiveServer2 profile.
+    values. The default-partition marker stays literal for string keys, follows
+    the standard marker or a custom ``true``/``false`` marker for boolean keys,
+    and maps to NULL for other key types, matching the supported HiveServer2
+    profile.
     """
 
     location: str
@@ -171,6 +173,18 @@ def _parse_partition_timestamp(text: str) -> datetime.datetime:
     return value
 
 
+def _canonical_hive_double(value: float) -> str:
+    if value == 0 or 1e-3 <= abs(value) < 1e7:
+        return repr(value)
+    scientific = decimal.Decimal(repr(abs(value))).normalize()
+    exponent = scientific.adjusted()
+    mantissa = format(scientific.scaleb(-exponent).normalize(), "f")
+    if "." not in mantissa:
+        mantissa += ".0"
+    sign = "-" if value < 0 else ""
+    return f"{sign}{mantissa}E{exponent}"
+
+
 def _convert_partition_value(text: str, data_type: pa.DataType):
     """Parse one partition value string into the declared key's Arrow value."""
     if pa.types.is_string(data_type):
@@ -184,29 +198,69 @@ def _convert_partition_value(text: str, data_type: pa.DataType):
             )
         return value
     if pa.types.is_floating(data_type):
-        return float(text)
+        value = float(text)
+        if not math.isfinite(value) or _canonical_hive_double(value) != text:
+            raise ValueError(
+                "Hive direct-read cannot establish the identity of non-canonical "
+                f"floating-point partition value {text!r}"
+            )
+        return value
     if pa.types.is_boolean(data_type):
-        if text.lower() not in ("true", "false"):
+        if text not in ("true", "false"):
             raise ValueError(
                 f"Hive direct-read has an invalid boolean partition value {text!r}"
             )
-        return text.lower() == "true"
+        return text == "true"
     if pa.types.is_date(data_type):
         try:
-            return datetime.date.fromisoformat(text)
+            value = datetime.date.fromisoformat(text)
         except ValueError as error:
             raise ValueError(
                 f"Hive direct-read has an invalid date partition value {text!r}"
             ) from error
+        if value.isoformat() != text:
+            raise ValueError(
+                "Hive direct-read cannot establish the identity of non-canonical "
+                f"date partition value {text!r}"
+            )
+        return value
     if pa.types.is_timestamp(data_type):
-        return _parse_partition_timestamp(text)
+        value = _parse_partition_timestamp(text)
+        match = re.fullmatch(
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?", text
+        )
+        fraction = match.group(1) if match else None
+        if match is None or (fraction is not None and fraction.endswith("0")):
+            raise ValueError(
+                "Hive direct-read cannot establish the identity of non-canonical "
+                f"timestamp partition value {text!r}"
+            )
+        return value
     if pa.types.is_decimal(data_type):
         try:
-            return decimal.Decimal(text)
+            value = decimal.Decimal(text)
         except decimal.InvalidOperation as error:
             raise ValueError(
                 f"Hive direct-read has an invalid decimal partition value {text!r}"
             ) from error
+        if not value.is_finite():
+            raise ValueError(
+                "Hive direct-read cannot establish the identity of non-canonical "
+                f"decimal partition value {text!r}"
+            )
+        canonical = (
+            "0"
+            if value.is_zero()
+            else format(
+                value.normalize(context=decimal.Context(prec=decimal.MAX_PREC)), "f"
+            )
+        )
+        if canonical != text:
+            raise ValueError(
+                "Hive direct-read cannot establish the identity of non-canonical "
+                f"decimal partition value {text!r}"
+            )
+        return value
     raise ValueError(f"Hive direct-read cannot convert partition values to {data_type}")
 
 
@@ -222,47 +276,6 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         cursor = connection.cursor(user=spec.user)
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
         metadata = _parse_file_table(cursor.fetchall())
-        if metadata.partition_fields:
-            default_partition_name = _read_hive_setting(
-                cursor,
-                "hive.exec.default.partition.name",
-                _DEFAULT_PARTITION_NAME,
-                preserve_value=True,
-            )
-            cursor.execute(f"SHOW PARTITIONS `{database}`.`{table}`")
-            spec_rows = cursor.fetchall()
-            decode_names = _read_hive_setting(
-                cursor, "hive.decode.partition.name", "false"
-            )
-            if decode_names not in ("true", "false"):
-                raise ValueError("Cannot determine Hive partition-name decoding mode")
-            if decode_names == "true" and any(
-                row and row[0] is not None and "%" in str(row[0]) for row in spec_rows
-            ):
-                raise ValueError(
-                    "Hive direct-read cannot recover unambiguous partition identities "
-                    "with hive.decode.partition.name=true"
-                )
-            raw_specs = _parse_partition_specs(
-                spec_rows, metadata.partition_fields, database, table
-            )
-            typed_specs = [
-                _typed_partition_values(
-                    raw, metadata.partition_fields, default_partition_name
-                )
-                for raw in raw_specs
-            ]
-            partitions = _read_partition_locations(
-                raw_specs,
-                typed_specs,
-                metadata,
-                spec,
-                database,
-                table,
-                metadata_cursor=cursor,
-                max_connections=spec.metadata_max_connections,
-            )
-            metadata = replace(metadata, partitions=tuple(partitions))
         if metadata.file_format == "parquet":
             value = _read_hive_setting(cursor, "parquet.column.index.access", "false")
             if value not in ("true", "false"):
@@ -305,6 +318,47 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
                 tolerate_missing_schema=tolerate == "true",
                 schema_evolution_case_sensitive=case_sensitive == "true",
             )
+        if metadata.partition_fields:
+            default_partition_name = _read_hive_setting(
+                cursor,
+                "hive.exec.default.partition.name",
+                _DEFAULT_PARTITION_NAME,
+                preserve_value=True,
+            )
+            cursor.execute(f"SHOW PARTITIONS `{database}`.`{table}`")
+            spec_rows = cursor.fetchall()
+            decode_names = _read_hive_setting(
+                cursor, "hive.decode.partition.name", "false"
+            )
+            if decode_names not in ("true", "false"):
+                raise ValueError("Cannot determine Hive partition-name decoding mode")
+            if decode_names == "true" and any(
+                row and row[0] is not None and "%" in str(row[0]) for row in spec_rows
+            ):
+                raise ValueError(
+                    "Hive direct-read cannot recover unambiguous partition identities "
+                    "with hive.decode.partition.name=true"
+                )
+            raw_specs = _parse_partition_specs(
+                spec_rows, metadata.partition_fields, database, table
+            )
+            typed_specs = [
+                _typed_partition_values(
+                    raw, metadata.partition_fields, default_partition_name
+                )
+                for raw in raw_specs
+            ]
+            partitions = _read_partition_locations(
+                raw_specs,
+                typed_specs,
+                metadata,
+                spec,
+                database,
+                table,
+                metadata_cursor=cursor,
+                max_connections=spec.metadata_max_connections,
+            )
+            metadata = replace(metadata, partitions=tuple(partitions))
         return metadata
     finally:
         # A close failure must not mask the metadata lookup's original error.
@@ -582,7 +636,10 @@ def _parse_partition_details(
                 properties[value.casefold()] = comment
     label = f"{database}.{table} partition ({'/'.join(raw_values)})"
     if not pa.schema(columns).equals(table_schema, check_metadata=True):
-        raise ValueError(f"Hive partition {label} has an incompatible declared schema")
+        raise ValueError(
+            f"Hive partition {label} has an incompatible declared schema; "
+            'use read_mode="hs2" for partitions with evolved schemas'
+        )
     if partition_properties.get(
         "transactional", "false"
     ).lower() != "false" or partition_properties.get("transactional_properties"):
@@ -640,47 +697,56 @@ def _read_partition_locations(
             table_schema=metadata.schema,
         )
 
-    if max_connections == 1:
-        for index, raw_values in enumerate(raw_specs):
-            describe(metadata_cursor, index, raw_values)
-    else:
-        pending = iter(enumerate(raw_specs))
-        lookup_lock = Lock()
-        stopped = False
+    pending = iter(enumerate(raw_specs))
+    lookup_lock = Lock()
+    stopped = False
 
-        def fetch():
-            nonlocal stopped
-            connection = None
-            cursor = None
-            try:
-                while True:
-                    with lookup_lock:
-                        if stopped:
-                            return
-                        item = next(pending, None)
-                    if item is None:
-                        return
-                    index, raw_values = item
-                    if cursor is None:
-                        connection = _connect(spec.connection_factory)
-                        cursor = connection.cursor(user=spec.user)
-                    describe(cursor, index, raw_values)
-            except Exception:
+    def fetch(cursor):
+        nonlocal stopped
+        try:
+            while True:
                 with lookup_lock:
-                    stopped = True
-                raise
-            finally:
-                if cursor is not None:
-                    with suppress(Exception):
-                        cursor.close()
-                if connection is not None:
-                    with suppress(Exception):
-                        connection.close()
+                    if stopped:
+                        return
+                    item = next(pending, None)
+                if item is None:
+                    return
+                index, raw_values = item
+                describe(cursor, index, raw_values)
+        except Exception:
+            with lookup_lock:
+                stopped = True
+            raise
 
-        # The table metadata session remains open and counts against the budget.
-        workers = min(len(raw_specs), max_connections - 1)
+    def fetch_new_session():
+        nonlocal stopped
+        connection = None
+        cursor = None
+        try:
+            connection = _connect(spec.connection_factory)
+            cursor = connection.cursor(user=spec.user)
+            fetch(cursor)
+        except Exception:
+            with lookup_lock:
+                stopped = True
+            raise
+        finally:
+            if cursor is not None:
+                with suppress(Exception):
+                    cursor.close()
+            if connection is not None:
+                with suppress(Exception):
+                    connection.close()
+
+    if max_connections == 1 or len(raw_specs) == 1:
+        fetch(metadata_cursor)
+    else:
+        # Run the existing cursor on the caller thread and add at most
+        # max_connections - 1 independent sessions.
+        workers = min(len(raw_specs), max_connections) - 1
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(fetch) for _ in range(workers)]
+            futures = [executor.submit(fetch_new_session) for _ in range(workers)]
+            fetch(metadata_cursor)
             for future in futures:
                 future.result()
     _validate_partition_locations(locations)
@@ -1420,10 +1486,10 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
         def _native_location(location: str) -> str:
             if location.startswith("s3a://"):
                 location = "s3://" + location[len("s3a://") :]
-            # Hive reports literal percent-escaped directory names. Arrow URI
-            # parsing must not decode them into different filesystem paths.
+            # Keep every character in a registered location literal through
+            # Arrow's URI parser, including percent escapes, spaces, '#', and '?'.
             if table.partition_fields and urlsplit(location).scheme:
-                location = location.replace("%", "%25")
+                location = quote(location, safe=":/=")
             return location
 
         partition_fields = table.partition_fields
@@ -1602,13 +1668,13 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
             + self._partition_columns
         )
         if self._file_format == "orc":
-            scanner_options["force_positional_evolution"] = (
-                self._force_positional_evolution
-            )
+            scanner_options[
+                "force_positional_evolution"
+            ] = self._force_positional_evolution
             scanner_options["tolerate_missing_schema"] = self._tolerate_missing_schema
-            scanner_options["schema_evolution_case_sensitive"] = (
-                self._schema_evolution_case_sensitive
-            )
+            scanner_options[
+                "schema_evolution_case_sensitive"
+            ] = self._schema_evolution_case_sensitive
         return scanner_type(
             **scanner_options,
             hive_schema=self._hive_schema,
