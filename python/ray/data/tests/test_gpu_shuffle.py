@@ -845,6 +845,8 @@ class TestPlanAllToAllOpRouting:
 
         ctx = DataContext()
         ctx._shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+        # The disk-based shuffle (the default) plans its own reduce op type.
+        ctx.use_disk_based_hash_shuffle = False
 
         logical_op = self._make_repartition_op(keys=["user_id"], num_outputs=8)
         input_physical_op = _make_input_op_mock()

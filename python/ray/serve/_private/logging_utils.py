@@ -1,8 +1,10 @@
 import builtins
 import logging
+import logging.handlers
 import os
 import sys
 import traceback
+from pathlib import Path
 from typing import Any, Optional
 
 import ray
@@ -239,20 +241,99 @@ def log_access_log_filter(record: logging.LogRecord) -> bool:
     return not record.serve_access_log
 
 
-def get_component_logger_file_path() -> Optional[str]:  # type: ignore[return]
-    """Returns the relative file path for the Serve logger, if it exists.
+class _ServeLogFileHandler(logging.handlers.MemoryHandler):
+    def __init__(
+        self, file_handler: logging.handlers.RotatingFileHandler, capacity: int
+    ):
+        super().__init__(capacity, flushLevel=logging.ERROR, target=file_handler)
+        self._file_handler = file_handler
+        self.log_file_path = file_handler.baseFilename
 
-    If a logger was configured through configure_component_logger() for the Serve
-    component that's calling this function, this returns the location of the log file
-    relative to the ray logs directory.
-    """
+    def emit(self, record: logging.LogRecord) -> None:
+        # dictConfig can close this handler while leaving it on the logger.
+        # With no target, MemoryHandler would buffer every record indefinitely.
+        if self.target is not None:
+            super().emit(record)
+
+    def reopen(self) -> "_ServeLogFileHandler":
+        # dictConfig clears logging's handler registry, so create fresh handlers
+        # that will be flushed and closed normally at shutdown.
+        file_handler = logging.handlers.RotatingFileHandler(
+            self.log_file_path,
+            maxBytes=int(self._file_handler.maxBytes),
+            backupCount=self._file_handler.backupCount,
+        )
+        file_handler.setFormatter(self._file_handler.formatter)
+        handler = _ServeLogFileHandler(file_handler, self.capacity)
+        for log_filter in self.filters:
+            handler.addFilter(log_filter)
+        return handler
+
+
+# One Serve component logger per process. Retain its handler across logging resets.
+_component_log_file_handler: Optional[_ServeLogFileHandler] = None
+
+
+def _get_active_component_log_file_handler(
+    logger: logging.Logger,
+) -> Optional[_ServeLogFileHandler]:
+    handler = _component_log_file_handler
+    if (
+        handler is not None
+        and handler.target is not None
+        and handler in logger.handlers
+        and not logger.disabled
+    ):
+        return handler
+    return None
+
+
+def get_component_logger_absolute_file_path() -> Optional[str]:
+    """Return the configured log file path while the Serve handler is active."""
+    handler = _get_active_component_log_file_handler(
+        logging.getLogger(SERVE_LOGGER_NAME)
+    )
+    return handler.log_file_path if handler is not None else None
+
+
+def restore_component_logger() -> None:
+    """Reopen the Serve log file if user initialization closed its handler."""
+    global _component_log_file_handler
+    handler = _component_log_file_handler
     logger = logging.getLogger(SERVE_LOGGER_NAME)
-    for handler in logger.handlers:
-        if isinstance(handler, logging.handlers.MemoryHandler):
-            absolute_path = handler.target.baseFilename  # type: ignore[union-attr]
-            ray_logs_dir = ray._private.worker._global_node.get_logs_dir_path()  # type: ignore[attr-defined]
-            if absolute_path.startswith(ray_logs_dir):
-                return absolute_path[len(ray_logs_dir) :]
+    if (
+        handler is None
+        or handler.target is not None
+        or handler not in logger.handlers
+        or logger.disabled
+    ):
+        return
+
+    try:
+        replacement = handler.reopen()
+    except OSError:
+        logging.getLogger("ray").exception(
+            "Failed to reopen the Serve log file %s", handler.log_file_path
+        )
+        return
+    logger.removeHandler(handler)
+    logger.addHandler(replacement)
+    _component_log_file_handler = replacement
+
+
+def get_component_logger_file_path() -> Optional[str]:
+    """Return the active log file's path relative to the Ray logs directory."""
+    absolute_path = get_component_logger_absolute_file_path()
+    global_node = ray._private.worker._global_node
+    if absolute_path is None or global_node is None:
+        return None
+    ray_logs_dir = global_node.get_logs_dir_path()  # type: ignore[attr-defined]
+    try:
+        relative_path = Path(absolute_path).relative_to(os.path.abspath(ray_logs_dir))
+    except ValueError:
+        return None
+    # The dashboard appends this path to the Ray logs directory.
+    return os.sep + str(relative_path)
 
 
 class StreamToLogger(object):
@@ -261,10 +342,18 @@ class StreamToLogger(object):
     This comes from https://stackoverflow.com/a/36296215 directly.
     """
 
-    def __init__(self, logger: logging.Logger, log_level: int, original_object: Any):
+    def __init__(
+        self,
+        logger: logging.Logger,
+        log_level: int,
+        original_object: Any,
+        *,
+        fallback_on_unavailable_file: bool = False,
+    ):
         self._logger = logger
         self._log_level = log_level
         self._original_object = original_object
+        self._fallback_on_unavailable_file = fallback_on_unavailable_file
         self._linebuf = ""
 
     def __getattr__(self, attr: str) -> Any:
@@ -288,6 +377,8 @@ class StreamToLogger(object):
         return 1
 
     def write(self, buf: str):
+        if self._write_to_original_if_file_unavailable(buf):
+            return
         temp_linebuf = self._linebuf + buf
         self._linebuf = ""
         for line in temp_linebuf.splitlines(True):
@@ -306,6 +397,9 @@ class StreamToLogger(object):
                 self._linebuf += line
 
     def flush(self):
+        if self._write_to_original_if_file_unavailable(""):
+            self._original_object.flush()
+            return
         if self._linebuf != "":
             self._logger.log(
                 self._log_level,
@@ -313,6 +407,20 @@ class StreamToLogger(object):
                 stacklevel=self.get_stacklevel(),
             )
         self._linebuf = ""
+
+    def _write_to_original_if_file_unavailable(self, buf: str) -> bool:
+        if (
+            not self._fallback_on_unavailable_file
+            or _get_active_component_log_file_handler(self._logger) is not None
+        ):
+            return False
+        # Library startup can close the Serve handler before logging to stdout.
+        # Let Ray's worker output capture those messages until the file is reopened.
+        text = self._linebuf + buf
+        if text:
+            self._original_object.write(text)
+            self._linebuf = ""
+        return True
 
     def isatty(self) -> bool:
         return True
@@ -326,13 +434,13 @@ def redirected_print(*objects, sep=" ", end="\n", file=None, flush=False):
 
     See https://docs.python.org/3/library/functions.html#print
     """
-    if file not in [sys.stdout, sys.stderr, None]:
-        return buildin_print(*objects, sep=sep, end=end, file=file, flush=flush)
-
-    serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
-    message = sep.join(map(str, objects)) + end
-    # We monkey patched print function, so this is always at stack level 2.
-    serve_logger.log(logging.INFO, message, stacklevel=2)
+    if file in [sys.stdout, sys.stderr, None]:
+        serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
+        if _get_active_component_log_file_handler(serve_logger) is not None:
+            message = sep.join(map(str, objects)) + end
+            serve_logger.log(logging.INFO, message, stacklevel=2)
+            return
+    return buildin_print(*objects, sep=sep, end=end, file=file, flush=flush)
 
 
 def configure_component_logger(
@@ -353,6 +461,9 @@ def configure_component_logger(
 
     This logger will *not* propagate its log messages to the parent logger(s).
     """
+    global _component_log_file_handler
+    _component_log_file_handler = None
+
     logger = logging.getLogger(SERVE_LOGGER_NAME)
     logger.propagate = False
     logger.setLevel(logging_config.log_level)
@@ -404,19 +515,16 @@ def configure_component_logger(
         suffix=".log",
     )
 
+    log_file_path = os.path.join(logs_dir, log_file_name)
     file_handler = logging.handlers.RotatingFileHandler(
-        os.path.join(logs_dir, log_file_name),
+        log_file_path,
         maxBytes=max_bytes,
         backupCount=backup_count,
     )
     # Create a memory handler that buffers log records and flushes to file handler
     # Buffer capacity: buffer_size records
     # Flush triggers: buffer full, ERROR messages, or explicit flush
-    memory_handler = logging.handlers.MemoryHandler(
-        capacity=buffer_size,
-        target=file_handler,
-        flushLevel=logging.ERROR,  # Auto-flush on ERROR/CRITICAL
-    )
+    memory_handler = _ServeLogFileHandler(file_handler, capacity=buffer_size)
     # Add filters directly to the memory handler effective for both buffered and non buffered cases
     if logging_config.encoding == EncodingType.JSON:
         memory_handler.addFilter(ServeCoreContextFilter())
@@ -439,11 +547,18 @@ def configure_component_logger(
     # Redirect print, stdout, and stderr to Serve logger, only when it's on the replica.
     if not RAY_SERVE_LOG_TO_STDERR and component_type == ServeComponentType.REPLICA:
         builtins.print = redirected_print
-        sys.stdout = StreamToLogger(logger, logging.INFO, sys.stdout)  # type: ignore[assignment]
-        sys.stderr = StreamToLogger(logger, logging.INFO, sys.stderr)  # type: ignore[assignment]
+        if not isinstance(sys.stdout, StreamToLogger):
+            sys.stdout = StreamToLogger(  # type: ignore[assignment]
+                logger, logging.INFO, sys.stdout, fallback_on_unavailable_file=True
+            )
+        if not isinstance(sys.stderr, StreamToLogger):
+            sys.stderr = StreamToLogger(  # type: ignore[assignment]
+                logger, logging.INFO, sys.stderr, fallback_on_unavailable_file=True
+            )
 
     # Add the memory handler instead of the file handler directly
     logger.addHandler(memory_handler)
+    _component_log_file_handler = memory_handler
 
 
 def configure_default_serve_logger():

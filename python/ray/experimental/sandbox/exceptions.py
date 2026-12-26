@@ -34,3 +34,10 @@ class SandboxNotFoundError(SandboxError):
     """Raised when a specified sandbox ID cannot be found."""
 
     pass
+
+
+@PublicAPI(stability="alpha")
+class SandboxFileTooLargeError(SandboxError):
+    """Raised when a file read from a sandbox is larger than the read allows."""
+
+    pass

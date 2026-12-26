@@ -6,6 +6,9 @@ from typing import Any, Dict, Optional
 import requests
 
 from ray._common.network_utils import build_address
+from ray._private.authentication.http_token_authentication import (
+    get_auth_headers_if_auth_enabled,
+)
 from ray.autoscaler.node_launch_exception import NodeLaunchException
 from ray.autoscaler.node_provider import NodeProvider
 from ray.autoscaler.tags import (
@@ -75,6 +78,7 @@ class SparkNodeProvider(NodeProvider):
 
     def _refresh_nodes(self):
         response = requests.post(
+            headers=get_auth_headers_if_auth_enabled({}),
             url=self.spark_job_server_url + "/query_nodes",
             json={},
         )
@@ -132,6 +136,7 @@ class SparkNodeProvider(NodeProvider):
             self._nodes[node_id]["tags"].update(tags)
             if node_id != str(HEAD_NODE_ID):
                 response = requests.post(
+                    headers=get_auth_headers_if_auth_enabled({}),
                     url=self.spark_job_server_url + "/set_node_tags",
                     json={"node_id": node_id, "tags": tags},
                 )
@@ -191,8 +196,10 @@ class SparkNodeProvider(NodeProvider):
                 }
             )
 
+            headers = get_auth_headers_if_auth_enabled({})
             try:
                 response = requests.post(
+                    headers=headers,
                     url=self.spark_job_server_url + "/create_node",
                     json={
                         "spark_job_group_id": self._gen_spark_job_group_id(node_id),
@@ -233,6 +240,7 @@ class SparkNodeProvider(NodeProvider):
     def terminate_node(self, node_id):
         if node_id != str(HEAD_NODE_ID):
             response = requests.post(
+                headers=get_auth_headers_if_auth_enabled({}),
                 url=self.spark_job_server_url + "/terminate_node",
                 json={
                     "node_id": node_id,

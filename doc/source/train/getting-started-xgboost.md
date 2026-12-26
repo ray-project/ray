@@ -8,6 +8,9 @@ myst:
 
 # Get started with distributed training using XGBoost
 
+```{include} /_includes/train/v1_deprecation.md
+```
+
 This tutorial shows how to convert an existing XGBoost script to use Ray Train.
 
 In this tutorial, you learn how to do the following:
@@ -311,10 +314,10 @@ result = trainer.fit()
 After training completes, `trainer.fit()` returns a {class}`~ray.train.Result` object that contains information about the training run, including the metrics and checkpoints reported during training.
 
 ```{testcode}
-result.metrics     # The metrics reported during training.
-result.checkpoint  # The latest checkpoint reported during training.
-result.path        # The path where logs are stored.
-result.error       # The exception that was raised, if training failed.
+result.latest_checkpoint_metrics  # The metrics reported with the latest checkpoint (None if no checkpoint was reported).
+result.latest_checkpoint          # The most recently reported checkpoint (None if no checkpoint was reported).
+result.path                       # The path where logs are stored.
+result.error                      # The exception that was raised, if training failed.
 ```
 
 For more usage examples, see {ref}`train-inspect-results`.

@@ -33,7 +33,8 @@ void LocalObjectManager::PinObjectsAndWaitForFree(
     const std::vector<ObjectID> &object_ids,
     std::vector<std::unique_ptr<RayObject>> &&objects,
     const rpc::Address &owner_address,
-    const ObjectID &generator_id) {
+    const ObjectID &generator_id,
+    const WorkerID &producer_worker_id) {
   for (size_t i = 0; i < object_ids.size(); i++) {
     const auto &object_id = object_ids[i];
     auto &object = objects[i];
@@ -44,13 +45,21 @@ void LocalObjectManager::PinObjectsAndWaitForFree(
     }
 
     const auto inserted = local_objects_.emplace(
-        object_id, LocalObjectInfo(owner_address, generator_id, object->GetSize()));
+        object_id,
+        LocalObjectInfo(
+            owner_address, generator_id, object->GetSize(), producer_worker_id));
     if (inserted.second) {
       // This is the first time we're pinning this object.
       RAY_LOG(DEBUG) << "Pinning object " << object_id;
       pinned_objects_size_ += object->GetSize();
       pinned_objects_.emplace(object_id, std::move(object));
     } else {
+      // A pin without a producer, such as a re-executed task's, can arrive before the
+      // producer's own pin.
+      LocalObjectInfo &local_object = inserted.first->second;
+      if (local_object.producer_worker_id_.IsNil()) {
+        local_object.producer_worker_id_ = producer_worker_id;
+      }
       auto original_worker_id =
           WorkerID::FromBinary(inserted.first->second.owner_address_.worker_id());
       auto new_worker_id = WorkerID::FromBinary(owner_address.worker_id());
@@ -124,6 +133,16 @@ std::vector<ObjectID> LocalObjectManager::GetLocalObjectsOwnedByOwnersOn(
       });
 }
 
+WorkerID LocalObjectManager::GetProducerWorkerId(const ObjectID &object_id) const {
+  auto it = local_objects_.find(object_id);
+  return it == local_objects_.end() ? WorkerID::Nil() : it->second.producer_worker_id_;
+}
+
+bool LocalObjectManager::HasDiskCopy(const ObjectID &object_id) const {
+  return spilled_objects_url_.contains(object_id) ||
+         objects_pending_spill_.contains(object_id);
+}
+
 void LocalObjectManager::FlushFreeObjects() {
   if (!objects_pending_deletion_.empty()) {
     RAY_LOG(DEBUG) << "Freeing " << objects_pending_deletion_.size()
@@ -140,6 +159,11 @@ void LocalObjectManager::FlushFreeObjects() {
 
 bool LocalObjectManager::ObjectPendingDeletion(const ObjectID &object_id) {
   return objects_pending_deletion_.find(object_id) != objects_pending_deletion_.end();
+}
+
+bool LocalObjectManager::HoldsPrimaryCopy(const ObjectID &object_id) const {
+  auto it = local_objects_.find(object_id);
+  return it != local_objects_.end() && !it->second.is_freed_;
 }
 
 void LocalObjectManager::SpillObjectUptoMaxThroughput() {
@@ -539,6 +563,12 @@ void LocalObjectManager::ProcessSpilledObjectsDeleteQueue(uint32_t max_batch_siz
       RAY_CHECK(local_objects_.contains(object_id))
           << "local objects should contain the spilled object: " << object_id;
       spilled_bytes_current_ -= local_objects_.at(object_id).object_size_;
+
+      const WorkerID producer_worker_id =
+          local_objects_.at(object_id).producer_worker_id_;
+      if (!producer_worker_id.IsNil()) {
+        on_spilled_copy_deleted_(object_id, producer_worker_id);
+      }
     } else {
       // If the object was not spilled, it gets pinned again. Unpin here to
       // prevent a memory leak.

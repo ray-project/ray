@@ -1,0 +1,156 @@
+"""Unit tests for `ray.autoscaler.launch_and_verify_cluster`."""
+import subprocess
+import sys
+
+import pytest
+
+# Needs boto3, botocore and google-cloud-storage, which test-requirements.txt
+# installs for the core tests.
+from ray.autoscaler import launch_and_verify_cluster as launcher
+
+
+@pytest.mark.parametrize(
+    "file_mounts",
+    [
+        {},
+        # An empty `file_mounts:` key in the YAML.
+        {"file_mounts": None},
+        {"file_mounts": {"~/a": "/local/a"}},
+    ],
+)
+def test_override_wheel_with_local_mounts_wheel_directory(file_mounts, tmp_path):
+    wheel = tmp_path / "ray-2.61.0-cp310-cp310-manylinux2014_x86_64.whl"
+    wheel.write_bytes(b"wheel")
+    files_dir = tmp_path / "files"
+    files_dir.mkdir()
+    config = {
+        "cluster_name": "test-cluster",
+        "provider": {"type": "aws", "region": "us-west-2"},
+        **file_mounts,
+    }
+
+    launcher.override_wheel_with_local(config, str(wheel), str(files_dir))
+
+    # A directory, as `ray up` warns that Docker may not update a mounted file.
+    local_dir = files_dir / launcher.REMOTE_WHEEL_DIR
+    assert config["file_mounts"] == {
+        **(file_mounts.get("file_mounts") or {}),
+        f"~/{launcher.REMOTE_WHEEL_DIR}": str(local_dir),
+    }
+    assert (local_dir / wheel.name).read_bytes() == b"wheel"
+    assert f"$HOME/{launcher.REMOTE_WHEEL_DIR}/{wheel.name}[default]" in (
+        config["setup_commands"][-1]
+    )
+    # The wheel installs on the Python that the command before it sets up.
+    assert config["setup_commands"][-2] == launcher.node_python_setup_command()
+
+
+def _job_python() -> str:
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+@pytest.mark.parametrize(
+    "docker_override,expected",
+    [
+        ("latest", "rayproject/ray:latest-py{py}"),
+        ("latest-gpu", "rayproject/ray:latest-py{py}-gpu"),
+        ("nightly", "rayproject/ray:nightly-py{py}"),
+        ("commit", "rayproject/ray:2.61.0.abcdef-py{py}"),
+        ("disable", None),
+    ],
+)
+def test_get_docker_image_uses_job_python(docker_override, expected, monkeypatch):
+    # Not a fixed Python, so that the image keeps matching the wheel when the
+    # release tests move to another Python.
+    monkeypatch.setattr(launcher.ray, "__version__", "2.61.0")
+    monkeypatch.setattr(launcher.ray, "__commit__", "abcdef0123")
+    py = _job_python().replace(".", "")
+
+    assert launcher.get_docker_image(docker_override) == (
+        expected and expected.format(py=py)
+    )
+
+
+@pytest.mark.parametrize("node_python_matches", [True, False])
+def test_node_python_setup_command(node_python_matches, monkeypatch, tmp_path):
+    """Runs the command on a fake node, with a fake `python`, `curl` and uv."""
+    home = tmp_path / "home"
+    home.mkdir()
+    node_bin = tmp_path / "bin"
+    node_bin.mkdir()
+    node_python = node_bin / "python"
+    if node_python_matches:
+        node_python.symlink_to(sys.executable)
+    else:
+        # A Python of another version exits non-zero on the version check.
+        node_python.write_text("#!/bin/sh\nexit 1\n")
+        node_python.chmod(0o755)
+    # Prints an installer that puts a fake uv where the real one puts uv.
+    fake_uv = '#!/bin/sh\necho "$@" > "$HOME/uv_args"\n'
+    curl = node_bin / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'echo "$@" > "$HOME/curl_args"\n'
+        "cat <<'INSTALLER'\n"
+        'mkdir -p "$UV_UNMANAGED_INSTALL"\n'
+        f"printf '{fake_uv}' > \"$UV_UNMANAGED_INSTALL/uv\"\n"
+        'chmod +x "$UV_UNMANAGED_INSTALL/uv"\n'
+        "INSTALLER\n"
+    )
+    curl.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{node_bin}:/usr/bin:/bin")
+
+    subprocess.run(
+        ["bash", "-c", launcher.node_python_setup_command()], check=True, cwd=tmp_path
+    )
+
+    env_name = f"ray_release_test_py{_job_python().replace('.', '')}"
+    if node_python_matches:
+        assert not (home / "curl_args").exists()
+        assert not (home / ".bashrc").exists()
+    else:
+        assert (home / "curl_args").read_text().split()[-1] == (
+            f"https://astral.sh/uv/{launcher.NODE_UV_VERSION}/install.sh"
+        )
+        assert (home / "uv_args").read_text().split() == [
+            "venv",
+            "--seed",
+            "--python",
+            _job_python(),
+            f"{home}/{env_name}",
+        ]
+        # Unexpanded, as the default setup commands write it: sourcing expands it.
+        path_line = f'export PATH="$HOME/{env_name}/bin:$PATH"\n'
+        assert (home / ".bashrc").read_text() == path_line
+
+        # A second run, with the node's Python first on the PATH again, keeps
+        # the environment that is there and only puts it first again.
+        (home / env_name / "bin").mkdir(parents=True)
+        (home / env_name / "bin" / "python").symlink_to(sys.executable)
+        (home / "curl_args").unlink()
+        (home / "uv_args").unlink()
+        subprocess.run(
+            ["bash", "-c", launcher.node_python_setup_command()],
+            check=True,
+            cwd=tmp_path,
+        )
+        assert not (home / "curl_args").exists()
+        assert not (home / "uv_args").exists()
+        assert (home / ".bashrc").read_text() == path_line * 2
+
+
+def test_find_local_ray_wheel_picks_job_python(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(launcher.ray, "__version__", "2.61.0")
+    cp = "cp" + _job_python().replace(".", "")
+    wheel = tmp_path / f"ray-2.61.0-{cp}-{cp}-manylinux2014_x86_64.whl"
+    wheel.touch()
+    # A wheel of another Python, which wouldn't install on the image.
+    (tmp_path / "ray-2.61.0-cp39-cp39-manylinux2014_x86_64.whl").touch()
+
+    assert launcher.find_local_ray_wheel() == str(wheel)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-sv", __file__]))

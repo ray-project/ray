@@ -657,8 +657,12 @@ ci/ray_ci/macos/macos_ci_build.sh
 # windowsbuild image that every Windows test consumes. Emit 'windows' so the
 # Windows test steps (tagged 'windows') run, not just the image rebuild. Must
 # precede the general ci/ray_ci/ rule below, which would otherwise swallow
-# these into 'tools' only.
+# these into 'tools' only. The Windows container classes build the docker
+# commands every Windows test runs under, so they get the same treatment.
 ci/ray_ci/windows/
+ci/ray_ci/windows_container.py
+ci/ray_ci/windows_builder_container.py
+ci/ray_ci/windows_tester_container.py
 @ windows tools
 ;
 
@@ -694,6 +698,7 @@ ci/docker/forge.aarch64.wanda.yaml
 .buildkite/hooks/post-command
 .buildkite/release/
 .buildkite/release-automation/
+.buildkite/image-scan.rayci.yml
 build-wheel.sh
 build-image.sh
 @ tools
@@ -749,6 +754,12 @@ ci/ci.sh
 # fallback.
 .buildkite/dependencies.rayci.yml
 @ deplock_check
+;
+
+# The push steps here are what the Trivy scans must cover
+# (//ci/ray_ci/automation/trivy:test_build_report checks them).
+.buildkite/linux_aarch64.rayci.yml
+@ java tools
 ;
 
 .buildkite/*.rayci.yml

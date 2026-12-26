@@ -242,7 +242,8 @@ Fault tolerance
 
 Framework
     The deep-learning framework used for the model(s), loss(es), and optimizer(s)
-    inside an RLlib Algorithm. RLlib currently supports PyTorch and TensorFlow.
+    inside an RLlib Algorithm. On the new API stack, which is the default, RLlib
+    supports only PyTorch. The old API stack also supports TensorFlow.
 
 GCS / Global Control Service
     Centralized metadata server for a Ray cluster. It runs on the Ray head node

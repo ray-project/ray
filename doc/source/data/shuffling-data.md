@@ -38,7 +38,7 @@ ds = ray.data.read_images(
 
 ### Shuffle rows with a local buffer
 
-To shuffle a subset of rows locally while you iterate with methods such as {meth}`~ray.data.Dataset.iter_batches`, {meth}`~ray.data.Dataset.iter_torch_batches`, and {meth}`~ray.data.Dataset.iter_tf_batches`, specify `local_shuffle_buffer_size`.
+To shuffle a subset of rows locally while you consume data with methods such as {meth}`~ray.data.Dataset.iter_batches`, {meth}`~ray.data.Dataset.iter_torch_batches`, and {meth}`~ray.data.Dataset.to_tf`, specify `local_shuffle_buffer_size`.
 
 This option shuffles up to `local_shuffle_buffer_size` rows buffered during iteration. For more details, see {ref}`Iterate over batches with shuffling <iterating-over-batches-with-shuffling>`.
 
@@ -185,10 +185,10 @@ ds = ds.randomize_block_order()
 
 Ray Data provides the following options for shuffling all rows globally across the whole dataset:
 
-- **Random shuffling**: Call {meth}`~ray.data.Dataset.random_shuffle` to shuffle individual rows from the existing blocks into new blocks. You can optionally provide a seed. With {ref}`disk-based shuffle <disk-based-shuffle>` enabled under the {ref}`shuffle v2 <shuffle-v2>` strategy, random shuffle runs as a map and reduce operator pair that streams its input through the map step.
+- **Random shuffling**: Call {meth}`~ray.data.Dataset.random_shuffle` to shuffle individual rows from the existing blocks into new blocks. You can optionally provide a seed.
 - **Key-based repartitioning**: Call {meth}`~ray.data.Dataset.repartition` with the `keys` parameter to shuffle the rows based on the hash of the values in the key columns you provide. This operation co-locates rows with the same key values deterministically. Ray 2.46 introduced this option.
 
-A shuffle is an expensive operation. It requires materializing the whole dataset in memory, and it acts as a synchronization barrier, so subsequent operators can't start executing until the shuffle completes.
+A shuffle is an expensive operation. Its map tasks stream through the input and write it to local disk, but no reduce task can start until every map task has finished, which makes the shuffle a synchronization barrier.
 
 The following example shuffles rows randomly with a seed:
 
@@ -215,13 +215,7 @@ hash_shuffled_ds.materialize()
 :::{tip}
 By default, key-based repartitioning uses {ref}`shuffle v2 <shuffle-v2>`, which is `ShuffleStrategy.SHUFFLE_V2`. For the available settings, see {ref}`Tune shuffle v2 <tuning-shuffle-v2>`.
 
-To fall back to the previous {ref}`hash-shuffle <hash-shuffle>` implementation, set `DataContext.shuffle_strategy` to `ShuffleStrategy.HASH_SHUFFLE`:
-
-```python
-from ray.data.context import DataContext, ShuffleStrategy
-
-DataContext.get_current().shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
-```
+The previous {ref}`hash-shuffle <hash-shuffle>` implementation, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated and will be removed in Ray 2.64.
 :::
 
 (optimizing_shuffles)=
@@ -241,13 +235,11 @@ To find the best tradeoff between preprocessing time and cost and per-epoch shuf
 
 As long as your data loading and shuffling throughput is higher than your training throughput, your GPU should saturate. If your model is shuffle-sensitive, push the shuffle quality higher until you reach this threshold.
 
-(shuffle_performance_tips)=
-(enabling-push-based-shuffle)=
 
 ### Enable push-based shuffle
 
-:::{note}
-`DataContext.use_push_based_shuffle` and the `RAY_DATA_PUSH_BASED_SHUFFLE` environment variable are deprecated. Select push-based shuffle with `DataContext.shuffle_strategy` or the `RAY_DATA_DEFAULT_SHUFFLE_STRATEGY` environment variable instead, as this section shows.
+:::{warning}
+Push-based shuffle, `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`, and the pull-based sort shuffle, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, are deprecated and will be removed in Ray 2.64. Use the default {ref}`shuffle v2 <shuffle-v2>`, which runs every shuffle through {ref}`disk-based shuffle <disk-based-shuffle>`.
 :::
 
 Some Dataset operations require a *shuffle* operation, which shuffles data from all of the input partitions to all of the output partitions. These operations include {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, {meth}`Dataset.sort <ray.data.Dataset.sort>`, and {meth}`Dataset.groupby <ray.data.Dataset.groupby>`. For example, a sort operation reorders data between blocks, so it requires shuffling across partitions. Shuffling can be hard to scale to large data sizes and clusters, especially when the total dataset size doesn't fit in memory.
@@ -291,7 +283,7 @@ ds = (
 )
 ```
 
-Large-scale shuffles can take a while to finish. For debugging, you can execute only part of a shuffle, so that you can collect an execution profile more quickly. The following example limits a random shuffle operation to two output blocks:
+Large-scale shuffles can take a while to finish. For debugging, you can execute only part of a sort-based shuffle, so that you can collect an execution profile more quickly. The following example limits a random shuffle operation to two output blocks. The `debug_limit_shuffle_execution_to_num_blocks` config only applies to the deprecated sort-based strategies; shuffle v2 ignores it.
 
 ```{testcode}
 :hide:

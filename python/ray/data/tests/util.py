@@ -1,4 +1,5 @@
 import functools
+import io
 import os
 import tempfile
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     MetadataOpTask,
     PhysicalOperator,
     RefBundle,
+    TaskPullRequest,
 )
 from ray.data._internal.execution.metadata_fetcher import (
     InlineMetadataFetcher,
@@ -25,6 +27,16 @@ from ray.data._internal.execution.operators.map_transformer import (
 from ray.data._internal.output_buffer import OutputBlockSizeOption
 from ray.data.block import Block
 from ray.data.expressions import Expr
+
+
+def snappy_compress(data: bytes) -> bytes:
+    """Return ``data`` in the Snappy stream format V1 and V2 read."""
+    import pytest
+
+    snappy = pytest.importorskip("snappy")
+    out = io.BytesIO()
+    snappy.stream_compress(io.BytesIO(data), out)
+    return out.getvalue()
 
 
 @ray.remote
@@ -111,6 +123,12 @@ def fetcher_has_pending_work(fetcher: ThreadedMetadataFetcher) -> bool:
     return any(fetcher._fifos.values()) or bool(fetcher._drained_tasks)
 
 
+def emit_and_fire_done_callbacks(fetcher: ThreadedMetadataFetcher) -> list:
+    """Run both of a fetcher's executor-thread steps and return their combined
+    failures, without routing them in between (tests that don't reconstruct)."""
+    return fetcher.emit_ready() + fetcher.fire_done_callbacks()
+
+
 def run_op_tasks_sync(op: PhysicalOperator, only_existing=False):
     """Run tasks of a PhysicalOperator synchronously.
 
@@ -131,7 +149,10 @@ def run_op_tasks_sync(op: PhysicalOperator, only_existing=False):
             task = ref_to_task[ref]
             if isinstance(task, DataOpTask):
                 # Read all currently available output from the streaming generator
-                task.on_data_ready(None, InlineMetadataFetcher())
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(),
+                    metadata_fetcher=InlineMetadataFetcher(),
+                )
                 # Only remove the task when the generator has been fully exhausted
                 if task.has_finished:
                     tasks.remove(task)
@@ -165,7 +186,10 @@ def run_one_op_task(op):
         tasks = [task]
 
         if isinstance(task, DataOpTask):
-            task.on_data_ready(None, InlineMetadataFetcher())
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            )
             if task.has_finished:
                 tasks.remove(task)
         else:

@@ -57,6 +57,7 @@ from ray.serve._private.common import (
     ReplicaState,
     RequestRoutingInfo,
     RunningReplicaInfo,
+    gang_id_from_pg_name,
 )
 from ray.serve._private.config import (
     DeploymentConfig,
@@ -112,10 +113,10 @@ from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     JavaActorHandleProxy,
     check_obj_ref_ready_nowait,
-    get_active_placement_group_ids,
     get_capacity_adjusted_num_replicas,
     get_deployment_actor_name,
     get_random_string,
+    get_serve_actor_placement_groups,
     msgpack_deserialize,
     msgpack_serialize,
     override_runtime_envs_except_env_vars,
@@ -3344,6 +3345,10 @@ class GangReservation:
 
     Keyed on expected membership, not registered membership: a recovering member
     cannot name its own gang yet, but it is still holding the PG.
+
+    A reservation restored at controller recovery lists the recovering members
+    found in the PG then, not necessarily the whole gang; _register_gang_replica
+    widens it to the full membership when a member recovers.
     """
 
     pg_name: str
@@ -5496,6 +5501,49 @@ class DeploymentState:
         self.health_check_gauge.set(value, tags={"replica": replica_unique_id})
         self._health_gauge_cache[replica_unique_id] = (value, now)
 
+    def restore_gang_reservations(
+        self, gang_pg_name_by_actor_name: Dict[str, str]
+    ) -> None:
+        """Reserve the gang PGs that recovering replicas' actors run in.
+
+        A recovering member names its gang only once it recovers. Restoring the
+        reservation up front lets _reclaim_empty_gang_placement_groups free the PG
+        even when every member fails recovery.
+
+        Restores nothing unless every recovering replica of a gang deployment was
+        found in a gang PG. A partial actor listing (an actor not yet ALIVE, or a
+        truncated result) could otherwise reserve a gang for only some of the
+        members still in its PG, and freeing it once those stop would kill the
+        rest. Without the reservation the PG may leak, as before, but no member
+        is killed.
+        """
+        if not self._is_gang_deployment:
+            return
+        members_by_pg_name: Dict[str, Set[ReplicaID]] = defaultdict(set)
+        for replica in self._replicas.get(states=[ReplicaState.RECOVERING]):
+            pg_name = gang_pg_name_by_actor_name.get(
+                replica.replica_id.to_full_id_str()
+            )
+            if pg_name is None:
+                logger.warning(
+                    f"Couldn't find the gang placement group of recovering "
+                    f"{replica.replica_id}; not restoring gang reservations for "
+                    f"{self._id}."
+                )
+                return
+            members_by_pg_name[pg_name].add(replica.replica_id)
+
+        for pg_name, member_ids in members_by_pg_name.items():
+            # The same key _register_gang_replica uses once a member recovers.
+            gang_id = gang_id_from_pg_name(pg_name)
+            if gang_id in self._gang_reservations:
+                continue
+            self._gang_reservations[gang_id] = GangReservation(
+                pg_name=pg_name, member_ids=member_ids
+            )
+            for member_id in member_ids:
+                self._gang_id_by_member_id[member_id] = gang_id
+
     def _register_gang_replica(
         self, replica_id: ReplicaID, gang_context: GangContext
     ) -> None:
@@ -5504,15 +5552,25 @@ class DeploymentState:
         self._gang_id_by_replica[replica_id] = gang_id
         self._replicas_by_gang_id[gang_id].add(replica_id)
 
-        if not gang_context.pg_name or gang_id in self._gang_reservations:
+        if not gang_context.pg_name:
             return
         member_ids = {
             ReplicaID(unique_id, deployment_id=self._id)
             for unique_id in gang_context.member_replica_ids
         }
-        self._gang_reservations[gang_id] = GangReservation(
-            pg_name=gang_context.pg_name, member_ids=member_ids
-        )
+        reservation = self._gang_reservations.get(gang_id)
+        if reservation is None:
+            self._gang_reservations[gang_id] = GangReservation(
+                pg_name=gang_context.pg_name, member_ids=member_ids
+            )
+        elif reservation.pg_name == gang_context.pg_name:
+            # A reservation restored at controller recovery lists only the members
+            # found in the PG then; widen it to the gang's full membership so the
+            # PG isn't freed while a member missed then is still running.
+            reservation.member_ids |= member_ids
+        else:
+            # Another gang with a colliding ID holds this key; keep it as is.
+            return
         for member_id in member_ids:
             self._gang_id_by_member_id[member_id] = gang_id
 
@@ -6863,7 +6921,7 @@ class DeploymentStateManager:
         kv_store: KVStoreBase,
         long_poll_host: LongPollHost,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
         cluster_node_info_cache: ClusterNodeInfoCache,
         autoscaling_state_manager: AutoscalingStateManager,
         head_node_id_override: Optional[str] = None,
@@ -6906,9 +6964,7 @@ class DeploymentStateManager:
             tag_keys=("deployment", "application"),
         )
 
-        self._recover_from_checkpoint(
-            all_current_actor_names, all_current_placement_group_names
-        )
+        self._recover_from_checkpoint(all_current_actor_names, live_pg_names_by_id)
 
     def _evict_stale_long_poll_keys(self, deployment_id: DeploymentID) -> None:
         """Drop long-poll snapshots describing a previous incarnation of this id.
@@ -7009,7 +7065,9 @@ class DeploymentStateManager:
     def _detect_and_remove_leaked_placement_groups(
         self,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
+        gang_pg_names_by_id: Dict[str, str],
+        occupied_pg_ids: Optional[Set[str]],
     ):
         """Detect and remove any placement groups not associated with a replica.
 
@@ -7025,43 +7083,27 @@ class DeploymentStateManager:
 
         For gang PGs, a PG is leaked only if no alive actor references its placement
         group ID. Gang PGs that still have live actors are preserved to avoid releasing
-        their resource reservations.
+        their resource reservations. If the actor lookup failed, keep all gang PGs.
         """
         leaked_pg_names = []
-        for pg_name in all_current_placement_group_names:
+        for pg_name in live_pg_names_by_id.values():
             if (
                 ReplicaID.is_full_id_str(pg_name)
                 and pg_name not in all_current_actor_names
             ):
                 leaked_pg_names.append(pg_name)
 
-        gang_pg_names_in_cluster = [
-            name
-            for name in all_current_placement_group_names
-            if name.startswith(GANG_PG_NAME_PREFIX)
-        ]
-        if gang_pg_names_in_cluster:
-            pg_table = ray.util.placement_group_table()
-            gang_pg_name_to_id: Dict[str, str] = {}
-            for pg_id_hex, entry in pg_table.items():
-                name = entry.get("name", "")
-                if name.startswith(GANG_PG_NAME_PREFIX):
-                    gang_pg_name_to_id[name] = pg_id_hex
-
-            try:
-                occupied_pg_ids = get_active_placement_group_ids()
-            except Exception:
-                # The state API is optional infrastructure the controller otherwise
-                # does not need, so keep every gang PG rather than die on recovery.
-                logger.exception(
-                    "Failed to list active actors; skipping gang placement group "
-                    "leak detection for this recovery."
-                )
-                occupied_pg_ids = set(gang_pg_name_to_id.values())
-            for gang_pg_name in gang_pg_names_in_cluster:
-                pg_id = gang_pg_name_to_id.get(gang_pg_name)
-                if pg_id is not None and pg_id not in occupied_pg_ids:
-                    leaked_pg_names.append(gang_pg_name)
+        if occupied_pg_ids is not None:
+            occupied_pg_names = {
+                pg_name
+                for pg_id, pg_name in gang_pg_names_by_id.items()
+                if pg_id in occupied_pg_ids
+            }
+            leaked_pg_names.extend(
+                pg_name
+                for pg_name in dict.fromkeys(gang_pg_names_by_id.values())
+                if pg_name not in occupied_pg_names
+            )
 
         if len(leaked_pg_names) > 0:
             logger.warning(
@@ -7083,7 +7125,7 @@ class DeploymentStateManager:
     def _recover_from_checkpoint(
         self,
         all_current_actor_names: List[str],
-        all_current_placement_group_names: List[str],
+        live_pg_names_by_id: Dict[str, str],
     ):
         """Recover from checkpoint upon controller failure with all actor names
         found in current cluster.
@@ -7093,10 +7135,36 @@ class DeploymentStateManager:
         For current state it will prioritize reconstructing from current
         actor names found that matches deployment tag if applicable.
         """
+        gang_pg_names_by_id = {
+            pg_id: name
+            for pg_id, name in live_pg_names_by_id.items()
+            if name.startswith(GANG_PG_NAME_PREFIX)
+        }
+        occupied_pg_ids: Optional[Set[str]] = None
+        pg_ids_by_actor_name: Dict[str, str] = {}
+        if gang_pg_names_by_id:
+            try:
+                (
+                    occupied_pg_ids,
+                    pg_ids_by_actor_name,
+                ) = get_serve_actor_placement_groups()
+            except Exception:
+                logger.exception(
+                    "Failed to list active actors; skipping gang placement group "
+                    "leak detection and reservation restoration for this recovery."
+                )
+
         self._detect_and_remove_leaked_placement_groups(
             all_current_actor_names,
-            all_current_placement_group_names,
+            live_pg_names_by_id,
+            gang_pg_names_by_id,
+            occupied_pg_ids,
         )
+        gang_pg_names_by_actor_name = {
+            actor_name: gang_pg_names_by_id[pg_id]
+            for actor_name, pg_id in pg_ids_by_actor_name.items()
+            if pg_id in gang_pg_names_by_id
+        }
 
         deployment_to_current_replicas = self._map_actor_names_to_deployment(
             all_current_actor_names
@@ -7112,6 +7180,10 @@ class DeploymentStateManager:
                     deployment_state.recover_current_state_from_replica_actor_names(  # noqa: E501
                         deployment_to_current_replicas[deployment_id]
                     )
+                    if occupied_pg_ids is not None:
+                        deployment_state.restore_gang_reservations(
+                            gang_pg_names_by_actor_name
+                        )
                 self._deployment_states[deployment_id] = deployment_state
                 self._app_deployment_mapping[deployment_id.app_name].add(
                     deployment_id.name

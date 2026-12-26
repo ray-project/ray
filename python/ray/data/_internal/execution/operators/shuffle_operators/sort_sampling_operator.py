@@ -37,6 +37,9 @@ SORT_SAMPLE_TASK_NUM_CPUS = 1.0
 class SortSamplingOp(InternalQueueOperatorMixin, PhysicalOperator):
     """Sample every input block and forward it after boundaries are available.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; the disk-based sort computes boundaries after the map phase instead.
+
     Sampling starts as each block arrives, so it overlaps with upstream execution.
     The original bundles are retained until the upstream and all sampling tasks are
     complete because range partitioning requires one set of global boundaries.

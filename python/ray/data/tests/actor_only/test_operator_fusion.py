@@ -112,6 +112,29 @@ def test_actor_actor_fuses_when_strategies_equal(
     assert _is_fused(ds, "Sync", "Sync2"), _plan(ds)
 
 
+@pytest.mark.parametrize("env_value", [None, "1"], ids=["env_unset", "env_enabled"])
+def test_dataset_backend_override(
+    ray_start_10_cpus_shared, restore_data_context, monkeypatch, env_value
+):
+    monkeypatch.delenv("RAY_DATA_ACTOR_ONLY_BACKEND", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", env_value)
+    datasets = []
+    for enabled in (True, False):
+        ray.data.DataContext.get_current()._actor_only_backend_override = enabled
+        datasets.append(
+            ray.data.range(4, override_num_blocks=1)
+            .map_batches(Sync, compute=_SAME_STRATEGY)
+            .map_batches(Sync2, compute=_SAME_STRATEGY)
+        )
+
+    # Each captured context controls both fusion and execution, even after
+    # creating another dataset with the opposite backend in the same process.
+    for ds, enabled in zip(datasets, (True, False)):
+        assert _is_fused(ds, "Sync", "Sync2") is enabled
+        assert ds.take_all() == [{"id": i} for i in range(4)]
+
+
 def test_actor_actor_no_fuse_when_pool_size_differs(
     ray_start_10_cpus_shared: "BaseContext",
 ) -> None:
@@ -204,40 +227,6 @@ def test_three_way_actor_fusion(ray_start_10_cpus_shared: "BaseContext") -> None
     )
     plan = _plan(ds)
     assert "MapBatches(Sync)->MapBatches(Sync2)->MapBatches(Sync)" in plan, plan
-
-
-# ---------------------------------------------------------------------------
-# Correctness test (requires execution)
-# ---------------------------------------------------------------------------
-
-
-def test_actor_actor_fuses_and_produces_correct_output(
-    ray_start_10_cpus_shared: "BaseContext",
-) -> None:
-    """Fused Actor->Actor pipeline must produce the same rows as the unfused plan."""
-    n = 20
-
-    class AddOne:
-        def __call__(self, batch):
-            batch["val"] = [x + 1 for x in batch["id"]]
-            return batch
-
-    class Double:
-        def __call__(self, batch):
-            batch["val"] = [x * 2 for x in batch["val"]]
-            return batch
-
-    strategy = ActorPoolStrategy(size=1)
-    ds = (
-        ray.data.range(n, override_num_blocks=n)
-        .map_batches(AddOne, compute=strategy)
-        .map_batches(Double, compute=strategy)
-    )
-    # Verify fusion in the plan.
-    assert "MapBatches(AddOne)->MapBatches(Double)" in _plan(ds), _plan(ds)
-    # Verify correctness.
-    rows = sorted(ds.take_all(), key=lambda r: r["id"])
-    assert [r["val"] for r in rows] == [(i + 1) * 2 for i in range(n)]
 
 
 if __name__ == "__main__":

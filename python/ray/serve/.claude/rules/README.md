@@ -3,7 +3,7 @@
 <!-- Example:
 ---
 paths:
-  - "python/ray/serve/**/*.py"
+  - "**/*.py"
 ---
 - Follow the deployment graph pattern for new features
 -->

@@ -13,6 +13,7 @@ import pytest
 
 import ray
 import ray._private.ray_constants as ray_constants
+from ray._private.runtime_env import context
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.runtime_env.uri_cache import URICache
 from ray._private.runtime_env.utils import (
@@ -573,6 +574,26 @@ def test_exec_worker_runs_py_executable_command_as_written(py_executable):
     context = RuntimeEnvContext(py_executable=py_executable)
 
     _assert_exec_worker_runs(context, f"exec {py_executable} worker.py")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses os.execvp.")
+@pytest.mark.parametrize(
+    "java_jars, expected",
+    [
+        ([], "/ray/jars/*"),
+        (["/a", "/b"], "/ray/jars/*:/a/*:/a:/b/*:/b"),
+    ],
+)
+def test_java_worker_classpath(monkeypatch, java_jars, expected):
+    """An empty classpath entry would put the current directory on the classpath."""
+    monkeypatch.setattr(context, "get_ray_jars_dir", lambda: "/ray/jars")
+    execvp = mock.MagicMock()
+    monkeypatch.setattr(context.os, "execvp", execvp)
+
+    context.RuntimeEnvContext(java_jars=java_jars).exec_worker(["Main"], Language.JAVA)
+
+    command = shlex.split(execvp.call_args.kwargs["args"][-1])
+    assert command[command.index("-cp") + 1] == expected
 
 
 if __name__ == "__main__":
