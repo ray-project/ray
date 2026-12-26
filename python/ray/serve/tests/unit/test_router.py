@@ -7,7 +7,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Callable, Dict, List, Optional, Set, Tuple
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import grpc
 import pytest
@@ -63,6 +63,7 @@ from ray.serve.exceptions import (
     DeploymentUnavailableError,
     ReplicaUnavailableError,
 )
+from ray.serve.experimental.capacity_queue_router import CapacityQueueRouter
 
 
 class FakeReplicaResult(ReplicaResult):
@@ -3351,6 +3352,120 @@ class TestAsyncioRouterBackoffConfig:
         assert fake_request_router.initial_backoff_s == custom_initial_backoff
         assert fake_request_router.backoff_multiplier == custom_multiplier
         assert fake_request_router.max_backoff_s == custom_max_backoff
+
+
+class TestCapacityQueueRouter:
+    @pytest.fixture
+    async def capacity_router(self, setup_router):
+        router, _ = setup_router
+        policy = CapacityQueueRouter(
+            deployment_id=router.deployment_id,
+            handle_source=DeploymentHandleSource.UNKNOWN,
+        )
+        policy.initialize_state(capacity_queue_actor_name="capacity_queue")
+        queue = Mock()
+        policy._capacity_queue = queue
+        router._request_router = policy
+        replicas = [
+            FakeReplica(ReplicaID(unique_id=uid, deployment_id=router.deployment_id))
+            for uid in ("r1", "r2")
+        ]
+        for replica in replicas:
+            replica._multiplexed_model_ids = set()
+        with patch.object(policy, "_probe_queue_lens"):
+            policy.update_replicas(replicas)
+        return router, queue, replicas
+
+    @pytest.mark.parametrize("same_replica", [True, False])
+    async def test_rejected_attempt_cannot_release_retry(
+        self, capacity_router, same_replica
+    ):
+        router, queue, replicas = capacity_router
+        router._enable_strict_max_ongoing_requests = True
+        first = replicas[0]
+        retry = first if same_replica else replicas[1]
+        retry_id = retry.replica_id.unique_id
+        queue.acquire.remote = AsyncMock(side_effect=["r1", retry_id])
+        rejected = FakeReplicaResult(
+            first.replica_id,
+            True,
+            ReplicaQueueLengthInfo(accepted=False, num_ongoing_requests=1),
+        )
+        accepted = FakeReplicaResult(
+            retry.replica_id,
+            True,
+            ReplicaQueueLengthInfo(accepted=True, num_ongoing_requests=1),
+        )
+        with patch.object(
+            FakeReplica, "try_send_request", side_effect=[rejected, accepted]
+        ):
+            result = await router.assign_request(dummy_request_metadata())
+        assert rejected.cancelled
+        queue.release.remote.assert_called_once_with("r1")
+        # Queue the stale callback only after the retry was accepted.
+        rejected.fire_done_callbacks()
+        await asyncio.sleep(0)
+        assert queue.release.remote.call_args_list == [call("r1")]
+        result.fire_done_callbacks()
+        await asyncio.sleep(0)
+        assert queue.release.remote.call_args_list == [call("r1"), call(retry_id)]
+
+    async def test_cancel_during_rejection_backoff(self, capacity_router):
+        router, queue, replicas = capacity_router
+        router._enable_strict_max_ongoing_requests = True
+        queue.acquire.remote = AsyncMock(return_value="r1")
+        rejected = FakeReplicaResult(
+            replicas[0].replica_id,
+            True,
+            ReplicaQueueLengthInfo(accepted=False, num_ongoing_requests=1),
+        )
+
+        async def cancel_during_backoff(_):
+            rejected.fire_done_callbacks()
+            await asyncio.sleep(0)
+            # Keep the busy replica's token until the retry delay ends.
+            queue.release.remote.assert_not_called()
+            raise asyncio.CancelledError
+
+        with patch.object(
+            replicas[0], "try_send_request", return_value=rejected
+        ), patch.object(router.request_router, "_backoff", cancel_during_backoff):
+            with pytest.raises(asyncio.CancelledError):
+                await router.assign_request(dummy_request_metadata())
+        queue.release.remote.assert_called_once_with("r1")
+
+    async def test_cancel_racing_with_acquire(self, capacity_router):
+        router, queue, _ = capacity_router
+        # Awaiting the ref is cancelled locally while the remote grant succeeds.
+        ref = asyncio.Future()
+        grant = concurrent.futures.Future()
+        ref.future = lambda: grant
+        queue.acquire.remote.return_value = ref
+        with patch("ray.cancel") as cancel:
+            task = asyncio.create_task(router.assign_request(dummy_request_metadata()))
+            await async_wait_for_condition(lambda: queue.acquire.remote.called)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancel.assert_not_called()
+
+        grant.set_result("r1")
+        await async_wait_for_condition(lambda: queue.release.remote.called)
+        queue.release.remote.assert_called_once_with("r1")
+
+    async def test_reserved_attempt_owns_token_until_completion(self, capacity_router):
+        router, queue, _ = capacity_router
+        queue.acquire.remote = AsyncMock(side_effect=["r1", "r2"])
+        metadata = dummy_request_metadata()
+        async with router.choose_replica(metadata) as selection:
+            result = await router.dispatch(selection, metadata)
+            async with router.choose_replica(metadata):
+                pass  # Abandon the sibling's reservation without dispatch.
+            queue.release.remote.assert_called_once_with("r2")
+        queue.release.remote.assert_called_once_with("r2")
+        result.fire_done_callbacks()
+        await asyncio.sleep(0)
+        assert queue.release.remote.call_args_list == [call("r2"), call("r1")]
 
 
 class TestOnRequestCompleted:

@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from asyncio import AbstractEventLoop, ensure_future, futures
 from collections import defaultdict
 from collections.abc import MutableMapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import lru_cache, partial
 from typing import (
@@ -926,12 +926,16 @@ class AsyncioRouter:
         replica_id: ReplicaID,
         internal_request_id: str,
         replica_actor_id: Optional[ray.ActorID],
+        attempt_cleanup: Optional[ExitStack],
         result: Union[Any, RayError],
     ) -> None:
         if RAY_SERVE_COLLECT_AUTOSCALING_METRICS_ON_HANDLE:
             self._metrics_manager.dec_num_running_requests_for_replica(replica_id)
 
-        # Notify request router that request completed (for cleanup, e.g., token release)
+        if attempt_cleanup is not None:
+            attempt_cleanup.close()
+
+        # Preserve the public hook's original request ID, shared by child calls.
         if self.request_router:
             self._active_request_router.on_request_completed(
                 replica_id, internal_request_id
@@ -1130,6 +1134,8 @@ class AsyncioRouter:
         finally:
             # Only release if callback wasn't registered (callback handles release).
             if replica is not None and not callback_registered:
+                if pr.routing_context.attempt_cleanup is not None:
+                    pr.routing_context.attempt_cleanup.close()
                 self._active_request_router.on_request_completed(
                     replica.replica_id, pr.metadata.internal_request_id
                 )
@@ -1357,6 +1363,7 @@ class AsyncioRouter:
                 _request_metadata=request_meta,
                 _method_name=request_meta.call_method,
                 _slot_token=slot_token,
+                _attempt_cleanup=pr.routing_context.attempt_cleanup,
             )
 
         if not reserve:
@@ -1383,6 +1390,12 @@ class AsyncioRouter:
                         replica.replica_id, request_meta.internal_request_id
                     )
             finally:
+                # An unused reservation has no result or public completion hook.
+                if (
+                    not selection._completion_callback_registered
+                    and selection._attempt_cleanup is not None
+                ):
+                    selection._attempt_cleanup.close()
                 # Decrement reserved slots metric even if release failed,
                 # otherwise the gauge leaks for the lifetime of the process.
                 self._metrics_manager.dec_reserved_slots()
@@ -1442,6 +1455,7 @@ class AsyncioRouter:
             kwargs=request_kwargs,
             metadata=replace(request_meta, _reserved_slot_token=selection._slot_token),
         )
+        pr.routing_context.attempt_cleanup = selection._attempt_cleanup
 
         try:
             if replica.replica_id not in self._active_request_router.curr_replicas:
@@ -1538,6 +1552,10 @@ class AsyncioRouter:
                     logger.warning(f"{replica.replica_id} is temporarily unavailable.")
                     is_retry = True
                     continue
+                except BaseException:
+                    if pr.routing_context.attempt_cleanup is not None:
+                        pr.routing_context.attempt_cleanup.close()
+                    raise
 
                 self._active_request_router.on_new_queue_len_info(
                     replica.replica_id, queue_info.num_ongoing_requests
@@ -1569,6 +1587,7 @@ class AsyncioRouter:
             replica.replica_id,
             pr.metadata.internal_request_id,
             replica.actor_id,
+            pr.routing_context.attempt_cleanup,
         )
         result.add_done_callback(
             lambda _, cb=callback: self._event_loop.call_soon_threadsafe(cb, _)

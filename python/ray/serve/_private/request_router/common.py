@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -22,6 +23,9 @@ class RequestRoutingContext:
     tried_same_node: bool = False
     tried_same_az: bool = False
     should_backoff: bool = False
+    # Routers can attach resources to one selection. The result callback
+    # captures this stack because retries reuse the same PendingRequest.
+    attempt_cleanup: Optional[ExitStack] = field(default=None, repr=False)
 
 
 @PublicAPI(stability="alpha")
