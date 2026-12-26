@@ -29,7 +29,16 @@ def test_read_audio(ray_start_regular_shared, audio_uri):
     for row in ds.take_all():
         assert row["amplitude"].ndim == 2
         assert row["amplitude"].shape[0] == 1
+        # The files store 16-bit PCM, and the reader keeps it as stored.
+        assert row["amplitude"].dtype == np.int16
+
+
+def test_read_audio_dtype(ray_start_regular_shared, audio_uri):
+    ds = ray.data.read_audio(audio_uri, dtype="float32")
+
+    for row in ds.take_all():
         assert row["amplitude"].dtype == np.float32
+        assert np.abs(row["amplitude"]).max() <= 1.0
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import dataclasses
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple, cast
@@ -12,6 +13,7 @@ from ray.data._internal.execution.operators.input_data_buffer import InputDataBu
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
     DEFAULT_BYTES_PER_OUTPUT,
+    ActorOutputCounts,
     ActorPoolAccounting,
     ActorPoolOperator,
     LiveObjStore,
@@ -241,6 +243,16 @@ def _assert_empty(usage: LiveObjStore) -> None:
     _assert_no_outputs(usage)
     assert usage.num_input_blocks == 0
     assert usage.num_input_bytes == 0
+
+
+def test_live_obj_store_clone_copies_every_field():
+    """``clone`` names each field; a field added later must be copied too."""
+    original = LiveObjStore(
+        **{f.name: i + 1 for i, f in enumerate(dataclasses.fields(LiveObjStore))}
+    )
+    copy = original.clone()
+    assert copy is not original
+    assert dataclasses.astuple(copy) == dataclasses.astuple(original)
 
 
 def test_fake_actor_op_satisfies_the_actor_pool_protocol():
@@ -552,6 +564,10 @@ def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
     assert actor_usage.num_pulled_output_bytes == 200
     assert actor_usage.num_prebuffered_output_blocks == 2
     assert actor_usage.num_prebuffered_output_bytes == 200
+    # The copy-free per-actor read agrees with the estimate.
+    assert bank.get_actor_output_counts(actor_id=ACTOR) == ActorOutputCounts.from_live(
+        actor_usage
+    )
 
     assert _total_blocks_bytes(bank.live_object_store(op=actor_op)) == (4, 400)
     assert _total_blocks_bytes(bank.live_object_store(op=source_op)) == (2, 120)

@@ -40,6 +40,7 @@ from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
+from ray.data.tests.unit.datasource_v2.manifest_testing import manifest_of
 
 LINE_SCHEMA = pa.schema([("line", pa.string())])
 
@@ -104,16 +105,8 @@ def _snappy_stream_compress(data: bytes) -> bytes:
     return out.getvalue()
 
 
-def _manifest(*paths: Path) -> FileManifest:
-    return FileManifest.construct_manifest(
-        paths=[str(path) for path in paths],
-        sizes=[path.stat().st_size for path in paths],
-        chunk_metadatas=[None] * len(paths),
-    )
-
-
 def _rows(reader: FileStreamReader, *paths: Path) -> List[dict]:
-    tables = list(reader.read(_manifest(*paths)))
+    tables = list(reader.read(manifest_of(*paths)))
     assert all(table.num_rows > 0 for table in tables)
     return pa.concat_tables(tables).to_pylist() if tables else []
 
@@ -186,7 +179,7 @@ def test_reader_retries_up_to_io_retry_max_attempts_once(
     )
 
     with pytest.raises(OSError, match="flaky storage"):
-        list(LineReader(filesystem=filesystem).read(_manifest(path)))
+        list(LineReader(filesystem=filesystem).read(manifest_of(path)))
     assert len(opens) == 3
 
 
@@ -210,7 +203,7 @@ def test_reader_bad_file_fails_the_read_after_earlier_files(tmp_path):
                 raise ValueError(f"corrupt file {path}")
             yield from super()._read_stream(stream, path)
 
-    tables = CorruptReader().read(_manifest(good, bad))
+    tables = CorruptReader().read(manifest_of(good, bad))
 
     assert next(tables).column("line").to_pylist() == ["a"]
     with pytest.raises(ValueError, match="corrupt file"):
@@ -221,7 +214,7 @@ def test_reader_empty_projection_keeps_the_row_count(tmp_path):
     path = _write(tmp_path / "a.txt", "a\nb\n")
     reader = LineScanner(schema=LINE_SCHEMA).prune_columns([]).create_reader()
 
-    table = pa.concat_tables(list(reader.read(_manifest(path))))
+    table = pa.concat_tables(list(reader.read(manifest_of(path))))
 
     assert table.column_names == [_BATCH_SIZE_PRESERVING_STUB_COL_NAME]
     assert table.num_rows == 2
@@ -262,7 +255,7 @@ def test_reader_null_fills_partition_columns_of_root_files(tmp_path):
         schema=schema,
     )
 
-    tables = list(reader.read(_manifest(root, nested)))
+    tables = list(reader.read(manifest_of(root, nested)))
 
     assert [table.schema for table in tables] == [schema, schema]
     assert pa.concat_tables(tables).to_pylist() == [
@@ -279,7 +272,7 @@ def test_reader_rejects_a_partition_field_named_like_a_data_column(tmp_path):
     )
 
     with pytest.raises(ValueError, match="Partition field 'line'"):
-        list(reader.read(_manifest(path)))
+        list(reader.read(manifest_of(path)))
 
 
 def test_reader_drops_partition_keys_the_schema_does_not_plan(tmp_path):
@@ -291,7 +284,7 @@ def test_reader_drops_partition_keys_the_schema_does_not_plan(tmp_path):
         schema=LINE_SCHEMA,
     )
 
-    table = pa.concat_tables(list(reader.read(_manifest(path))))
+    table = pa.concat_tables(list(reader.read(manifest_of(path))))
 
     assert table.equals(pa.table({"line": ["a"]}, schema=LINE_SCHEMA))
 
@@ -334,7 +327,7 @@ def test_reader_rejects_pickled_object_columns(tmp_path):
     # Read tasks run under this guard, which is what makes the check raise.
     with forbid_untrusted_unpickling():
         with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(PickledReader().read(_manifest(path)))
+            list(PickledReader().read(manifest_of(path)))
 
 
 def test_scanner_metadata_row_count_is_exact_until_a_pushdown_drops_rows():
@@ -390,7 +383,7 @@ def test_scanner_options_and_pushdowns_reach_the_reader(tmp_path):
         .prune_partitions(col("year") == 2024)
     )
 
-    pruned = scanner.prune_input_split(_manifest(kept, dropped, second))
+    pruned = scanner.prune_input_split(manifest_of(kept, dropped, second))
     rows = pa.concat_tables(list(scanner.create_reader().read(pruned))).to_pylist()
 
     assert scanner.read_schema() == pa.schema(
