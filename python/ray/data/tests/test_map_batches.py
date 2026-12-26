@@ -3,6 +3,7 @@ import itertools
 import math
 import os
 import time
+from datetime import date
 from typing import Iterator
 
 import numpy as np
@@ -1024,6 +1025,37 @@ def test_map_batches_sync_udf_not_fused_with_async_actor(shutdown_only, is_gener
     result = ds.take_all()
     assert len(result) == n
     assert sorted(row["data"] for row in result) == list(range(n))
+
+
+def test_map_batches_day_precision_date_tensor_column(
+    ray_start_regular_shared, tmp_path
+):
+    days = [
+        [date(2020, 1, 1), date(2020, 1, 2)],
+        [date(2020, 1, 3), date(2020, 1, 4)],
+    ]
+    ds = ray.data.from_arrow(pa.table({"days": days})).map_batches(lambda batch: batch)
+
+    rows = ds.take_all()
+    assert sorted(
+        row["days"].astype("datetime64[D]").tolist() for row in rows
+    ) == sorted(days)
+
+    ds.write_parquet(str(tmp_path))
+    table = pq.read_table(str(tmp_path))
+    assert sorted(
+        [[value.date() for value in row] for row in table["days"].to_pylist()]
+    ) == sorted(days)
+
+
+def test_map_batches_big_endian_tensor_column(ray_start_regular_shared):
+    values = np.array([[1, 2], [3, 4]], dtype=">i4")
+    ds = ray.data.from_numpy(values).map_batches(lambda batch: batch)
+
+    actual = np.stack(
+        sorted(extract_values("data", ds.take_all()), key=lambda row: row[0])
+    )
+    np.testing.assert_array_equal(actual, values.astype(np.int32))
 
 
 if __name__ == "__main__":

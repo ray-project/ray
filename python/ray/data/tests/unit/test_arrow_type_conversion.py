@@ -168,6 +168,58 @@ def test_convert_datetime_array(
     assert expected == converted
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        np.dtype("int32"),
+        np.dtype("int64"),
+        np.dtype("uint16"),
+        np.dtype("float32"),
+        np.dtype("float64"),
+    ],
+)
+def test_convert_big_endian_tensor(dtype):
+    values = np.array([[1, 2], [3, 4]], dtype=dtype.newbyteorder(">"))
+    converted = convert_to_pyarrow_array(values, "tensor")
+
+    assert converted.type.value_type == pa.from_numpy_dtype(dtype)
+    np.testing.assert_array_equal(converted.to_numpy(), values.astype(dtype))
+
+
+def test_convert_big_endian_variable_shaped_tensor():
+    base = np.array([1, 2, 3, 4, 5], dtype=">i4")
+    # Slices share a base, so concatenation returns a view and keeps the dtype.
+    values = create_ragged_ndarray([base[:2], base[2:]])
+    converted = convert_to_pyarrow_array(values, "tensor")
+
+    assert converted.type.value_type == pa.int32()
+    assert [array.tolist() for array in converted.to_numpy()] == [
+        [1, 2],
+        [3, 4, 5],
+    ]
+
+
+@pytest.mark.parametrize("variable_shaped", [False, True])
+def test_convert_day_precision_datetime_tensor(variable_shaped):
+    rows = [
+        np.array(["2020-01-01", "2020-01-02"], dtype="datetime64[D]"),
+        np.array(["2020-01-03", "2020-01-04"], dtype="datetime64[D]"),
+    ]
+    if variable_shaped:
+        rows[1] = rows[1][:1]
+    values = create_ragged_ndarray(rows)
+    converted = convert_to_pyarrow_array(values, "tensor")
+
+    assert converted.type.value_type == pa.timestamp("s")
+    actual = converted.to_numpy()
+    expected = [row.astype("datetime64[s]") for row in rows]
+    if variable_shaped:
+        for row, expected_row in zip(actual, expected):
+            np.testing.assert_array_equal(row, expected_row)
+    else:
+        np.testing.assert_array_equal(actual, np.stack(expected))
+
+
 @pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])
 def test_infer_type_does_not_leak_memory(dtype):
     # Test for https://github.com/apache/arrow/issues/45493.

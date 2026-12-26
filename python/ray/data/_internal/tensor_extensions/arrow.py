@@ -539,6 +539,28 @@ def _try_infer_pa_timestamp_type(
         return None
 
 
+def _normalize_numpy_tensor_array(
+    arr: np.ndarray, column_name: Optional[str] = None
+) -> np.ndarray:
+    """Normalize a NumPy tensor array to the dtype its Arrow buffer is read with.
+
+    Arrow reads the buffer's bytes directly, so the NumPy dtype must have the
+    item size and byte order of the Arrow type that ``pa.from_numpy_dtype``
+    returns. Two cases do not: ``datetime64[D]`` is 8 bytes per value while
+    ``pa.from_numpy_dtype`` returns 4-byte ``date32`` (Ray stores datetime
+    tensors as ``timestamp[s]`` instead), and NumPy accepts non-native byte
+    order while Arrow reads numbers as native-endian.
+    """
+    if arr.dtype.kind in "iufmM" and arr.dtype.newbyteorder("=") != arr.dtype:
+        arr = arr.astype(arr.dtype.newbyteorder("="))
+    timestamp_dtype = _try_infer_pa_timestamp_type(arr)
+    if timestamp_dtype:
+        arr = _coerce_np_datetime_to_pa_timestamp_precision(
+            arr, timestamp_dtype, column_name
+        )
+    return arr
+
+
 @DeveloperAPI
 def get_arrow_extension_tensor_types():
     """Returns list of extension types of Arrow Array holding
@@ -858,16 +880,7 @@ class ArrowTensorArray(pa.ExtensionArray):
             return _with_null_rows(tensors, is_null)
 
         try:
-            timestamp_dtype = _try_infer_pa_timestamp_type(arr)
-            if timestamp_dtype:
-                # NOTE: Quirky Arrow behavior will coerce unsupported Numpy `datetime64`
-                #       precisions that are nested inside a list type, but won't do it,
-                #       if these are top-level ndarray. To work this around we have to cast
-                #       ndarray values manually
-                arr = _coerce_np_datetime_to_pa_timestamp_precision(
-                    arr, timestamp_dtype, column_name
-                )
-            return cls._from_numpy(arr)
+            return cls._from_numpy(arr, column_name=column_name)
         except Exception as e:
             data_str = ""
             if column_name:
@@ -879,7 +892,16 @@ class ArrowTensorArray(pa.ExtensionArray):
     def _from_numpy(
         cls,
         arr: np.ndarray,
+        *,
+        column_name: Optional[str] = None,
     ) -> Union["ArrowTensorArray", "ArrowVariableShapedTensorArray"]:
+
+        if arr.dtype != np.object_:
+            # NOTE: Quirky Arrow behavior will coerce unsupported Numpy `datetime64`
+            #       precisions that are nested inside a list type, but won't do it,
+            #       if these are top-level ndarray. To work this around we have to cast
+            #       ndarray values manually.
+            arr = _normalize_numpy_tensor_array(arr, column_name)
 
         if len(arr) > 0 and np.isscalar(arr[0]):
             # This is 1D tensor so a plain `pyarrow.Array` will work
@@ -905,6 +927,8 @@ class ArrowTensorArray(pa.ExtensionArray):
                 num_tensors = len(arr)
                 target_shape = (num_tensors,) + shapes[0]
                 arr = _concat_ndarrays(raveled).reshape(target_shape)
+
+            arr = _normalize_numpy_tensor_array(arr, column_name)
 
         if not arr.flags.c_contiguous:
             # We only natively support C-contiguous ndarrays.
@@ -1369,6 +1393,7 @@ class ArrowVariableShapedTensorArray(pa.ExtensionArray):
         # contiguous in memory, e.g. if this tensor array has already done a
         # roundtrip through our Arrow representation.
         data_buffer = _concat_ndarrays(raveled)
+        data_buffer = _normalize_numpy_tensor_array(data_buffer)
 
         # Get size offsets and total size.
         size_offsets = np.cumsum(sizes)
