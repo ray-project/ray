@@ -6,7 +6,7 @@ import warnings
 from abc import ABC
 from dataclasses import asdict, field, fields
 from enum import Enum, unique
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import ray.dashboard.utils as dashboard_utils
 
@@ -27,7 +27,7 @@ from ray._private.custom_types import (
     TypeWorkerType,
 )
 from ray._private.ray_constants import env_integer
-from ray.core.generated.common_pb2 import TaskStatus, TaskType
+from ray.core.generated.common_pb2 import ErrorType, Language, TaskStatus, TaskType
 from ray.core.generated.gcs_pb2 import TaskEvents
 from ray.dashboard.modules.job.pydantic_models import JobDetails
 from ray.util.state.exception import RayStateApiException
@@ -1617,138 +1617,234 @@ def protobuf_message_to_dict(
     )
 
 
-def protobuf_to_task_state_dict(message: TaskEvents) -> dict:
-    """Convert a TaskEvents to a dic repr of `TaskState`"""
-    task_attempt = protobuf_message_to_dict(
-        message=message,
-        fields_to_decode=[
-            "task_id",
-            "job_id",
-            "node_id",
-            "actor_id",
-            "parent_task_id",
-            "worker_id",
-            "placement_group_id",
-            "component_id",
-        ],
-    )
+def _build_task_field_extractors() -> Dict[str, Callable[[TaskEvents], Any]]:
+    """Build direct protobuf field extractors for every `TaskState` column.
 
-    task_state = {}
-    task_info = task_attempt.get("task_info", {})
-    state_updates = task_attempt.get("state_updates", {})
-    profiling_data = task_attempt.get("profile_events", {})
-    if profiling_data:
+    NOTE: This table is the single source of truth for converting `TaskEvents`
+    protobufs to `TaskState` dicts. Keep it in sync with `TaskEvents` and
+    `TaskState` schema changes.
+    """
+    task_status_items = tuple(TaskStatus.items())
+    task_status_reversed = tuple(reversed(task_status_items))
+    task_type_names = {v.number: v.name for v in TaskType.DESCRIPTOR.values}
+    language_names = {v.number: v.name for v in Language.DESCRIPTOR.values}
+    pending_args_avail_num = TaskStatus.PENDING_ARGS_AVAIL
+    running_num = TaskStatus.RUNNING
+    finished_num = TaskStatus.FINISHED
+    failed_num = TaskStatus.FAILED
+
+    def _state(message: TaskEvents) -> str:
+        if message.HasField("state_updates"):
+            state_ts_ns = message.state_updates.state_ts_ns
+            if state_ts_ns:
+                for state_name, state_num in task_status_reversed:
+                    if state_num in state_ts_ns:
+                        return state_name
+        return "NIL"
+
+    def _name(message: TaskEvents) -> Optional[str]:
+        if not message.HasField("task_info"):
+            return None
+        task_info = message.task_info
+        name = task_info.name
+        if (
+            message.HasField("state_updates")
+            and message.state_updates.actor_repr_name
+            and task_info.type == TaskType.ACTOR_TASK
+            and name == task_info.func_or_class_name
+        ):
+            method_name = name.split(".")[-1]
+            return f"{message.state_updates.actor_repr_name}.{method_name}"
+        return name
+
+    def _events(message: TaskEvents) -> List[Dict]:
+        if not message.HasField("state_updates"):
+            return []
+        state_ts_ns = message.state_updates.state_ts_ns
+        if not state_ts_ns:
+            return []
+        return [
+            {"state": state_name, "created_ms": state_ts_ns[state_num] // 1e6}
+            for state_name, state_num in task_status_items
+            if state_num in state_ts_ns
+        ]
+
+    def _creation_time_ms(message: TaskEvents) -> Optional[float]:
+        if not message.HasField("state_updates"):
+            return None
+        ts_ns = message.state_updates.state_ts_ns.get(pending_args_avail_num)
+        return ts_ns // 1e6 if ts_ns is not None else None
+
+    def _start_time_ms(message: TaskEvents) -> Optional[float]:
+        if not message.HasField("state_updates"):
+            return None
+        ts_ns = message.state_updates.state_ts_ns.get(running_num)
+        return ts_ns // 1e6 if ts_ns is not None else None
+
+    def _end_time_ms(message: TaskEvents) -> Optional[float]:
+        if not message.HasField("state_updates"):
+            return None
+        state_ts_ns = message.state_updates.state_ts_ns
+        ts_ns = state_ts_ns.get(failed_num)
+        if ts_ns is None:
+            ts_ns = state_ts_ns.get(finished_num)
+        return ts_ns // 1e6 if ts_ns is not None else None
+
+    def _error_type(message: TaskEvents) -> Optional[str]:
+        if (
+            _state(message) == "FAILED"
+            and message.HasField("state_updates")
+            and message.state_updates.HasField("error_info")
+        ):
+            try:
+                return ErrorType.Name(message.state_updates.error_info.error_type)
+            except ValueError:
+                return ""
+        return None
+
+    def _error_message(message: TaskEvents) -> Optional[str]:
+        if (
+            _state(message) == "FAILED"
+            and message.HasField("state_updates")
+            and message.state_updates.HasField("error_info")
+        ):
+            return remove_ansi_escape_codes(
+                message.state_updates.error_info.error_message
+            )
+        return None
+
+    def _task_log_info(message: TaskEvents) -> Optional[Dict]:
+        if not (
+            message.HasField("state_updates")
+            and message.state_updates.HasField("task_log_info")
+        ):
+            return None
+        info = protobuf_message_to_dict(
+            message.state_updates.task_log_info, fields_to_decode=[]
+        )
+        # The offsets are int64, which MessageToDict renders as strings.
+        for field_name in ("stdout_start", "stdout_end", "stderr_start", "stderr_end"):
+            if field_name in info:
+                info[field_name] = int(info[field_name])
+        return info
+
+    def _profiling_data(message: TaskEvents) -> Dict:
+        if not message.HasField("profile_events"):
+            return {}
+        profiling_data = protobuf_message_to_dict(
+            message.profile_events, fields_to_decode=["component_id"]
+        )
         for event in profiling_data["events"]:
             # End/start times are recorded in ns. We convert them to ms.
             event["end_time"] = int(event["end_time"]) / 1e6
             event["start_time"] = int(event["start_time"]) / 1e6
             event["extra_data"] = json.loads(event["extra_data"])
-    task_state["profiling_data"] = profiling_data
+        return profiling_data
 
-    # Convert those settable fields
-    mappings = [
-        (
-            task_info,
-            [
-                "task_id",
-                "name",
-                "actor_id",
-                "type",
-                "func_or_class_name",
-                "language",
-                "required_resources",
-                "runtime_env_info",
-                "parent_task_id",
-                "placement_group_id",
-                "call_site",
-                "label_selector",
-                "fallback_strategy",
-            ],
+    return {
+        "task_id": lambda m: (m.task_id or m.task_info.task_id).hex(),
+        "job_id": lambda m: m.job_id.hex(),
+        "attempt_number": lambda m: m.attempt_number,
+        "name": _name,
+        "func_or_class_name": lambda m: (
+            m.task_info.func_or_class_name if m.HasField("task_info") else None
         ),
-        (task_attempt, ["task_id", "attempt_number", "job_id"]),
-        (
-            state_updates,
-            [
-                "node_id",
-                "worker_id",
-                "task_log_info",
-                "actor_repr_name",
-                "worker_pid",
-                "is_debugger_paused",
-            ],
+        "type": lambda m: (
+            task_type_names.get(m.task_info.type, "NORMAL_TASK")
+            if m.HasField("task_info")
+            else None
         ),
-    ]
-    for src, keys in mappings:
-        for key in keys:
-            task_state[key] = src.get(key)
+        "language": lambda m: (
+            language_names.get(m.task_info.language, "PYTHON")
+            if m.HasField("task_info")
+            else None
+        ),
+        "actor_id": lambda m: (
+            m.task_info.actor_id.hex()
+            if m.HasField("task_info") and m.task_info.HasField("actor_id")
+            else None
+        ),
+        "parent_task_id": lambda m: (
+            m.task_info.parent_task_id.hex() if m.HasField("task_info") else None
+        ),
+        "placement_group_id": lambda m: (
+            m.task_info.placement_group_id.hex()
+            if m.HasField("task_info") and m.task_info.HasField("placement_group_id")
+            else None
+        ),
+        "call_site": lambda m: (
+            m.task_info.call_site
+            if m.HasField("task_info") and m.task_info.HasField("call_site")
+            else None
+        ),
+        "required_resources": lambda m: (
+            dict(m.task_info.required_resources) if m.HasField("task_info") else None
+        ),
+        "label_selector": lambda m: (
+            dict(m.task_info.label_selector) if m.HasField("task_info") else None
+        ),
+        "runtime_env_info": lambda m: (
+            protobuf_message_to_dict(m.task_info.runtime_env_info, fields_to_decode=[])
+            if m.HasField("task_info") and m.task_info.HasField("runtime_env_info")
+            else None
+        ),
+        "fallback_strategy": lambda m: (
+            protobuf_message_to_dict(m.task_info.fallback_strategy, fields_to_decode=[])
+            if m.HasField("task_info") and m.task_info.HasField("fallback_strategy")
+            else None
+        ),
+        "node_id": lambda m: (
+            m.state_updates.node_id.hex()
+            if m.HasField("state_updates") and m.state_updates.HasField("node_id")
+            else None
+        ),
+        "worker_id": lambda m: (
+            m.state_updates.worker_id.hex()
+            if m.HasField("state_updates") and m.state_updates.HasField("worker_id")
+            else None
+        ),
+        "worker_pid": lambda m: (
+            m.state_updates.worker_pid
+            if m.HasField("state_updates") and m.state_updates.HasField("worker_pid")
+            else None
+        ),
+        "is_debugger_paused": lambda m: (
+            m.state_updates.is_debugger_paused
+            if m.HasField("state_updates")
+            and m.state_updates.HasField("is_debugger_paused")
+            else None
+        ),
+        "state": _state,
+        "events": _events,
+        "creation_time_ms": _creation_time_ms,
+        "start_time_ms": _start_time_ms,
+        "end_time_ms": _end_time_ms,
+        "error_type": _error_type,
+        "error_message": _error_message,
+        "task_log_info": _task_log_info,
+        "profiling_data": _profiling_data,
+    }
 
-    task_log_info = task_state["task_log_info"]
-    if task_log_info:
-        # The offsets are int64, which MessageToDict renders as strings.
-        for field in ("stdout_start", "stdout_end", "stderr_start", "stderr_end"):
-            if field in task_log_info:
-                task_log_info[field] = int(task_log_info[field])
 
-    task_state["creation_time_ms"] = None
-    task_state["start_time_ms"] = None
-    task_state["end_time_ms"] = None
-    events = []
+_TASK_FIELD_EXTRACTORS = _build_task_field_extractors()
+_OPTIONAL_ERROR_FIELDS = frozenset({"error_type", "error_message"})
 
-    if "state_ts_ns" in state_updates:
-        state_ts_ns = state_updates["state_ts_ns"]
-        for state_name, state in TaskStatus.items():
-            # state_ts_ns is Map[str, str] after protobuf MessageToDict
-            key = str(state)
-            if key in state_ts_ns:
-                # timestamp is recorded as nanosecond from the backend.
-                # We need to convert it to the second.
-                ts_ms = int(state_ts_ns[key]) // 1e6
-                events.append(
-                    {
-                        "state": state_name,
-                        "created_ms": ts_ms,
-                    }
-                )
-                if state == TaskStatus.PENDING_ARGS_AVAIL:
-                    task_state["creation_time_ms"] = ts_ms
-                if state == TaskStatus.RUNNING:
-                    task_state["start_time_ms"] = ts_ms
-                if state == TaskStatus.FINISHED or state == TaskStatus.FAILED:
-                    task_state["end_time_ms"] = ts_ms
 
-    task_state["events"] = events
-    if len(events) > 0:
-        latest_state = events[-1]["state"]
-    else:
-        latest_state = "NIL"
-    task_state["state"] = latest_state
+def protobuf_to_task_state_dict(
+    message: TaskEvents, fields: Optional[AbstractSet[str]] = None
+) -> dict:
+    """Convert a TaskEvents protobuf to a dict repr of `TaskState`.
 
-    # Parse error info
-    if latest_state == "FAILED":
-        error_info = state_updates.get("error_info", None)
-        if error_info:
-            # We captured colored error message printed to console, e.g.
-            # "\x1b[31mTraceback (most recent call last):\x1b[0m",
-            # this is to remove the ANSI escape codes.
-            task_state["error_message"] = remove_ansi_escape_codes(
-                error_info.get("error_message", "")
-            )
-            task_state["error_type"] = error_info.get("error_type", "")
-
-    # Parse actor task name for actor with repr name.
-    if (
-        state_updates.get("actor_repr_name")
-        and task_state["type"] == "ACTOR_TASK"
-        and task_state["name"]
-        == task_state["func_or_class_name"]  # no name option provided.
-    ):
-        # If it's an actor task with no name override, and has repr name defined
-        # for the actor, we override the name.
-        method_name = task_state["name"].split(".")[-1]
-        actor_repr_task_name = f"{state_updates['actor_repr_name']}.{method_name}"
-        task_state["name"] = actor_repr_task_name
-
-    return task_state
+    When `fields` is provided, only the requested subset of fields is extracted.
+    """
+    target_fields = _TASK_FIELD_EXTRACTORS if fields is None else fields
+    out = {}
+    for f in target_fields:
+        val = _TASK_FIELD_EXTRACTORS[f](message)
+        if f in _OPTIONAL_ERROR_FIELDS and val is None:
+            continue
+        out[f] = val
+    return out
 
 
 def remove_ansi_escape_codes(text: str) -> str:
