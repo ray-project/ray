@@ -1,9 +1,11 @@
 import dataclasses
+from concurrent.futures import Executor
 from dataclasses import asdict, fields
-from typing import Awaitable, Callable, List, Tuple
+from typing import Awaitable, Callable, List, Optional, Tuple
 
 import aiohttp.web
 
+from ray._common.utils import get_or_create_event_loop
 from ray.dashboard.optional_utils import rest_response
 from ray.dashboard.runtime_env_redaction import (
     redact_state_rows,
@@ -116,13 +118,20 @@ def summary_options_from_req(req: aiohttp.web.Request) -> SummaryApiOptions:
 async def handle_summary_api(
     summary_fn: Callable[[SummaryApiOptions], SummaryApiResponse],
     req: aiohttp.web.Request,
+    executor: Optional[Executor] = None,
 ):
     result = await summary_fn(option=summary_options_from_req(req))
-    return do_reply(
-        status_code=HTTPStatusCode.OK,
-        error_message="",
-        result=asdict(result),
-    )
+
+    def _serialize() -> aiohttp.web.Response:
+        return do_reply(
+            status_code=HTTPStatusCode.OK,
+            error_message="",
+            result=asdict(result),
+        )
+
+    if executor is not None:
+        return await get_or_create_event_loop().run_in_executor(executor, _serialize)
+    return _serialize()
 
 
 def convert_filters_type(
@@ -195,6 +204,63 @@ def convert_filters_type(
     return new_filter
 
 
+def normalize_filters(
+    filters: List[Tuple[str, PredicateType, SupportedFilterType]],
+    state_dataclass: StateSchema,
+) -> List[Tuple[str, PredicateType, SupportedFilterType]]:
+    """Validate and normalize filters against state_dataclass."""
+    if not filters:
+        return []
+    filters = [(col.lower(), pred, val) for col, pred, val in filters]
+    filters = convert_filters_type(filters, state_dataclass)
+    filterable_columns = state_dataclass.filterable_columns()
+    normalized = []
+    for col, filter_predicate, filter_value in filters:
+        if col not in filterable_columns:
+            raise ValueError(
+                f"The given filter column {col} is not supported. "
+                "Enter filters with –-filter key=value "
+                "or –-filter key!=value "
+                f"Supported filter columns: {filterable_columns}"
+            )
+        if filter_predicate not in ("=", "!="):
+            raise ValueError(
+                f"Unsupported filter predicate {filter_predicate} is given. "
+                "Available predicates: =, !=."
+            )
+        normalized.append((col, filter_predicate, filter_value))
+    return normalized
+
+
+def match_filters(
+    datum: dict,
+    normalized_filters: List[Tuple[str, PredicateType, SupportedFilterType]],
+) -> bool:
+    """Return True if datum satisfies all normalized_filters."""
+    for filter_column, filter_predicate, filter_value in normalized_filters:
+        if filter_column not in datum:
+            return False
+        datum_val = datum[filter_column]
+        if filter_predicate == "=":
+            if isinstance(filter_value, str) and isinstance(datum_val, str):
+                # Case insensitive match for string filter values.
+                match = datum_val.lower() == filter_value.lower()
+            elif isinstance(filter_value, str) and isinstance(datum_val, bool):
+                match = datum_val == convert_string_to_type(filter_value, bool)
+            elif isinstance(filter_value, str) and isinstance(datum_val, int):
+                match = datum_val == convert_string_to_type(filter_value, int)
+            else:
+                match = datum_val == filter_value
+        else:  # "!="
+            if isinstance(filter_value, str) and isinstance(datum_val, str):
+                match = datum_val.lower() != filter_value.lower()
+            else:
+                match = datum_val != filter_value
+        if not match:
+            return False
+    return True
+
+
 def do_filter(
     data: List[dict],
     filters: List[Tuple[str, PredicateType, SupportedFilterType]],
@@ -214,59 +280,11 @@ def do_filter(
         A list of filtered state data in dictionary. Each state data's
         unnecessary columns are filtered by the given state_dataclass schema.
     """
-    filters = convert_filters_type(filters, state_dataclass)
-    result = []
-    for datum in data:
-        match = True
-        for filter_column, filter_predicate, filter_value in filters:
-            filterable_columns = state_dataclass.filterable_columns()
-            filter_column = filter_column.lower()
-            if filter_column not in filterable_columns:
-                raise ValueError(
-                    f"The given filter column {filter_column} is not supported. "
-                    "Enter filters with –-filter key=value "
-                    "or –-filter key!=value "
-                    f"Supported filter columns: {filterable_columns}"
-                )
-
-            if filter_column not in datum:
-                match = False
-            elif filter_predicate == "=":
-                if isinstance(filter_value, str) and isinstance(
-                    datum[filter_column], str
-                ):
-                    # Case insensitive match for string filter values.
-                    match = datum[filter_column].lower() == filter_value.lower()
-                elif isinstance(filter_value, str) and isinstance(
-                    datum[filter_column], bool
-                ):
-                    match = datum[filter_column] == convert_string_to_type(
-                        filter_value, bool
-                    )
-                elif isinstance(filter_value, str) and isinstance(
-                    datum[filter_column], int
-                ):
-                    match = datum[filter_column] == convert_string_to_type(
-                        filter_value, int
-                    )
-                else:
-                    match = datum[filter_column] == filter_value
-            elif filter_predicate == "!=":
-                if isinstance(filter_value, str) and isinstance(
-                    datum[filter_column], str
-                ):
-                    match = datum[filter_column].lower() != filter_value.lower()
-                else:
-                    match = datum[filter_column] != filter_value
-            else:
-                raise ValueError(
-                    f"Unsupported filter predicate {filter_predicate} is given. "
-                    "Available predicates: =, !=."
-                )
-
-            if not match:
-                break
-
-        if match:
-            result.append(filter_fields(datum, state_dataclass, detail))
-    return result
+    if not data:
+        return []
+    normalized_filters = normalize_filters(filters, state_dataclass)
+    return [
+        filter_fields(datum, state_dataclass, detail)
+        for datum in data
+        if match_filters(datum, normalized_filters)
+    ]
