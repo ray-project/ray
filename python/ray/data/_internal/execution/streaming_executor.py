@@ -7,6 +7,8 @@ import typing
 from typing import Dict, List, Optional, Tuple
 
 import ray
+from ray._private.auto_init_hook import auto_init_ray
+from ray._private.worker import global_worker
 from ray.data._internal.actor_autoscaler import (
     create_actor_autoscaler,
 )
@@ -419,9 +421,15 @@ class StreamingExecutor(Executor, threading.Thread):
             self._lineage_tracker = LineageTracker()
             if self._external_consumer_tasks is not None:
                 _mark_external_consumer_producer(dag)
-        self._block_ref_counter = (
-            NoOpBlockRefCounter() if self._actor_only_backend else BlockRefCounter()
-        )
+        if self._actor_only_backend:
+            self._block_ref_counter = NoOpBlockRefCounter()
+        else:
+            # BlockRefCounter needs a connected CoreWorker. Do this before its
+            # constructor, which runs before the executor's first ray.wait() and
+            # therefore before the usual auto-init hook can run.
+            auto_init_ray()
+            global_worker.check_connected()
+            self._block_ref_counter = BlockRefCounter()
         self._topology = build_streaming_topology(
             dag,
             self._options,

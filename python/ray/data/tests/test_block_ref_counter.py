@@ -140,6 +140,29 @@ class TestBlockRefCounterLifecycle:
         _wait_for_counter(counter=counter, producer_id="op_task", expected=0)
 
 
+def test_dataset_execution_after_shutdown_auto_initializes(shutdown_only):
+    """Executing after shutdown should auto-init before constructing the counter."""
+    ds = ray.data.range(1)
+    ray.shutdown()
+    assert not ray.is_initialized()
+    assert ds.take_all() == [{"id": 0}]
+    assert ray.is_initialized()
+
+
+def test_dataset_execution_without_auto_connect_raises_clear_error(
+    shutdown_only, monkeypatch
+):
+    """Disabling auto-connect should fail clearly, not via missing core_worker."""
+    from ray._private import auto_init_hook
+    from ray.exceptions import RaySystemError
+
+    ds = ray.data.from_items([{"x": 1}])
+    ray.shutdown()
+    monkeypatch.setattr(auto_init_hook, "enable_auto_connect", False)
+    with pytest.raises(RaySystemError, match="Ray has not been started yet"):
+        ds.take_all()
+
+
 if __name__ == "__main__":
     import sys
 
