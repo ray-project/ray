@@ -438,7 +438,9 @@ def _unify_join_key_types(
         for i, field in enumerate(table.schema):
             target = targets.get((side, field.name))
             if target is not None and field.type != target:
-                table = table.set_column(i, field.name, table.column(i).cast(target))
+                table = table.set_column(
+                    i, field.with_type(target), table.column(i).cast(target)
+                )
         return table
 
     return _cast(left_table, "left"), _cast(right_table, "right")

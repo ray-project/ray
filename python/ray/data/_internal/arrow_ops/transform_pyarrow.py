@@ -200,8 +200,9 @@ def _hash_partition_vectorized(
         if pyarrow.types.is_timestamp(field.type) or pyarrow.types.is_duration(
             field.type
         ):
+            new_column = _timestamp_hash_key(projected_table.column(i))
             projected_table = projected_table.set_column(
-                i, field.name, _timestamp_hash_key(projected_table.column(i))
+                i, field.with_type(new_column.type), new_column
             )
 
     if _has_unhashable_polars_types(projected_table.schema):
